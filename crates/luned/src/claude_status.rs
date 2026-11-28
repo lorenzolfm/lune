@@ -800,6 +800,16 @@ fn is_own_command(command: &str, script_path: &Path, ours: &str) -> bool {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<FileStamp> {
+    let written = atomic_write_if(path, bytes, mode, || Ok(true))?;
+    Ok(written.expect("a write that waits on nothing is made"))
+}
+
+fn atomic_write_if(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    holds: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<Option<FileStamp>> {
     assert_eq!(mode & !0o777, 0);
     let dir = path
         .parent()
@@ -810,7 +820,7 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<FileStamp> {
         .expect("atomic write target has a UTF-8 file name");
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let new = dir.join(format!(".{file_name}.{}.{seq}.new", std::process::id()));
-    let write_and_rename = || -> io::Result<FileStamp> {
+    let write_and_rename = || -> io::Result<Option<FileStamp>> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -820,16 +830,20 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<FileStamp> {
         file.set_permissions(Permissions::from_mode(mode))?;
         let stamp = file_stamp_of(&file.metadata()?);
         drop(file);
-        fs::rename(&new, path)?;
-        Ok(stamp)
-    };
-    write_and_rename().inspect_err(|_| {
-        if let Err(error) = fs::remove_file(&new)
-            && error.kind() != ErrorKind::NotFound
-        {
-            log::say(&format!("{}: {error}", new.display()));
+        if !holds()? {
+            return Ok(None);
         }
-    })
+        fs::rename(&new, path)?;
+        Ok(Some(stamp))
+    };
+    let written = write_and_rename();
+    if !matches!(written, Ok(Some(_)))
+        && let Err(error) = fs::remove_file(&new)
+        && error.kind() != ErrorKind::NotFound
+    {
+        log::say(&format!("{}: {error}", new.display()));
+    }
+    written
 }
 
 fn write_script(script_path: &Path, text: &str, existing: Option<&[u8]>) -> io::Result<FileStamp> {
@@ -1297,20 +1311,27 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
         }
         StatusLineAction::Wire(source) => {
             let read_at = snapshot.stamp();
-            let unwired = |efforts: EffortSettings| InstallOutcome::Installed {
-                stamp: InstalledStamp {
-                    settings: read_at,
-                    settings_symlink: true,
-                    script: file_stamp(&script_path),
-                },
-                efforts,
-                note: Some(format!(
-                    "{} links to {}, which takes no writes; skipping statusLine wiring",
-                    settings_path.display(),
-                    target.display()
-                )),
+            let unwired = |efforts: EffortSettings| {
+                let refused = if settings_symlink {
+                    format!(
+                        "{} links to {}, which takes no writes",
+                        settings_path.display(),
+                        target.display()
+                    )
+                } else {
+                    format!("{} takes no writes", settings_path.display())
+                };
+                InstallOutcome::Installed {
+                    stamp: InstalledStamp {
+                        settings: read_at,
+                        settings_symlink,
+                        script: file_stamp(&script_path),
+                    },
+                    efforts,
+                    note: Some(format!("{refused}; skipping statusLine wiring")),
+                }
             };
-            if settings_symlink && !takes_writes(&target)? {
+            if read_at.is_some() && !takes_writes(&target)? {
                 return Ok(unwired(efforts));
             }
             if is_symlink(&script_path) {
@@ -1337,11 +1358,6 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
             let text = script(lune, chain.as_ref())?;
             let script_stamp = write_script(&script_path, &text, existing.as_deref())?;
 
-            if file_stamp(&target) != read_at
-                || settings_target(&settings_path)?.as_deref() != Some(target.as_path())
-            {
-                return Ok(InstallOutcome::Retry);
-            }
             let mode = snapshot.mode();
             let (settings, was) = snapshot.into_map_and_text();
             let mut status_line = match settings.get("statusLine") {
@@ -1356,11 +1372,14 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
                 .entry("padding".to_owned())
                 .or_insert_with(|| Value::Number(0.into()));
             let text = settings_text(was.as_deref(), settings, status_line)?;
-            let settings_stamp = match atomic_write(&target, text.as_bytes(), mode) {
-                Ok(stamp) => stamp,
-                Err(error) if settings_symlink && refuses_writes(&error) => {
-                    return Ok(unwired(efforts));
-                }
+            let as_read = || -> io::Result<bool> {
+                let linked = settings_target(&settings_path)?;
+                Ok(file_stamp(&target) == read_at && linked.as_deref() == Some(target.as_path()))
+            };
+            let settings_stamp = match atomic_write_if(&target, text.as_bytes(), mode, as_read) {
+                Ok(Some(stamp)) => stamp,
+                Ok(None) => return Ok(InstallOutcome::Retry),
+                Err(error) if refuses_writes(&error) => return Ok(unwired(efforts)),
                 Err(error) => return Err(error),
             };
             Ok(InstallOutcome::Installed {
@@ -1731,6 +1750,54 @@ mod tests {
         );
         let leftovers: Vec<PathBuf> = watch::listed(&dotfiles).unwrap();
         assert_eq!(leftovers, std::slice::from_ref(&kept));
+    }
+
+    #[test]
+    fn a_settings_file_that_takes_no_writes_is_left_with_a_note_though_no_link_names_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let claude = scratch.path().join("claude");
+        let lune = scratch.path().join("lune");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(lune.join(FOLDER)).unwrap();
+        let settings_path = claude.join(SETTINGS_FILE);
+        let body = "{\n  \"model\": \"fable\"\n}\n";
+        fs::write(&settings_path, body).unwrap();
+        fs::set_permissions(&settings_path, Permissions::from_mode(0o444)).unwrap();
+
+        let InstallOutcome::Installed { stamp, note, .. } = install(&claude, &lune).unwrap() else {
+            panic!("expected a file that takes no writes to be left with a note");
+        };
+        let note = note.unwrap();
+        assert!(note.contains("takes no writes"), "{note}");
+        assert!(!note.contains("links to"), "{note}");
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), body);
+        assert_eq!(stamp, current_install_stamp(&claude));
+        assert!(!stamp.settings_symlink);
+    }
+
+    #[test]
+    fn a_file_another_wrote_since_it_was_read_is_not_written_over() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join(SETTINGS_FILE);
+        fs::write(&file, "read").unwrap();
+        let read_at = file_stamp(&file);
+
+        let as_read = || Ok(file_stamp(&file) == read_at);
+        let written = atomic_write_if(&file, b"ours", 0o600, as_read).unwrap();
+        assert!(written.is_some());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "ours");
+
+        let read_at = file_stamp(&file);
+        assert_eq!(read_at, written);
+        let another_writes = || {
+            fs::write(&file, "another's").unwrap();
+            Ok(file_stamp(&file) == read_at)
+        };
+        let written = atomic_write_if(&file, b"ours again", 0o600, another_writes).unwrap();
+        assert_eq!(written, None);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "another's");
+        let leftovers: Vec<PathBuf> = watch::listed(scratch.path()).unwrap();
+        assert_eq!(leftovers, std::slice::from_ref(&file));
     }
 
     #[test]

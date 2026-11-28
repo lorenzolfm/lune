@@ -322,6 +322,12 @@ impl AgentUsage {
         !self.windows.is_empty()
     }
 
+    pub fn running(&self, wall: SystemTime) -> impl Iterator<Item = &UsageWindow> {
+        self.windows
+            .iter()
+            .filter(move |window| window.resets_at.is_none_or(|at| at > wall))
+    }
+
     #[must_use]
     pub fn to_api(&self) -> v1::AgentUsage {
         assert!(self.windows.len() <= USAGE_WINDOWS_MAX);

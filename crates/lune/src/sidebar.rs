@@ -2934,8 +2934,9 @@ impl Sidebar {
     pub fn focused_subscription_usage(
         &self,
         target: &RightTarget,
+        wall: SystemTime,
     ) -> Option<(agents::Harness, AgentUsage)> {
-        self.state().focused_subscription_usage(target)
+        self.state().focused_subscription_usage(target, wall)
     }
 
     pub fn on_header(&self) -> Option<Machine> {
@@ -3946,6 +3947,7 @@ impl SidebarState {
     fn focused_subscription_usage(
         &self,
         target: &RightTarget,
+        wall: SystemTime,
     ) -> Option<(agents::Harness, AgentUsage)> {
         let RightTarget::Worktree {
             on,
@@ -3965,7 +3967,8 @@ impl SidebarState {
         let harness = agents::of(agent)?;
         let telemetry = agent.parsed_telemetry()?;
         let usage = telemetry.usage()?.clone();
-        usage.has_windows().then_some((harness, usage))
+        let runs = usage.running(wall).next().is_some();
+        runs.then_some((harness, usage))
     }
 
     fn find_worktree(
@@ -4094,7 +4097,8 @@ impl SidebarState {
                     }
                     let telemetry = agent.parsed_telemetry()?;
                     let usage = telemetry.usage()?.clone();
-                    usage.has_windows().then_some((harness, agent.pid, usage))
+                    let runs = usage.running(wall).next().is_some();
+                    runs.then_some((harness, agent.pid, usage))
                 })
                 .collect();
             if candidates.is_empty() {
@@ -8225,12 +8229,7 @@ fn fresh_cached_usage(
     (harness, usage): &(agents::Harness, AgentUsage),
     wall: SystemTime,
 ) -> Option<(agents::Harness, AgentUsage)> {
-    let windows: Vec<_> = usage
-        .windows()
-        .iter()
-        .filter(|window| window.resets_at.is_none_or(|resets_at| resets_at > wall))
-        .cloned()
-        .collect();
+    let windows: Vec<_> = usage.running(wall).cloned().collect();
     AgentUsage::new(windows, None).map(|usage| (*harness, usage))
 }
 

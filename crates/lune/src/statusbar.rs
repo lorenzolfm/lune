@@ -144,6 +144,8 @@ enum FitTier {
 impl FitTier {
     const WHOLE: [Self; 3] = [Self::Full, Self::NoResets, Self::NoBranch];
 
+    const TIGHTEST_WHOLE: Self = Self::WHOLE[Self::WHOLE.len() - 1];
+
     const DEGRADED: [Self; 7] = [
         Self::NoView,
         Self::NoGitDetails,
@@ -212,19 +214,27 @@ impl FitTier {
 }
 
 #[derive(Clone, Copy)]
-struct FitPolicy {
-    tier: FitTier,
-    view_max: Option<usize>,
+enum FitPolicy {
+    Tier(FitTier),
+    CutLabel { room: usize },
 }
 
 impl FitPolicy {
-    const fn of(tier: FitTier) -> Self {
-        Self {
-            tier,
-            view_max: None,
+    const fn tier(self) -> FitTier {
+        match self {
+            Self::Tier(tier) => tier,
+            Self::CutLabel { .. } => FitTier::TIGHTEST_WHOLE,
         }
     }
 }
+
+const _: () = {
+    let mut index = 0;
+    while index < FitTier::WHOLE.len() {
+        assert!(FitTier::WHOLE[index].show_view());
+        index += 1;
+    }
+};
 
 struct WorktreeRendered {
     spans: Vec<Span<'static>>,
@@ -329,15 +339,13 @@ pub fn draw(
 }
 
 fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: SystemTime) -> Built {
-    let [.., tightest] = FitTier::WHOLE;
     let mut needed = 0;
     for tier in FitTier::WHOLE {
-        let built = build(snapshot, FitPolicy::of(tier), spinner_frame, wall);
+        let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
         needed = built.needed_width();
         if needed <= inner {
             return built;
         }
-        assert!(tier.show_view());
     }
     assert!(needed > inner);
     if let Some(view) = snapshot.view.as_ref() {
@@ -345,10 +353,7 @@ fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: Sys
         if let Some(trimmed) = cells(&view.label).checked_sub(overflow)
             && trimmed >= VIEW_LABEL_SOFT_MIN
         {
-            let cut = FitPolicy {
-                tier: tightest,
-                view_max: Some(trimmed),
-            };
+            let cut = FitPolicy::CutLabel { room: trimmed };
             let built = build(snapshot, cut, spinner_frame, wall);
             if built.needed_width() <= inner {
                 return built;
@@ -356,14 +361,14 @@ fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: Sys
         }
     }
     for tier in FitTier::DEGRADED {
-        let built = build(snapshot, FitPolicy::of(tier), spinner_frame, wall);
+        let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
         if built.needed_width() <= inner {
             return built;
         }
     }
     build(
         snapshot,
-        FitPolicy::of(FitTier::Minimal),
+        FitPolicy::Tier(FitTier::Minimal),
         spinner_frame,
         wall,
     )
@@ -443,7 +448,7 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
 
 fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(MOON, luneta_style(snapshot))];
-    if !policy.tier.show_tallies() || !snapshot.sidebar_collapsed {
+    if !policy.tier().show_tallies() || !snapshot.sidebar_collapsed {
         return spans;
     }
     let CollapsedTallies {
@@ -470,14 +475,14 @@ fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
 }
 
 fn build_model_effort(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
-    if !policy.tier.show_model() {
+    if !policy.tier().show_model() {
         return None;
     }
     let view = snapshot.view.as_ref()?;
     let telemetry = view.telemetry.as_ref()?;
     let model = telemetry.model().map(TelemetryText::as_str);
     let effort = policy
-        .tier
+        .tier()
         .show_effort()
         .then(|| telemetry.effort().map(TelemetryText::as_str))
         .flatten();
@@ -521,7 +526,7 @@ fn effort_style(effort: &str) -> Style {
 }
 
 fn build_project(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
-    if !policy.tier.show_project() {
+    if !policy.tier().show_project() {
         return None;
     }
     let project = snapshot.project.as_ref()?;
@@ -541,7 +546,7 @@ fn build_project(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'sta
 }
 
 fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRendered> {
-    if !policy.tier.show_worktree() {
+    if !policy.tier().show_worktree() {
         return None;
     }
     let worktree = snapshot.worktree.as_ref()?;
@@ -549,7 +554,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         whole(&worktree.name),
         Style::new().fg(moonlight::TEXT),
     )];
-    if policy.tier.show_branch()
+    if policy.tier().show_branch()
         && let Some(branch) = &worktree.branch
     {
         let branch = whole(branch);
@@ -561,20 +566,20 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
     if worktree.missing {
         spans.push(Span::styled(" missing", Style::new().fg(ERROR)));
     }
-    if policy.tier.show_git_status() && !worktree.git_status.is_empty() {
+    if policy.tier().show_git_status() && !worktree.git_status.is_empty() {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             worktree.git_status.clone(),
             Style::new().fg(moonlight::PEACH),
         ));
     }
-    if policy.tier.show_changed()
+    if policy.tier().show_changed()
         && let Some(changed) = worktree.changed
     {
         push_changed(&mut spans, changed);
     }
     let mut pr_spot = None;
-    if policy.tier.show_pr()
+    if policy.tier().show_pr()
         && let Some(pr) = &worktree.pull_request
     {
         spans.push(Span::raw(" "));
@@ -584,7 +589,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         if let Some(link) = &pr.link {
             pr_spot = Some((start..end, link.clone()));
         }
-        if policy.tier.show_pr_marks() {
+        if policy.tier().show_pr_marks() {
             if let Some(verdict) = pr.verdict {
                 spans.push(verdict_span(verdict, pr.stale));
             }
@@ -638,7 +643,7 @@ fn build_view(
     policy: FitPolicy,
     spinner_frame: SpinnerFrame,
 ) -> Option<Vec<Span<'static>>> {
-    if !policy.tier.show_view() {
+    if !policy.tier().show_view() {
         return None;
     }
     let view = snapshot.view.as_ref()?;
@@ -657,9 +662,12 @@ fn build_view(
         spans.push(Span::styled(icon, label_style));
         spans.push(Span::raw(" "));
     }
-    let shown = match policy.view_max {
-        Some(room) => cut(&view.label, room),
-        None => whole(&view.label),
+    let shown = match policy {
+        FitPolicy::CutLabel { room } => {
+            assert!(room >= VIEW_LABEL_SOFT_MIN);
+            cut(&view.label, room)
+        }
+        FitPolicy::Tier(_) => whole(&view.label),
     };
     if shown.is_empty() && spans.is_empty() {
         return None;
@@ -669,7 +677,7 @@ fn build_view(
 }
 
 fn build_context(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
-    if !policy.tier.show_context() {
+    if !policy.tier().show_context() {
         return None;
     }
     let context = snapshot.view.as_ref()?.telemetry.as_ref()?.context()?;
@@ -685,7 +693,7 @@ fn build_usage(
     wall: SystemTime,
     cadence: &mut Cadence,
 ) -> Option<Vec<Span<'static>>> {
-    if !policy.tier.show_usage() {
+    if !policy.tier().show_usage() {
         return None;
     }
     if let Some(usage) = snapshot
@@ -694,13 +702,13 @@ fn build_usage(
         .and_then(|view| view.telemetry.as_ref())
         .and_then(AgentTelemetry::usage)
     {
-        return render_usage(usage, None, policy.tier.show_resets(), wall, cadence);
+        return render_usage(usage, None, policy.tier().show_resets(), wall, cadence);
     }
     let (harness, usage) = snapshot.fallback_usage.as_ref()?;
     render_usage(
         usage,
         Some(*harness),
-        policy.tier.show_resets(),
+        policy.tier().show_resets(),
         wall,
         cadence,
     )
@@ -714,8 +722,7 @@ fn render_usage(
     cadence: &mut Cadence,
 ) -> Option<Vec<Span<'static>>> {
     if usage.has_windows() {
-        let runs = |window: &&UsageWindow| window.resets_at.is_none_or(|at| at > wall);
-        let running: Vec<&UsageWindow> = usage.windows().iter().filter(runs).collect();
+        let running: Vec<&UsageWindow> = usage.running(wall).collect();
         if running.is_empty() {
             return None;
         }
