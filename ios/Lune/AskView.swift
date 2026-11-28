@@ -1,3 +1,4 @@
+import GameController
 import LunePhone
 import SwiftUI
 
@@ -38,6 +39,7 @@ struct AskView: View {
     @State private var conversation: Conversation?
     @State private var asking: Asking?
     @State private var listener = Listener()
+    @FocusState private var typing: Bool
 
     var body: some View {
         List {
@@ -65,6 +67,11 @@ struct AskView: View {
             }
         }
         .defaultScrollAnchor(.bottom)
+        .scrollDismissesKeyboard(.immediately)
+        .simultaneousGesture(
+            TapGesture().onEnded { _ in typing = false },
+            including: typing ? .all : .subviews
+        )
         .navigationTitle(place.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -74,10 +81,18 @@ struct AskView: View {
         }
         .safeAreaInset(edge: .bottom) {
             HStack(alignment: .bottom) {
+                if typing {
+                    Button("Hide the keyboard", systemImage: "keyboard.chevron.compact.down") {
+                        typing = false
+                    }
+                    .labelStyle(.iconOnly)
+                    .font(.title3)
+                }
                 TextField(
                     conversation?.resumes() == true ? "Answer" : "Ask", text: $words,
                     axis: .vertical
                 )
+                .focused($typing)
                 .lineLimit(1...6)
                 .textFieldStyle(.roundedBorder)
                 Button("Send", systemImage: "arrow.up.circle.fill", action: send)
@@ -88,8 +103,15 @@ struct AskView: View {
                             || words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding()
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(TapGesture())
+                    .accessibilityHidden(true)
+            }
             .background(.bar)
         }
+        .onDisappear { typing = false }
         .task {
             guard case .tackle(let marked, let asked)? = opening, turns.isEmpty else {
                 return
@@ -102,6 +124,9 @@ struct AskView: View {
         let asked = words.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !asked.isEmpty else { return }
         words = ""
+        if GCKeyboard.coalesced == nil {
+            typing = false
+        }
         start(asked) { try $0.ask(words: asked) }
     }
 
