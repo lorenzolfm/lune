@@ -2,7 +2,7 @@ import LunePhone
 import SwiftUI
 
 struct NewAgentView: View {
-    let machine: At
+    let machine: String
     let project: Project
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
@@ -57,7 +57,7 @@ struct NewAgentView: View {
         Task {
             do {
                 landed = try await luned.newAgent(
-                    at: machine, project: project.id,
+                    on: machine, project: project.id,
                     branch: branch.trimmingCharacters(in: .whitespaces),
                     words: words.trimmingCharacters(in: .whitespacesAndNewlines))
                 failed = nil

@@ -10,7 +10,7 @@ mod verbs;
 pub mod waits;
 
 pub use crate::core::{Asking, Backoff, Conversation, Core, Observer, TACKLE, tailnet_name};
-pub use crate::gather::{Told, Watched, gathered};
+pub use crate::gather::{MACHINES_MAX, Watched, admitted, gathered, watchable};
 pub use crate::model::{
     Agent, At, Flow, FlowAlert, FlowBadgeKind, FlowControl, Found, Held, Holds, Machine, Model,
     Placed, Project, Reached, Seen, Status, TerminalKey, Unopened, View, Why, Worktree,

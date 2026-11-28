@@ -173,14 +173,24 @@ as not served:
 
 The phone watches one luned per machine in its Machines list, each with its own
 connection, so every machine has to list the phone in its own `devices` file.
+The list holds `MACHINES_MAX` machines at the most, and a machine once: a name
+that is one already listed, by the rule below, is refused.
 `gathered` (`phone/src/gather.rs`) folds what the luneds tell into one model:
 
 - Each machine is shown once. A machine that a watched luned bridges to, and
   that the phone also watches, is the same machine when the host of the bridge's
   destination is the name the phone has, or one is a short name and the other's
   first label (`lorenzo@nixos` and `nixos.tailnet.ts.net`). The phone's own
-  connection is the one shown and the one verbs go over. When it is lost and a
-  bridge still reaches the machine, the machine shows through that bridge.
+  connection is the one shown and the one verbs go over. When it is not reached
+  and a bridge reaches the machine, the machine shows through that bridge. A
+  bridge shows one machine: when two watched names could both be its machine,
+  the first in the list takes it.
+- A machine is known by its name, and the way to it is looked up when a verb
+  runs. A watched machine's name is the one in the Machines list. A machine
+  only bridged to takes the destination of the first luned that lists it. A
+  terminal's key, an agent, a flow and a project page name the machine, so they
+  stay the same thing when the machine goes from its own connection to a bridge
+  and back.
 - A machine out of reach stays listed, with what its luned last told and when it
   was last reached.
 - The inbox holds every machine's agents, the one whose status changed last on

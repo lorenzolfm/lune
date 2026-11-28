@@ -21,6 +21,7 @@ pub struct At {
 impl At {
     #[must_use]
     pub fn luned(via: &str) -> At {
+        assert!(!via.is_empty(), "a luned has a name");
         At {
             via: via.to_owned(),
             on: None,
@@ -28,6 +29,8 @@ impl At {
     }
 
     fn bridged(via: &str, on: &str) -> At {
+        assert!(!via.is_empty(), "a luned has a name");
+        assert!(!on.is_empty(), "a bridge has a destination");
         At {
             via: via.to_owned(),
             on: Some(on.to_owned()),
@@ -38,7 +41,7 @@ impl At {
 #[derive(Debug, PartialEq, Eq, Hash, uniffi::Object)]
 #[uniffi::export(Eq, Hash)]
 pub struct TerminalKey {
-    at: At,
+    machine: String,
     id: NonZeroU32,
     made: Made,
 }
@@ -46,40 +49,46 @@ pub struct TerminalKey {
 #[uniffi::export]
 impl TerminalKey {
     #[must_use]
-    pub fn via(&self) -> String {
-        self.at.via.clone()
+    pub fn machine(&self) -> String {
+        self.machine.clone()
     }
 }
 
 impl TerminalKey {
-    fn of(at: &At, said: &api::TerminalKey) -> Result<Arc<TerminalKey>, String> {
+    fn of(machine: &str, said: &api::TerminalKey) -> Result<Arc<TerminalKey>, String> {
+        assert!(!machine.is_empty(), "a machine has a name");
         let id = NonZeroU32::new(said.id).ok_or("0 is no terminal's id")?;
         let made = said
             .made_at
             .ok_or_else(|| format!("terminal {id} has no made_at"))?;
         let made = Made::read(made).map_err(|why| format!("terminal {id}'s made_at: {why}"))?;
         let key = TerminalKey {
-            at: at.clone(),
+            machine: machine.to_owned(),
             id,
             made,
         };
-        assert_eq!(key.to_api().1, *said);
+        assert_eq!(key.to_api(), *said);
         Ok(Arc::new(key))
     }
 
-    pub(crate) fn to_api(&self) -> (Option<api::On>, api::TerminalKey) {
-        let on = self
-            .at
-            .on
-            .clone()
-            .map(|destination| api::On { destination });
-        (
-            on,
-            api::TerminalKey {
-                id: self.id.get(),
-                made_at: Some(self.made.into()),
-            },
-        )
+    fn on_machine(self: &Arc<TerminalKey>, machine: &str) -> Arc<TerminalKey> {
+        assert!(!machine.is_empty(), "a machine has a name");
+        if self.machine == machine {
+            Arc::clone(self)
+        } else {
+            Arc::new(TerminalKey {
+                machine: machine.to_owned(),
+                id: self.id,
+                made: self.made,
+            })
+        }
+    }
+
+    pub(crate) fn to_api(&self) -> api::TerminalKey {
+        api::TerminalKey {
+            id: self.id.get(),
+            made_at: Some(self.made.into()),
+        }
     }
 }
 
@@ -92,15 +101,40 @@ pub struct Model {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Machine {
-    pub at: At,
     pub name: String,
+    pub at: At,
     pub reached: Reached,
     pub held: Held,
 }
 
+impl Machine {
+    pub(crate) fn is_reached(&self) -> bool {
+        matches!(self.reached, Reached::Reached)
+    }
+
+    pub(crate) fn shown_as(mut self, name: &str) -> Machine {
+        assert!(!name.is_empty(), "a machine has a name");
+        if self.name == name {
+            return self;
+        }
+        if let Held::Kept { projects } = &mut self.held {
+            for project in projects {
+                for worktree in project.holds.worktrees_mut() {
+                    for view in &mut worktree.views {
+                        if let Found::Key { key } = &mut view.found {
+                            *key = key.on_machine(name);
+                        }
+                    }
+                }
+            }
+        }
+        name.clone_into(&mut self.name);
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct FlowAlert {
-    pub at: At,
     pub machine: String,
     pub project: u64,
     pub project_name: String,
@@ -162,6 +196,14 @@ impl Holds {
             Holds::Folder { worktree } => std::slice::from_ref(worktree),
             Holds::Clone { worktrees, .. } => worktrees,
             Holds::Untold => &[],
+        }
+    }
+
+    fn worktrees_mut(&mut self) -> &mut [Worktree] {
+        match self {
+            Holds::Folder { worktree } => std::slice::from_mut(worktree),
+            Holds::Clone { worktrees, .. } => worktrees,
+            Holds::Untold => &mut [],
         }
     }
 }
@@ -269,6 +311,16 @@ pub enum Found {
     Untold,
 }
 
+impl Agent {
+    pub(crate) fn on_machine(&self, machine: &str) -> Agent {
+        Agent {
+            machine: machine.to_owned(),
+            terminal: self.terminal.as_ref().map(|key| key.on_machine(machine)),
+            ..self.clone()
+        }
+    }
+}
+
 impl View {
     fn key(&self) -> Option<&Arc<TerminalKey>> {
         match &self.found {
@@ -281,7 +333,6 @@ impl View {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 #[uniffi::export(Eq, Hash)]
 pub struct Agent {
-    pub at: At,
     pub machine: String,
     pub terminal: Option<Arc<TerminalKey>>,
     pub name: String,
@@ -322,8 +373,8 @@ pub enum Why {
 }
 
 struct Seat<'a> {
-    at: At,
     name: &'a str,
+    at: At,
     agents: &'a [api::Agent],
     git_statuses: &'a [api::GitStatus],
     pull_requests: &'a [api::PullRequest],
@@ -334,20 +385,28 @@ impl Model {
     #[must_use]
     pub fn of(luned: &str, host: &api::Host) -> Model {
         let here = Seat {
-            at: At::luned(luned),
             name: luned,
+            at: At::luned(luned),
             agents: &host.agents,
             git_statuses: &host.git_statuses,
             pull_requests: &host.pull_requests,
             projects: host.projects.as_ref(),
         };
         let mut seats = Vec::with_capacity(1 + host.remotes.len());
+        let mut named = HashSet::with_capacity(1 + host.remotes.len());
+        named.insert(luned);
         seats.push((here, Reached::Reached));
         for remote in &host.remotes {
             let on = remote.destination.as_str();
+            if on.is_empty() {
+                continue;
+            }
+            if !named.insert(on) {
+                continue;
+            }
             let seat = |agents, git_statuses, pull_requests, projects| Seat {
-                at: At::bridged(luned, on),
                 name: on,
+                at: At::bridged(luned, on),
                 agents,
                 git_statuses,
                 pull_requests,
@@ -377,6 +436,7 @@ impl Model {
                 }
             }
         }
+        assert!(seats.len() <= 1 + host.remotes.len());
         let agents_count: usize = seats.iter().map(|(seat, _)| seat.agents.len()).sum();
         let mut inbox = Vec::with_capacity(agents_count);
         let mut machines = Vec::with_capacity(seats.len());
@@ -388,13 +448,15 @@ impl Model {
                     .map(|agent| agent_of(&seat, &held, agent)),
             );
             machines.push(Machine {
-                at: seat.at,
                 name: seat.name.to_owned(),
+                at: seat.at,
                 reached,
                 held,
             });
         }
         assert_eq!(inbox.len(), agents_count);
+        assert_eq!(machines[0].name, luned);
+        assert_eq!(machines[0].at.on, None);
         let flows = machines
             .iter()
             .flat_map(|machine| flows_of(machine, &inbox))
@@ -424,7 +486,7 @@ fn flows_of(machine: &Machine, inbox: &[Agent]) -> Vec<FlowAlert> {
     let changed = |worktree: u64| {
         inbox
             .iter()
-            .filter(|agent| agent.at == machine.at)
+            .filter(|agent| agent.machine == machine.name)
             .filter(|agent| agent.placed.as_ref().map(|placed| placed.worktree) == Some(worktree))
             .filter_map(|agent| agent.since)
             .max()
@@ -436,7 +498,6 @@ fn flows_of(machine: &Machine, inbox: &[Agent]) -> Vec<FlowAlert> {
                 continue;
             };
             flows.push(FlowAlert {
-                at: machine.at.clone(),
                 machine: machine.name.clone(),
                 project: project.id,
                 project_name: project.name.clone(),
@@ -483,26 +544,26 @@ fn held_of(seat: &Seat<'_>) -> Held {
     let projects = kept
         .projects
         .iter()
-        .map(|it| project_of(&seat.at, it, &branches, &conflicts))
+        .map(|it| project_of(seat.name, it, &branches, &conflicts))
         .collect();
     Held::Kept { projects }
 }
 
 fn project_of(
-    at: &At,
+    machine: &str,
     project: &api::Project,
     branches: &HashMap<&str, &str>,
     conflicts: &HashSet<&str>,
 ) -> Project {
     let holds = match &project.holds {
         Some(project::Holds::Folder(worktree)) => Holds::Folder {
-            worktree: worktree_of(at, worktree, branches, conflicts),
+            worktree: worktree_of(machine, worktree, branches, conflicts),
         },
         Some(project::Holds::Clone(clone)) => {
             let worktrees = clone
                 .worktrees
                 .iter()
-                .map(|it| worktree_of(at, it, branches, conflicts))
+                .map(|it| worktree_of(machine, it, branches, conflicts))
                 .collect();
             let unopened = match &clone.listing {
                 Some(clone::Listing::Unopened(unopened)) => Unopened::Listed {
@@ -528,7 +589,7 @@ fn project_of(
 }
 
 fn worktree_of(
-    at: &At,
+    machine: &str,
     worktree: &api::Worktree,
     branches: &HashMap<&str, &str>,
     conflicts: &HashSet<&str>,
@@ -569,7 +630,7 @@ fn worktree_of(
         views: worktree
             .terminals
             .iter()
-            .map(|it| view_of(at, it))
+            .map(|it| view_of(machine, it))
             .collect(),
         flow: worktree.flow.as_ref().and_then(flow_of),
         browsers,
@@ -615,9 +676,9 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
     })
 }
 
-fn view_of(at: &At, view: &api::Terminal) -> View {
+fn view_of(machine: &str, view: &api::Terminal) -> View {
     let key_of = |key: Option<&api::TerminalKey>| match key {
-        Some(key) => match TerminalKey::of(at, key) {
+        Some(key) => match TerminalKey::of(machine, key) {
             Ok(key) => Found::Key { key },
             Err(why) => Found::Unread { why },
         },
@@ -670,7 +731,7 @@ fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent) -> Agent {
     let terminal = agent
         .terminal
         .as_ref()
-        .and_then(|key| TerminalKey::of(&seat.at, key).ok());
+        .and_then(|key| TerminalKey::of(seat.name, key).ok());
     let placed = match (held, &terminal) {
         (Held::Kept { projects }, Some(terminal)) => projects
             .iter()
@@ -691,7 +752,6 @@ fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent) -> Agent {
         _ => None,
     };
     Agent {
-        at: seat.at.clone(),
         machine: seat.name.to_owned(),
         terminal,
         name: name_of(agent),
@@ -909,24 +969,100 @@ mod tests {
             ..api::Host::default()
         };
         let model = Model::of("nixos", &host);
-        let rows: Vec<(&str, &At)> = model
+        let rows: Vec<&str> = model
             .inbox
             .iter()
-            .map(|agent| (agent.machine.as_str(), &agent.at))
+            .map(|agent| agent.machine.as_str())
+            .collect();
+        assert_eq!(rows, ["nixos", "lorenzo@mac"]);
+        let flows: Vec<(&str, &str)> = model
+            .flows
+            .iter()
+            .map(|flow| (flow.machine.as_str(), flow.worktree_name.as_str()))
+            .collect();
+        assert_eq!(flows, [("nixos", "fix")]);
+        let machines: Vec<(&str, &At)> = model
+            .machines
+            .iter()
+            .map(|it| (it.name.as_str(), &it.at))
             .collect();
         let bridged = At::bridged("nixos", "lorenzo@mac");
         assert_eq!(
-            rows,
+            machines,
             [("nixos", &At::luned("nixos")), ("lorenzo@mac", &bridged)]
         );
-        let flows: Vec<(&str, &At, &str)> = model
-            .flows
-            .iter()
-            .map(|flow| (flow.machine.as_str(), &flow.at, flow.worktree_name.as_str()))
-            .collect();
-        assert_eq!(flows, [("nixos", &At::luned("nixos"), "fix")]);
+    }
+
+    #[test]
+    fn a_luned_tells_each_machine_once_under_a_name_of_its_own() {
+        let remote = |destination: &str| api::Remote {
+            destination: destination.to_owned(),
+            reached: Some(remote::Reached::Reaching(())),
+        };
+        let host = api::Host {
+            remotes: vec![
+                remote("mac"),
+                remote(""),
+                remote("nixos"),
+                remote("mac"),
+                remote("vps"),
+            ],
+            ..api::Host::default()
+        };
+        let model = Model::of("nixos", &host);
         let machines: Vec<&str> = model.machines.iter().map(|it| it.name.as_str()).collect();
-        assert_eq!(machines, ["nixos", "lorenzo@mac"]);
+        assert_eq!(machines, ["nixos", "mac", "vps"]);
+    }
+
+    #[test]
+    fn a_terminal_and_its_machine_keep_their_names_when_the_route_to_them_changes() {
+        let agents = vec![agent(1, api::Status::Waiting, 9, Some(9))];
+        let projects = Some(kept(vec![clone_of(vec![worktree_with(5, "fix", 9)])]));
+        let own = api::Host {
+            agents: agents.clone(),
+            projects: projects.clone(),
+            ..api::Host::default()
+        };
+        let bridge = api::Host {
+            remotes: vec![api::Remote {
+                destination: "lorenzo@nixos".to_owned(),
+                reached: Some(remote::Reached::Host(remote::Host {
+                    agents,
+                    projects,
+                    ..remote::Host::default()
+                })),
+            }],
+            ..api::Host::default()
+        };
+        let watched = |luned: &str, reached: Reached, host: &api::Host| crate::gather::Watched {
+            luned: luned.to_owned(),
+            reached,
+            model: Some(Model::of(luned, host)),
+        };
+        let lost = Reached::Unreached {
+            why: "luned is out of reach".to_owned(),
+            since: None,
+        };
+        let direct = crate::gather::gathered(vec![
+            watched("nixos", Reached::Reached, &own),
+            watched("mac", Reached::Reached, &bridge),
+        ]);
+        let through = crate::gather::gathered(vec![
+            watched("nixos", lost, &own),
+            watched("mac", Reached::Reached, &bridge),
+        ]);
+        assert_eq!(direct.machines[0].at, At::luned("nixos"));
+        assert_eq!(through.machines[0].at, At::bridged("mac", "lorenzo@nixos"));
+        assert_eq!(through.machines[0].reached, Reached::Reached);
+        assert_eq!(direct.machines[0].name, through.machines[0].name);
+        assert_eq!(direct.machines[0].held, through.machines[0].held);
+        assert_eq!(direct.inbox, through.inbox);
+        let key = direct.inbox[0].terminal.as_ref().unwrap();
+        assert_eq!(key.machine(), "nixos");
+        let Held::Kept { projects } = &through.machines[0].held else {
+            panic!("the projects are kept");
+        };
+        assert_eq!(projects[0].holds.worktrees()[0].views[0].key(), Some(key));
     }
 
     #[test]
@@ -1015,10 +1151,7 @@ mod tests {
         };
         assert_eq!(agent.placed, Some(placed));
         assert_eq!(agent.terminal.as_ref().map(|it| it.id.get()), Some(8));
-        assert_eq!(
-            agent.terminal.as_ref().map(|it| it.to_api()),
-            Some((None, key(8)))
-        );
+        assert_eq!(agent.terminal.as_ref().map(|it| it.to_api()), Some(key(8)));
         let Held::Kept { projects } = here(&model) else {
             panic!("the projects are kept: {:?}", here(&model));
         };
@@ -1163,32 +1296,28 @@ mod tests {
     #[test]
     fn a_terminal_key_names_the_machine_its_terminal_runs_on() {
         let made = key(17);
-        let here = TerminalKey::of(&At::luned("nixos"), &made).unwrap();
-        let far = TerminalKey::of(&At::bridged("nixos", "far"), &made).unwrap();
-        let direct = TerminalKey::of(&At::luned("far"), &made).unwrap();
-        assert_eq!(here.to_api(), (None, made));
-        assert_eq!(
-            far.to_api(),
-            (
-                Some(api::On {
-                    destination: "far".to_owned()
-                }),
-                made
-            )
-        );
+        let here = TerminalKey::of("nixos", &made).unwrap();
+        let far = TerminalKey::of("far", &made).unwrap();
+        assert_eq!(here.to_api(), made);
+        assert_eq!(far.to_api(), made);
         assert_ne!(here, far, "terminal 17 here is not terminal 17 on far");
-        assert_ne!(far, direct, "far through nixos is not far's own luned");
         assert_eq!(
-            (here.via(), far.via(), direct.via()),
-            ("nixos".to_owned(), "nixos".to_owned(), "far".to_owned())
+            (here.machine(), far.machine()),
+            ("nixos".to_owned(), "far".to_owned())
         );
+        let renamed = far.on_machine("nixos");
+        assert_eq!(
+            renamed, here,
+            "the machine is the key's, however it is reached"
+        );
+        assert!(Arc::ptr_eq(&here.on_machine("nixos"), &here));
     }
 
     #[test]
     fn a_view_says_whether_its_terminal_is_found_lost_looked_for_or_unread() {
         let found = |found| {
             view_of(
-                &At::bridged("nixos", "far"),
+                "far",
                 &api::Terminal {
                     found,
                     ..api::Terminal::default()
@@ -1196,7 +1325,7 @@ mod tests {
             )
             .found
         };
-        let three = TerminalKey::of(&At::bridged("nixos", "far"), &key(3)).unwrap();
+        let three = TerminalKey::of("far", &key(3)).unwrap();
         assert_eq!(
             found(Some(terminal::Found::Key(key(3)))),
             Found::Key { key: three.clone() }
@@ -1220,7 +1349,7 @@ mod tests {
         }
 
         let running = view_of(
-            &At::bridged("nixos", "far"),
+            "far",
             &api::Terminal {
                 state: Some(terminal::State::Running(terminal::Running {
                     key: Some(key(3)),
@@ -1238,7 +1367,7 @@ mod tests {
         assert_eq!(running.topic.as_deref(), Some("Fixing"));
 
         let ended = view_of(
-            &At::bridged("nixos", "far"),
+            "far",
             &api::Terminal {
                 command: Some("stale".to_owned()),
                 state: Some(terminal::State::Ended(terminal::Ended {
@@ -1255,7 +1384,7 @@ mod tests {
         assert_eq!(ended.topic.as_deref(), Some("Done"));
 
         let unlisted = view_of(
-            &At::bridged("nixos", "far"),
+            "far",
             &api::Terminal {
                 state: Some(terminal::State::Unlisted(key(3))),
                 ..api::Terminal::default()
@@ -1266,7 +1395,7 @@ mod tests {
         assert_eq!(unlisted.topic, None);
 
         let lost = view_of(
-            &At::bridged("nixos", "far"),
+            "far",
             &api::Terminal {
                 state: Some(terminal::State::StateLost(())),
                 ..api::Terminal::default()
@@ -1274,7 +1403,7 @@ mod tests {
         );
         assert_eq!(lost.found, Found::Lost);
         let looking = view_of(
-            &At::bridged("nixos", "far"),
+            "far",
             &api::Terminal {
                 state: Some(terminal::State::StateLooking(())),
                 ..api::Terminal::default()
@@ -1361,7 +1490,8 @@ mod tests {
                 ("mac", &Reached::Reaching)
             ]
         );
-        assert_eq!(model.inbox[0].at, At::bridged("nixos", "far"));
+        assert_eq!(model.inbox[0].machine, "far");
+        assert_eq!(model.machines[1].at, At::bridged("nixos", "far"));
         assert_eq!(here(&model), &Held::Untold);
     }
 

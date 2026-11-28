@@ -45,7 +45,7 @@ struct ProjectView: View {
                                 Task {
                                     do {
                                         try await luned.startFlow(
-                                            at: seat.machine, worktree: worktree.id,
+                                            on: seat.machine, worktree: worktree.id,
                                             interactive: interactive)
                                     } catch {
                                         failed = reason(error)
@@ -59,7 +59,7 @@ struct ProjectView: View {
                                 Task {
                                     do {
                                         try await luned.controlFlow(
-                                            at: seat.machine, worktree: worktree.id,
+                                            on: seat.machine, worktree: worktree.id,
                                             control: control)
                                     } catch {
                                         failed = reason(error)
@@ -106,7 +106,7 @@ struct ProjectView: View {
                 precondition(closed)
                 Task {
                     do {
-                        try await luned.close(worktree, at: seat.machine)
+                        try await luned.close(worktree, on: seat.machine)
                     } catch {
                         failed = reason(error)
                     }

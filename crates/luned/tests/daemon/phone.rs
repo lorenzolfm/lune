@@ -326,7 +326,7 @@ fn the_phone_renames_and_reorders_a_clone_s_worktrees_and_closes_a_view_and_a_wo
     let Found::Key { key } = last.found else {
         panic!("the last view has its terminal: {last:?}");
     };
-    phone.block_on(phone.core.close_view(key)).unwrap();
+    phone.block_on(phone.core.close_view(None, key)).unwrap();
     phone.sees("the last view closed takes its worktree", |model| {
         order(model) == [main]
     });
@@ -393,7 +393,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
     else {
         panic!("the shell's view has its terminal");
     };
-    let view = phone.core.terminal(&shell, Appearance::Dark);
+    let view = phone.core.terminal(None, &shell, Appearance::Dark);
     let (first, at_the_prompt) = prompted(&phone, &view);
     assert_eq!(first.scrolled_back, 0);
 
@@ -434,7 +434,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
         |grid| grid.scrolled_back == 0,
     );
 
-    let again = phone.core.terminal(&shell, Appearance::Light);
+    let again = phone.core.terminal(None, &shell, Appearance::Light);
     shows(&phone, &again, "the terminal's screen shown twice", |_| {
         true
     });
@@ -444,7 +444,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
     assert!(matches!(gone, Err(Unanswered::Refused { .. })), "{gone:?}");
 
     phone
-        .block_on(phone.core.close_view(shell.clone()))
+        .block_on(phone.core.close_view(None, shell.clone()))
         .unwrap();
     assert_eq!(
         ends(&phone, &view, "the shown terminal closes"),
@@ -456,7 +456,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
         "{closed:?}"
     );
     phone.sees("the shell's view gone", |model| keyed(model) == 1);
-    let unmade = phone.core.terminal(&shell, Appearance::Light);
+    let unmade = phone.core.terminal(None, &shell, Appearance::Light);
     let refused = phone.block_on(Patience::begun().awaited("luned refuses it", unmade.next()));
     assert!(
         matches!(refused, Framed::Refused { .. }),
@@ -664,11 +664,10 @@ fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reac
     let from_far = on_far.sees("far's own project", |model| {
         held(model) == [("far", &At::luned("far"), vec!["beta"])]
     });
-    let heard = |host: &str, model: &Model| Watched {
-        host: host.to_owned(),
-        told: lune_phone::Told::Model {
-            model: model.clone(),
-        },
+    let heard = |luned: &str, model: &Model| Watched {
+        luned: luned.to_owned(),
+        reached: lune_phone::Reached::Reached,
+        model: Some(model.clone()),
     };
 
     let both = gathered(vec![heard("here", &from_here), heard("far", &from_far)]);
@@ -681,12 +680,12 @@ fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reac
     );
 
     let lost = Watched {
-        host: "far".to_owned(),
-        told: lune_phone::Told::Lost {
-            model: None,
+        luned: "far".to_owned(),
+        reached: lune_phone::Reached::Unreached {
             why: "luned is out of reach".to_owned(),
             since: None,
         },
+        model: None,
     };
     let through = gathered(vec![heard("here", &from_here), lost]);
     assert_eq!(
@@ -980,10 +979,12 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
         )
     };
 
-    phone.block_on(phone.core.waiting(key.clone())).unwrap();
+    phone
+        .block_on(phone.core.waiting(None, key.clone()))
+        .unwrap();
     owned.stop_daemon();
     phone.loses("luned ended");
-    let down = phone.block_on(phone.core.waiting(key.clone()));
+    let down = phone.block_on(phone.core.waiting(None, key.clone()));
     assert!(
         matches!(down, Err(Unanswered::InDoubt { .. })),
         "down: {down:?}"
@@ -998,7 +999,9 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
         },
     );
 
-    phone.block_on(phone.core.waiting(key.clone())).unwrap();
+    phone
+        .block_on(phone.core.waiting(None, key.clone()))
+        .unwrap();
     back(&phone);
 
     owned.stop_daemon();
@@ -1043,7 +1046,7 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
     owned.stop_daemon();
     phone.loses("luned ended before terminal");
     owned.start_daemon();
-    let view = phone.core.terminal(&key, Appearance::Dark);
+    let view = phone.core.terminal(None, &key, Appearance::Dark);
     shows(&phone, &view, "the terminal opens", |_| true);
     back(&phone);
     view.close();
@@ -1059,7 +1062,7 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
         }
         panic!("stopped watch kept sending past {DRAIN_MAX} messages");
     });
-    phone.block_on(phone.core.waiting(key)).unwrap();
+    phone.block_on(phone.core.waiting(None, key)).unwrap();
     never("a call while stopped starts no watch", || {
         phone.heard.try_recv().ok()
     });

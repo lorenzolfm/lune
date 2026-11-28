@@ -758,10 +758,11 @@ impl TerminalView {
     pub(crate) fn open(
         rpc: Rpc,
         handle: &Handle,
+        on: Option<api::On>,
         key: &TerminalKey,
         appearance: Appearance,
     ) -> Arc<TerminalView> {
-        let (on, api::TerminalKey { id, made_at }) = key.to_api();
+        let api::TerminalKey { id, made_at } = key.to_api();
         let terminal = mux::TerminalKey { id, made_at };
         let (says, heard) = mpsc::channel(SAID_HELD);
         let hello = frames_request::Hello {

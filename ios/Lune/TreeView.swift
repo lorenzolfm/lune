@@ -9,7 +9,7 @@ struct TreeView: View {
             Group {
                 if let model = luned.model {
                     List {
-                        ForEach(model.machines, id: \.at) { MachineSection(machine: $0) }
+                        ForEach(model.machines, id: \.name) { MachineSection(machine: $0) }
                     }
                 } else {
                     ContentUnavailableView(
@@ -36,7 +36,7 @@ private struct MachineSection: View {
             switch machine.held {
             case .kept(let projects):
                 ForEach(projects, id: \.id) { project in
-                    NavigationLink(value: ProjectSeat(machine: machine.at, project: project.id)) {
+                    NavigationLink(value: ProjectSeat(machine: machine.name, project: project.id)) {
                         VStack(alignment: .leading) {
                             Text(project.name)
                             Text(project.missing ? "missing" : project.dir)

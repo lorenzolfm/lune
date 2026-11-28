@@ -167,7 +167,7 @@ impl Rpc {
 
 #[derive(uniffi::Object)]
 pub struct Core {
-    host: String,
+    luned: String,
     rpc: Rpc,
     handle: Handle,
     backoff: Backoff,
@@ -382,7 +382,7 @@ async fn watch_legacy_at(
 
 impl Core {
     fn of(
-        host: String,
+        luned: String,
         runtime: Runtime,
         patience: NonZeroDuration,
         backoff: Backoff,
@@ -395,8 +395,9 @@ impl Core {
         };
         let daemon = DaemonClient::new(channel)
             .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
+        assert!(!luned.is_empty(), "a luned has a name");
         Arc::new(Core {
-            host,
+            luned,
             rpc: Rpc::new(daemon, patience),
             handle,
             backoff,
@@ -415,7 +416,7 @@ impl Core {
     }
 
     pub fn over_socket(
-        host: &str,
+        luned: &str,
         socket: PathBuf,
         patience: NonZeroDuration,
         backoff: Backoff,
@@ -428,8 +429,14 @@ impl Core {
                 },
             ))
         };
-        let host = host.to_owned();
-        Ok(Core::of(host, Core::runtime()?, patience, backoff, connect))
+        let luned = luned.to_owned();
+        Ok(Core::of(
+            luned,
+            Core::runtime()?,
+            patience,
+            backoff,
+            connect,
+        ))
     }
 
     async fn on_runtime<T: Send + 'static>(
@@ -482,8 +489,8 @@ impl Core {
             watched.abort();
         }
         let (daemon, patience, woken) = self.rpc.for_watch();
-        let host = self.host.clone();
-        let watched = watched(host, daemon, patience, observer, woken, self.backoff);
+        let luned = self.luned.clone();
+        let watched = watched(luned, daemon, patience, observer, woken, self.backoff);
         *watching = Some(self.handle.spawn(watched));
     }
 
@@ -505,16 +512,25 @@ impl Core {
     }
 
     #[must_use]
-    pub fn terminal(&self, terminal: &TerminalKey, appearance: Appearance) -> Arc<TerminalView> {
-        TerminalView::open(self.rpc.clone(), &self.handle, terminal, appearance)
+    pub fn terminal(
+        &self,
+        on: Option<String>,
+        terminal: &TerminalKey,
+        appearance: Appearance,
+    ) -> Arc<TerminalView> {
+        let on = self::on(on);
+        TerminalView::open(self.rpc.clone(), &self.handle, on, terminal, appearance)
     }
 
-    pub async fn waiting(&self, terminal: Arc<TerminalKey>) -> Result<Waiting, Unanswered> {
+    pub async fn waiting(
+        &self,
+        on: Option<String>,
+        terminal: Arc<TerminalKey>,
+    ) -> Result<Waiting, Unanswered> {
         let rpc = self.rpc.clone();
-        let (on, key) = terminal.to_api();
         let request = api::WaitingRequest {
-            on,
-            terminal: Some(key),
+            on: self::on(on),
+            terminal: Some(terminal.to_api()),
         };
         self.on_runtime(async move {
             let said = rpc
@@ -527,13 +543,17 @@ impl Core {
         .await
     }
 
-    pub async fn answer(&self, screen: Screen, answer: Answer) -> Result<(), Unanswered> {
+    pub async fn answer(
+        &self,
+        on: Option<String>,
+        screen: Screen,
+        answer: Answer,
+    ) -> Result<(), Unanswered> {
         let rpc = self.rpc.clone();
         let Screen { terminal, shown } = screen;
-        let (on, key) = terminal.to_api();
         let request = api::AnswerRequest {
-            on,
-            terminal: Some(key),
+            on: self::on(on),
+            terminal: Some(terminal.to_api()),
             shown: Some(shown),
             answer: Some(answer.into_api()),
         };
@@ -600,12 +620,15 @@ impl Core {
         .await
     }
 
-    pub async fn close_view(&self, terminal: Arc<TerminalKey>) -> Result<(), Unanswered> {
-        let (on, key) = terminal.to_api();
+    pub async fn close_view(
+        &self,
+        on: Option<String>,
+        terminal: Arc<TerminalKey>,
+    ) -> Result<(), Unanswered> {
         let change = Change::CloseView(CloseView {
-            terminal: Some(key),
+            terminal: Some(terminal.to_api()),
         });
-        self.changed(on, change).await
+        self.changed(self::on(on), change).await
     }
 
     pub async fn close_worktree(

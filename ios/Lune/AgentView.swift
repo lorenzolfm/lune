@@ -73,11 +73,11 @@ struct AgentView: View {
                 Label("Terminal", systemImage: "terminal")
             }
             if let agent, let placed = agent.placed,
-                let worktree = luned.worktree(placed.worktree, at: agent.at)
+                let worktree = luned.worktree(placed.worktree, on: agent.machine)
             {
                 Button("Ask here", systemImage: "bubble.left") {
                     asking = AskPlace(
-                        machine: agent.at, cwd: worktree.folder, title: worktree.name)
+                        machine: agent.machine, cwd: worktree.folder, title: worktree.name)
                 }
             }
         }

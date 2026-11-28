@@ -2,7 +2,7 @@ import LunePhone
 import SwiftUI
 
 struct AskPlace: Identifiable, Hashable {
-    let machine: At?
+    let machine: String?
     let cwd: String?
     let title: String
 
@@ -111,7 +111,7 @@ struct AskView: View {
         let talk: Asking
         do {
             let conversation =
-                try self.conversation ?? luned.converse(at: place.machine, in: place.cwd)
+                try self.conversation ?? luned.converse(on: place.machine, in: place.cwd)
             self.conversation = conversation
             talk = try ask(conversation)
         } catch {

@@ -25,7 +25,7 @@ struct InboxView: View {
                         Menu {
                             Picker("Machine", selection: $only) {
                                 Text("Every machine").tag(String?.none)
-                                ForEach(model.machines, id: \.at) { machine in
+                                ForEach(model.machines, id: \.name) { machine in
                                     Text(machine.name).tag(String?.some(machine.name))
                                 }
                             }
@@ -70,7 +70,7 @@ private struct InboxList: View {
         List {
             if !away.isEmpty {
                 Section {
-                    ForEach(away, id: \.at) { machine in
+                    ForEach(away, id: \.name) { machine in
                         VStack(alignment: .leading, spacing: 2) {
                             Label(machine.name, systemImage: "wifi.exclamationmark")
                             ReachWords(reached: machine.reached).font(.subheadline)
@@ -124,7 +124,7 @@ private struct FlowRow: View {
     let alert: FlowAlert
 
     var body: some View {
-        NavigationLink(value: ProjectSeat(machine: alert.at, project: alert.project)) {
+        NavigationLink(value: ProjectSeat(machine: alert.machine, project: alert.project)) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(alert.worktreeName).font(.headline).lineLimit(1)
