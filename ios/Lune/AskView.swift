@@ -1,3 +1,4 @@
+import GameController
 import LunePhone
 import SwiftUI
 
@@ -102,6 +103,12 @@ struct AskView: View {
                             || words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .padding()
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(TapGesture())
+                    .accessibilityHidden(true)
+            }
             .background(.bar)
         }
         .onDisappear { typing = false }
@@ -117,7 +124,9 @@ struct AskView: View {
         let asked = words.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !asked.isEmpty else { return }
         words = ""
-        typing = false
+        if GCKeyboard.coalesced == nil {
+            typing = false
+        }
         start(asked) { try $0.ask(words: asked) }
     }
 
