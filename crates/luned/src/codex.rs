@@ -313,7 +313,7 @@ impl Threads {
             .iter()
             .map(|(_, session)| session.as_str())
             .collect();
-        let told = self.rollouts.told(&written);
+        let told = self.rollouts.telemetry(&written);
         let names = self.names();
         for (agent, session) in sessions {
             let name = names.get(session.as_str()).map(|text| Name {

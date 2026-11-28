@@ -329,18 +329,19 @@ pub fn draw(
 }
 
 fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: SystemTime) -> Built {
-    let mut tightest = FitTier::Full;
+    let [.., tightest] = FitTier::WHOLE;
+    let mut needed = 0;
     for tier in FitTier::WHOLE {
         let built = build(snapshot, FitPolicy::of(tier), spinner_frame, wall);
-        if built.needed_width() <= inner {
+        needed = built.needed_width();
+        if needed <= inner {
             return built;
         }
-        tightest = tier;
         assert!(tier.show_view());
     }
+    assert!(needed > inner);
     if let Some(view) = snapshot.view.as_ref() {
-        let whole = build(snapshot, FitPolicy::of(tightest), spinner_frame, wall);
-        let overflow = whole.needed_width() - inner;
+        let overflow = needed - inner;
         if let Some(trimmed) = cells(&view.label).checked_sub(overflow)
             && trimmed >= VIEW_LABEL_SOFT_MIN
         {
@@ -713,8 +714,8 @@ fn render_usage(
     cadence: &mut Cadence,
 ) -> Option<Vec<Span<'static>>> {
     if usage.has_windows() {
-        let running = |window: &&UsageWindow| window.resets_at.is_none_or(|at| at > wall);
-        let running: Vec<&UsageWindow> = usage.windows().iter().filter(running).collect();
+        let runs = |window: &&UsageWindow| window.resets_at.is_none_or(|at| at > wall);
+        let running: Vec<&UsageWindow> = usage.windows().iter().filter(runs).collect();
         if running.is_empty() {
             return None;
         }

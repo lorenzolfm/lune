@@ -4078,18 +4078,18 @@ impl SidebarState {
     fn fallback_subscription_usage(
         &self,
         on: &Machine,
-        focused: Option<agents::Harness>,
+        harness_focused: Option<agents::Harness>,
         last_usage: Option<&(agents::Harness, AgentUsage)>,
         wall: SystemTime,
     ) -> Option<(agents::Harness, AgentUsage)> {
-        let preferred = focused.or_else(|| last_usage.map(|(harness, _)| *harness));
+        let preferred = harness_focused.or_else(|| last_usage.map(|(harness, _)| *harness));
         let from_seen = |seen: Seen<'_>| {
             let mut candidates: Vec<(agents::Harness, u32, AgentUsage)> = seen
                 .agents
                 .iter()
                 .filter_map(|agent| {
                     let harness = agents::of(agent)?;
-                    if focused.is_some_and(|focused| focused != harness) {
+                    if harness_focused.is_some_and(|focused| focused != harness) {
                         return None;
                     }
                     let telemetry = agent.parsed_telemetry()?;
@@ -4113,7 +4113,7 @@ impl SidebarState {
             let (harness, _, usage) = candidates.into_iter().next()?;
             Some((harness, usage))
         };
-        if focused.is_some() {
+        if harness_focused.is_some() {
             return self.seen(on).and_then(from_seen);
         }
         self.seen(on)

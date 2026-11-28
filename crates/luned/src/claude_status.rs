@@ -938,8 +938,19 @@ fn settings_target(settings_path: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
-fn takes_writes(target: &Path) -> bool {
-    OpenOptions::new().write(true).open(target).is_ok()
+fn refuses_writes(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+fn takes_writes(target: &Path) -> io::Result<bool> {
+    match OpenOptions::new().write(true).open(target) {
+        Ok(_) => Ok(true),
+        Err(error) if refuses_writes(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 struct Member {
@@ -975,6 +986,7 @@ fn value_end(bytes: &[u8], start: usize) -> Option<usize> {
                     }
                     b'{' | b'[' => depth += 1,
                     b'}' | b']' => {
+                        assert!(depth > 0);
                         depth -= 1;
                         if depth == 0 {
                             return Some(at + 1);
@@ -1008,6 +1020,7 @@ fn member_of(text: &str, key: &str) -> Option<Member> {
         return None;
     }
     let first = blank(open + 1)?;
+    assert!(first > open);
     if bytes.get(first) != Some(&b'"') {
         return None;
     }
@@ -1038,6 +1051,12 @@ fn member_of(text: &str, key: &str) -> Option<Member> {
             Some(_) | None => return None,
         }
     }
+    assert_eq!(bytes.get(at), Some(&b'}'));
+    assert!(at > first);
+    if let Some(span) = &value {
+        assert!(span.start < span.end);
+        assert!(span.end <= at);
+    }
     Some(Member {
         value,
         close: at,
@@ -1060,7 +1079,9 @@ fn spliced(text: &str, key: &str, value: &Value) -> Option<String> {
     let member = member_of(text, key)?;
     let rendered = indented(value, &member.indent).ok()?;
     let mut out = String::with_capacity(text.len() + rendered.len() + key.len() + 16);
+    assert_eq!(text.as_bytes().get(member.close), Some(&b'}'));
     if let Some(span) = member.value {
+        assert!(span.end <= member.close);
         out.push_str(&text[..span.start]);
         out.push_str(&rendered);
         out.push_str(&text[span.end..]);
@@ -1275,20 +1296,22 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
             })
         }
         StatusLineAction::Wire(source) => {
-            if settings_symlink && !takes_writes(&target) {
-                return Ok(InstallOutcome::Installed {
-                    stamp: InstalledStamp {
-                        settings: snapshot.stamp(),
-                        settings_symlink: true,
-                        script: file_stamp(&script_path),
-                    },
-                    efforts,
-                    note: Some(format!(
-                        "{} links to {}, which takes no writes; skipping statusLine wiring",
-                        settings_path.display(),
-                        target.display()
-                    )),
-                });
+            let read_at = snapshot.stamp();
+            let unwired = |efforts: EffortSettings| InstallOutcome::Installed {
+                stamp: InstalledStamp {
+                    settings: read_at,
+                    settings_symlink: true,
+                    script: file_stamp(&script_path),
+                },
+                efforts,
+                note: Some(format!(
+                    "{} links to {}, which takes no writes; skipping statusLine wiring",
+                    settings_path.display(),
+                    target.display()
+                )),
+            };
+            if settings_symlink && !takes_writes(&target)? {
+                return Ok(unwired(efforts));
             }
             if is_symlink(&script_path) {
                 return Ok(InstallOutcome::Failed {
@@ -1314,7 +1337,7 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
             let text = script(lune, chain.as_ref())?;
             let script_stamp = write_script(&script_path, &text, existing.as_deref())?;
 
-            if file_stamp(&target) != snapshot.stamp()
+            if file_stamp(&target) != read_at
                 || settings_target(&settings_path)?.as_deref() != Some(target.as_path())
             {
                 return Ok(InstallOutcome::Retry);
@@ -1333,7 +1356,13 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
                 .entry("padding".to_owned())
                 .or_insert_with(|| Value::Number(0.into()));
             let text = settings_text(was.as_deref(), settings, status_line)?;
-            let settings_stamp = atomic_write(&target, text.as_bytes(), mode)?;
+            let settings_stamp = match atomic_write(&target, text.as_bytes(), mode) {
+                Ok(stamp) => stamp,
+                Err(error) if settings_symlink && refuses_writes(&error) => {
+                    return Ok(unwired(efforts));
+                }
+                Err(error) => return Err(error),
+            };
             Ok(InstallOutcome::Installed {
                 stamp: InstalledStamp {
                     settings: Some(settings_stamp),
@@ -1668,6 +1697,40 @@ mod tests {
             }),
             "a file on one line is written anew"
         );
+    }
+
+    #[test]
+    fn a_settings_symlink_into_a_folder_that_takes_no_writes_is_left_with_a_note() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let claude = scratch.path().join("claude");
+        let lune = scratch.path().join("lune");
+        let dotfiles = scratch.path().join("dotfiles");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(lune.join(FOLDER)).unwrap();
+        fs::create_dir_all(&dotfiles).unwrap();
+        let kept = dotfiles.join("settings.json");
+        let body = "{\n  \"model\": \"fable\"\n}\n";
+        fs::write(&kept, body).unwrap();
+        symlink(&kept, claude.join(SETTINGS_FILE)).unwrap();
+        fs::set_permissions(&dotfiles, Permissions::from_mode(0o555)).unwrap();
+
+        let outcome = install(&claude, &lune);
+        fs::set_permissions(&dotfiles, Permissions::from_mode(0o755)).unwrap();
+        let Ok(InstallOutcome::Installed { stamp, note, .. }) = outcome else {
+            panic!("expected a file that opens but cannot be replaced to be left with a note");
+        };
+        let note = note.unwrap();
+        assert!(note.contains("takes no writes"), "{note}");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), body);
+        assert_eq!(
+            stamp,
+            current_install_stamp(&claude),
+            "the hook is not installed again until the settings change"
+        );
+        let leftovers: Vec<PathBuf> = watch::listed(&dotfiles).unwrap();
+        assert_eq!(leftovers, std::slice::from_ref(&kept));
     }
 
     #[test]
