@@ -3,9 +3,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    Appearance, Came, Core, Found, Framed, Grid, Held, KeyName, Landed, Listed, Marked, Model,
+    Appearance, At, Came, Core, Found, Framed, Grid, Held, KeyName, Landed, Listed, Marked, Model,
     NonZeroDuration, Observer, Order, Plan, Pruned, Rebase, Refusals, Step, TerminalView,
-    Unanswered, View, Worktree, waits,
+    Unanswered, View, Watched, Worktree, gathered, waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
 
@@ -43,19 +43,28 @@ struct Phone {
     runtime: tokio::runtime::Runtime,
 }
 
+const HERE: &str = "here";
+
 const TEST_PATIENCE: NonZeroDuration = NonZeroDuration::new(PATIENCE).unwrap();
 const TEST_OUTLASTING: NonZeroDuration = NonZeroDuration::new(OUTLASTING).unwrap();
 
 impl Phone {
     fn of(host: &Host) -> Phone {
+        Phone::named(HERE, host)
+    }
+
+    fn named(name: &str, host: &Host) -> Phone {
         let folder = folder_in(host.runtime.path()).expect("no daemon has made its folder");
-        Phone::watching(Core::over_socket(folder.socket(), TEST_PATIENCE, waits::again).unwrap())
+        Phone::watching(
+            Core::over_socket(name, folder.socket(), TEST_PATIENCE, waits::again).unwrap(),
+        )
     }
 
     fn backing_off(host: &Host) -> Phone {
         let folder = folder_in(host.runtime.path()).expect("no daemon has made its folder");
         Phone::watching(
-            Core::over_socket(folder.socket(), TEST_PATIENCE, |_, _| TEST_OUTLASTING).unwrap(),
+            Core::over_socket(HERE, folder.socket(), TEST_PATIENCE, |_, _| TEST_OUTLASTING)
+                .unwrap(),
         )
     }
 
@@ -107,7 +116,9 @@ impl Phone {
 }
 
 fn projects_here(model: &Model) -> &[lune_phone::Project] {
-    match &model.here {
+    let here = &model.machines[0];
+    assert_eq!(here.at, At::luned(HERE));
+    match &here.held {
         Held::Kept { projects } => projects,
         held => panic!("this machine keeps its projects: {held:?}"),
     }
@@ -604,6 +615,95 @@ fn the_phone_plans_a_prune_and_deletes_what_it_agreed_to_once_the_plan_stands() 
         .collect();
     assert_eq!(came, [(mine_at.as_str(), &Came::Gone)]);
     assert!(!repository.at("mine").exists());
+}
+
+fn kept(held: &Held) -> Vec<&str> {
+    match held {
+        Held::Kept { projects } => projects.iter().map(|it| it.name.as_str()).collect(),
+        Held::Unkept { .. } | Held::Untold => Vec::new(),
+    }
+}
+
+fn held(model: &Model) -> Vec<(&str, &At, Vec<&str>)> {
+    model
+        .machines
+        .iter()
+        .map(|it| (it.name.as_str(), &it.at, kept(&it.held)))
+        .collect()
+}
+
+#[test]
+fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reaches_it() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    for dir in ["a", "b"] {
+        fs::create_dir(scratch.join(dir)).unwrap();
+    }
+    project(&here, &scratch.join("a"), Some("alpha"));
+    let beta = project(&far, &scratch.join("b"), Some("beta"));
+    let on_here = Phone::named("here", &here);
+    let on_far = Phone::named("far", &far);
+    let bridged = At {
+        via: "here".to_owned(),
+        on: Some("far".to_owned()),
+    };
+    let from_here = on_here.sees("its project, and far's through the bridge", |model| {
+        held(model)
+            == [
+                ("here", &At::luned("here"), vec!["alpha"]),
+                ("far", &bridged, vec!["beta"]),
+            ]
+    });
+    let from_far = on_far.sees("far's own project", |model| {
+        held(model) == [("far", &At::luned("far"), vec!["beta"])]
+    });
+    let heard = |host: &str, model: &Model| Watched {
+        host: host.to_owned(),
+        told: lune_phone::Told::Model {
+            model: model.clone(),
+        },
+    };
+
+    let both = gathered(vec![heard("here", &from_here), heard("far", &from_far)]);
+    assert_eq!(
+        held(&both),
+        [
+            ("here", &At::luned("here"), vec!["alpha"]),
+            ("far", &At::luned("far"), vec!["beta"]),
+        ]
+    );
+
+    let lost = Watched {
+        host: "far".to_owned(),
+        told: lune_phone::Told::Lost {
+            model: None,
+            why: "luned is out of reach".to_owned(),
+            since: None,
+        },
+    };
+    let through = gathered(vec![heard("here", &from_here), lost]);
+    assert_eq!(
+        held(&through),
+        [
+            ("here", &At::luned("here"), vec!["alpha"]),
+            ("far", &bridged, vec!["beta"]),
+        ]
+    );
+    let route = &through.machines[1].at;
+    let renamed = on_here
+        .core
+        .rename_project(route.on.clone(), beta, "gamma".to_owned());
+    on_here.block_on(renamed).unwrap();
+    on_far.sees("the project renamed through the bridge", |model| {
+        held(model) == [("far", &At::luned("far"), vec!["gamma"])]
+    });
 }
 
 #[test]
@@ -1390,7 +1490,8 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
         });
     });
 
-    let phone = Phone::watching(Core::over_socket(socket, TEST_PATIENCE, waits::again).unwrap());
+    let phone =
+        Phone::watching(Core::over_socket(HERE, socket, TEST_PATIENCE, waits::again).unwrap());
     let patience = Patience::begun();
 
     let first = patience.heard(

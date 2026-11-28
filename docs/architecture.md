@@ -34,7 +34,8 @@ the root of the repository.
   terminals, not projects: which view a terminal belongs to is luned's to know.
 - **The phone** is an iPhone app (`ios/`) on a Rust core (`phone/`). It is a
   client of luned over the tailnet, as lune is over the socket, with fewer
-  verbs.
+  verbs. It watches the luned of each machine named in it, and shows them as
+  one inbox and one tree.
 
 ### Who starts whom
 
@@ -169,6 +170,23 @@ as not served:
 - `MakeWorktree`, only when it opens an agent.
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a
   worktree or a terminal, or reorder projects or worktrees.
+
+The phone watches one luned per machine in its Machines list, each with its own
+connection, so every machine has to list the phone in its own `devices` file.
+`gathered` (`phone/src/gather.rs`) folds what the luneds tell into one model:
+
+- Each machine is shown once. A machine that a watched luned bridges to, and
+  that the phone also watches, is the same machine when the host of the bridge's
+  destination is the name the phone has, or one is a short name and the other's
+  first label (`lorenzo@nixos` and `nixos.tailnet.ts.net`). The phone's own
+  connection is the one shown and the one verbs go over. When it is lost and a
+  bridge still reaches the machine, the machine shows through that bridge.
+- A machine out of reach stays listed, with what its luned last told and when it
+  was last reached.
+- The inbox holds every machine's agents, the one whose status changed last on
+  top, and each row names its machine. A flow that needs you sorts by the
+  latest status change among the agents of its worktree, since luned sends no
+  time with a flow.
 
 ## Files
 

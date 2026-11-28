@@ -2,7 +2,7 @@ import LunePhone
 import SwiftUI
 
 struct WorkView: View {
-    let machine: String?
+    let machine: At
     let project: Project
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
@@ -92,7 +92,7 @@ struct WorkView: View {
 
     private func load() async {
         do {
-            let listed = try await luned.work(on: machine, project: project.id)
+            let listed = try await luned.work(at: machine, project: project.id)
             listing = Listing(listed, keeping: listing)
             failed = nil
         } catch {

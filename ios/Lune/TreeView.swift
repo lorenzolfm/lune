@@ -7,25 +7,14 @@ struct TreeView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if case .watching(let host, _, .model(let model, let lost)) = luned.reach {
+                if let model = luned.model {
                     List {
-                        if let lost {
-                            Section {
-                                Label(lost, systemImage: "exclamationmark.triangle")
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                        MachineSection(
-                            name: host, machine: nil, reached: nil, held: model.here)
-                        ForEach(model.far, id: \.on) { far in
-                            MachineSection(
-                                name: far.on, machine: far.on, reached: far.reached, held: far.held)
-                        }
+                        ForEach(model.machines, id: \.at) { MachineSection(machine: $0) }
                     }
                 } else {
                     ContentUnavailableView(
                         "No tree yet", systemImage: "folder",
-                        description: Text(luned.reach.trouble ?? "luned has said nothing yet"))
+                        description: Text("The phone watches no machine yet"))
                 }
             }
             .navigationTitle("Tree")
@@ -37,25 +26,17 @@ struct TreeView: View {
 }
 
 private struct MachineSection: View {
-    let name: String
-    let machine: String?
-    let reached: Reached?
-    let held: Held
+    let machine: Machine
 
     var body: some View {
         Section {
-            switch reached {
-            case .reaching?:
-                Text("Reaching…").foregroundStyle(.secondary)
-            case .unreached(let why, _)?:
-                Text(why).foregroundStyle(.red)
-            case .reached?, nil:
-                EmptyView()
+            if !machine.reached.isReached {
+                ReachWords(reached: machine.reached)
             }
-            switch held {
+            switch machine.held {
             case .kept(let projects):
                 ForEach(projects, id: \.id) { project in
-                    NavigationLink(value: ProjectSeat(machine: machine, project: project.id)) {
+                    NavigationLink(value: ProjectSeat(machine: machine.at, project: project.id)) {
                         VStack(alignment: .leading) {
                             Text(project.name)
                             Text(project.missing ? "missing" : project.dir)
@@ -69,10 +50,16 @@ private struct MachineSection: View {
             case .unkept(let why):
                 Text(why).foregroundStyle(.secondary)
             case .untold:
-                Text("No projects told").foregroundStyle(.secondary)
+                if machine.reached.isReached {
+                    Text("No projects told").foregroundStyle(.secondary)
+                }
             }
         } header: {
-            Label(name, systemImage: "desktopcomputer")
+            Label(machine.name, systemImage: "desktopcomputer")
+        } footer: {
+            if machine.at.on != nil {
+                Text("Through \(machine.at.via)")
+            }
         }
     }
 }

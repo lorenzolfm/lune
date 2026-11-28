@@ -2,6 +2,7 @@ uniffi::setup_scaffolding!();
 
 mod api;
 mod core;
+mod gather;
 mod model;
 mod terminal;
 mod unanswered;
@@ -9,9 +10,10 @@ mod verbs;
 pub mod waits;
 
 pub use crate::core::{Asking, Backoff, Conversation, Core, Observer, TACKLE, tailnet_name};
+pub use crate::gather::{Told, Watched, gathered};
 pub use crate::model::{
-    Agent, Far, Flow, FlowBadgeKind, FlowControl, Found, Held, Holds, Model, Placed, Project,
-    Reached, Seen, Status, TerminalKey, Unopened, View, Why, Worktree,
+    Agent, At, Flow, FlowAlert, FlowBadgeKind, FlowControl, Found, Held, Holds, Machine, Model,
+    Placed, Project, Reached, Seen, Status, TerminalKey, Unopened, View, Why, Worktree,
 };
 pub use crate::terminal::{
     Appearance, Cursor, CursorShape, Framed, Grid, KeyName, Rgb, Row, Run, SAID_HELD, SIDE_MAX,

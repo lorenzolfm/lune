@@ -17,6 +17,8 @@ struct AgentView: View {
         List {
             if let agent {
                 Section {
+                    Label(agent.machine, systemImage: "desktopcomputer")
+                        .foregroundStyle(.secondary)
                     if let place = agent.place {
                         Text(place).foregroundStyle(.secondary)
                     }
@@ -71,11 +73,11 @@ struct AgentView: View {
                 Label("Terminal", systemImage: "terminal")
             }
             if let agent, let placed = agent.placed,
-                let worktree = luned.worktree(placed.worktree, on: agent.on)
+                let worktree = luned.worktree(placed.worktree, at: agent.at)
             {
                 Button("Ask here", systemImage: "bubble.left") {
                     asking = AskPlace(
-                        machine: agent.on, cwd: worktree.folder, title: worktree.name)
+                        machine: agent.at, cwd: worktree.folder, title: worktree.name)
                 }
             }
         }

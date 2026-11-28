@@ -4,21 +4,15 @@ import SwiftUI
 struct InboxView: View {
     @Environment(Luned.self) private var luned
     @State private var naming = false
+    @State private var only: String?
 
     var body: some View {
         NavigationStack {
             Group {
-                switch luned.reach {
-                case .unnamed:
+                if let model = luned.model {
+                    InboxList(model: model, only: shown(in: model))
+                } else {
                     MachineView()
-                case .refused(_, let why), .watching(_, _, .lost(let why)):
-                    ContentUnavailableView(
-                        "luned is out of reach", systemImage: "wifi.exclamationmark",
-                        description: Text(why))
-                case .watching(let host, _, .nothing):
-                    ProgressView("Reaching \(host)")
-                case .watching(_, _, .model(let model, let lost)):
-                    InboxList(model: model, lost: lost)
                 }
             }
             .navigationTitle("Inbox")
@@ -26,87 +20,67 @@ struct InboxView: View {
             .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
             .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
             .toolbar {
-                if luned.reach.host != nil {
-                    Button("Machine", systemImage: "desktopcomputer") { naming = true }
+                if let model = luned.model {
+                    if model.machines.count > 1 {
+                        Menu {
+                            Picker("Machine", selection: $only) {
+                                Text("Every machine").tag(String?.none)
+                                ForEach(model.machines, id: \.at) { machine in
+                                    Text(machine.name).tag(String?.some(machine.name))
+                                }
+                            }
+                        } label: {
+                            Label(
+                                "Machine shown",
+                                systemImage: shown(in: model) == nil
+                                    ? "line.3.horizontal.decrease.circle"
+                                    : "line.3.horizontal.decrease.circle.fill")
+                        }
+                    }
+                    Button("Machines", systemImage: "desktopcomputer") { naming = true }
                 }
             }
             .sheet(isPresented: $naming) {
-                NavigationStack { MachineView() }
-            }
-        }
-    }
-}
-
-private struct FlowAlert: Hashable {
-    let seat: ProjectSeat
-    let worktreeId: UInt64
-    let projectName: String
-    let worktreeName: String
-    let flow: Flow
-}
-
-private func flowAlerts(in model: Model) -> [FlowAlert] {
-    var alerts: [FlowAlert] = []
-    func collect(machine: String?, held: Held) {
-        guard case .kept(let projects) = held else { return }
-        for project in projects {
-            let seat = ProjectSeat(machine: machine, project: project.id)
-            for worktree in project.holds.worktrees {
-                if let flow = worktree.flow, flow.needsAttention {
-                    alerts.append(
-                        FlowAlert(
-                            seat: seat, worktreeId: worktree.id, projectName: project.name,
-                            worktreeName: worktree.name, flow: flow))
+                NavigationStack {
+                    MachineView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { naming = false }
+                            }
+                        }
                 }
             }
         }
     }
-    collect(machine: nil, held: model.here)
-    for far in model.far {
-        collect(machine: far.on, held: far.held)
+
+    private func shown(in model: Model) -> String? {
+        model.machines.contains { $0.name == only } ? only : nil
     }
-    return alerts
 }
 
 private struct InboxList: View {
     let model: Model
-    let lost: String?
+    let only: String?
 
     var body: some View {
-        let flows = flowAlerts(in: model)
-        let waiting = model.inbox.filter(\.waits)
-        let others = model.inbox.filter { !$0.waits }
+        let away = model.machines.filter { !$0.reached.isReached && shows($0.name) }
+        let flows = model.flows.filter { shows($0.machine) }
+        let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
+        let others = model.inbox.filter { !$0.waits && shows($0.machine) }
         List {
-            if let lost {
+            if !away.isEmpty {
                 Section {
-                    Label(lost, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red)
+                    ForEach(away, id: \.at) { machine in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label(machine.name, systemImage: "wifi.exclamationmark")
+                            ReachWords(reached: machine.reached).font(.subheadline)
+                        }
+                    }
                 }
             }
             if !flows.isEmpty {
                 Section("Flows") {
-                    ForEach(flows, id: \.self) { alert in
-                        NavigationLink(value: alert.seat) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack {
-                                    Text("\(alert.projectName) › \(alert.worktreeName)")
-                                        .font(.headline)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(alert.flow.badge)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(
-                                            alert.flow.badgeKind == .paused ? .red : .orange)
-                                }
-                                if let detail = alert.flow.detail {
-                                    Text(detail)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                            }
-                        }
-                    }
+                    ForEach(flows, id: \.self) { FlowRow(alert: $0) }
                 }
             }
             Section("Waiting") {
@@ -118,6 +92,58 @@ private struct InboxList: View {
             if !others.isEmpty {
                 Section("The rest") {
                     ForEach(others, id: \.self) { AgentRow(agent: $0) }
+                }
+            }
+        }
+    }
+
+    private func shows(_ machine: String) -> Bool {
+        only == nil || only == machine
+    }
+}
+
+private struct OnMachine<Place: View>: View {
+    let machine: String
+    @ViewBuilder let place: Place
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                MachineChip(name: machine)
+                place
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                MachineChip(name: machine)
+                place
+            }
+        }
+    }
+}
+
+private struct FlowRow: View {
+    let alert: FlowAlert
+
+    var body: some View {
+        NavigationLink(value: ProjectSeat(machine: alert.at, project: alert.project)) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(alert.worktreeName).font(.headline).lineLimit(1)
+                    Spacer()
+                    Text(alert.flow.badge)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(alert.flow.badgeKind == .paused ? .red : .orange)
+                }
+                OnMachine(machine: alert.machine) {
+                    Text(alert.projectName)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if let detail = alert.flow.detail {
+                    Text(detail)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
             }
         }
@@ -147,8 +173,10 @@ private struct AgentRow: View {
                         .monospacedDigit()
                 }
             }
-            if let place = agent.place {
-                Text(place).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            OnMachine(machine: agent.machine) {
+                if let place = agent.place {
+                    Text(place).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
             Text(agent.status.words)
                 .font(.subheadline)

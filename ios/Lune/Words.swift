@@ -6,12 +6,13 @@ extension Agent {
     }
 
     var place: String? {
-        let placed = placed.map { "\($0.projectName) › \($0.worktreeName)" }
-        switch (on, placed) {
-        case (let machine?, let placed?): return "\(machine) · \(placed)"
-        case (let machine?, nil): return machine
-        case (nil, let placed): return placed
-        }
+        placed.map { "\($0.projectName) › \($0.worktreeName)" }
+    }
+}
+
+extension Reached {
+    var isReached: Bool {
+        if case .reached = self { true } else { false }
     }
 }
 
@@ -120,13 +121,6 @@ extension Landed {
 }
 
 extension Flow {
-    var needsAttention: Bool {
-        switch badgeKind {
-        case .paused, .waitingInteractive, .confirmMerge: true
-        case .running, .merged, .readyToMerge: false
-        }
-    }
-
     var canStartNew: Bool {
         switch badgeKind {
         case .merged, .readyToMerge: true

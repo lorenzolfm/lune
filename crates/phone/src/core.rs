@@ -167,6 +167,7 @@ impl Rpc {
 
 #[derive(uniffi::Object)]
 pub struct Core {
+    host: String,
     rpc: Rpc,
     handle: Handle,
     backoff: Backoff,
@@ -381,6 +382,7 @@ async fn watch_legacy_at(
 
 impl Core {
     fn of(
+        host: String,
         runtime: Runtime,
         patience: NonZeroDuration,
         backoff: Backoff,
@@ -394,6 +396,7 @@ impl Core {
         let daemon = DaemonClient::new(channel)
             .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
         Arc::new(Core {
+            host,
             rpc: Rpc::new(daemon, patience),
             handle,
             backoff,
@@ -412,6 +415,7 @@ impl Core {
     }
 
     pub fn over_socket(
+        host: &str,
         socket: PathBuf,
         patience: NonZeroDuration,
         backoff: Backoff,
@@ -424,7 +428,8 @@ impl Core {
                 },
             ))
         };
-        Ok(Core::of(Core::runtime()?, patience, backoff, connect))
+        let host = host.to_owned();
+        Ok(Core::of(host, Core::runtime()?, patience, backoff, connect))
     }
 
     async fn on_runtime<T: Send + 'static>(
@@ -463,6 +468,7 @@ impl Core {
     pub fn new(host: &str) -> Result<Arc<Core>, Unanswered> {
         let endpoint = tailnet(host)?;
         Ok(Core::of(
+            tailnet_name(host)?,
             Core::runtime()?,
             positive::ANSWER_WAIT,
             waits::again,
@@ -476,7 +482,8 @@ impl Core {
             watched.abort();
         }
         let (daemon, patience, woken) = self.rpc.for_watch();
-        let watched = watched(daemon, patience, observer, woken, self.backoff);
+        let host = self.host.clone();
+        let watched = watched(host, daemon, patience, observer, woken, self.backoff);
         *watching = Some(self.handle.spawn(watched));
     }
 
@@ -1064,6 +1071,7 @@ async fn poll_watch(
 }
 
 async fn watched(
+    luned: String,
     mut daemon: Daemon,
     patience: NonZeroDuration,
     observer: Arc<dyn Observer>,
@@ -1080,7 +1088,8 @@ async fn watched(
         }
         let why = match poll_watch(&mut daemon, deadline, patience, poll).await {
             Ok(PollOutcome::Host { host, mode }) => {
-                let (next, model) = watch.heard(host.version(), mode, Model::of(host.host()));
+                let (next, model) =
+                    watch.heard(host.version(), mode, Model::of(&luned, host.host()));
                 watch = next;
                 if let Some(model) = model {
                     observer.changed(model);
@@ -1420,11 +1429,7 @@ mod tests {
     #[test]
     fn a_woken_watch_starts_its_backoff_over_without_repeating_the_same_loss() {
         let version = |seq| HostVersion::new(NonZeroU32::new(1).unwrap(), seq);
-        let model = Model {
-            here: crate::model::Held::Untold,
-            far: Vec::new(),
-            inbox: Vec::new(),
-        };
+        let model = Model::of("nixos", &api::Host::default());
         let watch = Watch::Fresh;
         assert_eq!(watch.poll(), Poll::Immediate);
         let (watch, shown) = watch.heard(version(1), WatchMode::Changes, model.clone());
