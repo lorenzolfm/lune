@@ -1391,15 +1391,48 @@ fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
     if said(git.named([&head]).run(ANSWER)).is_some() {
         return Ok(());
     }
+    let default = default_branch(dir, remote)?;
+    let tracked = format!("+refs/heads/{default}:refs/remotes/{remote}/{default}");
+    let made = format!("refs/heads/{default}:{head}");
     let pushed = across(dir, "ls-remote", &[ORIGIN, &head])?;
     let pushed = String::from_utf8_lossy(&pushed);
-    if pushed
+    let fetched = if pushed
         .lines()
         .any(|line| line.split('\t').nth(1) == Some(head.as_str()))
     {
-        return Ok(());
-    }
-    across(dir, "fetch", &[remote, &format!("HEAD:{head}")]).map(drop)
+        vec![remote, tracked.as_str()]
+    } else {
+        vec![remote, tracked.as_str(), made.as_str()]
+    };
+    across(dir, "fetch", &fetched)?;
+    let mut git = Git::at(dir, "remote");
+    git.arg("set-head");
+    let ran = git
+        .named([remote, default.as_str()])
+        .run(ANSWER)
+        .map_err(|error| format!("git remote set-head could not be run: {error}"))?;
+    ran.answer()
+        .map(drop)
+        .map_err(|why| format!("git remote set-head: {why}"))
+}
+
+fn default_branch(dir: &str, remote: &str) -> Result<String, String> {
+    let mut git = Git::at(dir, "ls-remote");
+    git.arg("--symref");
+    let ran = git
+        .named([remote, "HEAD"])
+        .run_alone(MAKING)
+        .map_err(|error| format!("git ls-remote could not be run: {error}"))?;
+    let said = ran
+        .answer()
+        .map_err(|why| format!("git ls-remote: {why}"))?;
+    String::from_utf8_lossy(&said)
+        .lines()
+        .find_map(|line| {
+            let (name, of) = line.strip_prefix("ref: refs/heads/")?.split_once('\t')?;
+            (of == "HEAD" && !name.is_empty()).then(|| name.to_owned())
+        })
+        .ok_or_else(|| format!("{remote} says its HEAD is on no branch"))
 }
 
 fn across(dir: &str, command: &'static str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -2179,11 +2212,14 @@ mod tests {
         assert_eq!(base(&clone, "cashubtc", "issue-2736"), Ok(()));
         assert_eq!(made(), now);
         assert_eq!(git(&clone, &["config", "branch.issue-2736.remote"]), None);
+        let tracked = || git(&clone, &["rev-parse", "refs/remotes/cashubtc/HEAD"]);
+        assert_eq!(tracked(), now);
         empty(&cdk, "three");
         assert_eq!(base(&clone, "cashubtc", "issue-2736"), Ok(()));
         assert_eq!(made(), now);
         assert!(git(&fork, &["branch", "issue-7", "main"]).is_some());
         assert_eq!(base(&clone, "cashubtc", "issue-7"), Ok(()));
+        assert_eq!(tracked(), git(&cdk, &["rev-parse", "HEAD"]));
         assert_eq!(
             git(
                 &clone,
@@ -2191,6 +2227,34 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_branch_made_after_the_remote_moved_counts_no_lines_changed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = |name: &str| scratch.path().join(name).to_str().unwrap().to_owned();
+        let (up, clone, tree) = (path("up"), path("clone"), path("tree"));
+        assert!(git(scratch.path(), &["init", "-q", "-b", "main", &up]).is_some());
+        std::fs::write(Path::new(&up).join("f"), "a\n").unwrap();
+        assert!(git(&up, &["add", "f"]).is_some());
+        assert!(git(&up, &["commit", "-q", "-m", "one"]).is_some());
+        assert!(git(scratch.path(), &["clone", "-q", &up, &clone]).is_some());
+        std::fs::write(Path::new(&up).join("f"), "a\nb\nc\n").unwrap();
+        assert!(git(&up, &["commit", "-q", "-am", "two"]).is_some());
+        assert_eq!(base(&clone, ORIGIN, "issue-1"), Ok(()));
+        assert_eq!(
+            git(&clone, &["rev-parse", "refs/heads/issue-1"]),
+            git(&up, &["rev-parse", "HEAD"])
+        );
+        assert!(git(&clone, &["worktree", "add", "-q", &tree, "issue-1"]).is_some());
+        assert_eq!(git::changed(&tree, "issue-1"), Ok(None));
+        assert!(git(&up, &["branch", "-m", "main", "trunk"]).is_some());
+        std::fs::write(Path::new(&up).join("f"), "a\n").unwrap();
+        assert!(git(&up, &["commit", "-q", "-am", "three"]).is_some());
+        assert_eq!(base(&clone, ORIGIN, "issue-2"), Ok(()));
+        let renamed = path("renamed");
+        assert!(git(&clone, &["worktree", "add", "-q", &renamed, "issue-2"]).is_some());
+        assert_eq!(git::changed(&renamed, "issue-2"), Ok(None));
     }
 
     #[test]
