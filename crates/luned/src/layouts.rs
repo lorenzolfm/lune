@@ -162,8 +162,10 @@ pub enum Command {
         worktree: WorktreeId,
         name: String,
         opens: Opens,
+        replaces: Option<ViewId>,
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
+    CloseFlowView(ViewId),
     FocusView {
         view: ViewId,
         answer: oneshot::Sender<Result<(), String>>,
@@ -1011,9 +1013,23 @@ impl Layouts {
                 worktree,
                 name,
                 opens,
+                replaces,
                 answer,
             } => {
-                let _ = answer.send(self.open_named_terminal(worktree, &name, &opens));
+                let opened = self.open_named_terminal(worktree, &name, &opens, replaces);
+                if let Some(view) = replaces
+                    && let Err(why) = self.close_flow_view(view)
+                {
+                    self.troubles
+                        .say(format!("flow view {view} did not close: {why}"));
+                }
+                let _ = answer.send(opened);
+            }
+            Command::CloseFlowView(view) => {
+                if let Err(why) = self.close_flow_view(view) {
+                    self.troubles
+                        .say(format!("flow view {view} did not close: {why}"));
+                }
             }
             Command::FocusView { view, answer } => {
                 let _ = answer.send(self.socket_focus_pane(view));
@@ -2008,11 +2024,27 @@ impl Layouts {
         project.folder(found.id()).ok_or(Unrooted::Unknown)
     }
 
+    fn close_flow_view(&mut self, view: ViewId) -> Result<(), String> {
+        let projects = self.kept()?;
+        if projects.holding_view(view).is_none() {
+            return Ok(());
+        }
+        self.close_as(view, Recall::Forgotten)
+            .map_err(Failed::said)?;
+        let projects = self.kept()?;
+        assert!(
+            projects.holding_view(view).is_none(),
+            "flow view {view} left its layout"
+        );
+        Ok(())
+    }
+
     fn open_named_terminal(
         &mut self,
         worktree: WorktreeId,
         name: &str,
         opens: &Opens,
+        replaces: Option<ViewId>,
     ) -> Result<ViewId, String> {
         let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
         let projects = self.kept()?;
@@ -2024,7 +2056,9 @@ impl Layouts {
             .values()
             .filter(|it| it.showing_worktree(worktree));
         let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
-        let focus = found.layout().last_focus();
+        let focus = replaces
+            .filter(|view| found.layout().holds(*view))
+            .or_else(|| found.layout().last_focus());
         let preferred = if focus.is_some() {
             Beside::Focused
         } else {
@@ -3225,11 +3259,15 @@ impl Layouts {
     }
 
     fn close(&mut self, view: ViewId) -> Result<(), Failed> {
+        self.close_as(view, Recall::Kept)
+    }
+
+    fn close_as(&mut self, view: ViewId, recall: Recall) -> Result<(), Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (_, held) = projects.holding_view(view).ok_or_else(unheld)?;
         let View::Terminal(terminal) = held else {
-            return self.closed_with(view, CloseSource::Live);
+            return self.closed_as(view, CloseSource::Live, recall);
         };
         let terminal_id = terminal.id();
         let was_known = self.known.contains_key(&terminal_id);
@@ -3253,13 +3291,22 @@ impl Layouts {
                 .closed(key)
                 .map_err(|failure| Failed::Unclosed(failure.to_string()))?;
             return self
-                .closed_with(view, source)
+                .closed_as(view, source, recall)
                 .map_err(half_closed(format!("terminal {view}")));
         }
-        self.closed_with(view, source)
+        self.closed_as(view, source, recall)
     }
 
     fn closed_with(&mut self, view: ViewId, source: CloseSource<'_>) -> Result<(), Failed> {
+        self.closed_as(view, source, Recall::Kept)
+    }
+
+    fn closed_as(
+        &mut self,
+        view: ViewId,
+        source: CloseSource<'_>,
+        recall: Recall,
+    ) -> Result<(), Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (held_in, held_view) = projects.holding_view(view).ok_or_else(unheld)?;
@@ -3272,11 +3319,17 @@ impl Layouts {
             .expect("a layout that holds a view is laid");
         let heir = tree.heir(view);
         let terminal = held_view.terminal().map(Terminal::id);
-        let snapshot = self.snapshot_closed(project, held_in, held_view, source);
+        let history_count = self.closed_views.len();
+        let snapshot = match recall {
+            Recall::Kept => Some(self.snapshot_closed(project, held_in, held_view, source)),
+            Recall::Forgotten => None,
+        };
         if let Some(why) = self.store.followed(Change::Close { view })? {
             self.unwritten(&why);
         }
-        self.push_closed(snapshot);
+        if let Some(snapshot) = snapshot {
+            self.push_closed(snapshot);
+        }
         if let Some(terminal) = terminal {
             self.known.remove(&terminal);
             self.resume_synth.remove(terminal);
@@ -3314,6 +3367,13 @@ impl Layouts {
             matches!(client.place, ClientPlace::Showing { focus, .. } if focus == Some(view))
         });
         assert!(!focused, "no client focuses view {view}, which closed");
+        if recall == Recall::Forgotten {
+            assert_eq!(
+                self.closed_views.len(),
+                history_count,
+                "a forgotten close leaves the undo-close history alone"
+            );
+        }
         Ok(())
     }
 
@@ -4947,6 +5007,12 @@ fn stage_view_name(raw: &str) -> Option<Name> {
         .take(NAME_CHARS_MAX)
         .collect();
     Name::parse(cleaned.trim()).ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recall {
+    Kept,
+    Forgotten,
 }
 
 #[derive(Clone, Copy)]

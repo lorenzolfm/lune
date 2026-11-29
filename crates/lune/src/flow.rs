@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::ValueEnum;
-use lune_domain::agent::FlowHarness;
+use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows;
 use lune_domain::projects::WorktreeId;
 use luned::api::{
@@ -341,8 +341,41 @@ fn print_summary_detail(flow: &FlowSummary) {
         .filter_map(|raw| api::FlowControl::try_from(*raw).ok())
         .filter_map(control_name)
         .collect();
+    print_past_steps(flow);
+    if flow.pause_reason.is_some()
+        && let Some(first) = controls.first()
+    {
+        println!("next: lune flow {first}");
+    }
     if !controls.is_empty() {
         println!("controls: {}", controls.join(", "));
+    }
+}
+
+fn print_past_steps(flow: &FlowSummary) {
+    if flow.past_steps.is_empty() {
+        return;
+    }
+    let past_steps = match flows::PastStep::list_of_api(&flow.past_steps) {
+        Ok(past_steps) => past_steps,
+        Err(why) => {
+            println!("past steps: {why}");
+            return;
+        }
+    };
+    let harness = Harness::said(Some(flow.harness));
+    println!("past steps, resumed from the worktree's folder:");
+    for step in &past_steps {
+        match &harness {
+            Ok(harness) => println!(
+                "  {}: {} {} {}",
+                step.name,
+                harness.program(),
+                harness.resumes(),
+                step.session_id.as_str()
+            ),
+            Err(_) => println!("  {}: session {}", step.name, step.session_id.as_str()),
+        }
     }
 }
 

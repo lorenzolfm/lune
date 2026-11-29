@@ -1186,6 +1186,7 @@ mod tests {
                 api::FlowControl::Pause.into(),
                 api::FlowControl::Abort.into(),
             ],
+            past_steps: Vec::new(),
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step_number, 2);

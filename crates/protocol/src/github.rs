@@ -6,6 +6,24 @@ use crate::v1;
 
 pub const PULL_REQUESTS_MAX: usize = 2048;
 
+const HOST_BYTES_MAX: usize = 253;
+
+const OWNER_BYTES_MAX: usize = 39;
+
+const REPOSITORY_BYTES_MAX: usize = 100;
+
+const PULL: &str = "/pull/";
+
+pub const PULL_PAGE_BYTES_MAX: usize = HTTPS.len()
+    + HOST_BYTES_MAX
+    + 1
+    + OWNER_BYTES_MAX
+    + 1
+    + REPOSITORY_BYTES_MAX
+    + PULL.len()
+    + u32::MAX.ilog10() as usize
+    + 1;
+
 const _: () = assert!(PULL_REQUESTS_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +76,11 @@ const HTTPS: &str = "https://";
 
 impl PullPage {
     pub fn parse(url: &str) -> Result<PullPage, String> {
+        if url.len() > PULL_PAGE_BYTES_MAX {
+            return Err(format!(
+                "a pull request's page is longer than {PULL_PAGE_BYTES_MAX} bytes"
+            ));
+        }
         let path = url
             .strip_prefix(HTTPS)
             .ok_or_else(|| format!("{url} is no https page"))?;
@@ -92,7 +115,7 @@ impl PullPage {
     #[must_use]
     pub fn repository(&self) -> &str {
         let path = &self.url[HTTPS.len()..];
-        path.rsplit_once("/pull/")
+        path.rsplit_once(PULL)
             .expect("a pull request's page holds /pull/")
             .0
     }
@@ -372,8 +395,8 @@ impl<'a> ParsedPullRequests<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Checks, Mergeability, PULL_REQUESTS_MAX, ParsedPullRequests, PullPage, PullRequest, State,
-        Verdict, v1,
+        Checks, Mergeability, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedPullRequests, PullPage,
+        PullRequest, State, Verdict, v1,
     };
 
     #[test]
@@ -619,6 +642,14 @@ mod tests {
         ] {
             assert!(PullPage::parse(url).is_err(), "{url}");
         }
+        let host = "h".repeat(253);
+        let owner = "o".repeat(39);
+        let repository = "r".repeat(100);
+        let longest = format!("https://{host}/{owner}/{repository}/pull/{}", u32::MAX);
+        assert_eq!(longest.len(), PULL_PAGE_BYTES_MAX);
+        assert!(PullPage::parse(&longest).is_ok());
+        let longer = format!("https://{host}/{owner}/{repository}x/pull/{}", u32::MAX);
+        assert!(PullPage::parse(&longer).is_err(), "a page past its bound");
     }
 
     #[test]

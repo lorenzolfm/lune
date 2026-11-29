@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use lune_protocol::github::PullPage;
+use lune_protocol::github::{PULL_PAGE_BYTES_MAX, PullPage};
 use lune_protocol::moonlight::{self, Rgb};
 use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,16 @@ pub const SESSION_ID_BYTES_MAX: usize = 512;
 
 pub const BADGE_BYTES_MAX: usize = NAME_BYTES_MAX + 32;
 
+pub const PAST_STEPS_MAX: usize = 16;
+
+pub const PAUSE_LABEL_BYTES_MAX: usize = 24;
+
+const ADVICE_BYTES_MAX: usize = 64;
+
+const ADVICE_LEAD: &str = "; ";
+
+const PAGE_LEAD: &str = " · ";
+
 const _: () = assert!(STAGES_MAX >= 5);
 const _: () = assert!(FLOWS_MAX > 0);
 const _: () = assert!(REBASE_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
@@ -63,6 +73,21 @@ const _: () = assert!(REASON_BYTES_MAX > 0);
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 const _: () = assert!(BADGE_BYTES_MAX > NAME_BYTES_MAX);
 const _: () = assert!(REASON_BYTES_MAX > ELLIPSIS.len());
+const _: () = assert!(PAST_STEPS_MAX >= STAGES_MAX);
+const _: () = assert!(PAUSE_LABEL_BYTES_MAX <= BADGE_BYTES_MAX);
+const _: () = assert!(
+    ADVICE_LEAD.len() + ADVICE_BYTES_MAX + PAGE_LEAD.len() + PULL_PAGE_BYTES_MAX + ELLIPSIS.len()
+        < REASON_BYTES_MAX
+);
+const _: () = {
+    let mut index = 0;
+    while index < PauseReason::ALL.len() {
+        let reason = PauseReason::ALL[index];
+        assert!(reason.label().len() <= PAUSE_LABEL_BYTES_MAX);
+        assert!(reason.remedy().1.len() <= ADVICE_BYTES_MAX);
+        index += 1;
+    }
+};
 
 const ELLIPSIS: &str = "…";
 
@@ -674,6 +699,7 @@ pub enum FlowEvent {
     },
     AbandonedViewOpened {
         view: ViewId,
+        view_name: String,
     },
     ViewOpenFailed {
         why: String,
@@ -721,6 +747,7 @@ pub enum FlowEffect {
         view_name: String,
         harness: FlowHarness,
         stage: AgentStage,
+        replaces: Option<ViewId>,
     },
     OpenUnattendedStage {
         worktree: WorktreeId,
@@ -728,6 +755,7 @@ pub enum FlowEffect {
         harness: FlowHarness,
         stage: AgentStage,
         timeout_secs: u64,
+        replaces: Option<ViewId>,
     },
     OpenUnattendedHelper {
         worktree: WorktreeId,
@@ -735,13 +763,18 @@ pub enum FlowEffect {
         harness: FlowHarness,
         prompt: String,
         timeout_secs: u64,
+        replaces: Option<ViewId>,
+    },
+    CloseStepView {
+        worktree: WorktreeId,
+        view: ViewId,
     },
     OpenTakeOver {
         worktree: WorktreeId,
         view_name: String,
         harness: FlowHarness,
         session_id: Option<SessionId>,
-        fallback_view: Option<ViewId>,
+        focus: Option<ViewId>,
         stopped_view: Option<ViewId>,
     },
     CheckStagePostConditions {
@@ -812,9 +845,9 @@ impl ActiveStep {
         PauseState {
             reason,
             detail,
-            resume_session: self.session_id,
-            view: self.view,
+            step: Some(self),
             resumes,
+            taken_over: false,
         }
     }
 }
@@ -907,25 +940,74 @@ impl PauseReason {
     pub const fn label(self) -> &'static str {
         match self {
             PauseReason::UserPaused => "paused",
-            PauseReason::DaemonRestarted => "paused after daemon restart",
+            PauseReason::DaemonRestarted => "luned restarted",
             PauseReason::StepFailed => "step failed",
-            PauseReason::DirtyTree => "dirty working tree",
-            PauseReason::NoPullRequest => "no open pull request",
+            PauseReason::DirtyTree => "uncommitted changes",
+            PauseReason::NoPullRequest => "no pull request",
             PauseReason::PullRequestClosed => "pull request closed",
-            PauseReason::PullRequestDraft => "pull request is draft",
+            PauseReason::PullRequestDraft => "pull request is a draft",
             PauseReason::PullRequestBlocked => "pull request blocked",
-            PauseReason::PullRequestUnstable => "pull request checks unstable",
-            PauseReason::PullRequestHeadMismatch => "pull request head differs from local",
-            PauseReason::PullRequestStateUnknown => "pull request state unknown",
+            PauseReason::PullRequestUnstable => "pull request unstable",
+            PauseReason::PullRequestHeadMismatch => "remote head differs",
+            PauseReason::PullRequestStateUnknown => "GitHub state unknown",
             PauseReason::ChecksTimedOut => "checks still pending",
             PauseReason::RebaseFailed => "rebase failed",
             PauseReason::RebasePostConditionFailed => "rebase incomplete",
-            PauseReason::RebaseAttemptsExhausted => "rebase retry limit reached",
-            PauseReason::ChecksFetchFailed => "failed to fetch checks",
-            PauseReason::ChecksUnchangedHead => "checks fix made no commit",
-            PauseReason::FixChecksAttemptsExhausted => "CI fix retry limit reached",
+            PauseReason::RebaseAttemptsExhausted => "rebase limit reached",
+            PauseReason::ChecksFetchFailed => "checks unreadable",
+            PauseReason::ChecksUnchangedHead => "CI fix made no commit",
+            PauseReason::FixChecksAttemptsExhausted => "CI fix limit reached",
             PauseReason::PushFailed => "push failed",
             PauseReason::MergeFailed => "merge failed",
+        }
+    }
+
+    #[must_use]
+    pub const fn remedy(self) -> (Remedy, &'static str) {
+        match self {
+            PauseReason::UserPaused => (Remedy::Resume, "resume when ready"),
+            PauseReason::DaemonRestarted => (Remedy::Resume, "resume to pick it up again"),
+            PauseReason::StepFailed => (
+                Remedy::RetryStep,
+                "retry the step, or take over to see what went wrong",
+            ),
+            PauseReason::DirtyTree => (
+                Remedy::TakeOver,
+                "take over to commit or drop them, then resume",
+            ),
+            PauseReason::NoPullRequest => (
+                Remedy::TakeOver,
+                "take over, since the agent may have asked a question",
+            ),
+            PauseReason::PullRequestClosed => (Remedy::Resume, "reopen it, then resume"),
+            PauseReason::PullRequestDraft => {
+                (Remedy::Resume, "mark it ready for review, then resume")
+            }
+            PauseReason::PullRequestBlocked => (Remedy::Resume, "resume once it can merge"),
+            PauseReason::PullRequestUnstable => (Remedy::Resume, "resume once GitHub settles"),
+            PauseReason::PullRequestHeadMismatch | PauseReason::PullRequestStateUnknown => {
+                (Remedy::Resume, "resume to ask GitHub again")
+            }
+            PauseReason::ChecksTimedOut => (Remedy::Resume, "resume to keep waiting"),
+            PauseReason::RebaseFailed => {
+                (Remedy::TakeOver, "take over to rebase by hand, then resume")
+            }
+            PauseReason::RebasePostConditionFailed => (
+                Remedy::TakeOver,
+                "take over to finish the rebase, then resume",
+            ),
+            PauseReason::RebaseAttemptsExhausted => {
+                (Remedy::Resume, "resume to allow more attempts")
+            }
+            PauseReason::ChecksFetchFailed => (Remedy::Resume, "resume to fetch them again"),
+            PauseReason::ChecksUnchangedHead => {
+                (Remedy::TakeOver, "take over to see why, or retry")
+            }
+            PauseReason::FixChecksAttemptsExhausted => {
+                (Remedy::TakeOver, "take over to fix them, then resume")
+            }
+            PauseReason::PushFailed => (Remedy::Resume, "resume to push again"),
+            PauseReason::MergeFailed => (Remedy::Resume, "resume to try the merge again"),
         }
     }
 
@@ -969,6 +1051,24 @@ impl PauseReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remedy {
+    Resume,
+    RetryStep,
+    TakeOver,
+}
+
+impl Remedy {
+    #[must_use]
+    pub const fn control(self) -> FlowControl {
+        match self {
+            Remedy::Resume => FlowControl::Resume,
+            Remedy::RetryStep => FlowControl::RetryStep,
+            Remedy::TakeOver => FlowControl::TakeOver,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Resumes {
     Restart,
@@ -980,13 +1080,13 @@ pub enum Resumes {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "PauseStateOnDisk", into = "PauseStateOnDisk")]
 pub struct PauseState {
     pub reason: PauseReason,
     pub detail: String,
-    pub resume_session: Option<SessionId>,
-    #[serde(with = "opt_view_id")]
-    pub view: Option<ViewId>,
+    pub step: Option<ActiveStep>,
     pub resumes: Resumes,
+    pub taken_over: bool,
 }
 
 impl PauseState {
@@ -994,9 +1094,72 @@ impl PauseState {
         PauseState {
             reason,
             detail,
-            resume_session: None,
-            view: None,
+            step: None,
             resumes,
+            taken_over: false,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PauseStateOnDisk {
+    reason: PauseReason,
+    detail: String,
+    resume_session: Option<SessionId>,
+    #[serde(with = "opt_view_id")]
+    view: Option<ViewId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view_name: Option<String>,
+    resumes: Resumes,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    taken_over: bool,
+}
+
+impl From<PauseStateOnDisk> for PauseState {
+    fn from(said: PauseStateOnDisk) -> PauseState {
+        let from_a_step = said.view.is_some()
+            || said.resume_session.is_some()
+            || matches!(
+                said.resumes,
+                Resumes::CheckStage | Resumes::WaitInteractive | Resumes::ResolveRebase { .. }
+            );
+        let step = match said.view_name {
+            Some(view_name) => Some(ActiveStep {
+                view: said.view,
+                view_name,
+                session_id: said.resume_session,
+            }),
+            None if from_a_step => Some(ActiveStep {
+                view: said.view,
+                view_name: String::new(),
+                session_id: said.resume_session,
+            }),
+            None => None,
+        };
+        PauseState {
+            reason: said.reason,
+            detail: said.detail,
+            step,
+            resumes: said.resumes,
+            taken_over: said.taken_over,
+        }
+    }
+}
+
+impl From<PauseState> for PauseStateOnDisk {
+    fn from(paused: PauseState) -> PauseStateOnDisk {
+        let (view, view_name, resume_session) = match paused.step {
+            Some(step) => (step.view, Some(step.view_name), step.session_id),
+            None => (None, None, None),
+        };
+        PauseStateOnDisk {
+            reason: paused.reason,
+            detail: paused.detail,
+            resume_session,
+            view,
+            view_name,
+            resumes: paused.resumes,
+            taken_over: paused.taken_over,
         }
     }
 }
@@ -1085,6 +1248,39 @@ impl FlowBadgeKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastStep {
+    pub name: String,
+    pub session_id: SessionId,
+}
+
+impl PastStep {
+    pub fn list_of_api(said: &[api::FlowPastStep]) -> Result<Vec<PastStep>, String> {
+        if said.len() > PAST_STEPS_MAX {
+            return Err(format!(
+                "flow lists {} past steps, more than {PAST_STEPS_MAX}",
+                said.len()
+            ));
+        }
+        said.iter()
+            .map(|step| {
+                validate_label("past step name", &step.name)?;
+                Ok(PastStep {
+                    name: step.name.clone(),
+                    session_id: SessionId::parse(&step.session_id)?,
+                })
+            })
+            .collect()
+    }
+}
+
+struct ShownStep {
+    view: ViewId,
+    name: String,
+    session_id: Option<SessionId>,
+    owned: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowSummary {
     pub worktree: WorktreeId,
@@ -1101,9 +1297,11 @@ pub struct FlowSummary {
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
+    pub past_steps: Vec<PastStep>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "FlowRunOnDisk")]
 pub struct FlowRun {
     #[serde(with = "worktree_id")]
     pub worktree: WorktreeId,
@@ -1120,6 +1318,62 @@ pub struct FlowRun {
     pub merge_race_repolls: u32,
     #[serde(with = "opt_pull_page")]
     pub last_pr_url: Option<PullPage>,
+    #[serde(default)]
+    pub past_steps: Vec<PastStep>,
+}
+
+#[derive(Deserialize)]
+struct FlowRunOnDisk {
+    #[serde(with = "worktree_id")]
+    worktree: WorktreeId,
+    flow_name: String,
+    policy: FlowPolicy,
+    stages: Vec<RunStage>,
+    stage_index: u32,
+    mode: FlowMode,
+    #[serde(with = "harness_serde")]
+    harness: FlowHarness,
+    phase: FlowPhase,
+    rebase_attempts: u32,
+    fix_checks_attempts: u32,
+    merge_race_repolls: u32,
+    #[serde(with = "opt_pull_page")]
+    last_pr_url: Option<PullPage>,
+    #[serde(default)]
+    past_steps: Vec<PastStep>,
+}
+
+impl TryFrom<FlowRunOnDisk> for FlowRun {
+    type Error = String;
+
+    fn try_from(said: FlowRunOnDisk) -> Result<FlowRun, String> {
+        let offset = usize::try_from(said.stage_index)
+            .map_err(|_| format!("flow stage_index {} out of range", said.stage_index))?;
+        if offset >= said.stages.len() {
+            return Err(format!(
+                "flow stage_index {} out of bounds for {} stages",
+                said.stage_index,
+                said.stages.len()
+            ));
+        }
+        let mut run = FlowRun {
+            worktree: said.worktree,
+            flow_name: said.flow_name,
+            policy: said.policy,
+            stages: said.stages,
+            stage_index: said.stage_index,
+            mode: said.mode,
+            harness: said.harness,
+            phase: said.phase,
+            rebase_attempts: said.rebase_attempts,
+            fix_checks_attempts: said.fix_checks_attempts,
+            merge_race_repolls: said.merge_race_repolls,
+            last_pr_url: said.last_pr_url,
+            past_steps: said.past_steps,
+        };
+        run.name_paused_step_saved_unnamed()?;
+        Ok(run)
+    }
 }
 
 struct Entering<'a> {
@@ -1143,6 +1397,7 @@ impl Entering<'_> {
                 view_name: stage.label.clone(),
                 harness: self.harness,
                 stage: agent.clone(),
+                replaces: None,
             },
             FlowMode::Unattended => FlowEffect::OpenUnattendedStage {
                 worktree: self.worktree,
@@ -1150,6 +1405,7 @@ impl Entering<'_> {
                 harness: self.harness,
                 stage: agent.clone(),
                 timeout_secs: self.policy.step_timeout_secs,
+                replaces: None,
             },
         };
         effects.push(effect);
@@ -1207,9 +1463,55 @@ impl FlowRun {
             fix_checks_attempts: 0,
             merge_race_repolls: 0,
             last_pr_url: None,
+            past_steps: Vec::new(),
         };
         run.assert_invariants();
         Ok((run, effects))
+    }
+
+    fn name_paused_step_saved_unnamed(&mut self) -> Result<(), String> {
+        let FlowPhase::Paused(PauseState {
+            step: Some(step),
+            resumes,
+            ..
+        }) = &self.phase
+        else {
+            return Ok(());
+        };
+        if !step.view_name.is_empty() {
+            return Ok(());
+        }
+        let name = if self.landing() {
+            match resumes {
+                Resumes::ResolveRebase { .. } if self.rebase_attempts >= 1 => {
+                    rebase_view_name(self.rebase_attempts)
+                }
+                Resumes::Restart if self.fix_checks_attempts >= 1 => {
+                    fix_checks_view_name(self.fix_checks_attempts)
+                }
+                Resumes::Restart
+                | Resumes::CheckStage
+                | Resumes::WaitInteractive
+                | Resumes::Rebase
+                | Resumes::ResolveRebase { .. }
+                | Resumes::PushRebase { .. } => {
+                    return Err(
+                        "a landing pause saved before steps were named holds a view or session \
+                         that no rebase or CI fix attempt accounts for"
+                            .to_owned(),
+                    );
+                }
+            }
+        } else {
+            self.current_stage().label.clone()
+        };
+        if let FlowPhase::Paused(PauseState {
+            step: Some(step), ..
+        }) = &mut self.phase
+        {
+            step.view_name = name;
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -1237,6 +1539,15 @@ impl FlowRun {
                 self.fix_checks_attempts, self.policy.fix_checks_attempts_max
             ));
         }
+        if self.past_steps.len() > PAST_STEPS_MAX {
+            return Err(format!(
+                "flow keeps {} past steps, more than {PAST_STEPS_MAX}",
+                self.past_steps.len()
+            ));
+        }
+        for step in &self.past_steps {
+            validate_label("past step name", &step.name)?;
+        }
         if self.merge_race_repolls > MERGE_RACE_REPOLL_MAX {
             return Err(format!(
                 "flow merge_race_repolls {} exceeds {MERGE_RACE_REPOLL_MAX}",
@@ -1249,6 +1560,9 @@ impl FlowRun {
     fn validate_phase(&self) -> Result<(), String> {
         let landing = self.landing();
         let interactive = self.mode == FlowMode::Interactive;
+        if let Some(step) = self.held_step() {
+            validate_label("step name", &step.view_name)?;
+        }
         match &self.phase {
             FlowPhase::RunningStage(_) | FlowPhase::CheckingStage(_) if landing => {
                 Err("a stage phase is on the land stage".to_owned())
@@ -1309,12 +1623,20 @@ impl FlowRun {
     }
 
     fn validate_pause(&self, paused: &PauseState, landing: bool) -> Result<(), String> {
+        if paused.taken_over && paused.step.as_ref().and_then(|step| step.view).is_none() {
+            return Err("a pause taken over in its step's view holds no view".to_owned());
+        }
         match &paused.resumes {
             Resumes::CheckStage | Resumes::WaitInteractive if landing => {
                 Err("a stage pause is on the land stage".to_owned())
             }
-            Resumes::WaitInteractive if paused.view.is_none() => {
+            Resumes::WaitInteractive
+                if paused.step.as_ref().and_then(|step| step.view).is_none() =>
+            {
                 Err("an interactive wait pauses with no view to wait in".to_owned())
+            }
+            Resumes::CheckStage | Resumes::ResolveRebase { .. } if paused.step.is_none() => {
+                Err("a pause that resumes a step holds no step".to_owned())
             }
             Resumes::Rebase | Resumes::ResolveRebase { .. } | Resumes::PushRebase { .. }
                 if !landing =>
@@ -1337,6 +1659,7 @@ impl FlowRun {
         assert!(self.rebase_attempts <= self.policy.rebase_attempts_max);
         assert!(self.fix_checks_attempts <= self.policy.fix_checks_attempts_max);
         assert!(self.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
+        assert!(self.past_steps.len() <= PAST_STEPS_MAX);
         let phase = self.validate_phase();
         assert!(phase.is_ok(), "flow phase invariant broken: {phase:?}");
     }
@@ -1371,10 +1694,8 @@ impl FlowRun {
         &self.stages[offset]
     }
 
-    #[must_use]
-    pub fn active_view(&self) -> Option<ViewId> {
+    fn held_step(&self) -> Option<&ActiveStep> {
         match &self.phase {
-            FlowPhase::WaitingInteractive { view, .. } => Some(*view),
             FlowPhase::RunningStage(step)
             | FlowPhase::CheckingStage(step)
             | FlowPhase::Landing(
@@ -1382,28 +1703,29 @@ impl FlowRun {
                 | LandState::CheckingRebase { step, .. }
                 | LandState::FixingChecks { step, .. }
                 | LandState::CheckingFixChecks { step, .. },
-            ) => step.view,
-            FlowPhase::Paused(paused) => paused.view,
-            FlowPhase::Landing(_) | FlowPhase::ConfirmingMerge { .. } | FlowPhase::Done(_) => None,
+            ) => Some(step),
+            FlowPhase::Paused(paused) => paused.step.as_ref(),
+            FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::Landing(_)
+            | FlowPhase::ConfirmingMerge { .. }
+            | FlowPhase::Done(_) => None,
         }
     }
 
     #[must_use]
-    pub fn resume_session(&self) -> Option<&SessionId> {
-        match &self.phase {
-            FlowPhase::RunningStage(step) | FlowPhase::CheckingStage(step) => {
-                step.session_id.as_ref()
-            }
-            FlowPhase::WaitingInteractive { session_id, .. } => session_id.as_ref(),
-            FlowPhase::Landing(
-                LandState::ResolvingRebase { step, .. }
-                | LandState::CheckingRebase { step, .. }
-                | LandState::FixingChecks { step, .. }
-                | LandState::CheckingFixChecks { step, .. },
-            ) => step.session_id.as_ref(),
-            FlowPhase::Paused(paused) => paused.resume_session.as_ref(),
-            FlowPhase::Landing(_) | FlowPhase::ConfirmingMerge { .. } | FlowPhase::Done(_) => None,
+    pub fn active_view(&self) -> Option<ViewId> {
+        if let FlowPhase::WaitingInteractive { view, .. } = &self.phase {
+            return Some(*view);
         }
+        self.held_step().and_then(|step| step.view)
+    }
+
+    #[must_use]
+    pub fn resume_session(&self) -> Option<&SessionId> {
+        if let FlowPhase::WaitingInteractive { session_id, .. } = &self.phase {
+            return session_id.as_ref();
+        }
+        self.held_step().and_then(|step| step.session_id.as_ref())
     }
 
     #[must_use]
@@ -1453,15 +1775,23 @@ impl FlowRun {
                 | LandState::CheckingFixChecks { .. }
                 | LandState::Merging { .. },
             ) => vec![FlowControl::Abort],
-            FlowPhase::Paused(_) => {
-                let mut controls = vec![FlowControl::Resume];
-                if self.mode == FlowMode::Interactive {
-                    controls.push(FlowControl::AutoRest);
+            FlowPhase::Paused(paused) => {
+                let (remedy, _) = paused.reason.remedy();
+                let interactive = self.mode == FlowMode::Interactive;
+                let mut controls = vec![remedy.control()];
+                let rest = [
+                    Some(FlowControl::Resume),
+                    interactive.then_some(FlowControl::AutoRest),
+                    Some(FlowControl::RetryStep),
+                    Some(FlowControl::SkipStep),
+                    Some(FlowControl::TakeOver),
+                    Some(FlowControl::Abort),
+                ];
+                for control in rest.into_iter().flatten() {
+                    if !controls.contains(&control) {
+                        controls.push(control);
+                    }
                 }
-                controls.push(FlowControl::RetryStep);
-                controls.push(FlowControl::SkipStep);
-                controls.push(FlowControl::TakeOver);
-                controls.push(FlowControl::Abort);
                 controls
             }
         }
@@ -1486,15 +1816,15 @@ impl FlowRun {
                 FlowBadgeKind::ConfirmMerge,
                 None,
                 Some(clamp_reason(&format!(
-                    "{} is clean and ready to merge",
+                    "the pull request is clean and ready to merge · {}",
                     pr_url.url()
                 ))),
             ),
             FlowPhase::Paused(paused) => (
-                "paused".to_owned(),
+                paused.reason.label().to_owned(),
                 FlowBadgeKind::Paused,
                 Some(paused.reason),
-                Some(paused.detail.clone()),
+                Some(self.pause_said(paused)),
             ),
             FlowPhase::WaitingInteractive { .. } => (
                 format!("{step_number}/{step_total} {stage_label}"),
@@ -1544,15 +1874,19 @@ impl FlowRun {
             active_view: self.active_view(),
             resume_session: self.resume_session().cloned(),
             controls: self.available_controls(),
+            past_steps: self.past_steps.clone(),
         }
     }
 
     pub fn handle(&mut self, event: FlowEvent) -> Vec<FlowEffect> {
         self.assert_invariants();
+        let shown = self.shown_step();
         let mut effects = Vec::new();
         match event {
             FlowEvent::ViewOpened { view } => self.on_view_opened(view),
-            FlowEvent::AbandonedViewOpened { view } => self.on_abandoned_view_opened(view),
+            FlowEvent::AbandonedViewOpened { view, view_name } => {
+                self.on_abandoned_view_opened(view, &view_name);
+            }
             FlowEvent::ViewOpenFailed { why } => self.on_view_open_failed(&why, &mut effects),
             FlowEvent::SessionCaptured { view, session_id } => {
                 self.on_session_captured(view, &session_id, &mut effects);
@@ -1587,8 +1921,82 @@ impl FlowRun {
             FlowEvent::WorkerFailed { why } => self.on_worker_failed(&why, &mut effects),
             FlowEvent::DaemonRestarted => self.on_daemon_restarted(&mut effects),
         }
+        self.retire_shown(shown, &mut effects);
         self.assert_invariants();
         effects
+    }
+
+    fn shown_step(&self) -> Option<ShownStep> {
+        if let FlowPhase::WaitingInteractive { view, session_id } = &self.phase {
+            return Some(ShownStep {
+                view: *view,
+                name: self.current_stage().label.clone(),
+                session_id: session_id.clone(),
+                owned: true,
+            });
+        }
+        let step = self.held_step()?;
+        Some(ShownStep {
+            view: step.view?,
+            name: step.view_name.clone(),
+            session_id: step.session_id.clone(),
+            owned: !self.view_taken_over(),
+        })
+    }
+
+    fn view_taken_over(&self) -> bool {
+        matches!(
+            self.phase,
+            FlowPhase::Paused(PauseState {
+                taken_over: true,
+                ..
+            })
+        )
+    }
+
+    fn retire_shown(&mut self, shown: Option<ShownStep>, effects: &mut Vec<FlowEffect>) {
+        let Some(shown) = shown else {
+            return;
+        };
+        if self.active_view() == Some(shown.view) {
+            return;
+        }
+        let closed_already = effects.iter().any(|effect| {
+            matches!(effect, FlowEffect::CloseStepView { view, .. } if *view == shown.view)
+        });
+        assert!(!closed_already, "a step's view closes once");
+        if let Some(session_id) = shown.session_id {
+            if self.past_steps.len() == PAST_STEPS_MAX {
+                self.past_steps.remove(0);
+            }
+            self.past_steps.push(PastStep {
+                name: shown.name,
+                session_id,
+            });
+        }
+        assert!(self.past_steps.len() <= PAST_STEPS_MAX);
+        if !shown.owned {
+            return;
+        }
+        let opening = effects.iter_mut().find_map(|effect| match effect {
+            FlowEffect::OpenInteractiveStage { replaces, .. }
+            | FlowEffect::OpenUnattendedStage { replaces, .. }
+            | FlowEffect::OpenUnattendedHelper { replaces, .. } => Some(replaces),
+            _ => None,
+        });
+        match opening {
+            Some(replaces) => {
+                assert!(
+                    replaces.is_none(),
+                    "a step's view replaces one view at most"
+                );
+                *replaces = Some(shown.view);
+            }
+            None => effects.push(FlowEffect::CloseStepView {
+                worktree: self.worktree,
+                view: shown.view,
+            }),
+        }
     }
 
     fn available(&self, control: FlowControl) -> Result<(), String> {
@@ -1606,8 +2014,19 @@ impl FlowRun {
         self.assert_invariants();
         self.available(control)?;
         let before = self.phase.clone();
+        let shown = self.shown_step();
         let mut effects = Vec::new();
         self.on_control(control, &mut effects);
+        if control == FlowControl::Abort
+            && !self.view_taken_over()
+            && let Some(view) = self.active_view()
+        {
+            effects.push(FlowEffect::CloseStepView {
+                worktree: self.worktree,
+                view,
+            });
+        }
+        self.retire_shown(shown, &mut effects);
         if !matches!(control, FlowControl::TakeOver | FlowControl::Abort) {
             assert_ne!(self.phase, before, "an available control moves the flow");
         }
@@ -1673,11 +2092,11 @@ impl FlowRun {
 
     fn pause(&mut self, paused: PauseState, effects: &mut Vec<FlowEffect>, urgent: bool) {
         let title = format!("Flow paused: {}", paused.reason.label());
-        let detail = clamp_reason(&paused.detail);
         let paused = PauseState {
-            detail: detail.clone(),
+            detail: clamp_reason(&paused.detail),
             ..paused
         };
+        let detail = self.pause_said(&paused);
         self.phase = FlowPhase::Paused(paused);
         effects.push(FlowEffect::Alert {
             worktree: self.worktree,
@@ -1685,6 +2104,30 @@ impl FlowRun {
             detail,
             urgent,
         });
+    }
+
+    fn pause_said(&self, paused: &PauseState) -> String {
+        let (_, advice) = paused.reason.remedy();
+        let page = self.last_pr_url.as_ref().filter(|_| self.landing());
+        let tail = match page {
+            Some(page) => format!("{ADVICE_LEAD}{advice}{PAGE_LEAD}{}", page.url()),
+            None => format!("{ADVICE_LEAD}{advice}"),
+        };
+        assert!(
+            tail.len() + ELLIPSIS.len() < REASON_BYTES_MAX,
+            "a pause's advice and page leave room for what happened"
+        );
+        let room = REASON_BYTES_MAX - tail.len();
+        let said = format!("{}{tail}", clamp_bytes(&paused.detail, room));
+        assert!(
+            said.len() <= REASON_BYTES_MAX,
+            "a pause's text fits its bound"
+        );
+        assert!(
+            said.ends_with(&tail),
+            "a pause's advice and page stay whole"
+        );
+        said
     }
 
     fn on_view_opened(&mut self, view: ViewId) {
@@ -1708,30 +2151,33 @@ impl FlowRun {
         }
     }
 
-    fn on_abandoned_view_opened(&mut self, view: ViewId) {
-        if let FlowPhase::Paused(paused) = &mut self.phase
-            && paused.view.is_none()
+    fn on_abandoned_view_opened(&mut self, view: ViewId, view_name: &str) {
+        if let FlowPhase::Paused(PauseState {
+            step: Some(step), ..
+        }) = &mut self.phase
+            && step.view.is_none()
+            && step.view_name == view_name
         {
-            paused.view = Some(view);
+            step.view = Some(view);
         }
     }
 
     fn on_view_open_failed(&mut self, why: &str, effects: &mut Vec<FlowEffect>) {
-        let resumes = match &self.phase {
-            FlowPhase::RunningStage(_) | FlowPhase::Landing(LandState::FixingChecks { .. }) => {
-                Resumes::Restart
+        let detail = format!("the step's view did not open: {why}");
+        let paused = match &self.phase {
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(LandState::FixingChecks { step, .. }) => {
+                step.clone()
+                    .paused(PauseReason::StepFailed, detail, Resumes::Restart)
             }
-            FlowPhase::Landing(LandState::ResolvingRebase { onto, .. }) => {
-                Resumes::ResolveRebase { onto: onto.clone() }
-            }
+            FlowPhase::Landing(LandState::ResolvingRebase { onto, step }) => step.clone().paused(
+                PauseReason::StepFailed,
+                detail,
+                Resumes::ResolveRebase { onto: onto.clone() },
+            ),
             _ => return,
         };
-        let detail = format!("could not open stage view: {why}");
-        self.pause(
-            PauseState::bare(PauseReason::StepFailed, detail, resumes),
-            effects,
-            true,
-        );
+        self.pause(paused, effects, true);
     }
 
     fn on_worker_failed(&mut self, why: &str, effects: &mut Vec<FlowEffect>) {
@@ -1819,11 +2265,11 @@ impl FlowRun {
                 | LandState::CheckingRebase { step, .. }
                 | LandState::FixingChecks { step, .. }
                 | LandState::CheckingFixChecks { step, .. },
-            ) if step.view == Some(view) => {
+            )
+            | FlowPhase::Paused(PauseState {
+                step: Some(step), ..
+            }) if step.view == Some(view) => {
                 step.session_id = Some(session_id);
-            }
-            FlowPhase::Paused(paused) if paused.view == Some(view) => {
-                paused.resume_session = Some(session_id);
             }
             _ => {}
         }
@@ -1913,7 +2359,7 @@ impl FlowRun {
             ),
             Err(StageGateFailure::NoOpenPr) => (
                 PauseReason::NoPullRequest,
-                format!("{} finished without an open pull request", step.view_name),
+                format!("{} ended without opening a pull request", step.view_name),
             ),
             Err(StageGateFailure::Failed(why)) => (PauseReason::StepFailed, why),
         };
@@ -2027,7 +2473,7 @@ impl FlowRun {
         if snapshot.state == PrState::Closed {
             self.pause_land_wait(
                 PauseReason::PullRequestClosed,
-                format!("{url} is closed"),
+                "the pull request was closed".to_owned(),
                 effects,
             );
             return;
@@ -2036,7 +2482,7 @@ impl FlowRun {
         if snapshot.state == PrState::Draft || snapshot.merge_state == MergeStateStatus::Draft {
             self.pause_land_wait(
                 PauseReason::PullRequestDraft,
-                format!("{url} is still a draft"),
+                "the pull request is still a draft".to_owned(),
                 effects,
             );
             return;
@@ -2045,7 +2491,7 @@ impl FlowRun {
         if snapshot.head_oid != expected_head {
             if waited_secs >= PR_INDEX_SECS_MAX {
                 let detail = format!(
-                    "{url} has head {} after {waited_secs}s, not the local {expected_head}",
+                    "GitHub still shows head {} after {waited_secs}s, not the local {expected_head}",
                     snapshot.head_oid
                 );
                 self.pause_land_wait(PauseReason::PullRequestHeadMismatch, detail, effects);
@@ -2057,8 +2503,9 @@ impl FlowRun {
             || snapshot.merge_state == MergeStateStatus::Unknown
         {
             if waited_secs >= PR_INDEX_SECS_MAX {
-                let detail =
-                    format!("GitHub has not computed whether {url} can merge after {waited_secs}s");
+                let detail = format!(
+                    "GitHub has not said whether the pull request can merge after {waited_secs}s"
+                );
                 self.pause_land_wait(PauseReason::PullRequestStateUnknown, detail, effects);
             }
             return;
@@ -2072,7 +2519,7 @@ impl FlowRun {
         if needs_rebase {
             if self.rebase_attempts >= self.policy.rebase_attempts_max {
                 let detail = format!(
-                    "reached limit of {} rebase attempts",
+                    "the branch still needs a rebase after {} attempts",
                     self.policy.rebase_attempts_max
                 );
                 self.pause_land_wait(PauseReason::RebaseAttemptsExhausted, detail, effects);
@@ -2100,7 +2547,7 @@ impl FlowRun {
         if wait_pending {
             if waited_secs >= CHECKS_WAIT_SECS_MAX {
                 let detail = format!(
-                    "{url} still has {} pending checks after {waited_secs}s",
+                    "{} checks are still pending after {waited_secs}s",
                     snapshot.pending_checks
                 );
                 self.pause_land_wait(PauseReason::ChecksTimedOut, detail, effects);
@@ -2111,7 +2558,7 @@ impl FlowRun {
         if snapshot.failed_checks > 0 {
             if self.fix_checks_attempts >= self.policy.fix_checks_attempts_max {
                 let detail = format!(
-                    "reached limit of {} CI fix attempts",
+                    "checks still fail after {} fix attempts",
                     self.policy.fix_checks_attempts_max
                 );
                 self.pause_land_wait(PauseReason::FixChecksAttemptsExhausted, detail, effects);
@@ -2131,25 +2578,24 @@ impl FlowRun {
         assert_eq!(snapshot.failed_checks, 0);
         match snapshot.merge_state {
             MergeStateStatus::Blocked(Blocker::ReviewRequired) => {
-                let detail = format!("{url} needs an approving review");
+                let detail = "the pull request needs an approving review".to_owned();
                 self.pause_land_wait(PauseReason::PullRequestBlocked, detail, effects);
             }
             MergeStateStatus::Blocked(Blocker::ChangesRequested) => {
-                let detail = format!("{url} has a review that requests changes");
+                let detail = "a review requests changes on the pull request".to_owned();
                 self.pause_land_wait(PauseReason::PullRequestBlocked, detail, effects);
             }
             MergeStateStatus::Blocked(Blocker::Unsaid) => {
                 if waited_secs >= PR_INDEX_SECS_MAX {
                     let detail = format!(
-                        "{url} is still blocked after {waited_secs}s with no check pending \
-                         or failed; a required check may not have reported"
+                        "GitHub still blocks the merge after {waited_secs}s with no check \
+                         pending or failed, so a required check may not have reported"
                     );
                     self.pause_land_wait(PauseReason::PullRequestBlocked, detail, effects);
                 }
             }
             MergeStateStatus::Unstable => {
-                let detail =
-                    format!("{url} has unstable merge state without failing rollup checks");
+                let detail = "GitHub calls the merge unstable, though no check failed".to_owned();
                 self.pause_land_wait(PauseReason::PullRequestUnstable, detail, effects);
             }
             MergeStateStatus::Clean | MergeStateStatus::HasHooks => {
@@ -2192,7 +2638,7 @@ impl FlowRun {
             }
             RebaseOutcome::Clean { new_head } => self.push_rebase(new_head, effects),
             RebaseOutcome::Stopped { onto, prompt } => {
-                let view_name = format!("rebase {}", self.rebase_attempts);
+                let view_name = rebase_view_name(self.rebase_attempts);
                 self.phase = FlowPhase::Landing(LandState::ResolvingRebase {
                     onto,
                     step: ActiveStep::fresh(view_name.clone()),
@@ -2203,6 +2649,7 @@ impl FlowRun {
                     harness: self.harness,
                     prompt,
                     timeout_secs: self.policy.step_timeout_secs,
+                    replaces: None,
                 });
             }
             RebaseOutcome::Failed(why) => {
@@ -2252,7 +2699,7 @@ impl FlowRun {
         let expected_head = expected_head.clone();
         match result {
             Ok(prompt) => {
-                let view_name = format!("fix-checks {}", self.fix_checks_attempts);
+                let view_name = fix_checks_view_name(self.fix_checks_attempts);
                 self.phase = FlowPhase::Landing(LandState::FixingChecks {
                     expected_head,
                     step: ActiveStep::fresh(view_name.clone()),
@@ -2263,6 +2710,7 @@ impl FlowRun {
                     harness: self.harness,
                     prompt,
                     timeout_secs: self.policy.step_timeout_secs,
+                    replaces: None,
                 });
             }
             Err(why) => {
@@ -2302,7 +2750,7 @@ impl FlowRun {
             ),
             Err(FixChecksGateFailure::HeadUnchanged) => (
                 PauseReason::ChecksUnchangedHead,
-                format!("{} did not create a new commit", step.view_name),
+                format!("{} ended without a new commit", step.view_name),
             ),
             Err(FixChecksGateFailure::Failed(why)) => (PauseReason::StepFailed, why),
         };
@@ -2347,7 +2795,7 @@ impl FlowRun {
                 });
             }
             MergeOutcome::BaseUpdatedRace => {
-                let detail = "gh pr merge raced with base branch update repeatedly".to_owned();
+                let detail = "the base branch moved during each merge attempt".to_owned();
                 let paused = PauseState::bare(PauseReason::MergeFailed, detail, Resumes::Restart);
                 self.pause(paused, effects, true);
             }
@@ -2426,19 +2874,18 @@ impl FlowRun {
 
     fn on_pause(&mut self, effects: &mut Vec<FlowEffect>) {
         let reason = PauseReason::UserPaused;
-        let detail = format!("paused at {}", self.current_stage().label);
+        let detail = format!("you paused it at {}", self.current_stage().label);
         let paused = match &self.phase {
             FlowPhase::RunningStage(step)
             | FlowPhase::Landing(LandState::FixingChecks { step, .. }) => {
                 step.clone().paused(reason, detail, Resumes::Restart)
             }
-            FlowPhase::WaitingInteractive { view, session_id } => PauseState {
-                reason,
-                detail,
-                resume_session: session_id.clone(),
+            FlowPhase::WaitingInteractive { view, session_id } => ActiveStep {
                 view: Some(*view),
-                resumes: Resumes::WaitInteractive,
-            },
+                view_name: self.current_stage().label.clone(),
+                session_id: session_id.clone(),
+            }
+            .paused(reason, detail, Resumes::WaitInteractive),
             FlowPhase::Landing(LandState::ResolvingRebase { onto, step }) => step.clone().paused(
                 reason,
                 detail,
@@ -2455,12 +2902,15 @@ impl FlowRun {
 
     fn on_take_over(&mut self, effects: &mut Vec<FlowEffect>) {
         let session_id = self.resume_session().cloned();
-        let fallback_view = self.active_view();
         let view_name = format!("{} (takeover)", self.current_stage().label);
         let stopped_view = self.running_headless_view();
+        let focus = match (&session_id, stopped_view) {
+            (None, None) => self.active_view(),
+            _ => None,
+        };
         if !matches!(self.phase, FlowPhase::Paused(_)) {
             let reason = PauseReason::UserPaused;
-            let detail = format!("taken over at {}", self.current_stage().label);
+            let detail = format!("you took over at {}", self.current_stage().label);
             let paused = match &self.phase {
                 FlowPhase::RunningStage(step)
                 | FlowPhase::Landing(LandState::FixingChecks { step, .. }) => {
@@ -2478,12 +2928,23 @@ impl FlowRun {
             self.stop_running_step(effects);
             self.phase = FlowPhase::Paused(paused);
         }
+        if let Some(view) = focus {
+            let FlowPhase::Paused(paused) = &mut self.phase else {
+                unreachable!("a take-over focuses a step's view only from a pause");
+            };
+            assert_eq!(
+                paused.step.as_ref().and_then(|step| step.view),
+                Some(view),
+                "a take-over focuses the view its pause holds"
+            );
+            paused.taken_over = true;
+        }
         effects.push(FlowEffect::OpenTakeOver {
             worktree: self.worktree,
             view_name,
             harness: self.harness,
             session_id,
-            fallback_view,
+            focus,
             stopped_view,
         });
     }
@@ -2491,24 +2952,21 @@ impl FlowRun {
     fn resume_from_pause(&mut self, paused: PauseState, effects: &mut Vec<FlowEffect>) {
         match paused.resumes {
             Resumes::WaitInteractive => {
-                let view = paused
-                    .view
-                    .expect("an interactive wait pauses with its view");
+                let step = paused
+                    .step
+                    .expect("an interactive wait pauses with its step");
+                let view = step.view.expect("an interactive wait pauses with its view");
                 if self.mode == FlowMode::Interactive {
                     self.phase = FlowPhase::WaitingInteractive {
                         view,
-                        session_id: paused.resume_session,
+                        session_id: step.session_id,
                     };
                 } else {
-                    self.check_interactive_stage(view, paused.resume_session, effects);
+                    self.check_interactive_stage(view, step.session_id, effects);
                 }
             }
             Resumes::CheckStage => {
-                let step = ActiveStep {
-                    view: paused.view,
-                    view_name: self.current_stage().label.clone(),
-                    session_id: paused.resume_session,
-                };
+                let step = paused.step.expect("a stage check pauses with its step");
                 self.check_stage(step, effects);
             }
             Resumes::ResolveRebase { onto } => {
@@ -2516,11 +2974,7 @@ impl FlowRun {
                     self.rebase_attempts >= 1,
                     "a rebase pause counted its attempt"
                 );
-                let step = ActiveStep {
-                    view: paused.view,
-                    view_name: format!("rebase {}", self.rebase_attempts),
-                    session_id: paused.resume_session,
-                };
+                let step = paused.step.expect("a rebase pause holds its step");
                 self.phase = FlowPhase::Landing(LandState::CheckingRebase {
                     onto: onto.clone(),
                     step,
@@ -2555,8 +3009,7 @@ impl FlowRun {
 
     fn on_daemon_restarted(&mut self, effects: &mut Vec<FlowEffect>) {
         let reason = PauseReason::DaemonRestarted;
-        let later = "resume or retry when ready";
-        let land_detail = format!("luned restarted during Land; {later}");
+        let land_detail = "luned restarted while the flow was landing".to_owned();
         let paused = match &self.phase {
             FlowPhase::WaitingInteractive { .. }
             | FlowPhase::ConfirmingMerge { .. }
@@ -2565,14 +3018,11 @@ impl FlowRun {
                 return;
             }
             FlowPhase::RunningStage(step) => {
-                let detail = format!(
-                    "luned restarted while {} was in flight; {later}",
-                    step.view_name
-                );
+                let detail = format!("luned restarted while {} ran", step.view_name);
                 step.clone().paused(reason, detail, Resumes::Restart)
             }
             FlowPhase::CheckingStage(step) => {
-                let detail = format!("luned restarted while checking {}; {later}", step.view_name);
+                let detail = format!("luned restarted while checking {}", step.view_name);
                 step.clone().paused(reason, detail, Resumes::CheckStage)
             }
             FlowPhase::Landing(land) => match land {
@@ -2730,15 +3180,33 @@ fn validate_onto(onto: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn rebase_view_name(attempt: u32) -> String {
+    assert!(attempt >= 1, "a rebase view counts from its first attempt");
+    format!("rebase {attempt}")
+}
+
+fn fix_checks_view_name(attempt: u32) -> String {
+    assert!(attempt >= 1, "a CI fix view counts from its first attempt");
+    format!("fix-checks {attempt}")
+}
+
 fn clamp_reason(detail: &str) -> String {
+    clamp_bytes(detail, REASON_BYTES_MAX)
+}
+
+fn clamp_bytes(detail: &str, max: usize) -> String {
+    assert!(
+        max > ELLIPSIS.len(),
+        "a clamp leaves room past its ellipsis"
+    );
     let trimmed = detail.trim();
-    if trimmed.len() <= REASON_BYTES_MAX {
+    if trimmed.len() <= max {
         return trimmed.to_owned();
     }
-    let end = trimmed.floor_char_boundary(REASON_BYTES_MAX - ELLIPSIS.len());
+    let end = trimmed.floor_char_boundary(max - ELLIPSIS.len());
     assert!(trimmed.is_char_boundary(end));
     let clamped = format!("{}{ELLIPSIS}", &trimmed[..end]);
-    assert!(clamped.len() <= REASON_BYTES_MAX);
+    assert!(clamped.len() <= max);
     clamped
 }
 
@@ -2998,16 +3466,29 @@ mod tests {
             );
             let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
             if step_idx < 2 {
-                assert!(matches!(
-                    effects.as_slice(),
-                    [FlowEffect::OpenUnattendedStage { view_name, .. }] if view_name == next_label
-                ));
+                assert!(
+                    matches!(
+                        effects.as_slice(),
+                        [FlowEffect::OpenUnattendedStage { view_name, replaces, .. }]
+                            if view_name == next_label && *replaces == Some(view(vid))
+                    ),
+                    "the next step's view takes the passed one's place: {effects:?}"
+                );
                 assert_eq!(
                     run.summary().badge,
                     format!("{}/4 {next_label}", step_idx + 2)
                 );
             } else {
-                assert_eq!(effects, vec![FlowEffect::PushIfAhead { worktree: wt(1) }]);
+                assert_eq!(
+                    effects,
+                    vec![
+                        FlowEffect::PushIfAhead { worktree: wt(1) },
+                        FlowEffect::CloseStepView {
+                            worktree: wt(1),
+                            view: view(vid),
+                        },
+                    ]
+                );
                 assert_eq!(run.summary().badge, "4/4 CI");
             }
         }
@@ -3052,6 +3533,210 @@ mod tests {
         assert_eq!(run.phase, FlowPhase::Done(FlowDone::Merged));
         assert_eq!(run.summary().badge, "merged");
         assert!(!run.is_active());
+        let past: Vec<(&str, &str)> = run
+            .past_steps
+            .iter()
+            .map(|step| (step.name.as_str(), step.session_id.as_str()))
+            .collect();
+        assert_eq!(
+            past,
+            [
+                ("tigerstyle", "s-10"),
+                ("illegal-states", "s-11"),
+                ("thermo-nuclear", "s-12"),
+            ],
+            "each passed step keeps its session to resume"
+        );
+    }
+
+    #[test]
+    fn a_step_that_pauses_keeps_its_view_until_the_flow_moves_past_it() {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        let fail = |run: &mut FlowRun, vid: u64| {
+            run.handle(FlowEvent::ViewOpened { view: view(vid) });
+            run.handle(FlowEvent::SessionCaptured {
+                view: view(vid),
+                session_id: format!("s-{vid}"),
+            });
+            let effects = run.handle(FlowEvent::TerminalExited {
+                view: view(vid),
+                exit: TerminalExit::Code(1),
+            });
+            assert!(
+                matches!(effects.as_slice(), [FlowEffect::Alert { .. }]),
+                "a step that pauses the flow keeps its view: {effects:?}"
+            );
+            assert_eq!(run.active_view(), Some(view(vid)));
+        };
+        let mut vid = 10;
+        fail(&mut run, vid);
+        for _ in 0..=PAST_STEPS_MAX {
+            let effects = run.control(FlowControl::RetryStep).unwrap();
+            assert!(
+                matches!(
+                    effects.as_slice(),
+                    [FlowEffect::OpenUnattendedStage { replaces, .. }] if *replaces == Some(view(vid))
+                ),
+                "a retry's view takes the paused one's place: {effects:?}"
+            );
+            vid += 1;
+            fail(&mut run, vid);
+        }
+        assert_eq!(run.past_steps.len(), PAST_STEPS_MAX);
+        assert_eq!(
+            run.past_steps[0].session_id.as_str(),
+            "s-11",
+            "the oldest goes first"
+        );
+        assert_eq!(
+            run.past_steps.last().map(|step| step.session_id.as_str()),
+            Some(format!("s-{}", vid - 1).as_str())
+        );
+        assert!(run.past_steps.iter().all(|step| step.name == "tigerstyle"));
+        assert_eq!(run.summary().past_steps, run.past_steps);
+
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(1), run);
+        assert_eq!(
+            registry.control(wt(1), FlowControl::Abort).unwrap(),
+            vec![FlowEffect::CloseStepView {
+                worktree: wt(1),
+                view: view(vid),
+            }],
+            "aborting closes what the flow left open"
+        );
+    }
+
+    #[test]
+    fn an_interactive_stage_s_view_closes_once_it_passes() {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Interactive,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(20) });
+        run.handle(FlowEvent::SessionCaptured {
+            view: view(20),
+            session_id: "typed".to_owned(),
+        });
+        let effects = run.control(FlowControl::Advance).unwrap();
+        assert_eq!(
+            effects,
+            vec![FlowEffect::CheckStagePostConditions {
+                worktree: wt(1),
+                require_open_pr: false,
+            }],
+            "the view stays while its stage is checked"
+        );
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [FlowEffect::OpenInteractiveStage { view_name, replaces, .. }]
+                    if view_name == "illegal-states" && *replaces == Some(view(20))
+            ),
+            "{effects:?}"
+        );
+        assert_eq!(
+            run.past_steps,
+            vec![PastStep {
+                name: "tigerstyle".to_owned(),
+                session_id: session("typed"),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_take_over_in_the_paused_step_s_own_view_leaves_that_view_to_the_user() {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Interactive,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(20) });
+        assert_eq!(run.control(FlowControl::Pause).unwrap(), vec![]);
+        let effects = run.control(FlowControl::TakeOver).unwrap();
+        assert_eq!(
+            effects,
+            vec![FlowEffect::OpenTakeOver {
+                worktree: wt(1),
+                view_name: "tigerstyle (takeover)".to_owned(),
+                harness: FlowHarness::Antigravity,
+                session_id: None,
+                focus: Some(view(20)),
+                stopped_view: None,
+            }],
+            "with no session to resume, the take-over is the step's own view"
+        );
+        assert!(matches!(
+            &run.phase,
+            FlowPhase::Paused(PauseState {
+                taken_over: true,
+                ..
+            })
+        ));
+
+        let saved = serde_json::to_value(&run).unwrap();
+        let loaded: FlowRun = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, run, "a taken-over pause saves and loads whole");
+
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(1), run.clone());
+        assert_eq!(
+            registry.control(wt(1), FlowControl::Abort).unwrap(),
+            vec![],
+            "aborting leaves the user's view open"
+        );
+
+        let mut retried = run.clone();
+        let effects = retried.control(FlowControl::RetryStep).unwrap();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [FlowEffect::OpenInteractiveStage { replaces: None, .. }]
+            ),
+            "a retry opens beside the user's view, not in its place: {effects:?}"
+        );
+
+        let effects = run.control(FlowControl::Resume).unwrap();
+        assert_eq!(effects, vec![]);
+        assert_eq!(
+            run.phase,
+            FlowPhase::WaitingInteractive {
+                view: view(20),
+                session_id: None,
+            },
+            "resuming hands the view back to the flow"
+        );
+    }
+
+    #[test]
+    fn a_flow_saved_before_past_steps_were_kept_still_loads() {
+        let (run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        let mut saved = serde_json::to_value(&run).unwrap();
+        saved.as_object_mut().unwrap().remove("past_steps");
+        let loaded: FlowRun = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, run);
     }
 
     #[test]
@@ -3099,8 +3784,17 @@ mod tests {
             effects.as_slice(),
             [FlowEffect::Alert { urgent: true, .. }]
         ));
-        assert_eq!(run.summary().badge, "paused");
-        assert_eq!(run.summary().pause_reason, Some(PauseReason::NoPullRequest));
+        let summary = run.summary();
+        assert_eq!(summary.badge, "no pull request");
+        assert_eq!(summary.pause_reason, Some(PauseReason::NoPullRequest));
+        assert_eq!(
+            summary.detail.as_deref(),
+            Some(
+                "implement ended without opening a pull request; take over, since the agent \
+                 may have asked a question"
+            )
+        );
+        assert_eq!(summary.controls.first(), Some(&FlowControl::TakeOver));
 
         let effects = run.control(FlowControl::TakeOver).unwrap();
         assert_eq!(
@@ -3110,7 +3804,7 @@ mod tests {
                 view_name: "implement (takeover)".to_owned(),
                 harness: FlowHarness::Antigravity,
                 session_id: Some(session("agy-conv-1")),
-                fallback_view: Some(view(20)),
+                focus: None,
                 stopped_view: None,
             }]
         );
@@ -3375,10 +4069,16 @@ mod tests {
         let effects = run.handle(FlowEvent::RebasePostConditionsChecked(Ok(oid('2'))));
         assert_eq!(
             effects,
-            vec![FlowEffect::PushForceWithLease {
-                worktree: wt(5),
-                expected_head: oid('2'),
-            }]
+            vec![
+                FlowEffect::PushForceWithLease {
+                    worktree: wt(5),
+                    expected_head: oid('2'),
+                },
+                FlowEffect::CloseStepView {
+                    worktree: wt(5),
+                    view: view(51),
+                },
+            ]
         );
         run.handle(FlowEvent::LeasePushFinished {
             result: Ok(()),
@@ -3422,7 +4122,16 @@ mod tests {
             }]
         );
         let effects = run.handle(FlowEvent::FixChecksPostConditionsChecked(Ok(oid('3'))));
-        assert_eq!(effects, vec![FlowEffect::PushIfAhead { worktree: wt(5) }]);
+        assert_eq!(
+            effects,
+            vec![
+                FlowEffect::PushIfAhead { worktree: wt(5) },
+                FlowEffect::CloseStepView {
+                    worktree: wt(5),
+                    view: view(52),
+                },
+            ]
+        );
         run.handle(FlowEvent::PushFinished {
             result: Ok(oid('3')),
             now_secs: 300,
@@ -3440,14 +4149,61 @@ mod tests {
             ),
             now_secs: 330,
         });
+        let said = "the pull request needs an approving review; resume once it can merge · \
+                    https://github.com/owner/repo/pull/42";
         assert!(matches!(
             effects.as_slice(),
-            [FlowEffect::Alert { urgent: true, .. }]
+            [FlowEffect::Alert { urgent: true, detail, .. }] if detail == said
         ));
-        assert_eq!(
-            run.summary().pause_reason,
-            Some(PauseReason::PullRequestBlocked)
-        );
+        let summary = run.summary();
+        assert_eq!(summary.pause_reason, Some(PauseReason::PullRequestBlocked));
+        assert_eq!(summary.badge, "pull request blocked");
+        assert_eq!(summary.detail.as_deref(), Some(said));
+        assert_eq!(summary.controls.first(), Some(&FlowControl::Resume));
+    }
+
+    #[test]
+    fn every_pause_reason_advises_the_control_offered_first() {
+        for reason in PauseReason::ALL {
+            let (remedy, advice) = reason.remedy();
+            let verb = match remedy {
+                Remedy::Resume => "resume",
+                Remedy::RetryStep => "retry",
+                Remedy::TakeOver => "take over",
+            };
+            assert!(
+                advice.starts_with(verb) || advice.contains(&format!(", then {verb}")),
+                "{reason:?} advises {advice:?} but offers {verb} first"
+            );
+            let mut run = FlowRun {
+                phase: FlowPhase::Paused(PauseState::bare(
+                    reason,
+                    "it stopped".to_owned(),
+                    Resumes::Restart,
+                )),
+                ..FlowRun::start(
+                    wt(1),
+                    FlowSpec::default_spec(),
+                    FlowMode::Interactive,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                )
+                .unwrap()
+                .0
+            };
+            let summary = run.summary();
+            assert_eq!(summary.badge, reason.label());
+            assert_eq!(summary.controls.first(), Some(&remedy.control()));
+            let mut offered = summary.controls.clone();
+            offered.sort_by_key(|control| control.to_api() as i32);
+            offered.dedup();
+            assert_eq!(offered.len(), summary.controls.len(), "no control twice");
+            assert_eq!(
+                summary.detail.as_deref(),
+                Some(format!("it stopped; {advice}").as_str())
+            );
+            run.control(remedy.control()).unwrap();
+        }
     }
 
     #[test]
@@ -4043,7 +4799,13 @@ mod tests {
         registry.flows.insert(wt(9), run.clone());
         assert_eq!(
             registry.control(wt(9), FlowControl::Abort).unwrap(),
-            vec![stop.clone()]
+            vec![
+                stop.clone(),
+                FlowEffect::CloseStepView {
+                    worktree: wt(9),
+                    view: view(90),
+                },
+            ]
         );
         assert!(registry.get(wt(9)).is_none(), "an aborted flow is gone");
         let effects = run.control(FlowControl::TakeOver).unwrap();
@@ -4056,7 +4818,7 @@ mod tests {
                     view_name: "land (takeover)".to_owned(),
                     harness: FlowHarness::ClaudeCode,
                     session_id: None,
-                    fallback_view: Some(view(90)),
+                    focus: None,
                     stopped_view: Some(view(90)),
                 },
             ]
@@ -4078,10 +4840,16 @@ mod tests {
         let effects = run.handle(FlowEvent::RebasePostConditionsChecked(Ok(oid('2'))));
         assert_eq!(
             effects,
-            vec![FlowEffect::PushForceWithLease {
-                worktree: wt(9),
-                expected_head: oid('2'),
-            }]
+            vec![
+                FlowEffect::PushForceWithLease {
+                    worktree: wt(9),
+                    expected_head: oid('2'),
+                },
+                FlowEffect::CloseStepView {
+                    worktree: wt(9),
+                    view: view(90),
+                },
+            ]
         );
         let effects = run.handle(FlowEvent::LeasePushFinished {
             result: Err("the lease no longer matches the remote".to_owned()),
@@ -4350,18 +5118,153 @@ mod tests {
         let FlowPhase::Paused(paused) = &run.phase else {
             panic!("pause pauses: {:?}", run.phase);
         };
-        assert_eq!(paused.view, None);
+        let name = paused.step.as_ref().unwrap().view_name.clone();
+        assert_eq!(paused.step.as_ref().unwrap().view, None);
+        run.handle(FlowEvent::AbandonedViewOpened {
+            view: view(6),
+            view_name: "fix-checks 1".to_owned(),
+        });
         assert_eq!(
-            run.handle(FlowEvent::AbandonedViewOpened { view: view(7) }),
+            run.active_view(),
+            None,
+            "a pause takes no view another step opened"
+        );
+        assert_eq!(
+            run.handle(FlowEvent::AbandonedViewOpened {
+                view: view(7),
+                view_name: name.clone(),
+            }),
             Vec::new()
         );
         assert_eq!(run.active_view(), Some(view(7)));
-        run.handle(FlowEvent::AbandonedViewOpened { view: view(8) });
+        run.handle(FlowEvent::AbandonedViewOpened {
+            view: view(8),
+            view_name: name,
+        });
         assert_eq!(
             run.active_view(),
             Some(view(7)),
             "a pause keeps its first view"
         );
+    }
+
+    fn paused_after_retrying_a_rebase_whose_view_was_opening() -> FlowRun {
+        let mut run = land_only(FlowMode::Unattended);
+        run.handle(FlowEvent::PushFinished {
+            result: Ok(oid('1')),
+            now_secs: 100,
+        });
+        run.handle(FlowEvent::PrSnapshot {
+            snapshot: conflicting('1'),
+            now_secs: 101,
+        });
+        run.handle(FlowEvent::RebaseFinished(RebaseOutcome::Stopped {
+            onto: "refs/remotes/origin/main".to_owned(),
+            prompt: "resolve".to_owned(),
+        }));
+        run.control(FlowControl::Pause).unwrap();
+        run.control(FlowControl::RetryStep).unwrap();
+        run
+    }
+
+    #[test]
+    fn a_late_view_from_a_step_the_flow_left_is_not_held_by_a_later_pause() {
+        let mut run = paused_after_retrying_a_rebase_whose_view_was_opening();
+        run.handle(FlowEvent::PushFinished {
+            result: Err("offline".to_owned()),
+            now_secs: 102,
+        });
+        run.handle(FlowEvent::AbandonedViewOpened {
+            view: view(90),
+            view_name: "rebase 1".to_owned(),
+        });
+        assert_eq!(
+            run.active_view(),
+            None,
+            "a failed push's pause holds no step"
+        );
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(9), run);
+        registry.on_daemon_restarted();
+        registry.control(wt(9), FlowControl::Abort).unwrap();
+
+        let mut run = paused_after_retrying_a_rebase_whose_view_was_opening();
+        run.handle(FlowEvent::PushFinished {
+            result: Ok(oid('1')),
+            now_secs: 102,
+        });
+        run.handle(FlowEvent::PrSnapshot {
+            snapshot: conflicting('1'),
+            now_secs: 103,
+        });
+        run.handle(FlowEvent::WorkerFailed {
+            why: "the rebase worker died".to_owned(),
+        });
+        run.handle(FlowEvent::AbandonedViewOpened {
+            view: view(90),
+            view_name: "rebase 1".to_owned(),
+        });
+        assert_eq!(
+            run.active_view(),
+            None,
+            "a pause before a rebase runs holds no step"
+        );
+        run.control(FlowControl::Resume).unwrap();
+    }
+
+    #[test]
+    fn a_pause_saved_before_steps_were_named_is_named_on_load() {
+        let mut run = resolving_rebase();
+        run.control(FlowControl::Pause).unwrap();
+        let mut saved = serde_json::to_value(&run).unwrap();
+        let pause = &mut saved["phase"]["Paused"];
+        assert_eq!(pause["view_name"], "rebase 1");
+        assert_eq!(
+            pause["view"], 90,
+            "a luned from before still reads the view"
+        );
+        pause.as_object_mut().unwrap().remove("view_name");
+        let loaded: FlowRun = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(loaded, run);
+
+        saved["fix_checks_attempts"] = serde_json::json!(0);
+        saved["phase"]["Paused"]["resumes"] = serde_json::json!("Restart");
+        let unexplained = serde_json::from_value::<FlowRun>(saved);
+        assert!(
+            unexplained.is_err(),
+            "a landing pause that holds a view no attempt explains is refused, not guessed"
+        );
+    }
+
+    #[test]
+    fn loading_refuses_a_step_named_as_no_stage_could_be() {
+        let mut run = resolving_rebase();
+        assert_eq!(run.validate(), Ok(()));
+        let FlowPhase::Landing(LandState::ResolvingRebase { step, .. }) = &mut run.phase else {
+            panic!("the flow resolves a rebase: {:?}", run.phase);
+        };
+        step.view_name = "x".repeat(NAME_BYTES_MAX + 1);
+        assert!(run.validate().is_err());
+    }
+
+    #[test]
+    fn past_steps_parse_off_the_wire_only_within_their_bounds() {
+        let step = |session_id: &str| api::FlowPastStep {
+            name: "review".to_owned(),
+            session_id: session_id.to_owned(),
+        };
+        assert_eq!(
+            PastStep::list_of_api(&[step("s-1")]),
+            Ok(vec![PastStep {
+                name: "review".to_owned(),
+                session_id: session("s-1"),
+            }])
+        );
+        assert!(
+            PastStep::list_of_api(&[step("--dangerously-skip-permissions")]).is_err(),
+            "a session that reads as a flag is refused"
+        );
+        assert!(PastStep::list_of_api(&vec![step("s-1"); PAST_STEPS_MAX + 1]).is_err());
     }
 
     #[test]
