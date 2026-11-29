@@ -3618,13 +3618,9 @@ impl App {
             match flow.badge_kind {
                 FlowBadgeKind::Paused => {
                     let detail = flow.detail.as_deref().unwrap_or("flow paused");
-                    self.sidebar.notify(format!(
-                        "flow {name} paused ({}): {detail}",
-                        flow.stage_label
-                    ));
                     self.desktop.tell(Told::flow(
-                        format!("Flow paused — {name}"),
-                        format!("{}: {detail}", flow.stage_label),
+                        format!("Flow paused — {name}: {}", flow.badge),
+                        detail.to_owned(),
                     ));
                 }
                 FlowBadgeKind::ConfirmMerge => {

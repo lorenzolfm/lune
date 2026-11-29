@@ -341,6 +341,11 @@ fn print_summary_detail(flow: &FlowSummary) {
         .filter_map(|raw| api::FlowControl::try_from(*raw).ok())
         .filter_map(control_name)
         .collect();
+    if flow.pause_reason.is_some()
+        && let Some(first) = controls.first()
+    {
+        println!("next: lune flow {first}");
+    }
     if !controls.is_empty() {
         println!("controls: {}", controls.join(", "));
     }

@@ -907,25 +907,74 @@ impl PauseReason {
     pub const fn label(self) -> &'static str {
         match self {
             PauseReason::UserPaused => "paused",
-            PauseReason::DaemonRestarted => "paused after daemon restart",
+            PauseReason::DaemonRestarted => "luned restarted",
             PauseReason::StepFailed => "step failed",
-            PauseReason::DirtyTree => "dirty working tree",
-            PauseReason::NoPullRequest => "no open pull request",
+            PauseReason::DirtyTree => "uncommitted changes",
+            PauseReason::NoPullRequest => "no pull request",
             PauseReason::PullRequestClosed => "pull request closed",
-            PauseReason::PullRequestDraft => "pull request is draft",
+            PauseReason::PullRequestDraft => "pull request is a draft",
             PauseReason::PullRequestBlocked => "pull request blocked",
-            PauseReason::PullRequestUnstable => "pull request checks unstable",
-            PauseReason::PullRequestHeadMismatch => "pull request head differs from local",
-            PauseReason::PullRequestStateUnknown => "pull request state unknown",
+            PauseReason::PullRequestUnstable => "pull request unstable",
+            PauseReason::PullRequestHeadMismatch => "remote head differs",
+            PauseReason::PullRequestStateUnknown => "GitHub state unknown",
             PauseReason::ChecksTimedOut => "checks still pending",
             PauseReason::RebaseFailed => "rebase failed",
             PauseReason::RebasePostConditionFailed => "rebase incomplete",
-            PauseReason::RebaseAttemptsExhausted => "rebase retry limit reached",
-            PauseReason::ChecksFetchFailed => "failed to fetch checks",
-            PauseReason::ChecksUnchangedHead => "checks fix made no commit",
-            PauseReason::FixChecksAttemptsExhausted => "CI fix retry limit reached",
+            PauseReason::RebaseAttemptsExhausted => "rebase limit reached",
+            PauseReason::ChecksFetchFailed => "checks unreadable",
+            PauseReason::ChecksUnchangedHead => "CI fix made no commit",
+            PauseReason::FixChecksAttemptsExhausted => "CI fix limit reached",
             PauseReason::PushFailed => "push failed",
             PauseReason::MergeFailed => "merge failed",
+        }
+    }
+
+    #[must_use]
+    pub const fn remedy(self) -> (Remedy, &'static str) {
+        match self {
+            PauseReason::UserPaused => (Remedy::Resume, "resume when ready"),
+            PauseReason::DaemonRestarted => (Remedy::Resume, "resume to pick it up again"),
+            PauseReason::StepFailed => (
+                Remedy::RetryStep,
+                "retry the step, or take over to see what went wrong",
+            ),
+            PauseReason::DirtyTree => (
+                Remedy::TakeOver,
+                "take over to commit or drop them, then resume",
+            ),
+            PauseReason::NoPullRequest => (
+                Remedy::TakeOver,
+                "take over, since the agent may have asked a question",
+            ),
+            PauseReason::PullRequestClosed => (Remedy::Resume, "reopen it, then resume"),
+            PauseReason::PullRequestDraft => {
+                (Remedy::Resume, "mark it ready for review, then resume")
+            }
+            PauseReason::PullRequestBlocked => (Remedy::Resume, "resume once it can merge"),
+            PauseReason::PullRequestUnstable => (Remedy::Resume, "resume once GitHub settles"),
+            PauseReason::PullRequestHeadMismatch | PauseReason::PullRequestStateUnknown => {
+                (Remedy::Resume, "resume to ask GitHub again")
+            }
+            PauseReason::ChecksTimedOut => (Remedy::Resume, "resume to keep waiting"),
+            PauseReason::RebaseFailed => {
+                (Remedy::TakeOver, "take over to rebase by hand, then resume")
+            }
+            PauseReason::RebasePostConditionFailed => (
+                Remedy::TakeOver,
+                "take over to finish the rebase, then resume",
+            ),
+            PauseReason::RebaseAttemptsExhausted => {
+                (Remedy::Resume, "resume to allow more attempts")
+            }
+            PauseReason::ChecksFetchFailed => (Remedy::Resume, "resume to fetch them again"),
+            PauseReason::ChecksUnchangedHead => {
+                (Remedy::TakeOver, "take over to see why, or retry")
+            }
+            PauseReason::FixChecksAttemptsExhausted => {
+                (Remedy::TakeOver, "take over to fix them, then resume")
+            }
+            PauseReason::PushFailed => (Remedy::Resume, "resume to push again"),
+            PauseReason::MergeFailed => (Remedy::Resume, "resume to try the merge again"),
         }
     }
 
@@ -966,6 +1015,24 @@ impl PauseReason {
             .into_iter()
             .find(|reason| reason.to_api() == said)
             .ok_or_else(|| format!("flow pause reason {raw} is unspecified"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remedy {
+    Resume,
+    RetryStep,
+    TakeOver,
+}
+
+impl Remedy {
+    #[must_use]
+    pub const fn control(self) -> FlowControl {
+        match self {
+            Remedy::Resume => FlowControl::Resume,
+            Remedy::RetryStep => FlowControl::RetryStep,
+            Remedy::TakeOver => FlowControl::TakeOver,
+        }
     }
 }
 
@@ -1453,15 +1520,23 @@ impl FlowRun {
                 | LandState::CheckingFixChecks { .. }
                 | LandState::Merging { .. },
             ) => vec![FlowControl::Abort],
-            FlowPhase::Paused(_) => {
-                let mut controls = vec![FlowControl::Resume];
-                if self.mode == FlowMode::Interactive {
-                    controls.push(FlowControl::AutoRest);
+            FlowPhase::Paused(paused) => {
+                let (remedy, _) = paused.reason.remedy();
+                let interactive = self.mode == FlowMode::Interactive;
+                let mut controls = vec![remedy.control()];
+                let rest = [
+                    Some(FlowControl::Resume),
+                    interactive.then_some(FlowControl::AutoRest),
+                    Some(FlowControl::RetryStep),
+                    Some(FlowControl::SkipStep),
+                    Some(FlowControl::TakeOver),
+                    Some(FlowControl::Abort),
+                ];
+                for control in rest.into_iter().flatten() {
+                    if !controls.contains(&control) {
+                        controls.push(control);
+                    }
                 }
-                controls.push(FlowControl::RetryStep);
-                controls.push(FlowControl::SkipStep);
-                controls.push(FlowControl::TakeOver);
-                controls.push(FlowControl::Abort);
                 controls
             }
         }
@@ -1486,15 +1561,15 @@ impl FlowRun {
                 FlowBadgeKind::ConfirmMerge,
                 None,
                 Some(clamp_reason(&format!(
-                    "{} is clean and ready to merge",
+                    "the pull request is clean and ready to merge · {}",
                     pr_url.url()
                 ))),
             ),
             FlowPhase::Paused(paused) => (
-                "paused".to_owned(),
+                paused.reason.label().to_owned(),
                 FlowBadgeKind::Paused,
                 Some(paused.reason),
-                Some(paused.detail.clone()),
+                Some(self.pause_said(paused)),
             ),
             FlowPhase::WaitingInteractive { .. } => (
                 format!("{step_number}/{step_total} {stage_label}"),
@@ -1673,11 +1748,11 @@ impl FlowRun {
 
     fn pause(&mut self, paused: PauseState, effects: &mut Vec<FlowEffect>, urgent: bool) {
         let title = format!("Flow paused: {}", paused.reason.label());
-        let detail = clamp_reason(&paused.detail);
         let paused = PauseState {
-            detail: detail.clone(),
+            detail: clamp_reason(&paused.detail),
             ..paused
         };
+        let detail = self.pause_said(&paused);
         self.phase = FlowPhase::Paused(paused);
         effects.push(FlowEffect::Alert {
             worktree: self.worktree,
@@ -1685,6 +1760,25 @@ impl FlowRun {
             detail,
             urgent,
         });
+    }
+
+    fn pause_said(&self, paused: &PauseState) -> String {
+        let (_, advice) = paused.reason.remedy();
+        let page = self.last_pr_url.as_ref().filter(|_| self.landing());
+        let tail = match page {
+            Some(page) => format!("; {advice} · {}", page.url()),
+            None => format!("; {advice}"),
+        };
+        let room = REASON_BYTES_MAX.saturating_sub(tail.len());
+        if room <= ELLIPSIS.len() {
+            return clamp_reason(&format!("{}{tail}", paused.detail));
+        }
+        let said = format!("{}{tail}", clamp_bytes(&paused.detail, room));
+        assert!(
+            said.len() <= REASON_BYTES_MAX,
+            "a pause's text fits its bound"
+        );
+        said
     }
 
     fn on_view_opened(&mut self, view: ViewId) {
@@ -1726,7 +1820,7 @@ impl FlowRun {
             }
             _ => return,
         };
-        let detail = format!("could not open stage view: {why}");
+        let detail = format!("the step's view did not open: {why}");
         self.pause(
             PauseState::bare(PauseReason::StepFailed, detail, resumes),
             effects,
@@ -1913,7 +2007,7 @@ impl FlowRun {
             ),
             Err(StageGateFailure::NoOpenPr) => (
                 PauseReason::NoPullRequest,
-                format!("{} finished without an open pull request", step.view_name),
+                format!("{} ended without opening a pull request", step.view_name),
             ),
             Err(StageGateFailure::Failed(why)) => (PauseReason::StepFailed, why),
         };
@@ -2027,7 +2121,7 @@ impl FlowRun {
         if snapshot.state == PrState::Closed {
             self.pause_land_wait(
                 PauseReason::PullRequestClosed,
-                format!("{url} is closed"),
+                "the pull request was closed".to_owned(),
                 effects,
             );
             return;
@@ -2036,7 +2130,7 @@ impl FlowRun {
         if snapshot.state == PrState::Draft || snapshot.merge_state == MergeStateStatus::Draft {
             self.pause_land_wait(
                 PauseReason::PullRequestDraft,
-                format!("{url} is still a draft"),
+                "the pull request is still a draft".to_owned(),
                 effects,
             );
             return;
@@ -2045,7 +2139,7 @@ impl FlowRun {
         if snapshot.head_oid != expected_head {
             if waited_secs >= PR_INDEX_SECS_MAX {
                 let detail = format!(
-                    "{url} has head {} after {waited_secs}s, not the local {expected_head}",
+                    "GitHub still shows head {} after {waited_secs}s, not the local {expected_head}",
                     snapshot.head_oid
                 );
                 self.pause_land_wait(PauseReason::PullRequestHeadMismatch, detail, effects);
@@ -2057,8 +2151,9 @@ impl FlowRun {
             || snapshot.merge_state == MergeStateStatus::Unknown
         {
             if waited_secs >= PR_INDEX_SECS_MAX {
-                let detail =
-                    format!("GitHub has not computed whether {url} can merge after {waited_secs}s");
+                let detail = format!(
+                    "GitHub has not said whether the pull request can merge after {waited_secs}s"
+                );
                 self.pause_land_wait(PauseReason::PullRequestStateUnknown, detail, effects);
             }
             return;
@@ -2072,7 +2167,7 @@ impl FlowRun {
         if needs_rebase {
             if self.rebase_attempts >= self.policy.rebase_attempts_max {
                 let detail = format!(
-                    "reached limit of {} rebase attempts",
+                    "the branch still needs a rebase after {} attempts",
                     self.policy.rebase_attempts_max
                 );
                 self.pause_land_wait(PauseReason::RebaseAttemptsExhausted, detail, effects);
@@ -2100,7 +2195,7 @@ impl FlowRun {
         if wait_pending {
             if waited_secs >= CHECKS_WAIT_SECS_MAX {
                 let detail = format!(
-                    "{url} still has {} pending checks after {waited_secs}s",
+                    "{} checks are still pending after {waited_secs}s",
                     snapshot.pending_checks
                 );
                 self.pause_land_wait(PauseReason::ChecksTimedOut, detail, effects);
@@ -2111,7 +2206,7 @@ impl FlowRun {
         if snapshot.failed_checks > 0 {
             if self.fix_checks_attempts >= self.policy.fix_checks_attempts_max {
                 let detail = format!(
-                    "reached limit of {} CI fix attempts",
+                    "checks still fail after {} fix attempts",
                     self.policy.fix_checks_attempts_max
                 );
                 self.pause_land_wait(PauseReason::FixChecksAttemptsExhausted, detail, effects);
@@ -2131,25 +2226,24 @@ impl FlowRun {
         assert_eq!(snapshot.failed_checks, 0);
         match snapshot.merge_state {
             MergeStateStatus::Blocked(Blocker::ReviewRequired) => {
-                let detail = format!("{url} needs an approving review");
+                let detail = "the pull request needs an approving review".to_owned();
                 self.pause_land_wait(PauseReason::PullRequestBlocked, detail, effects);
             }
             MergeStateStatus::Blocked(Blocker::ChangesRequested) => {
-                let detail = format!("{url} has a review that requests changes");
+                let detail = "a review requests changes on the pull request".to_owned();
                 self.pause_land_wait(PauseReason::PullRequestBlocked, detail, effects);
             }
             MergeStateStatus::Blocked(Blocker::Unsaid) => {
                 if waited_secs >= PR_INDEX_SECS_MAX {
                     let detail = format!(
-                        "{url} is still blocked after {waited_secs}s with no check pending \
-                         or failed; a required check may not have reported"
+                        "GitHub still blocks the merge after {waited_secs}s with no check \
+                         pending or failed, so a required check may not have reported"
                     );
                     self.pause_land_wait(PauseReason::PullRequestBlocked, detail, effects);
                 }
             }
             MergeStateStatus::Unstable => {
-                let detail =
-                    format!("{url} has unstable merge state without failing rollup checks");
+                let detail = "GitHub calls the merge unstable, though no check failed".to_owned();
                 self.pause_land_wait(PauseReason::PullRequestUnstable, detail, effects);
             }
             MergeStateStatus::Clean | MergeStateStatus::HasHooks => {
@@ -2302,7 +2396,7 @@ impl FlowRun {
             ),
             Err(FixChecksGateFailure::HeadUnchanged) => (
                 PauseReason::ChecksUnchangedHead,
-                format!("{} did not create a new commit", step.view_name),
+                format!("{} ended without a new commit", step.view_name),
             ),
             Err(FixChecksGateFailure::Failed(why)) => (PauseReason::StepFailed, why),
         };
@@ -2347,7 +2441,7 @@ impl FlowRun {
                 });
             }
             MergeOutcome::BaseUpdatedRace => {
-                let detail = "gh pr merge raced with base branch update repeatedly".to_owned();
+                let detail = "the base branch moved during each merge attempt".to_owned();
                 let paused = PauseState::bare(PauseReason::MergeFailed, detail, Resumes::Restart);
                 self.pause(paused, effects, true);
             }
@@ -2426,7 +2520,7 @@ impl FlowRun {
 
     fn on_pause(&mut self, effects: &mut Vec<FlowEffect>) {
         let reason = PauseReason::UserPaused;
-        let detail = format!("paused at {}", self.current_stage().label);
+        let detail = format!("you paused it at {}", self.current_stage().label);
         let paused = match &self.phase {
             FlowPhase::RunningStage(step)
             | FlowPhase::Landing(LandState::FixingChecks { step, .. }) => {
@@ -2460,7 +2554,7 @@ impl FlowRun {
         let stopped_view = self.running_headless_view();
         if !matches!(self.phase, FlowPhase::Paused(_)) {
             let reason = PauseReason::UserPaused;
-            let detail = format!("taken over at {}", self.current_stage().label);
+            let detail = format!("you took over at {}", self.current_stage().label);
             let paused = match &self.phase {
                 FlowPhase::RunningStage(step)
                 | FlowPhase::Landing(LandState::FixingChecks { step, .. }) => {
@@ -2555,8 +2649,7 @@ impl FlowRun {
 
     fn on_daemon_restarted(&mut self, effects: &mut Vec<FlowEffect>) {
         let reason = PauseReason::DaemonRestarted;
-        let later = "resume or retry when ready";
-        let land_detail = format!("luned restarted during Land; {later}");
+        let land_detail = "luned restarted while the flow was landing".to_owned();
         let paused = match &self.phase {
             FlowPhase::WaitingInteractive { .. }
             | FlowPhase::ConfirmingMerge { .. }
@@ -2565,14 +2658,11 @@ impl FlowRun {
                 return;
             }
             FlowPhase::RunningStage(step) => {
-                let detail = format!(
-                    "luned restarted while {} was in flight; {later}",
-                    step.view_name
-                );
+                let detail = format!("luned restarted while {} ran", step.view_name);
                 step.clone().paused(reason, detail, Resumes::Restart)
             }
             FlowPhase::CheckingStage(step) => {
-                let detail = format!("luned restarted while checking {}; {later}", step.view_name);
+                let detail = format!("luned restarted while checking {}", step.view_name);
                 step.clone().paused(reason, detail, Resumes::CheckStage)
             }
             FlowPhase::Landing(land) => match land {
@@ -2731,14 +2821,22 @@ fn validate_onto(onto: &str) -> Result<(), String> {
 }
 
 fn clamp_reason(detail: &str) -> String {
+    clamp_bytes(detail, REASON_BYTES_MAX)
+}
+
+fn clamp_bytes(detail: &str, max: usize) -> String {
+    assert!(
+        max > ELLIPSIS.len(),
+        "a clamp leaves room past its ellipsis"
+    );
     let trimmed = detail.trim();
-    if trimmed.len() <= REASON_BYTES_MAX {
+    if trimmed.len() <= max {
         return trimmed.to_owned();
     }
-    let end = trimmed.floor_char_boundary(REASON_BYTES_MAX - ELLIPSIS.len());
+    let end = trimmed.floor_char_boundary(max - ELLIPSIS.len());
     assert!(trimmed.is_char_boundary(end));
     let clamped = format!("{}{ELLIPSIS}", &trimmed[..end]);
-    assert!(clamped.len() <= REASON_BYTES_MAX);
+    assert!(clamped.len() <= max);
     clamped
 }
 
@@ -3099,8 +3197,17 @@ mod tests {
             effects.as_slice(),
             [FlowEffect::Alert { urgent: true, .. }]
         ));
-        assert_eq!(run.summary().badge, "paused");
-        assert_eq!(run.summary().pause_reason, Some(PauseReason::NoPullRequest));
+        let summary = run.summary();
+        assert_eq!(summary.badge, "no pull request");
+        assert_eq!(summary.pause_reason, Some(PauseReason::NoPullRequest));
+        assert_eq!(
+            summary.detail.as_deref(),
+            Some(
+                "implement ended without opening a pull request; take over, since the agent \
+                 may have asked a question"
+            )
+        );
+        assert_eq!(summary.controls.first(), Some(&FlowControl::TakeOver));
 
         let effects = run.control(FlowControl::TakeOver).unwrap();
         assert_eq!(
@@ -3440,14 +3547,66 @@ mod tests {
             ),
             now_secs: 330,
         });
+        let said = "the pull request needs an approving review; resume once it can merge · \
+                    https://github.com/owner/repo/pull/42";
         assert!(matches!(
             effects.as_slice(),
-            [FlowEffect::Alert { urgent: true, .. }]
+            [FlowEffect::Alert { urgent: true, detail, .. }] if detail == said
         ));
-        assert_eq!(
-            run.summary().pause_reason,
-            Some(PauseReason::PullRequestBlocked)
-        );
+        let summary = run.summary();
+        assert_eq!(summary.pause_reason, Some(PauseReason::PullRequestBlocked));
+        assert_eq!(summary.badge, "pull request blocked");
+        assert_eq!(summary.detail.as_deref(), Some(said));
+        assert_eq!(summary.controls.first(), Some(&FlowControl::Resume));
+    }
+
+    #[test]
+    fn every_pause_reason_advises_the_control_offered_first() {
+        for reason in PauseReason::ALL {
+            let (remedy, advice) = reason.remedy();
+            let verb = match remedy {
+                Remedy::Resume => "resume",
+                Remedy::RetryStep => "retry",
+                Remedy::TakeOver => "take over",
+            };
+            assert!(
+                advice.starts_with(verb) || advice.contains(&format!(", then {verb}")),
+                "{reason:?} advises {advice:?} but offers {verb} first"
+            );
+            assert!(
+                reason.label().len() <= 24,
+                "{reason:?} label {:?} fits a sidebar line",
+                reason.label()
+            );
+            let mut run = FlowRun {
+                phase: FlowPhase::Paused(PauseState::bare(
+                    reason,
+                    "it stopped".to_owned(),
+                    Resumes::Restart,
+                )),
+                ..FlowRun::start(
+                    wt(1),
+                    FlowSpec::default_spec(),
+                    FlowMode::Interactive,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                )
+                .unwrap()
+                .0
+            };
+            let summary = run.summary();
+            assert_eq!(summary.badge, reason.label());
+            assert_eq!(summary.controls.first(), Some(&remedy.control()));
+            let mut offered = summary.controls.clone();
+            offered.sort_by_key(|control| control.to_api() as i32);
+            offered.dedup();
+            assert_eq!(offered.len(), summary.controls.len(), "no control twice");
+            assert_eq!(
+                summary.detail.as_deref(),
+                Some(format!("it stopped; {advice}").as_str())
+            );
+            run.control(remedy.control()).unwrap();
+        }
     }
 
     #[test]

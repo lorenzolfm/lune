@@ -8,6 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::KeyModifiers;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use lune_domain::agent::FlowHarness;
+#[cfg(test)]
+use lune_domain::flows::PauseReason;
 use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
@@ -119,6 +121,7 @@ pub const SPIN: Duration = Duration::from_millis(100);
 pub const SCROLL: Duration = Duration::from_millis(60);
 pub const ROWS_MAX: usize = 8192;
 const FILING_MAX: usize = 64;
+const PAUSED_NOTES_MAX: usize = 3;
 const WORKING_MAX: usize = 64;
 const NOTES_SPINNERS_MAX: usize = FILING_MAX + WORKING_MAX + 1;
 const NOTES_LINES_MAX: usize = ROWS_MAX;
@@ -7760,7 +7763,7 @@ impl SidebarState {
         if let Some(why) = self.unreached() {
             notes.say(&why, width, error);
         }
-        if let Some(flow_note) = self.waiting_flow_note() {
+        for flow_note in self.waiting_flow_notes() {
             notes.say(&flow_note, width, error);
         }
         if let Some(lost) = self.folds.lost() {
@@ -7940,22 +7943,56 @@ impl SidebarState {
         }
     }
 
-    fn waiting_flow_note(&self) -> Option<String> {
-        if !self.has_keys() {
-            return None;
-        }
+    fn waiting_flow_notes(&self) -> Vec<String> {
         let context = self.row_context();
-        let flow = context.flow()?;
-        let keys = match flow.badge_kind {
-            FlowBadgeKind::Paused => "m s o take over, m s r resume",
-            FlowBadgeKind::ConfirmMerge => "m s n merge, m s x abort",
-            FlowBadgeKind::Running
-            | FlowBadgeKind::WaitingInteractive
-            | FlowBadgeKind::Merged
-            | FlowBadgeKind::ReadyToMerge => return None,
-        };
-        let detail = flow.detail.as_deref().unwrap_or("waiting for you");
-        Some(format!("ship ({}): {detail} · {keys}", flow.stage_label))
+        let keyed = self.has_keys();
+        let selected = context
+            .worktree_row()
+            .map(|row| (context.machine(), row.place.worktree));
+        let mut notes = Vec::new();
+        if keyed
+            && let Some(flow) = context.flow()
+            && flow.badge_kind == FlowBadgeKind::ConfirmMerge
+        {
+            let detail = flow.detail.as_deref().unwrap_or("waiting for you");
+            notes.push(format!(
+                "ship ({}): {detail} · m s n merge, m s x abort",
+                flow.stage_label
+            ));
+        }
+        let mut paused: Vec<(bool, &Said, &FlowRow)> = self
+            .shelves
+            .iter()
+            .flat_map(|shelf| {
+                shelf
+                    .projects()
+                    .iter()
+                    .flat_map(Known::worktrees)
+                    .map(move |worktree| (&shelf.machine, worktree))
+            })
+            .filter_map(|(machine, worktree)| {
+                let flow = worktree.flow.as_deref()?;
+                let here = selected == Some((machine, worktree.place.worktree));
+                (flow.badge_kind == FlowBadgeKind::Paused).then_some((here, &worktree.name, flow))
+            })
+            .collect();
+        paused.sort_by_key(|(here, _, _)| !here);
+        for (here, name, flow) in paused.iter().take(PAUSED_NOTES_MAX) {
+            let detail = flow.detail.as_deref().unwrap_or("waiting for you");
+            let mut note = format!("{} {}: {detail}", name.as_str(), flow.badge);
+            let keys = flow_keys(flow);
+            if *here && keyed && !keys.is_empty() {
+                note.push_str(" · ");
+                note.push_str(&keys);
+            }
+            notes.push(note);
+        }
+        let more = paused.len().saturating_sub(PAUSED_NOTES_MAX);
+        if more > 0 {
+            let noun = if more == 1 { "flow" } else { "flows" };
+            notes.push(format!("…and {more} more {noun} paused"));
+        }
+        notes
     }
 
     fn bottom(&self) -> Bottom<'_> {
@@ -9294,6 +9331,34 @@ fn checkout_line(
         Style::new().fg(moonlight::PEACH),
     ));
     (Line::from(spans), number, room)
+}
+
+fn flow_keys(flow: &FlowRow) -> String {
+    let first = flow.controls.first().copied();
+    let offered = first.into_iter().chain(
+        Some(FlowControl::Resume)
+            .filter(|resume| first != Some(*resume) && flow.has_control(*resume)),
+    );
+    let keys: Vec<String> = offered
+        .filter_map(|control| {
+            let key = control_action(control).sub_key()?;
+            Some(format!("m s {key} {}", control.label().to_lowercase()))
+        })
+        .collect();
+    keys.join(", ")
+}
+
+const fn control_action(control: FlowControl) -> Action {
+    match control {
+        FlowControl::Advance => Action::FlowAdvance,
+        FlowControl::AutoRest => Action::FlowAutoRest,
+        FlowControl::Pause => Action::FlowPause,
+        FlowControl::Resume => Action::FlowResume,
+        FlowControl::RetryStep => Action::FlowRetryStep,
+        FlowControl::SkipStep => Action::FlowSkipStep,
+        FlowControl::TakeOver => Action::FlowTakeOver,
+        FlowControl::Abort => Action::FlowAbort,
+    }
 }
 
 fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
@@ -15131,6 +15196,78 @@ mod tests {
         };
         assert_eq!(harness, FlowHarness::ClaudeCode);
         assert_eq!(prompt.as_deref(), Some("do it"));
+    }
+
+    #[test]
+    fn every_paused_flow_says_why_and_the_selected_one_offers_its_remedy_first() {
+        let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
+            flow_name: "default".to_owned(),
+            mode: FlowMode::Unattended,
+            step_number: 1,
+            step_total: 4,
+            stage_label: "implement".to_owned(),
+            badge: reason.label().to_owned(),
+            badge_kind: FlowBadgeKind::Paused,
+            pause_reason: Some(reason),
+            detail: Some(detail.to_owned()),
+            active_view: None,
+            resume_session: None,
+            controls,
+        };
+        let mut sidebar = own_two_sessions();
+        sidebar.edit(|state| {
+            for shelf in &mut state.shelves {
+                for known in shelf.projects_mut() {
+                    let name = known.project.listed().name().as_str().to_owned();
+                    if let Some(worktree) = known.worktrees_mut().first_mut() {
+                        worktree.flow = Some(Box::new(if name == "older" {
+                            paused(
+                                PauseReason::NoPullRequest,
+                                "implement ended without opening a pull request; take over",
+                                vec![
+                                    FlowControl::TakeOver,
+                                    FlowControl::Resume,
+                                    FlowControl::Abort,
+                                ],
+                            )
+                        } else {
+                            paused(
+                                PauseReason::PullRequestBlocked,
+                                "GitHub blocks the merge; resume once it is met",
+                                vec![FlowControl::Resume, FlowControl::Abort],
+                            )
+                        }));
+                    }
+                }
+            }
+        });
+        let unkeyed = sidebar.state().waiting_flow_notes();
+        assert_eq!(
+            unkeyed.len(),
+            2,
+            "unselected, unfocused flows still say why"
+        );
+        assert!(
+            unkeyed.iter().all(|note| !note.contains("m s ")),
+            "no keys without the sidebar's keys: {unkeyed:?}"
+        );
+
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(own_view_of("older", 1, 1)));
+        let notes = sidebar.state().waiting_flow_notes();
+        assert_eq!(notes.len(), 2);
+        assert!(
+            notes[0].ends_with(
+                "no pull request: implement ended without opening a pull request; take over \
+                 · m s o take over, m s r resume"
+            ),
+            "the selected flow comes first with its remedy's keys: {notes:?}"
+        );
+        assert!(
+            notes[1]
+                .ends_with("pull request blocked: GitHub blocks the merge; resume once it is met"),
+            "another flow says why without keys: {notes:?}"
+        );
     }
 
     #[test]
