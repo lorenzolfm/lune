@@ -342,10 +342,11 @@ fn a_stop_file_ends_the_agent_and_everything_it_started() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    lune_waits::eventually("the agent starts a tool", || {
-        pid_file.exists().then_some(())
+    let tool_pid = lune_waits::eventually("the agent starts a tool", || {
+        fs::read_to_string(&pid_file)
+            .ok()
+            .filter(|contents| contents.ends_with('\n'))
     });
-    let tool_pid = fs::read_to_string(&pid_file).unwrap();
     assert!(process_alive(&tool_pid));
     fs::write(&stop_file, b"").unwrap();
     let status = lune_waits::ended("the stop file ends the step", &mut child);

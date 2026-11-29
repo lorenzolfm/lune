@@ -16,7 +16,7 @@ use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::SessionId;
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
@@ -72,6 +72,14 @@ const CHILD_WAIT_MAX: Duration = Duration::from_millis(CHILD_WAIT_MAX_MS);
 
 const CHILD_WAIT_POLLS_MAX: u64 = CHILD_WAIT_MAX_MS.div_ceil(CHILD_WAIT_POLL_MS) + 1;
 
+const SIGNAL_PERM_RETRIES_MAX: u32 = 10;
+
+const SIGNAL_PERM_RETRY_WAIT_MS: u64 = 10;
+
+const SIGNAL_PERM_RETRY_WAIT: Duration = Duration::from_millis(SIGNAL_PERM_RETRY_WAIT_MS);
+
+const WAITID_INTR_RETRIES_MAX: u32 = 8;
+
 const STOP_POLL_MS: u64 = 250;
 
 const STOP_POLL: Duration = Duration::from_millis(STOP_POLL_MS);
@@ -102,6 +110,9 @@ const _: () = assert!(OSC_TITLE_BYTES_MAX > 0);
 const _: () = assert!(OSC_MESSAGE_BYTES_MAX > 0);
 const _: () = assert!(CHILD_WAIT_POLL_MS > 0);
 const _: () = assert!(CHILD_WAIT_POLLS_MAX > 0);
+const _: () = assert!(SIGNAL_PERM_RETRIES_MAX > 0);
+const _: () = assert!(SIGNAL_PERM_RETRY_WAIT_MS > 0);
+const _: () = assert!(WAITID_INTR_RETRIES_MAX > 0);
 const _: () = assert!(STOP_POLL_MS > 0);
 const _: () = assert!(STOP_POLLS_PER_STEP_MAX > 0);
 
@@ -663,11 +674,11 @@ fn run_turn(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if exited_at.is_none() {
-                    match child.try_wait() {
-                        Ok(Some(_)) => exited_at = Some(Instant::now()),
-                        Ok(None) => {}
+                    match poll_ended(group) {
+                        Ok(true) => exited_at = Some(Instant::now()),
+                        Ok(false) => {}
                         Err(error) => {
-                            failure = Some(format!("failed to poll child status: {error}"));
+                            failure = Some(error);
                             break;
                         }
                     }
@@ -696,7 +707,6 @@ fn run_turn(
         .join()
         .map_err(|_| format!("{} stdout reader panicked", harness.program()))?;
     let status = wait_child(&mut child, group, plan.deadline)?;
-    signal_group(group, Signal::KILL)?;
     let stderr_text = match stderr_rx.recv_timeout(CHILD_WAIT_MAX) {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => {
@@ -827,44 +837,70 @@ fn interpret_turn(
     }
 }
 
+fn poll_ended(pid: Pid) -> Result<bool, String> {
+    let now = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+    for _ in 0..WAITID_INTR_RETRIES_MAX {
+        match rustix::process::waitid(WaitId::Pid(pid), now) {
+            Ok(Some(status)) => return Ok(an_end(&status)),
+            Ok(None) => return Ok(false),
+            Err(Errno::INTR) => {}
+            Err(error) => return Err(format!("failed to poll child status: {error}")),
+        }
+    }
+    Ok(false)
+}
+
+fn has_ended(pid: Pid) -> bool {
+    matches!(poll_ended(pid), Ok(true))
+}
+
+fn an_end(status: &WaitIdStatus) -> bool {
+    status.exited() || status.killed() || status.dumped()
+}
+
 fn wait_child(child: &mut Child, group: Pid, deadline: Instant) -> Result<ExitStatus, String> {
     let wait_until = deadline.min(Instant::now() + CHILD_WAIT_MAX);
     for _ in 0..CHILD_WAIT_POLLS_MAX {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                if Instant::now() >= wait_until {
-                    break;
-                }
-                thread::sleep(CHILD_WAIT_POLL);
-            }
-            Err(error) => return Err(format!("failed to poll child status: {error}")),
+        if poll_ended(group)? {
+            signal_group(group, Signal::KILL)?;
+            return child
+                .wait()
+                .map_err(|error| format!("failed to wait on child: {error}"));
         }
+        if Instant::now() >= wait_until {
+            break;
+        }
+        thread::sleep(CHILD_WAIT_POLL);
     }
     end_group(child, group)
 }
 
 fn signal_group(group: Pid, signal: Signal) -> Result<(), String> {
-    match rustix::process::kill_process_group(group, signal) {
-        Ok(()) | Err(Errno::SRCH) => Ok(()),
-        Err(error) => Err(format!(
-            "process group {} could not be signalled: {error}",
-            group.as_raw_nonzero()
-        )),
+    for attempt in 0..SIGNAL_PERM_RETRIES_MAX {
+        match rustix::process::kill_process_group(group, signal) {
+            Ok(()) | Err(Errno::SRCH) => return Ok(()),
+            Err(Errno::PERM) if has_ended(group) => return Ok(()),
+            Err(Errno::PERM) if attempt + 1 < SIGNAL_PERM_RETRIES_MAX => {
+                thread::sleep(SIGNAL_PERM_RETRY_WAIT);
+            }
+            Err(error) => {
+                return Err(format!(
+                    "process group {} could not be signalled: {error}",
+                    group.as_raw_nonzero()
+                ));
+            }
+        }
     }
+    unreachable!("bounded retry loop returns on the final attempt")
 }
 
 fn end_group(child: &mut Child, group: Pid) -> Result<ExitStatus, String> {
     signal_group(group, Signal::TERM)?;
     for _ in 0..CHILD_WAIT_POLLS_MAX {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                signal_group(group, Signal::KILL)?;
-                return Ok(status);
-            }
-            Ok(None) => thread::sleep(CHILD_WAIT_POLL),
-            Err(error) => return Err(format!("failed to poll child status: {error}")),
+        if poll_ended(group)? {
+            break;
         }
+        thread::sleep(CHILD_WAIT_POLL);
     }
     signal_group(group, Signal::KILL)?;
     child
@@ -2184,5 +2220,34 @@ mod tests {
         assert_eq!(events.len(), CONTENT_BLOCKS_MAX);
         assert_eq!(truncate_utf8("héllo", 2), "h");
         assert_eq!(truncate_utf8("héllo", 3), "hé");
+    }
+
+    #[test]
+    fn end_group_and_wait_child_handle_already_exited_zombie_leaders() {
+        let spawn_exited = || {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let child = command.spawn().unwrap();
+            let group = Pid::from_child(&child);
+            lune_waits::eventually("child becomes an unreaped zombie", || {
+                poll_ended(group).unwrap().then_some(())
+            });
+            (child, group)
+        };
+
+        let (mut child, group) = spawn_exited();
+        assert!(signal_group(group, Signal::TERM).is_ok());
+        assert!(signal_group(group, Signal::KILL).is_ok());
+        let status = end_group(&mut child, group).unwrap();
+        assert!(status.success());
+
+        let (mut child, group) = spawn_exited();
+        let status = wait_child(&mut child, group, Instant::now() + CHILD_WAIT_MAX).unwrap();
+        assert!(status.success());
     }
 }
