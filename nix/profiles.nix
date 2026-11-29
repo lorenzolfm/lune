@@ -207,6 +207,14 @@ let
             builtins.toJSON (devProfile.debug or null)
           })"
         ]
+    )
+    ++ (
+      if devProfile ? strip then
+        [
+          "Cargo.toml: [profile.dev] must not set strip; checks and debugger inherit it, and any strip drops the line tables that name a panic's file and line"
+        ]
+      else
+        [ ]
     );
   debuggerProfile = profile.debugger or null;
   debuggerFailures =
@@ -233,22 +241,21 @@ let
             })"
           ]
       )
-      ++ (
-        if debuggerProfile ? opt-level then
-          [
-            "Cargo.toml: [profile.debugger] must not override opt-level so a debugger steps through the unoptimized code the tests run"
-          ]
-        else
-          [ ]
-      )
-      ++ (
-        if (debuggerProfile.package or { }) == { } && (debuggerProfile.build-override or { }) == { } then
-          [ ]
-        else
-          [
-            "Cargo.toml: [profile.debugger] overrides packages or build-override directly; keep per-crate opt-levels in [profile.dev.package.*] so debugger inherits them"
-          ]
-      );
+      ++
+        map
+          (
+            key:
+            "Cargo.toml: [profile.debugger] must not set ${key}; it is dev with full debuginfo and nothing else, so it takes every other setting from [profile.dev]"
+          )
+          (
+            builtins.filter (
+              key:
+              !builtins.elem key [
+                "inherits"
+                "debug"
+              ]
+            ) (builtins.attrNames debuggerProfile)
+          );
   releaseFailures =
     if !(profile ? release) then
       [
@@ -365,6 +372,22 @@ let
           [
             "Cargo.toml: effective lto for [profile.${checksProfile}] is enabled; keep lto off across [profile.dev] and [profile.${checksProfile}] to avoid LTO link times"
           ]
+      )
+      ++ (
+        if effective "debug" null == "line-tables-only" then
+          [ ]
+        else
+          [
+            "Cargo.toml: effective debug for [profile.${checksProfile}] is ${builtins.toJSON (effective "debug" null)}; CI builds with debug = \"line-tables-only\", so its panics name their file and line without full debuginfo filling the cache"
+          ]
+      )
+      ++ (
+        if checks ? strip then
+          [
+            "Cargo.toml: [profile.${checksProfile}] must not set strip; any strip drops the line tables that name a panic's file and line in CI"
+          ]
+        else
+          [ ]
       )
       ++ (
         if !(profile ? test) then

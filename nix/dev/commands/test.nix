@@ -34,7 +34,19 @@ in
     case "''${TERM:-dumb}" in
       dumb) export NEXTEST_SHOW_PROGRESS="''${NEXTEST_SHOW_PROGRESS:-counter}" ;;
     esac
+    doc_profile=()
+    previous=""
+    for arg in "$@"; do
+      if [ "$previous" = --cargo-profile ]; then
+        doc_profile=(--profile "$arg")
+      fi
+      case "$arg" in
+        --) break ;;
+        --cargo-profile=*) doc_profile=(--profile "''${arg#--cargo-profile=}") ;;
+      esac
+      previous="$arg"
+    done
     lune-nextest "$@"
-    cargo test --doc --locked ${devPackages}
+    cargo test --doc --locked "''${doc_profile[@]}" ${devPackages}
   '';
 }
