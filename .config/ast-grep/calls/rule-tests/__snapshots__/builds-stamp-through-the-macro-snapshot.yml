@@ -1,0 +1,14 @@
+id: builds-stamp-through-the-macro
+snapshots:
+  "fn f() { lune_protocol::release::stamp_from_macro(Some(5)); }":
+    labels:
+    - source: stamp_from_macro
+      style: primary
+      start: 33
+      end: 49
+  "use lune_protocol::release::stamp_from_macro;":
+    labels:
+    - source: stamp_from_macro
+      style: primary
+      start: 28
+      end: 44

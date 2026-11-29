@@ -1,0 +1,34 @@
+id: mains-stamp-their-build
+snapshots:
+  "fn main() -> ExitCode { let args = Args::parse(); lune_protocol::stamp!(); ExitCode::SUCCESS }":
+    labels:
+    - source: >-
+        fn main() -> ExitCode { let args = Args::parse(); lune_protocol::stamp!();
+        ExitCode::SUCCESS }
+      style: primary
+      start: 0
+      end: 94
+    - source: main
+      style: secondary
+      start: 3
+      end: 7
+  "fn main() -> ExitCode { lune::main() }":
+    labels:
+    - source: fn main() -> ExitCode { lune::main() }
+      style: primary
+      start: 0
+      end: 38
+    - source: main
+      style: secondary
+      start: 3
+      end: 7
+  "fn main() { other::stamp!(); }":
+    labels:
+    - source: fn main() { other::stamp!(); }
+      style: primary
+      start: 0
+      end: 30
+    - source: main
+      style: secondary
+      start: 3
+      end: 7

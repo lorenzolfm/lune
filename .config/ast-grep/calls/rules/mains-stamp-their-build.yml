@@ -1,0 +1,23 @@
+id: mains-stamp-their-build
+language: rust
+files:
+  - crates/lune/src/main.rs
+  - crates/luned/src/bin/**
+  - crates/mux/src/main.rs
+message: >-
+  Stamp the build first in main, with lune_protocol::stamp!(): release::own,
+  built and said panic before it, and clap reads said for --version.
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: ^main$
+  not:
+    has:
+      field: body
+      has:
+        nthChild: 1
+        kind: expression_statement
+        has:
+          kind: macro_invocation
+          regex: ^lune_protocol::stamp!

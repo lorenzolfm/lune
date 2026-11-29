@@ -1,0 +1,9 @@
+id: mains-stamp-their-build
+valid:
+  - "fn main() -> ExitCode { lune_protocol::stamp!(); let args = Args::parse(); ExitCode::SUCCESS }"
+  - "fn main() -> ExitCode { lune_protocol::stamp!(); lune::main() }"
+  - "fn mains() -> ExitCode { lune::main() }"
+invalid:
+  - "fn main() -> ExitCode { lune::main() }"
+  - "fn main() -> ExitCode { let args = Args::parse(); lune_protocol::stamp!(); ExitCode::SUCCESS }"
+  - "fn main() { other::stamp!(); }"

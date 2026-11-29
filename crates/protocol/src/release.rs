@@ -48,17 +48,15 @@ pub fn stamp_from_macro(built: Option<u64>) {
             release: RELEASE,
             built,
         };
-        Stamped {
-            own,
-            said: own.to_string(),
-        }
+        let said = own.to_string();
+        assert_eq!(
+            Build::parse(&said),
+            Some(own),
+            "a build reads back as it is spelled"
+        );
+        Stamped { own, said }
     });
     assert_eq!(stamped.own.built, built, "a process is of one build");
-    assert_eq!(
-        Build::parse(&stamped.said),
-        Some(stamped.own),
-        "a build reads back as it is spelled"
-    );
 }
 
 fn stamped() -> &'static Stamped {
