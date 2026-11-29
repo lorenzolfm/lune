@@ -22,8 +22,11 @@ struct AgentView: View {
                     if let place = agent.place {
                         Text(place).foregroundStyle(Palette.mute)
                     }
-                    Text(agent.status.words)
-                        .foregroundStyle(Palette.status(waits: agent.waits))
+                    HStack {
+                        MarkGlyph(mark: agent.mark)
+                        Text(agent.status.words)
+                            .foregroundStyle(Palette.status(waits: agent.waits))
+                    }
                 }
             } else {
                 Section {
@@ -84,6 +87,8 @@ struct AgentView: View {
         .sheet(item: $asking) { place in
             NavigationStack { AskView(place: place, opening: nil) }
         }
+        .onAppear { luned.saw(terminal) }
+        .onDisappear { luned.saw(terminal) }
         .refreshable { await load() }
         .task(id: agent) { await load() }
     }

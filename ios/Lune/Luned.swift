@@ -52,11 +52,13 @@ final class Luned {
     private static let hostKey = "host"
     private static let reachedKey = "reached"
     private static let idsKey = "ids"
+    private static let visitsKey = "visits"
 
     private(set) var reaches: [Reach] = []
     private(set) var model: Model?
     private var lastReached: [String: Date]
     private var ids: [String: UInt64]
+    private var visits: [Visit]
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
@@ -73,6 +75,8 @@ final class Luned {
         ids = (kept.dictionary(forKey: Luned.idsKey) ?? [:]).compactMapValues {
             ($0 as? NSNumber)?.uint64Value
         }
+        visits = visitsKept(
+            visits: (kept.array(forKey: Luned.visitsKey) ?? []).compactMap(visit(kept:)))
         reaches = hosts.map(reaching)
         gather()
     }
@@ -132,6 +136,13 @@ final class Luned {
             }
             reaches[index].wire = .watching(core: core, heard: heard.unwatched)
         }
+        keep()
+        gather()
+    }
+
+    func saw(_ terminal: TerminalKey) {
+        let seen = Visit(machine: terminal.machine(), terminal: terminal.noted(), at: .now)
+        visits = visitsKept(visits: visits + [seen])
         keep()
         gather()
     }
@@ -246,12 +257,15 @@ final class Luned {
         UserDefaults.standard.set(hosts, forKey: Luned.hostsKey)
         UserDefaults.standard.set(lastReached, forKey: Luned.reachedKey)
         UserDefaults.standard.set(ids.mapValues { NSNumber(value: $0) }, forKey: Luned.idsKey)
+        UserDefaults.standard.set(visits.map(kept(visit:)), forKey: Luned.visitsKey)
     }
 
     private func gather() {
         model =
             reaches.isEmpty
-            ? nil : gathered(watched: reaches.map { $0.watched(known: ids[$0.host]) })
+            ? nil
+            : gathered(
+                watched: reaches.map { $0.watched(known: ids[$0.host]) }, visits: visits)
     }
 
     private func regather() {
@@ -309,6 +323,17 @@ extension Heard {
         case .lost: self
         }
     }
+}
+
+private func kept(visit: Visit) -> [String: Any] {
+    ["machine": visit.machine, "terminal": visit.terminal, "at": visit.at]
+}
+
+private func visit(kept: Any) -> Visit? {
+    guard let kept = kept as? [String: Any], let machine = kept["machine"] as? String,
+        let terminal = kept["terminal"] as? String, let seen = kept["at"] as? Date
+    else { return nil }
+    return Visit(machine: machine, terminal: terminal, at: seen)
 }
 
 func reason(_ error: Error) -> String {

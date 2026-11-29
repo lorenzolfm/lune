@@ -165,7 +165,11 @@ private struct AgentRow: View {
     private var row: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline) {
-                Text(agent.name).font(.headline).lineLimit(1)
+                MarkColumns(mark: agent.mark)
+                Text(agent.name)
+                    .font(.headline)
+                    .foregroundStyle(agent.waits ? Palette.accent : Palette.text)
+                    .lineLimit(1)
                 Spacer()
                 if let since = agent.since {
                     Text(since, style: .relative)

@@ -1,0 +1,142 @@
+import LunePhone
+import SwiftUI
+
+struct Spinner: View {
+    private static let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    private static let spin: TimeInterval = 0.1
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: Spinner.spin)) { context in
+            Text(still ? Spinner.frames[0] : Spinner.frame(at: context.date))
+                .monospaced()
+        }
+        .foregroundStyle(Palette.yellow)
+        .accessibilityLabel("busy")
+    }
+
+    private static func frame(at date: Date) -> String {
+        let turns = (date.timeIntervalSince1970 / spin).rounded(.down)
+        let index = Int(turns.truncatingRemainder(dividingBy: Double(frames.count)))
+        return frames[max(0, index)]
+    }
+}
+
+struct NewDot: View {
+    var body: some View {
+        Circle()
+            .fill(Palette.accent)
+            .frame(width: 8, height: 8)
+            .accessibilityLabel("new")
+    }
+}
+
+struct MarkGlyph: View {
+    let mark: Mark
+
+    var body: some View {
+        Group {
+            if case .busy = mark {
+                Spinner()
+            } else {
+                Text(mark.glyph)
+                    .monospaced()
+                    .fontWeight(mark.bold ? .bold : .regular)
+                    .foregroundStyle(mark.tint)
+                    .accessibilityLabel(mark.words)
+            }
+        }
+        .frame(minWidth: 14)
+    }
+}
+
+struct MarkColumns: View {
+    let mark: Mark?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            NewDot().opacity(mark?.isNews == true ? 1 : 0)
+                .accessibilityHidden(mark?.isNews != true)
+            if let mark {
+                MarkGlyph(mark: mark)
+            } else {
+                Text(" ").monospaced().frame(minWidth: 14).accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+struct BadgeMark: View {
+    let badge: Badge
+
+    var body: some View {
+        switch badge {
+        case .waiting(let count):
+            Text("●\(count)")
+                .monospacedDigit()
+                .fontWeight(.bold)
+                .foregroundStyle(Palette.accent)
+                .textCase(nil)
+                .accessibilityLabel("\(count) waiting")
+        case .new:
+            NewDot()
+        case .busy:
+            Spinner()
+        }
+    }
+}
+
+extension Mark {
+    var isNews: Bool {
+        switch self {
+        case .finished, .passed, .failed, .ran: true
+        case .waiting, .idle, .busy, .error, .shell, .other, .unreported: false
+        }
+    }
+
+    var glyph: String {
+        switch self {
+        case .waiting: "●"
+        case .idle, .finished, .passed: "✓"
+        case .busy: "⠋"
+        case .error, .failed: "✗"
+        case .shell, .ran: "$"
+        case .other(let letter): letter
+        case .unreported: "?"
+        }
+    }
+
+    var bold: Bool {
+        switch self {
+        case .waiting, .finished, .passed, .error, .failed: true
+        case .idle, .busy, .shell, .other, .unreported, .ran: false
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .waiting: Palette.accent
+        case .finished, .passed: Palette.green
+        case .error, .failed: Palette.red
+        case .busy, .other: Palette.yellow
+        case .idle, .shell, .unreported: Palette.mute
+        case .ran: Palette.text
+        }
+    }
+
+    var words: String {
+        switch self {
+        case .waiting: "waiting"
+        case .idle: "idle"
+        case .finished: "finished"
+        case .busy: "busy"
+        case .error: "failed"
+        case .failed: "failed"
+        case .shell: "at its shell"
+        case .other(let letter): letter
+        case .unreported: "says nothing of itself"
+        case .passed: "passed"
+        case .ran: "ran"
+        }
+    }
+}

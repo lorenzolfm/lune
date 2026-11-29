@@ -38,13 +38,19 @@ private struct MachineSection: View {
             case .kept(let projects):
                 ForEach(projects, id: \.id) { project in
                     NavigationLink(value: ProjectSeat(machine: machine.name, project: project.id)) {
-                        VStack(alignment: .leading) {
-                            Text(project.name)
-                            Text(project.missing ? "missing" : project.dir)
-                                .font(.caption)
-                                .foregroundStyle(Palette.mute)
-                                .lineLimit(1)
-                                .truncationMode(.head)
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(project.name)
+                                Text(project.missing ? "missing" : project.dir)
+                                    .font(.caption)
+                                    .foregroundStyle(Palette.mute)
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                            }
+                            Spacer()
+                            if let badge = badgeOf(tally: project.tally, folded: true) {
+                                BadgeMark(badge: badge)
+                            }
                         }
                     }
                 }
@@ -56,7 +62,13 @@ private struct MachineSection: View {
                 }
             }
         } header: {
-            Label(machine.name, systemImage: "desktopcomputer")
+            HStack {
+                Label(machine.name, systemImage: "desktopcomputer")
+                Spacer()
+                if let badge = badgeOf(tally: machine.tally, folded: false) {
+                    BadgeMark(badge: badge)
+                }
+            }
         } footer: {
             if machine.at.on != nil {
                 Text("Through \(machine.at.via)")
