@@ -931,7 +931,6 @@ enum Row {
         here: bool,
         colour: Color,
         badge: Option<Badge>,
-        needs_you: bool,
     },
     Worktree {
         machine: Machine,
@@ -944,7 +943,6 @@ enum Row {
         colour: Color,
         badge: Option<Badge>,
         flow: Option<Box<FlowRow>>,
-        needs_you: bool,
     },
     View {
         machine: Machine,
@@ -963,10 +961,9 @@ enum Row {
 enum Heads {
     Nothing,
     Projects {
-        folded: bool,
+        folded: Option<Hidden>,
         here: bool,
         badge: Option<Badge>,
-        needs_you: bool,
     },
 }
 
@@ -1200,15 +1197,20 @@ impl Row {
     fn needs_you(&self) -> bool {
         match self {
             Row::Machine {
-                heads: Heads::Projects { needs_you, .. },
+                heads: Heads::Projects { folded, .. },
                 ..
-            }
-            | Row::Project { needs_you, .. }
-            | Row::Worktree { needs_you, .. } => *needs_you,
+            } => *folded == Some(Hidden::NeedsYou),
             Row::Machine {
                 heads: Heads::Nothing,
                 ..
             } => false,
+            Row::Project { under, .. } => under.hidden() == Some(Hidden::NeedsYou),
+            Row::Worktree { under, flow, .. } => {
+                under.hidden() == Some(Hidden::NeedsYou)
+                    || flow
+                        .as_ref()
+                        .is_some_and(|flow| flow.badge_kind.needs_you())
+            }
             Row::View { marked, .. } => marked
                 .as_ref()
                 .is_some_and(|marked| marked.mark.needs_you()),
@@ -1227,15 +1229,35 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Under {
     Rows,
-    Folded,
-    Empty,
+    Folded(Hidden),
+    Empty(Hidden),
 }
 
 impl Under {
-    fn hides_rows(self) -> bool {
+    fn hidden(self) -> Option<Hidden> {
         match self {
-            Under::Folded | Under::Empty => true,
-            Under::Rows => false,
+            Under::Folded(hidden) | Under::Empty(hidden) => Some(hidden),
+            Under::Rows => None,
+        }
+    }
+
+    fn folded(self) -> bool {
+        matches!(self, Under::Folded(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hidden {
+    NeedsYou,
+    Quiet,
+}
+
+impl Hidden {
+    fn of(tally: Tally) -> Hidden {
+        if tally.needs_you() {
+            Hidden::NeedsYou
+        } else {
+            Hidden::Quiet
         }
     }
 }
@@ -4773,13 +4795,11 @@ impl SidebarState {
                         let under = if !shown.is_empty() {
                             Under::Rows
                         } else if worktree_folded {
-                            Under::Folded
+                            Under::Folded(Hidden::of(tally))
                         } else {
-                            Under::Empty
+                            Under::Empty(Hidden::of(tally))
                         };
                         let here = on && here_worktree.as_ref() == Some(&worktree.place);
-                        let flow_needs_you = tally.flows_waiting > 0;
-                        let hides_waiting = under.hides_rows() && tally.waiting > 0;
                         project_rows.push(Row::Worktree {
                             machine: machine.clone(),
                             place: worktree.place.clone(),
@@ -4789,9 +4809,8 @@ impl SidebarState {
                             under,
                             here,
                             colour,
-                            badge: Badge::of(tally, under == Under::Folded),
+                            badge: Badge::of(tally, under.folded()),
                             flow: worktree.flow.clone(),
-                            needs_you: flow_needs_you || hides_waiting,
                         });
                         if let Some(found) = worktree_found {
                             let at = Spot::on(&machine, Place::Worktree(worktree.place.clone()));
@@ -4813,7 +4832,12 @@ impl SidebarState {
                     weigh(lead.map_or_else(project_spot, |(at, _)| at), named);
                 }
                 let under = if project_rows.is_empty() {
-                    if folded { Under::Folded } else { Under::Empty }
+                    let hidden = Hidden::of(tally);
+                    if folded {
+                        Under::Folded(hidden)
+                    } else {
+                        Under::Empty(hidden)
+                    }
                 } else {
                     Under::Rows
                 };
@@ -4824,8 +4848,7 @@ impl SidebarState {
                     under,
                     here: project_here,
                     colour,
-                    badge: Badge::of(tally, under == Under::Folded),
-                    needs_you: under.hides_rows() && tally.needs_you(),
+                    badge: Badge::of(tally, under.folded()),
                 });
                 machine_rows.append(&mut project_rows);
             }
@@ -4835,10 +4858,9 @@ impl SidebarState {
                 continue;
             }
             let heads = Heads::Projects {
-                folded: machine_folded,
+                folded: machine_folded.then_some(Hidden::of(machine_tally)),
                 here: machine_here,
                 badge: Badge::of(machine_tally, machine_folded),
-                needs_you: machine_folded && machine_tally.needs_you(),
             };
             rows.push(Row::Machine {
                 machine,
@@ -5026,7 +5048,7 @@ impl SidebarState {
                 Row::Machine {
                     heads: Heads::Projects { folded, .. },
                     ..
-                } => *folded,
+                } => folded.is_some(),
                 Row::Worktree {
                     under: Under::Rows, ..
                 } => false,
@@ -5036,7 +5058,7 @@ impl SidebarState {
                 }
                 | Row::Project { .. }
                 | Row::Worktree {
-                    under: Under::Folded | Under::Empty,
+                    under: Under::Folded(_) | Under::Empty(_),
                     ..
                 }
                 | Row::View { .. } => true,
@@ -5126,26 +5148,22 @@ impl SidebarState {
 
     fn light_needs_you_stop(&self, at: usize) -> usize {
         assert!(self.rows[at].needs_you(), "the row needs you");
-        if self.stops(at) {
-            return at;
-        }
-        assert!(
-            matches!(
-                self.rows[at],
-                Row::Worktree {
-                    under: Under::Rows,
-                    ..
-                }
-            ),
-            "only a worktree that lists its views needs you without being a stop"
-        );
-        let view = at + 1;
-        assert!(
-            matches!(self.rows.get(view), Some(Row::View { .. })),
-            "a worktree that lists its views has its first view below it"
-        );
-        assert!(self.stops(view), "a view is a stop");
-        view
+        let stop = match &self.rows[at] {
+            Row::Worktree {
+                under: Under::Rows, ..
+            } => {
+                assert!(
+                    matches!(self.rows.get(at + 1), Some(Row::View { .. })),
+                    "a worktree that lists its views has its first view below it"
+                );
+                at + 1
+            }
+            Row::Machine { .. } | Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } => {
+                at
+            }
+        };
+        assert!(self.stops(stop), "a row that needs you leads to a stop");
+        stop
     }
 
     fn toggle(&mut self, now: SystemTime) {
@@ -5163,10 +5181,10 @@ impl SidebarState {
         };
         let folding = spot.folding();
         let lifted = match self.row_of(&spot).map(|at| &self.rows[at]) {
-            Some(Row::Worktree { under, .. }) if folded && *under != Under::Rows => spot
+            Some(Row::Worktree { under, .. }) if folded && under.hidden().is_some() => spot
                 .place()
                 .map(|place| Folding::Project(place.listed().project())),
-            Some(Row::Project { under, .. }) if folded && *under != Under::Rows => {
+            Some(Row::Project { under, .. }) if folded && under.hidden().is_some() => {
                 Some(Folding::Machine)
             }
             _ => None,
@@ -8850,7 +8868,8 @@ fn row_lines(
             let said = cells(&shown) + cells(&word);
             assert!(said <= room, "a machine's name and word fit their room");
             let gap = room - said;
-            let colour = if *here && *folded {
+            let folded = folded.is_some();
+            let colour = if *here && folded {
                 ACCENT
             } else {
                 moonlight::MUTE
@@ -8858,7 +8877,7 @@ fn row_lines(
             let label = Style::new().fg(colour).add_modifier(Modifier::BOLD);
             let mut spans = vec![
                 Span::raw(" "),
-                Span::styled(if *folded { FOLDED } else { UNFOLDED }, dim),
+                Span::styled(if folded { FOLDED } else { UNFOLDED }, dim),
                 Span::raw(" "),
                 Span::styled(COMPUTER, label),
                 Span::raw(" "),
@@ -8895,7 +8914,7 @@ fn row_lines(
             ..
         } => {
             let session = project.listed();
-            let folded = *under == Under::Folded;
+            let folded = under.folded();
             let badge_span = badge.map(|badge| badge.span(spinner_frame));
             let reserve = badge_span
                 .as_ref()
@@ -8946,7 +8965,7 @@ fn row_lines(
             flow,
             ..
         } => {
-            let folded = *under == Under::Folded;
+            let folded = under.folded();
             let badge_span = badge.map(|badge| badge.span(spinner_frame));
             let reserve = badge_span
                 .as_ref()
