@@ -39,13 +39,17 @@ private struct MachineSection: View {
                 ForEach(projects, id: \.id) { project in
                     NavigationLink(value: ProjectSeat(machine: machine.name, project: project.id)) {
                         HStack {
-                            VStack(alignment: .leading) {
-                                Text(project.name)
-                                Text(project.missing ? "missing" : project.dir)
-                                    .font(.caption)
-                                    .foregroundStyle(Palette.mute)
-                                    .lineLimit(1)
-                                    .truncationMode(.head)
+                            Label {
+                                VStack(alignment: .leading) {
+                                    Text(project.name)
+                                    Text(project.missing ? "missing" : project.dir)
+                                        .font(.caption)
+                                        .foregroundStyle(Palette.mute)
+                                        .lineLimit(1)
+                                        .truncationMode(.head)
+                                }
+                            } icon: {
+                                ProjectDot(colour: project.colour)
                             }
                             Spacer()
                             if let badge = badgeOf(tally: project.tally, folded: true) {

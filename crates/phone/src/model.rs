@@ -10,10 +10,12 @@ use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::ParsedPullRequests;
 use lune_protocol::machine::MachineId;
 use lune_protocol::made::Made;
+use lune_protocol::project_colour;
 
 use crate::api::project::clone;
 use crate::api::{self, project, projects, remote, terminal, worktree};
 use crate::marks::{self, Mark, Spot, Stamp, Tally};
+use crate::terminal::Rgb;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct At {
@@ -177,6 +179,7 @@ pub struct FlowAlert {
     pub machine: String,
     pub project: u64,
     pub project_name: String,
+    pub project_colour: Rgb,
     pub worktree: u64,
     pub worktree_name: String,
     pub flow: Flow,
@@ -204,6 +207,7 @@ pub enum Held {
 pub struct Project {
     pub id: u64,
     pub name: String,
+    pub colour: Rgb,
     pub dir: String,
     pub missing: bool,
     pub holds: Holds,
@@ -389,6 +393,7 @@ pub struct Agent {
 pub struct Placed {
     pub project: u64,
     pub project_name: String,
+    pub project_colour: Rgb,
     pub worktree: u64,
     pub worktree_name: String,
 }
@@ -601,6 +606,7 @@ fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
                 machine: machine.name.clone(),
                 project: project.id,
                 project_name: project.name.clone(),
+                project_colour: project.colour,
                 worktree: worktree.id,
                 worktree_name: worktree.name.clone(),
                 flow: flow.clone(),
@@ -683,6 +689,7 @@ fn project_of(
     Project {
         id: project.id,
         name: project.name.clone(),
+        colour: project_colour::of(project.id).into(),
         dir: project.dir.clone(),
         missing: project.missing,
         holds,
@@ -849,6 +856,7 @@ fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, stamp: Stamp, seat
             .map(|(project, worktree)| Placed {
                 project: project.id,
                 project_name: project.name.clone(),
+                project_colour: project.colour,
                 worktree: worktree.id,
                 worktree_name: worktree.name.clone(),
             }),
@@ -1313,6 +1321,32 @@ mod tests {
     }
 
     #[test]
+    fn a_project_wears_the_colour_the_terminal_gives_its_id() {
+        let mut second = clone_of(Vec::new());
+        second.id = 2;
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(Vec::new()), second])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let Held::Kept { projects } = here(&model) else {
+            panic!("the projects are kept: {:?}", here(&model));
+        };
+        let worn: Vec<Rgb> = projects.iter().map(|it| it.colour).collect();
+        let yellow = Rgb {
+            red: 0xf7,
+            green: 0xd8,
+            blue: 0x8b,
+        };
+        let mauve = Rgb {
+            red: 0xc6,
+            green: 0xa7,
+            blue: 0xff,
+        };
+        assert_eq!(worn, [yellow, mauve]);
+    }
+
+    #[test]
     fn an_agent_is_placed_in_the_worktree_whose_view_holds_its_terminal() {
         let worktrees = vec![worktree_with(5, "fix", 9), worktree_with(6, "feat", 8)];
         let host = api::Host {
@@ -1325,6 +1359,7 @@ mod tests {
         let placed = Placed {
             project: 1,
             project_name: "lune".to_owned(),
+            project_colour: project_colour::of(1).into(),
             worktree: 6,
             worktree_name: "feat".to_owned(),
         };

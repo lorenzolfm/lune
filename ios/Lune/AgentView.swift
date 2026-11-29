@@ -19,8 +19,9 @@ struct AgentView: View {
                 Section {
                     Label(agent.machine, systemImage: "desktopcomputer")
                         .foregroundStyle(Palette.mute)
-                    if let place = agent.place {
-                        Text(place).foregroundStyle(Palette.mute)
+                    if let placed = agent.placed, let place = agent.place {
+                        ProjectLabel(name: place, colour: placed.projectColour)
+                            .foregroundStyle(Palette.mute)
                     }
                     HStack {
                         MarkGlyph(mark: agent.mark)

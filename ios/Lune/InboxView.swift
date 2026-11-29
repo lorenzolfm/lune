@@ -135,7 +135,7 @@ private struct FlowRow: View {
                         .foregroundStyle(Palette.flow(alert.flow.badgeKind))
                 }
                 OnMachine(machine: alert.machine) {
-                    Text(alert.projectName)
+                    ProjectLabel(name: alert.projectName, colour: alert.projectColour)
                         .font(.subheadline)
                         .foregroundStyle(Palette.mute)
                         .lineLimit(1)
@@ -179,8 +179,11 @@ private struct AgentRow: View {
                 }
             }
             OnMachine(machine: agent.machine) {
-                if let place = agent.place {
-                    Text(place).font(.subheadline).foregroundStyle(Palette.mute).lineLimit(1)
+                if let placed = agent.placed, let place = agent.place {
+                    ProjectLabel(name: place, colour: placed.projectColour)
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.mute)
+                        .lineLimit(1)
                 }
             }
             Text(agent.status.words)

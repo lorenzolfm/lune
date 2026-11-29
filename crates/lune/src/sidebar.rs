@@ -9004,42 +9004,8 @@ pub fn lit(
     (spans, cells(&shown))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Colour {
-    Blue,
-    Yellow,
-    Purple,
-    Aqua,
-    Orange,
-    Green,
-}
-
-impl Colour {
-    const ALL: [Colour; 6] = [
-        Colour::Blue,
-        Colour::Yellow,
-        Colour::Purple,
-        Colour::Aqua,
-        Colour::Orange,
-        Colour::Green,
-    ];
-}
-
 pub(crate) fn colour_of(project: ProjectId) -> Color {
-    let count = u64::try_from(Colour::ALL.len()).expect("six colours");
-    let at = usize::try_from(project.get() % count).expect("an index below six");
-    hue(Colour::ALL[at])
-}
-
-fn hue(colour: Colour) -> Color {
-    match colour {
-        Colour::Blue => moonlight::BLUE,
-        Colour::Yellow => moonlight::YELLOW,
-        Colour::Purple => moonlight::MAUVE,
-        Colour::Aqua => moonlight::CYAN,
-        Colour::Orange => moonlight::PEACH,
-        Colour::Green => moonlight::GREEN,
-    }
+    moonlight::project(project.get())
 }
 
 fn margin(here: bool) -> Span<'static> {
@@ -9936,7 +9902,8 @@ mod tests {
                 cell.symbol(),
                 cell.fg
             );
-            let named = Colour::ALL.map(hue).contains(&cell.bg) && cell.fg == moonlight::INK;
+            let named =
+                (0..6).map(moonlight::project).any(|it| it == cell.bg) && cell.fg == moonlight::INK;
             let on = backgrounds.contains(&cell.bg) || named;
             assert!(on, "{:?} on {:?}", cell.symbol(), cell.bg);
         }
