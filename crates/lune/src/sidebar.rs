@@ -2934,8 +2934,9 @@ impl Sidebar {
     pub fn focused_subscription_usage(
         &self,
         target: &RightTarget,
+        wall: SystemTime,
     ) -> Option<(agents::Harness, AgentUsage)> {
-        self.state().focused_subscription_usage(target)
+        self.state().focused_subscription_usage(target, wall)
     }
 
     pub fn on_header(&self) -> Option<Machine> {
@@ -3946,6 +3947,7 @@ impl SidebarState {
     fn focused_subscription_usage(
         &self,
         target: &RightTarget,
+        wall: SystemTime,
     ) -> Option<(agents::Harness, AgentUsage)> {
         let RightTarget::Worktree {
             on,
@@ -3965,7 +3967,8 @@ impl SidebarState {
         let harness = agents::of(agent)?;
         let telemetry = agent.parsed_telemetry()?;
         let usage = telemetry.usage()?.clone();
-        usage.has_windows().then_some((harness, usage))
+        let runs = usage.running(wall).next().is_some();
+        runs.then_some((harness, usage))
     }
 
     fn find_worktree(
@@ -4056,10 +4059,11 @@ impl SidebarState {
             .and_then(|info| info.telemetry.as_ref())
             .and_then(AgentTelemetry::usage)
             .is_some();
+        let harness = view.as_ref().and_then(|info| info.harness);
         let fallback_usage = if has_own_usage {
             None
         } else {
-            self.fallback_subscription_usage(usage_machine, last_usage, wall)
+            self.fallback_subscription_usage(usage_machine, harness, last_usage, wall)
         };
         statusbar::Snapshot {
             sidebar_focused,
@@ -4077,19 +4081,24 @@ impl SidebarState {
     fn fallback_subscription_usage(
         &self,
         on: &Machine,
+        harness_focused: Option<agents::Harness>,
         last_usage: Option<&(agents::Harness, AgentUsage)>,
         wall: SystemTime,
     ) -> Option<(agents::Harness, AgentUsage)> {
-        let preferred = last_usage.map(|(harness, _)| *harness);
+        let preferred = harness_focused.or_else(|| last_usage.map(|(harness, _)| *harness));
         let from_seen = |seen: Seen<'_>| {
             let mut candidates: Vec<(agents::Harness, u32, AgentUsage)> = seen
                 .agents
                 .iter()
                 .filter_map(|agent| {
                     let harness = agents::of(agent)?;
+                    if harness_focused.is_some_and(|focused| focused != harness) {
+                        return None;
+                    }
                     let telemetry = agent.parsed_telemetry()?;
                     let usage = telemetry.usage()?.clone();
-                    usage.has_windows().then_some((harness, agent.pid, usage))
+                    let runs = usage.running(wall).next().is_some();
+                    runs.then_some((harness, agent.pid, usage))
                 })
                 .collect();
             if candidates.is_empty() {
@@ -4108,6 +4117,9 @@ impl SidebarState {
             let (harness, _, usage) = candidates.into_iter().next()?;
             Some((harness, usage))
         };
+        if harness_focused.is_some() {
+            return self.seen(on).and_then(from_seen);
+        }
         self.seen(on)
             .and_then(from_seen)
             .or_else(|| {
@@ -8217,12 +8229,7 @@ fn fresh_cached_usage(
     (harness, usage): &(agents::Harness, AgentUsage),
     wall: SystemTime,
 ) -> Option<(agents::Harness, AgentUsage)> {
-    let windows: Vec<_> = usage
-        .windows()
-        .iter()
-        .filter(|window| window.resets_at.is_none_or(|resets_at| resets_at > wall))
-        .cloned()
-        .collect();
+    let windows: Vec<_> = usage.running(wall).cloned().collect();
     AgentUsage::new(windows, None).map(|usage| (*harness, usage))
 }
 
