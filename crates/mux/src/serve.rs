@@ -175,7 +175,7 @@ impl mux_server::Mux for Service {
     }
 
     async fn info(&self, _: Request<api::InfoRequest>) -> Answer<api::InfoResponse> {
-        let (version, built) = (release::VERSION.to_owned(), release::BUILT);
+        let (version, built) = (release::VERSION.to_owned(), release::built());
         Ok(Response::new(api::InfoResponse { version, built }))
     }
 }

@@ -150,7 +150,7 @@ impl Unmatched {
 impl fmt::Display for Unmatched {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let pid = self.pid.map_or_default(|pid| format!(" (pid {pid})"));
-        let own = release::SAID.as_str();
+        let own = release::said();
         match &self.build {
             Some(build) if build.is_newer() => {
                 write!(f, "lune-mux {build}{pid} is newer than {own}")
@@ -1647,6 +1647,7 @@ mod tests {
 
     #[test]
     fn luned_refuses_to_stop_a_lune_mux_whose_socket_leads_back_to_it() {
+        lune_protocol::stamp!();
         let itself = Unmatched {
             pid: Some(rustix::process::getpid()),
             build: None,

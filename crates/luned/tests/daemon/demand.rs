@@ -431,7 +431,7 @@ fn lune_watch_starts_a_daemon_of_its_version_in_the_place_of_an_older_one() {
     assert_eq!(ended.signal(), Some(Signal::TERM.as_raw()));
     assert_ne!(pid(&current), older.pid());
     let said = info(host.vars());
-    let current = release::spelled(release::VERSION, release::BUILT);
+    let current = release::spelled(release::VERSION, release::built());
     assert!(said.starts_with(&format!("luned {current} ")), "{said}");
 }
 
@@ -443,14 +443,14 @@ fn lune_watch_goes_by_the_stamp_of_a_daemon_of_its_release() {
     let mut after = stand_in(&later, &stamped(u64::MAX), None);
     let said = refused(&later, Path::new(LUNE.as_str()));
     assert!(
-        said.contains(&format!("is newer than this lune, {}", *release::SAID)),
+        said.contains(&format!("is newer than this lune, {}", release::said())),
         "{said}"
     );
     assert_eq!(after.exit_status(), None);
 
     let host = Host::new();
     let mut before = stand_in(&host, &stamped(0), None);
-    if release::BUILT.is_some() {
+    if release::built().is_some() {
         let reached = pid(&watch(&host, Path::new(LUNE.as_str())));
         let _daemon = Detached {
             host: &host,
@@ -470,12 +470,13 @@ fn lune_watch_goes_by_the_stamp_of_a_daemon_of_its_release() {
 
 #[test]
 fn lune_and_luned_say_their_build_alike() {
+    lune_protocol::stamp!();
     for (program, name) in [(LUNE.as_str(), "lune"), (LUNED, "luned")] {
         let said = Command::new(program).arg("--version").output().unwrap();
         assert!(said.status.success(), "{name} --version failed");
         assert_eq!(
             String::from_utf8_lossy(&said.stdout),
-            format!("{name} {}\n", *release::SAID)
+            format!("{name} {}\n", release::said())
         );
     }
 }
@@ -511,7 +512,7 @@ fn lune_watch_refuses_a_daemon_newer_than_it_and_leaves_it_be() {
     let host = Host::new();
     let mut newer = stand_in(&host, NEWER, None);
     let said = refused(&host, Path::new(LUNE.as_str()));
-    let (pid, own) = (newer.pid(), release::SAID.as_str());
+    let (pid, own) = (newer.pid(), release::said());
     let both = format!("luned {NEWER} (pid {pid}) is newer than this lune, {own}");
     assert!(said.contains(&both), "{said}");
     assert!(said.contains(&format!("`kill {pid}`")), "{said}");
@@ -528,7 +529,7 @@ fn the_cli_asks_no_daemon_of_another_build_and_info_says_it_is_one() {
         assert!(!output.status.success(), "{said}");
         let theirs = format!("luned {version} (pid {})", other.pid());
         assert!(said.contains(&theirs), "{said}");
-        assert!(said.contains(release::SAID.as_str()), "{said}");
+        assert!(said.contains(release::said()), "{said}");
 
         let output = answered(host.vars().command(&LUNE).arg("info"));
         let out = String::from_utf8_lossy(&output.stdout);
@@ -536,7 +537,7 @@ fn the_cli_asks_no_daemon_of_another_build_and_info_says_it_is_one() {
         assert!(output.status.success(), "{said}");
         assert!(out.starts_with(&theirs), "{out}");
         assert!(
-            said.contains(&theirs) && said.contains(release::SAID.as_str()),
+            said.contains(&theirs) && said.contains(release::said()),
             "{said}"
         );
         assert_eq!(other.exit_status(), None);

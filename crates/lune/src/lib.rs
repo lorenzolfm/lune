@@ -80,7 +80,7 @@ pub use host::{App, Inbox, Launch};
 #[derive(Parser)]
 #[command(
     name = "lune",
-    version = release::SAID.as_str(),
+    version = release::said(),
     about = "The views of a worktree, terminals of lune's own multiplexer, beside a sidebar \
              of the projects on this machine and the others it watches, and what the agent in \
              each view is doing. With a command, ask luned, the daemon of this machine, \
@@ -469,6 +469,7 @@ mod tests {
 
     #[test]
     fn the_lune_skill_names_each_command_lune_help_lists_and_no_other() {
+        lune_protocol::stamp!();
         assert_eq!(unnamed(SKILL), Vec::<String>::new());
         assert_eq!(unlisted(SKILL), Vec::<String>::new());
         let stale = "Run `lune\nhere`, then:\n\n```sh\nlune prune --beside x   # no such \

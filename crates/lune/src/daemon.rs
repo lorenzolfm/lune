@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use luned::api::InfoResponse;
 use luned::folder::{self, ANOTHER_RUNS, Folder, LOCK, LOG, SOCKET};
-use luned::release::{self, Build, OWN, Other};
+use luned::release::{self, Build, Other};
 use luned::terminate::LUNED;
 use luned::{
     FolderMark, FolderNames, FolderWatch, LISTENING, PeerPid, ProcessExit, ReadyLine, Shared, log,
@@ -201,7 +201,9 @@ async fn probe(
                 && stopped.as_ref().is_some_and(|stopped| stopped.pid == pid)
             {
                 format!("luned {other} (pid {pid}) was stopped, and has not ended")
-            } else if !makes_way(other.build(), OWN, || *starting.get_or_init(build)) {
+            } else if !makes_way(other.build(), release::own(), || {
+                *starting.get_or_init(build)
+            }) {
                 return Err(kept(other, pid, starting.get().copied().flatten()));
             } else if let Some(pid) = pid {
                 match listener(folder, pid).await {
@@ -210,7 +212,7 @@ async fn probe(
                             "luned {other} (pid {pid}) is older than this lune, {}, \
                              but the kernel says another process listens on its socket, \
                              so lune stops none",
-                            *release::SAID
+                            release::said()
                         ));
                     }
                     Listener::Other => {
@@ -239,7 +241,7 @@ async fn probe(
                 return Err(format!(
                     "luned {other} is older than this lune, {}, but says no valid pid, so \
                      lune stops none",
-                    *release::SAID
+                    release::said()
                 ));
             }
         }
@@ -463,7 +465,7 @@ fn kept(other: &Other, pid: Option<PeerPid>, starting: Option<Build>) -> String 
         );
         return format!("{unmatched}, or {end} for this one to start its own");
     }
-    let (own, program) = (release::SAID.as_str(), luned());
+    let (own, program) = (release::said(), luned());
     let pid = pid.map_or_default(|pid| format!(" (pid {pid})"));
     let says = starting.map_or_else(|| "says no build".to_owned(), |it| format!("is {it}"));
     format!(
@@ -676,6 +678,7 @@ mod tests {
 
     #[test]
     fn a_newer_daemon_with_no_valid_pid_suggests_no_kill_command() {
+        lune_protocol::stamp!();
         let release::Of::Other(newer) = release::of("99.0.0", None) else {
             panic!("99.0.0 is another build");
         };

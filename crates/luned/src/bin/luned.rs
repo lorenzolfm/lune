@@ -12,7 +12,7 @@ use rustix::io::FdFlags;
 
 #[derive(Parser)]
 #[command(
-    version = release::SAID.as_str(),
+    version = release::said(),
     about = "The lune daemon of this host, for this user"
 )]
 #[command(args_conflicts_with_subcommands = true)]
@@ -29,6 +29,7 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    lune_protocol::stamp!();
     let args = Args::parse();
     if let Some(helper) = args.helper {
         return helper.run();

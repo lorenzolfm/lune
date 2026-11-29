@@ -704,7 +704,7 @@ impl Daemon for Host {
                 .claude_folder
                 .as_ref()
                 .map(|it| it.as_os_str().as_bytes().to_vec()),
-            built: release::BUILT,
+            built: release::built(),
             agy_folder: self
                 .agy_folder
                 .as_ref()
