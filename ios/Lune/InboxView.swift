@@ -15,6 +15,7 @@ struct InboxView: View {
                     MachineView()
                 }
             }
+            .moonlit()
             .navigationTitle("Inbox")
             .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
             .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
@@ -67,7 +68,7 @@ private struct InboxList: View {
         let flows = model.flows.filter { shows($0.machine) }
         let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
         let others = model.inbox.filter { !$0.waits && shows($0.machine) }
-        List {
+        MoonList {
             if !away.isEmpty {
                 Section {
                     ForEach(away, id: \.name) { machine in
@@ -85,7 +86,7 @@ private struct InboxList: View {
             }
             Section("Waiting") {
                 if waiting.isEmpty {
-                    Text("No agent waits for you").foregroundStyle(.secondary)
+                    Text("No agent waits for you").foregroundStyle(Palette.mute)
                 }
                 ForEach(waiting, id: \.self) { AgentRow(agent: $0) }
             }
@@ -131,18 +132,18 @@ private struct FlowRow: View {
                     Spacer()
                     Text(alert.flow.badge)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(alert.flow.badgeKind == .paused ? .red : .orange)
+                        .foregroundStyle(Palette.flow(alert.flow.badgeKind))
                 }
                 OnMachine(machine: alert.machine) {
                     Text(alert.projectName)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Palette.mute)
                         .lineLimit(1)
                 }
                 if let detail = alert.flow.detail {
                     Text(detail)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Palette.mute)
                         .lineLimit(2)
                 }
             }
@@ -169,18 +170,18 @@ private struct AgentRow: View {
                 if let since = agent.since {
                     Text(since, style: .relative)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Palette.mute)
                         .monospacedDigit()
                 }
             }
             OnMachine(machine: agent.machine) {
                 if let place = agent.place {
-                    Text(place).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    Text(place).font(.subheadline).foregroundStyle(Palette.mute).lineLimit(1)
                 }
             }
             Text(agent.status.words)
                 .font(.subheadline)
-                .foregroundStyle(agent.waits ? .orange : .secondary)
+                .foregroundStyle(Palette.status(waits: agent.waits))
         }
     }
 }

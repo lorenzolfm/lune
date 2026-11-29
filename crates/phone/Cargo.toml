@@ -12,6 +12,7 @@ crate-type = ["lib", "staticlib"]
 
 [dependencies]
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+lune-domain = { path = "../domain" }
 lune-protocol = { path = "../protocol" }
 prost = "0.14.4"
 prost-types = "0.14.4"

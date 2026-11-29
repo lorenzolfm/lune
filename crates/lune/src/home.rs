@@ -816,7 +816,7 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         home.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
         for cell in buffer.content().iter().filter(|cell| cell.symbol() != " ") {
-            assert!(moonlight::ALL.contains(&cell.fg) || cell.fg == ratatui::style::Color::Reset);
+            assert!(moonlight::all().contains(&cell.fg) || cell.fg == ratatui::style::Color::Reset);
         }
         (0..height)
             .map(|y| {

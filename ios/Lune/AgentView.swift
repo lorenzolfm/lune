@@ -14,30 +14,30 @@ struct AgentView: View {
 
     var body: some View {
         let agent = luned.agent(at: terminal)
-        List {
+        MoonList {
             if let agent {
                 Section {
                     Label(agent.machine, systemImage: "desktopcomputer")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Palette.mute)
                     if let place = agent.place {
-                        Text(place).foregroundStyle(.secondary)
+                        Text(place).foregroundStyle(Palette.mute)
                     }
                     Text(agent.status.words)
-                        .foregroundStyle(agent.waits ? .orange : .secondary)
+                        .foregroundStyle(Palette.status(waits: agent.waits))
                 }
             } else {
                 Section {
-                    Text("luned no longer shows this agent").foregroundStyle(.secondary)
+                    Text("luned no longer shows this agent").foregroundStyle(Palette.mute)
                 }
             }
             if let unanswered {
                 Section {
-                    Text(unanswered).foregroundStyle(.red)
+                    Text(unanswered).foregroundStyle(Palette.red)
                 }
             }
             if let unread {
                 Section {
-                    Text(unread).foregroundStyle(.red)
+                    Text(unread).foregroundStyle(Palette.red)
                 }
             }
             if let waiting {
@@ -112,7 +112,7 @@ struct AgentView: View {
             Button("Send") { answer(.text(text: words), on: waiting.at) }
                 .disabled(words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         case .unread(let why):
-            Text(why).foregroundStyle(.secondary)
+            Text(why).foregroundStyle(Palette.mute)
         }
     }
 

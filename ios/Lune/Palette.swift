@@ -1,0 +1,48 @@
+import LunePhone
+import SwiftUI
+
+enum Palette {
+    private static let moon = moonlight()
+    static let ink = Color(moon.ink)
+    static let text = Color(moon.text)
+    static let surface = Color(moon.surface)
+    static let lifted = Color(moon.lifted)
+    static let red = Color(moon.red)
+    static let mute = Color(moon.mute)
+    static let accent = Color(moon.accent)
+
+    static func flow(_ kind: FlowBadgeKind) -> Color {
+        Color(flowHue(kind: kind))
+    }
+
+    static func status(waits: Bool) -> Color {
+        waits ? accent : mute
+    }
+}
+
+struct MoonList<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        List {
+            Group { content }.listRowBackground(Palette.surface)
+        }
+        .moonlit()
+    }
+}
+
+extension View {
+    func moonlit() -> some View {
+        frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scrollContentBackground(.hidden)
+            .background(Palette.ink.ignoresSafeArea())
+    }
+}
+
+extension Color {
+    init(_ rgb: Rgb) {
+        self.init(
+            red: Double(rgb.red) / 255, green: Double(rgb.green) / 255,
+            blue: Double(rgb.blue) / 255)
+    }
+}

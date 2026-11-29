@@ -11,9 +11,9 @@ struct WorkView: View {
     @State private var tackling: Marked?
 
     var body: some View {
-        List {
+        MoonList {
             if let failed {
-                Text(failed).foregroundStyle(.red)
+                Text(failed).foregroundStyle(Palette.red)
             }
             switch listing?.listed {
             case .work(let open, let shownPulls, let morePulls)?:
@@ -27,13 +27,13 @@ struct WorkView: View {
                                 marked: marks(\.issues))
                         }
                         if shown.isEmpty {
-                            Text("No open issues").foregroundStyle(.secondary)
+                            Text("No open issues").foregroundStyle(Palette.mute)
                         }
                         if more {
-                            Text("and more").foregroundStyle(.secondary)
+                            Text("and more").foregroundStyle(Palette.mute)
                         }
                     case .off:
-                        Text("The repository has issues off").foregroundStyle(.secondary)
+                        Text("The repository has issues off").foregroundStyle(Palette.mute)
                     }
                 }
                 Section("Pull requests") {
@@ -50,14 +50,14 @@ struct WorkView: View {
                             marked: marks(\.pulls))
                     }
                     if shownPulls.isEmpty {
-                        Text("No open pull requests").foregroundStyle(.secondary)
+                        Text("No open pull requests").foregroundStyle(Palette.mute)
                     }
                     if morePulls {
-                        Text("and more").foregroundStyle(.secondary)
+                        Text("and more").foregroundStyle(Palette.mute)
                     }
                 }
             case .unhosted?:
-                Text("\(project.name) has no repository on GitHub").foregroundStyle(.secondary)
+                Text("\(project.name) has no repository on GitHub").foregroundStyle(Palette.mute)
             case nil:
                 if failed == nil {
                     ProgressView()
@@ -156,7 +156,7 @@ private struct Marking: View {
                 VStack(alignment: .leading) {
                     Text("#\(number) \(title)")
                     if !detail.isEmpty {
-                        Text(detail).font(.caption).foregroundStyle(.secondary)
+                        Text(detail).font(.caption).foregroundStyle(Palette.mute)
                     }
                 }
             }

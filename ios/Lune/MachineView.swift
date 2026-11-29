@@ -7,7 +7,7 @@ struct MachineView: View {
     @State private var refused: String?
 
     var body: some View {
-        Form {
+        MoonList {
             if !luned.reaches.isEmpty {
                 Section("Watched") {
                     ForEach(luned.reaches) { reach in
@@ -37,7 +37,7 @@ struct MachineView: View {
                 Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let refused {
-                    Text(refused).foregroundStyle(.red)
+                    Text(refused).foregroundStyle(Palette.red)
                 }
             } header: {
                 Text("Add a machine")
@@ -73,16 +73,16 @@ struct ReachWords: View {
     var body: some View {
         switch reached {
         case .reached:
-            Text("Reached").foregroundStyle(.secondary)
+            Text("Reached").foregroundStyle(Palette.mute)
         case .reaching:
-            Text("Reaching…").foregroundStyle(.secondary)
+            Text("Reaching…").foregroundStyle(Palette.mute)
         case .unreached(let why, let since):
             VStack(alignment: .leading, spacing: 2) {
                 if let since {
                     Text("Last reached \(Text(since, style: .relative)) ago")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Palette.mute)
                 }
-                Text(why).foregroundStyle(.red)
+                Text(why).foregroundStyle(Palette.red)
             }
         }
     }
@@ -95,10 +95,10 @@ struct MachineChip: View {
         Label(name, systemImage: "desktopcomputer")
             .labelStyle(.titleAndIcon)
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Palette.mute)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(.quaternary, in: Capsule())
+            .background(Palette.lifted, in: Capsule())
             .fixedSize()
     }
 }

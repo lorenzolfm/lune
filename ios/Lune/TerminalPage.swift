@@ -18,13 +18,11 @@ private enum Seeing {
 private struct Viewing: Equatable {
     let opens: UInt64
     let active: Bool
-    let appearance: Appearance
 }
 
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var phase
     @State private var seeing = Seeing.opening
     @State private var opens: UInt64 = 0
@@ -36,16 +34,17 @@ struct TerminalPage: View {
 
     var body: some View {
         content
+            .moonlit()
             .navigationTitle(place.title)
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .top) {
                 if let failed {
                     Label(failed, systemImage: "exclamationmark.triangle")
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Palette.red)
                         .padding(.horizontal)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.bar)
+                        .background(Palette.surface)
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -56,13 +55,9 @@ struct TerminalPage: View {
                         type: { type($0, into: view) })
                 }
             }
-            .task(id: Viewing(opens: opens, active: phase == .active, appearance: appearance)) {
+            .task(id: Viewing(opens: opens, active: phase == .active)) {
                 await show()
             }
-    }
-
-    private var appearance: Appearance {
-        scheme == .dark ? .dark : .light
     }
 
     @ViewBuilder
@@ -94,7 +89,7 @@ struct TerminalPage: View {
         if case .closed = seeing { return }
         let view: TerminalView
         do {
-            view = try luned.terminal(place.terminal, appearance: appearance)
+            view = try luned.terminal(place.terminal)
         } catch {
             seeing = .ended(reason(error))
             return
@@ -185,9 +180,9 @@ private struct KeyBar: View {
                         ctrl.toggle()
                     } label: {
                         keyFace("ctrl")
-                            .foregroundStyle(ctrl ? Color(.systemBackground) : Color.accentColor)
+                            .foregroundStyle(ctrl ? Palette.ink : Palette.accent)
                             .background(
-                                ctrl ? Color.accentColor : .clear,
+                                ctrl ? Palette.accent : .clear,
                                 in: RoundedRectangle(cornerRadius: 8))
                     }
                     .accessibilityAddTraits(ctrl ? .isSelected : [])
@@ -217,7 +212,7 @@ private struct KeyBar: View {
         .font(.system(.body, design: .monospaced))
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .padding(.vertical, 4)
-        .background(.bar)
+        .background(Palette.surface)
     }
 
     private func key(_ label: String, action: @escaping () -> Void) -> some View {

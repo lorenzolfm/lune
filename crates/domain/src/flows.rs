@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use lune_protocol::github::PullPage;
+use lune_protocol::moonlight::{self, Rgb};
 use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
 
@@ -1018,7 +1019,7 @@ pub enum FlowPhase {
     Done(FlowDone),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FlowBadgeKind {
     Running,
     WaitingInteractive,
@@ -1029,6 +1030,17 @@ pub enum FlowBadgeKind {
 }
 
 impl FlowBadgeKind {
+    #[must_use]
+    pub const fn hue(self) -> Rgb {
+        match self {
+            FlowBadgeKind::Running => moonlight::CYAN,
+            FlowBadgeKind::WaitingInteractive => moonlight::ACCENT,
+            FlowBadgeKind::ConfirmMerge | FlowBadgeKind::ReadyToMerge => moonlight::GREEN,
+            FlowBadgeKind::Paused => moonlight::RED,
+            FlowBadgeKind::Merged => moonlight::MAUVE,
+        }
+    }
+
     #[must_use]
     pub const fn to_api(self) -> api::FlowBadgeKind {
         match self {

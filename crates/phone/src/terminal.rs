@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use lune_protocol::moonlight;
 use lune_protocol::mux::v1 as mux;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
@@ -24,12 +25,6 @@ const _: () = assert!(SIDE_MAX < u16::MAX);
 const CLOSED: &str = "the phone closed this terminal";
 
 const HELD: &str = "the view holds the sender of what it is shown";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum Appearance {
-    Light,
-    Dark,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Rgb {
@@ -165,82 +160,72 @@ const fn rgb(red: u8, green: u8, blue: u8) -> Rgb {
     Rgb { red, green, blue }
 }
 
-const DARK: Palette = Palette {
-    foreground: rgb(229, 229, 234),
-    background: rgb(28, 28, 30),
-    ansi: [
-        rgb(44, 44, 46),
-        rgb(255, 105, 97),
-        rgb(48, 209, 88),
-        rgb(255, 214, 10),
-        rgb(64, 156, 255),
-        rgb(218, 143, 255),
-        rgb(100, 210, 255),
-        rgb(209, 209, 214),
-        rgb(99, 99, 102),
-        rgb(255, 140, 133),
-        rgb(102, 230, 133),
-        rgb(255, 230, 102),
-        rgb(112, 182, 255),
-        rgb(232, 182, 255),
-        rgb(150, 228, 255),
-        rgb(255, 255, 255),
-    ],
-};
+const fn rgb_of(moonlight::Rgb { red, green, blue }: moonlight::Rgb) -> Rgb {
+    rgb(red, green, blue)
+}
 
-const LIGHT: Palette = Palette {
-    foreground: rgb(28, 28, 30),
-    background: rgb(255, 255, 255),
-    ansi: [
-        rgb(28, 28, 30),
-        rgb(196, 40, 30),
-        rgb(36, 138, 61),
-        rgb(160, 110, 0),
-        rgb(0, 88, 208),
-        rgb(137, 68, 171),
-        rgb(0, 113, 164),
-        rgb(142, 142, 147),
-        rgb(99, 99, 102),
-        rgb(215, 0, 21),
-        rgb(36, 160, 70),
-        rgb(178, 128, 0),
-        rgb(0, 100, 230),
-        rgb(160, 80, 200),
-        rgb(0, 130, 190),
-        rgb(199, 199, 204),
-    ],
-};
+const fn same(one: Rgb, other: Rgb) -> bool {
+    one.red == other.red && one.green == other.green && one.blue == other.blue
+}
 
-impl Appearance {
-    fn palette(self) -> &'static Palette {
-        match self {
-            Appearance::Light => &LIGHT,
-            Appearance::Dark => &DARK,
-        }
-    }
-
-    fn greeting(self) -> mux::Greeting {
-        let palette = self.palette();
-        let mux_rgb = |Rgb { red, green, blue }: Rgb| mux::Rgb {
-            red: red.into(),
-            green: green.into(),
-            blue: blue.into(),
-        };
-        let colours = mux::Colours {
-            foreground: Some(mux_rgb(palette.foreground)),
-            background: Some(mux_rgb(palette.background)),
-        };
-        mux::Greeting {
-            colours: Some(colours),
-            runs_in: None,
-        }
+impl From<moonlight::Rgb> for Rgb {
+    fn from(colour: moonlight::Rgb) -> Rgb {
+        rgb_of(colour)
     }
 }
 
-fn indexed(palette: &Palette, index: u8) -> Rgb {
+const MOONLIGHT: Palette = Palette {
+    foreground: rgb_of(moonlight::TEXT),
+    background: rgb_of(moonlight::INK),
+    ansi: [
+        rgb_of(moonlight::LIFTED),
+        rgb_of(moonlight::RED),
+        rgb_of(moonlight::GREEN),
+        rgb_of(moonlight::YELLOW),
+        rgb_of(moonlight::BLUE),
+        rgb_of(moonlight::MAUVE),
+        rgb_of(moonlight::CYAN),
+        rgb_of(moonlight::TEXT),
+        rgb_of(moonlight::MUTE),
+        rgb_of(moonlight::RED),
+        rgb_of(moonlight::GREEN),
+        rgb_of(moonlight::YELLOW),
+        rgb_of(moonlight::BLUE),
+        rgb_of(moonlight::MAUVE),
+        rgb_of(moonlight::CYAN),
+        rgb_of(moonlight::TEXT),
+    ],
+};
+
+const _: () = assert!(!same(MOONLIGHT.foreground, MOONLIGHT.background));
+const _: () = {
+    let mut index = 0;
+    while index < MOONLIGHT.ansi.len() {
+        assert!(!same(MOONLIGHT.ansi[index], MOONLIGHT.background));
+        index += 1;
+    }
+};
+
+fn greeting() -> mux::Greeting {
+    let mux_rgb = |Rgb { red, green, blue }: Rgb| mux::Rgb {
+        red: red.into(),
+        green: green.into(),
+        blue: blue.into(),
+    };
+    let colours = mux::Colours {
+        foreground: Some(mux_rgb(MOONLIGHT.foreground)),
+        background: Some(mux_rgb(MOONLIGHT.background)),
+    };
+    mux::Greeting {
+        colours: Some(colours),
+        runs_in: None,
+    }
+}
+
+fn indexed(index: u8) -> Rgb {
     let level = |step: u8| if step == 0 { 0 } else { 55 + 40 * step };
     match index {
-        0..=15 => palette.ansi[usize::from(index)],
+        0..=15 => MOONLIGHT.ansi[usize::from(index)],
         16..=231 => {
             let cube = index - 16;
             rgb(level(cube / 36), level(cube / 6 % 6), level(cube % 6))
@@ -252,13 +237,13 @@ fn indexed(palette: &Palette, index: u8) -> Rgb {
     }
 }
 
-fn colour(palette: &Palette, colour: Option<&mux::Colour>) -> Result<Option<Rgb>, String> {
+fn colour(colour: Option<&mux::Colour>) -> Result<Option<Rgb>, String> {
     let Some(colour) = colour else {
         return Ok(None);
     };
     let byte = |value: u32| u8::try_from(value).ok();
     let read = match colour.is.as_ref().ok_or("a colour is none")? {
-        mux::colour::Is::Palette(index) => byte(*index).map(|index| indexed(palette, index)),
+        mux::colour::Is::Palette(index) => byte(*index).map(indexed),
         mux::colour::Is::Rgb(given) => match (byte(given.red), byte(given.green), byte(given.blue))
         {
             (Some(red), Some(green), Some(blue)) => Some(rgb(red, green, blue)),
@@ -293,10 +278,10 @@ struct Look {
 }
 
 impl Look {
-    fn of(palette: &Palette, style: Option<&mux::Style>) -> Result<Look, String> {
+    fn of(style: Option<&mux::Style>) -> Result<Look, String> {
         let Some(style) = style else {
             let plain = Look {
-                foreground: palette.foreground,
+                foreground: MOONLIGHT.foreground,
                 background: None,
                 bold: false,
                 italic: false,
@@ -305,13 +290,13 @@ impl Look {
             };
             return Ok(plain);
         };
-        let mut foreground =
-            colour(palette, style.foreground.as_ref())?.unwrap_or(palette.foreground);
-        let mut background = colour(palette, style.background.as_ref())?;
+        let mut foreground = colour(style.foreground.as_ref())?.unwrap_or(MOONLIGHT.foreground);
+        let mut background = colour(style.background.as_ref())?;
         if style.inverse {
-            (foreground, background) = (background.unwrap_or(palette.background), Some(foreground));
+            (foreground, background) =
+                (background.unwrap_or(MOONLIGHT.background), Some(foreground));
         }
-        let behind = background.unwrap_or(palette.background);
+        let behind = background.unwrap_or(MOONLIGHT.background);
         if style.faint {
             foreground = halfway(foreground, behind);
         }
@@ -390,7 +375,7 @@ fn grapheme(grapheme: String) -> Result<String, String> {
     Ok(grapheme)
 }
 
-fn row(palette: &Palette, line: mux::Line, width: u16) -> Result<Row, String> {
+fn row(line: mux::Line, width: u16) -> Result<Row, String> {
     let ending = mux::Ending::try_from(line.ending).unwrap_or(mux::Ending::Unspecified);
     let blank_end = match ending {
         mux::Ending::Here | mux::Ending::Wraps => 0,
@@ -403,7 +388,7 @@ fn row(palette: &Palette, line: mux::Line, width: u16) -> Result<Row, String> {
     let mut open: Option<Open> = None;
     let mut column: u16 = 0;
     for glyph in line.glyphs {
-        let look = Look::of(palette, glyph.style.as_ref())?;
+        let look = Look::of(glyph.style.as_ref())?;
         let (text, glyph_width) = match glyph.shows.ok_or("a glyph shows nothing")? {
             mux::glyph::Shows::Blank(mux::Blank {}) => (" ".to_owned(), 1),
             mux::glyph::Shows::Narrow(mux::Narrow { grapheme: given }) => (grapheme(given)?, 1),
@@ -494,15 +479,11 @@ enum Seen {
 
 struct Painter {
     terminal: mux::TerminalKey,
-    palette: &'static Palette,
 }
 
 impl Painter {
-    fn new(terminal: mux::TerminalKey, appearance: Appearance) -> Painter {
-        Painter {
-            terminal,
-            palette: appearance.palette(),
-        }
+    fn new(terminal: mux::TerminalKey) -> Painter {
+        Painter { terminal }
     }
 
     fn painted(&self, seen: &mut Seen, frame: mux::Frame) -> Result<bool, String> {
@@ -526,7 +507,6 @@ impl Painter {
             .cursor
             .map(|cursor| cursor_of(&cursor, size))
             .transpose()?;
-        let palette = self.palette;
         match frame.rows.ok_or("a frame has no rows")? {
             mux::frame::Rows::Whole(mux::Whole { lines }) => {
                 if lines.len() != usize::from(size.height) {
@@ -536,9 +516,9 @@ impl Painter {
                         lines.len()
                     ));
                 }
-                let rows = lines.into_iter().map(|line| row(palette, line, size.width));
+                let rows = lines.into_iter().map(|line| row(line, size.width));
                 let rows = rows.collect::<Result<_, _>>()?;
-                let (foreground, background) = (palette.foreground, palette.background);
+                let (foreground, background) = (MOONLIGHT.foreground, MOONLIGHT.background);
                 let width = size.width;
                 let grid = Grid {
                     width,
@@ -571,11 +551,7 @@ impl Painter {
                     }
                     rows_painted.push((
                         at,
-                        row(
-                            palette,
-                            line.ok_or("a row of a frame has no line")?,
-                            size.width,
-                        )?,
+                        row(line.ok_or("a row of a frame has no line")?, size.width)?,
                     ));
                 }
                 for (at, row) in rows_painted {
@@ -760,14 +736,13 @@ impl TerminalView {
         handle: &Handle,
         on: Option<api::On>,
         key: &TerminalKey,
-        appearance: Appearance,
     ) -> Arc<TerminalView> {
         let api::TerminalKey { id, made_at } = key.to_api();
         let terminal = mux::TerminalKey { id, made_at };
         let (says, heard) = mpsc::channel(SAID_HELD);
         let hello = frames_request::Hello {
             on,
-            greeting: Some(appearance.greeting()),
+            greeting: Some(greeting()),
         };
         let hello = api::FramesRequest {
             event: Some(frames_request::Event::Hello(hello)),
@@ -781,7 +756,7 @@ impl TerminalView {
             says.try_send(first_word)
                 .expect("the first words fit before any other is said");
         }
-        let painter = Painter::new(terminal, appearance);
+        let painter = Painter::new(terminal);
         let (tell, seen) = watch::channel(Seen::Opening);
         let tell = Arc::new(tell);
         let telling = Arc::clone(&tell);
@@ -885,9 +860,9 @@ mod tests {
     }
 
     impl Screen {
-        fn new(appearance: Appearance) -> Screen {
+        fn new() -> Screen {
             Screen {
-                painter: Painter::new(key_of(), appearance),
+                painter: Painter::new(key_of()),
                 seen: Seen::Opening,
             }
         }
@@ -1000,7 +975,7 @@ mod tests {
 
     #[test]
     fn a_row_is_drawn_in_runs_of_one_look_with_a_wide_glyph_alone_and_blank_ends_left_out() {
-        let mut screen = Screen::new(Appearance::Dark);
+        let mut screen = Screen::new();
         let red = mux::Style {
             foreground: Some(palette_colour(1)),
             ..mux::Style::default()
@@ -1024,20 +999,20 @@ mod tests {
         );
         let runs = &grid.rows[0].runs;
         assert_eq!((runs[2].width, runs[3].width), (2, 3));
-        assert_eq!(runs[1].foreground, DARK.ansi[1]);
+        assert_eq!(runs[1].foreground, MOONLIGHT.ansi[1]);
         assert_eq!(
-            runs[0].foreground, DARK.foreground,
-            "a glyph of no colour is in the appearance's"
+            runs[0].foreground, MOONLIGHT.foreground,
+            "a glyph of no colour is in the palette's"
         );
         assert_eq!(
             (grid.foreground, grid.background),
-            (DARK.foreground, DARK.background)
+            (MOONLIGHT.foreground, MOONLIGHT.background)
         );
     }
 
     #[test]
     fn a_changed_frame_redraws_only_its_rows_of_the_screen_seen_whole_before() {
-        let mut screen = Screen::new(Appearance::Light);
+        let mut screen = Screen::new();
         let unseen = screen.apply(changed(1, 2, vec![(0, line(vec![narrow("a")]))]));
         assert!(unseen.unwrap_err().contains("has not seen whole"));
         screen
@@ -1075,7 +1050,7 @@ mod tests {
 
     #[test]
     fn a_frame_that_does_not_fit_its_size_or_terminal_does_not_draw() {
-        let mut screen = Screen::new(Appearance::Dark);
+        let mut screen = Screen::new();
         let short = screen.apply(whole(3, vec![line(vec![narrow("a")])]));
         assert_eq!(short.unwrap_err(), "a row of 3 columns has glyphs of 1");
         let long = screen.apply(whole(2, vec![line(vec![narrow("a"), wide("日")])]));
@@ -1163,7 +1138,7 @@ mod tests {
 
     #[test]
     fn a_look_turns_inverse_faint_and_invisible_into_the_colours_it_paints() {
-        let look = |style: mux::Style| Look::of(&DARK, Some(&style)).unwrap();
+        let look = |style: mux::Style| Look::of(Some(&style)).unwrap();
         let blue = mux::Colour {
             is: Some(mux::colour::Is::Rgb(mux::Rgb {
                 red: 0,
@@ -1178,7 +1153,7 @@ mod tests {
         });
         assert_eq!(
             (inverse.foreground, inverse.background),
-            (rgb(0, 0, 200), Some(DARK.foreground))
+            (rgb(0, 0, 200), Some(MOONLIGHT.foreground))
         );
         let plain_inverse = look(mux::Style {
             inverse: true,
@@ -1186,23 +1161,23 @@ mod tests {
         });
         assert_eq!(
             (plain_inverse.foreground, plain_inverse.background),
-            (DARK.background, Some(DARK.foreground))
+            (MOONLIGHT.background, Some(MOONLIGHT.foreground))
         );
-        let white = Some(palette_colour(15));
+        let bright_white = Some(palette_colour(15));
         let faint = look(mux::Style {
-            foreground: white,
+            foreground: bright_white,
             faint: true,
             ..mux::Style::default()
         });
         assert_eq!(
             faint.foreground,
-            halfway(rgb(255, 255, 255), DARK.background)
+            halfway(MOONLIGHT.ansi[15], MOONLIGHT.background)
         );
         let hidden = look(mux::Style {
             invisible: true,
             ..mux::Style::default()
         });
-        assert_eq!(hidden.foreground, DARK.background);
+        assert_eq!(hidden.foreground, MOONLIGHT.background);
         let curly = look(mux::Style {
             underline: mux::Underline::Curly.into(),
             ..mux::Style::default()
@@ -1220,7 +1195,7 @@ mod tests {
             ..mux::Style::default()
         };
         assert!(
-            Look::of(&DARK, Some(&past))
+            Look::of(Some(&past))
                 .unwrap_err()
                 .contains("is of none a terminal has")
         );
@@ -1228,14 +1203,13 @@ mod tests {
 
     #[test]
     fn the_256_colours_are_the_phone_s_sixteen_then_xterm_s_cube_and_greys() {
-        assert_eq!(indexed(&LIGHT, 4), LIGHT.ansi[4]);
-        assert_eq!(indexed(&DARK, 4), DARK.ansi[4]);
-        assert_eq!(indexed(&DARK, 16), rgb(0, 0, 0));
-        assert_eq!(indexed(&DARK, 196), rgb(255, 0, 0));
-        assert_eq!(indexed(&DARK, 110), rgb(135, 175, 215));
-        assert_eq!(indexed(&DARK, 231), rgb(255, 255, 255));
-        assert_eq!(indexed(&DARK, 232), rgb(8, 8, 8));
-        assert_eq!(indexed(&DARK, 255), rgb(238, 238, 238));
+        assert_eq!(indexed(4), MOONLIGHT.ansi[4]);
+        assert_eq!(indexed(16), rgb(0, 0, 0));
+        assert_eq!(indexed(196), rgb(255, 0, 0));
+        assert_eq!(indexed(110), rgb(135, 175, 215));
+        assert_eq!(indexed(231), rgb(255, 255, 255));
+        assert_eq!(indexed(232), rgb(8, 8, 8));
+        assert_eq!(indexed(255), rgb(238, 238, 238));
     }
 
     fn pressed(
@@ -1313,20 +1287,21 @@ mod tests {
     }
 
     #[test]
-    fn a_greeting_tells_luned_the_appearance_s_colours() {
-        let colours = Appearance::Light.greeting().colours.unwrap();
-        let white = mux::Rgb {
-            red: 255,
-            green: 255,
-            blue: 255,
+    fn a_greeting_tells_luned_moonlight_s_colours() {
+        let colours = greeting().colours.unwrap();
+        let moonlight::Rgb { red, green, blue } = moonlight::INK;
+        let ink = mux::Rgb {
+            red: red.into(),
+            green: green.into(),
+            blue: blue.into(),
         };
-        assert_eq!(colours.background, Some(white));
-        assert_eq!(Appearance::Dark.greeting().runs_in, None);
+        assert_eq!(colours.background, Some(ink));
+        assert_eq!(greeting().runs_in, None);
     }
 
     #[test]
     fn a_frame_after_the_end_changes_nothing() {
-        let painter = Painter::new(key_of(), Appearance::Dark);
+        let painter = Painter::new(key_of());
         let (tell, seen) = watch::channel(Seen::Opening);
         shown(&tell, &painter, whole(1, vec![line(vec![narrow("a")])])).unwrap();
         ended(&tell, End::Closed);
@@ -1346,7 +1321,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let painter = Painter::new(key_of(), Appearance::Dark);
+        let painter = Painter::new(key_of());
         let (tell, heard) = mpsc::channel(SAID_HELD);
         let (tell_seen, seen) = watch::channel(Seen::Opening);
         let tell_seen = Arc::new(tell_seen);

@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    Appearance, At, Came, Core, Found, Framed, Grid, Held, KeyName, Landed, Listed, Marked, Model,
+    At, Came, Core, Found, Framed, Grid, Held, KeyName, Landed, Listed, Marked, Model,
     NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase, Refusals, Step, Telling,
     TerminalView, Unanswered, View, Watched, Worktree, gathered, waits,
 };
@@ -424,7 +424,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
     else {
         panic!("the shell's view has its terminal");
     };
-    let view = phone.core.terminal(None, &shell, Appearance::Dark);
+    let view = phone.core.terminal(None, &shell);
     let (first, at_the_prompt) = prompted(&phone, &view);
     assert_eq!(first.scrolled_back, 0);
 
@@ -465,7 +465,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
         |grid| grid.scrolled_back == 0,
     );
 
-    let again = phone.core.terminal(None, &shell, Appearance::Light);
+    let again = phone.core.terminal(None, &shell);
     shows(&phone, &again, "the terminal's screen shown twice", |_| {
         true
     });
@@ -487,7 +487,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
         "{closed:?}"
     );
     phone.sees("the shell's view gone", |model| keyed(model) == 1);
-    let unmade = phone.core.terminal(None, &shell, Appearance::Light);
+    let unmade = phone.core.terminal(None, &shell);
     let refused = phone.block_on(Patience::begun().awaited("luned refuses it", unmade.next()));
     assert!(
         matches!(refused, Framed::Refused { .. }),
@@ -1096,7 +1096,7 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
     owned.stop_daemon();
     phone.loses("luned ended before terminal");
     owned.start_daemon();
-    let view = phone.core.terminal(None, &key, Appearance::Dark);
+    let view = phone.core.terminal(None, &key);
     shows(&phone, &view, "the terminal opens", |_| true);
     back(&phone);
     view.close();

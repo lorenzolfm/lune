@@ -6651,7 +6651,7 @@ mod tests {
         let content = buffer.content().iter();
         for cell in content.filter(|cell| !matches!(cell.symbol(), "z" | " ")) {
             assert!(
-                moonlight::ALL.contains(&cell.fg),
+                moonlight::all().contains(&cell.fg),
                 "{:?} in {:?}",
                 cell.symbol(),
                 cell.fg

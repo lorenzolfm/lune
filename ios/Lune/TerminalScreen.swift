@@ -149,7 +149,7 @@ struct TerminalScreen: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.thinMaterial, in: Capsule())
+            .background(Palette.surface, in: Capsule())
             .padding(.top, 8)
         }
     }
@@ -227,13 +227,5 @@ struct GridCanvas: View {
             return Path(
                 CGRect(x: left, y: top + cell.height - line, width: cell.width, height: line))
         }
-    }
-}
-
-extension Color {
-    init(_ rgb: Rgb) {
-        self.init(
-            red: Double(rgb.red) / 255, green: Double(rgb.green) / 255,
-            blue: Double(rgb.blue) / 255)
     }
 }

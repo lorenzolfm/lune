@@ -13,7 +13,7 @@ struct NewAgentView: View {
     @State private var failed: String?
 
     var body: some View {
-        Form {
+        MoonList {
             Section("Branch") {
                 TextField("fix-the-thing", text: $branch)
                     .textInputAutocapitalization(.never)
@@ -30,7 +30,7 @@ struct NewAgentView: View {
             }
             if let failed {
                 Section {
-                    Text(failed).foregroundStyle(.red)
+                    Text(failed).foregroundStyle(Palette.red)
                 }
             }
         }
