@@ -610,12 +610,19 @@ pub enum Mergeable {
 pub enum MergeStateStatus {
     Clean,
     HasHooks,
-    Blocked,
+    Blocked(Blocker),
     Behind,
     Dirty,
     Unstable,
     Draft,
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Blocker {
+    ReviewRequired,
+    ChangesRequested,
+    Unsaid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2120,10 +2127,25 @@ impl FlowRun {
             return;
         }
 
+        assert_eq!(snapshot.pending_checks, 0);
+        assert_eq!(snapshot.failed_checks, 0);
         match snapshot.merge_state {
-            MergeStateStatus::Blocked => {
-                let detail = format!("{url} is blocked by branch protection or review");
+            MergeStateStatus::Blocked(Blocker::ReviewRequired) => {
+                let detail = format!("{url} needs an approving review");
                 self.pause_land_wait(PauseReason::PullRequestBlocked, detail, effects);
+            }
+            MergeStateStatus::Blocked(Blocker::ChangesRequested) => {
+                let detail = format!("{url} has a review that requests changes");
+                self.pause_land_wait(PauseReason::PullRequestBlocked, detail, effects);
+            }
+            MergeStateStatus::Blocked(Blocker::Unsaid) => {
+                if waited_secs >= PR_INDEX_SECS_MAX {
+                    let detail = format!(
+                        "{url} is still blocked after {waited_secs}s with no check pending \
+                         or failed; a required check may not have reported"
+                    );
+                    self.pause_land_wait(PauseReason::PullRequestBlocked, detail, effects);
+                }
             }
             MergeStateStatus::Unstable => {
                 let detail =
@@ -3411,7 +3433,7 @@ mod tests {
                 '3',
                 PrState::Open,
                 Mergeable::Mergeable,
-                MergeStateStatus::Blocked,
+                MergeStateStatus::Blocked(Blocker::ReviewRequired),
                 0,
                 0,
                 5,
@@ -4111,6 +4133,54 @@ mod tests {
     }
 
     #[test]
+    fn a_block_waits_for_a_required_check_to_report_unless_a_review_is_due() {
+        let mut run = land_only(FlowMode::Unattended);
+        run.handle(FlowEvent::PushFinished {
+            result: Ok(oid('c')),
+            now_secs: 1000,
+        });
+        let open = |merge_state, pending, passed| {
+            pr(
+                'c',
+                PrState::Open,
+                Mergeable::Mergeable,
+                merge_state,
+                pending,
+                0,
+                passed,
+            )
+        };
+        let after_settle = 1000 + CI_SETTLE_SECS_DEFAULT + 6;
+
+        let mut reviewed = run.clone();
+        reviewed.handle(FlowEvent::PrSnapshot {
+            snapshot: open(MergeStateStatus::Blocked(Blocker::ChangesRequested), 0, 1),
+            now_secs: after_settle,
+        });
+        assert_eq!(
+            reviewed.summary().pause_reason,
+            Some(PauseReason::PullRequestBlocked)
+        );
+
+        let effects = run.handle(FlowEvent::PrSnapshot {
+            snapshot: open(MergeStateStatus::Blocked(Blocker::Unsaid), 0, 1),
+            now_secs: after_settle,
+        });
+        assert_eq!(effects, Vec::new());
+        assert_eq!(run.summary().pause_reason, None);
+        let effects = run.handle(FlowEvent::PrSnapshot {
+            snapshot: open(MergeStateStatus::Blocked(Blocker::Unsaid), 1, 1),
+            now_secs: after_settle + 20,
+        });
+        assert_eq!(effects, Vec::new());
+        let effects = run.handle(FlowEvent::PrSnapshot {
+            snapshot: open(MergeStateStatus::Clean, 0, 2),
+            now_secs: after_settle + 200,
+        });
+        assert!(matches!(effects.as_slice(), [FlowEffect::MergePr { .. }]));
+    }
+
+    #[test]
     fn waiting_for_the_pull_request_times_out_into_a_pause() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
@@ -4149,8 +4219,37 @@ mod tests {
             Some(PauseReason::PullRequestStateUnknown)
         );
 
+        let mut blocked = run.clone();
+        let unreported = pr(
+            'c',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Blocked(Blocker::Unsaid),
+            0,
+            0,
+            1,
+        );
+        let effects = blocked.handle(FlowEvent::PrSnapshot {
+            snapshot: unreported.clone(),
+            now_secs: early,
+        });
+        assert_eq!(effects, Vec::new());
+        blocked.handle(FlowEvent::PrSnapshot {
+            snapshot: unreported,
+            now_secs: late,
+        });
+        assert_eq!(
+            blocked.summary().pause_reason,
+            Some(PauseReason::PullRequestBlocked)
+        );
+
         let mut pending = run.clone();
-        let running = open('c', Mergeable::Mergeable, MergeStateStatus::Blocked, 2);
+        let running = open(
+            'c',
+            Mergeable::Mergeable,
+            MergeStateStatus::Blocked(Blocker::Unsaid),
+            2,
+        );
         let effects = pending.handle(FlowEvent::PrSnapshot {
             snapshot: running.clone(),
             now_secs: 1000 + CHECKS_WAIT_SECS_MAX - 1,

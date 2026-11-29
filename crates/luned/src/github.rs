@@ -38,7 +38,7 @@ pub struct Found {
 
 const VIEWED: &str = concat!(
     "state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,",
-    "headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus",
+    "headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision",
 );
 
 #[derive(Deserialize)]
@@ -58,7 +58,32 @@ struct Viewed {
     #[serde(default)]
     mergeable: Option<GhMergeability>,
     #[serde(default)]
-    merge_state_status: Option<String>,
+    merge_state_status: Option<GhMergeState>,
+    #[serde(default)]
+    review_decision: Option<GhReviewDecision>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum GhMergeState {
+    Behind,
+    Blocked,
+    Clean,
+    Dirty,
+    Draft,
+    HasHooks,
+    Unstable,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum GhReviewDecision {
+    ReviewRequired,
+    ChangesRequested,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -169,7 +194,7 @@ fn parse(said: &[u8]) -> Result<Pulled, String> {
         _ => None,
     };
     let mergeable = flow_mergeable(viewed.mergeable);
-    let merge_state = parse_merge_state(viewed.merge_state_status.as_deref());
+    let merge_state = flow_merge_state(viewed.merge_state_status, viewed.review_decision);
     Ok(Pulled {
         pull_request: PullRequest {
             page,
@@ -198,17 +223,24 @@ fn flow_mergeable(said: Option<GhMergeability>) -> lune_domain::flows::Mergeable
     }
 }
 
-fn parse_merge_state(raw: Option<&str>) -> lune_domain::flows::MergeStateStatus {
-    use lune_domain::flows::MergeStateStatus;
-    match raw {
-        Some("BEHIND") => MergeStateStatus::Behind,
-        Some("BLOCKED") => MergeStateStatus::Blocked,
-        Some("CLEAN") => MergeStateStatus::Clean,
-        Some("DIRTY") => MergeStateStatus::Dirty,
-        Some("DRAFT") => MergeStateStatus::Draft,
-        Some("HAS_HOOKS") => MergeStateStatus::HasHooks,
-        Some("UNSTABLE") => MergeStateStatus::Unstable,
-        _ => MergeStateStatus::Unknown,
+fn flow_merge_state(
+    merge_state: Option<GhMergeState>,
+    review: Option<GhReviewDecision>,
+) -> lune_domain::flows::MergeStateStatus {
+    use lune_domain::flows::{Blocker, MergeStateStatus};
+    match merge_state {
+        Some(GhMergeState::Behind) => MergeStateStatus::Behind,
+        Some(GhMergeState::Blocked) => MergeStateStatus::Blocked(match review {
+            Some(GhReviewDecision::ReviewRequired) => Blocker::ReviewRequired,
+            Some(GhReviewDecision::ChangesRequested) => Blocker::ChangesRequested,
+            Some(GhReviewDecision::Other) | None => Blocker::Unsaid,
+        }),
+        Some(GhMergeState::Clean) => MergeStateStatus::Clean,
+        Some(GhMergeState::Dirty) => MergeStateStatus::Dirty,
+        Some(GhMergeState::Draft) => MergeStateStatus::Draft,
+        Some(GhMergeState::HasHooks) => MergeStateStatus::HasHooks,
+        Some(GhMergeState::Unstable) => MergeStateStatus::Unstable,
+        Some(GhMergeState::Unknown) | None => MergeStateStatus::Unknown,
     }
 }
 
@@ -1208,7 +1240,7 @@ mod tests {
 
     #[test]
     fn pull_request_parses_mergeable_and_merge_state_status() {
-        use lune_domain::flows::{MergeStateStatus, Mergeable};
+        use lune_domain::flows::{Blocker, MergeStateStatus, Mergeable};
 
         let sample = |mergeable: &str, merge_state: &str| {
             format!(
@@ -1233,7 +1265,41 @@ mod tests {
         assert_eq!(parsed.merge_state, MergeStateStatus::HasHooks);
 
         let parsed = parse(sample("MERGEABLE", "BLOCKED").as_bytes()).unwrap();
-        assert_eq!(parsed.merge_state, MergeStateStatus::Blocked);
+        assert_eq!(
+            parsed.merge_state,
+            MergeStateStatus::Blocked(Blocker::Unsaid)
+        );
+
+        let parsed = parse(sample("MERGEABLE", "SOMETHING_NEW").as_bytes()).unwrap();
+        assert_eq!(parsed.merge_state, MergeStateStatus::Unknown);
+    }
+
+    #[test]
+    fn a_blocked_pull_request_says_whether_a_review_blocks_it() {
+        use lune_domain::flows::{Blocker, MergeStateStatus};
+
+        let blocked = |review: &str| {
+            let said = format!(
+                r#"{{"isDraft":false,"state":"OPEN","baseRefName":"main","headRefName":"feat",
+                "headRefOid":"deadbeef","url":"https://github.com/owner/repo/pull/9",
+                "mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":{review}}}"#
+            );
+            parse(said.as_bytes()).unwrap().merge_state
+        };
+        assert_eq!(
+            blocked(r#""REVIEW_REQUIRED""#),
+            MergeStateStatus::Blocked(Blocker::ReviewRequired)
+        );
+        assert_eq!(
+            blocked(r#""CHANGES_REQUESTED""#),
+            MergeStateStatus::Blocked(Blocker::ChangesRequested)
+        );
+        assert_eq!(
+            blocked(r#""APPROVED""#),
+            MergeStateStatus::Blocked(Blocker::Unsaid)
+        );
+        assert_eq!(blocked(r#""""#), MergeStateStatus::Blocked(Blocker::Unsaid));
+        assert_eq!(blocked("null"), MergeStateStatus::Blocked(Blocker::Unsaid));
     }
 
     #[test]
