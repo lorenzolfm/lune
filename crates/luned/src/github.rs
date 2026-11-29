@@ -58,9 +58,32 @@ struct Viewed {
     #[serde(default)]
     mergeable: Option<GhMergeability>,
     #[serde(default)]
-    merge_state_status: Option<String>,
+    merge_state_status: Option<GhMergeState>,
     #[serde(default)]
-    review_decision: Option<String>,
+    review_decision: Option<GhReviewDecision>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum GhMergeState {
+    Behind,
+    Blocked,
+    Clean,
+    Dirty,
+    Draft,
+    HasHooks,
+    Unstable,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum GhReviewDecision {
+    ReviewRequired,
+    ChangesRequested,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -171,10 +194,7 @@ fn parse(said: &[u8]) -> Result<Pulled, String> {
         _ => None,
     };
     let mergeable = flow_mergeable(viewed.mergeable);
-    let merge_state = parse_merge_state(
-        viewed.merge_state_status.as_deref(),
-        viewed.review_decision.as_deref(),
-    );
+    let merge_state = flow_merge_state(viewed.merge_state_status, viewed.review_decision);
     Ok(Pulled {
         pull_request: PullRequest {
             page,
@@ -203,24 +223,24 @@ fn flow_mergeable(said: Option<GhMergeability>) -> lune_domain::flows::Mergeable
     }
 }
 
-fn parse_merge_state(
-    merge_state_status: Option<&str>,
-    review_decision: Option<&str>,
+fn flow_merge_state(
+    merge_state: Option<GhMergeState>,
+    review: Option<GhReviewDecision>,
 ) -> lune_domain::flows::MergeStateStatus {
     use lune_domain::flows::{Blocker, MergeStateStatus};
-    match merge_state_status {
-        Some("BEHIND") => MergeStateStatus::Behind,
-        Some("BLOCKED") => MergeStateStatus::Blocked(match review_decision {
-            Some("REVIEW_REQUIRED") => Blocker::ReviewRequired,
-            Some("CHANGES_REQUESTED") => Blocker::ChangesRequested,
-            _ => Blocker::Unsaid,
+    match merge_state {
+        Some(GhMergeState::Behind) => MergeStateStatus::Behind,
+        Some(GhMergeState::Blocked) => MergeStateStatus::Blocked(match review {
+            Some(GhReviewDecision::ReviewRequired) => Blocker::ReviewRequired,
+            Some(GhReviewDecision::ChangesRequested) => Blocker::ChangesRequested,
+            Some(GhReviewDecision::Other) | None => Blocker::Unsaid,
         }),
-        Some("CLEAN") => MergeStateStatus::Clean,
-        Some("DIRTY") => MergeStateStatus::Dirty,
-        Some("DRAFT") => MergeStateStatus::Draft,
-        Some("HAS_HOOKS") => MergeStateStatus::HasHooks,
-        Some("UNSTABLE") => MergeStateStatus::Unstable,
-        _ => MergeStateStatus::Unknown,
+        Some(GhMergeState::Clean) => MergeStateStatus::Clean,
+        Some(GhMergeState::Dirty) => MergeStateStatus::Dirty,
+        Some(GhMergeState::Draft) => MergeStateStatus::Draft,
+        Some(GhMergeState::HasHooks) => MergeStateStatus::HasHooks,
+        Some(GhMergeState::Unstable) => MergeStateStatus::Unstable,
+        Some(GhMergeState::Unknown) | None => MergeStateStatus::Unknown,
     }
 }
 
@@ -1249,6 +1269,9 @@ mod tests {
             parsed.merge_state,
             MergeStateStatus::Blocked(Blocker::Unsaid)
         );
+
+        let parsed = parse(sample("MERGEABLE", "SOMETHING_NEW").as_bytes()).unwrap();
+        assert_eq!(parsed.merge_state, MergeStateStatus::Unknown);
     }
 
     #[test]
