@@ -337,6 +337,19 @@ fn quote_nushell_double(value: &str) -> String {
 }
 
 fn bash_rc_script(exe: &str, argv_path: &str) -> String {
+    assert!(!exe.is_empty(), "resume executable path must not be empty");
+    assert!(
+        !exe.contains('\0'),
+        "resume executable path must not contain NUL"
+    );
+    assert!(
+        Path::new(argv_path).is_absolute(),
+        "resume argv path must be absolute"
+    );
+    assert!(
+        !argv_path.contains('\0'),
+        "resume argv path must not contain NUL"
+    );
     let quoted_exe = quote_posix_single(exe);
     let quoted_argv = quote_posix_single(argv_path);
     format!(
@@ -412,6 +425,19 @@ fn zsh_env_script(original_zdotdir: Option<&str>, launch_dir: &str) -> String {
 }
 
 fn zsh_rc_script(exe: &str, argv_path: &str) -> String {
+    assert!(!exe.is_empty(), "resume executable path must not be empty");
+    assert!(
+        !exe.contains('\0'),
+        "resume executable path must not contain NUL"
+    );
+    assert!(
+        Path::new(argv_path).is_absolute(),
+        "resume argv path must be absolute"
+    );
+    assert!(
+        !argv_path.contains('\0'),
+        "resume argv path must not contain NUL"
+    );
     let quoted_exe = quote_posix_single(exe);
     let quoted_argv = quote_posix_single(argv_path);
     format!(
@@ -567,12 +593,21 @@ mod tests {
             "{bash}"
         );
         assert!(
+            bash.contains("PROMPT_COMMAND=(__lune_resume_once)"),
+            "{bash}"
+        );
+        assert!(bash.contains("PROMPT_COMMAND=()"), "{bash}");
+        assert!(
             bash.contains("PROMPT_COMMAND=\"__lune_resume_once\"$'\\n'\"${PROMPT_COMMAND}\""),
             "{bash}"
         );
         let zsh = zsh_rc_script("/bin/lune-mux", "/tmp/argv");
         assert!(
             zsh.contains("precmd_functions=(__lune_resume_once \"${precmd_functions[@]}\")"),
+            "{zsh}"
+        );
+        assert!(
+            zsh.contains("precmd_functions=(__lune_resume_once)"),
             "{zsh}"
         );
     }

@@ -1397,8 +1397,11 @@ command = ["nvim", "-S", { under = "~/sessions" }]
         .unwrap();
     shown.until("first claude view closes", |laid| laid.views.is_empty());
 
-    let _ = fs::remove_file(&pid_file);
-    let _ = fs::remove_file(&resumed_args);
+    fs::remove_file(&pid_file).unwrap();
+    assert!(
+        !resumed_args.exists(),
+        "resumed_args must not exist before first revive"
+    );
     crate::projects::answered_on(&owned.host, None, Change::ReviveView(ReviveView {})).unwrap();
     let laid2 = shown.until("first revived claude opens", |laid| {
         laid.views.len() == 1 && view_key(&laid.views[0]).is_some()
@@ -1447,7 +1450,7 @@ command = ["nvim", "-S", { under = "~/sessions" }]
         .unwrap();
     shown.until("second claude view closes", |laid| laid.views.is_empty());
 
-    let _ = fs::remove_file(&resumed_args);
+    fs::remove_file(&resumed_args).unwrap();
     crate::projects::answered_on(&owned.host, None, Change::ReviveView(ReviveView {})).unwrap();
     let laid3 = shown.until("second revived claude opens", |laid| {
         laid.views.len() == 1 && view_key(&laid.views[0]).is_some()

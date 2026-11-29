@@ -30,6 +30,12 @@ struct CachedAgent {
     placement: ProcessPlacement,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SynthesizedResume<'a> {
+    Live(&'a ResumeRecord),
+    Grace(&'a ResumeRecord),
+}
+
 struct ActiveSynthesized {
     record: ResumeRecord,
     exited_at: Option<Instant>,
@@ -44,15 +50,20 @@ pub struct Synthesizer {
 impl Synthesizer {
     #[must_use]
     pub fn get(&self, terminal: TerminalViewId) -> Option<&ResumeRecord> {
+        assert!(self.active.len() <= VIEWS_MAX);
         self.active.get(&terminal).map(|entry| &entry.record)
     }
 
     #[must_use]
-    pub fn get_live(&self, terminal: TerminalViewId) -> Option<&ResumeRecord> {
-        self.active
-            .get(&terminal)
-            .filter(|entry| entry.exited_at.is_none())
-            .map(|entry| &entry.record)
+    pub fn state(&self, terminal: TerminalViewId) -> Option<SynthesizedResume<'_>> {
+        assert!(self.active.len() <= VIEWS_MAX);
+        self.active.get(&terminal).map(|entry| {
+            if entry.exited_at.is_none() {
+                SynthesizedResume::Live(&entry.record)
+            } else {
+                SynthesizedResume::Grace(&entry.record)
+            }
+        })
     }
 
     pub fn refresh(
@@ -257,4 +268,105 @@ fn is_in_terminal(pid: u32, root_pid: u32, parent_cache: &mut HashMap<u32, Optio
         current = parent;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::path::Path;
+
+    use lune_domain::mux::OwnMade;
+    use lune_domain::projects::{Id, Projects};
+
+    use super::super::config::parse_config_toml;
+    use super::*;
+
+    fn sample_record() -> ResumeRecord {
+        ResumeRecord::new(
+            ProcessPid::new(42).unwrap(),
+            ProcStart::parse("12345".to_owned()).unwrap(),
+            1000,
+            ProcessName::parse("claude".to_owned()).unwrap(),
+            None,
+            None,
+            ProcessPlacement::ShellHosted,
+            ResumeArgv::parse(vec![
+                "claude".to_owned(),
+                "--resume".to_owned(),
+                "abc".to_owned(),
+            ])
+            .unwrap(),
+            None,
+            ReportedAt::from_parts(100, 0).unwrap(),
+        )
+    }
+
+    #[test]
+    fn state_distinguishes_live_from_grace_until_exit_grace_expires() {
+        let projects = Projects::default();
+        let terminal = projects
+            .fresh_terminal(&mut || Ok(Id::of(1).unwrap()))
+            .unwrap();
+        let record = sample_record();
+        let mut synth = Synthesizer::default();
+        synth.active.insert(
+            terminal,
+            ActiveSynthesized {
+                record: record.clone(),
+                exited_at: None,
+            },
+        );
+        assert_eq!(
+            synth.state(terminal),
+            Some(SynthesizedResume::Live(&record))
+        );
+        assert_eq!(synth.get(terminal), Some(&record));
+
+        let live_terminal = LiveTerminal {
+            terminal,
+            key: TerminalKey {
+                id: NonZeroU32::new(1).unwrap(),
+                made: OwnMade::from_nanos(0),
+            },
+            root_pid: 10,
+            front_pid: Some(10),
+            has_osc_7577: false,
+        };
+        let config = parse_config_toml("", None, Some(Path::new("/home/u")));
+        let exited_at = Instant::now();
+        synth.refresh(
+            std::slice::from_ref(&live_terminal),
+            &[],
+            &config,
+            exited_at,
+        );
+        assert_eq!(
+            synth.state(terminal),
+            Some(SynthesizedResume::Grace(&record)),
+            "missing agent enters grace instead of staying live"
+        );
+        assert_eq!(synth.get(terminal), Some(&record));
+
+        let still_in_grace = exited_at + EXIT_GRACE.saturating_sub(Duration::from_millis(1));
+        synth.refresh(
+            std::slice::from_ref(&live_terminal),
+            &[],
+            &config,
+            still_in_grace,
+        );
+        assert_eq!(
+            synth.state(terminal),
+            Some(SynthesizedResume::Grace(&record))
+        );
+
+        let after_grace = exited_at + EXIT_GRACE;
+        synth.refresh(
+            std::slice::from_ref(&live_terminal),
+            &[],
+            &config,
+            after_grace,
+        );
+        assert_eq!(synth.state(terminal), None);
+        assert_eq!(synth.get(terminal), None);
+    }
 }

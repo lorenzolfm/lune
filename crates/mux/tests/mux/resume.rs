@@ -535,7 +535,11 @@ fn bash_resume_runs_before_prompt_command_emits_osc_133_prompt() {
                 "#!/bin/sh\n\
                  printf 'started' > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
                  printf 'resumed\\n'\n\
-                 while [ ! -f '{1}' ]; do sleep 0.02; done\n",
+                 i=0\n\
+                 while [ ! -f '{1}' ] && [ \"$i\" -lt 1500 ]; do\n\
+                   sleep 0.02\n\
+                   i=$((i + 1))\n\
+                 done\n",
                 started.display(),
                 release.display(),
             ),
