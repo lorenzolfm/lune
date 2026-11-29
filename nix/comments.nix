@@ -22,6 +22,7 @@ let
     "*.lock"
     "*.md"
     "*.png"
+    "*.svg"
   ];
   suppression = "ast-grep" + "-ignore";
   runBlock = {

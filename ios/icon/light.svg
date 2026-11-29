@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="sky" cx="0.3" cy="0.2" r="1.1">
+      <stop offset="0" stop-color="#2a2747"/>
+      <stop offset="0.55" stop-color="#16151f"/>
+      <stop offset="1" stop-color="#0d0d12"/>
+    </radialGradient>
+    <linearGradient id="moon" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0" stop-color="#9be8ff"/>
+      <stop offset="1" stop-color="#b9a4ff"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#8fdcff" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#8fdcff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="crescent">
+      <rect width="1024" height="1024" fill="black"/>
+      <circle cx="500" cy="530" r="330" fill="white"/>
+      <circle cx="650" cy="440" r="290" fill="black"/>
+    </mask>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#sky)"/>
+  <circle cx="512" cy="512" r="440" fill="url(#glow)"/>
+  <rect width="1024" height="1024" fill="url(#moon)" mask="url(#crescent)"/>
+  <path d="M474 402 L558 470 L474 538" fill="none" stroke="#9be8ff" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="606" y="404" width="80" height="132" rx="8" fill="#e8e6f0"/>
+  <circle cx="808" cy="224" r="9" fill="#e8e6f0" opacity="0.8"/>
+  <circle cx="872" cy="330" r="6" fill="#e8e6f0" opacity="0.55"/>
+  <circle cx="300" cy="170" r="5" fill="#e8e6f0" opacity="0.45"/>
+</svg>
