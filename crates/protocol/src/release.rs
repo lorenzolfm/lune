@@ -20,7 +20,7 @@ const RELEASE: Release = match (
 #[macro_export]
 macro_rules! stamp {
     () => {
-        $crate::release::stamp(
+        $crate::release::stamp_from_macro(
             const {
                 match option_env!("LUNE_BUILT") {
                     Some(seconds) => match u64::from_str_radix(seconds, 10) {
@@ -35,18 +35,30 @@ macro_rules! stamp {
 }
 
 struct Stamped {
-    built: Option<u64>,
+    own: Build,
     said: String,
 }
 
 static STAMPED: OnceLock<Stamped> = OnceLock::new();
 
-pub fn stamp(built: Option<u64>) {
-    let stamped = STAMPED.get_or_init(|| Stamped {
-        built,
-        said: spelled(VERSION, built),
+#[doc(hidden)]
+pub fn stamp_from_macro(built: Option<u64>) {
+    let stamped = STAMPED.get_or_init(|| {
+        let own = Build {
+            release: RELEASE,
+            built,
+        };
+        Stamped {
+            own,
+            said: own.to_string(),
+        }
     });
-    assert_eq!(stamped.built, built, "a process is of one build");
+    assert_eq!(stamped.own.built, built, "a process is of one build");
+    assert_eq!(
+        Build::parse(&stamped.said),
+        Some(stamped.own),
+        "a build reads back as it is spelled"
+    );
 }
 
 fn stamped() -> &'static Stamped {
@@ -57,15 +69,12 @@ fn stamped() -> &'static Stamped {
 
 #[must_use]
 pub fn built() -> Option<u64> {
-    stamped().built
+    stamped().own.built
 }
 
 #[must_use]
 pub fn own() -> Build {
-    Build {
-        release: RELEASE,
-        built: built(),
-    }
+    stamped().own
 }
 
 #[must_use]
@@ -218,8 +227,8 @@ mod tests {
                 said()
             ),
         };
-        let stamp = Some(built().map_or(0, |built| built + 1));
-        assert_eq!(other(VERSION, stamp).to_string(), spelled(VERSION, stamp));
+        let theirs = Some(built().map_or(0, |built| built + 1));
+        assert_eq!(other(VERSION, theirs).to_string(), spelled(VERSION, theirs));
         let unread = other("0.3.0-rc.1", built());
         assert_eq!((unread.build(), unread.is_newer()), (None, false));
         assert!(other("999.0.0", built()).is_newer());

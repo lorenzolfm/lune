@@ -346,8 +346,8 @@ fn a_hosts_file_line_that_names_this_machine_says_so_and_runs_no_ssh() {
 #[test]
 fn a_machine_whose_luned_is_another_build_is_unreached_and_says_both() {
     let here = Host::new();
-    let stamp = release::built().map_or(1, |built| built + 1);
-    let other = release::spelled(release::VERSION, Some(stamp));
+    let built = release::built().map_or(1, |built| built + 1);
+    let other = release::spelled(release::VERSION, Some(built));
     FakeSsh::new(here.bin()).reaches_a_stand_in("far", &other);
     hosts(&here, "far\n");
     let _here = start(here.vars()).unwrap();
@@ -527,8 +527,8 @@ fn a_question_while_a_machine_is_reached_again_is_asked_of_no_other_build() {
     let _here = start(here.vars()).unwrap();
     reached(&here, "far", |_| true);
 
-    let stamp = release::built().map_or(1, |built| built + 1);
-    ssh.reaches_a_stand_in_slowly("far", &release::spelled(release::VERSION, Some(stamp)), 2);
+    let built = release::built().map_or(1, |built| built + 1);
+    ssh.reaches_a_stand_in_slowly("far", &release::spelled(release::VERSION, Some(built)), 2);
     let runs = ssh.runs("far");
     drop(far_daemon);
     eventually("ssh runs to far again", || {
