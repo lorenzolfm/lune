@@ -203,11 +203,29 @@ let
       ]
     else
       (
-        if (releaseProfile.lto or null) == true then
+        if
+          builtins.elem (releaseProfile.lto or null) [
+            false
+            "thin"
+          ]
+        then
           [ ]
         else
           [
-            "Cargo.toml: [profile.release] must explicitly set lto = true for shipped release binaries"
+            "Cargo.toml: [profile.release] must explicitly set lto = false (thin-local) or lto = \"thin\" (got ${
+              builtins.toJSON (releaseProfile.lto or null)
+            }); true and \"fat\" link lune single-threaded for minutes, and \"off\" drops thin-local LTO"
+          ]
+      )
+      ++ (
+        let
+          units = releaseProfile.codegen-units or 16;
+        in
+        if builtins.isInt units && units > 1 then
+          [ ]
+        else
+          [
+            "Cargo.toml: [profile.release] sets codegen-units = ${builtins.toJSON units}; it must be an integer of 2 or more, as one unit codegens each crate single-threaded, and under lto = false leaves thin-local LTO nothing to do"
           ]
       )
       ++ (
