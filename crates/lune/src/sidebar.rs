@@ -10087,6 +10087,7 @@ mod tests {
             unread_hosts: Some(0),
             sayings: Vec::new(),
             projects: Some(projects_of(sessions)),
+            id: 0,
         }
     }
 
@@ -17350,6 +17351,7 @@ mod tests {
             unread_files: Vec::new(),
             sayings: Vec::new(),
             projects: Some(projects_of(sessions)),
+            id: 0,
         })
     }
 

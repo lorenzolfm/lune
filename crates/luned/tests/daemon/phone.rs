@@ -3,9 +3,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    Appearance, Came, Core, Found, Framed, Grid, Held, KeyName, Landed, Listed, Marked, Model,
-    NonZeroDuration, Observer, Order, Plan, Pruned, Rebase, Refusals, Step, TerminalView,
-    Unanswered, View, Worktree, waits,
+    Appearance, At, Came, Core, Found, Framed, Grid, Held, KeyName, Landed, Listed, Marked, Model,
+    NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase, Refusals, Step, Telling,
+    TerminalView, Unanswered, View, Watched, Worktree, gathered, waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
 
@@ -21,15 +21,15 @@ use crate::worktree::{cloned_as_wt, git};
 
 #[derive(Debug)]
 enum Heard {
-    Changed(Model),
+    Changed(Arc<Telling>),
     Lost(String),
 }
 
 struct Told(Mutex<mpsc::Sender<Heard>>);
 
 impl Observer for Told {
-    fn changed(&self, model: Model) {
-        let _ = self.0.lock().unwrap().send(Heard::Changed(model));
+    fn changed(&self, telling: Arc<Telling>) {
+        let _ = self.0.lock().unwrap().send(Heard::Changed(telling));
     }
 
     fn lost(&self, why: String) {
@@ -38,28 +38,40 @@ impl Observer for Told {
 }
 
 struct Phone {
+    name: String,
     core: Arc<Core>,
     heard: mpsc::Receiver<Heard>,
     runtime: tokio::runtime::Runtime,
 }
+
+const HERE: &str = "here";
 
 const TEST_PATIENCE: NonZeroDuration = NonZeroDuration::new(PATIENCE).unwrap();
 const TEST_OUTLASTING: NonZeroDuration = NonZeroDuration::new(OUTLASTING).unwrap();
 
 impl Phone {
     fn of(host: &Host) -> Phone {
+        Phone::named(HERE, host)
+    }
+
+    fn named(name: &str, host: &Host) -> Phone {
         let folder = folder_in(host.runtime.path()).expect("no daemon has made its folder");
-        Phone::watching(Core::over_socket(folder.socket(), TEST_PATIENCE, waits::again).unwrap())
+        Phone::watching(
+            name,
+            Core::over_socket(name, folder.socket(), TEST_PATIENCE, waits::again).unwrap(),
+        )
     }
 
     fn backing_off(host: &Host) -> Phone {
         let folder = folder_in(host.runtime.path()).expect("no daemon has made its folder");
         Phone::watching(
-            Core::over_socket(folder.socket(), TEST_PATIENCE, |_, _| TEST_OUTLASTING).unwrap(),
+            HERE,
+            Core::over_socket(HERE, folder.socket(), TEST_PATIENCE, |_, _| TEST_OUTLASTING)
+                .unwrap(),
         )
     }
 
-    fn watching(core: Arc<Core>) -> Phone {
+    fn watching(name: &str, core: Arc<Core>) -> Phone {
         let (tell, heard) = mpsc::channel();
         core.watch(Arc::new(Told(Mutex::new(tell))));
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -67,6 +79,7 @@ impl Phone {
             .build()
             .unwrap();
         Phone {
+            name: name.to_owned(),
             core,
             heard,
             runtime,
@@ -86,14 +99,41 @@ impl Phone {
         }
     }
 
-    fn sees(&self, what: &str, wanted: impl Fn(&Model) -> bool) -> Model {
+    fn heard(&self, telling: &Arc<Telling>) -> Watched {
+        Watched {
+            luned: self.name.clone(),
+            reached: Reached::Reached,
+            known: None,
+            telling: Some(Arc::clone(telling)),
+        }
+    }
+
+    fn lost(&self, known: Option<u64>) -> Watched {
+        Watched {
+            luned: self.name.clone(),
+            reached: Reached::Unreached {
+                why: "luned is out of reach".to_owned(),
+                since: None,
+            },
+            known,
+            telling: None,
+        }
+    }
+
+    fn tells(&self, what: &str, wanted: impl Fn(&Model) -> bool) -> Arc<Telling> {
         let patience = Patience::begun();
         loop {
             match patience.heard(what, &self.heard) {
-                Heard::Changed(model) if wanted(&model) => return model,
+                Heard::Changed(telling) if wanted(&gathered(&[self.heard(&telling)])) => {
+                    return telling;
+                }
                 Heard::Changed(_) | Heard::Lost(_) => {}
             }
         }
+    }
+
+    fn sees(&self, what: &str, wanted: impl Fn(&Model) -> bool) -> Model {
+        gathered(&[self.heard(&self.tells(what, wanted))])
     }
 
     fn steps(&self, asking: &lune_phone::Asking) -> Result<Vec<Step>, Unanswered> {
@@ -107,7 +147,9 @@ impl Phone {
 }
 
 fn projects_here(model: &Model) -> &[lune_phone::Project] {
-    match &model.here {
+    let here = &model.machines[0];
+    assert_eq!(here.at, At::luned(HERE));
+    match &here.held {
         Held::Kept { projects } => projects,
         held => panic!("this machine keeps its projects: {held:?}"),
     }
@@ -315,7 +357,7 @@ fn the_phone_renames_and_reorders_a_clone_s_worktrees_and_closes_a_view_and_a_wo
     let Found::Key { key } = last.found else {
         panic!("the last view has its terminal: {last:?}");
     };
-    phone.block_on(phone.core.close_view(key)).unwrap();
+    phone.block_on(phone.core.close_view(None, key)).unwrap();
     phone.sees("the last view closed takes its worktree", |model| {
         order(model) == [main]
     });
@@ -382,7 +424,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
     else {
         panic!("the shell's view has its terminal");
     };
-    let view = phone.core.terminal(&shell, Appearance::Dark);
+    let view = phone.core.terminal(None, &shell, Appearance::Dark);
     let (first, at_the_prompt) = prompted(&phone, &view);
     assert_eq!(first.scrolled_back, 0);
 
@@ -423,7 +465,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
         |grid| grid.scrolled_back == 0,
     );
 
-    let again = phone.core.terminal(&shell, Appearance::Light);
+    let again = phone.core.terminal(None, &shell, Appearance::Light);
     shows(&phone, &again, "the terminal's screen shown twice", |_| {
         true
     });
@@ -433,7 +475,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
     assert!(matches!(gone, Err(Unanswered::Refused { .. })), "{gone:?}");
 
     phone
-        .block_on(phone.core.close_view(shell.clone()))
+        .block_on(phone.core.close_view(None, shell.clone()))
         .unwrap();
     assert_eq!(
         ends(&phone, &view, "the shown terminal closes"),
@@ -445,7 +487,7 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
         "{closed:?}"
     );
     phone.sees("the shell's view gone", |model| keyed(model) == 1);
-    let unmade = phone.core.terminal(&shell, Appearance::Light);
+    let unmade = phone.core.terminal(None, &shell, Appearance::Light);
     let refused = phone.block_on(Patience::begun().awaited("luned refuses it", unmade.next()));
     assert!(
         matches!(refused, Framed::Refused { .. }),
@@ -604,6 +646,113 @@ fn the_phone_plans_a_prune_and_deletes_what_it_agreed_to_once_the_plan_stands() 
         .collect();
     assert_eq!(came, [(mine_at.as_str(), &Came::Gone)]);
     assert!(!repository.at("mine").exists());
+}
+
+fn kept(held: &Held) -> Vec<&str> {
+    match held {
+        Held::Kept { projects } => projects.iter().map(|it| it.name.as_str()).collect(),
+        Held::Unkept { .. } | Held::Untold => Vec::new(),
+    }
+}
+
+fn held(model: &Model) -> Vec<(&str, &At, Vec<&str>)> {
+    model
+        .machines
+        .iter()
+        .map(|it| (it.name.as_str(), &it.at, kept(&it.held)))
+        .collect()
+}
+
+#[test]
+fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reaches_it() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    for dir in ["a", "b"] {
+        fs::create_dir(scratch.join(dir)).unwrap();
+    }
+    project(&here, &scratch.join("a"), Some("alpha"));
+    let beta = project(&far, &scratch.join("b"), Some("beta"));
+    let on_here = Phone::named("here", &here);
+    let on_far = Phone::named("far", &far);
+    let bridged = At {
+        via: "here".to_owned(),
+        on: Some("far".to_owned()),
+    };
+    let from_here = on_here.tells("its project, and far's through the bridge", |model| {
+        held(model)
+            == [
+                ("here", &At::luned("here"), vec!["alpha"]),
+                ("far", &bridged, vec!["beta"]),
+            ]
+    });
+    let from_far = on_far.tells("far's own project", |model| {
+        held(model) == [("far", &At::luned("far"), vec!["beta"])]
+    });
+    assert!(from_here.id().is_some(), "a luned tells an id of its own");
+    assert_ne!(from_here.id(), from_far.id(), "and each luned its own");
+
+    let both = gathered(&[on_here.heard(&from_here), on_far.heard(&from_far)]);
+    assert_eq!(
+        held(&both),
+        [
+            ("here", &At::luned("here"), vec!["alpha"]),
+            ("far", &At::luned("far"), vec!["beta"]),
+        ]
+    );
+
+    let through = gathered(&[on_here.heard(&from_here), on_far.lost(None)]);
+    assert_eq!(
+        held(&through),
+        [
+            ("here", &At::luned("here"), vec!["alpha"]),
+            ("far", &bridged, vec!["beta"]),
+        ]
+    );
+
+    let on_elsewhere = Phone::named("elsewhere", &far);
+    let from_elsewhere = on_elsewhere.tells("far's project under another name", |model| {
+        held(model) == [("elsewhere", &At::luned("elsewhere"), vec!["beta"])]
+    });
+    assert_eq!(from_elsewhere.id(), from_far.id());
+    let by_id = gathered(&[
+        on_here.heard(&from_here),
+        on_elsewhere.heard(&from_elsewhere),
+    ]);
+    assert_eq!(
+        held(&by_id),
+        [
+            ("here", &At::luned("here"), vec!["alpha"]),
+            ("elsewhere", &At::luned("elsewhere"), vec!["beta"]),
+        ],
+        "the machine bridged to as far is the one watched as elsewhere, by the id both tell"
+    );
+    let by_id_through = gathered(&[
+        on_here.heard(&from_here),
+        on_elsewhere.lost(from_elsewhere.id()),
+    ]);
+    assert_eq!(
+        held(&by_id_through),
+        [
+            ("here", &At::luned("here"), vec!["alpha"]),
+            ("elsewhere", &bridged, vec!["beta"]),
+        ]
+    );
+
+    let route = &through.machines[1].at;
+    let renamed = on_here
+        .core
+        .rename_project(route.on.clone(), beta, "gamma".to_owned());
+    on_here.block_on(renamed).unwrap();
+    on_far.sees("the project renamed through the bridge", |model| {
+        held(model) == [("far", &At::luned("far"), vec!["gamma"])]
+    });
 }
 
 #[test]
@@ -880,10 +1029,12 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
         )
     };
 
-    phone.block_on(phone.core.waiting(key.clone())).unwrap();
+    phone
+        .block_on(phone.core.waiting(None, key.clone()))
+        .unwrap();
     owned.stop_daemon();
     phone.loses("luned ended");
-    let down = phone.block_on(phone.core.waiting(key.clone()));
+    let down = phone.block_on(phone.core.waiting(None, key.clone()));
     assert!(
         matches!(down, Err(Unanswered::InDoubt { .. })),
         "down: {down:?}"
@@ -898,7 +1049,9 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
         },
     );
 
-    phone.block_on(phone.core.waiting(key.clone())).unwrap();
+    phone
+        .block_on(phone.core.waiting(None, key.clone()))
+        .unwrap();
     back(&phone);
 
     owned.stop_daemon();
@@ -943,7 +1096,7 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
     owned.stop_daemon();
     phone.loses("luned ended before terminal");
     owned.start_daemon();
-    let view = phone.core.terminal(&key, Appearance::Dark);
+    let view = phone.core.terminal(None, &key, Appearance::Dark);
     shows(&phone, &view, "the terminal opens", |_| true);
     back(&phone);
     view.close();
@@ -959,7 +1112,7 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
         }
         panic!("stopped watch kept sending past {DRAIN_MAX} messages");
     });
-    phone.block_on(phone.core.waiting(key)).unwrap();
+    phone.block_on(phone.core.waiting(None, key)).unwrap();
     never("a call while stopped starts no watch", || {
         phone.heard.try_recv().ok()
     });
@@ -1390,7 +1543,10 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
         });
     });
 
-    let phone = Phone::watching(Core::over_socket(socket, TEST_PATIENCE, waits::again).unwrap());
+    let phone = Phone::watching(
+        HERE,
+        Core::over_socket(HERE, socket, TEST_PATIENCE, waits::again).unwrap(),
+    );
     let patience = Patience::begun();
 
     let first = patience.heard(
@@ -1400,7 +1556,7 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
     let Heard::Changed(first) = first else {
         panic!("expected initial model via Watch fallback, got {first:?}");
     };
-    assert_eq!(names(&first), ["alpha"]);
+    assert_eq!(names(&gathered(&[phone.heard(&first)])), ["alpha"]);
 
     stage.send_replace(Stage::LegacySecond);
     let second = patience.heard(
@@ -1410,7 +1566,7 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
     let Heard::Changed(second) = second else {
         panic!("expected updated model via Watch without spurious loss, got {second:?}");
     };
-    assert_eq!(names(&second), ["beta"]);
+    assert_eq!(names(&gathered(&[phone.heard(&second)])), ["beta"]);
     assert_eq!(
         watch_changes_calls.load(Ordering::SeqCst),
         1,
@@ -1435,7 +1591,7 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
     let Heard::Changed(upgraded) = upgraded else {
         panic!("expected model via WatchChanges after reconnect, got {upgraded:?}");
     };
-    assert_eq!(names(&upgraded), ["gamma"]);
+    assert_eq!(names(&gathered(&[phone.heard(&upgraded)])), ["gamma"]);
 
     phone
         .block_on(patience.awaited(

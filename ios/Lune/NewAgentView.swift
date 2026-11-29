@@ -2,7 +2,7 @@ import LunePhone
 import SwiftUI
 
 struct NewAgentView: View {
-    let machine: String?
+    let machine: String
     let project: Project
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss

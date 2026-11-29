@@ -14,6 +14,7 @@ use lune_domain::projects::{
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::git::{GitStatus, Head};
 use lune_protocol::github::PullRequest;
+use lune_protocol::machine::MachineId;
 use lune_protocol::program_status::{ChildProgramStatus, ProgramPhase, ProgramStatus, bound_fair};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Doing;
@@ -308,8 +309,10 @@ impl Local {
         version: api::Version,
         remotes: Vec<api::Remote>,
         unread_hosts: Option<u32>,
+        machine: Option<MachineId>,
     ) -> api::Host {
         api::Host {
+            id: MachineId::told(machine),
             version: Some(version),
             git_statuses: self.git_statuses.clone(),
             agents: self.agents.clone(),
@@ -326,8 +329,9 @@ impl Local {
     }
 
     #[must_use]
-    fn to_remote_api(&self) -> api::remote::Host {
+    fn to_remote_api(&self, machine: Option<MachineId>) -> api::remote::Host {
         api::remote::Host {
+            id: MachineId::told(machine),
             git_statuses: self.git_statuses.clone(),
             agents: self.agents.clone(),
             unread: self.unread,
@@ -355,10 +359,10 @@ impl AllSnapshot {
     }
 
     #[must_use]
-    pub fn to_api(&self) -> api::Host {
+    pub fn to_api(&self, machine: Option<MachineId>) -> api::Host {
         let (remotes, unread_hosts) = self.remotes.to_api();
         self.local
-            .to_api(self.version.to_api(), remotes, Some(unread_hosts))
+            .to_api(self.version.to_api(), remotes, Some(unread_hosts), machine)
     }
 }
 
@@ -380,14 +384,14 @@ impl LocalSnapshot {
     }
 
     #[must_use]
-    pub fn to_remote_api(&self) -> api::remote::Host {
-        self.local.to_remote_api()
+    pub fn to_remote_api(&self, machine: Option<MachineId>) -> api::remote::Host {
+        self.local.to_remote_api(machine)
     }
 
     #[must_use]
-    pub fn to_legacy_api(&self) -> api::Host {
+    pub fn to_legacy_api(&self, machine: Option<MachineId>) -> api::Host {
         self.local
-            .to_api(self.version.to_legacy_api(), Vec::new(), None)
+            .to_api(self.version.to_legacy_api(), Vec::new(), None, machine)
     }
 }
 
@@ -2876,7 +2880,7 @@ mod tests {
         .unwrap();
         assert_eq!(untracked, GitStatusStored::Untracked);
 
-        let host = ask(&core, Command::HostAll).unwrap().to_api();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         assert_eq!(host.git_statuses.len(), 1);
         assert_eq!(host.git_statuses[0].dir, expected.as_str());
     }
@@ -2966,7 +2970,7 @@ mod tests {
             Located::Shown(unlisted),
         )])))
         .unwrap();
-        let host = ask(&core, Command::HostAll).unwrap().to_api();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         let Some(api::projects::Held::Kept(kept)) = host.projects.and_then(|it| it.held) else {
             panic!("projects kept");
         };
@@ -2984,7 +2988,7 @@ mod tests {
             Located::Shown(first),
         )])))
         .unwrap();
-        let host = ask(&core, Command::HostAll).unwrap().to_api();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         let Some(api::projects::Held::Kept(kept)) = host.projects.and_then(|it| it.held) else {
             panic!("projects kept");
         };
@@ -3028,7 +3032,7 @@ mod tests {
             Located::Shown(ended),
         )])))
         .unwrap();
-        let host = ask(&core, Command::HostAll).unwrap().to_api();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         let Some(api::projects::Held::Kept(kept)) = host.projects.and_then(|it| it.held) else {
             panic!("projects kept");
         };
@@ -3217,7 +3221,7 @@ mod tests {
 
         let all_before = ask(&core, Command::HostAll).unwrap();
         let local_before = ask(&core, Command::HostLocal).unwrap();
-        let local_api = local_before.to_legacy_api();
+        let local_api = local_before.to_legacy_api(None);
         assert_eq!(local_api.remotes, []);
         assert_eq!(local_api.unread_hosts, None);
 
@@ -3281,7 +3285,7 @@ mod tests {
 
         let local_after = local_watch_rx.blocking_recv().unwrap();
         assert!(local_after.version.seq() > local_before.version.seq());
-        let local_after_api = local_after.to_legacy_api();
+        let local_after_api = local_after.to_legacy_api(None);
         assert_eq!(local_after_api.remotes, []);
         assert_eq!(local_after_api.unread_hosts, None);
         assert_eq!(local_after_api.sayings.len(), 1);
@@ -3464,7 +3468,7 @@ mod tests {
             revision: Revision::default(),
         })
         .unwrap();
-        let host = ask(&core, Command::HostAll).unwrap().to_api();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         let Some(api::projects::Held::Kept(kept)) = host.projects.and_then(|it| it.held) else {
             panic!("projects kept");
         };
@@ -3524,7 +3528,7 @@ mod tests {
             revision: Revision::default(),
         })
         .unwrap();
-        let host = ask(&core, Command::HostAll).unwrap().to_api();
+        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         let Some(api::projects::Held::Kept(kept)) = host.projects.and_then(|it| it.held) else {
             panic!("projects kept");
         };

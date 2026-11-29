@@ -317,6 +317,7 @@ message Host {
   optional uint32 unread_hosts = 8;
   repeated Saying sayings = 9;
   Projects projects = 10;
+  fixed64 id = 11;
 }
 
 message Say {
@@ -358,6 +359,7 @@ message Remote {
     repeated UnreadFile unread_files = 5;
     repeated Saying sayings = 6;
     Projects projects = 7;
+    fixed64 id = 8;
   }
 
   message Unreached {

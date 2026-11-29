@@ -21,7 +21,7 @@ struct LuneApp: App {
                         AskView(
                             place: AskPlace(machine: nil, cwd: nil, title: "Ask"), opening: nil
                         )
-                        .id(luned.reach.host)
+                        .id(luned.hosts.first)
                     }
                 }
             }

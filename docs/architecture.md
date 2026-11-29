@@ -34,7 +34,8 @@ the root of the repository.
   terminals, not projects: which view a terminal belongs to is luned's to know.
 - **The phone** is an iPhone app (`ios/`) on a Rust core (`phone/`). It is a
   client of luned over the tailnet, as lune is over the socket, with fewer
-  verbs.
+  verbs. It watches the luned of each machine named in it, and shows them as
+  one inbox and one tree.
 
 ### Who starts whom
 
@@ -170,10 +171,55 @@ as not served:
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a
   worktree or a terminal, or reorder projects or worktrees.
 
+The phone watches one luned per machine in its Machines list, each with its own
+connection, so every machine has to list the phone in its own `devices` file.
+The list holds `MACHINES_MAX` machines at the most, and a machine once: a name
+that is one already listed, by the name rule below, is refused, and so is a name
+the core could not reach.
+
+A luned has an id of its own: 16 hex digits in the `machine` file of its state
+folder, made the first time it starts with that folder's projects lock held. It
+tells the id in `Host`, and a bridge carries the far luned's id in
+`Remote.Host`. A luned older than this tells none.
+
+What one luned told reaches the app as a `Telling`, which only the core makes
+and reads. `gathered` (`phone/src/gather.rs`) folds the tellings into one
+model:
+
+- Each machine is shown once. Two machines are one when both told an id and the
+  ids are equal, whatever each is called: `lorenzo@100.64.0.7` in a `hosts` file
+  is the machine the phone watches as `nixos`. When one of the two told no id,
+  the names decide: they are one machine when the host of the bridge's
+  destination is the name the phone has, or one is a short name and the other's
+  first label (`lorenzo@nixos` and `nixos.tailnet.ts.net`). The app keeps the
+  last id each watched machine told, so the names decide only for a machine the
+  phone has never reached, a bridge that is not reached, and an older luned.
+  There the rule can be wrong both ways: an ssh alias or an address is not seen
+  as the machine it is, and another machine with the same first label is taken
+  for it.
+- The phone's own connection is the one shown and the one verbs go over. When it
+  is not reached and a bridge reaches the machine, the machine shows through
+  that bridge. A bridge shows one machine: when two watched names could both be
+  its machine, the first in the list takes it. A machine listed under two names
+  that told one id is shown under the first, through whichever reaches it.
+- A machine is known by its name, and the way to it is looked up when a verb
+  runs. A watched machine's name is the one in the Machines list. A machine
+  only bridged to takes the destination of the first luned that lists it, or
+  `<destination> through <luned>` when another machine shown already has that
+  name. A terminal's key, an agent, a flow and a project page name the machine,
+  so they stay the same thing when the machine goes from its own connection to
+  a bridge and back.
+- A machine out of reach stays listed, with what its luned last told and when it
+  was last reached. Leaving the app and coming back does not make it reached.
+- The inbox holds every machine's agents, the one whose status changed last on
+  top, and each row names its machine. A flow that needs you sorts by the
+  latest status change among the agents of its worktree, since luned sends no
+  time with a flow.
+
 ## Files
 
 | Folder | Holds |
 | --- | --- |
 | `$XDG_RUNTIME_DIR/lune`, else `/tmp/lune-<uid>` (the user's temp folder on macOS) | `luned.sock`, `luned.lock`, `luned.log`, `mux.sock`, `mux.lock`, `alerts.sock`, ssh's control sockets |
-| `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `lune.log`, and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
+| `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
 | `~/lune` | clones lune made, always listed beside what zoxide knows |

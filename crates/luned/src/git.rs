@@ -6121,7 +6121,7 @@ mod tests {
         let refresher =
             super::follow(core.clone(), wake_git, git_woken, Duration::from_mins(5)).unwrap();
         let status_of = |core: &mpsc::SyncSender<crate::core::Command>, target: &Dir| {
-            let host = crate::core::ask(core, crate::core::Command::HostAll)?.to_api();
+            let host = crate::core::ask(core, crate::core::Command::HostAll)?.to_api(None);
             let status = host
                 .git_statuses
                 .iter()
@@ -6284,7 +6284,7 @@ mod tests {
         let refresher =
             super::follow(core.clone(), wake_git, git_woken, Duration::from_mins(5)).unwrap();
         lune_waits::eventually("git follow reads initial status", || {
-            let host = crate::core::ask(&core, crate::core::Command::HostAll)?.to_api();
+            let host = crate::core::ask(&core, crate::core::Command::HostAll)?.to_api(None);
             host.git_statuses
                 .iter()
                 .any(|it| it.dir == repo_dir.as_str())

@@ -2,6 +2,7 @@ pub mod agent_status;
 pub mod diff;
 pub mod git;
 pub mod github;
+pub mod machine;
 pub mod made;
 pub mod process;
 pub mod program_resume;
