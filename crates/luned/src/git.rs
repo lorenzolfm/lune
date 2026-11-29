@@ -442,6 +442,25 @@ impl Symbolic<'_> {
     }
 }
 
+pub fn point(
+    git: impl FnOnce(&'static str) -> Git,
+    symbolic: Symbolic<'_>,
+    pointed: &str,
+    limit: Duration,
+) -> Result<(), String> {
+    assert!(!pointed.is_empty(), "a symbolic ref points at a named ref");
+    let name = symbolic.name();
+    let at = format!("{}{pointed}", symbolic.folder());
+    let asked = format!("git symbolic-ref {name} {at}");
+    let ran = git("symbolic-ref")
+        .named([&name, &at])
+        .run(limit)
+        .map_err(|error| format!("{asked} could not be run: {error}"))?;
+    ran.answer()
+        .map(drop)
+        .map_err(|why| format!("{asked}: {why}"))
+}
+
 pub fn pointed(
     git: impl FnOnce(&'static str) -> Git,
     symbolic: Symbolic<'_>,
