@@ -218,6 +218,14 @@ let
           ]
       )
       ++ (
+        if (releaseProfile.codegen-units or 16) > 1 then
+          [ ]
+        else
+          [
+            "Cargo.toml: [profile.release] sets codegen-units = ${builtins.toJSON releaseProfile.codegen-units}; one unit codegens each crate single-threaded and leaves lto = false no thin-local LTO to do"
+          ]
+      )
+      ++ (
         if (releaseProfile.strip or null) == true then
           [ ]
         else
