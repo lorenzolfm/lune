@@ -12,6 +12,13 @@ opt-level = "z"
 lto = false
 strip = true
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.debugger]
+inherits = "dev"
+debug = true
+
 [profile.checks]
 inherits = "dev"
 debug = "line-tables-only"

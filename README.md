@@ -78,6 +78,10 @@ dev test             # the tests, on nextest
 dev clippy && dev lint
 ```
 
+Dev builds keep line tables, so panics and backtraces name the file and line,
+but no local variables. For a debugger, `cargo build --profile debugger` builds
+with full debuginfo into `target/debugger/`.
+
 Plain `cargo` outside `nix develop` fails: the build needs libghostty-vt and
 the speech libraries the shell provides. The iPhone app builds on a Mac with
 `dev ios`.
