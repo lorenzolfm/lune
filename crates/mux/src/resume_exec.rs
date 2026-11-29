@@ -41,6 +41,41 @@ pub struct Prepared {
     pub guard: Guard,
 }
 
+struct AbsoluteUtf8Path(String);
+
+impl AbsoluteUtf8Path {
+    fn parse(label: &str, path: PathBuf) -> Result<Self, String> {
+        let raw = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| format!("{label} is not UTF-8"))?;
+        Self::parse_str(label, raw)
+    }
+
+    fn parse_str(label: &str, raw: String) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err(format!("{label} is empty"));
+        }
+        if raw.contains('\0') {
+            return Err(format!("{label} has a NUL"));
+        }
+        if !Path::new(&raw).is_absolute() {
+            return Err(format!("{label} is not absolute"));
+        }
+        Ok(Self(raw))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExecTarget<'a> {
+    exe: &'a AbsoluteUtf8Path,
+    argv_path: &'a AbsoluteUtf8Path,
+}
+
 pub fn prepare(
     runtime_dir: Option<&Path>,
     cwd: &AbsoluteCwd,
@@ -50,10 +85,7 @@ pub fn prepare(
 ) -> Result<Prepared, String> {
     let exe = env::current_exe()
         .map_err(|error| format!("lune-mux executable path is unknown: {error}"))?;
-    let exe = exe
-        .into_os_string()
-        .into_string()
-        .map_err(|_| "lune-mux executable path is not UTF-8".to_owned())?;
+    let exe = AbsoluteUtf8Path::parse("lune-mux executable path", exe)?;
     let base = private_resume_base(runtime_dir)
         .map_err(|error| format!("resume staging directory failed: {error}"))?;
     let launch_dir = create_launch_dir(&base)
@@ -64,12 +96,14 @@ pub fn prepare(
     let argv_path = launch_dir.join(ARGV_FILE);
     write_argv_file(&argv_path, resume_argv)
         .map_err(|error| format!("resume argv file failed: {error}"))?;
-    let argv_path_str = argv_path
-        .to_str()
-        .ok_or_else(|| "resume argv path is not UTF-8".to_owned())?;
+    let argv_path = AbsoluteUtf8Path::parse("resume argv path", argv_path)?;
     let launch_dir_str = launch_dir
         .to_str()
         .ok_or_else(|| "resume launch directory is not UTF-8".to_owned())?;
+    let target = ExecTarget {
+        exe: &exe,
+        argv_path: &argv_path,
+    };
     let mut vars = Vec::new();
     let args = match kind {
         ShellKind::Bash => {
@@ -77,7 +111,7 @@ pub fn prepare(
             let rc_str = rc_path
                 .to_str()
                 .ok_or_else(|| "resume rc path is not UTF-8".to_owned())?;
-            let script = bash_rc_script(&exe, argv_path_str);
+            let script = bash_rc_script(target);
             write_private_file(&rc_path, script.as_bytes())
                 .map_err(|error| format!("bash resume rc failed: {error}"))?;
             vec!["--rcfile".to_owned(), rc_str.to_owned(), "-i".to_owned()]
@@ -85,7 +119,7 @@ pub fn prepare(
         ShellKind::Zsh => {
             let original_zdotdir = read_optional_env_utf8("ZDOTDIR")?;
             let zshenv = zsh_env_script(original_zdotdir.as_deref(), launch_dir_str);
-            let zshrc = zsh_rc_script(&exe, argv_path_str);
+            let zshrc = zsh_rc_script(target);
             write_private_file(&launch_dir.join(".zshenv"), zshenv.as_bytes())
                 .map_err(|error| format!("zsh resume .zshenv failed: {error}"))?;
             write_private_file(&launch_dir.join(".zshrc"), zshrc.as_bytes())
@@ -94,7 +128,7 @@ pub fn prepare(
             vec!["-i".to_owned()]
         }
         ShellKind::Fish => {
-            let init = fish_init_command(&exe, argv_path_str);
+            let init = fish_init_command(target);
             vec!["-i".to_owned(), "-C".to_owned(), init]
         }
         ShellKind::Posix => {
@@ -103,14 +137,14 @@ pub fn prepare(
             let env_str = env_path
                 .to_str()
                 .ok_or_else(|| "resume env path is not UTF-8".to_owned())?;
-            let script = posix_env_script(original_env.as_deref(), &exe, argv_path_str);
+            let script = posix_env_script(original_env.as_deref(), target);
             write_private_file(&env_path, script.as_bytes())
                 .map_err(|error| format!("posix resume env failed: {error}"))?;
             vars.push(("ENV".to_owned(), env_str.to_owned()));
             vec!["-i".to_owned()]
         }
         ShellKind::Nushell => {
-            let command = nushell_execute_command(&exe, argv_path_str);
+            let command = nushell_execute_command(target);
             vec!["-i".to_owned(), "-e".to_owned(), command]
         }
     };
@@ -259,6 +293,12 @@ fn private_resume_base(runtime_dir: Option<&Path>) -> io::Result<PathBuf> {
             rustix::process::getuid().as_raw()
         )),
     };
+    if !base.is_absolute() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not an absolute directory", base.display()),
+        ));
+    }
     match DirBuilder::new().mode(0o700).create(&base) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -336,22 +376,9 @@ fn quote_nushell_double(value: &str) -> String {
     out
 }
 
-fn bash_rc_script(exe: &str, argv_path: &str) -> String {
-    assert!(!exe.is_empty(), "resume executable path must not be empty");
-    assert!(
-        !exe.contains('\0'),
-        "resume executable path must not contain NUL"
-    );
-    assert!(
-        Path::new(argv_path).is_absolute(),
-        "resume argv path must be absolute"
-    );
-    assert!(
-        !argv_path.contains('\0'),
-        "resume argv path must not contain NUL"
-    );
-    let quoted_exe = quote_posix_single(exe);
-    let quoted_argv = quote_posix_single(argv_path);
+fn bash_rc_script(target: ExecTarget<'_>) -> String {
+    let quoted_exe = quote_posix_single(target.exe.as_str());
+    let quoted_argv = quote_posix_single(target.argv_path.as_str());
     format!(
         "if [ -r /etc/bash.bashrc ]; then . /etc/bash.bashrc; elif [ -r /etc/bashrc ]; then . /etc/bashrc; fi\n\
          if [ -n \"${{HOME:-}}\" ] && [ -r \"${{HOME}}/.bashrc\" ]; then . \"${{HOME}}/.bashrc\"; fi\n\
@@ -424,22 +451,9 @@ fn zsh_env_script(original_zdotdir: Option<&str>, launch_dir: &str) -> String {
     )
 }
 
-fn zsh_rc_script(exe: &str, argv_path: &str) -> String {
-    assert!(!exe.is_empty(), "resume executable path must not be empty");
-    assert!(
-        !exe.contains('\0'),
-        "resume executable path must not contain NUL"
-    );
-    assert!(
-        Path::new(argv_path).is_absolute(),
-        "resume argv path must be absolute"
-    );
-    assert!(
-        !argv_path.contains('\0'),
-        "resume argv path must not contain NUL"
-    );
-    let quoted_exe = quote_posix_single(exe);
-    let quoted_argv = quote_posix_single(argv_path);
+fn zsh_rc_script(target: ExecTarget<'_>) -> String {
+    let quoted_exe = quote_posix_single(target.exe.as_str());
+    let quoted_argv = quote_posix_single(target.argv_path.as_str());
     format!(
         "if [ \"${{__lune_resume_had_zdotdir:-0}}\" = \"1\" ]; then\n\
            export ZDOTDIR=\"$__lune_resume_final_zdotdir\"\n\
@@ -466,9 +480,9 @@ fn zsh_rc_script(exe: &str, argv_path: &str) -> String {
     )
 }
 
-fn fish_init_command(exe: &str, argv_path: &str) -> String {
-    let quoted_exe = quote_fish_single(exe);
-    let quoted_argv = quote_fish_single(argv_path);
+fn fish_init_command(target: ExecTarget<'_>) -> String {
+    let quoted_exe = quote_fish_single(target.exe.as_str());
+    let quoted_argv = quote_fish_single(target.argv_path.as_str());
     format!(
         "status job-control full 2>/dev/null; \
          command {quoted_exe} {EXEC_FLAG} {quoted_argv}; \
@@ -476,9 +490,9 @@ fn fish_init_command(exe: &str, argv_path: &str) -> String {
     )
 }
 
-fn posix_env_script(original_env: Option<&str>, exe: &str, argv_path: &str) -> String {
-    let quoted_exe = quote_posix_single(exe);
-    let quoted_argv = quote_posix_single(argv_path);
+fn posix_env_script(original_env: Option<&str>, target: ExecTarget<'_>) -> String {
+    let quoted_exe = quote_posix_single(target.exe.as_str());
+    let quoted_argv = quote_posix_single(target.argv_path.as_str());
     let restore = match original_env {
         Some(path) => format!(
             "ENV={}\nexport ENV\nif [ -r \"$ENV\" ]; then . \"$ENV\"; fi",
@@ -493,9 +507,9 @@ fn posix_env_script(original_env: Option<&str>, exe: &str, argv_path: &str) -> S
     )
 }
 
-fn nushell_execute_command(exe: &str, argv_path: &str) -> String {
-    let quoted_exe = quote_nushell_double(exe);
-    let quoted_argv = quote_nushell_double(argv_path);
+fn nushell_execute_command(target: ExecTarget<'_>) -> String {
+    let quoted_exe = quote_nushell_double(target.exe.as_str());
+    let quoted_argv = quote_nushell_double(target.argv_path.as_str());
     format!("^{quoted_exe} {EXEC_FLAG} {quoted_argv}")
 }
 
@@ -587,7 +601,13 @@ mod tests {
 
     #[test]
     fn bash_and_zsh_scripts_prepend_resume_hook_before_user_prompt_hooks() {
-        let bash = bash_rc_script("/bin/lune-mux", "/tmp/argv");
+        let exe = AbsoluteUtf8Path::parse_str("exe", "/bin/lune-mux".to_owned()).unwrap();
+        let argv_path = AbsoluteUtf8Path::parse_str("argv", "/tmp/argv".to_owned()).unwrap();
+        let target = ExecTarget {
+            exe: &exe,
+            argv_path: &argv_path,
+        };
+        let bash = bash_rc_script(target);
         assert!(
             bash.contains("PROMPT_COMMAND=(__lune_resume_once \"${PROMPT_COMMAND[@]}\")"),
             "{bash}"
@@ -601,7 +621,7 @@ mod tests {
             bash.contains("PROMPT_COMMAND=\"__lune_resume_once\"$'\\n'\"${PROMPT_COMMAND}\""),
             "{bash}"
         );
-        let zsh = zsh_rc_script("/bin/lune-mux", "/tmp/argv");
+        let zsh = zsh_rc_script(target);
         assert!(
             zsh.contains("precmd_functions=(__lune_resume_once \"${precmd_functions[@]}\")"),
             "{zsh}"
@@ -609,6 +629,19 @@ mod tests {
         assert!(
             zsh.contains("precmd_functions=(__lune_resume_once)"),
             "{zsh}"
+        );
+    }
+
+    #[test]
+    fn exec_paths_and_staging_base_reject_empty_relative_and_nul_paths() {
+        assert!(AbsoluteUtf8Path::parse_str("exe", String::new()).is_err());
+        assert!(AbsoluteUtf8Path::parse_str("exe", "relative/path".to_owned()).is_err());
+        assert!(AbsoluteUtf8Path::parse_str("exe", "/tmp/a\0b".to_owned()).is_err());
+        assert_eq!(
+            private_resume_base(Some(Path::new("relative-runtime")))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
         );
     }
 }
