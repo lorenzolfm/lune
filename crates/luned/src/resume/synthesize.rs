@@ -47,6 +47,14 @@ impl Synthesizer {
         self.active.get(&terminal).map(|entry| &entry.record)
     }
 
+    #[must_use]
+    pub fn get_live(&self, terminal: TerminalViewId) -> Option<&ResumeRecord> {
+        self.active
+            .get(&terminal)
+            .filter(|entry| entry.exited_at.is_none())
+            .map(|entry| &entry.record)
+    }
+
     pub fn refresh(
         &mut self,
         terminals: &[LiveTerminal],

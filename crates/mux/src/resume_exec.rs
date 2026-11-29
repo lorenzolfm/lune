@@ -344,7 +344,11 @@ fn bash_rc_script(exe: &str, argv_path: &str) -> String {
          if [ -n \"${{HOME:-}}\" ] && [ -r \"${{HOME}}/.bashrc\" ]; then . \"${{HOME}}/.bashrc\"; fi\n\
          __lune_resume_once() {{\n\
            if [ \"${{__lune_resume_is_array:-0}}\" = \"1\" ]; then\n\
-             PROMPT_COMMAND=(\"${{__lune_resume_saved_pc[@]}}\")\n\
+             if [ \"${{#__lune_resume_saved_pc[@]}}\" -gt 0 ]; then\n\
+               PROMPT_COMMAND=(\"${{__lune_resume_saved_pc[@]}}\")\n\
+             else\n\
+               PROMPT_COMMAND=()\n\
+             fi\n\
            elif [ \"${{__lune_resume_had_pc:-0}}\" = \"1\" ]; then\n\
              PROMPT_COMMAND=\"${{__lune_resume_saved_pc}}\"\n\
            else\n\
@@ -357,8 +361,13 @@ fn bash_rc_script(exe: &str, argv_path: &str) -> String {
          case \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" in\n\
            'declare -a'*)\n\
              __lune_resume_is_array=1\n\
-             __lune_resume_saved_pc=(\"${{PROMPT_COMMAND[@]}}\")\n\
-             PROMPT_COMMAND+=(__lune_resume_once)\n\
+             if [ \"${{#PROMPT_COMMAND[@]}}\" -gt 0 ]; then\n\
+               __lune_resume_saved_pc=(\"${{PROMPT_COMMAND[@]}}\")\n\
+               PROMPT_COMMAND=(__lune_resume_once \"${{PROMPT_COMMAND[@]}}\")\n\
+             else\n\
+               __lune_resume_saved_pc=()\n\
+               PROMPT_COMMAND=(__lune_resume_once)\n\
+             fi\n\
              ;;\n\
            *)\n\
              __lune_resume_is_array=0\n\
@@ -366,7 +375,7 @@ fn bash_rc_script(exe: &str, argv_path: &str) -> String {
                __lune_resume_had_pc=1\n\
                __lune_resume_saved_pc=\"${{PROMPT_COMMAND}}\"\n\
                if [ -n \"${{PROMPT_COMMAND}}\" ]; then\n\
-                 PROMPT_COMMAND=\"${{PROMPT_COMMAND}}\"$'\\n'\"__lune_resume_once\"\n\
+                 PROMPT_COMMAND=\"__lune_resume_once\"$'\\n'\"${{PROMPT_COMMAND}}\"\n\
                else\n\
                  PROMPT_COMMAND=\"__lune_resume_once\"\n\
                fi\n\
@@ -423,7 +432,11 @@ fn zsh_rc_script(exe: &str, argv_path: &str) -> String {
            command {quoted_exe} {EXEC_FLAG} {quoted_argv}\n\
          }}\n\
          typeset -ga precmd_functions\n\
-         precmd_functions+=(__lune_resume_once)\n"
+         if (( ${{#precmd_functions}} )); then\n\
+           precmd_functions=(__lune_resume_once \"${{precmd_functions[@]}}\")\n\
+         else\n\
+           precmd_functions=(__lune_resume_once)\n\
+         fi\n"
     )
 }
 
@@ -544,5 +557,23 @@ mod tests {
         assert_eq!(quote_posix_single("/tmp/a'b\\c"), "'/tmp/a'\\''b\\c'");
         assert_eq!(quote_fish_single("/tmp/a'b\\c"), "'/tmp/a\\'b\\\\c'");
         assert_eq!(quote_nushell_double("/tmp/a\"b\\c"), "\"/tmp/a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn bash_and_zsh_scripts_prepend_resume_hook_before_user_prompt_hooks() {
+        let bash = bash_rc_script("/bin/lune-mux", "/tmp/argv");
+        assert!(
+            bash.contains("PROMPT_COMMAND=(__lune_resume_once \"${PROMPT_COMMAND[@]}\")"),
+            "{bash}"
+        );
+        assert!(
+            bash.contains("PROMPT_COMMAND=\"__lune_resume_once\"$'\\n'\"${PROMPT_COMMAND}\""),
+            "{bash}"
+        );
+        let zsh = zsh_rc_script("/bin/lune-mux", "/tmp/argv");
+        assert!(
+            zsh.contains("precmd_functions=(__lune_resume_once \"${precmd_functions[@]}\")"),
+            "{zsh}"
+        );
     }
 }

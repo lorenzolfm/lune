@@ -3416,9 +3416,14 @@ impl Layouts {
                     terminal_runs_snapshot(terminal, restored, listed, &self.shell);
                 let still_resuming = matches!(restored, Some(Restored::Resuming { .. }));
                 let at_shell = listed.is_some() && runs == Runs::Shell && !still_resuming;
+                let live_synthesized = last_listed
+                    .is_none()
+                    .then(|| self.resume_synth.get_live(terminal.id()))
+                    .flatten();
                 let resume = choose_closed_resume(
                     listed,
                     at_shell,
+                    live_synthesized,
                     self.resume_synth.get(terminal.id()),
                     self.resume_store.get(terminal.id().view()),
                 );
@@ -4897,6 +4902,7 @@ fn stage_view_name(raw: &str) -> Option<Name> {
 fn choose_closed_resume(
     listed: Option<&server::Terminal>,
     at_shell: bool,
+    live_synthesized: Option<&ResumeRecord>,
     synthesized: Option<&ResumeRecord>,
     stored: Option<&StoredResume>,
 ) -> Option<PendingResume> {
@@ -4914,6 +4920,13 @@ fn choose_closed_resume(
     });
     if osc_resume.is_some() {
         osc_resume
+    } else if let Some(record) =
+        live_synthesized.and_then(|record| OwnedResumeRecord::try_for_current_user(record.clone()))
+    {
+        Some(PendingResume {
+            source: RecordSource::Synthesized,
+            record,
+        })
     } else if at_shell {
         None
     } else if let Some(record) =
@@ -5212,7 +5225,6 @@ fn runs_of(listed: &server::Terminal, before: &Runs, shell: &Shell) -> Runs {
         return before.clone();
     };
     match (doing, front) {
-        (Some(Doing::Ready | Doing::Ended { .. } | Doing::Stopped { .. }), _) => Runs::Shell,
         (
             Some(Doing::Going {
                 command: Some(command),
@@ -5221,6 +5233,7 @@ fn runs_of(listed: &server::Terminal, before: &Runs, shell: &Shell) -> Runs {
             _,
         ) => runs_line(command.as_str()),
         (_, Some(front)) if front.pid != *root => runs_line(&quoted(&front.argv)),
+        (Some(Doing::Ready | Doing::Ended { .. } | Doing::Stopped { .. }), _) => Runs::Shell,
         (_, Some(front)) if is_shell(&front.argv, shell) => Runs::Shell,
         (_, Some(front)) => runs_line(&quoted(&front.argv)),
         (Some(Doing::Going { command: None, .. }) | None, None) => before.clone(),
@@ -5356,6 +5369,20 @@ mod tests {
         assert_eq!(of(&claude), command("claude"));
         assert_eq!(
             of(&running(Some((10, &["fish"])), Some(Doing::Ready))),
+            Runs::Shell
+        );
+        assert_eq!(
+            of(&running(Some((20, &["claude"])), Some(Doing::Ready))),
+            command("claude"),
+            "a foreground child stays the running program even after a prompt mark"
+        );
+        assert_eq!(
+            of(&running(Some((20, &["nvim", "a.rs"])), Some(ended_ls()))),
+            command("nvim a.rs"),
+            "a foreground child launched without command-start marks is not masked as shell"
+        );
+        assert_eq!(
+            of(&running(Some((10, &["fish"])), Some(ended_ls()))),
             Runs::Shell
         );
         let vim = running(Some((20, &["vim", "notes"])), None);
@@ -6006,11 +6033,15 @@ mod tests {
             statuses: ProgramStatuses::default(),
         };
         assert_eq!(
-            choose_closed_resume(Some(&osc_other), false, None, None),
+            choose_closed_resume(Some(&osc_other), false, None, None, None),
             None
         );
         assert_eq!(
-            choose_closed_resume(None, false, Some(&other_record), None),
+            choose_closed_resume(None, false, Some(&other_record), None, None),
+            None
+        );
+        assert_eq!(
+            choose_closed_resume(None, false, None, Some(&other_record), None),
             None
         );
 
@@ -6020,11 +6051,36 @@ mod tests {
             attempt: ResumeAttempt::Tried,
         };
         assert_eq!(
-            choose_closed_resume(Some(&osc_other), false, None, Some(&tried_own)),
+            choose_closed_resume(Some(&osc_other), false, None, None, Some(&tried_own)),
             Some(PendingResume {
                 source: RecordSource::Synthesized,
-                record: own_record,
+                record: own_record.clone(),
             })
+        );
+        assert_eq!(
+            choose_closed_resume(
+                None,
+                true,
+                Some(own_record.as_record()),
+                Some(own_record.as_record()),
+                Some(&tried_own),
+            ),
+            Some(PendingResume {
+                source: RecordSource::Synthesized,
+                record: own_record.clone(),
+            }),
+            "a live synthesized agent is kept even if the listing still reports shell"
+        );
+        assert_eq!(
+            choose_closed_resume(
+                None,
+                true,
+                None,
+                Some(own_record.as_record()),
+                Some(&tried_own),
+            ),
+            None,
+            "an exiting synthesized agent in grace is dropped once back at shell"
         );
     }
 }
