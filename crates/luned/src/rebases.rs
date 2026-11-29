@@ -11,7 +11,7 @@ use tonic::{Code, Status};
 use crate::api::rebase_response::{self, Came as Told, StatusRefresh as RefreshTold};
 use crate::api::{On, RebaseRequest, RebaseResponse};
 use crate::directory::Directory;
-use crate::git::{self, Common, DefaultBranch, Git};
+use crate::git::{self, Common, DefaultBranch, Git, NamedBranch};
 use crate::github::{self, Pulled, RepositoryName};
 use crate::links::{self, sync};
 use crate::program::Ran;
@@ -130,8 +130,6 @@ enum Onto {
     Default(DefaultBranch),
     Base { remote: String, branch: NamedBranch },
 }
-
-struct NamedBranch(String);
 
 pub(crate) struct RebasedOnto {
     pub rebased: Rebased,
@@ -288,7 +286,7 @@ fn based(
 ) -> Result<Onto, String> {
     let page = &pulled.pull_request.page;
     let pull_request = format!("{}, the pull request of {branch},", page.url());
-    let Some(base) = named_branch(top, &pulled.base_name, until)? else {
+    let Some(base) = NamedBranch::parse(top, &pulled.base_name, left(until, GIT_SAYS)?)? else {
         return Err(format!(
             "{pull_request} is onto {:?}, no branch",
             pulled.base_name
@@ -305,18 +303,6 @@ fn based(
         remote,
         branch: base,
     })
-}
-
-fn named_branch(top: &str, name: &str, until: Instant) -> Result<Option<NamedBranch>, String> {
-    let mut git = Git::at(top, "check-ref-format");
-    git.branch_ref(name);
-    let ran = git
-        .run(left(until, GIT_SAYS)?)
-        .map_err(|error| format!("git check-ref-format could not be run: {error}"))?;
-    match ran {
-        Ran::Ended { status, .. } => Ok(status.success().then(|| NamedBranch(name.to_owned()))),
-        Ran::Stuck => Err("git check-ref-format did not end in time".to_owned()),
-    }
 }
 
 fn in_doubt(top: &str, why: &str) -> Unrebased {
@@ -565,7 +551,7 @@ impl Onto {
     fn to_fetch(&self) -> Option<(&str, &str)> {
         match self {
             Onto::Default(DefaultBranch::Remote { remote, branch }) => Some((remote, branch)),
-            Onto::Base { remote, branch } => Some((remote, &branch.0)),
+            Onto::Base { remote, branch } => Some((remote, branch.as_str())),
             Onto::Default(DefaultBranch::Local { .. }) => None,
         }
     }
@@ -584,12 +570,6 @@ impl fmt::Display for Onto {
             Onto::Default(default) => default.fmt(f),
             Onto::Base { remote, branch } => write!(f, "{remote}/{branch}"),
         }
-    }
-}
-
-impl fmt::Display for NamedBranch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
     }
 }
 
