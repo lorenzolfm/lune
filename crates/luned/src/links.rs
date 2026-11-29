@@ -20,7 +20,7 @@ use wt::repo::Repo;
 use crate::api::paste_request::{self, File as AskedFile, Worked as AskedWorked};
 use crate::api::paste_response;
 use crate::api::{On, PasteRequest, PasteResponse};
-use crate::git::{self, Common, Git, Symbolic, directory_gone, one_line};
+use crate::git::{self, Common, Git, NamedBranch, Symbolic, directory_gone, one_line};
 use crate::program::{self, Ran};
 use crate::projects::{self, SPOT_LOOK};
 use crate::{Destination, Directory, remote, zoxide};
@@ -1402,8 +1402,11 @@ fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
         vec!["HEAD"]
     };
     let said_by_remote = advertised(dir, remote, &asked)?;
-    let default = default_branch(&said_by_remote)
+    let said = default_branch(&said_by_remote)
         .ok_or_else(|| format!("{remote} did not say which branch its HEAD is on"))?;
+    let default = NamedBranch::parse(dir, said, ANSWER)?.ok_or_else(|| {
+        format!("{remote} said its HEAD is on {said:?}, which no branch is named")
+    })?;
     let said_by_origin = if from_origin {
         said_by_remote.clone()
     } else {
@@ -1413,17 +1416,15 @@ fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
         .lines()
         .any(|line| line.split('\t').nth(1) == Some(head.as_str()));
     let at = |command| Git::at(dir, command);
-    git::point(at, Symbolic::RemoteHead(remote), default, ANSWER)?;
+    git::point(at, Symbolic::RemoteHead(remote), &default, ANSWER)?;
     let tracked = format!("+refs/heads/{default}:refs/remotes/{remote}/{default}");
     let made = format!("refs/heads/{default}:{head}");
-    assert_eq!(tracked.matches(':').count(), 1, "{tracked} is one refspec");
-    assert_eq!(made.matches(':').count(), 1, "{made} is one refspec");
     let fetched = if pushed {
         vec![remote, tracked.as_str()]
     } else {
         vec![remote, tracked.as_str(), made.as_str()]
     };
-    across(dir, "fetch", &fetched).map(drop)
+    fetch_all_or_none(dir, &fetched)
 }
 
 fn advertised(dir: &str, remote: &str, names: &[&str]) -> Result<String, String> {
@@ -1447,12 +1448,16 @@ fn default_branch(said: &str) -> Option<&str> {
     })
 }
 
-fn across(dir: &str, command: &'static str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let ran = Git::at(dir, command)
+fn fetch_all_or_none(dir: &str, args: &[&str]) -> Result<(), String> {
+    let mut git = Git::at(dir, "fetch");
+    git.args(["--atomic", "--quiet"]);
+    let ran = git
         .named(args)
         .run_alone(MAKING)
-        .map_err(|error| format!("git {command} could not be run: {error}"))?;
-    ran.answer().map_err(|why| format!("git {command}: {why}"))
+        .map_err(|error| format!("git fetch could not be run: {error}"))?;
+    ran.answer()
+        .map(drop)
+        .map_err(|why| format!("git fetch: {why}"))
 }
 
 const MOVED_OFF: &str = "moved off: ";
@@ -2315,6 +2320,39 @@ mod tests {
         std::fs::remove_file(&held).unwrap();
         assert_eq!(base(&clone, ORIGIN, "issue-1"), Ok(()));
         assert_eq!(made(), git(&up, &["rev-parse", "HEAD"]));
+    }
+
+    #[test]
+    fn a_branch_is_not_made_when_the_remote_s_default_cannot_be_tracked() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (up, clone) = moved_clone(scratch.path());
+        let held = Path::new(&clone).join(".git/refs/remotes/origin/main.lock");
+        std::fs::write(&held, "").unwrap();
+        let refused = base(&clone, ORIGIN, "issue-1").unwrap_err();
+        assert!(refused.contains("refs/remotes/origin/main"), "{refused}");
+        let issue = "refs/heads/issue-1";
+        let made = || git(&clone, &["rev-parse", "--verify", "-q", issue]);
+        assert_eq!(made(), None);
+        std::fs::remove_file(&held).unwrap();
+        assert_eq!(base(&clone, ORIGIN, "issue-1"), Ok(()));
+        let now = git(&up, &["rev-parse", "HEAD"]);
+        assert_eq!(made(), now);
+        assert_eq!(git(&clone, &["rev-parse", "refs/remotes/origin/main"]), now);
+    }
+
+    #[test]
+    fn a_branch_is_not_made_from_a_remote_whose_head_is_on_a_branch_named_head() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (up, clone) = moved_clone(scratch.path());
+        assert!(git(&up, &["update-ref", "refs/heads/HEAD", "main"]).is_some());
+        std::fs::write(Path::new(&up).join(".git/HEAD"), "ref: refs/heads/HEAD\n").unwrap();
+        let refused = base(&clone, ORIGIN, "issue-1").unwrap_err();
+        assert!(refused.contains("\"HEAD\""), "{refused}");
+        let issue = "refs/heads/issue-1";
+        assert_eq!(git(&clone, &["rev-parse", "--verify", "-q", issue]), None);
+        let at = |command| Git::at(&clone, command);
+        let pointed = git::pointed(at, Symbolic::RemoteHead(ORIGIN), ANSWER);
+        assert_eq!(pointed, Ok(Some("main".to_owned())));
     }
 
     #[test]

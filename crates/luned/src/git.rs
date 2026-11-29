@@ -442,15 +442,45 @@ impl Symbolic<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedBranch(String);
+
+impl NamedBranch {
+    pub fn parse(dir: &str, name: &str, limit: Duration) -> Result<Option<NamedBranch>, String> {
+        if name == "HEAD" {
+            return Ok(None);
+        }
+        let mut git = Git::at(dir, "check-ref-format");
+        git.branch_ref(name);
+        let ran = git
+            .run(limit)
+            .map_err(|error| format!("git check-ref-format could not be run: {error}"))?;
+        match ran {
+            Ran::Ended { status, .. } => Ok(status.success().then(|| NamedBranch(name.to_owned()))),
+            Ran::Stuck => Err("git check-ref-format did not end in time".to_owned()),
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for NamedBranch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 pub fn point(
     git: impl FnOnce(&'static str) -> Git,
     symbolic: Symbolic<'_>,
-    pointed: &str,
+    branch: &NamedBranch,
     limit: Duration,
 ) -> Result<(), String> {
-    assert!(!pointed.is_empty(), "a symbolic ref points at a named ref");
     let name = symbolic.name();
-    let at = format!("{}{pointed}", symbolic.folder());
+    let at = format!("{}{branch}", symbolic.folder());
     let asked = format!("git symbolic-ref {name} {at}");
     let ran = git("symbolic-ref")
         .named([&name, &at])
