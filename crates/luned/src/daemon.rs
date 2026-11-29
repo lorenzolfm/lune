@@ -17,6 +17,7 @@ use lune_domain::flows::FlowEntry;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Dir, ProjectId, WorktreeId};
 use lune_domain::projects::{Holders, Made, Opens, OwnedFolder, folder_has_one_worktree};
+use lune_protocol::machine::MachineId;
 use lune_protocol::said::Said;
 use lune_protocol::socket::{self, Bound, Found};
 use lune_protocol::watch::{HostVersion, LocalVersion};
@@ -79,8 +80,8 @@ use crate::statuses::ReportedAgent;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
     agy, changes, checks, claude, claude_status, client, codex, devices, eza, fetches, flows, git,
-    github, keeps, log, owns, pi, printed, program, projects, release, remote, repositories,
-    skills, state, tailnet, topics, watch, work,
+    github, keeps, log, machine, owns, pi, printed, program, projects, release, remote,
+    repositories, skills, state, tailnet, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -211,6 +212,15 @@ pub async fn serve(
     } else {
         None
     };
+    let machine = if projects_kept {
+        let machine = machine::kept();
+        if let Err(why) = &machine {
+            log::say(&format!("{why}, so luned tells no id of its own"));
+        }
+        machine.ok()
+    } else {
+        None
+    };
     let ask_sessions = Arc::new(SessionModes::open(projects_kept));
     let started = SystemTime::now();
     let (wake_git, git_woken) = mpsc::sync_channel(1);
@@ -291,6 +301,7 @@ pub async fn serve(
     let listings = Arc::new(work::Listings::default());
     let host = Arc::new(Host {
         started,
+        machine,
         claude_folder,
         agy_folder,
         core,
@@ -669,6 +680,7 @@ impl Drop for Waits<'_> {
 
 struct Host {
     started: SystemTime,
+    machine: Option<MachineId>,
     claude_folder: Option<PathBuf>,
     agy_folder: Option<PathBuf>,
     core: SyncSender<Command>,
@@ -720,7 +732,7 @@ impl Daemon for Host {
                 self.watch_all(waiter, after)
                     .await?
                     .into_snapshot()
-                    .to_api()
+                    .to_api(self.machine)
             }
             Waiter::Daemon(standing) => {
                 let after = request
@@ -731,7 +743,7 @@ impl Daemon for Host {
                 self.watch_local(standing, after)
                     .await?
                     .into_snapshot()
-                    .to_legacy_api()
+                    .to_legacy_api(self.machine)
             }
         };
         Ok(Response::new(host))
@@ -750,7 +762,7 @@ impl Daemon for Host {
             .map_err(|why| Status::invalid_argument(format!("after: {why}")))?;
         let response = match self.watch_all(waiter, after).await? {
             WatchAnswer::Changed(snapshot) => {
-                api::WatchResponse::host(snapshot.version(), snapshot.to_api())
+                api::WatchResponse::host(snapshot.version(), snapshot.to_api(self.machine))
             }
             WatchAnswer::Unchanged(snapshot) => api::WatchResponse::unchanged(snapshot.version()),
         };
@@ -770,9 +782,10 @@ impl Daemon for Host {
             .transpose()
             .map_err(|why| Status::invalid_argument(format!("after: {why}")))?;
         let response = match self.watch_local(standing, after).await? {
-            WatchAnswer::Changed(snapshot) => {
-                api::WatchLocalResponse::host(snapshot.version(), snapshot.to_remote_api())
-            }
+            WatchAnswer::Changed(snapshot) => api::WatchLocalResponse::host(
+                snapshot.version(),
+                snapshot.to_remote_api(self.machine),
+            ),
             WatchAnswer::Unchanged(snapshot) => {
                 api::WatchLocalResponse::unchanged(snapshot.version())
             }
@@ -2477,6 +2490,7 @@ mod tests {
             let git_refresher = crate::git::Refresher::disconnected();
             Host {
                 started: SystemTime::now(),
+                machine: None,
                 claude_folder: None,
                 agy_folder: None,
                 core,

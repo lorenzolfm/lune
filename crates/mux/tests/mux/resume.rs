@@ -516,3 +516,123 @@ fn shell_hosted_resume_runs_hostile_argv_verbatim_bypasses_builtins_and_returns_
         assert!(leftovers.is_empty(), "leftover resume dirs: {leftovers:?}");
     });
 }
+
+#[test]
+fn bash_resume_runs_before_prompt_command_emits_osc_133_prompt() {
+    let Some(bash_path) = find_on_path("bash") else {
+        return;
+    };
+    run(async move {
+        let scratch = tempfile::tempdir().unwrap();
+        let bin = scratch.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let started = scratch.path().join("started");
+        let release = scratch.path().join("release");
+        let prog = bin.join("hold");
+        make_executable(
+            &prog,
+            &format!(
+                "#!/bin/sh\n\
+                 printf 'started' > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
+                 printf 'resumed\\n'\n\
+                 i=0\n\
+                 while [ ! -f '{1}' ] && [ \"$i\" -lt 1500 ]; do\n\
+                   sleep 0.02\n\
+                   i=$((i + 1))\n\
+                 done\n",
+                started.display(),
+                release.display(),
+            ),
+        );
+        fs::write(
+            scratch.path().join(".bashrc"),
+            format!(
+                "__emit_prompt() {{ printf '\\033]133;A\\007'; }}\n\
+                 if [ \"${{BASH_VERSINFO[0]:-0}}\" -gt 5 ] || {{ [ \"${{BASH_VERSINFO[0]:-0}}\" -eq 5 ] && [ \"${{BASH_VERSINFO[1]:-0}}\" -ge 1 ]; }}; then\n\
+                   PROMPT_COMMAND=(__emit_prompt)\n\
+                 else\n\
+                   PROMPT_COMMAND='__emit_prompt'\n\
+                 fi\n\
+                 PS1='{}'\n",
+                lune_waits::shell::PROMPT
+            ),
+        )
+        .unwrap();
+        let (_child, _runtime, mut mux) = start_server_with_env(&[
+            ("HOME", scratch.path().to_str().unwrap().to_owned()),
+            ("PS1", lune_waits::shell::PROMPT.to_owned()),
+        ])
+        .await;
+        let _keeper = new_terminal(
+            &mut mux,
+            script("sleep 60", api::Ends::Closes),
+            b"keep",
+            size(80, 24),
+        )
+        .await;
+        let mut watch = mux.watch(api::WatchRequest {}).await.unwrap().into_inner();
+        let opens = api::Opens {
+            cwd: scratch.path().to_str().unwrap().to_owned(),
+            program: None,
+            ends: api::Ends::Unspecified.into(),
+            resume_in_shell: Some(api::opens::ResumeInShell {
+                shell: bash_path.to_str().unwrap().to_owned(),
+                argv: Some(api::Program {
+                    argv: vec![prog.to_str().unwrap().to_owned()],
+                }),
+            }),
+        };
+        let key = new_terminal(&mut mux, opens, b"b", size(80, 24)).await;
+        eventually_async("resumed program starts in bash", async || {
+            fs::read_to_string(&started).ok()
+        })
+        .await;
+        let listing = watched_until(
+            &mut watch,
+            "resumed program is in foreground without prompt mark",
+            |l| {
+                l.terminals
+                    .iter()
+                    .find(|t| t.key == Some(key))
+                    .and_then(|term| match term.program.as_ref()? {
+                        api::terminal::Program::Runs(runs) => {
+                            let fg = runs.foreground.as_ref()?;
+                            (fg.pid != runs.pid).then_some(())
+                        }
+                        api::terminal::Program::Ended(_) => None,
+                    })
+                    .is_some()
+            },
+        )
+        .await;
+        let term = listing
+            .terminals
+            .iter()
+            .find(|t| t.key == Some(key))
+            .unwrap();
+        let api::terminal::Program::Runs(runs) = term.program.as_ref().unwrap() else {
+            panic!("expected running terminal");
+        };
+        assert!(
+            runs.ran.is_none(),
+            "PROMPT_COMMAND must not emit OSC 133;A before resumed program runs: {:?}",
+            runs.ran
+        );
+        fs::write(&release, "").unwrap();
+        watched_until(
+            &mut watch,
+            "PROMPT_COMMAND runs and emits OSC 133;A after resumed program exits",
+            |l| {
+                l.terminals
+                    .iter()
+                    .find(|t| t.key == Some(key))
+                    .and_then(|t| match t.program.as_ref()? {
+                        api::terminal::Program::Runs(runs) => runs.ran.as_ref()?.is.as_ref(),
+                        api::terminal::Program::Ended(_) => None,
+                    })
+                    .is_some_and(|is| matches!(is, api::ran::Is::Ready(_)))
+            },
+        )
+        .await;
+    });
+}

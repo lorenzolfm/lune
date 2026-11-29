@@ -2,7 +2,7 @@ import LunePhone
 import SwiftUI
 
 struct WorkView: View {
-    let machine: String?
+    let machine: String
     let project: Project
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss

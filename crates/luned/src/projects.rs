@@ -27,11 +27,15 @@ pub use spot::{LOOK as SPOT_LOOK, Unlisted, clone_of, subfolders, subfolders_che
 const RANDOM_TRIES: u32 = 8;
 
 pub fn random_id() -> io::Result<Id> {
+    random(Id::of)
+}
+
+pub(crate) fn random<T>(of: fn(u64) -> Option<T>) -> io::Result<T> {
     let mut urandom = File::open("/dev/urandom")?;
     for _ in 0..RANDOM_TRIES {
         let mut bytes = [0; 8];
         urandom.read_exact(&mut bytes)?;
-        if let Some(id) = Id::of(u64::from_ne_bytes(bytes)) {
+        if let Some(id) = of(u64::from_ne_bytes(bytes)) {
             return Ok(id);
         }
     }

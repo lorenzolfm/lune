@@ -24,7 +24,7 @@ use lune_domain::projects::{
 use lune_domain::projects::{Side, Size, Terminal, TerminalViewId, Used, View, ViewId};
 use lune_protocol::LIST_RESUME_RECORDS_BYTES_MAX;
 use lune_protocol::program_resume::{
-    ResumeArgv, ResumeCwdSource, ResumeRecord, ShellKind, escape_for_display,
+    ResumeArgv, ResumeCwdSource, ResumeRecord, ShellKind, TerminalResumes, escape_for_display,
 };
 use lune_protocol::program_status::bound_fair;
 use lune_protocol::shell::Doing;
@@ -42,7 +42,7 @@ use crate::resume::config::{self as resume_config, ConfigState};
 use crate::resume::store::{
     OwnedResumeRecord, RecordSource, ResumeAttempt, ResumeStore, StoredResume,
 };
-use crate::resume::synthesize::{LiveTerminal, Synthesizer};
+use crate::resume::synthesize::{LiveTerminal, SynthesizedResume, Synthesizer};
 use crate::resume::{self, trust};
 use crate::shells::Shell;
 use crate::shows::{AskNumber, direction_said};
@@ -436,8 +436,14 @@ pub fn start(
                 .terminals()
                 .map(|(_, terminal)| terminal.id().view())
                 .collect();
-            if let Err(why) = resume_store.retain_views(&live) {
-                log::say(&format!("resume records: {why}"));
+            match resume_store.retain_views(&live) {
+                Ok(0) => {}
+                Ok(removed) => {
+                    log::say(&format!(
+                        "resume records: pruned {removed} orphaned resume record(s)"
+                    ));
+                }
+                Err(why) => log::say(&format!("resume records: {why}")),
             }
         }
         homes.seed(projects);
@@ -1718,7 +1724,7 @@ impl Layouts {
             }
             Some(_) | None => {}
         }
-        let mux_closed = self.close_terminals(&terminals)?;
+        let mux_closed = self.close_terminals(&terminals, CloseRollback::Ended)?;
         let kept = self.store.closed(Closing::Project(project));
         let what = format!("project {project}'s terminals");
         let kept = if mux_closed {
@@ -1793,7 +1799,7 @@ impl Layouts {
             let (project, shown) = projects.find(worktree).ok_or_else(unknown)?;
             self.snapshot_worktree_views(project, shown)
         };
-        let mux_closed = self.close_terminals(&terminals)?;
+        let mux_closed = self.close_terminals(&terminals, CloseRollback::LiveIfKnown)?;
         let kept = self.store.closed(Closing::Worktree(worktree));
         let what = format!("worktree {worktree}'s terminals");
         let kept = if mux_closed {
@@ -1863,7 +1869,11 @@ impl Layouts {
         Ok(None)
     }
 
-    fn close_terminals(&mut self, terminals: &[TerminalViewId]) -> Result<bool, Failed> {
+    fn close_terminals(
+        &mut self,
+        terminals: &[TerminalViewId],
+        rollback: CloseRollback,
+    ) -> Result<bool, Failed> {
         assert!(
             terminals.len() <= VIEWS_MAX,
             "at most {VIEWS_MAX} views are kept"
@@ -1890,7 +1900,15 @@ impl Layouts {
             if let Some(key) = known.or_else(found) {
                 if let Err(failure) = self.mux.closed(key) {
                     for closed in done {
-                        if let Err(failed) = self.closed(closed.view()) {
+                        let source = match rollback {
+                            CloseRollback::LiveIfKnown if self.known.contains_key(&closed) => {
+                                CloseSource::Live
+                            }
+                            CloseRollback::LiveIfKnown | CloseRollback::Ended => {
+                                CloseSource::Ended(None)
+                            }
+                        };
+                        if let Err(failed) = self.closed_with(closed.view(), source) {
                             let why = failed.said();
                             let stays = format!("terminal {closed} closed, and stays: {why}");
                             self.troubles.say(stays);
@@ -3211,12 +3229,18 @@ impl Layouts {
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (_, held) = projects.holding_view(view).ok_or_else(unheld)?;
         let View::Terminal(terminal) = held else {
-            return self.closed(view);
+            return self.closed_with(view, CloseSource::Live);
         };
         let terminal_id = terminal.id();
-        if self.known.contains_key(&terminal_id) {
+        let was_known = self.known.contains_key(&terminal_id);
+        if was_known {
             self.read_runs();
         }
+        let source = if was_known {
+            CloseSource::Live
+        } else {
+            CloseSource::Ended(None)
+        };
         let key = match self.known.get(&terminal_id) {
             Some(known) => Some(known.key),
             None => self.mux.tagged(&tag(view)).map_err(|failure| {
@@ -3229,21 +3253,13 @@ impl Layouts {
                 .closed(key)
                 .map_err(|failure| Failed::Unclosed(failure.to_string()))?;
             return self
-                .closed(view)
+                .closed_with(view, source)
                 .map_err(half_closed(format!("terminal {view}")));
         }
-        self.closed(view)
+        self.closed_with(view, source)
     }
 
-    fn closed(&mut self, view: ViewId) -> Result<(), Failed> {
-        self.closed_with(view, None)
-    }
-
-    fn closed_with(
-        &mut self,
-        view: ViewId,
-        last_listed: Option<&server::Terminal>,
-    ) -> Result<(), Failed> {
+    fn closed_with(&mut self, view: ViewId, source: CloseSource<'_>) -> Result<(), Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (held_in, held_view) = projects.holding_view(view).ok_or_else(unheld)?;
@@ -3256,7 +3272,7 @@ impl Layouts {
             .expect("a layout that holds a view is laid");
         let heir = tree.heir(view);
         let terminal = held_view.terminal().map(Terminal::id);
-        let snapshot = self.snapshot_closed(project, held_in, held_view, last_listed);
+        let snapshot = self.snapshot_closed(project, held_in, held_view, source);
         if let Some(why) = self.store.followed(Change::Close { view })? {
             self.unwritten(&why);
         }
@@ -3358,7 +3374,15 @@ impl Layouts {
         }
         let snapshots: Vec<ClosedView> = views
             .iter()
-            .map(|view| self.snapshot_closed(project, shown, view, None))
+            .map(|view| {
+                let source = match view {
+                    View::Terminal(terminal) if !self.known.contains_key(&terminal.id()) => {
+                        CloseSource::Ended(None)
+                    }
+                    _ => CloseSource::Live,
+                };
+                self.snapshot_closed(project, shown, view, source)
+            })
             .collect();
         assert_eq!(
             snapshots.len(),
@@ -3373,7 +3397,7 @@ impl Layouts {
         project: &Project,
         worktree: &Worktree,
         held: &View,
-        last_listed: Option<&server::Terminal>,
+        source: CloseSource<'_>,
     ) -> ClosedView {
         let view_id = layout::Leaf::id(held);
         assert!(
@@ -3405,6 +3429,10 @@ impl Layouts {
                 }
             }
         };
+        let last_listed = match source {
+            CloseSource::Live => None,
+            CloseSource::Ended(last_listed) => last_listed,
+        };
         let kind = match held {
             View::Terminal(terminal) => {
                 let known = self.known.get(&terminal.id());
@@ -3415,11 +3443,17 @@ impl Layouts {
                 let TerminalSnapshot { folder, runs, .. } =
                     terminal_runs_snapshot(terminal, restored, listed, &self.shell);
                 let still_resuming = matches!(restored, Some(Restored::Resuming { .. }));
-                let at_shell = listed.is_some() && runs == Runs::Shell && !still_resuming;
+                let listing = listed_close_state(listed, still_resuming, &self.shell);
+                let synthesized = match source {
+                    CloseSource::Live => self.resume_synth.state(terminal.id()),
+                    CloseSource::Ended(_) => self
+                        .resume_synth
+                        .get(terminal.id())
+                        .map(SynthesizedResume::Grace),
+                };
                 let resume = choose_closed_resume(
-                    listed,
-                    at_shell,
-                    self.resume_synth.get(terminal.id()),
+                    listing,
+                    synthesized,
                     self.resume_store.get(terminal.id().view()),
                 );
                 ClosedKind::Terminal(Box::new(ClosedTerminal {
@@ -3754,13 +3788,18 @@ impl Layouts {
         };
 
         if let Some((terminal, spawn_folder, changed_folder, runs, resume)) = terminal_spawn {
-            let stored_resume = match resume {
+            enum StagedResume {
+                None,
+                Staged(StoredResume),
+                StoreFailed,
+            }
+            let staged_resume = match resume {
                 Some(saved) => match self.resume_store.upsert(
                     terminal.view(),
                     saved.source,
                     saved.record.clone(),
                 ) {
-                    Ok(()) => Some(StoredResume {
+                    Ok(()) => StagedResume::Staged(StoredResume {
                         source: saved.source,
                         record: saved.record,
                         attempt: ResumeAttempt::Pending,
@@ -3768,30 +3807,35 @@ impl Layouts {
                     Err(why) => {
                         self.troubles
                             .say(format!("terminal {terminal}'s resume record: {why}"));
-                        None
+                        StagedResume::StoreFailed
                     }
                 },
-                None => None,
+                None => StagedResume::None,
+            };
+            let (spawn_runs, stored_resume) = match &staged_resume {
+                StagedResume::None => (&runs, None),
+                StagedResume::Staged(stored) => (&runs, Some(stored)),
+                StagedResume::StoreFailed => (&Runs::Shell, None),
             };
             if let Err(why) = self.spawn_restored(
                 terminal,
                 &spawn_folder,
                 changed_folder,
-                &runs,
+                spawn_runs,
                 inner,
-                stored_resume.as_ref(),
+                stored_resume,
             ) {
                 let unopened = self.followed(Change::Unopen { terminal });
                 let failure_message = format!("no terminal opens in worktree {worktree}: {why}");
+                if matches!(staged_resume, StagedResume::Staged(_))
+                    && let Err(remove_why) = self.resume_store.remove(terminal.view())
+                {
+                    self.troubles
+                        .say(format!("terminal {terminal}'s resume record: {remove_why}"));
+                }
                 match unopened {
                     Ok(()) => {
                         self.homes.forget(terminal);
-                        if stored_resume.is_some()
-                            && let Err(remove_why) = self.resume_store.remove(terminal.view())
-                        {
-                            self.troubles
-                                .say(format!("terminal {terminal}'s resume record: {remove_why}"));
-                        }
                         let projects = self
                             .store
                             .projects()
@@ -3807,6 +3851,18 @@ impl Layouts {
                             .say(format!("terminal {terminal} stays lost: {rollback_why}"));
                         return Err(ReviveFailure::KeptInLayout(failure_message));
                     }
+                }
+            }
+            if matches!(staged_resume, StagedResume::StoreFailed) && runs != Runs::Shell {
+                let plain = Ran {
+                    terminal,
+                    folder: spawn_folder,
+                    runs: Runs::Shell,
+                };
+                if let Err(why) = self.changed(Change::Ran(vec![plain])) {
+                    self.troubles.say(format!(
+                        "terminal {terminal}'s shell state is not kept: {why}"
+                    ));
                 }
             }
         }
@@ -3957,7 +4013,7 @@ impl Layouts {
         }
         for terminal in ended {
             let last = before_keys.get(&terminal).and_then(|key| before.get(key));
-            if let Err(failed) = self.closed_with(terminal.view(), last) {
+            if let Err(failed) = self.closed_with(terminal.view(), CloseSource::Ended(last)) {
                 let stays = format!("terminal {terminal} ended, and stays in its layout");
                 self.troubles.say(format!("{stays}: {}", failed.said()));
             }
@@ -3969,6 +4025,10 @@ impl Layouts {
 
     fn read_runs(&mut self) {
         if self.listed.is_empty() {
+            if !self.resume_synth.is_empty() {
+                self.resume_synth
+                    .refresh(&[], &[], &self.resume_config, Instant::now());
+            }
             return;
         }
         let agents = core::ask(&self.core, Core::AllAgents).unwrap_or_default();
@@ -4049,13 +4109,8 @@ impl Layouts {
                     }
                     None => Err("resume record uid does not match current user".to_owned()),
                 }
-            } else if let Some(record) = chosen_synth {
-                match OwnedResumeRecord::try_for_current_user(record) {
-                    Some(owned) => {
-                        resume_store.upsert(terminal.view(), RecordSource::Synthesized, owned)
-                    }
-                    None => Err("resume record uid does not match current user".to_owned()),
-                }
+            } else if let Some(owned) = chosen_synth {
+                resume_store.upsert(terminal.view(), RecordSource::Synthesized, owned)
             } else if !still_resuming {
                 resume_store.remove(terminal.view())
             } else {
@@ -4170,7 +4225,7 @@ impl Layouts {
                 } else if let Some(synth) = self.resume_synth.get(terminal.id()) {
                     records.push(evaluate_resume_record(
                         RecordSource::Synthesized,
-                        synth,
+                        synth.as_record(),
                         true,
                         stored,
                         &self.resume_config,
@@ -4894,40 +4949,91 @@ fn stage_view_name(raw: &str) -> Option<Name> {
     Name::parse(cleaned.trim()).ok()
 }
 
+#[derive(Clone, Copy)]
+enum CloseSource<'a> {
+    Live,
+    Ended(Option<&'a server::Terminal>),
+}
+
+#[derive(Clone, Copy)]
+enum CloseRollback {
+    LiveIfKnown,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosedListing<'a> {
+    Unobserved,
+    Active { osc: Option<&'a ResumeRecord> },
+    AtShell { osc: Option<&'a ResumeRecord> },
+}
+
+fn listed_close_state<'a>(
+    listed: Option<&'a server::Terminal>,
+    still_resuming: bool,
+    shell: &Shell,
+) -> ClosedListing<'a> {
+    let Some(listed) = listed else {
+        return ClosedListing::Unobserved;
+    };
+    let Is::Running {
+        root,
+        front,
+        doing,
+        resumes,
+    } = &listed.is
+    else {
+        return ClosedListing::Active { osc: None };
+    };
+    let osc = resumes.as_deref().map(TerminalResumes::chosen);
+    if still_resuming {
+        return ClosedListing::Active { osc };
+    }
+    let at_shell = match (doing, front) {
+        (Some(Doing::Going { .. }), _) | (None, None) => false,
+        (_, Some(front)) if front.pid != *root => false,
+        (Some(Doing::Ready | Doing::Ended { .. } | Doing::Stopped { .. }), _) => true,
+        (_, Some(front)) => is_shell(&front.argv, shell),
+    };
+    if at_shell {
+        ClosedListing::AtShell { osc }
+    } else {
+        ClosedListing::Active { osc }
+    }
+}
+
 fn choose_closed_resume(
-    listed: Option<&server::Terminal>,
-    at_shell: bool,
-    synthesized: Option<&ResumeRecord>,
+    listing: ClosedListing<'_>,
+    synthesized: Option<SynthesizedResume<'_>>,
     stored: Option<&StoredResume>,
 ) -> Option<PendingResume> {
-    let osc_resume = listed.and_then(|it| match &it.is {
-        Is::Running {
-            resumes: Some(resumes),
-            ..
-        } => OwnedResumeRecord::try_for_current_user(resumes.chosen().clone()).map(|record| {
-            PendingResume {
-                source: RecordSource::Osc7577,
-                record,
-            }
-        }),
-        Is::Running { .. } | Is::Ended(_) => None,
-    });
-    if osc_resume.is_some() {
-        osc_resume
-    } else if at_shell {
-        None
-    } else if let Some(record) =
-        synthesized.and_then(|record| OwnedResumeRecord::try_for_current_user(record.clone()))
+    let (osc, at_shell) = match listing {
+        ClosedListing::Unobserved => (None, false),
+        ClosedListing::Active { osc } => (osc, false),
+        ClosedListing::AtShell { osc } => (osc, true),
+    };
+    if let Some(record) =
+        osc.and_then(|record| OwnedResumeRecord::try_for_current_user(record.clone()))
     {
-        Some(PendingResume {
-            source: RecordSource::Synthesized,
+        return Some(PendingResume {
+            source: RecordSource::Osc7577,
             record,
-        })
-    } else {
-        stored.map(|saved| PendingResume {
+        });
+    }
+    match synthesized {
+        Some(SynthesizedResume::Live(record)) => Some(PendingResume {
+            source: RecordSource::Synthesized,
+            record: record.clone(),
+        }),
+        _ if at_shell => None,
+        Some(SynthesizedResume::Grace(record)) => Some(PendingResume {
+            source: RecordSource::Synthesized,
+            record: record.clone(),
+        }),
+        None => stored.map(|saved| PendingResume {
             source: saved.source,
             record: saved.record.clone(),
-        })
+        }),
     }
 }
 
@@ -5212,7 +5318,6 @@ fn runs_of(listed: &server::Terminal, before: &Runs, shell: &Shell) -> Runs {
         return before.clone();
     };
     match (doing, front) {
-        (Some(Doing::Ready | Doing::Ended { .. } | Doing::Stopped { .. }), _) => Runs::Shell,
         (
             Some(Doing::Going {
                 command: Some(command),
@@ -5221,6 +5326,7 @@ fn runs_of(listed: &server::Terminal, before: &Runs, shell: &Shell) -> Runs {
             _,
         ) => runs_line(command.as_str()),
         (_, Some(front)) if front.pid != *root => runs_line(&quoted(&front.argv)),
+        (Some(Doing::Ready | Doing::Ended { .. } | Doing::Stopped { .. }), _) => Runs::Shell,
         (_, Some(front)) if is_shell(&front.argv, shell) => Runs::Shell,
         (_, Some(front)) => runs_line(&quoted(&front.argv)),
         (Some(Doing::Going { command: None, .. }) | None, None) => before.clone(),
@@ -5356,6 +5462,20 @@ mod tests {
         assert_eq!(of(&claude), command("claude"));
         assert_eq!(
             of(&running(Some((10, &["fish"])), Some(Doing::Ready))),
+            Runs::Shell
+        );
+        assert_eq!(
+            of(&running(Some((20, &["claude"])), Some(Doing::Ready))),
+            command("claude"),
+            "a foreground child stays the running program even after a prompt mark"
+        );
+        assert_eq!(
+            of(&running(Some((20, &["nvim", "a.rs"])), Some(ended_ls()))),
+            command("nvim a.rs"),
+            "a foreground child launched without command-start marks is not masked as shell"
+        );
+        assert_eq!(
+            of(&running(Some((10, &["fish"])), Some(ended_ls()))),
             Runs::Shell
         );
         let vim = running(Some((20, &["vim", "notes"])), None);
@@ -5961,7 +6081,7 @@ mod tests {
     #[test]
     fn choose_closed_resume_rejects_mismatched_uid_and_resets_attempt_to_pending() {
         use lune_protocol::program_resume::{
-            ProcStart, ProcessName, ProcessPid, ProcessPlacement, ReportedAt, TerminalResumes,
+            ProcStart, ProcessName, ProcessPid, ProcessPlacement, ReportedAt,
         };
 
         let make_record = |uid: u32| {
@@ -6005,14 +6125,64 @@ mod tests {
             },
             statuses: ProgramStatuses::default(),
         };
+        let running_shell = server::Terminal {
+            tag: Vec::new(),
+            size: None,
+            cwd: None,
+            title: String::new(),
+            tty: None,
+            is: Is::Running {
+                root: AgentPid::new(10).unwrap(),
+                front: None,
+                doing: Some(Doing::Ready),
+                resumes: None,
+            },
+            statuses: ProgramStatuses::default(),
+        };
+        let shell = Shell::of("/bin/sh".into()).unwrap();
         assert_eq!(
-            choose_closed_resume(Some(&osc_other), false, None, None),
-            None
+            listed_close_state(None, false, &shell),
+            ClosedListing::Unobserved
         );
         assert_eq!(
-            choose_closed_resume(None, false, Some(&other_record), None),
-            None
+            listed_close_state(Some(&running_shell), false, &shell),
+            ClosedListing::AtShell { osc: None }
         );
+        assert_eq!(
+            listed_close_state(Some(&running_shell), true, &shell),
+            ClosedListing::Active { osc: None },
+            "still_resuming prevents a ready prompt from dropping pending resume"
+        );
+        assert_eq!(
+            listed_close_state(Some(&running(None, Some(going(None)))), false, &shell),
+            ClosedListing::Active { osc: None },
+            "Doing::Going without command text is active, not at shell"
+        );
+        assert_eq!(
+            listed_close_state(Some(&running(None, None)), false, &shell),
+            ClosedListing::Active { osc: None },
+            "an indeterminate running listing is not treated as at shell"
+        );
+        assert_eq!(
+            listed_close_state(
+                Some(&listed(Is::Ended(
+                    lune_domain::flows::TerminalExit::Unknown
+                ))),
+                false,
+                &shell,
+            ),
+            ClosedListing::Active { osc: None },
+            "an ended terminal is not treated as at shell"
+        );
+
+        let osc_other_listing = listed_close_state(Some(&osc_other), false, &shell);
+        assert_eq!(
+            osc_other_listing,
+            ClosedListing::Active {
+                osc: Some(&other_record),
+            }
+        );
+        assert_eq!(choose_closed_resume(osc_other_listing, None, None), None);
 
         let tried_own = StoredResume {
             source: RecordSource::Synthesized,
@@ -6020,11 +6190,55 @@ mod tests {
             attempt: ResumeAttempt::Tried,
         };
         assert_eq!(
-            choose_closed_resume(Some(&osc_other), false, None, Some(&tried_own)),
+            choose_closed_resume(osc_other_listing, None, Some(&tried_own)),
+            Some(PendingResume {
+                source: RecordSource::Synthesized,
+                record: own_record.clone(),
+            })
+        );
+        assert_eq!(
+            choose_closed_resume(
+                ClosedListing::AtShell {
+                    osc: Some(&other_record),
+                },
+                None,
+                Some(&tried_own),
+            ),
+            None,
+            "a foreign-uid osc record at shell does not fall back to stored"
+        );
+        assert_eq!(
+            choose_closed_resume(
+                ClosedListing::AtShell { osc: None },
+                Some(SynthesizedResume::Live(&own_record)),
+                Some(&tried_own),
+            ),
+            Some(PendingResume {
+                source: RecordSource::Synthesized,
+                record: own_record.clone(),
+            }),
+            "a live synthesized agent is kept even if the listing still reports shell"
+        );
+        assert_eq!(
+            choose_closed_resume(
+                ClosedListing::AtShell { osc: None },
+                Some(SynthesizedResume::Grace(&own_record)),
+                Some(&tried_own),
+            ),
+            None,
+            "an exiting synthesized agent in grace is dropped once back at shell"
+        );
+        assert_eq!(
+            choose_closed_resume(
+                ClosedListing::Unobserved,
+                Some(SynthesizedResume::Grace(&own_record)),
+                None,
+            ),
             Some(PendingResume {
                 source: RecordSource::Synthesized,
                 record: own_record,
-            })
+            }),
+            "a grace synthesized agent is kept when the terminal is not back at shell"
         );
     }
 }

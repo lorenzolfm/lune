@@ -200,9 +200,7 @@ impl Pty {
         let mut command = Command::new(&spec.program);
         command.args(&spec.args);
         command.current_dir(&spec.cwd);
-        command
-            .stdin(self.far.try_clone()?)
-            .stdout(self.far.try_clone()?);
+        command.stdout(self.far.try_clone()?);
         command.stderr(self.far.try_clone()?);
         for name in ZELLIJ_VARS.iter().chain(&OWN_VARS) {
             command.env_remove(name);
@@ -212,7 +210,7 @@ impl Pty {
         for (name, value) in vars {
             command.env(name, value);
         }
-        leads(&mut command).spawn().map(Led)
+        leads(&mut command, self.far.try_clone()?).spawn().map(Led)
     }
 }
 
@@ -340,9 +338,11 @@ pub fn device_of(terminal: impl AsFd) -> rustix::io::Result<u64> {
     reason = "std has no safe way to start a command in a session of its own. The closure runs \
               in the child, between its fork and its exec, where only what a signal handler may \
               do is safe: `setsid`, the ioctl and `setrlimit` are system calls alone, and their \
-              errors hold no memory. Stdin is open there, as std set it up before the closure"
+              errors hold no memory. Stdin is the terminal there, as std set it up before the \
+              closure"
 )]
-fn leads(command: &mut Command) -> &mut Command {
+pub fn leads(command: &mut Command, terminal: OwnedFd) -> &mut Command {
+    command.stdin(terminal);
     let files = FILES_FOUND.get().copied();
     unsafe {
         command.pre_exec(move || {

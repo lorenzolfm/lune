@@ -1,37 +1,104 @@
+import LunePhone
 import SwiftUI
 
 struct MachineView: View {
     @Environment(Luned.self) private var luned
-    @Environment(\.dismiss) private var dismiss
     @State private var typed = ""
+    @State private var refused: String?
 
     var body: some View {
         Form {
+            if !luned.reaches.isEmpty {
+                Section("Watched") {
+                    ForEach(luned.reaches) { reach in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(reach.host)
+                            ReachWords(reached: reach.reached)
+                                .font(.caption)
+                        }
+                    }
+                    .onDelete { offsets in
+                        for host in offsets.map({ luned.hosts[$0] }) {
+                            luned.remove(host)
+                        }
+                    }
+                    .onMove { moved, before in
+                        var hosts = luned.hosts
+                        hosts.move(fromOffsets: moved, toOffset: before)
+                        luned.order(hosts)
+                    }
+                }
+            }
             Section {
                 TextField("desktop", text: $typed)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .onSubmit(reach)
-                Button("Reach", action: reach)
+                    .onSubmit(add)
+                Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
-            } header: {
-                Text("Machine")
-            } footer: {
-                Text("The tailnet name of the machine whose luned the phone watches.")
-            }
-            if let why = luned.reach.trouble {
-                Section("luned") {
-                    Text(why).foregroundStyle(.red)
+                if let refused {
+                    Text(refused).foregroundStyle(.red)
                 }
+            } header: {
+                Text("Add a machine")
+            } footer: {
+                Text(
+                    "The tailnet name of a machine whose luned the phone watches. Each machine lets the phone in through its own devices file."
+                )
             }
         }
-        .navigationTitle("Machine")
-        .onAppear { typed = luned.reach.host ?? "" }
+        .navigationTitle("Machines")
+        .toolbar {
+            if luned.reaches.count > 1 {
+                EditButton()
+            }
+        }
     }
 
-    private func reach() {
+    private func add() {
         guard !typed.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-        luned.name(typed)
-        dismiss()
+        do {
+            try luned.add(typed)
+            typed = ""
+            refused = nil
+        } catch {
+            refused = reason(error)
+        }
+    }
+}
+
+struct ReachWords: View {
+    let reached: Reached
+
+    var body: some View {
+        switch reached {
+        case .reached:
+            Text("Reached").foregroundStyle(.secondary)
+        case .reaching:
+            Text("Reaching…").foregroundStyle(.secondary)
+        case .unreached(let why, let since):
+            VStack(alignment: .leading, spacing: 2) {
+                if let since {
+                    Text("Last reached \(Text(since, style: .relative)) ago")
+                        .foregroundStyle(.secondary)
+                }
+                Text(why).foregroundStyle(.red)
+            }
+        }
+    }
+}
+
+struct MachineChip: View {
+    let name: String
+
+    var body: some View {
+        Label(name, systemImage: "desktopcomputer")
+            .labelStyle(.titleAndIcon)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.quaternary, in: Capsule())
+            .fixedSize()
     }
 }

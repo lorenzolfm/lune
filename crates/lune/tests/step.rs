@@ -1,9 +1,14 @@
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use lune::step::ACTING_DIVIDER;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::process::{Pid, Signal, kill_process};
+use rustix::pty::{self, OpenptFlags};
 
 fn path_with_front(dir: &Path) -> std::ffi::OsString {
     let original = std::env::var_os("PATH").unwrap_or_default();
@@ -342,10 +347,11 @@ fn a_stop_file_ends_the_agent_and_everything_it_started() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    lune_waits::eventually("the agent starts a tool", || {
-        pid_file.exists().then_some(())
+    let tool_pid = lune_waits::eventually("the agent starts a tool", || {
+        fs::read_to_string(&pid_file)
+            .ok()
+            .filter(|contents| contents.ends_with('\n'))
     });
-    let tool_pid = fs::read_to_string(&pid_file).unwrap();
     assert!(process_alive(&tool_pid));
     fs::write(&stop_file, b"").unwrap();
     let status = lune_waits::ended("the stop file ends the step", &mut child);
@@ -360,6 +366,109 @@ fn a_stop_file_ends_the_agent_and_everything_it_started() {
     lune_waits::eventually("the agent's tool ends with the step", || {
         (!process_alive(&tool_pid)).then_some(())
     });
+}
+
+fn said_in(file: &Path) -> String {
+    lune_waits::eventually("the agent says a pid", || {
+        fs::read_to_string(file)
+            .ok()
+            .filter(|said| said.ends_with('\n'))
+    })
+}
+
+#[test]
+fn a_signalled_step_kills_an_agent_that_ignores_the_signal_and_what_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("tool.pid");
+    let body = format!(
+        "#!/bin/sh\n\
+         trap '' TERM\n\
+         sleep 300 &\n\
+         echo $! > \"{}\"\n\
+         printf '%s\\n' '{{\"type\":\"system\",\"session_id\":\"s-1\"}}'\n\
+         wait\n",
+        pid_file.display()
+    );
+    write_script(dir.path(), "claude", &body);
+    let mut child = step_command(dir.path(), "claude")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let tool_pid = said_in(&pid_file);
+    assert!(process_alive(&tool_pid));
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let status = lune_waits::ended("the signal ends the step", &mut child);
+    assert!(!status.success());
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(
+        stdout.contains("the step was interrupted by a signal"),
+        "{stdout}"
+    );
+    lune_waits::eventually("the agent's tool ends with the step", || {
+        (!process_alive(&tool_pid)).then_some(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_ends_with_a_step_that_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("agent.pid");
+    let body = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 300\n",
+        pid_file.display()
+    );
+    write_script(dir.path(), "claude", &body);
+    let mut child = step_command(dir.path(), "claude")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let agent_pid = said_in(&pid_file);
+    assert!(process_alive(&agent_pid));
+    kill_process(Pid::from_child(&child), Signal::KILL).unwrap();
+    let status = lune_waits::ended("the kill ends the step", &mut child);
+    assert!(!status.success());
+    lune_waits::eventually("the agent ends with its step", || {
+        (!process_alive(&agent_pid)).then_some(())
+    });
+}
+
+fn leading_a_terminal(command: &mut Command) -> OwnedFd {
+    let controller = pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("open a terminal");
+    fcntl_setfd(&controller, FdFlags::CLOEXEC).expect("keep the terminal from the agent");
+    pty::grantpt(&controller).expect("grant the terminal");
+    pty::unlockpt(&controller).expect("unlock the terminal");
+    let path = pty::ptsname(&controller, Vec::new())
+        .expect("name the terminal")
+        .into_string()
+        .expect("the terminal's name is UTF-8");
+    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let tty = rustix::fs::open(&path, flags, Mode::empty()).expect("open the terminal's far end");
+    lune_mux::leads(command, tty);
+    controller
+}
+
+#[test]
+fn an_agent_that_sets_its_terminal_finds_none_and_is_not_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"#!/bin/sh
+command -v stty >/dev/null || { echo 'this test needs stty' >&2; exit 1; }
+if (: </dev/tty) 2>/dev/null; then stty -echo </dev/tty; terminal=found; else terminal=none; fi
+printf '{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"terminal %s"}}\n' "$terminal"
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"done"}}'
+"#;
+    write_script(dir.path(), "agy", body);
+    let mut command = step_command(dir.path(), "agy");
+    command.args(["--timeout-secs", "30"]);
+    let _controller = leading_a_terminal(&mut command);
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "the step failed, as it does when the terminal stops its agent: {stdout}"
+    );
+    assert!(stdout.contains("terminal none"), "{stdout}");
 }
 
 #[test]

@@ -489,7 +489,6 @@ fn pi_extension_emits_osc_7577_strips_token_resumes_and_clears_on_quit() {
     let token_check = owned.host.home.path().join("pi_token_after_load");
     let resumed_args = owned.host.home.path().join("pi_resumed_args");
     let trigger_quit = owned.host.home.path().join("pi_trigger_quit");
-    let quit_done = owned.host.home.path().join("pi_quit_done");
 
     let node = installed_node();
     enable_esm(owned.host.bin());
@@ -510,19 +509,23 @@ fn pi_extension_emits_osc_7577_strips_token_resumes_and_clears_on_quit() {
          fs.renameSync('{tok}.tmp', '{tok}');\n\
          const ctx = {{ cwd: '{cwd}', mode: 'tui', sessionManager: {{ getSessionId: () => 'pi-sess-1' }} }};\n\
          handlers.get('session_start')?.({{ reason: 'startup' }}, ctx);\n\
-         setInterval(() => {{\n\
-           if (fs.existsSync('{quit}') && !fs.existsSync('{qdone}')) {{\n\
-             handlers.get('session_shutdown')?.({{ reason: 'quit' }}, ctx);\n\
-             fs.writeFileSync('{qdone}', 'ok');\n\
-           }}\n\
-         }}, 25);\n",
+         if (args[0] === '--session') {{\n\
+           let quitDone = false;\n\
+           setInterval(() => {{\n\
+             if (!quitDone && fs.existsSync('{quit}')) {{\n\
+               quitDone = true;\n\
+               handlers.get('session_shutdown')?.({{ reason: 'quit' }}, ctx);\n\
+             }}\n\
+           }}, 25);\n\
+         }} else {{\n\
+           setInterval(() => {{}}, 1000);\n\
+         }}\n",
         node = node.display(),
         resumed = resumed_args.display(),
         ext = ext_path.display(),
         tok = token_check.display(),
         cwd = work_canon.display(),
         quit = trigger_quit.display(),
-        qdone = quit_done.display(),
     );
     fs::write(&fake_pi, pi_js).unwrap();
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
@@ -568,7 +571,7 @@ fn pi_extension_emits_osc_7577_strips_token_resumes_and_clears_on_quit() {
         let rec = listed.terminals.first()?.records.first()?;
         (rec.source() == ResumeRecordSource::Osc7577
             && trusted_rule(rec).is_some()
-            && rec.persistence() != ResumePersistence::Tried)
+            && rec.persistence() == ResumePersistence::Saved)
             .then_some(())
     });
 
@@ -977,6 +980,7 @@ fn unlisted_flags_do_not_bypass_via_legacy_agent_and_pi_never_replays_prompt() {
          }} else {{\n\
            fs.writeFileSync('{pid}.tmp', String(process.pid));\n\
            fs.renameSync('{pid}.tmp', '{pid}');\n\
+           process.stdout.write('ready\\n');\n\
          }}\n\
          setInterval(() => {{}}, 1000);\n",
         node = node.display(),
@@ -1005,16 +1009,20 @@ fn unlisted_flags_do_not_bypass_via_legacy_agent_and_pi_never_replays_prompt() {
     )
     .unwrap();
 
+    let projects_file = crate::projects::kept(&owned.host);
     eventually(
-        "luned sees restricted claude on host without saving resume record",
+        "luned sees restricted claude and keeps its command without saving resume record",
         || {
             let seen = owned.host.host().agents.iter().any(|a| a.pid == claude_pid);
+            let projects_text = fs::read_to_string(&projects_file).ok()?;
+            let command_kept = projects_text.contains(r#""command":"#)
+                && projects_text.contains("claude --restricted");
             let listed = list_resume(&owned, Some(key.id));
             let empty = listed
                 .terminals
                 .first()
                 .is_some_and(|t| t.records.is_empty());
-            (seen && empty).then_some(())
+            (seen && command_kept && empty).then_some(())
         },
     );
 
@@ -1029,11 +1037,6 @@ fn unlisted_flags_do_not_bypass_via_legacy_agent_and_pi_never_replays_prompt() {
                 .then_some(())
         },
     );
-    let projects_file = owned
-        .host
-        .home
-        .path()
-        .join(".local/state/lune/projects.json");
     let projects_text = fs::read_to_string(&projects_file).unwrap_or_default();
     assert!(
         !projects_text.contains(CLAUDE_UUID),
@@ -1125,6 +1128,7 @@ fn custom_absolute_claude_override_without_flags_synthesizes_and_resumes() {
          }} else {{\n\
            fs.writeFileSync('{pid}.tmp', String(process.pid));\n\
            fs.renameSync('{pid}.tmp', '{pid}');\n\
+           process.stdout.write('ready\\n');\n\
          }}\n\
          setInterval(() => {{}}, 1000);\n",
         node = node.display(),
@@ -1220,6 +1224,7 @@ fn revive_view_resumes_a_closed_trusted_agent_session() {
          }} else {{\n\
            fs.writeFileSync('{pid}.tmp', String(process.pid));\n\
            fs.renameSync('{pid}.tmp', '{pid}');\n\
+           process.stdout.write('ready\\n');\n\
          }}\n\
          setInterval(() => {{}}, 1000);\n",
         node = node.display(),
@@ -1280,4 +1285,231 @@ fn revive_view_resumes_a_closed_trusted_agent_session() {
         .flat_map(|s| s.as_bytes().iter().copied().chain(std::iter::once(0)))
         .collect();
     assert_eq!(got, expected);
+}
+
+#[test]
+fn revive_view_resumes_repeatedly_via_show_close_and_resumes_osc_7577_program() {
+    let owned = Owned::new();
+    let work = owned.host.home.path().join("work");
+    let sessions_dir = owned.host.home.path().join("sessions");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let work_canon = fs::canonicalize(&work).unwrap();
+    let nvim_session = fs::canonicalize(&sessions_dir).unwrap().join("work.vim");
+    fs::write(&nvim_session, "session").unwrap();
+
+    write_config(
+        &owned,
+        r#"
+[resume.trust.nvim]
+command = ["nvim", "-S", { under = "~/sessions" }]
+"#,
+    );
+    assert!(matches!(
+        reload_resume(&owned).outcome,
+        Some(api::reload_resume_response::Outcome::ReloadedRules(_))
+    ));
+
+    let pid_file = owned.host.home.path().join("repeat_claude_pid");
+    let resumed_args = owned.host.home.path().join("repeat_claude_resumed");
+    let claude_sessions = owned.host.home.path().join(".claude/sessions");
+    fs::create_dir_all(&claude_sessions).unwrap();
+
+    let node = installed_node();
+    enable_esm(owned.host.bin());
+    let fake_claude = owned.host.bin().join("claude");
+    let claude_js = format!(
+        "#!{node}\n\
+         import fs from 'node:fs';\n\
+         const args = process.argv.slice(2);\n\
+         fs.writeFileSync('{pid}.tmp', String(process.pid));\n\
+         fs.renameSync('{pid}.tmp', '{pid}');\n\
+         if (args[0] === '--resume') {{\n\
+           fs.writeFileSync('{resumed}.tmp', args.join('\\0') + '\\0');\n\
+           fs.renameSync('{resumed}.tmp', '{resumed}');\n\
+         }}\n\
+         setInterval(() => {{}}, 1000);\n",
+        node = node.display(),
+        resumed = resumed_args.display(),
+        pid = pid_file.display(),
+    );
+    fs::write(&fake_claude, claude_js).unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let nvim_resumed = owned.host.home.path().join("revive_nvim_resumed");
+    let fake_nvim = owned.host.bin().join("nvim");
+    let nvim_js = format!(
+        "#!{node}\n\
+         import crypto from 'node:crypto';\n\
+         import fs from 'node:fs';\n\
+         const args = process.argv.slice(2);\n\
+         const token = process.env.OSC7577_TOKEN;\n\
+         delete process.env.OSC7577_TOKEN;\n\
+         if (args[0] === '-S') {{\n\
+           fs.writeFileSync('{out}.tmp', args.join(' '));\n\
+           fs.renameSync('{out}.tmp', '{out}');\n\
+         }} else if (args[0] === '--emit' && token) {{\n\
+           const session = args[1];\n\
+           const cwd = args[2];\n\
+           const argv = ['nvim', '-S', session].map((w) => Buffer.from(w, 'utf8').toString('base64')).join(',');\n\
+           const cwdB64 = Buffer.from(cwd, 'utf8').toString('base64');\n\
+           const body = `pid=${{process.pid}}:time=${{Math.floor(Date.now() / 1000)}}:argv=${{argv}}:cwd=${{cwdB64}}`;\n\
+           const mac = crypto.createHash('sha256').update(`${{body}}:${{token}}`).digest('hex');\n\
+           fs.appendFileSync('/dev/tty', `\\x1b]7577;${{body}}:mac=${{mac}}\\x1b\\\\`);\n\
+         }}\n\
+         setInterval(() => {{}}, 1000);\n",
+        node = node.display(),
+        out = nvim_resumed.display(),
+    );
+    fs::write(&fake_nvim, nvim_js).unwrap();
+    fs::set_permissions(&fake_nvim, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let worktree = open_worktree(&owned, &work);
+    let mut shown = Shown::new(&owned.host, &owned.runtime, worktree);
+    let key1 = shown.open_shell();
+    let view1 = shown
+        .until("first view present", |laid| laid.views.len() == 1)
+        .views[0]
+        .id;
+
+    run_in_shell(&owned, key1, "claude --model opus");
+    let pid1: u32 = eventually("first claude starts", || fs::read_to_string(&pid_file).ok())
+        .parse()
+        .unwrap();
+    let mut first_record = file_of_pid(CLAUDE_UUID, pid1, "idle");
+    first_record["cwd"] = serde_json::json!(work_canon.to_str().unwrap());
+    first_record["entrypoint"] = serde_json::json!("cli");
+    fs::write(
+        claude_sessions.join(format!("{pid1}.json")),
+        first_record.to_string(),
+    )
+    .unwrap();
+    eventually("luned synthesizes first claude resume record", || {
+        let listed = list_resume(&owned, Some(key1.id));
+        let record = listed.terminals.first()?.records.first()?;
+        (record.source() == ResumeRecordSource::Synthesized
+            && trusted_rule(record) == Some("claude")
+            && is_saved(record))
+        .then_some(())
+    });
+
+    shown
+        .asks
+        .try_send(ShowRequest {
+            event: Some(Event::Close(view1)),
+            asked: 0,
+        })
+        .unwrap();
+    shown.until("first claude view closes", |laid| laid.views.is_empty());
+
+    fs::remove_file(&pid_file).unwrap();
+    assert!(
+        !resumed_args.exists(),
+        "resumed_args must not exist before first revive"
+    );
+    crate::projects::answered_on(&owned.host, None, Change::ReviveView(ReviveView {})).unwrap();
+    let laid2 = shown.until("first revived claude opens", |laid| {
+        laid.views.len() == 1 && view_key(&laid.views[0]).is_some()
+    });
+    let view2 = laid2.views[0].id;
+    let key2 = view_key(&laid2.views[0]).unwrap();
+    let expected: Vec<u8> = ["--resume", CLAUDE_UUID, "--model", "opus"]
+        .iter()
+        .flat_map(|s| s.as_bytes().iter().copied().chain(std::iter::once(0)))
+        .collect();
+    let got1 = eventually("first revive resumes claude", || {
+        fs::read(&resumed_args).ok()
+    });
+    assert_eq!(got1, expected);
+
+    let pid2: u32 = eventually("resumed claude writes pid", || {
+        fs::read_to_string(&pid_file).ok()
+    })
+    .parse()
+    .unwrap();
+    assert_ne!(pid2, pid1);
+    let mut second_record = file_of_pid(CLAUDE_UUID, pid2, "idle");
+    second_record["cwd"] = serde_json::json!(work_canon.to_str().unwrap());
+    second_record["entrypoint"] = serde_json::json!("cli");
+    fs::write(
+        claude_sessions.join(format!("{pid2}.json")),
+        second_record.to_string(),
+    )
+    .unwrap();
+    eventually("luned synthesizes resumed claude record", || {
+        let listed = list_resume(&owned, Some(key2.id));
+        let record = listed.terminals.first()?.records.first()?;
+        (record.source() == ResumeRecordSource::Synthesized
+            && record.owner_pid == pid2
+            && trusted_rule(record) == Some("claude")
+            && is_saved(record))
+        .then_some(())
+    });
+
+    shown
+        .asks
+        .try_send(ShowRequest {
+            event: Some(Event::Close(view2)),
+            asked: 0,
+        })
+        .unwrap();
+    shown.until("second claude view closes", |laid| laid.views.is_empty());
+
+    fs::remove_file(&resumed_args).unwrap();
+    crate::projects::answered_on(&owned.host, None, Change::ReviveView(ReviveView {})).unwrap();
+    let laid3 = shown.until("second revived claude opens", |laid| {
+        laid.views.len() == 1 && view_key(&laid.views[0]).is_some()
+    });
+    let view3 = laid3.views[0].id;
+    let got2 = eventually("second revive resumes claude again", || {
+        fs::read(&resumed_args).ok()
+    });
+    assert_eq!(got2, expected);
+
+    shown
+        .asks
+        .try_send(ShowRequest {
+            event: Some(Event::Close(view3)),
+            asked: 0,
+        })
+        .unwrap();
+    shown.until("third claude view closes", |laid| laid.views.is_empty());
+
+    let nvim_key = shown.open_shell();
+    let nvim_view = shown
+        .until("nvim shell view present", |laid| laid.views.len() == 1)
+        .views[0]
+        .id;
+    run_in_shell(
+        &owned,
+        nvim_key,
+        &format!(
+            "nvim --emit '{}' '{}'",
+            nvim_session.display(),
+            work_canon.display()
+        ),
+    );
+    eventually("luned saves nvim OSC 7577 record", || {
+        let listed = list_resume(&owned, Some(nvim_key.id));
+        let record = listed.terminals.first()?.records.first()?;
+        (record.source() == ResumeRecordSource::Osc7577
+            && trusted_rule(record) == Some("nvim")
+            && is_saved(record))
+        .then_some(())
+    });
+
+    shown
+        .asks
+        .try_send(ShowRequest {
+            event: Some(Event::Close(nvim_view)),
+            asked: 0,
+        })
+        .unwrap();
+    shown.until("nvim view closes", |laid| laid.views.is_empty());
+
+    crate::projects::answered_on(&owned.host, None, Change::ReviveView(ReviveView {})).unwrap();
+    let got_nvim = eventually("revived view resumes nvim session", || {
+        fs::read_to_string(&nvim_resumed).ok()
+    });
+    assert_eq!(got_nvim, format!("-S {}", nvim_session.display()));
 }

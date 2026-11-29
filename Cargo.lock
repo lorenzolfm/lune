@@ -1517,6 +1517,7 @@ dependencies = [
  "frizbee",
  "lune-diff",
  "lune-domain",
+ "lune-mux",
  "lune-protocol",
  "lune-waits",
  "luned",

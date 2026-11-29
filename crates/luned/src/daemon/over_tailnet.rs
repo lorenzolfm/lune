@@ -508,6 +508,7 @@ mod tests {
             let git_refresher = crate::git::Refresher::disconnected();
             let host = Host {
                 started: SystemTime::now(),
+                machine: None,
                 claude_folder: None,
                 agy_folder: None,
                 core,

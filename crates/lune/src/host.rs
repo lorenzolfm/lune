@@ -1643,7 +1643,7 @@ impl App {
                 self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
                 self.seat(now.system);
-                self.record_usage();
+                self.record_usage(now.system);
                 if review_status != self.diff.git_status {
                     self.diff.git_status = review_status;
                     self.maybe_fetch_diff(true);
@@ -1919,9 +1919,9 @@ impl App {
         }
     }
 
-    fn record_usage(&mut self) {
+    fn record_usage(&mut self, wall: SystemTime) {
         let target = self.right_target();
-        if let Some(usage) = self.sidebar.focused_subscription_usage(&target) {
+        if let Some(usage) = self.sidebar.focused_subscription_usage(&target, wall) {
             self.last_usage = Some(usage);
         }
     }
@@ -4407,7 +4407,7 @@ impl App {
             right.focus_view(terminal);
         }
         self.seat(now);
-        self.record_usage();
+        self.record_usage(now);
         let _ = self.sync_tabs();
     }
 
@@ -4551,7 +4551,7 @@ impl App {
             }
         };
         self.seat(now);
-        self.record_usage();
+        self.record_usage(now);
         dirty | self.sync_tabs()
     }
 
@@ -8262,6 +8262,180 @@ mod tests {
             app.sidebar.holding(),
             Holding::Nothing,
             "Alt a toggles docked sidebar menu closed"
+        );
+    }
+
+    #[test]
+    fn status_bar_shows_an_agent_only_the_limits_of_its_own_harness() {
+        use luned::api::{self, Harness};
+
+        let (mut terminal, _written) = test_terminal(160, 12);
+        let (mut app, _inbox, _state) = test_app(160, 12);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let at = |offset| Moment {
+            steady: start + offset,
+            system: system + offset,
+        };
+        let windowed = |label: &str, used_permille: u32| api::AgentTelemetry {
+            usage: Some(api::AgentUsage {
+                windows: vec![api::UsageWindow {
+                    label: label.to_owned(),
+                    used_permille,
+                    resets_at: None,
+                }],
+                session_cost_micro_usd: None,
+            }),
+            ..api::AgentTelemetry::default()
+        };
+        let make_host = |sibling: bool| {
+            let mut host = busy_host(3, "Work on status bar");
+            let made_at = Some(prost_types::Timestamp::default());
+            let mut focused = host.agents[0].clone();
+            focused.pid = 1;
+            focused.terminal = Some(api::TerminalKey { id: 1, made_at });
+            focused.telemetry = Some(api::AgentTelemetry {
+                model: Some("Fable 5.2".to_owned()),
+                ..api::AgentTelemetry::default()
+            });
+            let mut other = host.agents[0].clone();
+            other.pid = 2;
+            other.harness = Some(Harness::Antigravity.into());
+            other.terminal = Some(api::TerminalKey { id: 2, made_at });
+            other.telemetry = Some(windowed("5h", 350));
+            host.agents[0].telemetry = Some(windowed("7d", 630));
+            if !sibling {
+                host.agents.clear();
+            }
+            host.agents.extend([focused, other]);
+            host
+        };
+
+        let on_view = |focused| RightTarget::Worktree {
+            on: Machine::Local,
+            worktree: WorktreeId::of(100).unwrap(),
+            focused: Some(focused),
+        };
+        let on_agent = on_view(viewed::FocusedView::Terminal {
+            id: ViewId::of(1).unwrap(),
+            key: None,
+        });
+        let labels = |snapshot: &statusbar::Snapshot| {
+            let (harness, usage) = snapshot.fallback_usage.as_ref()?;
+            let labels: Vec<String> = usage
+                .windows()
+                .iter()
+                .map(|window| window.label.as_str().to_owned())
+                .collect();
+            Some((*harness, labels))
+        };
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(true))),
+            &mut terminal,
+            at(Duration::ZERO),
+        )
+        .unwrap();
+        let wall = at(Duration::ZERO).system;
+        let bar = app.sidebar.status_bar(&on_agent, None, false, false, wall);
+        let view = bar.view.as_ref().unwrap();
+        assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
+        let model = view.telemetry.as_ref().unwrap().model().unwrap();
+        assert_eq!(model.as_str(), "Fable 5.2");
+        assert_eq!(
+            labels(&bar),
+            Some((agents::Harness::ClaudeCode, vec!["7d".to_owned()]))
+        );
+
+        let later = Duration::from_secs(1);
+        app.handle_at(
+            Event::Daemon(Ok(make_host(false))),
+            &mut terminal,
+            at(later),
+        )
+        .unwrap();
+        let wall = at(later).system;
+        let bar = app.sidebar.status_bar(&on_agent, None, false, false, wall);
+        assert!(bar.view.is_some());
+        assert_eq!(
+            labels(&bar),
+            None,
+            "another harness's limits are not this agent's"
+        );
+        let on_welcome = on_view(viewed::FocusedView::Welcome);
+        let bar = app
+            .sidebar
+            .status_bar(&on_welcome, None, false, false, wall);
+        assert_eq!(
+            labels(&bar),
+            Some((agents::Harness::Antigravity, vec!["5h".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn status_bar_falls_back_past_a_harness_whose_windows_have_all_reset() {
+        use luned::api::{self, Harness};
+
+        let (mut terminal, _written) = test_terminal(160, 12);
+        let (mut app, _inbox, _state) = test_app(160, 12);
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007),
+        };
+        let wall = now.system;
+        let windowed = |label: &str, resets_at: SystemTime| api::AgentTelemetry {
+            usage: Some(api::AgentUsage {
+                windows: vec![api::UsageWindow {
+                    label: label.to_owned(),
+                    used_permille: 350,
+                    resets_at: Some(resets_at.into()),
+                }],
+                session_cost_micro_usd: None,
+            }),
+            ..api::AgentTelemetry::default()
+        };
+        let mut host = busy_host(3, "Work on status bar");
+        let made_at = Some(prost_types::Timestamp::default());
+        let mut other = host.agents[0].clone();
+        other.pid = 2;
+        other.harness = Some(Harness::Antigravity.into());
+        other.terminal = Some(api::TerminalKey { id: 2, made_at });
+        other.telemetry = Some(windowed("5h", wall + Duration::from_mins(90)));
+        host.agents[0].telemetry = Some(windowed("7d", wall));
+        host.agents.push(other);
+        app.handle_at(Event::Daemon(Ok(host)), &mut terminal, now)
+            .unwrap();
+
+        let on_welcome = RightTarget::Worktree {
+            on: Machine::Local,
+            worktree: WorktreeId::of(100).unwrap(),
+            focused: Some(viewed::FocusedView::Welcome),
+        };
+        let bar = app
+            .sidebar
+            .status_bar(&on_welcome, None, false, false, wall);
+        let (harness, usage) = bar.fallback_usage.as_ref().unwrap();
+        assert_eq!(*harness, agents::Harness::Antigravity);
+        assert_eq!(usage.windows()[0].label.as_str(), "5h");
+
+        let on_reset = RightTarget::Worktree {
+            on: Machine::Local,
+            worktree: WorktreeId::of(100).unwrap(),
+            focused: Some(viewed::FocusedView::Terminal {
+                id: ViewId::of(3).unwrap(),
+                key: None,
+            }),
+        };
+        let before = wall - Duration::from_secs(1);
+        assert!(
+            app.sidebar
+                .focused_subscription_usage(&on_reset, before)
+                .is_some()
+        );
+        assert_eq!(
+            app.sidebar.focused_subscription_usage(&on_reset, wall),
+            None,
+            "a usage whose windows have all reset is not the last one seen"
         );
     }
 }
