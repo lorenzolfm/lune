@@ -212,7 +212,9 @@ let
           [ ]
         else
           [
-            "Cargo.toml: [profile.release] must explicitly set lto = false or lto = \"thin\"; fat LTO links lune single-threaded for minutes on every release build"
+            "Cargo.toml: [profile.release] must explicitly set lto = false (thin-local) or lto = \"thin\" (got ${
+              builtins.toJSON (releaseProfile.lto or null)
+            }); true and \"fat\" link lune single-threaded for minutes, and \"off\" drops thin-local LTO"
           ]
       )
       ++ (
