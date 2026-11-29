@@ -194,7 +194,7 @@ impl Kept {
             );
             tail
         } else {
-            let Some(path) = folders.find(key.harness(), key.id()) else {
+            let Some(path) = folders.find(key.harness(), key.id())? else {
                 return Ok(None);
             };
             let tail = Tail::new(path, key.harness(), TAIL_LIMITS)

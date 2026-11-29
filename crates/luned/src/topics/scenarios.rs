@@ -236,7 +236,7 @@ mod tests {
         assert!(folders.any(), "{harness:?}: folders reports present");
         (scenario.write_records)(scratch.path(), &id, &fixture.first_prompt);
         assert!(
-            folders.find(reader, &id).is_some(),
+            folders.find(reader, &id).unwrap().is_some(),
             "{harness:?}: transcript is found on disk"
         );
 

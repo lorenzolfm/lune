@@ -21,6 +21,8 @@ pub const SESSION_ID_BYTES_MAX: usize = 128;
 
 pub const STEPS_MAX: usize = 64;
 
+const PI_ENTRIES_MAX: usize = 1 << 16;
+
 pub(crate) const TITLE_CHARS: usize = 120;
 const ASKED_CHARS: usize = 500;
 const STEP_CHARS: usize = 300;
@@ -42,16 +44,13 @@ const PI_KINDS: [&str; 3] = [
     r#""role":"toolResult""#,
 ];
 
-const ALL_KINDS: [&str; 9] = [
+const ALL_KINDS: [&str; 6] = [
     r#""type":"ai-title""#,
     r#""type":"last-prompt""#,
     r#""type":"user""#,
     r#""type":"assistant""#,
     r#""type":"USER_INPUT""#,
     r#""type":"PLANNER_RESPONSE""#,
-    r#""role":"user""#,
-    r#""role":"assistant""#,
-    r#""role":"toolResult""#,
 ];
 
 const ON_WHAT_FIELDS: [&str; 14] = [
@@ -71,7 +70,7 @@ const ON_WHAT_FIELDS: [&str; 14] = [
     "path",
 ];
 
-const _: () = assert!(ALL_KINDS.len() == KINDS.len() + AGY_KINDS.len() + PI_KINDS.len());
+const _: () = assert!(ALL_KINDS.len() == KINDS.len() + AGY_KINDS.len());
 const _: () = assert!(WINDOW_BYTES > 0);
 const _: () = assert!(WINDOW_BYTES < u64::MAX);
 const _: () = assert!(WINDOW_BYTES < usize::MAX as u64);
@@ -109,13 +108,16 @@ impl Folders {
         Some(path)
     }
 
-    #[must_use]
-    pub fn find(&self, harness: TranscriptHarness, id: &SessionId) -> Option<PathBuf> {
-        let root = self.folder(harness)?;
+    pub fn find(&self, harness: TranscriptHarness, id: &SessionId) -> io::Result<Option<PathBuf>> {
+        let Some(root) = self.folder(harness) else {
+            return Ok(None);
+        };
         let found = match harness {
             TranscriptHarness::Claude => find(&root.join("projects"), id),
             TranscriptHarness::Antigravity => agy_file(root, id),
-            TranscriptHarness::Pi => pi_found_in(&pi_dirs(root), id),
+            TranscriptHarness::Pi => {
+                pi_sessions(root, std::slice::from_ref(id), PI_ENTRIES_MAX)?.remove(id)
+            }
         };
         if let Some(path) = &found {
             assert!(
@@ -123,7 +125,7 @@ impl Folders {
                 "a found transcript has a non-empty path"
             );
         }
-        found
+        Ok(found)
     }
 }
 
@@ -408,7 +410,7 @@ impl Reading {
         let claude_dirs = folders
             .folder(TranscriptHarness::Claude)
             .map(|claude| project_dirs(&claude.join("projects")));
-        let pi_dirs = folders.folder(TranscriptHarness::Pi).map(pi_dirs);
+        let mut pi_paths: Option<HashMap<SessionId, PathBuf>> = None;
         let mut ends = HashMap::new();
         for id in &self.ids {
             for harness in TranscriptHarness::ALL {
@@ -419,9 +421,15 @@ impl Reading {
                     TranscriptHarness::Antigravity => folders
                         .folder(TranscriptHarness::Antigravity)
                         .and_then(|agy| agy_file(agy, id)),
-                    TranscriptHarness::Pi => {
-                        pi_dirs.as_deref().and_then(|dirs| pi_found_in(dirs, id))
-                    }
+                    TranscriptHarness::Pi => folders.folder(TranscriptHarness::Pi).and_then(|pi| {
+                        let paths = pi_paths.get_or_insert_with(|| {
+                            pi_sessions(pi, &self.ids, PI_ENTRIES_MAX).unwrap_or_else(|error| {
+                                crate::log::say(&format!("{}: {error}", pi.display()));
+                                HashMap::new()
+                            })
+                        });
+                        paths.get(id).cloned()
+                    }),
                 };
                 let Some(path) = path else {
                     continue;
@@ -456,34 +464,71 @@ fn agy_file(agy: &Path, id: &SessionId) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn pi_dirs(pi: &Path) -> Vec<PathBuf> {
-    project_dirs(&pi.join("sessions"))
-}
-
-fn pi_found_in(dirs: &[PathBuf], id: &SessionId) -> Option<PathBuf> {
-    assert_ne!(id.as_str(), "");
-    assert!(!id.as_str().contains('/'));
-    let suffix = format!("_{}.jsonl", id.as_str());
-    let mut found: Option<PathBuf> = None;
-    for dir in dirs {
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let named = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.len() > suffix.len() && name.ends_with(&suffix));
-            let path = entry.path();
-            if !named || !path.is_file() {
+fn pi_sessions(
+    pi: &Path,
+    ids: &[SessionId],
+    entries_max: usize,
+) -> io::Result<HashMap<SessionId, PathBuf>> {
+    assert!(ids.len() <= IDS_MAX, "a pi lookup stays within IDS_MAX");
+    assert!(entries_max > 0, "a pi lookup reads some entries");
+    let mut entries_read = 0;
+    let mut found: HashMap<SessionId, PathBuf> = HashMap::new();
+    let folders = pi_listed(&pi.join("sessions"), &mut entries_read, entries_max)?;
+    for folder in folders.iter().filter(|folder| folder.is_dir()) {
+        for path in pi_listed(folder, &mut entries_read, entries_max)? {
+            let Some(id) = pi_session_id(&path) else {
                 continue;
-            }
-            if found.as_ref().is_none_or(|first| path < *first) {
-                found = Some(path);
+            };
+            let Some(wanted) = ids.iter().find(|wanted| wanted.as_str() == id) else {
+                continue;
+            };
+            if path.is_file() {
+                found.entry(wanted.clone()).or_insert(path);
             }
         }
-        if found.is_some() {
+        if found.len() == ids.len() {
             break;
         }
     }
-    found
+    assert!(entries_read <= entries_max);
+    assert!(found.len() <= ids.len(), "at most one session per asked id");
+    for (id, path) in &found {
+        assert_eq!(pi_session_id(path), Some(id.as_str()));
+    }
+    Ok(found)
+}
+
+fn pi_listed(
+    folder: &Path,
+    entries_read: &mut usize,
+    entries_max: usize,
+) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        if *entries_read < entries_max {
+            *entries_read += 1;
+        } else {
+            return Err(io::Error::other(format!(
+                "{}: pi's sessions are over {entries_max} entries, so lune reads no further",
+                folder.display()
+            )));
+        }
+        paths.push(entry?.path());
+    }
+    paths.sort();
+    assert!(*entries_read <= entries_max);
+    Ok(paths)
+}
+
+fn pi_session_id(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let (stamp, id) = name.strip_suffix(".jsonl")?.rsplit_once('_')?;
+    (!stamp.is_empty()).then_some(id)
 }
 
 fn project_dirs(projects: &Path) -> Vec<PathBuf> {
@@ -981,8 +1026,7 @@ fn last_said_in(end: &str, chars_max: usize) -> Option<String> {
             }
             continue;
         }
-        let pi_said = record["type"] == "message" && record["message"]["role"] == "assistant";
-        if record["type"] != "assistant" && !pi_said {
+        if record["type"] != "assistant" {
             continue;
         }
         let blocks = record["message"]["content"]
@@ -1246,6 +1290,9 @@ fn note_pi(record: &Value) -> Note {
     }
 }
 
+const PI_SKILL_OPEN: &str = "<skill name=\"";
+const PI_SKILL_CLOSE: &str = "</skill>";
+
 fn pi_typed(content: &Value) -> Option<String> {
     let text = match content {
         Value::String(text) => text.as_str(),
@@ -1261,25 +1308,27 @@ fn pi_typed(content: &Value) -> Option<String> {
         None if text.starts_with('<') => return None,
         None => text.to_owned(),
     };
-    assert!(!typed.starts_with('<'), "a typed prompt is not pi's markup");
     (!typed.is_empty()).then_some(typed)
 }
 
-const PI_SKILL_OPEN: &str = "<skill name=\"";
-const PI_SKILL_CLOSE: &str = "</skill>";
-
 fn pi_skill_typed(skill: &str) -> Option<String> {
     let (name, body) = skill.split_once('"')?;
-    if name.is_empty() || name.contains(char::is_whitespace) {
+    if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '<') {
         return None;
     }
     let (_, rest) = body.rsplit_once(PI_SKILL_CLOSE)?;
     let rest = rest.trim();
-    Some(if rest.is_empty() {
+    let typed = if rest.is_empty() {
         format!("/skill:{name}")
     } else {
         format!("/skill:{name} {rest}")
-    })
+    };
+    assert!(typed.starts_with("/skill:"), "a skill is told as typed");
+    assert!(
+        !typed.contains(PI_SKILL_CLOSE),
+        "what follows the last </skill> holds none"
+    );
+    Some(typed)
 }
 
 fn pi_step(block: &Value) -> Option<Said> {
@@ -1314,12 +1363,12 @@ struct Call {
 }
 
 impl Call {
-    fn of(block: &Value, input: &str) -> Option<Self> {
+    fn of(block: &Value, arguments_field: &str) -> Option<Self> {
         let (id, name) = (block["id"].as_str()?, block["name"].as_str()?);
         Some(Call {
             id: id.to_owned(),
             name: name.to_owned(),
-            input: block[input].clone(),
+            input: block[arguments_field].clone(),
         })
     }
 }
@@ -2045,10 +2094,6 @@ mod tests {
                 "ran bash: cargo test"
             ]
         );
-        assert_eq!(
-            last_said_in(&end, 100),
-            Some("Reading the sidebar.".to_owned())
-        );
         let turn = Turn::of(&TranscriptEnd::Pi(TailLines::new(end).unwrap()));
         assert_eq!(
             turn.tool,
@@ -2070,6 +2115,7 @@ mod tests {
             Some("/skill:fold-check".to_owned())
         );
         assert_eq!(pi_typed(&json!("<skill name=\"open")), None);
+        assert_eq!(pi_typed(&json!("<skill name=\"</skill>\">x</skill>")), None);
         assert_eq!(
             pi_typed(&json!("<context>from an extension</context>")),
             None
@@ -2138,14 +2184,27 @@ mod tests {
         fs::write(&path, format!("{line}\n{model}\n")).unwrap();
         fs::write(here.join(format!("_{}.jsonl", id.as_str())), "").unwrap();
         fs::write(here.join(format!("x_{}.jsonl.bak", id.as_str())), "").unwrap();
+        fs::write(sessions.join(format!("x_{}.jsonl", id.as_str())), "").unwrap();
 
         let folders = Folders {
             claude: None,
             agy: None,
             pi: Some(pi),
         };
-        assert_eq!(folders.find(TranscriptHarness::Pi, &id), Some(path));
-        assert_eq!(folders.find(TranscriptHarness::Pi, &other), None);
+        assert_eq!(
+            folders.find(TranscriptHarness::Pi, &id).unwrap(),
+            Some(path)
+        );
+        assert_eq!(folders.find(TranscriptHarness::Pi, &other).unwrap(), None);
+        let asked = [id.clone()];
+        let over = pi_sessions(folders.pi.as_deref().unwrap(), &asked, 5).unwrap_err();
+        assert!(over.to_string().contains("over 5 entries"), "{over}");
+        assert_eq!(
+            pi_sessions(folders.pi.as_deref().unwrap(), &asked, 6)
+                .unwrap()
+                .len(),
+            1
+        );
         let reading = Reading::new(vec![id.clone(), other], 4096).unwrap();
         let ends = reading.ends(&folders);
         let expected = TranscriptEnd::Pi(TailLines::new(line.to_string()).unwrap());
