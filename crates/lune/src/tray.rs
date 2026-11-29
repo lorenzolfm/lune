@@ -1,0 +1,643 @@
+use std::path::PathBuf;
+
+use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+
+use crate::machines::Machine;
+use crate::peers::Goes;
+
+const UNREACHED: &str = "⊘";
+
+const GAP: &str = "  ";
+
+pub const ICON_PIXELS: u32 = 36;
+
+const SAMPLES: u32 = 4;
+
+const _: () = assert!(ICON_PIXELS > 0 && SAMPLES > 0);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Worktree {
+    pub on: Machine,
+    pub project: ProjectId,
+    pub id: WorktreeId,
+    pub name: String,
+    pub badge: Option<String>,
+    pub flow: Option<String>,
+    pub needs_you: bool,
+    pub folder: Option<PathBuf>,
+    pub views: Vec<View>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct View {
+    pub id: ViewId,
+    pub mark: Option<String>,
+    pub new: bool,
+    pub label: String,
+    pub age: Option<String>,
+}
+
+impl Worktree {
+    fn title(&self) -> String {
+        let parts = [
+            self.badge.as_deref(),
+            Some(&self.name),
+            self.flow.as_deref(),
+        ];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(GAP)
+    }
+
+    fn going(&self, view: Option<ViewId>) -> Pick {
+        Pick::Go {
+            going: Goes {
+                on: self.on.clone(),
+                project: self.project,
+                worktree: self.id,
+                view,
+            },
+            opens: self.folder.clone(),
+        }
+    }
+}
+
+impl View {
+    fn title(&self) -> String {
+        let new = if self.new { "• " } else { "" };
+        let mark = self
+            .mark
+            .as_deref()
+            .map_or_else(String::new, |mark| format!("{mark} "));
+        let age = self
+            .age
+            .as_deref()
+            .map_or_else(String::new, |age| format!(" · {age}"));
+        format!("{new}{mark}{}{age}", self.label)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Reaching,
+    Reached,
+    Lost(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub reach: Reach,
+    pub waiting: usize,
+    pub worktrees: Vec<Worktree>,
+}
+
+impl Shown {
+    #[must_use]
+    pub fn reaching() -> Shown {
+        Shown {
+            reach: Reach::Reaching,
+            waiting: 0,
+            worktrees: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn title(&self) -> Option<String> {
+        match (&self.reach, self.waiting) {
+            (Reach::Lost(_), _) => Some(UNREACHED.to_owned()),
+            (Reach::Reaching | Reach::Reached, 0) => None,
+            (Reach::Reaching | Reach::Reached, waiting) => Some(waiting.to_string()),
+        }
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        match &self.reach {
+            Reach::Reaching => entries.push(Entry::Line("Reaching luned…".to_owned())),
+            Reach::Lost(why) => entries.push(Entry::Line(format!("luned is not reached: {why}"))),
+            Reach::Reached => {}
+        }
+        if !entries.is_empty() && !self.worktrees.is_empty() {
+            entries.push(Entry::Gap);
+        }
+        let (first, rest): (Vec<_>, Vec<_>) = self
+            .worktrees
+            .iter()
+            .partition(|worktree| worktree.needs_you);
+        entries.extend(first.iter().map(|worktree| submenu(worktree)));
+        if !first.is_empty() && !rest.is_empty() {
+            entries.push(Entry::Gap);
+        }
+        entries.extend(rest.iter().map(|worktree| submenu(worktree)));
+        if self.worktrees.is_empty() && self.reach == Reach::Reached {
+            entries.push(Entry::Line("No worktree is open".to_owned()));
+        }
+        entries.push(Entry::Gap);
+        entries.push(Entry::Pick("Quit the tray".to_owned(), Pick::Quit));
+        entries
+    }
+}
+
+fn submenu(worktree: &Worktree) -> Entry {
+    let mut entries = vec![Entry::Pick(
+        format!("Go to {}", worktree.name),
+        worktree.going(None),
+    )];
+    if !worktree.views.is_empty() {
+        entries.push(Entry::Gap);
+    }
+    entries.extend(
+        worktree
+            .views
+            .iter()
+            .map(|view| Entry::Pick(view.title(), worktree.going(Some(view.id)))),
+    );
+    Entry::Sub(worktree.title(), entries)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Line(String),
+    Pick(String, Pick),
+    Sub(String, Vec<Entry>),
+    Gap,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Go { going: Goes, opens: Option<PathBuf> },
+    Quit,
+}
+
+impl Pick {
+    #[must_use]
+    pub fn key(&self) -> String {
+        match self {
+            Pick::Go { going, .. } => {
+                let view = going
+                    .view
+                    .map_or_else(|| "-".to_owned(), |view| view.to_string());
+                let on = match &going.on {
+                    Machine::Local => String::new(),
+                    Machine::Remote(destination) => format!(" {destination}"),
+                };
+                format!("go {} {} {view}{on}", going.project, going.worktree)
+            }
+            Pick::Quit => "quit".to_owned(),
+        }
+    }
+}
+
+#[must_use]
+pub fn moon(pixels: u32) -> Vec<u8> {
+    let side = f64::from(pixels);
+    let (radius, centre) = (side * 0.42, side * 0.5);
+    let bite = (radius * 0.82, centre + radius * 0.5, centre - radius * 0.32);
+    let inside =
+        |x: f64, y: f64, (r, cx, cy): (f64, f64, f64)| (x - cx).powi(2) + (y - cy).powi(2) <= r * r;
+    let per = f64::from(SAMPLES);
+    let mut rgba = Vec::with_capacity((pixels * pixels * 4) as usize);
+    for row in 0..pixels {
+        for column in 0..pixels {
+            let mut lit = 0_u32;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let x = f64::from(column) + (f64::from(sx) + 0.5) / per;
+                    let y = f64::from(row) + (f64::from(sy) + 0.5) / per;
+                    let lit_here = inside(x, y, (radius, centre, centre)) && !inside(x, y, bite);
+                    lit += u32::from(lit_here);
+                }
+            }
+            let alpha = lit * 255 / (SAMPLES * SAMPLES);
+            rgba.extend([0, 0, 0, alpha as u8]);
+        }
+    }
+    assert_eq!(
+        rgba.len(),
+        (pixels * pixels * 4) as usize,
+        "four bytes a pixel"
+    );
+    rgba
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::run;
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitCode, Stdio};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread;
+    use std::time::{Duration, SystemTime};
+
+    use dispatch2::DispatchQueue;
+    use luned::LocalWatch;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use ratatui::layout::Rect;
+    use tray_icon::menu::{
+        IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+    };
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+    use super::{Entry, ICON_PIXELS, Pick, Reach, Shown};
+    use crate::agents::Kept;
+    use crate::clock::Moment;
+    use crate::desktop::TERMINAL;
+    use crate::folds::Folds;
+    use crate::host::Event;
+    use crate::machines;
+    use crate::news::{self, News};
+    use crate::peers::{self, Goes};
+    use crate::sidebar::Sidebar;
+
+    const FRAMED: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 400,
+    };
+
+    const AGES: Duration = Duration::from_secs(30);
+
+    const OPENING: Duration = Duration::from_secs(15);
+
+    const AGAIN: Duration = Duration::from_millis(250);
+
+    const _: () = assert!(AGAIN.as_millis() > 0 && AGAIN.as_millis() < OPENING.as_millis());
+
+    struct Bar {
+        tray: TrayIcon,
+        picks: HashMap<MenuId, Pick>,
+        folder: PathBuf,
+    }
+
+    thread_local! {
+        static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
+    }
+
+    pub fn run(folder: &Path) -> ExitCode {
+        let Some(main) = MainThreadMarker::new() else {
+            eprintln!("lune: the tray runs on the main thread");
+            return ExitCode::FAILURE;
+        };
+        let app = NSApplication::sharedApplication(main);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let at = folder.to_owned();
+        DispatchQueue::main().exec_async(move || {
+            if let Err(why) = put(at) {
+                eprintln!("lune: the tray: {why}");
+                quit();
+            }
+        });
+        MenuEvent::set_event_handler(Some(|event: MenuEvent| {
+            DispatchQueue::main().exec_async(move || picked(&event.id));
+        }));
+        watch(folder.to_owned(), |shown| {
+            DispatchQueue::main().exec_async(move || show(&shown));
+        });
+        app.run();
+        ExitCode::SUCCESS
+    }
+
+    fn put(folder: PathBuf) -> Result<(), String> {
+        let icon = Icon::from_rgba(super::moon(ICON_PIXELS), ICON_PIXELS, ICON_PIXELS)
+            .map_err(|error| error.to_string())?;
+        let (menu, picks) = menu_of(&Shown::reaching().entries())?;
+        let tray = TrayIconBuilder::new()
+            .with_icon_templated(icon)
+            .with_tooltip("lune")
+            .with_menu(Box::new(menu))
+            .build()
+            .map_err(|error| error.to_string())?;
+        BAR.with_borrow_mut(|bar| {
+            *bar = Some(Bar {
+                tray,
+                picks,
+                folder,
+            });
+        });
+        Ok(())
+    }
+
+    fn show(shown: &Shown) {
+        BAR.with_borrow_mut(|bar| {
+            let Some(bar) = bar else {
+                return;
+            };
+            match menu_of(&shown.entries()) {
+                Ok((menu, picks)) => {
+                    bar.tray.set_menu(Some(Box::new(menu)));
+                    bar.picks = picks;
+                }
+                Err(why) => luned::log::say(&format!("the tray's menu: {why}")),
+            }
+            bar.tray.set_title(shown.title());
+        });
+    }
+
+    fn picked(id: &MenuId) {
+        let pick = BAR.with_borrow(|bar| {
+            let bar = bar.as_ref()?;
+            Some((bar.picks.get(id)?.clone(), bar.folder.clone()))
+        });
+        match pick {
+            Some((Pick::Go { going, opens }, folder)) => go(folder, going, opens),
+            Some((Pick::Quit, _)) => quit(),
+            None => {}
+        }
+    }
+
+    fn quit() {
+        if let Some(main) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(main).terminate(None);
+        }
+    }
+
+    fn watch(folder: PathBuf, tell: impl Fn(Shown) + Send + 'static) {
+        thread::spawn(move || {
+            let (events, heard) = mpsc::channel();
+            crate::watch::start(folder.clone(), events.clone(), LocalWatch::Client);
+            let news = News::within(&folder);
+            let _news_watched = news::watch(&news, events);
+            let this = machines::local_name();
+            let mut sidebar = Sidebar::new(Folds::default(), news, Kept::default(), this, FRAMED);
+            let mut reach = Reach::Reaching;
+            let mut told: Option<Shown> = None;
+            loop {
+                let now = Moment::now();
+                let wait = sidebar
+                    .due(now)
+                    .map_or(AGES, |due| due.saturating_duration_since(now.steady))
+                    .min(AGES);
+                match heard.recv_timeout(wait) {
+                    Ok(Event::Daemon(Ok(host))) => {
+                        sidebar.heard(host, SystemTime::now());
+                        reach = Reach::Reached;
+                    }
+                    Ok(Event::Daemon(Err(why))) => {
+                        let _ = sidebar.lost(why.clone());
+                        reach = Reach::Lost(why);
+                    }
+                    Ok(Event::News) => {
+                        let _ = sidebar.reread(SystemTime::now());
+                    }
+                    Ok(_) => {}
+                    Err(RecvTimeoutError::Timeout) => {
+                        let _ = sidebar.ticked(Moment::now(), false);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                let shown = Shown {
+                    reach: reach.clone(),
+                    waiting: sidebar.waiting(),
+                    worktrees: sidebar.tray(SystemTime::now()),
+                };
+                if told.as_ref() != Some(&shown) {
+                    tell(shown.clone());
+                    told = Some(shown);
+                }
+            }
+        });
+    }
+
+    fn go(folder: PathBuf, going: Goes, opens: Option<PathBuf>) {
+        thread::spawn(move || {
+            if peers::go(&folder, &going).is_ok() {
+                activate();
+                return;
+            }
+            if let Err(why) = open(opens.as_deref()) {
+                luned::log::say(&format!("the tray opens no lune: {why}"));
+                return;
+            }
+            let tries = OPENING.as_millis() / AGAIN.as_millis();
+            for _ in 0..tries {
+                thread::sleep(AGAIN);
+                if peers::go(&folder, &going).is_ok() {
+                    return;
+                }
+            }
+            luned::log::say("the tray opened a lune that never listened for where to go");
+        });
+    }
+
+    fn menu_of(entries: &[Entry]) -> Result<(Menu, HashMap<MenuId, Pick>), String> {
+        let menu = Menu::new();
+        let mut picks = HashMap::new();
+        for entry in entries {
+            let item = item_of(entry, &mut picks)?;
+            menu.append(item.as_ref())
+                .map_err(|error| error.to_string())?;
+        }
+        Ok((menu, picks))
+    }
+
+    fn item_of(
+        entry: &Entry,
+        picks: &mut HashMap<MenuId, Pick>,
+    ) -> Result<Box<dyn IsMenuItem>, String> {
+        Ok(match entry {
+            Entry::Line(text) => Box::new(MenuItem::new(text, false, None)),
+            Entry::Pick(text, pick) => {
+                let item = MenuItem::with_id(pick.key(), text, true, None);
+                picks.insert(item.id().clone(), pick.clone());
+                Box::new(item)
+            }
+            Entry::Sub(text, entries) => {
+                let submenu = Submenu::new(text, true);
+                for entry in entries {
+                    let item = item_of(entry, picks)?;
+                    submenu
+                        .append(item.as_ref())
+                        .map_err(|error| error.to_string())?;
+                }
+                Box::new(submenu)
+            }
+            Entry::Gap => Box::new(PredefinedMenuItem::separator()),
+        })
+    }
+
+    fn activate() {
+        let _ = Command::new("open")
+            .args(["-b", TERMINAL])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    fn open(folder: Option<&Path>) -> Result<(), String> {
+        let lune = std::env::current_exe().map_err(|error| error.to_string())?;
+        let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+        let quoted = format!("exec '{}'", lune.to_string_lossy().replace('\'', r"'\''"));
+        let mut open = Command::new("open");
+        open.args(["-n", "-b", TERMINAL, "--args"]);
+        if let Some(folder) = folder {
+            open.arg(format!("--working-directory={}", folder.display()));
+        }
+        open.arg("-e").arg(shell).args(["-l", "-c", &quoted]);
+        let status = open
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| format!("open: {error}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("open {status}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(id: u64, mark: &str, label: &str) -> View {
+        View {
+            id: ViewId::of(id).expect("a view id"),
+            mark: Some(mark.to_owned()),
+            new: false,
+            label: label.to_owned(),
+            age: None,
+        }
+    }
+
+    fn worktree(id: u64, name: &str, needs_you: bool, views: Vec<View>) -> Worktree {
+        Worktree {
+            on: Machine::Local,
+            project: ProjectId::of(1).expect("a project id"),
+            id: WorktreeId::of(id).expect("a worktree id"),
+            name: name.to_owned(),
+            badge: needs_you.then(|| "●1".to_owned()),
+            flow: None,
+            needs_you,
+            folder: None,
+            views,
+        }
+    }
+
+    fn titles(entries: &[Entry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Line(text) | Entry::Pick(text, _) | Entry::Sub(text, _) => text.clone(),
+                Entry::Gap => "─".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_worktrees_that_need_you_come_first_apart_from_the_rest() {
+        let shown = Shown {
+            reach: Reach::Reached,
+            waiting: 1,
+            worktrees: vec![
+                worktree(
+                    2,
+                    "lune/issue-129",
+                    true,
+                    vec![view(5, "●", "fix the tray")],
+                ),
+                worktree(3, "lune/main", false, Vec::new()),
+            ],
+        };
+        assert_eq!(
+            titles(&shown.entries()),
+            ["●1  lune/issue-129", "─", "lune/main", "─", "Quit the tray"]
+        );
+        let Entry::Sub(_, inside) = &shown.entries()[0] else {
+            panic!("a worktree is a submenu");
+        };
+        assert_eq!(
+            titles(inside),
+            ["Go to lune/issue-129", "─", "● fix the tray"]
+        );
+        let Entry::Pick(_, Pick::Go { going, .. }) = &inside[2] else {
+            panic!("a view's row goes to it");
+        };
+        assert_eq!(going.view, ViewId::of(5));
+        assert_eq!(going.worktree, WorktreeId::of(2).expect("a worktree id"));
+    }
+
+    fn keys(entries: &[Entry], into: &mut Vec<String>) {
+        for entry in entries {
+            match entry {
+                Entry::Pick(_, pick) => into.push(pick.key()),
+                Entry::Sub(_, inside) => keys(inside, into),
+                Entry::Line(_) | Entry::Gap => {}
+            }
+        }
+    }
+
+    #[test]
+    fn each_pick_keeps_a_key_of_its_own_from_one_menu_to_the_next() {
+        let fish = |id| view(id, "$", "fish");
+        let shown = Shown {
+            reach: Reach::Reached,
+            waiting: 0,
+            worktrees: vec![
+                worktree(2, "lune/issue-129", false, vec![fish(5), fish(6)]),
+                worktree(3, "lune/main", false, vec![fish(5)]),
+            ],
+        };
+        let mut said = Vec::new();
+        keys(&shown.entries(), &mut said);
+        let mut again = Vec::new();
+        keys(&shown.entries(), &mut again);
+        assert_eq!(said, again);
+        let distinct: std::collections::HashSet<_> = said.iter().collect();
+        assert_eq!(distinct.len(), said.len(), "{said:?}");
+        assert_eq!(said.len(), 6);
+    }
+
+    #[test]
+    fn the_title_counts_what_waits_and_crosses_out_a_lost_luned() {
+        let mut shown = Shown::reaching();
+        assert_eq!(shown.title(), None);
+        assert_eq!(titles(&shown.entries())[0], "Reaching luned…");
+        shown.reach = Reach::Reached;
+        assert_eq!(
+            titles(&shown.entries()),
+            ["No worktree is open", "─", "Quit the tray"]
+        );
+        shown.waiting = 3;
+        assert_eq!(shown.title().as_deref(), Some("3"));
+        shown.reach = Reach::Lost("no socket".to_owned());
+        assert_eq!(shown.title().as_deref(), Some(UNREACHED));
+        assert_eq!(
+            titles(&shown.entries())[0],
+            "luned is not reached: no socket"
+        );
+    }
+
+    #[test]
+    fn a_view_s_title_reads_as_its_sidebar_row() {
+        let mut said = view(1, "●", "fix the tray");
+        said.new = true;
+        said.age = Some("3m".to_owned());
+        assert_eq!(said.title(), "• ● fix the tray · 3m");
+        said.mark = None;
+        said.new = false;
+        said.age = None;
+        assert_eq!(said.title(), "fix the tray");
+    }
+
+    #[test]
+    fn the_moon_is_a_crescent() {
+        let rgba = moon(ICON_PIXELS);
+        let alpha = |x: u32, y: u32| rgba[((y * ICON_PIXELS + x) * 4 + 3) as usize];
+        let middle = ICON_PIXELS / 2;
+        assert_eq!(alpha(0, 0), 0, "a corner is clear");
+        assert_eq!(alpha(ICON_PIXELS / 6, middle), 255, "the lit limb is solid");
+        assert_eq!(
+            alpha(middle + ICON_PIXELS / 6, middle - ICON_PIXELS / 8),
+            0,
+            "the bite is clear"
+        );
+    }
+}

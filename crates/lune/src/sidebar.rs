@@ -71,6 +71,7 @@ use crate::menu::{
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
+use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
 use crate::prune;
@@ -79,6 +80,8 @@ use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
 use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
+#[cfg(any(target_os = "macos", test))]
+use crate::tray;
 use crate::viewed::FocusedView;
 
 pub const COLUMNS: u16 = 32;
@@ -906,15 +909,26 @@ impl Badge {
 
     fn span(self, spinner_frame: SpinnerFrame) -> Span<'static> {
         match self {
-            Self::Waiting(waiting) => {
-                let (dot, style) = Mark::Waiting.glyph(SpinnerFrame::REST);
-                Span::styled(format!("{dot}{waiting}"), style)
+            Self::Waiting(_) => {
+                let (_, style) = Mark::Waiting.glyph(SpinnerFrame::REST);
+                Span::styled(self.text(spinner_frame), style)
             }
             Self::New => dot(),
             Self::Busy => {
-                let (spinner, style) = Mark::Busy.glyph(spinner_frame);
-                Span::styled(spinner, style)
+                let (_, style) = Mark::Busy.glyph(spinner_frame);
+                Span::styled(self.text(spinner_frame), style)
             }
+        }
+    }
+
+    fn text(self, spinner_frame: SpinnerFrame) -> String {
+        match self {
+            Self::Waiting(waiting) => {
+                let (dot, _) = Mark::Waiting.glyph(SpinnerFrame::REST);
+                format!("{dot}{waiting}")
+            }
+            Self::New => NEW.to_owned(),
+            Self::Busy => Mark::Busy.glyph(spinner_frame).0,
         }
     }
 }
@@ -2964,6 +2978,23 @@ impl Sidebar {
         self.state().listing()
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    #[must_use]
+    pub fn tray(&self, wall: SystemTime) -> Vec<tray::Worktree> {
+        self.state().tray(wall)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.state().counts.waiting
+    }
+
+    #[must_use]
+    pub fn place_of(&self, going: &Goes) -> Option<Place> {
+        self.state().place_of(going)
+    }
+
     pub fn reaches(&self) -> Option<Vec<(Machine, Reach)>> {
         self.state().reaches()
     }
@@ -3887,6 +3918,123 @@ impl SidebarState {
     #[must_use]
     fn view_titles_revision(&self) -> u64 {
         self.view_titles_revision
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn tray(&self, wall: SystemTime) -> Vec<tray::Worktree> {
+        let mut worktrees: Vec<(tray::Worktree, Tally)> = Vec::new();
+        for row in &self.rows {
+            match row {
+                Row::Machine { .. } | Row::Project { .. } => {}
+                Row::Worktree {
+                    machine,
+                    place,
+                    named,
+                    flow,
+                    ..
+                } => {
+                    let flows_waiting = flow
+                        .as_ref()
+                        .is_some_and(|flow| flow.badge_kind.needs_you());
+                    let worktree = tray::Worktree {
+                        on: machine.clone(),
+                        project: place.project.id(),
+                        id: place.worktree,
+                        name: tray_name(machine, place.project.listed().name(), named.name()),
+                        badge: None,
+                        flow: flow.as_ref().map(|flow| {
+                            let (glyph, _) = flow_glyph(flow.badge_kind);
+                            format!("{glyph}{}", flow.badge)
+                        }),
+                        needs_you: false,
+                        folder: self.folder_of(machine, place),
+                        views: Vec::new(),
+                    };
+                    let tally = Tally {
+                        flows_waiting: usize::from(flows_waiting),
+                        ..Tally::default()
+                    };
+                    worktrees.push((worktree, tally));
+                }
+                Row::View {
+                    machine,
+                    place,
+                    view_id,
+                    unread,
+                    marked,
+                    label,
+                    ..
+                } => {
+                    let (worktree, tally) = worktrees
+                        .last_mut()
+                        .expect("a view row comes after its worktree's row");
+                    assert!(
+                        worktree.on == *machine
+                            && worktree.project == place.worktree().project.id()
+                            && worktree.id == place.worktree().worktree,
+                        "a view row follows its own worktree's row"
+                    );
+                    let mark = marked.as_ref().map(|marked| &marked.mark);
+                    let new = dotted(*unread, marked.as_ref());
+                    tally.waiting += usize::from(mark.is_some_and(Mark::needs_you));
+                    tally.busy += usize::from(mark == Some(&Mark::Busy));
+                    tally.dots += usize::from(new);
+                    worktree.views.push(tray::View {
+                        id: *view_id,
+                        mark: mark.map(|mark| mark.glyph(SpinnerFrame::REST).0),
+                        new,
+                        label: label.clone(),
+                        age: marked
+                            .as_ref()
+                            .and_then(|marked| marked.since)
+                            .map(|since| age(since, wall)),
+                    });
+                }
+            }
+        }
+        let mut worktrees: Vec<tray::Worktree> = worktrees
+            .into_iter()
+            .map(|(mut worktree, tally)| {
+                worktree.badge = Badge::of(tally, true).map(|badge| badge.text(SpinnerFrame::REST));
+                worktree.needs_you = tally.needs_you();
+                worktree
+            })
+            .collect();
+        worktrees.sort_by_key(|worktree| !worktree.needs_you);
+        worktrees
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn folder_of(&self, machine: &Machine, place: &WorktreePlace) -> Option<std::path::PathBuf> {
+        if *machine != Machine::Local {
+            return None;
+        }
+        let known = shelf(&self.shelves, machine)
+            .iter()
+            .find(|known| known.project.id() == place.project.id())?;
+        let worktree = known
+            .worktrees()
+            .iter()
+            .find(|worktree| worktree.place == *place)?;
+        Some(std::path::PathBuf::from(worktree.folder.as_str()))
+    }
+
+    fn place_of(&self, going: &Goes) -> Option<Place> {
+        let known = shelf(&self.shelves, &going.on)
+            .iter()
+            .find(|known| known.project.id() == going.project)?;
+        let worktree = known
+            .worktrees()
+            .iter()
+            .find(|worktree| worktree.place.worktree == going.worktree)?;
+        let Some(view) = going.view else {
+            return Some(Place::Worktree(worktree.place.clone()));
+        };
+        let shown = worktree.shown().find(|shown| shown.id() == view)?;
+        Some(Place::View(ViewPlace::of(
+            &worktree.place,
+            shown.view_key(),
+        )))
     }
 
     fn listed_of(&self, project: ProjectId) -> Option<Listed> {
@@ -8341,6 +8489,19 @@ fn browser_label(browser: &KnownBrowser) -> String {
         .map_or_else(|| BROWSER_LABEL.to_owned(), |url| url.short().to_owned())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn tray_name(machine: &Machine, project: &ProjectName, worktree: &str) -> String {
+    let named = if worktree == project.as_str() {
+        project.to_string()
+    } else {
+        format!("{project}/{worktree}")
+    };
+    match machine {
+        Machine::Local => named,
+        Machine::Remote(destination) => format!("{destination}: {named}"),
+    }
+}
+
 fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
     let view_topic = view
         .topic
@@ -9354,15 +9515,19 @@ fn flow_keys(flow: &FlowRow) -> String {
     keys.join(", ")
 }
 
-fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
-    let (glyph, bold) = match flow.badge_kind {
+fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
+    match kind {
         FlowBadgeKind::Running => ("▸ ", false),
         FlowBadgeKind::WaitingInteractive => ("◈ ", false),
         FlowBadgeKind::ConfirmMerge => ("⇡ ", true),
         FlowBadgeKind::Paused => ("⏸ ", true),
         FlowBadgeKind::Merged => ("✓ ", false),
         FlowBadgeKind::ReadyToMerge => ("✓ ", true),
-    };
+    }
+}
+
+fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
+    let (glyph, bold) = flow_glyph(flow.badge_kind);
     let weight = if bold {
         Modifier::BOLD
     } else {
@@ -12314,6 +12479,65 @@ mod tests {
         sidebar.hear(host(sessions(), agents(Status::Idle)));
         assert_eq!(press_n(&mut sidebar), Some(b));
         assert_eq!(sidebar.notice.as_deref(), Some("nothing needs you"));
+    }
+
+    #[test]
+    fn the_tray_lists_the_worktrees_that_need_you_first_and_goes_back_to_their_views() {
+        let mut sidebar = fresh();
+        let views =
+            |ids: &[u32], cwd: &str| ids.iter().map(|id| view(*id, 0, cwd, "claude")).collect();
+        let agents = vec![in_own(
+            agent("b", 1, Status::Waiting, Some("fix the tray")),
+            2,
+            1,
+        )];
+        let sessions = vec![
+            own_session("a", 1, views(&[1, 2], "/w/a")),
+            own_session("b", 2, views(&[1], "/w/b")),
+        ];
+        sidebar.hear(host(sessions, agents));
+        let tray = sidebar.tray(test_wall());
+        let said: Vec<_> = tray
+            .iter()
+            .map(|worktree| {
+                let views: Vec<_> = worktree
+                    .views
+                    .iter()
+                    .map(|view| view.label.as_str())
+                    .collect();
+                (
+                    worktree.name.as_str(),
+                    worktree.badge.as_deref(),
+                    worktree.needs_you,
+                    views,
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("b/Tab #1", Some("●1"), true, vec!["fix the tray"]),
+                ("a/Tab #1", None, false, vec!["claude", "claude"]),
+            ]
+        );
+        assert_eq!(tray[0].views[0].mark.as_deref(), Some("●"));
+        assert_eq!(tray[0].folder, Some(std::path::PathBuf::from("/w/b")));
+        let going = |worktree: &tray::Worktree, view: Option<ViewId>| Goes {
+            on: worktree.on.clone(),
+            project: worktree.project,
+            worktree: worktree.id,
+            view,
+        };
+        assert_eq!(
+            sidebar.place_of(&going(&tray[0], Some(tray[0].views[0].id))),
+            Some(own_view_of("b", 2, 1))
+        );
+        let Some(Place::Worktree(place)) = sidebar.place_of(&going(&tray[1], None)) else {
+            panic!("a worktree's row goes to the worktree");
+        };
+        assert_eq!(place.project.id(), tray[1].project);
+        let gone = ViewId::of(999).unwrap();
+        assert_eq!(sidebar.place_of(&going(&tray[1], Some(gone))), None);
     }
 
     fn merge_waits_in(projects: Option<&mut api::Projects>, project: u64, tab: u32) {

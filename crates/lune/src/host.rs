@@ -312,6 +312,7 @@ pub enum Event {
     },
     Alerted(alerts::Read),
     Clicked(alerts::Key),
+    Goes(peers::Goes),
     #[cfg(not(target_os = "macos"))]
     IssueClicked(desktop::Came),
     Peers(peers::Heard),
@@ -1706,6 +1707,7 @@ impl App {
                 false
             }
             Event::Clicked(key) => self.clicked(&key, now.system),
+            Event::Goes(going) => self.goes(&going, now.system),
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Filed(link)) => self.browse_link(&link, now),
             #[cfg(not(target_os = "macos"))]
@@ -2168,6 +2170,19 @@ impl App {
         true
     }
 
+    fn goes(&mut self, going: &peers::Goes, now: SystemTime) -> bool {
+        let Some(place) = self.sidebar.place_of(going) else {
+            self.sidebar.notify(
+                "the tray asked for a worktree or view this sidebar no longer lists".to_owned(),
+            );
+            return true;
+        };
+        desktop::raise(self.title.as_deref());
+        self.go(&going.on, &place, now);
+        self.leave(now);
+        true
+    }
+
     fn ticked(&mut self, now: Instant) {
         if let Some(Over::Picker(picker)) = &mut self.over {
             picker.ticked(now);
@@ -2199,7 +2214,7 @@ impl App {
 
     fn watch(&mut self) {
         if let Some(folder) = self.daemon.take() {
-            crate::watch::start(folder, self.events.clone());
+            crate::watch::start(folder, self.events.clone(), luned::LocalWatch::Window);
         }
     }
 

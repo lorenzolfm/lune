@@ -63,6 +63,8 @@ mod statusbar;
 pub mod step;
 mod sweep;
 mod terminate;
+#[cfg(any(target_os = "macos", test))]
+mod tray;
 mod viewed;
 mod voice;
 mod watch;

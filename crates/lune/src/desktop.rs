@@ -557,6 +557,9 @@ mod freedesktop {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub const TERMINAL: &str = "com.mitchellh.ghostty";
+
 pub fn raise(title: Option<&str>) {
     if cfg!(target_os = "macos") || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
         return;
@@ -608,7 +611,7 @@ mod notifier {
     #[cfg(target_os = "macos")]
     use crate::peers::group;
 
-    const TERMINAL: &str = "com.mitchellh.ghostty";
+    use super::TERMINAL;
 
     pub fn posting(alert: &Alert, group: &str, clicked: Option<&str>) -> Vec<String> {
         let mut args = vec![

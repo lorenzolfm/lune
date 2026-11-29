@@ -16,31 +16,29 @@ const MAKING_WAY: Duration = Duration::from_millis(50);
 
 const _: () = assert!(MAKING_WAY.as_millis() < AGAIN.as_millis());
 
-pub fn start(folder: PathBuf, events: Sender<Event>) {
+pub fn start(folder: PathBuf, events: Sender<Event>, waiter: LocalWatch) {
     thread::spawn(move || {
-        luned::tasks::shared().block_on(watch(folder, events));
+        luned::tasks::shared().block_on(watch(folder, events, waiter));
     });
 }
 
-async fn watch(folder: PathBuf, events: Sender<Event>) {
+async fn watch(folder: PathBuf, events: Sender<Event>, waiter: LocalWatch) {
     loop {
         let reaching = Instant::now();
         let failure = match daemon::current(&folder).await {
-            Ok(Current { daemon, .. }) => {
-                match daemon.watching(luned::ANSWER, LocalWatch::Window) {
-                    Ok(mut watching) => loop {
-                        match watching.next().await {
-                            Ok(watched) => {
-                                if events.send(Event::Daemon(Ok(watched.host))).is_err() {
-                                    return;
-                                }
+            Ok(Current { daemon, .. }) => match daemon.watching(luned::ANSWER, waiter) {
+                Ok(mut watching) => loop {
+                    match watching.next().await {
+                        Ok(watched) => {
+                            if events.send(Event::Daemon(Ok(watched.host))).is_err() {
+                                return;
                             }
-                            Err(error) => break causes(&error),
                         }
-                    },
-                    Err(unsent) => unsent.to_string(),
-                }
-            }
+                        Err(error) => break causes(&error),
+                    }
+                },
+                Err(unsent) => unsent.to_string(),
+            },
             Err(why) => why,
         };
         if events.send(Event::Daemon(Err(failure))).is_err() {
