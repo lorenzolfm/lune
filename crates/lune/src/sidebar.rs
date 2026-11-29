@@ -5111,7 +5111,7 @@ impl SidebarState {
     fn light_needs_you(&mut self) {
         let mut stops_needing_you: Vec<usize> = (0..self.rows.len())
             .filter(|at| self.rows[*at].needs_you())
-            .map(|at| self.light_needs_you_stop(at))
+            .filter_map(|at| self.light_needs_you_stop(at))
             .collect();
         stops_needing_you.dedup();
         assert!(
@@ -5146,24 +5146,28 @@ impl SidebarState {
         }
     }
 
-    fn light_needs_you_stop(&self, at: usize) -> usize {
+    fn light_needs_you_stop(&self, at: usize) -> Option<usize> {
         assert!(self.rows[at].needs_you(), "the row needs you");
         let stop = match &self.rows[at] {
             Row::Worktree {
                 under: Under::Rows, ..
-            } => {
-                assert!(
-                    matches!(self.rows.get(at + 1), Some(Row::View { .. })),
-                    "a worktree that lists its views has its first view below it"
-                );
-                at + 1
-            }
+            } => match self.rows.get(at + 1) {
+                Some(Row::View { .. }) => at + 1,
+                below => {
+                    assert!(
+                        below.is_none() && self.rows.len() == ROWS_MAX,
+                        "a worktree that lists its views has its first view below it, \
+                         unless the row bound cut them"
+                    );
+                    return None;
+                }
+            },
             Row::Machine { .. } | Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } => {
                 at
             }
         };
         assert!(self.stops(stop), "a row that needs you leads to a stop");
-        stop
+        Some(stop)
     }
 
     fn toggle(&mut self, now: SystemTime) {
@@ -12284,29 +12288,18 @@ mod tests {
         assert_eq!(sidebar.notice.as_deref(), Some("nothing needs you"));
     }
 
-    #[test]
-    fn n_lights_the_first_view_of_a_worktree_whose_flow_needs_you() {
-        let mut sidebar = fresh();
-        let views = vec![
-            view(1, 0, "/w/a", "fish"),
-            view(2, 0, "/w/a", "fish"),
-            view(3, 1, "/w/b", "fish"),
-            view(4, 1, "/w/b", "fish"),
-        ];
-        let mut host = host(vec![own_session("s", 1, views)], Vec::new());
-        let Some(api::projects::Held::Kept(kept)) = host
-            .projects
-            .as_mut()
-            .and_then(|projects| projects.held.as_mut())
+    fn merge_waits_in(projects: Option<&mut api::Projects>, project: u64, tab: u32) {
+        let Some(api::projects::Held::Kept(kept)) =
+            projects.and_then(|projects| projects.held.as_mut())
         else {
             panic!("kept projects");
         };
         let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
             panic!("a clone");
         };
-        let flowing = tab_of(1, 1).get();
+        let flowing = tab_of(project, tab).get();
         let worktree = clone.worktrees.iter_mut().find(|it| it.id == flowing);
-        worktree.expect("the second worktree").flow = Some(api::FlowSummary {
+        worktree.expect("the flowing worktree").flow = Some(api::FlowSummary {
             worktree: flowing,
             flow_name: "pr".to_owned(),
             mode: api::FlowMode::Interactive.into(),
@@ -12318,10 +12311,77 @@ mod tests {
             badge_kind: api::FlowBadgeKind::ConfirmMerge.into(),
             ..api::FlowSummary::default()
         });
+    }
+
+    #[test]
+    fn n_lights_the_first_view_of_a_worktree_whose_flow_needs_you() {
+        let mut sidebar = fresh();
+        let views = vec![
+            view(1, 0, "/w/a", "fish"),
+            view(2, 0, "/w/a", "fish"),
+            view(3, 1, "/w/b", "fish"),
+            view(4, 1, "/w/b", "fish"),
+        ];
+        let mut host = host(vec![own_session("s", 1, views)], Vec::new());
+        merge_waits_in(host.projects.as_mut(), 1, 1);
         sidebar.hear(host);
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
         assert_eq!(press_n(&mut sidebar), Some(tab_view_of("s", 1, 1, 3)));
+    }
+
+    #[test]
+    fn n_passes_over_a_worktree_whose_views_the_row_bound_cut() {
+        let mut sidebar = fresh();
+        let tabs = |sizes: &[u32]| {
+            let mut views = Vec::new();
+            for (tab, size) in (0..).zip(sizes) {
+                let first = u32::try_from(views.len()).unwrap() + 1;
+                let cwd = format!("/w/{tab}");
+                views.extend((first..first + size).map(|id| view(id, tab, &cwd, "fish")));
+            }
+            views
+        };
+        let full = || tabs(&[64; 16]);
+        let mut host = host(vec![own_session("s", 1, full())], Vec::new());
+        let mut remotes: Vec<api::Remote> = (1..=6)
+            .map(|at| {
+                remote(
+                    &format!("r{at}"),
+                    up(vec![session("p", 20, full())], Vec::new()),
+                )
+            })
+            .collect();
+        let mut sizes = [64; 15];
+        sizes[13] = 49;
+        sizes[14] = 2;
+        let mut cut = up(vec![session("p", 20, tabs(&sizes))], Vec::new());
+        let Reached::Host(there) = &mut cut else {
+            panic!("a reached host");
+        };
+        merge_waits_in(there.projects.as_mut(), 20, 14);
+        remotes.push(remote("r7", cut));
+        host.remotes = remotes;
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let rows = &sidebar.rows;
+        assert_eq!(rows.len(), ROWS_MAX);
+        let flowing = rows.last().is_some_and(|row| {
+            matches!(
+                row,
+                Row::Worktree {
+                    under: Under::Rows,
+                    ..
+                }
+            ) && row.needs_you()
+        });
+        assert!(
+            flowing,
+            "the last row kept is the worktree whose flow needs you"
+        );
+        sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
+        assert_eq!(press_n(&mut sidebar), Some(own_view_of("s", 1, 1)));
+        assert_eq!(sidebar.notice.as_deref(), Some("nothing needs you"));
     }
 
     fn looked_for(mut host: Host, terminal: u64) -> Host {
