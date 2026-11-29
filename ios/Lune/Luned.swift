@@ -151,7 +151,7 @@ final class Luned {
     }
 
     func project(at seat: ProjectSeat) -> Project? {
-        projects(on: seat.machine).first { $0.id == seat.project }
+        projects(on: seat.machine).first { $0.tag.id == seat.project }
     }
 
     func worktree(_ id: UInt64, on machine: String) -> Worktree? {

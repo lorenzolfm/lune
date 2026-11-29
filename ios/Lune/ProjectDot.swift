@@ -13,14 +13,19 @@ struct ProjectDot: View {
 }
 
 struct ProjectLabel: View {
-    let name: String
-    let colour: Rgb
+    let project: ProjectTag
+    var worktree: String?
 
     var body: some View {
         Label {
-            Text(name)
+            Text(words)
         } icon: {
-            ProjectDot(colour: colour)
+            ProjectDot(colour: project.colour)
         }
+    }
+
+    private var words: String {
+        guard let worktree else { return project.name }
+        return "\(project.name) › \(worktree)"
     }
 }

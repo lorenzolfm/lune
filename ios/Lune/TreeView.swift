@@ -36,12 +36,14 @@ private struct MachineSection: View {
             }
             switch machine.held {
             case .kept(let projects):
-                ForEach(projects, id: \.id) { project in
-                    NavigationLink(value: ProjectSeat(machine: machine.name, project: project.id)) {
+                ForEach(projects, id: \.tag.id) { project in
+                    NavigationLink(
+                        value: ProjectSeat(machine: machine.name, project: project.tag.id)
+                    ) {
                         HStack {
                             Label {
                                 VStack(alignment: .leading) {
-                                    Text(project.name)
+                                    Text(project.tag.name)
                                     Text(project.missing ? "missing" : project.dir)
                                         .font(.caption)
                                         .foregroundStyle(Palette.mute)
@@ -49,7 +51,7 @@ private struct MachineSection: View {
                                         .truncationMode(.head)
                                 }
                             } icon: {
-                                ProjectDot(colour: project.colour)
+                                ProjectDot(colour: project.tag.colour)
                             }
                             Spacer()
                             if let badge = badgeOf(tally: project.tally, folded: true) {

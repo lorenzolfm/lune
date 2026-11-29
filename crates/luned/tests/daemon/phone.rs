@@ -246,7 +246,7 @@ fn ends(phone: &Phone, view: &TerminalView, what: &str) -> Framed {
 fn names(model: &Model) -> Vec<&str> {
     projects_here(model)
         .iter()
-        .map(|it| it.name.as_str())
+        .map(|it| it.tag.name.as_str())
         .collect()
 }
 
@@ -319,7 +319,7 @@ fn the_phone_renames_and_reorders_a_clone_s_worktrees_and_closes_a_view_and_a_wo
         started_view(model, main).is_some() && started_view(model, two).is_some()
     });
     let order = |model: &Model| -> Vec<u64> {
-        let project = projects_here(model).iter().find(|it| it.id == made);
+        let project = projects_here(model).iter().find(|it| it.tag.id == made);
         project.map_or_default(|it| it.holds.worktrees().iter().map(|it| it.id).collect())
     };
     assert_eq!(order(&model), [main, two]);
@@ -652,7 +652,7 @@ fn the_phone_plans_a_prune_and_deletes_what_it_agreed_to_once_the_plan_stands() 
 
 fn kept(held: &Held) -> Vec<&str> {
     match held {
-        Held::Kept { projects } => projects.iter().map(|it| it.name.as_str()).collect(),
+        Held::Kept { projects } => projects.iter().map(|it| it.tag.name.as_str()).collect(),
         Held::Unkept { .. } | Held::Untold => Vec::new(),
     }
 }
@@ -1028,7 +1028,7 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
     let model = phone.sees("the view runs", |model| {
         started_view(model, worktree).is_some()
     });
-    let project = projects_here(&model)[0].id;
+    let project = projects_here(&model)[0].tag.id;
     let Some(View {
         found: Found::Key { key },
         ..

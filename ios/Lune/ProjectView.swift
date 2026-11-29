@@ -75,7 +75,7 @@ struct ProjectView: View {
                 Text("luned no longer shows this project").foregroundStyle(Palette.mute)
             }
         }
-        .navigationTitle(project?.name ?? "Project")
+        .navigationTitle(project?.tag.name ?? "Project")
         .toolbar {
             if project != nil {
                 Menu("Start", systemImage: "plus") {

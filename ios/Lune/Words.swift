@@ -6,12 +6,6 @@ extension Agent {
     }
 }
 
-extension Placed {
-    var words: String {
-        "\(projectName) › \(worktreeName)"
-    }
-}
-
 extension Reached {
     var isReached: Bool {
         if case .reached = self { true } else { false }

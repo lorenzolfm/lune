@@ -177,9 +177,7 @@ impl Machine {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct FlowAlert {
     pub machine: String,
-    pub project: u64,
-    pub project_name: String,
-    pub project_colour: Rgb,
+    pub project: ProjectTag,
     pub worktree: u64,
     pub worktree_name: String,
     pub flow: Flow,
@@ -205,9 +203,7 @@ pub enum Held {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Project {
-    pub id: u64,
-    pub name: String,
-    pub colour: Rgb,
+    pub tag: ProjectTag,
     pub dir: String,
     pub missing: bool,
     pub holds: Holds,
@@ -390,10 +386,15 @@ pub struct Agent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct ProjectTag {
+    pub id: u64,
+    pub name: String,
+    pub colour: Rgb,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct Placed {
-    pub project: u64,
-    pub project_name: String,
-    pub project_colour: Rgb,
+    pub project: ProjectTag,
     pub worktree: u64,
     pub worktree_name: String,
 }
@@ -604,9 +605,7 @@ fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
             };
             flows.push(FlowAlert {
                 machine: machine.name.clone(),
-                project: project.id,
-                project_name: project.name.clone(),
-                project_colour: project.colour,
+                project: project.tag.clone(),
                 worktree: worktree.id,
                 worktree_name: worktree.name.clone(),
                 flow: flow.clone(),
@@ -687,9 +686,11 @@ fn project_of(
         None => Holds::Untold,
     };
     Project {
-        id: project.id,
-        name: project.name.clone(),
-        colour: project_colour::of(project.id).into(),
+        tag: ProjectTag {
+            id: project.id,
+            name: project.name.clone(),
+            colour: project_colour::of(project.id).into(),
+        },
         dir: project.dir.clone(),
         missing: project.missing,
         holds,
@@ -854,9 +855,7 @@ fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, stamp: Stamp, seat
             })
             .find(|(_, worktree)| worktree.views.iter().any(|it| it.key() == Some(terminal)))
             .map(|(project, worktree)| Placed {
-                project: project.id,
-                project_name: project.name.clone(),
-                project_colour: project.colour,
+                project: project.tag.clone(),
                 worktree: worktree.id,
                 worktree_name: worktree.name.clone(),
             }),
@@ -1332,7 +1331,7 @@ mod tests {
         let Held::Kept { projects } = here(&model) else {
             panic!("the projects are kept: {:?}", here(&model));
         };
-        let worn: Vec<Rgb> = projects.iter().map(|it| it.colour).collect();
+        let worn: Vec<Rgb> = projects.iter().map(|it| it.tag.colour).collect();
         let yellow = Rgb {
             red: 0xf7,
             green: 0xd8,
@@ -1356,19 +1355,19 @@ mod tests {
         };
         let model = told("nixos", &host);
         let agent = &model.inbox[0];
+        let Held::Kept { projects } = here(&model) else {
+            panic!("the projects are kept: {:?}", here(&model));
+        };
+        assert_eq!(projects[0].tag.id, 1);
+        assert_eq!(projects[0].tag.name, "lune");
         let placed = Placed {
-            project: 1,
-            project_name: "lune".to_owned(),
-            project_colour: project_colour::of(1).into(),
+            project: projects[0].tag.clone(),
             worktree: 6,
             worktree_name: "feat".to_owned(),
         };
         assert_eq!(agent.placed, Some(placed));
         assert_eq!(agent.terminal.as_ref().map(|it| it.id.get()), Some(8));
         assert_eq!(agent.terminal.as_ref().map(|it| it.to_api()), Some(key(8)));
-        let Held::Kept { projects } = here(&model) else {
-            panic!("the projects are kept: {:?}", here(&model));
-        };
         let Holds::Clone { worktrees, .. } = &projects[0].holds else {
             panic!("the project is a clone: {:?}", projects[0].holds);
         };

@@ -20,7 +20,7 @@ struct AgentView: View {
                     Label(agent.machine, systemImage: "desktopcomputer")
                         .foregroundStyle(Palette.mute)
                     if let placed = agent.placed {
-                        ProjectLabel(name: placed.words, colour: placed.projectColour)
+                        ProjectLabel(project: placed.project, worktree: placed.worktreeName)
                             .foregroundStyle(Palette.mute)
                     }
                     HStack {

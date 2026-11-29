@@ -125,7 +125,7 @@ private struct FlowRow: View {
     let alert: FlowAlert
 
     var body: some View {
-        NavigationLink(value: ProjectSeat(machine: alert.machine, project: alert.project)) {
+        NavigationLink(value: ProjectSeat(machine: alert.machine, project: alert.project.id)) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(alert.worktreeName).font(.headline).lineLimit(1)
@@ -135,7 +135,7 @@ private struct FlowRow: View {
                         .foregroundStyle(Palette.flow(alert.flow.badgeKind))
                 }
                 OnMachine(machine: alert.machine) {
-                    ProjectLabel(name: alert.projectName, colour: alert.projectColour)
+                    ProjectLabel(project: alert.project)
                         .font(.subheadline)
                         .foregroundStyle(Palette.mute)
                         .lineLimit(1)
@@ -180,7 +180,7 @@ private struct AgentRow: View {
             }
             OnMachine(machine: agent.machine) {
                 if let placed = agent.placed {
-                    ProjectLabel(name: placed.words, colour: placed.projectColour)
+                    ProjectLabel(project: placed.project, worktree: placed.worktreeName)
                         .font(.subheadline)
                         .foregroundStyle(Palette.mute)
                         .lineLimit(1)
