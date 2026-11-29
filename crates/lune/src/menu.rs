@@ -1696,6 +1696,7 @@ impl Context {
             Action::Quit => Offer::Quit,
             Action::Search
             | Action::Unread
+            | Action::NeedsYou
             | Action::Reorder
             | Action::PastedWorktree
             | Action::PastedReview
@@ -5104,6 +5105,7 @@ mod tests {
         assert_eq!(Top::of('m'), Some(Top::Menu));
         assert_eq!(Top::of('/'), Some(Top::Command(Command::Search)));
         assert_eq!(Top::of('u'), Some(Top::Command(Command::Unread)));
+        assert_eq!(Top::of('n'), Some(Top::Command(Command::NeedsYou)));
         assert_eq!(Top::of('v'), Some(Top::Command(Command::Reorder)));
         assert_eq!(Top::of('?'), Some(Top::AllKeys));
         assert_eq!(Top::of('q'), Some(Top::Command(Command::Quit)));
@@ -5112,7 +5114,6 @@ mod tests {
         assert_eq!(Top::of('V'), None);
         assert_eq!(Top::of('a'), None);
         assert_eq!(Top::of('c'), None);
-        assert_eq!(Top::of('n'), None);
         assert_eq!(Top::of('r'), None);
         assert_eq!(Top::of('d'), None);
         assert_eq!(Top::of('b'), None);
