@@ -55,6 +55,8 @@ struct TerminalPage: View {
                         type: { type($0, into: view) })
                 }
             }
+            .onAppear { luned.saw(place.terminal) }
+            .onDisappear { luned.saw(place.terminal) }
             .task(id: Viewing(opens: opens, active: phase == .active)) {
                 await show()
             }

@@ -13,6 +13,7 @@ use lune_protocol::made::Made;
 
 use crate::api::project::clone;
 use crate::api::{self, project, projects, remote, terminal, worktree};
+use crate::marks::{self, Mark, Spot, Stamp, Tally};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct At {
@@ -54,9 +55,22 @@ impl TerminalKey {
     pub fn machine(&self) -> String {
         self.machine.clone()
     }
+
+    #[must_use]
+    pub fn visit_key(&self) -> String {
+        format!("{}-{}", self.id, self.made.nanos())
+    }
 }
 
 impl TerminalKey {
+    pub(crate) fn machine_name(&self) -> &str {
+        &self.machine
+    }
+
+    pub(crate) fn spot(&self) -> Spot {
+        (self.id, self.made)
+    }
+
     fn of(machine: &str, said: &api::TerminalKey) -> Result<Arc<TerminalKey>, String> {
         assert!(!machine.is_empty(), "a machine has a name");
         let id = NonZeroU32::new(said.id).ok_or("0 is no terminal's id")?;
@@ -129,6 +143,7 @@ pub struct Machine {
     pub at: At,
     pub reached: Reached,
     pub held: Held,
+    pub tally: Tally,
 }
 
 impl Machine {
@@ -192,6 +207,7 @@ pub struct Project {
     pub dir: String,
     pub missing: bool,
     pub holds: Holds,
+    pub tally: Tally,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -223,7 +239,7 @@ impl Holds {
         }
     }
 
-    fn worktrees_mut(&mut self) -> &mut [Worktree] {
+    pub(crate) fn worktrees_mut(&mut self) -> &mut [Worktree] {
         match self {
             Holds::Folder { worktree } => std::slice::from_mut(worktree),
             Holds::Clone { worktrees, .. } => worktrees,
@@ -243,6 +259,7 @@ pub struct Worktree {
     pub views: Vec<View>,
     pub flow: Option<Flow>,
     pub browsers: Option<Vec<u64>>,
+    pub tally: Tally,
 }
 
 #[uniffi::remote(Enum)]
@@ -323,6 +340,7 @@ pub struct View {
     pub topic: Option<String>,
     pub command: Option<String>,
     pub folder: String,
+    pub stamp: Option<Stamp>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -346,7 +364,7 @@ impl Agent {
 }
 
 impl View {
-    fn key(&self) -> Option<&Arc<TerminalKey>> {
+    pub(crate) fn key(&self) -> Option<&Arc<TerminalKey>> {
         match &self.found {
             Found::Key { key } => Some(key),
             Found::Lost | Found::Looking | Found::Unread { .. } | Found::Untold => None,
@@ -362,7 +380,9 @@ pub struct Agent {
     pub name: String,
     pub placed: Option<Placed>,
     pub status: Status,
+    pub mark: Mark,
     pub since: Option<SystemTime>,
+    pub seated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
@@ -468,19 +488,72 @@ impl Telling {
     }
 }
 
+#[derive(Default)]
+struct Noting {
+    agents: Vec<Stamp>,
+    seated: Vec<bool>,
+    at: HashMap<Spot, Stamp>,
+}
+
+impl Noting {
+    fn of(seat: &Seat<'_>) -> Noting {
+        let agents: Vec<Stamp> = seat.agents.iter().map(marks::of_agent).collect();
+        let mut seats: HashMap<Spot, usize> = HashMap::with_capacity(seat.agents.len());
+        for (index, agent) in seat.agents.iter().enumerate() {
+            let key = agent
+                .terminal
+                .as_ref()
+                .map(|key| TerminalKey::of(seat.name, key));
+            let Some(Ok(key)) = key else {
+                continue;
+            };
+            seats
+                .entry(key.spot())
+                .and_modify(|seated| {
+                    if agent.seat_rank() < seat.agents[*seated].seat_rank() {
+                        *seated = index;
+                    }
+                })
+                .or_insert(index);
+        }
+        let mut seated = vec![false; seat.agents.len()];
+        let mut at = HashMap::with_capacity(seats.len());
+        for (spot, index) in seats {
+            assert!(!seated[index], "an agent sits in one terminal");
+            seated[index] = true;
+            at.insert(spot, agents[index].clone());
+        }
+        assert_eq!(agents.len(), seat.agents.len());
+        assert_eq!(seated.iter().filter(|it| **it).count(), at.len());
+        Noting { agents, seated, at }
+    }
+
+    fn stamp(&self, key: &TerminalKey, shell: Option<&api::Shell>) -> Option<Stamp> {
+        match self.at.get(&key.spot()) {
+            Some(stamp) => Some(stamp.clone()),
+            None => marks::of_shell(shell),
+        }
+    }
+}
+
 fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
-    let held = held_of(seat);
+    let noting = Noting::of(seat);
+    let held = held_of(seat, &noting);
+    let noted = noting.agents.into_iter().zip(noting.seated);
     let agents: Vec<Agent> = seat
         .agents
         .iter()
-        .map(|agent| agent_of(seat, &held, agent))
+        .zip(noted)
+        .map(|(agent, (stamp, seated))| agent_of(seat, &held, agent, stamp, seated))
         .collect();
-    let machine = Machine {
+    let mut machine = Machine {
         name: seat.name.to_owned(),
         at: seat.at.clone(),
         reached,
         held,
+        tally: Tally::default(),
     };
+    marks::tallied(&mut machine);
     let flows = flows_of(&machine, &agents);
     assert_eq!(agents.len(), seat.agents.len());
     Seated {
@@ -538,7 +611,7 @@ fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
     flows
 }
 
-fn held_of(seat: &Seat<'_>) -> Held {
+fn held_of(seat: &Seat<'_>, noting: &Noting) -> Held {
     let kept = match seat.projects.and_then(|projects| projects.held.as_ref()) {
         Some(projects::Held::Kept(kept)) => kept,
         Some(projects::Held::Unkept(why)) => return Held::Unkept { why: why.clone() },
@@ -571,7 +644,7 @@ fn held_of(seat: &Seat<'_>) -> Held {
     let projects = kept
         .projects
         .iter()
-        .map(|it| project_of(seat.name, it, &branches, &conflicts))
+        .map(|it| project_of(seat.name, it, &branches, &conflicts, noting))
         .collect();
     Held::Kept { projects }
 }
@@ -581,16 +654,17 @@ fn project_of(
     project: &api::Project,
     branches: &HashMap<&str, &str>,
     conflicts: &HashSet<&str>,
+    noting: &Noting,
 ) -> Project {
     let holds = match &project.holds {
         Some(project::Holds::Folder(worktree)) => Holds::Folder {
-            worktree: worktree_of(machine, worktree, branches, conflicts),
+            worktree: worktree_of(machine, worktree, branches, conflicts, noting),
         },
         Some(project::Holds::Clone(clone)) => {
             let worktrees = clone
                 .worktrees
                 .iter()
-                .map(|it| worktree_of(machine, it, branches, conflicts))
+                .map(|it| worktree_of(machine, it, branches, conflicts, noting))
                 .collect();
             let unopened = match &clone.listing {
                 Some(clone::Listing::Unopened(unopened)) => Unopened::Listed {
@@ -612,6 +686,7 @@ fn project_of(
         dir: project.dir.clone(),
         missing: project.missing,
         holds,
+        tally: Tally::default(),
     }
 }
 
@@ -620,6 +695,7 @@ fn worktree_of(
     worktree: &api::Worktree,
     branches: &HashMap<&str, &str>,
     conflicts: &HashSet<&str>,
+    noting: &Noting,
 ) -> Worktree {
     let conflicting = conflicts.contains(worktree.folder.as_str());
     let seen = match worktree.seen {
@@ -657,10 +733,11 @@ fn worktree_of(
         views: worktree
             .terminals
             .iter()
-            .map(|it| view_of(machine, it))
+            .map(|it| view_of(machine, it, noting))
             .collect(),
         flow: worktree.flow.as_ref().and_then(flow_of),
         browsers,
+        tally: Tally::default(),
     }
 }
 
@@ -695,7 +772,7 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
     })
 }
 
-fn view_of(machine: &str, view: &api::Terminal) -> View {
+fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
     let key_of = |key: Option<&api::TerminalKey>| match key {
         Some(key) => match TerminalKey::of(machine, key) {
             Ok(key) => Found::Key { key },
@@ -705,7 +782,7 @@ fn view_of(machine: &str, view: &api::Terminal) -> View {
             why: "no terminal key".to_owned(),
         },
     };
-    let (found, topic, command) = match &view.state {
+    let (found, topic, command, shell) = match &view.state {
         Some(terminal::State::Running(running)) => (
             key_of(running.key.as_ref()),
             running
@@ -713,6 +790,7 @@ fn view_of(machine: &str, view: &api::Terminal) -> View {
                 .as_ref()
                 .and_then(|titled| titled.topic.clone()),
             running.command.clone(),
+            running.shell.as_ref(),
         ),
         Some(terminal::State::Ended(ended)) => (
             key_of(ended.key.as_ref()),
@@ -721,10 +799,11 @@ fn view_of(machine: &str, view: &api::Terminal) -> View {
                 .as_ref()
                 .and_then(|titled| titled.topic.clone()),
             None,
+            None,
         ),
-        Some(terminal::State::Unlisted(key)) => (key_of(Some(key)), None, None),
-        Some(terminal::State::StateLost(())) => (Found::Lost, None, None),
-        Some(terminal::State::StateLooking(())) => (Found::Looking, None, None),
+        Some(terminal::State::Unlisted(key)) => (key_of(Some(key)), None, None, None),
+        Some(terminal::State::StateLost(())) => (Found::Lost, None, None, None),
+        Some(terminal::State::StateLooking(())) => (Found::Looking, None, None, None),
         None => {
             let found = match &view.found {
                 Some(terminal::Found::Key(key)) => key_of(Some(key)),
@@ -733,8 +812,12 @@ fn view_of(machine: &str, view: &api::Terminal) -> View {
                 None => Found::Untold,
             };
             let topic = view.titled.as_ref().and_then(|titled| titled.topic.clone());
-            (found, topic, view.command.clone())
+            (found, topic, view.command.clone(), view.shell.as_ref())
         }
+    };
+    let stamp = match &found {
+        Found::Key { key } => noting.stamp(key, shell),
+        Found::Lost | Found::Looking | Found::Unread { .. } | Found::Untold => None,
     };
     View {
         id: view.id,
@@ -743,10 +826,11 @@ fn view_of(machine: &str, view: &api::Terminal) -> View {
         topic,
         command,
         folder: view.folder.clone(),
+        stamp,
     }
 }
 
-fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent) -> Agent {
+fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, stamp: Stamp, seated: bool) -> Agent {
     let terminal = agent
         .terminal
         .as_ref()
@@ -776,9 +860,9 @@ fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent) -> Agent {
         name: name_of(agent),
         placed,
         status: status_of(agent),
-        since: agent
-            .status_since
-            .and_then(|since| SystemTime::try_from(since).ok()),
+        mark: stamp.mark,
+        since: stamp.since,
+        seated,
     }
 }
 
@@ -836,18 +920,33 @@ fn why_of(reason: BlockedReason) -> Why {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use lune_protocol::shell::{Doing, Ending, Front};
     use prost_types::Timestamp;
 
     use super::*;
     use crate::gather::{Watched, gathered};
+    use crate::marks::{Visit, Visits};
 
     fn told(luned: &str, host: &api::Host) -> Model {
-        gathered(&[Watched {
-            luned: luned.to_owned(),
-            reached: Reached::Reached,
-            known: None,
-            telling: Some(Arc::new(Telling::of(luned, host))),
-        }])
+        visited(luned, host, &[])
+    }
+
+    fn visited(luned: &str, host: &api::Host, visits: &[Visit]) -> Model {
+        gathered(
+            &[Watched {
+                luned: luned.to_owned(),
+                reached: Reached::Reached,
+                known: None,
+                telling: Some(Arc::new(Telling::of(luned, host))),
+            }],
+            &Visits::kept(visits.to_vec()),
+        )
+    }
+
+    fn view(machine: &str, terminal: &api::Terminal) -> View {
+        view_of(machine, terminal, &Noting::default())
     }
 
     fn key(id: u32) -> api::TerminalKey {
@@ -1117,14 +1216,20 @@ mod tests {
             why: "luned is out of reach".to_owned(),
             since: None,
         };
-        let direct = gathered(&[
-            watched("nixos", Reached::Reached, &own),
-            watched("mac", Reached::Reached, &bridge),
-        ]);
-        let through = gathered(&[
-            watched("nixos", lost, &own),
-            watched("mac", Reached::Reached, &bridge),
-        ]);
+        let direct = gathered(
+            &[
+                watched("nixos", Reached::Reached, &own),
+                watched("mac", Reached::Reached, &bridge),
+            ],
+            &Visits::default(),
+        );
+        let through = gathered(
+            &[
+                watched("nixos", lost, &own),
+                watched("mac", Reached::Reached, &bridge),
+            ],
+            &Visits::default(),
+        );
         assert_eq!(direct.machines[0].at, At::luned("nixos"));
         assert_eq!(through.machines[0].at, At::bridged("mac", "lorenzo@nixos"));
         assert_eq!(through.machines[0].reached, Reached::Reached);
@@ -1390,7 +1495,7 @@ mod tests {
     #[test]
     fn a_view_says_whether_its_terminal_is_found_lost_looked_for_or_unread() {
         let found = |found| {
-            view_of(
+            view(
                 "far",
                 &api::Terminal {
                     found,
@@ -1422,7 +1527,7 @@ mod tests {
             );
         }
 
-        let running = view_of(
+        let running = view(
             "far",
             &api::Terminal {
                 state: Some(terminal::State::Running(terminal::Running {
@@ -1440,7 +1545,7 @@ mod tests {
         assert_eq!(running.command.as_deref(), Some("claude"));
         assert_eq!(running.topic.as_deref(), Some("Fixing"));
 
-        let ended = view_of(
+        let ended = view(
             "far",
             &api::Terminal {
                 command: Some("stale".to_owned()),
@@ -1457,7 +1562,7 @@ mod tests {
         assert_eq!(ended.command, None);
         assert_eq!(ended.topic.as_deref(), Some("Done"));
 
-        let unlisted = view_of(
+        let unlisted = view(
             "far",
             &api::Terminal {
                 state: Some(terminal::State::Unlisted(key(3))),
@@ -1468,7 +1573,7 @@ mod tests {
         assert_eq!(unlisted.command, None);
         assert_eq!(unlisted.topic, None);
 
-        let lost = view_of(
+        let lost = view(
             "far",
             &api::Terminal {
                 state: Some(terminal::State::StateLost(())),
@@ -1476,7 +1581,7 @@ mod tests {
             },
         );
         assert_eq!(lost.found, Found::Lost);
-        let looking = view_of(
+        let looking = view(
             "far",
             &api::Terminal {
                 state: Some(terminal::State::StateLooking(())),
@@ -1728,5 +1833,332 @@ mod tests {
         assert_eq!(worktrees[0].browsers, None);
         assert_eq!(worktrees[1].browsers, Some(Vec::new()));
         assert_eq!(worktrees[2].browsers, Some(vec![20, 21]));
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn on(terminal: u32, shell: Option<&Doing>) -> api::Terminal {
+        let running = terminal::Running {
+            key: Some(key(terminal)),
+            command: None,
+            titled: None,
+            shell: shell.map(Doing::to_api),
+        };
+        api::Terminal {
+            id: u64::from(terminal) + 100,
+            folder: "/w/lune/fix".to_owned(),
+            state: Some(terminal::State::Running(running)),
+            ..api::Terminal::default()
+        }
+    }
+
+    fn worktree_on(views: Vec<api::Terminal>) -> api::Host {
+        let worktree = api::Worktree {
+            id: 5,
+            name: "fix".to_owned(),
+            folder: "/w/lune/fix".to_owned(),
+            terminals: views,
+            ..api::Worktree::default()
+        };
+        api::Host {
+            projects: Some(kept(vec![clone_of(vec![worktree])])),
+            ..api::Host::default()
+        }
+    }
+
+    fn first_project(model: &Model) -> &Project {
+        let Held::Kept { projects } = here(model) else {
+            panic!("the projects are kept");
+        };
+        &projects[0]
+    }
+
+    fn marks(model: &Model) -> Vec<Option<Mark>> {
+        let worktree = &first_project(model).holds.worktrees()[0];
+        let stamps = worktree.views.iter().map(|view| view.stamp.as_ref());
+        stamps
+            .map(|stamp| stamp.map(|it| it.mark.clone()))
+            .collect()
+    }
+
+    fn inbox(model: &Model) -> Vec<(&str, &Mark)> {
+        let marks = model.inbox.iter();
+        marks
+            .map(|agent| (agent.name.as_str(), &agent.mark))
+            .collect()
+    }
+
+    fn visit(machine: &str, terminal: u32, secs: u64) -> Visit {
+        Visit {
+            machine: machine.to_owned(),
+            terminal: TerminalKey::of(machine, &key(terminal))
+                .unwrap()
+                .visit_key(),
+            at: at(secs),
+        }
+    }
+
+    #[test]
+    fn a_view_shows_its_agent_s_mark_and_each_row_above_counts_what_waits_works_and_is_new() {
+        let host = api::Host {
+            agents: vec![
+                agent(1, api::Status::Waiting, 10, Some(1)),
+                agent(2, api::Status::Busy, 15, Some(2)),
+                agent(3, api::Status::Idle, 20, Some(3)),
+                agent(4, api::Status::Error, 30, Some(4)),
+                agent(5, api::Status::Stopped, 40, Some(5)),
+            ],
+            ..worktree_on((1..=6).map(|terminal| on(terminal, None)).collect())
+        };
+        let model = told("nixos", &host);
+        assert_eq!(
+            marks(&model),
+            [
+                Some(Mark::Waiting),
+                Some(Mark::Busy),
+                Some(Mark::Finished),
+                Some(Mark::Failed),
+                Some(Mark::Idle),
+                None
+            ]
+        );
+        let stamp = &first_project(&model).holds.worktrees()[0].views[0].stamp;
+        assert_eq!(stamp.as_ref().and_then(|it| it.since), Some(at(10)));
+        let tally = Tally {
+            waiting: 1,
+            dots: 2,
+            busy: 1,
+        };
+        assert_eq!(first_project(&model).holds.worktrees()[0].tally, tally);
+        assert_eq!(first_project(&model).tally, tally);
+        assert_eq!(model.machines[0].tally, tally);
+        assert_eq!(
+            inbox(&model),
+            [
+                ("agent-5", &Mark::Idle),
+                ("agent-4", &Mark::Failed),
+                ("agent-3", &Mark::Finished),
+                ("agent-2", &Mark::Busy),
+                ("agent-1", &Mark::Waiting)
+            ]
+        );
+    }
+
+    #[test]
+    fn what_an_agent_finished_is_new_until_the_phone_visits_its_terminal_after_it_ended() {
+        let host = api::Host {
+            agents: vec![
+                agent(3, api::Status::Idle, 20, Some(3)),
+                agent(4, api::Status::Error, 30, Some(4)),
+            ],
+            ..worktree_on(vec![on(3, None), on(4, None)])
+        };
+        let new = [Some(Mark::Finished), Some(Mark::Failed)];
+        let read = [Some(Mark::Idle), Some(Mark::Error)];
+        let cases: [(&[Visit], _); 5] = [
+            (&[], new.clone()),
+            (&[visit("nixos", 3, 19), visit("nixos", 4, 29)], new.clone()),
+            (&[visit("mac", 3, 50), visit("mac", 4, 50)], new.clone()),
+            (&[visit("nixos", 3, 20), visit("nixos", 4, 30)], read),
+            (
+                &[visit("nixos", 3, 10), visit("nixos", 3, 60)],
+                [Some(Mark::Idle), Some(Mark::Failed)],
+            ),
+        ];
+        for (visits, shown) in cases {
+            let model = visited("nixos", &host, visits);
+            assert_eq!(marks(&model), shown, "{visits:?}");
+            let inboxed: Vec<Option<Mark>> = model
+                .inbox
+                .iter()
+                .rev()
+                .map(|it| Some(it.mark.clone()))
+                .collect();
+            assert_eq!(inboxed, shown, "the inbox reads as the tree: {visits:?}");
+            let dots = shown.iter().flatten().filter(|it| it.is_news()).count();
+            assert_eq!(
+                first_project(&model).tally.dots,
+                u32::try_from(dots).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_shell_shows_a_command_that_runs_or_ran_long_and_drops_what_ran_once_visited() {
+        let going = |front| Doing::Going {
+            command: None,
+            since: at(10),
+            front,
+        };
+        let ended = |ending, took| Doing::Ended {
+            command: None,
+            at: at(20),
+            ending,
+            took: Duration::from_millis(took),
+        };
+        let shells = [
+            Some(going(Front::Working)),
+            Some(going(Front::Asking)),
+            Some(going(Front::Interactive)),
+            Some(ended(Some(Ending::Exited(0)), 1000)),
+            Some(ended(Some(Ending::Exited(1)), 5000)),
+            Some(ended(Some(Ending::Resumed), 5000)),
+            Some(ended(Some(Ending::Exited(1)), 999)),
+            Some(Doing::Ready),
+            None,
+        ];
+        let views = (1..)
+            .zip(shells)
+            .map(|(terminal, shell)| on(terminal, shell.as_ref()));
+        let host = worktree_on(views.collect());
+        let model = told("nixos", &host);
+        assert_eq!(
+            marks(&model),
+            [
+                Some(Mark::Busy),
+                Some(Mark::Waiting),
+                None,
+                Some(Mark::Passed),
+                Some(Mark::Broke),
+                Some(Mark::Ran),
+                None,
+                None,
+                None
+            ]
+        );
+        let tally = Tally {
+            waiting: 1,
+            dots: 3,
+            busy: 1,
+        };
+        assert_eq!(first_project(&model).tally, tally);
+
+        let visits = [visit("nixos", 4, 20), visit("nixos", 5, 19)];
+        let model = visited("nixos", &host, &visits);
+        let shown = marks(&model);
+        assert_eq!(shown[3..6], [None, Some(Mark::Broke), Some(Mark::Ran)]);
+        assert_eq!(first_project(&model).tally.dots, 2);
+    }
+
+    #[test]
+    fn agents_sharing_a_terminal_each_read_the_news_they_made_themselves() {
+        let host = api::Host {
+            agents: vec![
+                agent(1, api::Status::Idle, 20, Some(3)),
+                agent(2, api::Status::Error, 50, Some(3)),
+            ],
+            ..worktree_on(vec![on(3, None)])
+        };
+        let cases = [
+            (30, [("agent-2", &Mark::Failed), ("agent-1", &Mark::Idle)]),
+            (60, [("agent-2", &Mark::Error), ("agent-1", &Mark::Idle)]),
+            (
+                10,
+                [("agent-2", &Mark::Failed), ("agent-1", &Mark::Finished)],
+            ),
+        ];
+        for (secs, shown) in cases {
+            let model = visited("nixos", &host, &[visit("nixos", 3, secs)]);
+            assert_eq!(inbox(&model), shown, "visited at {secs}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_shows_its_agent_at_a_prompt_else_the_first_started_as_the_sidebar_does() {
+        let sharing = |pid, status, prompt: bool, started| api::Agent {
+            entrypoint: prompt.then(|| "cli".to_owned()),
+            started_at: Some(Timestamp {
+                seconds: started,
+                nanos: 0,
+            }),
+            ..agent(pid, status, 40, Some(3))
+        };
+        let cases = [
+            (
+                [
+                    sharing(1, api::Status::Busy, false, 10),
+                    sharing(2, api::Status::Waiting, true, 20),
+                ],
+                Mark::Waiting,
+                "agent-2",
+            ),
+            (
+                [
+                    sharing(1, api::Status::Waiting, false, 30),
+                    sharing(2, api::Status::Busy, false, 20),
+                ],
+                Mark::Busy,
+                "agent-2",
+            ),
+        ];
+        for (agents, mark, shown) in cases {
+            let host = api::Host {
+                agents: agents.to_vec(),
+                ..worktree_on(vec![on(3, None)])
+            };
+            let model = told("nixos", &host);
+            assert_eq!(marks(&model), [Some(mark.clone())]);
+            let seated: Vec<(&str, bool)> = model
+                .inbox
+                .iter()
+                .map(|it| (it.name.as_str(), it.seated))
+                .collect();
+            assert_eq!(seated.iter().filter(|it| it.1).count(), 1);
+            assert!(seated.contains(&(shown, true)), "{seated:?} shows {mark:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_with_no_terminal_to_visit_reads_its_news_as_seen() {
+        let host = api::Host {
+            agents: vec![
+                agent(1, api::Status::Idle, 20, None),
+                agent(2, api::Status::Error, 30, None),
+            ],
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        assert_eq!(
+            inbox(&model),
+            [("agent-2", &Mark::Error), ("agent-1", &Mark::Idle)]
+        );
+        assert!(model.inbox.iter().all(|it| !it.seated));
+    }
+
+    #[test]
+    fn a_shell_whose_report_does_not_read_shows_it_says_nothing_of_itself() {
+        let mut unread = on(1, None);
+        let Some(terminal::State::Running(running)) = &mut unread.state else {
+            panic!("the view runs");
+        };
+        running.shell = Some(api::Shell::default());
+        let model = told("nixos", &worktree_on(vec![unread, on(2, None)]));
+        assert_eq!(marks(&model), [Some(Mark::Unreported), None]);
+        assert_eq!(first_project(&model).tally, Tally::default());
+    }
+
+    #[test]
+    fn a_terminal_visited_under_the_name_the_phone_shows_reads_wherever_its_luned_is_reached() {
+        let far = remote::Host {
+            agents: vec![agent(3, api::Status::Idle, 20, Some(3))],
+            projects: Some(kept(vec![clone_of(vec![worktree_with(5, "fix", 3)])])),
+            ..remote::Host::default()
+        };
+        let host = api::Host {
+            remotes: vec![api::Remote {
+                destination: "mac".to_owned(),
+                reached: Some(remote::Reached::Host(far)),
+            }],
+            ..api::Host::default()
+        };
+        let unread = visited("nixos", &host, &[]);
+        assert_eq!(inbox(&unread), [("agent-3", &Mark::Finished)]);
+        assert_eq!(unread.machines[1].tally.dots, 1);
+        let model = visited("nixos", &host, &[visit("mac", 3, 20)]);
+        assert_eq!(model.machines[1].name, "mac");
+        assert_eq!(inbox(&model), [("agent-3", &Mark::Idle)]);
+        assert_eq!(model.machines[1].tally, Tally::default());
     }
 }

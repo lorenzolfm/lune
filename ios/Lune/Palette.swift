@@ -8,6 +8,8 @@ enum Palette {
     static let surface = Color(moon.surface)
     static let lifted = Color(moon.lifted)
     static let red = Color(moon.red)
+    static let green = Color(moon.green)
+    static let yellow = Color(moon.yellow)
     static let mute = Color(moon.mute)
     static let accent = Color(moon.accent)
 

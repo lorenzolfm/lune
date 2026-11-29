@@ -18,14 +18,10 @@ pub fn seated(agents: &[Agent]) -> HashMap<TerminalKey, &Agent> {
         else {
             continue;
         };
-        let rank = |agent: &Agent| {
-            let started = agent.started_at.as_ref().map(|at| (at.seconds, at.nanos));
-            (!agent.at_a_prompt(), started)
-        };
         seated
             .entry(seat)
             .and_modify(|seat| {
-                if rank(agent) < rank(seat) {
+                if agent.seat_rank() < seat.seat_rank() {
                     *seat = agent;
                 }
             })

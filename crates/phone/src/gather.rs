@@ -5,6 +5,7 @@ use std::sync::Arc;
 use lune_protocol::machine::{MachineId, host_of};
 
 use crate::core::tailnet_name;
+use crate::marks::{self, Tally, Visited, Visits};
 use crate::model::{Agent, At, FlowAlert, Held, Machine, Model, Reached, Seated, Telling};
 use crate::unanswered::Unanswered;
 
@@ -36,6 +37,7 @@ impl<'a> Route<'a> {
                     name: watched.luned.clone(),
                     reached: watched.reached.clone(),
                     held: Held::Untold,
+                    tally: Tally::default(),
                 },
                 agents: &[],
                 flows: &[],
@@ -155,7 +157,7 @@ fn through(far: &Machine) -> String {
 
 #[uniffi::export]
 #[must_use]
-pub fn gathered(watched: &[Watched]) -> Model {
+pub fn gathered(watched: &[Watched], visits: &Visits) -> Model {
     assert!(
         watched.len() <= MACHINES_MAX,
         "the phone watches {MACHINES_MAX} machines at the most"
@@ -284,12 +286,15 @@ pub fn gathered(watched: &[Watched]) -> Model {
     let routes: HashSet<&At> = shown.iter().map(|it| &it.machine.at).collect();
     assert_eq!(routes.len(), shown.len(), "each route reaches one machine");
 
+    let visited = Visited::of(visits);
     let mut machines = Vec::with_capacity(shown.len());
     let mut inbox = Vec::new();
     let mut flows = Vec::new();
     for (name, route) in names.iter().zip(shown) {
-        machines.push(route.machine.clone().shown_as(name));
-        inbox.extend(route.agents.iter().map(|agent| agent.on_machine(name)));
+        let machine = route.machine.clone().shown_as(name);
+        machines.push(marks::read_machine(machine, &visited));
+        let agents = route.agents.iter().map(|agent| agent.on_machine(name));
+        inbox.extend(agents.map(|agent| marks::read_agent(agent, &visited)));
         flows.extend(route.flows.iter().map(|flow| FlowAlert {
             machine: name.clone(),
             ..flow.clone()
@@ -303,6 +308,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::*;
+    use crate::marks::Mark;
     use crate::model::Status;
 
     fn at(secs: u64) -> SystemTime {
@@ -316,7 +322,9 @@ mod tests {
             name: name.to_owned(),
             placed: None,
             status: Status::Busy,
+            mark: Mark::Busy,
             since: Some(at(since)),
+            seated: true,
         }
     }
 
@@ -336,6 +344,7 @@ mod tests {
                 held: Held::Kept {
                     projects: Vec::new(),
                 },
+                tally: Tally::default(),
             },
         }
     }
@@ -435,7 +444,10 @@ mod tests {
                 (Some("lorenzo@nixos"), "fix", 40),
             ],
         );
-        let model = gathered(&[heard("nixos", nixos), heard("mac", mac)]);
+        let model = gathered(
+            &[heard("nixos", nixos), heard("mac", mac)],
+            &Visits::default(),
+        );
         assert_eq!(
             shown(&model),
             [
@@ -459,7 +471,7 @@ mod tests {
             lost("laptop", None),
             reaching("desk"),
         ];
-        let model = gathered(&watched);
+        let model = gathered(&watched, &Visits::default());
         assert_eq!(
             shown(&model),
             [
@@ -487,7 +499,10 @@ mod tests {
             &[(Some("lorenzo@nixos"), "fix", 40)],
         );
         let through = bridged("mac", "lorenzo@nixos");
-        let model = gathered(&[lost("nixos", Some(stale)), heard("mac", Arc::clone(&mac))]);
+        let model = gathered(
+            &[lost("nixos", Some(stale)), heard("mac", Arc::clone(&mac))],
+            &Visits::default(),
+        );
         assert_eq!(
             shown(&model),
             [
@@ -497,7 +512,10 @@ mod tests {
         );
         assert_eq!(rows(&model), [("nixos", "fix")]);
 
-        let neither = gathered(&[lost("nixos", None), lost("mac", Some(mac))]);
+        let neither = gathered(
+            &[lost("nixos", None), lost("mac", Some(mac))],
+            &Visits::default(),
+        );
         assert_eq!(
             shown(&neither),
             [
@@ -515,11 +533,14 @@ mod tests {
             &[("lorenzo@nixos", Reached::Reached)],
             &[(Some("lorenzo@nixos"), "fix", 40)],
         );
-        let model = gathered(&[
-            reaching("nixos.lan"),
-            reaching("nixos.tail174781.ts.net"),
-            heard("mac", mac),
-        ]);
+        let model = gathered(
+            &[
+                reaching("nixos.lan"),
+                reaching("nixos.tail174781.ts.net"),
+                heard("mac", mac),
+            ],
+            &Visits::default(),
+        );
         let own = At::luned("nixos.tail174781.ts.net");
         assert_eq!(
             shown(&model),
@@ -536,11 +557,14 @@ mod tests {
         assert_eq!(rows(&model), [("nixos.lan", "fix")]);
 
         let mac = told("mac", &[("lorenzo@nixos", Reached::Reached)], &[]);
-        let twice = gathered(&[
-            reaching("nixos"),
-            reaching("nixos.tail174781.ts.net"),
-            heard("mac", mac),
-        ]);
+        let twice = gathered(
+            &[
+                reaching("nixos"),
+                reaching("nixos.tail174781.ts.net"),
+                heard("mac", mac),
+            ],
+            &Visits::default(),
+        );
         let names: Vec<&str> = twice.machines.iter().map(|it| it.name.as_str()).collect();
         assert_eq!(names, ["nixos", "nixos.tail174781.ts.net", "mac"]);
         assert_eq!(twice.machines[0].at, bridged("mac", "lorenzo@nixos"));
@@ -559,7 +583,10 @@ mod tests {
             &[("vps.example.com", Reached::Reached)],
             &[(Some("vps.example.com"), "deploy", 7)],
         );
-        let model = gathered(&[heard("nixos", Arc::clone(&nixos)), heard("mac", mac)]);
+        let model = gathered(
+            &[heard("nixos", Arc::clone(&nixos)), heard("mac", mac)],
+            &Visits::default(),
+        );
         let through = bridged("mac", "vps.example.com");
         assert_eq!(
             shown(&model),
@@ -572,7 +599,10 @@ mod tests {
         assert_eq!(rows(&model), [("me@vps", "deploy")]);
 
         let down = told("mac", &[("vps.example.com", unreached_far.clone())], &[]);
-        let model = gathered(&[heard("nixos", nixos), heard("mac", down)]);
+        let model = gathered(
+            &[heard("nixos", nixos), heard("mac", down)],
+            &Visits::default(),
+        );
         assert_eq!(
             shown(&model)[2],
             ("me@vps", &bridged("nixos", "me@vps"), &unreached_far),
@@ -599,7 +629,7 @@ mod tests {
             heard("nixos", Arc::clone(&nixos)),
             heard("mac", Arc::clone(&mac)),
         ];
-        let model = gathered(&both);
+        let model = gathered(&both, &Visits::default());
         assert_eq!(
             shown(&model),
             [
@@ -621,7 +651,7 @@ mod tests {
             ..lost("nixos", None)
         };
         for watched in [last_told, vec![kept, heard("mac", Arc::clone(&mac))]] {
-            let model = gathered(&watched);
+            let model = gathered(&watched, &Visits::default());
             assert_eq!(
                 shown(&model),
                 [
@@ -636,7 +666,10 @@ mod tests {
             );
         }
 
-        let unknown = gathered(&[lost("nixos", None), heard("mac", mac)]);
+        let unknown = gathered(
+            &[lost("nixos", None), heard("mac", mac)],
+            &Visits::default(),
+        );
         assert_eq!(
             shown(&unknown)[0],
             ("nixos", &other, &Reached::Reached),
@@ -657,7 +690,10 @@ mod tests {
             &[("vps", 5, Reached::Reached), ("vps.lan", 2, unreached())],
             &[],
         );
-        let model = gathered(&[heard("vps", vps), heard("mac", mac), heard("mini", mini)]);
+        let model = gathered(
+            &[heard("vps", vps), heard("mac", mac), heard("mini", mini)],
+            &Visits::default(),
+        );
         assert_eq!(
             shown(&model),
             [
@@ -682,11 +718,14 @@ mod tests {
     fn a_machine_listed_under_two_names_is_shown_once_by_the_one_that_reaches_it() {
         let by_name = told_by(("nixos", 7), &[], &[(None, "stale", 5)]);
         let by_address = told_by(("100.64.0.7", 7), &[], &[(None, "fix", 40)]);
-        let model = gathered(&[
-            lost("nixos", Some(by_name)),
-            heard("100.64.0.7", Arc::clone(&by_address)),
-            reaching("mac"),
-        ]);
+        let model = gathered(
+            &[
+                lost("nixos", Some(by_name)),
+                heard("100.64.0.7", Arc::clone(&by_address)),
+                reaching("mac"),
+            ],
+            &Visits::default(),
+        );
         assert_eq!(
             shown(&model),
             [
@@ -696,7 +735,10 @@ mod tests {
         );
         assert_eq!(rows(&model), [("nixos", "fix")]);
 
-        let first = gathered(&[heard("100.64.0.7", by_address), reaching("nixos")]);
+        let first = gathered(
+            &[heard("100.64.0.7", by_address), reaching("nixos")],
+            &Visits::default(),
+        );
         let names: Vec<&str> = first.machines.iter().map(|it| it.name.as_str()).collect();
         assert_eq!(
             names,

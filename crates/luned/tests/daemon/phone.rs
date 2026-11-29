@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use lune_phone::{
     At, Came, Core, Found, Framed, Grid, Held, KeyName, Landed, Listed, Marked, Model,
     NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase, Refusals, Step, Telling,
-    TerminalView, Unanswered, View, Watched, Worktree, gathered, waits,
+    TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered, waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
 
@@ -124,7 +124,9 @@ impl Phone {
         let patience = Patience::begun();
         loop {
             match patience.heard(what, &self.heard) {
-                Heard::Changed(telling) if wanted(&gathered(&[self.heard(&telling)])) => {
+                Heard::Changed(telling)
+                    if wanted(&gathered(&[self.heard(&telling)], &Visits::default())) =>
+                {
                     return telling;
                 }
                 Heard::Changed(_) | Heard::Lost(_) => {}
@@ -133,7 +135,7 @@ impl Phone {
     }
 
     fn sees(&self, what: &str, wanted: impl Fn(&Model) -> bool) -> Model {
-        gathered(&[self.heard(&self.tells(what, wanted))])
+        gathered(&[self.heard(&self.tells(what, wanted))], &Visits::default())
     }
 
     fn steps(&self, asking: &lune_phone::Asking) -> Result<Vec<Step>, Unanswered> {
@@ -698,7 +700,10 @@ fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reac
     assert!(from_here.id().is_some(), "a luned tells an id of its own");
     assert_ne!(from_here.id(), from_far.id(), "and each luned its own");
 
-    let both = gathered(&[on_here.heard(&from_here), on_far.heard(&from_far)]);
+    let both = gathered(
+        &[on_here.heard(&from_here), on_far.heard(&from_far)],
+        &Visits::default(),
+    );
     assert_eq!(
         held(&both),
         [
@@ -707,7 +712,10 @@ fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reac
         ]
     );
 
-    let through = gathered(&[on_here.heard(&from_here), on_far.lost(None)]);
+    let through = gathered(
+        &[on_here.heard(&from_here), on_far.lost(None)],
+        &Visits::default(),
+    );
     assert_eq!(
         held(&through),
         [
@@ -721,10 +729,13 @@ fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reac
         held(model) == [("elsewhere", &At::luned("elsewhere"), vec!["beta"])]
     });
     assert_eq!(from_elsewhere.id(), from_far.id());
-    let by_id = gathered(&[
-        on_here.heard(&from_here),
-        on_elsewhere.heard(&from_elsewhere),
-    ]);
+    let by_id = gathered(
+        &[
+            on_here.heard(&from_here),
+            on_elsewhere.heard(&from_elsewhere),
+        ],
+        &Visits::default(),
+    );
     assert_eq!(
         held(&by_id),
         [
@@ -733,10 +744,13 @@ fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reac
         ],
         "the machine bridged to as far is the one watched as elsewhere, by the id both tell"
     );
-    let by_id_through = gathered(&[
-        on_here.heard(&from_here),
-        on_elsewhere.lost(from_elsewhere.id()),
-    ]);
+    let by_id_through = gathered(
+        &[
+            on_here.heard(&from_here),
+            on_elsewhere.lost(from_elsewhere.id()),
+        ],
+        &Visits::default(),
+    );
     assert_eq!(
         held(&by_id_through),
         [
@@ -1556,7 +1570,10 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
     let Heard::Changed(first) = first else {
         panic!("expected initial model via Watch fallback, got {first:?}");
     };
-    assert_eq!(names(&gathered(&[phone.heard(&first)])), ["alpha"]);
+    assert_eq!(
+        names(&gathered(&[phone.heard(&first)], &Visits::default())),
+        ["alpha"]
+    );
 
     stage.send_replace(Stage::LegacySecond);
     let second = patience.heard(
@@ -1566,7 +1583,10 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
     let Heard::Changed(second) = second else {
         panic!("expected updated model via Watch without spurious loss, got {second:?}");
     };
-    assert_eq!(names(&gathered(&[phone.heard(&second)])), ["beta"]);
+    assert_eq!(
+        names(&gathered(&[phone.heard(&second)], &Visits::default())),
+        ["beta"]
+    );
     assert_eq!(
         watch_changes_calls.load(Ordering::SeqCst),
         1,
@@ -1591,7 +1611,10 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
     let Heard::Changed(upgraded) = upgraded else {
         panic!("expected model via WatchChanges after reconnect, got {upgraded:?}");
     };
-    assert_eq!(names(&gathered(&[phone.heard(&upgraded)])), ["gamma"]);
+    assert_eq!(
+        names(&gathered(&[phone.heard(&upgraded)], &Visits::default())),
+        ["gamma"]
+    );
 
     phone
         .block_on(patience.awaited(

@@ -144,6 +144,9 @@ private struct WorktreeHeader: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(worktree.name)
+                    if let badge = badgeOf(tally: worktree.tally, folded: false) {
+                        BadgeMark(badge: badge)
+                    }
                     if let flow = worktree.flow {
                         FlowBadge(flow: flow)
                     }
@@ -231,14 +234,14 @@ private struct ViewRow: View {
         Group {
             if let agent, let terminal = agent.terminal {
                 NavigationLink(value: terminal) {
-                    row(status: agent.status.words, waits: agent.waits)
+                    row(status: agent.status.words)
                 }
             } else if let terminal = view.key {
                 NavigationLink(value: TerminalPlace(terminal: terminal, title: view.title)) {
-                    row(status: view.found.words ?? view.command, waits: false)
+                    row(status: view.found.words ?? view.command)
                 }
             } else {
-                row(status: view.found.words ?? view.command, waits: false)
+                row(status: view.found.words ?? view.command)
             }
         }
         .swipeActions {
@@ -260,14 +263,22 @@ private struct ViewRow: View {
         }
     }
 
-    private func row(status: String?, waits: Bool) -> some View {
-        VStack(alignment: .leading) {
-            Text(view.title).lineLimit(1)
-            if let status {
-                Text(status)
-                    .font(.caption)
-                    .foregroundStyle(Palette.status(waits: waits))
+    private func row(status: String?) -> some View {
+        let mark = view.stamp?.mark
+        let waits = mark == .waiting
+        return HStack(alignment: .firstTextBaseline) {
+            MarkColumns(mark: mark)
+            VStack(alignment: .leading) {
+                Text(view.title)
+                    .fontWeight(waits ? .bold : .regular)
+                    .foregroundStyle(waits ? Palette.accent : Palette.text)
                     .lineLimit(1)
+                if let status {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(Palette.status(waits: waits))
+                        .lineLimit(1)
+                }
             }
         }
     }
