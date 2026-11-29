@@ -87,19 +87,14 @@ struct BadgeMark: View {
 }
 
 extension Mark {
-    var isNews: Bool {
-        switch self {
-        case .finished, .passed, .failed, .ran: true
-        case .waiting, .idle, .busy, .error, .shell, .other, .unreported: false
-        }
-    }
+    var isNews: Bool { markIsNews(mark: self) }
 
     var glyph: String {
         switch self {
         case .waiting: "●"
         case .idle, .finished, .passed: "✓"
         case .busy: "⠋"
-        case .error, .failed: "✗"
+        case .error, .failed, .broke: "✗"
         case .shell, .ran: "$"
         case .other(let letter): letter
         case .unreported: "?"
@@ -108,7 +103,7 @@ extension Mark {
 
     var bold: Bool {
         switch self {
-        case .waiting, .finished, .passed, .error, .failed: true
+        case .waiting, .finished, .passed, .error, .failed, .broke: true
         case .idle, .busy, .shell, .other, .unreported, .ran: false
         }
     }
@@ -117,7 +112,7 @@ extension Mark {
         switch self {
         case .waiting: Palette.accent
         case .finished, .passed: Palette.green
-        case .error, .failed: Palette.red
+        case .error, .failed, .broke: Palette.red
         case .busy, .other: Palette.yellow
         case .idle, .shell, .unreported: Palette.mute
         case .ran: Palette.text
@@ -131,7 +126,7 @@ extension Mark {
         case .finished: "finished"
         case .busy: "busy"
         case .error: "failed"
-        case .failed: "failed"
+        case .failed, .broke: "failed"
         case .shell: "at its shell"
         case .other(let letter): letter
         case .unreported: "says nothing of itself"

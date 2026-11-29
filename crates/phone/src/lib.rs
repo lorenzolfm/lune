@@ -13,7 +13,9 @@ pub mod waits;
 
 pub use crate::core::{Asking, Backoff, Conversation, Core, Observer, TACKLE, tailnet_name};
 pub use crate::gather::{MACHINES_MAX, Watched, admitted, gathered, watchable};
-pub use crate::marks::{Badge, Mark, Stamp, Tally, VISITS_MAX, Visit, badge_of, visits_kept};
+pub use crate::marks::{
+    Badge, Mark, Stamp, Tally, VISITS_MAX, Visit, Visits, badge_of, mark_is_news,
+};
 pub use crate::model::{
     Agent, At, Flow, FlowAlert, FlowBadgeKind, FlowControl, Found, Held, Holds, Machine, Model,
     Placed, Project, Reached, Seen, Status, Telling, TerminalKey, Unopened, View, Why, Worktree,

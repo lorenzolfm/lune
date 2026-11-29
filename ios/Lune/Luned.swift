@@ -58,7 +58,7 @@ final class Luned {
     private(set) var model: Model?
     private var lastReached: [String: Date]
     private var ids: [String: UInt64]
-    private var visits: [Visit]
+    private var visits: Visits
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
@@ -75,7 +75,7 @@ final class Luned {
         ids = (kept.dictionary(forKey: Luned.idsKey) ?? [:]).compactMapValues {
             ($0 as? NSNumber)?.uint64Value
         }
-        visits = visitsKept(
+        visits = Visits.kept(
             visits: (kept.array(forKey: Luned.visitsKey) ?? []).compactMap(visit(kept:)))
         reaches = hosts.map(reaching)
         gather()
@@ -141,8 +141,7 @@ final class Luned {
     }
 
     func saw(_ terminal: TerminalKey) {
-        let seen = Visit(machine: terminal.machine(), terminal: terminal.visitKey(), at: .now)
-        visits = visitsKept(visits: visits + [seen])
+        visits = visits.noted(terminal: terminal, at: .now)
         keep()
         gather()
     }
@@ -257,7 +256,7 @@ final class Luned {
         UserDefaults.standard.set(hosts, forKey: Luned.hostsKey)
         UserDefaults.standard.set(lastReached, forKey: Luned.reachedKey)
         UserDefaults.standard.set(ids.mapValues { NSNumber(value: $0) }, forKey: Luned.idsKey)
-        UserDefaults.standard.set(visits.map(kept(visit:)), forKey: Luned.visitsKey)
+        UserDefaults.standard.set(visits.listed().map(kept(visit:)), forKey: Luned.visitsKey)
     }
 
     private func gather() {
