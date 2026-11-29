@@ -55,7 +55,7 @@ use crate::answers::{
 };
 use crate::ask::{self, Ask, Keyed};
 use crate::attached;
-use crate::brief::{self, Asking, Briefing, Written};
+use crate::brief::{self, Asking, Briefing, ReadAloud, Written};
 use crate::browser::Browser;
 use crate::cadence::Cadence;
 use crate::checks;
@@ -292,6 +292,7 @@ pub enum Event {
         from: u64,
         selected: String,
     },
+    ReadBrief(String),
     StopAloud,
     Folds,
     News,
@@ -1767,7 +1768,9 @@ impl App {
                 if let Some(Over::Brief(briefing)) = &mut self.over
                     && briefing.number() == number
                 {
-                    briefing.written(written);
+                    if let Some(brief) = briefing.written(written) {
+                        let _ = self.read_brief(&brief);
+                    }
                     true
                 } else {
                     false
@@ -1883,6 +1886,10 @@ impl App {
                 if let Err(aloud::NothingToRead) = self.aloud.key(Some(&selected)) {
                     self.desktop.nothing_to_read(from);
                 }
+                false
+            }
+            Event::ReadBrief(brief) => {
+                self.aloud.brief(&brief);
                 false
             }
             Event::StopAloud => {
@@ -4135,6 +4142,18 @@ impl App {
 
     #[must_use]
     fn read_aloud(&mut self) -> bool {
+        if let Some(Over::Brief(briefing)) = &mut self.over
+            && !matches!(self.desktop.reader(), Reader::Nobody(_))
+        {
+            match briefing.read_aloud() {
+                ReadAloud::Now(brief) => return self.read_brief(&brief),
+                ReadAloud::OnceWritten => {
+                    let _ = self.sidebar.clear_notice();
+                    return true;
+                }
+                ReadAloud::Asked => {}
+            }
+        }
         let mut dirty = self.sidebar.clear_notice();
         match self.desktop.reader() {
             Reader::This => {
@@ -4144,6 +4163,20 @@ impl App {
                 }
             }
             Reader::Another(holder) => holder.selected(self.copies.excerpt().unwrap_or_default()),
+            Reader::Nobody(why) => {
+                self.sidebar.notify(why.to_owned());
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    #[must_use]
+    fn read_brief(&mut self, brief: &str) -> bool {
+        let mut dirty = self.sidebar.clear_notice();
+        match self.desktop.reader() {
+            Reader::This => self.aloud.brief(brief),
+            Reader::Another(holder) => holder.brief(brief),
             Reader::Nobody(why) => {
                 self.sidebar.notify(why.to_owned());
                 dirty = true;
@@ -5079,7 +5112,8 @@ impl App {
         let buffer = frame.buffer_mut();
         let drawn = match &mut self.over {
             Some(Over::Brief(briefing)) => {
-                cadence.merge(briefing.draw(buffer, right, now.system));
+                let reads = !matches!(self.desktop.reader(), Reader::Nobody(_));
+                cadence.merge(briefing.draw(buffer, right, now.system, reads));
                 Drawn::Nothing
             }
             Some(Over::Ask(ask)) => {

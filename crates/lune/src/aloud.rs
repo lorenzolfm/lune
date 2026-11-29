@@ -78,6 +78,7 @@ const SHOWN_CHARS: usize = 200;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Whose {
     Selection,
+    Brief,
     Said { on: Machine },
 }
 
@@ -137,6 +138,7 @@ impl Shown {
             Shown::Reading { whose, text, .. } => {
                 let who = match whose {
                     Whose::Selection => "selection".to_owned(),
+                    Whose::Brief => "brief".to_owned(),
                     Whose::Said { on: Machine::Local } => machines::local_name(),
                     Whose::Said {
                         on: Machine::Remote(on),
@@ -352,6 +354,38 @@ fn plain(selected: &str) -> String {
     plain
 }
 
+const LIST_MARKS: [&str; 4] = ["- ", "* ", "+ ", "• "];
+
+fn heard(written: &str) -> String {
+    let mut heard = String::new();
+    for line in written.lines() {
+        let said: String = line
+            .chars()
+            .filter(|c| !drawn(*c) && !matches!(c, '`' | '*'))
+            .collect();
+        let said = said.trim_start();
+        let said = said.trim_start_matches('#');
+        let said = LIST_MARKS
+            .iter()
+            .find_map(|mark| said.strip_prefix(mark))
+            .unwrap_or(said);
+        let mut words = said.split_whitespace().peekable();
+        if words.peek().is_none() {
+            continue;
+        }
+        for word in words {
+            if !heard.is_empty() {
+                heard.push(' ');
+            }
+            heard.push_str(word);
+        }
+        if !heard.ends_with(['.', '!', '?', ':', ';', ',']) {
+            heard.push('.');
+        }
+    }
+    heard
+}
+
 pub struct Aloud {
     queue: Queue,
     voice: Option<Voice>,
@@ -404,6 +438,20 @@ impl Aloud {
         });
         self.go_on();
         Ok(())
+    }
+
+    pub fn brief(&mut self, written: &str) {
+        let text = heard(written);
+        if text.is_empty() {
+            return;
+        }
+        let came = Some(Instant::now());
+        self.queue.after(Waiting {
+            whose: Whose::Brief,
+            text,
+            came,
+        });
+        self.go_on();
     }
 
     pub fn press(&mut self, button: Button) {
@@ -1121,6 +1169,38 @@ mod tests {
     }
 
     #[test]
+    fn a_brief_is_read_a_sentence_a_line_without_its_marks() {
+        let brief = "You have 3 sessions open:\n\
+                     - cipher: an agent is waiting for CI to finish\n\
+                     * **lune**: the `sidebar` folds; it waits for your review\n\n\
+                     ## Next\n\
+                     • dotfiles on nixos: no agents\n";
+        assert_eq!(
+            heard(brief),
+            "You have 3 sessions open: cipher: an agent is waiting for CI to finish. lune: the \
+             sidebar folds; it waits for your review. Next. dotfiles on nixos: no agents."
+        );
+        assert_eq!(heard("──────\n\n- \n"), "");
+    }
+
+    #[test]
+    fn a_brief_waits_its_turn_behind_what_plays_and_pauses_nothing() {
+        let (mut aloud, quiet) = aloud_reading();
+        aloud.brief("- lune: done");
+        assert!(!quiet.held.load(Ordering::Relaxed));
+        assert!(!quiet.cut.load(Ordering::Relaxed));
+        assert!(!aloud.queue.paused);
+        let next = aloud.queue.next(Instant::now()).expect("the brief waits");
+        assert_eq!(next.whose, Whose::Brief);
+        assert_eq!(next.spoken, "lune: done.");
+        aloud.brief("──");
+        assert!(
+            !aloud.queue.waits(),
+            "a brief with nothing to say waits for nothing"
+        );
+    }
+
+    #[test]
     fn what_is_being_read_has_a_line_of_whose_it_is_and_what_it_says() {
         let line = |whose| {
             let text = "the tests pass".to_owned();
@@ -1143,5 +1223,6 @@ mod tests {
             line(Whose::Said { on: far() }),
             format!("{MARK} far · the tests pass")
         );
+        assert_eq!(line(Whose::Brief), format!("{MARK} brief · the tests pass"));
     }
 }

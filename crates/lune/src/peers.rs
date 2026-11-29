@@ -56,6 +56,7 @@ enum ToHolder {
     Looks(Vec<Key>),
     Clicked(Key),
     Selected(String),
+    Brief(String),
     Stopped,
     Dictating(bool),
 }
@@ -81,6 +82,10 @@ impl ToHolder {
                 let selected = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
                 ToHolder::Selected(String::from_utf8(selected).ok()?)
             }
+            "brief" => {
+                let brief = SELECTION.decode(words.next()?).ok()?;
+                ToHolder::Brief(String::from_utf8(brief).ok()?)
+            }
             "stopped" => ToHolder::Stopped,
             "dictating" => ToHolder::Dictating(true),
             "dictated" => ToHolder::Dictating(false),
@@ -101,6 +106,7 @@ impl ToHolder {
             }
             ToHolder::Clicked(key) => clicked(key),
             ToHolder::Selected(selected) => format!("selected {}\n", SELECTION.encode(selected)),
+            ToHolder::Brief(brief) => format!("brief {}\n", SELECTION.encode(brief)),
             ToHolder::Stopped => "stopped\n".to_owned(),
             ToHolder::Dictating(true) => "dictating\n".to_owned(),
             ToHolder::Dictating(false) => "dictated\n".to_owned(),
@@ -220,6 +226,7 @@ fn hear(number: u64, stream: UnixStream, events: &Sender<Event>) {
                 from: number,
                 selected,
             },
+            ToHolder::Brief(brief) => Event::ReadBrief(brief),
             ToHolder::Stopped => Event::StopAloud,
             ToHolder::Unfocuses => Event::Peers(Heard::Peer(number, Peered::Unfocuses)),
             ToHolder::Focused => Event::Peers(Heard::Peer(number, Peered::Focused)),
@@ -386,6 +393,7 @@ enum Tell {
     Focus(bool),
     Looks(Vec<Key>),
     Selected(String),
+    Brief(String),
     Stopped,
     Dictating(bool),
 }
@@ -408,6 +416,11 @@ impl Reaching {
     pub fn selected(&self, selected: &str) {
         let end = selected.floor_char_boundary(SELECTED_BYTES);
         let _ = self.told.send(Tell::Selected(selected[..end].to_owned()));
+    }
+
+    pub fn brief(&self, brief: &str) {
+        let end = brief.floor_char_boundary(SELECTED_BYTES);
+        let _ = self.told.send(Tell::Brief(brief[..end].to_owned()));
     }
 
     pub fn stopped(&self) {
@@ -452,7 +465,7 @@ fn reach(socket: &Path, telling: &Receiver<Tell>, mut focused: bool, events: &Se
             Ok(Tell::Focus(now)) => focused = now,
             Ok(Tell::Looks(now)) => looks = now,
             Ok(Tell::Dictating(now)) => dictating = now,
-            Ok(Tell::Selected(_) | Tell::Stopped) => unreached(events),
+            Ok(Tell::Selected(_) | Tell::Brief(_) | Tell::Stopped) => unreached(events),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -511,6 +524,7 @@ fn talk(
                 talking = tell(ToHolder::Looks(looks.clone()));
             }
             Ok(Tell::Selected(selected)) => talking = key(ToHolder::Selected(selected)),
+            Ok(Tell::Brief(brief)) => talking = key(ToHolder::Brief(brief)),
             Ok(Tell::Stopped) => talking = key(ToHolder::Stopped),
             Ok(Tell::Dictating(now)) => {
                 *dictating = now;
@@ -572,6 +586,7 @@ mod tests {
             ToHolder::Looks(vec![key(41), far(7)]),
             ToHolder::Selected(String::new()),
             ToHolder::Selected("two words\nand a line é".to_owned()),
+            ToHolder::Brief("You have 2 sessions open:\n- lune: done é".to_owned()),
             ToHolder::Stopped,
             ToHolder::Dictating(true),
             ToHolder::Dictating(false),
@@ -592,6 +607,8 @@ mod tests {
             "looks other-41",
             "clicked",
             "clicked lune-1 lune-2",
+            "brief",
+            "brief !!",
         ];
         for text in unsaid.into_iter().chain(["focused x"]) {
             assert_eq!(ToHolder::parse(text), None, "{text:?}");
@@ -755,6 +772,24 @@ mod tests {
         let () = Patience::begun().heard_first("the key that stops", &heard, stops);
     }
 
+    #[test]
+    fn a_brief_to_read_reaches_the_lune_that_holds_the_lock() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let socket = folder.path().join(SOCKET);
+        let (events, heard) = mpsc::channel();
+        listen(&socket, events).expect("it listens");
+        let (clicks, _clicked) = mpsc::channel();
+        let reaching = Reaching::to(socket, false, clicks);
+        let brief = "You have 1 session open:\n- lune: done é";
+        reaching.brief(brief);
+        let briefs = |event| match event {
+            Event::ReadBrief(brief) => Some(brief),
+            _ => None,
+        };
+        let read = Patience::begun().heard_first("the brief", &heard, briefs);
+        assert_eq!(read, brief);
+    }
+
     fn note(heard: &Receiver<Event>) -> String {
         Patience::begun().heard_first("it says why", heard, |event| match event {
             Event::Notice(note) => Some(note),
@@ -771,6 +806,8 @@ mod tests {
         reaching.stopped();
         assert_eq!(note(&heard), NO_READER);
         reaching.selected("words");
+        assert_eq!(note(&heard), NO_READER);
+        reaching.brief("- lune: done");
         assert_eq!(note(&heard), NO_READER);
 
         let listener = UnixListener::bind(&socket).expect("it listens");

@@ -19,6 +19,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
+use crate::aloud;
 use crate::cadence::Cadence;
 use crate::due::Due;
 use crate::host::Event;
@@ -436,6 +437,15 @@ pub struct Written {
     said: Result<String, String>,
 }
 
+impl Written {
+    fn shown(&self) -> &str {
+        match &self.said {
+            Ok(said) => said,
+            Err(why) => why,
+        }
+    }
+}
+
 pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Sender<Event>) -> Briefing {
     let title = brief.title().to_owned();
     let due = Due::new(events, move |written: Result<Written, String>| {
@@ -472,6 +482,7 @@ pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Sender<Event>) 
             harness,
             _asking: asking,
         },
+        aloud: Aloud::Unasked,
     }
 }
 
@@ -610,11 +621,26 @@ enum Stage {
     Written(Written),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aloud {
+    Unasked,
+    OnceWritten,
+    Asked,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadAloud {
+    Now(String),
+    OnceWritten,
+    Asked,
+}
+
 #[derive(Debug)]
 pub struct Briefing {
     number: u64,
     title: String,
     stage: Stage,
+    aloud: Aloud,
 }
 
 impl Briefing {
@@ -622,9 +648,31 @@ impl Briefing {
         self.number
     }
 
-    pub fn written(&mut self, written: Written) {
-        if matches!(self.stage, Stage::Asking { .. }) {
-            self.stage = Stage::Written(written);
+    pub fn written(&mut self, written: Written) -> Option<String> {
+        if !matches!(self.stage, Stage::Asking { .. }) {
+            return None;
+        }
+        let read = (self.aloud == Aloud::OnceWritten).then(|| written.shown().to_owned());
+        if read.is_some() {
+            self.aloud = Aloud::Asked;
+        }
+        self.stage = Stage::Written(written);
+        read
+    }
+
+    pub fn read_aloud(&mut self) -> ReadAloud {
+        if self.aloud != Aloud::Unasked {
+            return ReadAloud::Asked;
+        }
+        match &self.stage {
+            Stage::Asking { .. } => {
+                self.aloud = Aloud::OnceWritten;
+                ReadAloud::OnceWritten
+            }
+            Stage::Written(written) => {
+                self.aloud = Aloud::Asked;
+                ReadAloud::Now(written.shown().to_owned())
+            }
         }
     }
 
@@ -646,33 +694,52 @@ impl Briefing {
         matches!(self.stage, Stage::Asking { .. })
     }
 
-    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
+    pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime, reads: bool) -> Cadence {
         let mut cadence = Cadence::default();
         let Some((inner, room)) = room(over) else {
             return cadence;
         };
         let dim = Style::new().add_modifier(Modifier::DIM);
+        let unasked = reads && self.aloud == Aloud::Unasked;
         let (mut lines, keys, at, spinner) = match &self.stage {
             Stage::Asking { harness, .. } => {
-                let asking = format!("Asking {}…", headless::writer(*harness, MODEL));
+                let mut asking = format!("Asking {}…", headless::writer(*harness, MODEL));
+                if self.aloud == Aloud::OnceWritten {
+                    asking.push_str(" It is read aloud once written.");
+                }
                 let asking = menu::waiting(&asking, inner, dim, sidebar::frame(wall));
                 let spinner = (!asking.is_empty()).then_some(0);
-                (asking, (Hint::Esc, "Close"), None, spinner)
+                (asking, Hint::Esc, None, spinner)
             }
             Stage::Written(Written { at, said }) => {
                 let lines = match said {
                     Ok(said) => paragraphs(said, inner, Style::new()),
                     Err(why) => paragraphs(why, inner, Style::new().fg(moonlight::RED)),
                 };
+                let closes = if unasked {
+                    Hint::AnyOtherKey
+                } else {
+                    Hint::AnyKey
+                };
                 (
                     lines,
-                    (Hint::AnyKey, "Close"),
+                    closes,
                     at.as_ref().map(|at| format!("at {at}")),
                     None,
                 )
             }
         };
-        let footer = [Line::default(), menu::keys_line(inner, &[keys])];
+        let (code, _) = aloud::KEY;
+        let KeyCode::Char(key) = code else {
+            unreachable!("the key that reads aloud is a letter");
+        };
+        let reads = (Hint::Alt(key), "Read aloud");
+        let keys: &[(Hint, &str)] = if unasked {
+            &[reads, (keys, "Close")]
+        } else {
+            &[(keys, "Close")]
+        };
+        let footer = [Line::default(), menu::keys_line(inner, keys)];
         let lines_room = room.saturating_sub(footer.len());
         let mut kept_spinner = inner > 0 && spinner.is_some_and(|index| index < lines_room);
         if lines.len() > lines_room {
@@ -1445,6 +1512,7 @@ Its transcript is unknown: Claude Code names none for it.
                 harness: Harness::ClaudeCode,
                 _asking: asking,
             },
+            aloud: Aloud::Unasked,
         }
     }
 
@@ -1454,7 +1522,7 @@ Its transcript is unknown: Claude Code names none for it.
         for row in area.rows() {
             buffer.set_string(row.x, row.y, "z".repeat(usize::from(width)), Style::new());
         }
-        briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, false);
         for cell in buffer.content().iter().filter(|cell| cell.symbol() != "z") {
             assert!(
                 moonlight::all().contains(&cell.fg),
@@ -1530,6 +1598,81 @@ Its transcript is unknown: Claude Code names none for it.
     }
 
     #[test]
+    fn alt_u_in_the_box_reads_the_brief_once_now_or_once_it_is_written() {
+        let written = |said: Result<&str, &str>| Written {
+            at: None,
+            said: said.map(str::to_owned).map_err(str::to_owned),
+        };
+        let mut briefing = asked(1, "Brief of lune");
+        assert_eq!(briefing.written(written(Ok("- lune: done"))), None);
+        assert_eq!(
+            briefing.read_aloud(),
+            ReadAloud::Now("- lune: done".to_owned())
+        );
+        assert_eq!(briefing.read_aloud(), ReadAloud::Asked);
+
+        let mut briefing = asked(2, "Brief of lune");
+        assert_eq!(briefing.read_aloud(), ReadAloud::OnceWritten);
+        assert_eq!(briefing.read_aloud(), ReadAloud::Asked);
+        let why = "brief: claude is not on the PATH";
+        assert_eq!(briefing.written(written(Err(why))), Some(why.to_owned()));
+        assert_eq!(briefing.read_aloud(), ReadAloud::Asked);
+        assert_eq!(briefing.written(written(Ok("late"))), None);
+    }
+
+    #[test]
+    fn the_box_offers_alt_u_only_where_something_reads_aloud_and_until_it_is_pressed() {
+        let footer = |briefing: &Briefing, reads: bool| {
+            let area = Rect::new(0, 0, 66, 9);
+            let mut buffer = Buffer::empty(area);
+            briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, reads);
+            (0..area.height)
+                .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+                .filter(|row: &String| row.contains("Close"))
+                .collect::<Vec<_>>()
+        };
+        let mut briefing = asked(1, "Brief of lune");
+        assert_eq!(
+            footer(&briefing, true),
+            ["   │ <Alt u> - Read aloud, <ESC> - Close                      │   "]
+        );
+        assert_eq!(
+            footer(&briefing, false),
+            ["   │ <ESC> - Close                                            │   "]
+        );
+        let _ = briefing.written(Written {
+            at: None,
+            said: Ok("- lune: done".to_owned()),
+        });
+        assert_eq!(
+            footer(&briefing, true),
+            ["   │ <Alt u> - Read aloud, <any other key> - Close            │   "]
+        );
+        let _ = briefing.read_aloud();
+        assert_eq!(
+            footer(&briefing, true),
+            ["   │ <any key> - Close                                        │   "]
+        );
+    }
+
+    #[test]
+    fn a_brief_asked_to_be_read_says_so_while_it_is_written() {
+        let mut briefing = asked(1, "Brief of lune");
+        let _ = briefing.read_aloud();
+        let area = Rect::new(0, 0, 66, 9);
+        let mut buffer = Buffer::empty(area);
+        briefing.draw(&mut buffer, area, SystemTime::UNIX_EPOCH, true);
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Asking haiku… It is read aloud once written.")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
     fn a_brief_too_long_for_its_box_is_cut_and_one_that_failed_says_why() {
         let mut briefing = asked(1, "Brief of lune");
         let said = (1..=9)
@@ -1575,7 +1718,7 @@ Its transcript is unknown: Claude Code names none for it.
         let paint = |width: u16, height: u16| {
             let area = Rect::new(0, 0, width, height);
             let mut buffer = Buffer::empty(area);
-            briefing.draw(&mut buffer, area, drawn.system)
+            briefing.draw(&mut buffer, area, drawn.system, false)
         };
         assert_eq!(
             paint(40, 4).wait(drawn, drawn),
