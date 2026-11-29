@@ -323,6 +323,7 @@ fn projects_and_worktrees_are_watched_and_come_back_when_luned_starts_again() {
     let written = fs::read_to_string(kept(&host)).unwrap();
 
     drop(daemon);
+    host.until_the_folder_is_let_go();
     let _daemon = start(host.vars()).unwrap();
     eventually("the projects come back", || seen(&host).ok());
     assert_eq!(fs::read_to_string(kept(&host)).unwrap(), written);

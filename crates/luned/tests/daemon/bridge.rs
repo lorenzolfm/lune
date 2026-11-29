@@ -84,6 +84,7 @@ fn a_client_reaches_no_daemon_but_the_one_it_dialed() {
         let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
         assert_eq!(daemon.info(()).await.unwrap().into_inner().pid, first.pid());
         drop(first);
+        host.until_the_folder_is_let_go_async().await;
         let second = start(host.vars()).unwrap();
         let lost = daemon
             .info(())

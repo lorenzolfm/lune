@@ -304,6 +304,7 @@ fn the_phone_hears_this_machine_s_projects_and_renames_and_reorders_them() {
 
     drop(daemon);
     phone.loses("luned ended");
+    host.until_the_folder_is_let_go();
     let _again = start(host.vars()).unwrap();
     phone.sees("the projects, once luned is back", |model| {
         names(model) == ["beta", "gamma"]

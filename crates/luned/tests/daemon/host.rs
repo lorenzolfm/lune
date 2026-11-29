@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use lune_waits::{PATIENCE, Patience, Span};
+use lune_waits::{PATIENCE, Patience, Span, eventually, eventually_async};
 use luned::api;
 use luned::folder::{self, Folder};
 use luned::{Answer, RoundTrip};
@@ -602,6 +602,16 @@ impl Host {
         self.runtime.path().join("lune")
     }
 
+    pub fn until_the_folder_is_let_go(&self) {
+        let folder = folder_in(self.runtime.path()).expect("no daemon has made its folder");
+        eventually(LET_GO, || let_go(&folder));
+    }
+
+    pub async fn until_the_folder_is_let_go_async(&self) {
+        let folder = folder_in(self.runtime.path()).expect("no daemon has made its folder");
+        eventually_async(LET_GO, async || let_go(&folder)).await;
+    }
+
     pub fn host(&self) -> api::Host {
         let folder = folder_in(self.runtime.path()).expect("no daemon has made its folder");
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -624,6 +634,12 @@ impl Host {
                 .into_host()
         })
     }
+}
+
+const LET_GO: &str = "no child forked by the luned that ended still holds its folder";
+
+fn let_go(folder: &Folder) -> Option<()> {
+    (!folder::held(folder).unwrap()).then_some(())
 }
 
 pub fn folder_in(runtime: &Path) -> Option<Folder> {
