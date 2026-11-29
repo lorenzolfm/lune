@@ -34,7 +34,7 @@ struct NewAgentView: View {
                 }
             }
         }
-        .navigationTitle("New agent in \(project.name)")
+        .navigationTitle("New agent in \(project.tag.name)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
@@ -57,7 +57,7 @@ struct NewAgentView: View {
         Task {
             do {
                 landed = try await luned.newAgent(
-                    on: machine, project: project.id,
+                    on: machine, project: project.tag.id,
                     branch: branch.trimmingCharacters(in: .whitespaces),
                     words: words.trimmingCharacters(in: .whitespacesAndNewlines))
                 failed = nil

@@ -17,6 +17,7 @@ use lune_domain::rows::{self, FlowRow, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{Mergeability, ParsedPullRequests, PullRequest, State, Verdict};
+use lune_protocol::project_colour;
 use lune_protocol::said::Said;
 use lune_protocol::shell::{Doing, Ending, Front};
 use lune_protocol::telemetry::{AgentTelemetry, AgentUsage};
@@ -9137,42 +9138,8 @@ pub fn lit(
     (spans, cells(&shown))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Colour {
-    Blue,
-    Yellow,
-    Purple,
-    Aqua,
-    Orange,
-    Green,
-}
-
-impl Colour {
-    const ALL: [Colour; 6] = [
-        Colour::Blue,
-        Colour::Yellow,
-        Colour::Purple,
-        Colour::Aqua,
-        Colour::Orange,
-        Colour::Green,
-    ];
-}
-
 pub(crate) fn colour_of(project: ProjectId) -> Color {
-    let count = u64::try_from(Colour::ALL.len()).expect("six colours");
-    let at = usize::try_from(project.get() % count).expect("an index below six");
-    hue(Colour::ALL[at])
-}
-
-fn hue(colour: Colour) -> Color {
-    match colour {
-        Colour::Blue => moonlight::BLUE,
-        Colour::Yellow => moonlight::YELLOW,
-        Colour::Purple => moonlight::MAUVE,
-        Colour::Aqua => moonlight::CYAN,
-        Colour::Orange => moonlight::PEACH,
-        Colour::Green => moonlight::GREEN,
-    }
+    moonlight::colour_of(project_colour::of(project.get()))
 }
 
 fn margin(here: bool) -> Span<'static> {
@@ -10069,7 +10036,10 @@ mod tests {
                 cell.symbol(),
                 cell.fg
             );
-            let named = Colour::ALL.map(hue).contains(&cell.bg) && cell.fg == moonlight::INK;
+            let named = project_colour::ALL
+                .map(moonlight::colour_of)
+                .contains(&cell.bg)
+                && cell.fg == moonlight::INK;
             let on = backgrounds.contains(&cell.bg) || named;
             assert!(on, "{:?} on {:?}", cell.symbol(), cell.bg);
         }

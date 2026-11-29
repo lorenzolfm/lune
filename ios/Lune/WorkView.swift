@@ -57,7 +57,8 @@ struct WorkView: View {
                     }
                 }
             case .unhosted?:
-                Text("\(project.name) has no repository on GitHub").foregroundStyle(Palette.mute)
+                Text("\(project.tag.name) has no repository on GitHub")
+                    .foregroundStyle(Palette.mute)
             case nil:
                 if failed == nil {
                     ProgressView()
@@ -77,7 +78,7 @@ struct WorkView: View {
         }
         .navigationDestination(item: $tackling) { marked in
             AskView(
-                place: AskPlace(machine: machine, cwd: project.dir, title: project.name),
+                place: AskPlace(machine: machine, cwd: project.dir, title: project.tag.name),
                 opening: .tackle(marked: marked, asked: marked.asked))
         }
         .refreshable { await load() }
@@ -92,7 +93,7 @@ struct WorkView: View {
 
     private func load() async {
         do {
-            let listed = try await luned.work(on: machine, project: project.id)
+            let listed = try await luned.work(on: machine, project: project.tag.id)
             listing = Listing(listed, keeping: listing)
             failed = nil
         } catch {

@@ -10,6 +10,7 @@ pub mod moonlight;
 pub mod process;
 pub mod program_resume;
 pub mod program_status;
+pub mod project_colour;
 pub mod release;
 pub mod said;
 pub mod shell;

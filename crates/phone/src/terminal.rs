@@ -26,7 +26,7 @@ const CLOSED: &str = "the phone closed this terminal";
 
 const HELD: &str = "the view holds the sender of what it is shown";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct Rgb {
     pub red: u8,
     pub green: u8,
