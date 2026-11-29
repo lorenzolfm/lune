@@ -2,8 +2,11 @@ id: mains-stamp-their-build
 language: rust
 files:
   - crates/lune/src/main.rs
+  - crates/lune/src/bin/**
+  - crates/luned/src/main.rs
   - crates/luned/src/bin/**
   - crates/mux/src/main.rs
+  - crates/mux/src/bin/**
 message: >-
   Stamp the build first in main, with lune_protocol::stamp!(): release::own,
   built and said panic before it, and clap reads said for --version.
