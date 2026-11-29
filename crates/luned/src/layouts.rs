@@ -1724,7 +1724,7 @@ impl Layouts {
             }
             Some(_) | None => {}
         }
-        let mux_closed = self.close_terminals(&terminals)?;
+        let mux_closed = self.close_terminals(&terminals, CloseRollback::Ended)?;
         let kept = self.store.closed(Closing::Project(project));
         let what = format!("project {project}'s terminals");
         let kept = if mux_closed {
@@ -1799,7 +1799,7 @@ impl Layouts {
             let (project, shown) = projects.find(worktree).ok_or_else(unknown)?;
             self.snapshot_worktree_views(project, shown)
         };
-        let mux_closed = self.close_terminals(&terminals)?;
+        let mux_closed = self.close_terminals(&terminals, CloseRollback::LiveIfKnown)?;
         let kept = self.store.closed(Closing::Worktree(worktree));
         let what = format!("worktree {worktree}'s terminals");
         let kept = if mux_closed {
@@ -1869,7 +1869,11 @@ impl Layouts {
         Ok(None)
     }
 
-    fn close_terminals(&mut self, terminals: &[TerminalViewId]) -> Result<bool, Failed> {
+    fn close_terminals(
+        &mut self,
+        terminals: &[TerminalViewId],
+        rollback: CloseRollback,
+    ) -> Result<bool, Failed> {
         assert!(
             terminals.len() <= VIEWS_MAX,
             "at most {VIEWS_MAX} views are kept"
@@ -1896,9 +1900,15 @@ impl Layouts {
             if let Some(key) = known.or_else(found) {
                 if let Err(failure) = self.mux.closed(key) {
                     for closed in done {
-                        if let Err(failed) =
-                            self.closed_with(closed.view(), CloseSource::Ended(None))
-                        {
+                        let source = match rollback {
+                            CloseRollback::LiveIfKnown if self.known.contains_key(&closed) => {
+                                CloseSource::Live
+                            }
+                            CloseRollback::LiveIfKnown | CloseRollback::Ended => {
+                                CloseSource::Ended(None)
+                            }
+                        };
+                        if let Err(failed) = self.closed_with(closed.view(), source) {
                             let why = failed.said();
                             let stays = format!("terminal {closed} closed, and stays: {why}");
                             self.troubles.say(stays);
@@ -3364,7 +3374,15 @@ impl Layouts {
         }
         let snapshots: Vec<ClosedView> = views
             .iter()
-            .map(|view| self.snapshot_closed(project, shown, view, CloseSource::Live))
+            .map(|view| {
+                let source = match view {
+                    View::Terminal(terminal) if !self.known.contains_key(&terminal.id()) => {
+                        CloseSource::Ended(None)
+                    }
+                    _ => CloseSource::Live,
+                };
+                self.snapshot_closed(project, shown, view, source)
+            })
             .collect();
         assert_eq!(
             snapshots.len(),
@@ -4935,6 +4953,12 @@ fn stage_view_name(raw: &str) -> Option<Name> {
 enum CloseSource<'a> {
     Live,
     Ended(Option<&'a server::Terminal>),
+}
+
+#[derive(Clone, Copy)]
+enum CloseRollback {
+    LiveIfKnown,
+    Ended,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -548,7 +548,11 @@ fn bash_resume_runs_before_prompt_command_emits_osc_133_prompt() {
             scratch.path().join(".bashrc"),
             format!(
                 "__emit_prompt() {{ printf '\\033]133;A\\007'; }}\n\
-                 PROMPT_COMMAND=(__emit_prompt)\n\
+                 if [ \"${{BASH_VERSINFO[0]:-0}}\" -gt 5 ] || {{ [ \"${{BASH_VERSINFO[0]:-0}}\" -eq 5 ] && [ \"${{BASH_VERSINFO[1]:-0}}\" -ge 1 ]; }}; then\n\
+                   PROMPT_COMMAND=(__emit_prompt)\n\
+                 else\n\
+                   PROMPT_COMMAND='__emit_prompt'\n\
+                 fi\n\
                  PS1='{}'\n",
                 lune_waits::shell::PROMPT
             ),
