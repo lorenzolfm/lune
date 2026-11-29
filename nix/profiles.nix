@@ -190,12 +190,65 @@ let
     ++ checkDrv "releaseDeps" "release"
     ++ checkDrv "luned" "release";
   devFailures =
-    if devProfile ? opt-level then
+    (
+      if devProfile ? opt-level then
+        [
+          "Cargo.toml: [profile.dev] must not override opt-level so checks inherit unoptimized dev builds"
+        ]
+      else
+        [ ]
+    )
+    ++ (
+      if (devProfile.debug or null) == "line-tables-only" then
+        [ ]
+      else
+        [
+          "Cargo.toml: [profile.dev] must set debug = \"line-tables-only\", so panics name their file and line without full debuginfo filling target/ (got ${
+            builtins.toJSON (devProfile.debug or null)
+          })"
+        ]
+    );
+  debuggerProfile = profile.debugger or null;
+  debuggerFailures =
+    if debuggerProfile == null then
       [
-        "Cargo.toml: [profile.dev] must not override opt-level so checks inherit unoptimized dev builds"
+        "Cargo.toml: [profile.debugger] is missing; the README builds with it for a debugger"
       ]
     else
-      [ ];
+      (
+        if (debuggerProfile.inherits or null) == "dev" then
+          [ ]
+        else
+          [
+            "Cargo.toml: [profile.debugger] must set inherits = \"dev\" so a debugger runs the build the tests run, with debug_assert!, overflow-checks and dev's opt-level 3 crate overrides"
+          ]
+      )
+      ++ (
+        if (debuggerProfile.debug or null) == "full" then
+          [ ]
+        else
+          [
+            "Cargo.toml: [profile.debugger] must set debug = \"full\" so a debugger sees local variables (got ${
+              builtins.toJSON (debuggerProfile.debug or null)
+            })"
+          ]
+      )
+      ++ (
+        if debuggerProfile ? opt-level then
+          [
+            "Cargo.toml: [profile.debugger] must not override opt-level so a debugger steps through the unoptimized code the tests run"
+          ]
+        else
+          [ ]
+      )
+      ++ (
+        if (debuggerProfile.package or { }) == { } && (debuggerProfile.build-override or { }) == { } then
+          [ ]
+        else
+          [
+            "Cargo.toml: [profile.debugger] overrides packages or build-override directly; keep per-crate opt-levels in [profile.dev.package.*] so debugger inherits them"
+          ]
+      );
   releaseFailures =
     if !(profile ? release) then
       [
@@ -331,6 +384,7 @@ in
     ]
 )
 ++ devFailures
+++ debuggerFailures
 ++ checksFailures
 ++ releaseFailures
 ++ derivationFailures

@@ -17,7 +17,7 @@ debug = "line-tables-only"
 
 [profile.debugger]
 inherits = "dev"
-debug = true
+debug = "full"
 
 [profile.checks]
 inherits = "dev"
