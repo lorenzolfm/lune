@@ -651,6 +651,10 @@ impl Mark {
         )
     }
 
+    fn needs_you(&self) -> bool {
+        matches!(self, Mark::Waiting)
+    }
+
     pub fn glyph(&self, spinner_frame: SpinnerFrame) -> (String, Style) {
         let style = Style::new();
         match self {
@@ -756,18 +760,18 @@ struct Tally {
     dots: usize,
     busy: usize,
     shell: usize,
-    flows: usize,
+    flows_waiting: usize,
 }
 
 impl Tally {
     fn of(by_view: &[Shows<'_>], flow: Option<&FlowRow>) -> Tally {
         let marks = || by_view.iter().filter_map(Shows::mark);
         Tally {
-            waiting: marks().filter(|mark| **mark == Mark::Waiting).count(),
+            waiting: marks().filter(|mark| mark.needs_you()).count(),
             dots: by_view.iter().filter(|shows| shows.dotted()).count(),
             busy: marks().filter(|mark| **mark == Mark::Busy).count(),
             shell: marks().filter(|mark| **mark == Mark::Shell).count(),
-            flows: usize::from(flow.is_some_and(|flow| flow.badge_kind.needs_you())),
+            flows_waiting: usize::from(flow.is_some_and(|flow| flow.badge_kind.needs_you())),
         }
     }
 
@@ -777,12 +781,12 @@ impl Tally {
             dots: sum.dots + it.dots,
             busy: sum.busy + it.busy,
             shell: sum.shell + it.shell,
-            flows: sum.flows + it.flows,
+            flows_waiting: sum.flows_waiting + it.flows_waiting,
         })
     }
 
     fn needs_you(self) -> bool {
-        self.waiting > 0 || self.flows > 0
+        self.waiting > 0 || self.flows_waiting > 0
     }
 }
 
@@ -1207,7 +1211,7 @@ impl Row {
             } => false,
             Row::View { marked, .. } => marked
                 .as_ref()
-                .is_some_and(|marked| marked.mark == Mark::Waiting),
+                .is_some_and(|marked| marked.mark.needs_you()),
         }
     }
 
@@ -1225,6 +1229,15 @@ enum Under {
     Rows,
     Folded,
     Empty,
+}
+
+impl Under {
+    fn hides_rows(self) -> bool {
+        match self {
+            Under::Folded | Under::Empty => true,
+            Under::Rows => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4765,6 +4778,8 @@ impl SidebarState {
                             Under::Empty
                         };
                         let here = on && here_worktree.as_ref() == Some(&worktree.place);
+                        let flow_needs_you = tally.flows_waiting > 0;
+                        let hides_waiting = under.hides_rows() && tally.waiting > 0;
                         project_rows.push(Row::Worktree {
                             machine: machine.clone(),
                             place: worktree.place.clone(),
@@ -4776,8 +4791,7 @@ impl SidebarState {
                             colour,
                             badge: Badge::of(tally, under == Under::Folded),
                             flow: worktree.flow.clone(),
-                            needs_you: tally.flows > 0
-                                || (under != Under::Rows && tally.waiting > 0),
+                            needs_you: flow_needs_you || hides_waiting,
                         });
                         if let Some(found) = worktree_found {
                             let at = Spot::on(&machine, Place::Worktree(worktree.place.clone()));
@@ -4811,7 +4825,7 @@ impl SidebarState {
                     here: project_here,
                     colour,
                     badge: Badge::of(tally, under == Under::Folded),
-                    needs_you: under != Under::Rows && tally.needs_you(),
+                    needs_you: under.hides_rows() && tally.needs_you(),
                 });
                 machine_rows.append(&mut project_rows);
             }
@@ -5073,28 +5087,65 @@ impl SidebarState {
     }
 
     fn light_needs_you(&mut self) {
-        let mut needing: Vec<usize> = (0..self.rows.len())
+        let mut stops_needing_you: Vec<usize> = (0..self.rows.len())
             .filter(|at| self.rows[*at].needs_you())
-            .filter_map(|at| (at..self.rows.len()).find(|stop| self.stops(*stop)))
+            .map(|at| self.light_needs_you_stop(at))
             .collect();
-        needing.dedup();
+        stops_needing_you.dedup();
+        assert!(
+            stops_needing_you.is_sorted_by(|above, below| above < below),
+            "the stops that need you are distinct and in row order"
+        );
         let lit = self.lit_index();
         let to = match lit {
-            Some(lit) if needing.contains(&lit) => {
-                let below = needing.iter().find(|at| **at > lit);
-                below.or(needing.first()).copied()
+            Some(lit) if stops_needing_you.contains(&lit) => {
+                let below = stops_needing_you.iter().find(|at| **at > lit);
+                below.or(stops_needing_you.first()).copied()
             }
-            Some(lit) => needing
+            Some(lit) => stops_needing_you
                 .iter()
                 .min_by_key(|at| (at.abs_diff(lit), **at < lit))
                 .copied(),
-            None => needing.first().copied(),
+            None => stops_needing_you.first().copied(),
         };
         match to {
-            Some(to) if Some(to) != lit => self.light(self.rows[to].spot()),
-            Some(_) => self.notify("nothing else needs you".to_owned()),
-            None => self.notify("nothing needs you".to_owned()),
+            Some(to) if Some(to) != lit => {
+                assert!(self.stops(to), "the highlight moves to a stop");
+                self.light(self.rows[to].spot());
+            }
+            Some(to) => {
+                assert_eq!(stops_needing_you, [to], "only the lit row needs you");
+                self.notify("nothing else needs you".to_owned());
+            }
+            None => {
+                assert!(stops_needing_you.is_empty(), "nothing needs you");
+                self.notify("nothing needs you".to_owned());
+            }
         }
+    }
+
+    fn light_needs_you_stop(&self, at: usize) -> usize {
+        assert!(self.rows[at].needs_you(), "the row needs you");
+        if self.stops(at) {
+            return at;
+        }
+        assert!(
+            matches!(
+                self.rows[at],
+                Row::Worktree {
+                    under: Under::Rows,
+                    ..
+                }
+            ),
+            "only a worktree that lists its views needs you without being a stop"
+        );
+        let view = at + 1;
+        assert!(
+            matches!(self.rows.get(view), Some(Row::View { .. })),
+            "a worktree that lists its views has its first view below it"
+        );
+        assert!(self.stops(view), "a view is a stop");
+        view
     }
 
     fn toggle(&mut self, now: SystemTime) {
@@ -12148,7 +12199,7 @@ mod tests {
         assert_eq!(rows(&mut sidebar)[6..], marked);
     }
 
-    fn needing(views: &[u32], waiting: &[u32]) -> Host {
+    fn views_waiting(views: &[u32], waiting: &[u32]) -> Host {
         let shown = views
             .iter()
             .map(|id| view(*id, 0, "/w/a", "claude"))
@@ -12172,7 +12223,7 @@ mod tests {
     #[test]
     fn n_lights_the_nearest_row_that_needs_you_then_each_below_it_round_to_the_top() {
         let mut sidebar = fresh();
-        sidebar.hear(needing(&[1, 2, 3, 4, 5, 6], &[2, 6]));
+        sidebar.hear(views_waiting(&[1, 2, 3, 4, 5, 6], &[2, 6]));
         sidebar.focus(Keys::Sidebar, test_wall());
         let s = |view| own_view_of("s", 1, view);
         sidebar.light(Spot::Local(s(3)));
@@ -19246,7 +19297,7 @@ mod tests {
             dots: 1,
             busy: 1,
             shell: 0,
-            flows: 0,
+            flows_waiting: 0,
         };
         assert_eq!(Badge::of(busy_and_dot, false), None);
         assert_eq!(Badge::of(busy_and_dot, true), Some(Badge::New));
@@ -19255,7 +19306,7 @@ mod tests {
             dots: 0,
             busy: 1,
             shell: 0,
-            flows: 0,
+            flows_waiting: 0,
         };
         assert_eq!(Badge::of(busy_only, false), None);
         assert_eq!(Badge::of(busy_only, true), Some(Badge::Busy));
@@ -19264,7 +19315,7 @@ mod tests {
             dots: 1,
             busy: 1,
             shell: 0,
-            flows: 0,
+            flows_waiting: 0,
         };
         assert_eq!(
             Badge::of(waiting_all, false),
