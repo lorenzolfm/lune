@@ -188,7 +188,10 @@ fn pi_sessions_kept(registry: &FlowRegistry) -> Vec<PathBuf> {
     registry
         .iter()
         .filter(|(_, run)| run.harness == FlowHarness::Pi)
-        .filter_map(|(_, run)| run.resume_session())
+        .flat_map(|(_, run)| {
+            let past = run.past_steps.iter().map(|step| &step.session_id);
+            run.resume_session().into_iter().chain(past)
+        })
         .map(|session| PathBuf::from(session.as_str()))
         .collect()
 }
@@ -315,6 +318,11 @@ struct Actor {
     control_failure: Option<String>,
 }
 
+struct Opening {
+    view_name: String,
+    replaces: Option<ViewId>,
+}
+
 enum StepPrompt {
     Stage {
         dir: String,
@@ -438,6 +446,15 @@ impl Actor {
         }
     }
 
+    fn settle_ended(&mut self, worktree: WorktreeId) {
+        match self.registry.get(worktree) {
+            Some(run) if run.is_active() => return,
+            Some(_) => self.cleanup_step_files(worktree),
+            None => self.forget_flow_files(worktree),
+        }
+        self.last_pr_poll.remove(&worktree);
+    }
+
     fn step_running(&self, view: ViewId) -> bool {
         layouts::ask(&self.layouts, |answer| layouts::Command::StepRunning {
             view,
@@ -474,7 +491,7 @@ impl Actor {
         };
         let effects = self.registry.start(worktree, spec, mode, harness, entry)?;
         self.bump_generation(worktree);
-        self.cleanup_step_files(worktree);
+        self.forget_flow_files(worktree);
         self.dirty = true;
         self.dispatch(effects, worker_tx);
         self.flush_dirty();
@@ -521,14 +538,7 @@ impl Actor {
         }
         self.control_failure = None;
         self.dispatch(effects, worker_tx);
-        if self
-            .registry
-            .get(worktree)
-            .is_none_or(|run| !run.is_active())
-        {
-            self.forget_flow_files(worktree);
-            self.last_pr_poll.remove(&worktree);
-        }
+        self.settle_ended(worktree);
         self.flush_dirty();
         if let Some(why) = self.control_failure.take() {
             return Err(why);
@@ -702,14 +712,7 @@ impl Actor {
         };
         let effects = self.registry.handle(done.worktree, event);
         self.dirty = true;
-        if self
-            .registry
-            .get(done.worktree)
-            .is_none_or(|run| !run.is_active())
-        {
-            self.forget_flow_files(done.worktree);
-            self.last_pr_poll.remove(&done.worktree);
-        }
+        self.settle_ended(done.worktree);
         self.dispatch(effects, worker_tx);
         if let Some(view) = opened
             && let Some(exit) = self.unclaimed_exits.remove(&view)
@@ -742,6 +745,14 @@ impl Actor {
             .handle(done.worktree, FlowEvent::AbandonedViewOpened { view });
         log_alerts(effects);
         self.dirty = true;
+        let adopted = self
+            .registry
+            .get(done.worktree)
+            .and_then(FlowRun::active_view)
+            == Some(view);
+        if !adopted {
+            self.close_step_view(Some(view));
+        }
     }
 
     fn exited(
@@ -860,6 +871,7 @@ impl Actor {
                 view_name,
                 harness,
                 stage,
+                replaces,
             } => {
                 let pr_url = self
                     .registry
@@ -868,6 +880,7 @@ impl Actor {
                 let dir = match self.worktree_dir(worktree) {
                     Ok(dir) => dir,
                     Err(why) => {
+                        self.close_step_view(replaces);
                         self.dirty = true;
                         return self
                             .registry
@@ -877,11 +890,15 @@ impl Actor {
                 let generation = self.generation(worktree);
                 let argv =
                     move || ops::interactive_stage_argv(&dir, harness, &stage, pr_url.as_ref());
+                let opening = Opening {
+                    view_name,
+                    replaces,
+                };
                 self.spawn_open_terminal(
                     worktree,
                     generation,
                     WorkerKind::Operation,
-                    view_name,
+                    opening,
                     argv,
                     worker_tx,
                 )
@@ -892,6 +909,7 @@ impl Actor {
                 harness,
                 stage,
                 timeout_secs,
+                replaces,
             } => {
                 let pr_url = self
                     .registry
@@ -900,6 +918,7 @@ impl Actor {
                 let dir = match self.worktree_dir(worktree) {
                     Ok(dir) => dir,
                     Err(why) => {
+                        self.close_step_view(replaces);
                         self.dirty = true;
                         return self
                             .registry
@@ -907,9 +926,13 @@ impl Actor {
                     }
                 };
                 let prompt = StepPrompt::Stage { dir, stage, pr_url };
+                let opening = Opening {
+                    view_name,
+                    replaces,
+                };
                 self.open_unattended_step(
                     worktree,
-                    view_name,
+                    opening,
                     harness,
                     prompt,
                     timeout_secs,
@@ -922,14 +945,22 @@ impl Actor {
                 harness,
                 prompt,
                 timeout_secs,
+                replaces,
             } => self.open_unattended_step(
                 worktree,
-                view_name,
+                Opening {
+                    view_name,
+                    replaces,
+                },
                 harness,
                 StepPrompt::Helper(prompt),
                 timeout_secs,
                 worker_tx,
             ),
+            FlowEffect::CloseStepView { view, .. } => {
+                self.close_step_view(Some(view));
+                Vec::new()
+            }
             FlowEffect::OpenTakeOver {
                 worktree,
                 view_name,
@@ -1163,7 +1194,7 @@ impl Actor {
     fn open_unattended_step(
         &mut self,
         worktree: WorktreeId,
-        view_name: String,
+        opening: Opening,
         harness: FlowHarness,
         prompt: StepPrompt,
         timeout_secs: u64,
@@ -1180,6 +1211,7 @@ impl Actor {
             match self.store.run_dir().and_then(|dir| Ok((dir, pi_session?))) {
                 Ok(found) => found,
                 Err(why) => {
+                    self.close_step_view(opening.replaces);
                     self.dirty = true;
                     return self
                         .registry
@@ -1199,7 +1231,7 @@ impl Actor {
         self.stop_files.insert(worktree, files.stop.clone());
         let lune_bin = ops::lune_binary();
         let generation = self.generation(worktree);
-        let stage_label = view_name.clone();
+        let stage_label = opening.view_name.clone();
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
             let (prompt, followup) = prompt.texts(harness);
@@ -1221,7 +1253,39 @@ impl Actor {
             ops::unattended_step_argv(&lune_bin, harness, &stage_label, &files, timeout_secs)
         };
         let kind = WorkerKind::OpenStep { stop };
-        self.spawn_open_terminal(worktree, generation, kind, view_name, argv, worker_tx)
+        self.spawn_open_terminal(worktree, generation, kind, opening, argv, worker_tx)
+    }
+
+    fn close_step_view(&mut self, view: Option<ViewId>) {
+        let Some(view) = view else {
+            return;
+        };
+        let Some(slot) = try_acquire_worker(&self.workers_active) else {
+            log::say(&format!(
+                "flow view {view} stays open: worker limit {WORKERS_MAX} reached"
+            ));
+            return;
+        };
+        let layouts = self.layouts.clone();
+        let spawned = thread::Builder::new()
+            .name("flow-close".to_owned())
+            .spawn(move || {
+                let _slot = slot;
+                let closed = layouts::ask(&layouts, |answer| layouts::Command::CloseFlowView {
+                    view,
+                    answer,
+                });
+                match closed {
+                    Some(Ok(())) => {}
+                    Some(Err(why)) => log::say(&format!("flow view {view} did not close: {why}")),
+                    None => log::say(&format!(
+                        "flow view {view} did not close: the layouts actor stopped"
+                    )),
+                }
+            });
+        if let Err(error) = spawned {
+            log::say(&format!("flow view {view} did not close: {error}"));
+        }
     }
 
     fn stop_step(&mut self, worktree: WorktreeId, view: ViewId) {
@@ -1288,20 +1352,33 @@ impl Actor {
         worktree: WorktreeId,
         generation: u64,
         kind: WorkerKind,
-        view_name: String,
+        opening: Opening,
         argv: impl FnOnce() -> Result<Argv, String> + Send + 'static,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
         let layouts = self.layouts.clone();
         self.spawn_worker(worktree, generation, kind, worker_tx, move || {
+            let Opening {
+                view_name,
+                replaces,
+            } = opening;
             let argv = match argv() {
                 Ok(argv) => argv,
-                Err(why) => return FlowEvent::ViewOpenFailed { why },
+                Err(why) => {
+                    if let Some(view) = replaces {
+                        let _ = layouts::ask(&layouts, |answer| layouts::Command::CloseFlowView {
+                            view,
+                            answer,
+                        });
+                    }
+                    return FlowEvent::ViewOpenFailed { why };
+                }
             };
             let opened = layouts::ask(&layouts, |answer| layouts::Command::OpenNamedTerminal {
                 worktree,
                 name: view_name,
                 opens: Opens::Command(argv),
+                replaces,
                 answer,
             });
             match opened {
@@ -1408,6 +1485,7 @@ fn take_over(
         worktree,
         name: view_name,
         opens: Opens::Command(argv),
+        replaces: None,
         answer,
     })
     .ok_or_else(|| "layouts stopped".to_owned())?
@@ -1447,6 +1525,14 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .iter()
             .map(|&control| control.to_api().into())
             .collect(),
+        past_steps: summary
+            .past_steps
+            .iter()
+            .map(|step| api::FlowPastStep {
+                name: step.name.clone(),
+                session_id: step.session_id.as_str().to_owned(),
+            })
+            .collect(),
     }
 }
 
@@ -1464,6 +1550,7 @@ mod tests {
         worker_tx: SyncSender<WorkerDone>,
         worker_rx: Receiver<WorkerDone>,
         step_running: Arc<AtomicBool>,
+        closed: Receiver<ViewId>,
         folder: tempfile::TempDir,
     }
 
@@ -1475,7 +1562,10 @@ mod tests {
         ViewId::of(id).unwrap()
     }
 
-    fn fake_layouts(step_running: Arc<AtomicBool>) -> SyncSender<layouts::Command> {
+    fn fake_layouts(
+        step_running: Arc<AtomicBool>,
+        closed: mpsc::Sender<ViewId>,
+    ) -> SyncSender<layouts::Command> {
         let (send, commands) = mpsc::sync_channel::<layouts::Command>(16);
         thread::spawn(move || {
             let mut next_view = 500;
@@ -1484,9 +1574,18 @@ mod tests {
                     layouts::Command::StepRunning { answer, .. } => {
                         let _ = answer.send(step_running.load(Ordering::SeqCst));
                     }
-                    layouts::Command::OpenNamedTerminal { answer, .. } => {
+                    layouts::Command::OpenNamedTerminal {
+                        answer, replaces, ..
+                    } => {
                         next_view += 1;
                         let _ = answer.send(Ok(view(next_view)));
+                        if let Some(replaced) = replaces {
+                            let _ = closed.send(replaced);
+                        }
+                    }
+                    layouts::Command::CloseFlowView { view, answer } => {
+                        let _ = closed.send(view);
+                        let _ = answer.send(Ok(()));
                     }
                     layouts::Command::FocusView { answer, .. } => {
                         let _ = answer.send(Ok(()));
@@ -1507,7 +1606,8 @@ mod tests {
         thread::spawn(move || for _ in core_rx {});
         let (wake_github, _) = mpsc::sync_channel(1);
         let step_running = Arc::new(AtomicBool::new(false));
-        let layouts = fake_layouts(Arc::clone(&step_running));
+        let (tell_closed, closed) = mpsc::channel();
+        let layouts = fake_layouts(Arc::clone(&step_running), tell_closed);
         let mut actor = Actor::new(
             FlowRegistry::default(),
             store,
@@ -1525,6 +1625,7 @@ mod tests {
             worker_tx,
             worker_rx,
             step_running,
+            closed,
             folder,
         }
     }
@@ -1735,6 +1836,42 @@ mod tests {
             .unwrap();
         assert!(h.actor.registry.get(wt(1)).is_none());
         assert!(stop.exists(), "abort leaves the step its stop file");
+    }
+
+    #[test]
+    fn a_passed_step_s_view_gives_way_to_the_next_and_abort_closes_the_last() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let opened = h.next_worker_event();
+        assert_eq!(opened, FlowEvent::ViewOpened { view: view(501) });
+        let done = worker_done(&h, opened);
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: view(501),
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let _checked_in_a_folder_with_no_git = h.next_worker_event();
+        let passed = worker_done(&h, FlowEvent::StagePostConditionsChecked(Ok(())));
+        h.actor.handle_worker_done(passed, &h.worker_tx);
+        let opened = h.next_worker_event();
+        assert_eq!(opened, FlowEvent::ViewOpened { view: view(502) });
+        assert_eq!(
+            lune_waits::heard("the passed step's view closes", &h.closed),
+            view(501)
+        );
+        let done = worker_done(&h, opened);
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        assert_eq!(
+            lune_waits::heard("the aborted step's view closes", &h.closed),
+            view(502)
+        );
     }
 
     #[test]

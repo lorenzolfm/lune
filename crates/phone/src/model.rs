@@ -1049,6 +1049,7 @@ mod tests {
                 api::FlowControl::TakeOver.into(),
                 api::FlowControl::Abort.into(),
             ],
+            past_steps: Vec::new(),
         }
     }
 
@@ -1814,6 +1815,7 @@ mod tests {
             active_view: None,
             resume_session: None,
             controls: vec![api::FlowControl::Advance.into()],
+            past_steps: Vec::new(),
         };
         let confirming = flow_of(&summary(api::FlowBadgeKind::ConfirmMerge)).unwrap();
         assert_eq!(confirming.badge_kind, FlowBadgeKind::ConfirmMerge);

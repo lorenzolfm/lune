@@ -1589,6 +1589,12 @@ message FlowSummary {
   optional fixed64 active_view = 12;
   optional string resume_session = 13;
   repeated FlowControl controls = 14;
+  repeated FlowPastStep past_steps = 15;
+}
+
+message FlowPastStep {
+  string name = 1;
+  string session_id = 2;
 }
 
 message StartFlowRequest {
