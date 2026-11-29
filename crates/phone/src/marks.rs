@@ -292,10 +292,11 @@ impl<'a> Visited<'a> {
 }
 
 pub(crate) fn read_agent(mut agent: Agent, visited: &Visited<'_>) -> Agent {
-    let Some(terminal) = agent.terminal.as_ref() else {
-        return agent;
+    let read = match agent.terminal.as_ref() {
+        Some(terminal) => visited.read(terminal, &agent.mark, agent.since),
+        None => agent.mark.read(),
     };
-    if let Some(read) = visited.read(terminal, &agent.mark, agent.since) {
+    if let Some(read) = read {
         agent.mark = read
             .shown()
             .expect("an agent's news reads as a mark of its own");

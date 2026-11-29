@@ -162,6 +162,12 @@ impl v1::Agent {
     }
 
     #[must_use]
+    pub fn seat_rank(&self) -> (bool, Option<(i64, i32)>) {
+        let started = self.started_at.as_ref().map(|at| (at.seconds, at.nanos));
+        (!self.at_a_prompt(), started)
+    }
+
+    #[must_use]
     pub fn live_topic(&self) -> Option<&str> {
         let topic = self.topic.as_deref()?.trim();
         (!topic.is_empty()).then_some(topic)

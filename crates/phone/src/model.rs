@@ -382,6 +382,7 @@ pub struct Agent {
     pub status: Status,
     pub mark: Mark,
     pub since: Option<SystemTime>,
+    pub seated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
@@ -490,28 +491,41 @@ impl Telling {
 #[derive(Default)]
 struct Noting {
     agents: Vec<Stamp>,
+    seated: Vec<bool>,
     at: HashMap<Spot, Stamp>,
 }
 
 impl Noting {
     fn of(seat: &Seat<'_>) -> Noting {
-        let mut noting = Noting {
-            agents: Vec::with_capacity(seat.agents.len()),
-            at: HashMap::with_capacity(seat.agents.len()),
-        };
-        for agent in seat.agents {
-            let stamp = marks::of_agent(agent);
+        let agents: Vec<Stamp> = seat.agents.iter().map(marks::of_agent).collect();
+        let mut seats: HashMap<Spot, usize> = HashMap::with_capacity(seat.agents.len());
+        for (index, agent) in seat.agents.iter().enumerate() {
             let key = agent
                 .terminal
                 .as_ref()
                 .map(|key| TerminalKey::of(seat.name, key));
-            if let Some(Ok(key)) = key {
-                noting.at.entry(key.spot()).or_insert_with(|| stamp.clone());
-            }
-            noting.agents.push(stamp);
+            let Some(Ok(key)) = key else {
+                continue;
+            };
+            seats
+                .entry(key.spot())
+                .and_modify(|seated| {
+                    if agent.seat_rank() < seat.agents[*seated].seat_rank() {
+                        *seated = index;
+                    }
+                })
+                .or_insert(index);
         }
-        assert_eq!(noting.agents.len(), seat.agents.len());
-        noting
+        let mut seated = vec![false; seat.agents.len()];
+        let mut at = HashMap::with_capacity(seats.len());
+        for (spot, index) in seats {
+            assert!(!seated[index], "an agent sits in one terminal");
+            seated[index] = true;
+            at.insert(spot, agents[index].clone());
+        }
+        assert_eq!(agents.len(), seat.agents.len());
+        assert_eq!(seated.iter().filter(|it| **it).count(), at.len());
+        Noting { agents, seated, at }
     }
 
     fn stamp(&self, key: &TerminalKey, shell: Option<&api::Shell>) -> Option<Stamp> {
@@ -525,12 +539,12 @@ impl Noting {
 fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
     let noting = Noting::of(seat);
     let held = held_of(seat, &noting);
-    let stamps = noting.agents;
+    let noted = noting.agents.into_iter().zip(noting.seated);
     let agents: Vec<Agent> = seat
         .agents
         .iter()
-        .zip(stamps)
-        .map(|(agent, stamp)| agent_of(seat, &held, agent, stamp))
+        .zip(noted)
+        .map(|(agent, (stamp, seated))| agent_of(seat, &held, agent, stamp, seated))
         .collect();
     let mut machine = Machine {
         name: seat.name.to_owned(),
@@ -816,7 +830,7 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
     }
 }
 
-fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, stamp: Stamp) -> Agent {
+fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, stamp: Stamp, seated: bool) -> Agent {
     let terminal = agent
         .terminal
         .as_ref()
@@ -848,6 +862,7 @@ fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, stamp: Stamp) -> A
         status: status_of(agent),
         mark: stamp.mark,
         since: stamp.since,
+        seated,
     }
 }
 
@@ -2048,6 +2063,68 @@ mod tests {
             let model = visited("nixos", &host, &[visit("nixos", 3, secs)]);
             assert_eq!(inbox(&model), shown, "visited at {secs}");
         }
+    }
+
+    #[test]
+    fn a_terminal_shows_its_agent_at_a_prompt_else_the_first_started_as_the_sidebar_does() {
+        let sharing = |pid, status, prompt: bool, started| api::Agent {
+            entrypoint: prompt.then(|| "cli".to_owned()),
+            started_at: Some(Timestamp {
+                seconds: started,
+                nanos: 0,
+            }),
+            ..agent(pid, status, 40, Some(3))
+        };
+        let cases = [
+            (
+                [
+                    sharing(1, api::Status::Busy, false, 10),
+                    sharing(2, api::Status::Waiting, true, 20),
+                ],
+                Mark::Waiting,
+                "agent-2",
+            ),
+            (
+                [
+                    sharing(1, api::Status::Waiting, false, 30),
+                    sharing(2, api::Status::Busy, false, 20),
+                ],
+                Mark::Busy,
+                "agent-2",
+            ),
+        ];
+        for (agents, mark, shown) in cases {
+            let host = api::Host {
+                agents: agents.to_vec(),
+                ..worktree_on(vec![on(3, None)])
+            };
+            let model = told("nixos", &host);
+            assert_eq!(marks(&model), [Some(mark.clone())]);
+            let seated: Vec<(&str, bool)> = model
+                .inbox
+                .iter()
+                .map(|it| (it.name.as_str(), it.seated))
+                .collect();
+            assert_eq!(seated.iter().filter(|it| it.1).count(), 1);
+            assert!(seated.contains(&(shown, true)), "{seated:?} shows {mark:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_with_no_terminal_to_visit_reads_its_news_as_seen() {
+        let host = api::Host {
+            agents: vec![
+                agent(1, api::Status::Idle, 20, None),
+                agent(2, api::Status::Error, 30, None),
+            ],
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        assert_eq!(
+            inbox(&model),
+            [("agent-2", &Mark::Error), ("agent-1", &Mark::Idle)]
+        );
+        assert!(model.inbox.iter().all(|it| !it.seated));
     }
 
     #[test]

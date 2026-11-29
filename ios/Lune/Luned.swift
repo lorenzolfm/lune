@@ -147,7 +147,7 @@ final class Luned {
     }
 
     func agent(at terminal: TerminalKey) -> Agent? {
-        model?.inbox.first { $0.terminal == terminal }
+        model?.inbox.first { $0.terminal == terminal && $0.seated }
     }
 
     func project(at seat: ProjectSeat) -> Project? {

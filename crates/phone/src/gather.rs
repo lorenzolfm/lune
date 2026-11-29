@@ -324,6 +324,7 @@ mod tests {
             status: Status::Busy,
             mark: Mark::Busy,
             since: Some(at(since)),
+            seated: true,
         }
     }
 
