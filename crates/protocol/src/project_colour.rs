@@ -10,8 +10,10 @@ pub const ALL: [Rgb; 6] = [
 ];
 
 #[must_use]
-pub const fn of(project: u64) -> Rgb {
-    ALL[(project % ALL.len() as u64) as usize]
+pub fn of(project: u64) -> Rgb {
+    let count = u64::try_from(ALL.len()).expect("six colours");
+    let at = usize::try_from(project % count).expect("an index below six");
+    ALL[at]
 }
 
 #[cfg(test)]
@@ -27,5 +29,11 @@ mod tests {
             [BLUE, YELLOW, MAUVE, CYAN, PEACH, GREEN, BLUE, YELLOW]
         );
         assert_eq!(of(u64::MAX), of(u64::MAX % 6));
+    }
+
+    #[test]
+    fn no_two_projects_in_a_row_of_six_share_a_colour() {
+        let distinct: std::collections::HashSet<Rgb> = ALL.into_iter().collect();
+        assert_eq!(distinct.len(), ALL.len());
     }
 }

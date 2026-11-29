@@ -9902,8 +9902,10 @@ mod tests {
                 cell.symbol(),
                 cell.fg
             );
-            let named =
-                (0..6).map(moonlight::project).any(|it| it == cell.bg) && cell.fg == moonlight::INK;
+            let named = lune_protocol::project_colour::ALL
+                .map(moonlight::colour_of)
+                .contains(&cell.bg)
+                && cell.fg == moonlight::INK;
             let on = backgrounds.contains(&cell.bg) || named;
             assert!(on, "{:?} on {:?}", cell.symbol(), cell.bg);
         }

@@ -19,8 +19,8 @@ struct AgentView: View {
                 Section {
                     Label(agent.machine, systemImage: "desktopcomputer")
                         .foregroundStyle(Palette.mute)
-                    if let placed = agent.placed, let place = agent.place {
-                        ProjectLabel(name: place, colour: placed.projectColour)
+                    if let placed = agent.placed {
+                        ProjectLabel(name: placed.words, colour: placed.projectColour)
                             .foregroundStyle(Palette.mute)
                     }
                     HStack {

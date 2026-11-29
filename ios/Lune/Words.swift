@@ -4,9 +4,11 @@ extension Agent {
     var waits: Bool {
         if case .waiting = status { true } else { false }
     }
+}
 
-    var place: String? {
-        placed.map { "\($0.projectName) › \($0.worktreeName)" }
+extension Placed {
+    var words: String {
+        "\(projectName) › \(worktreeName)"
     }
 }
 

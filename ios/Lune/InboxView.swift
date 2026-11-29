@@ -179,8 +179,8 @@ private struct AgentRow: View {
                 }
             }
             OnMachine(machine: agent.machine) {
-                if let placed = agent.placed, let place = agent.place {
-                    ProjectLabel(name: place, colour: placed.projectColour)
+                if let placed = agent.placed {
+                    ProjectLabel(name: placed.words, colour: placed.projectColour)
                         .font(.subheadline)
                         .foregroundStyle(Palette.mute)
                         .lineLimit(1)
