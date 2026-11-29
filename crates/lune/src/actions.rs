@@ -341,6 +341,7 @@ actions! {
     Quit,
     Search,
     Unread,
+    NeedsYou,
     Reorder,
     PastedWorktree,
     PastedReview,
@@ -359,6 +360,7 @@ actions! {
 pub enum Command {
     Search,
     Unread,
+    NeedsYou,
     Reorder,
     Quit,
 }
@@ -369,6 +371,7 @@ impl Command {
         match action {
             Action::Search => Some(Command::Search),
             Action::Unread => Some(Command::Unread),
+            Action::NeedsYou => Some(Command::NeedsYou),
             Action::Reorder => Some(Command::Reorder),
             Action::Quit => Some(Command::Quit),
             _ => None,
@@ -782,6 +785,11 @@ impl Action {
             ),
             Action::Search => spec("Search", &["find", "filter"], Placement::Sidebar('/')),
             Action::Unread => spec("Unread", &["mark", "read", "dot"], Placement::Sidebar('u')),
+            Action::NeedsYou => spec(
+                "Nearest that needs you",
+                &["waiting", "jump", "attention", "blocked"],
+                Placement::Sidebar('n'),
+            ),
             Action::Reorder => spec("Reorder", &["move", "select"], Placement::Sidebar('v')),
             Action::PastedWorktree => spec(
                 "Worktree",

@@ -1042,6 +1042,16 @@ impl FlowBadgeKind {
     }
 
     #[must_use]
+    pub const fn needs_you(self) -> bool {
+        match self {
+            FlowBadgeKind::WaitingInteractive
+            | FlowBadgeKind::ConfirmMerge
+            | FlowBadgeKind::Paused => true,
+            FlowBadgeKind::Running | FlowBadgeKind::Merged | FlowBadgeKind::ReadyToMerge => false,
+        }
+    }
+
+    #[must_use]
     pub const fn to_api(self) -> api::FlowBadgeKind {
         match self {
             FlowBadgeKind::Running => api::FlowBadgeKind::Running,

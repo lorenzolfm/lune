@@ -651,6 +651,10 @@ impl Mark {
         )
     }
 
+    fn needs_you(&self) -> bool {
+        matches!(self, Mark::Waiting)
+    }
+
     pub fn glyph(&self, spinner_frame: SpinnerFrame) -> (String, Style) {
         let style = Style::new();
         match self {
@@ -756,16 +760,18 @@ struct Tally {
     dots: usize,
     busy: usize,
     shell: usize,
+    flows_waiting: usize,
 }
 
 impl Tally {
-    fn of(by_view: &[Shows<'_>]) -> Tally {
+    fn of(by_view: &[Shows<'_>], flow: Option<&FlowRow>) -> Tally {
         let marks = || by_view.iter().filter_map(Shows::mark);
         Tally {
-            waiting: marks().filter(|mark| **mark == Mark::Waiting).count(),
+            waiting: marks().filter(|mark| mark.needs_you()).count(),
             dots: by_view.iter().filter(|shows| shows.dotted()).count(),
             busy: marks().filter(|mark| **mark == Mark::Busy).count(),
             shell: marks().filter(|mark| **mark == Mark::Shell).count(),
+            flows_waiting: usize::from(flow.is_some_and(|flow| flow.badge_kind.needs_you())),
         }
     }
 
@@ -775,7 +781,12 @@ impl Tally {
             dots: sum.dots + it.dots,
             busy: sum.busy + it.busy,
             shell: sum.shell + it.shell,
+            flows_waiting: sum.flows_waiting + it.flows_waiting,
         })
+    }
+
+    fn needs_you(self) -> bool {
+        self.waiting > 0 || self.flows_waiting > 0
     }
 }
 
@@ -950,7 +961,7 @@ enum Row {
 enum Heads {
     Nothing,
     Projects {
-        folded: bool,
+        folded: Option<Hidden>,
         here: bool,
         badge: Option<Badge>,
     },
@@ -1183,6 +1194,29 @@ impl Row {
         }
     }
 
+    fn needs_you(&self) -> bool {
+        match self {
+            Row::Machine {
+                heads: Heads::Projects { folded, .. },
+                ..
+            } => *folded == Some(Hidden::NeedsYou),
+            Row::Machine {
+                heads: Heads::Nothing,
+                ..
+            } => false,
+            Row::Project { under, .. } => under.hidden() == Some(Hidden::NeedsYou),
+            Row::Worktree { under, flow, .. } => {
+                under.hidden() == Some(Hidden::NeedsYou)
+                    || flow
+                        .as_ref()
+                        .is_some_and(|flow| flow.badge_kind.needs_you())
+            }
+            Row::View { marked, .. } => marked
+                .as_ref()
+                .is_some_and(|marked| marked.mark.needs_you()),
+        }
+    }
+
     fn since(&self) -> Option<SystemTime> {
         match self {
             Row::Machine { away, .. } => away.as_ref().and_then(|away| away.said().1),
@@ -1195,8 +1229,37 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Under {
     Rows,
-    Folded,
-    Empty,
+    Folded(Hidden),
+    Empty(Hidden),
+}
+
+impl Under {
+    fn hidden(self) -> Option<Hidden> {
+        match self {
+            Under::Folded(hidden) | Under::Empty(hidden) => Some(hidden),
+            Under::Rows => None,
+        }
+    }
+
+    fn folded(self) -> bool {
+        matches!(self, Under::Folded(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hidden {
+    NeedsYou,
+    Quiet,
+}
+
+impl Hidden {
+    fn of(tally: Tally) -> Hidden {
+        if tally.needs_you() {
+            Hidden::NeedsYou
+        } else {
+            Hidden::Quiet
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4602,7 +4665,7 @@ impl SidebarState {
                         replaced.is_none(),
                         "each worktree on a machine has a distinct id"
                     );
-                    let tally = Tally::of(&by_view);
+                    let tally = Tally::of(&by_view, worktree.flow.as_deref());
                     counts.waiting += tally.waiting;
                     counts.new += tally.dots;
                     counts.busy += tally.busy;
@@ -4732,9 +4795,9 @@ impl SidebarState {
                         let under = if !shown.is_empty() {
                             Under::Rows
                         } else if worktree_folded {
-                            Under::Folded
+                            Under::Folded(Hidden::of(tally))
                         } else {
-                            Under::Empty
+                            Under::Empty(Hidden::of(tally))
                         };
                         let here = on && here_worktree.as_ref() == Some(&worktree.place);
                         project_rows.push(Row::Worktree {
@@ -4746,7 +4809,7 @@ impl SidebarState {
                             under,
                             here,
                             colour,
-                            badge: Badge::of(tally, under == Under::Folded),
+                            badge: Badge::of(tally, under.folded()),
                             flow: worktree.flow.clone(),
                         });
                         if let Some(found) = worktree_found {
@@ -4769,7 +4832,12 @@ impl SidebarState {
                     weigh(lead.map_or_else(project_spot, |(at, _)| at), named);
                 }
                 let under = if project_rows.is_empty() {
-                    if folded { Under::Folded } else { Under::Empty }
+                    let hidden = Hidden::of(tally);
+                    if folded {
+                        Under::Folded(hidden)
+                    } else {
+                        Under::Empty(hidden)
+                    }
                 } else {
                     Under::Rows
                 };
@@ -4780,7 +4848,7 @@ impl SidebarState {
                     under,
                     here: project_here,
                     colour,
-                    badge: Badge::of(tally, under == Under::Folded),
+                    badge: Badge::of(tally, under.folded()),
                 });
                 machine_rows.append(&mut project_rows);
             }
@@ -4790,7 +4858,7 @@ impl SidebarState {
                 continue;
             }
             let heads = Heads::Projects {
-                folded: machine_folded,
+                folded: machine_folded.then_some(Hidden::of(machine_tally)),
                 here: machine_here,
                 badge: Badge::of(machine_tally, machine_folded),
             };
@@ -4980,7 +5048,7 @@ impl SidebarState {
                 Row::Machine {
                     heads: Heads::Projects { folded, .. },
                     ..
-                } => *folded,
+                } => folded.is_some(),
                 Row::Worktree {
                     under: Under::Rows, ..
                 } => false,
@@ -4990,7 +5058,7 @@ impl SidebarState {
                 }
                 | Row::Project { .. }
                 | Row::Worktree {
-                    under: Under::Folded | Under::Empty,
+                    under: Under::Folded(_) | Under::Empty(_),
                     ..
                 }
                 | Row::View { .. } => true,
@@ -5040,6 +5108,68 @@ impl SidebarState {
         }
     }
 
+    fn light_needs_you(&mut self) {
+        let mut stops_needing_you: Vec<usize> = (0..self.rows.len())
+            .filter(|at| self.rows[*at].needs_you())
+            .filter_map(|at| self.light_needs_you_stop(at))
+            .collect();
+        stops_needing_you.dedup();
+        assert!(
+            stops_needing_you.is_sorted_by(|above, below| above < below),
+            "the stops that need you are distinct and in row order"
+        );
+        let lit = self.lit_index();
+        let to = match lit {
+            Some(lit) if stops_needing_you.contains(&lit) => {
+                let below = stops_needing_you.iter().find(|at| **at > lit);
+                below.or(stops_needing_you.first()).copied()
+            }
+            Some(lit) => stops_needing_you
+                .iter()
+                .min_by_key(|at| (at.abs_diff(lit), **at < lit))
+                .copied(),
+            None => stops_needing_you.first().copied(),
+        };
+        match to {
+            Some(to) if Some(to) != lit => {
+                assert!(self.stops(to), "the highlight moves to a stop");
+                self.light(self.rows[to].spot());
+            }
+            Some(to) => {
+                assert_eq!(stops_needing_you, [to], "only the lit row needs you");
+                self.notify("nothing else needs you".to_owned());
+            }
+            None => {
+                assert!(stops_needing_you.is_empty(), "nothing needs you");
+                self.notify("nothing needs you".to_owned());
+            }
+        }
+    }
+
+    fn light_needs_you_stop(&self, at: usize) -> Option<usize> {
+        assert!(self.rows[at].needs_you(), "the row needs you");
+        let stop = match &self.rows[at] {
+            Row::Worktree {
+                under: Under::Rows, ..
+            } => match self.rows.get(at + 1) {
+                Some(Row::View { .. }) => at + 1,
+                below => {
+                    assert!(
+                        below.is_none() && self.rows.len() == ROWS_MAX,
+                        "a worktree that lists its views has its first view below it, \
+                         unless the row bound cut them"
+                    );
+                    return None;
+                }
+            },
+            Row::Machine { .. } | Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } => {
+                at
+            }
+        };
+        assert!(self.stops(stop), "a row that needs you leads to a stop");
+        Some(stop)
+    }
+
     fn toggle(&mut self, now: SystemTime) {
         let Some(spot) = self.lit_spot().cloned() else {
             return;
@@ -5055,10 +5185,10 @@ impl SidebarState {
         };
         let folding = spot.folding();
         let lifted = match self.row_of(&spot).map(|at| &self.rows[at]) {
-            Some(Row::Worktree { under, .. }) if folded && *under != Under::Rows => spot
+            Some(Row::Worktree { under, .. }) if folded && under.hidden().is_some() => spot
                 .place()
                 .map(|place| Folding::Project(place.listed().project())),
-            Some(Row::Project { under, .. }) if folded && *under != Under::Rows => {
+            Some(Row::Project { under, .. }) if folded && under.hidden().is_some() => {
                 Some(Folding::Machine)
             }
             _ => None,
@@ -5218,6 +5348,7 @@ impl SidebarState {
                 Some(Top::Menu) => return self.open_menu(),
                 Some(Top::Command(Command::Search)) => self.find(String::new(), now.system),
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(now.system),
+                Some(Top::Command(Command::NeedsYou)) => self.light_needs_you(),
                 Some(Top::Command(Command::Reorder)) => self.select(),
                 Some(Top::Command(Command::Quit)) if chord => {}
                 Some(Top::Command(Command::Quit)) => return Asked::Quit,
@@ -8722,6 +8853,7 @@ fn row_lines(
                     folded,
                     here,
                     badge,
+                    ..
                 },
             ..
         } => {
@@ -8740,7 +8872,8 @@ fn row_lines(
             let said = cells(&shown) + cells(&word);
             assert!(said <= room, "a machine's name and word fit their room");
             let gap = room - said;
-            let colour = if *here && *folded {
+            let folded = folded.is_some();
+            let colour = if *here && folded {
                 ACCENT
             } else {
                 moonlight::MUTE
@@ -8748,7 +8881,7 @@ fn row_lines(
             let label = Style::new().fg(colour).add_modifier(Modifier::BOLD);
             let mut spans = vec![
                 Span::raw(" "),
-                Span::styled(if *folded { FOLDED } else { UNFOLDED }, dim),
+                Span::styled(if folded { FOLDED } else { UNFOLDED }, dim),
                 Span::raw(" "),
                 Span::styled(COMPUTER, label),
                 Span::raw(" "),
@@ -8785,7 +8918,7 @@ fn row_lines(
             ..
         } => {
             let session = project.listed();
-            let folded = *under == Under::Folded;
+            let folded = under.folded();
             let badge_span = badge.map(|badge| badge.span(spinner_frame));
             let reserve = badge_span
                 .as_ref()
@@ -8836,7 +8969,7 @@ fn row_lines(
             flow,
             ..
         } => {
-            let folded = *under == Under::Folded;
+            let folded = under.folded();
             let badge_span = badge.map(|badge| badge.span(spinner_frame));
             let reserve = badge_span
                 .as_ref()
@@ -12087,6 +12220,168 @@ mod tests {
         let fish = ViewPlace::new(s, ViewKey::Terminal(fish));
         sit(&mut sidebar, &Place::View(fish));
         assert_eq!(rows(&mut sidebar)[6..], marked);
+    }
+
+    fn views_waiting(views: &[u32], waiting: &[u32]) -> Host {
+        let shown = views
+            .iter()
+            .map(|id| view(*id, 0, "/w/a", "claude"))
+            .collect();
+        let agents = views.iter().map(|id| {
+            let status = if waiting.contains(id) {
+                Status::Waiting
+            } else {
+                Status::Idle
+            };
+            in_own(agent("s", *id, status, None), 1, *id)
+        });
+        host(vec![own_session("s", 1, shown)], agents.collect())
+    }
+
+    fn press_n(sidebar: &mut Sidebar) -> Option<Place> {
+        assert_eq!(sidebar.key(&char('n'), moment(160_000)), Asked::Nothing);
+        lit_place(sidebar)
+    }
+
+    #[test]
+    fn n_lights_the_nearest_row_that_needs_you_then_each_below_it_round_to_the_top() {
+        let mut sidebar = fresh();
+        sidebar.hear(views_waiting(&[1, 2, 3, 4, 5, 6], &[2, 6]));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let s = |view| own_view_of("s", 1, view);
+        sidebar.light(Spot::Local(s(3)));
+        assert_eq!(press_n(&mut sidebar), Some(s(2)));
+        sidebar.light(Spot::Local(s(4)));
+        assert_eq!(press_n(&mut sidebar), Some(s(6)));
+        assert_eq!(press_n(&mut sidebar), Some(s(2)));
+        assert_eq!(press_n(&mut sidebar), Some(s(6)));
+        assert_eq!(sidebar.notice, None);
+    }
+
+    #[test]
+    fn n_lights_a_folded_project_hiding_what_needs_you_and_says_when_nothing_else_does() {
+        let mut sidebar = fresh();
+        let views = |ids: &[u32]| {
+            ids.iter()
+                .map(|id| view(*id, 0, "/w/a", "claude"))
+                .collect()
+        };
+        let agents = |status| vec![in_own(agent("b", 1, status, None), 2, 1)];
+        let sessions = || {
+            vec![
+                own_session("a", 1, views(&[1, 2])),
+                own_session("b", 2, views(&[1])),
+            ]
+        };
+        sidebar.hear(host(sessions(), agents(Status::Waiting)));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        fold(&mut sidebar, "b");
+        sidebar.rebuild(test_wall());
+        sidebar.light(Spot::Local(own_view_of("a", 1, 1)));
+        let b = Place::Session(own_listed("b", 2));
+        assert_eq!(press_n(&mut sidebar), Some(b.clone()));
+        assert_eq!(sidebar.notice, None);
+        assert_eq!(press_n(&mut sidebar), Some(b.clone()));
+        assert_eq!(sidebar.notice.as_deref(), Some("nothing else needs you"));
+        sidebar.hear(host(sessions(), agents(Status::Idle)));
+        assert_eq!(press_n(&mut sidebar), Some(b));
+        assert_eq!(sidebar.notice.as_deref(), Some("nothing needs you"));
+    }
+
+    fn merge_waits_in(projects: Option<&mut api::Projects>, project: u64, tab: u32) {
+        let Some(api::projects::Held::Kept(kept)) =
+            projects.and_then(|projects| projects.held.as_mut())
+        else {
+            panic!("kept projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone");
+        };
+        let flowing = tab_of(project, tab).get();
+        let worktree = clone.worktrees.iter_mut().find(|it| it.id == flowing);
+        worktree.expect("the flowing worktree").flow = Some(api::FlowSummary {
+            worktree: flowing,
+            flow_name: "pr".to_owned(),
+            mode: api::FlowMode::Interactive.into(),
+            harness: Harness::ClaudeCode.into(),
+            step_number: 4,
+            step_total: 4,
+            stage_label: "merge".to_owned(),
+            badge: "4/4 merge".to_owned(),
+            badge_kind: api::FlowBadgeKind::ConfirmMerge.into(),
+            ..api::FlowSummary::default()
+        });
+    }
+
+    #[test]
+    fn n_lights_the_first_view_of_a_worktree_whose_flow_needs_you() {
+        let mut sidebar = fresh();
+        let views = vec![
+            view(1, 0, "/w/a", "fish"),
+            view(2, 0, "/w/a", "fish"),
+            view(3, 1, "/w/b", "fish"),
+            view(4, 1, "/w/b", "fish"),
+        ];
+        let mut host = host(vec![own_session("s", 1, views)], Vec::new());
+        merge_waits_in(host.projects.as_mut(), 1, 1);
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
+        assert_eq!(press_n(&mut sidebar), Some(tab_view_of("s", 1, 1, 3)));
+    }
+
+    #[test]
+    fn n_passes_over_a_worktree_whose_views_the_row_bound_cut() {
+        let mut sidebar = fresh();
+        let tabs = |sizes: &[u32]| {
+            let mut views = Vec::new();
+            for (tab, size) in (0..).zip(sizes) {
+                let first = u32::try_from(views.len()).unwrap() + 1;
+                let cwd = format!("/w/{tab}");
+                views.extend((first..first + size).map(|id| view(id, tab, &cwd, "fish")));
+            }
+            views
+        };
+        let full = || tabs(&[64; 16]);
+        let mut host = host(vec![own_session("s", 1, full())], Vec::new());
+        let mut remotes: Vec<api::Remote> = (1..=6)
+            .map(|at| {
+                remote(
+                    &format!("r{at}"),
+                    up(vec![session("p", 20, full())], Vec::new()),
+                )
+            })
+            .collect();
+        let mut sizes = [64; 15];
+        sizes[13] = 49;
+        sizes[14] = 2;
+        let mut cut = up(vec![session("p", 20, tabs(&sizes))], Vec::new());
+        let Reached::Host(there) = &mut cut else {
+            panic!("a reached host");
+        };
+        merge_waits_in(there.projects.as_mut(), 20, 14);
+        remotes.push(remote("r7", cut));
+        host.remotes = remotes;
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let rows = &sidebar.rows;
+        assert_eq!(rows.len(), ROWS_MAX);
+        let flowing = rows.last().is_some_and(|row| {
+            matches!(
+                row,
+                Row::Worktree {
+                    under: Under::Rows,
+                    ..
+                }
+            ) && row.needs_you()
+        });
+        assert!(
+            flowing,
+            "the last row kept is the worktree whose flow needs you"
+        );
+        sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
+        assert_eq!(press_n(&mut sidebar), Some(own_view_of("s", 1, 1)));
+        assert_eq!(sidebar.notice.as_deref(), Some("nothing needs you"));
     }
 
     fn looked_for(mut host: Host, terminal: u64) -> Host {
@@ -19081,6 +19376,7 @@ mod tests {
             dots: 1,
             busy: 1,
             shell: 0,
+            flows_waiting: 0,
         };
         assert_eq!(Badge::of(busy_and_dot, false), None);
         assert_eq!(Badge::of(busy_and_dot, true), Some(Badge::New));
@@ -19089,6 +19385,7 @@ mod tests {
             dots: 0,
             busy: 1,
             shell: 0,
+            flows_waiting: 0,
         };
         assert_eq!(Badge::of(busy_only, false), None);
         assert_eq!(Badge::of(busy_only, true), Some(Badge::Busy));
@@ -19097,6 +19394,7 @@ mod tests {
             dots: 1,
             busy: 1,
             shell: 0,
+            flows_waiting: 0,
         };
         assert_eq!(
             Badge::of(waiting_all, false),
