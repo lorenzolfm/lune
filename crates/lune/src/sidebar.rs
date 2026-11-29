@@ -6397,6 +6397,12 @@ impl SidebarState {
             self.say_of(taken, notice);
             return Asked::Nothing;
         }
+        if let Err(why) = self.worked(context.machine()) {
+            return self.menu_did_after(
+                taken,
+                Did::Closed(Done::Wrong(format!("menu: {work}: {why}"))),
+            );
+        }
         let (waiting, wants) = WaitingMenu::start_pull(number, context, work, pulls);
         self.menu_did_after(taken, Did::Stays(Menu::Waiting(waiting), wants))
     }
@@ -7797,8 +7803,8 @@ impl SidebarState {
         let context = self.row_context();
         let flow = context.flow()?;
         let keys = match flow.badge_kind {
-            FlowBadgeKind::Paused => "s o take over, s r resume",
-            FlowBadgeKind::ConfirmMerge => "s n merge, s x abort",
+            FlowBadgeKind::Paused => "m s o take over, m s r resume",
+            FlowBadgeKind::ConfirmMerge => "m s n merge, m s x abort",
             FlowBadgeKind::Running
             | FlowBadgeKind::WaitingInteractive
             | FlowBadgeKind::Merged
@@ -14769,6 +14775,45 @@ mod tests {
         assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
         assert_eq!(sidebar.notice.as_deref(), Some("#892 is on its way"));
         assert!(sidebar.open().is_none());
+    }
+
+    #[test]
+    fn a_tucked_resolved_issue_on_an_unreachable_remote_notices_without_panicking() {
+        let issue_url = "https://github.com/lorenzolfm/lune/issues/892";
+        let link = Link::parse(issue_url).expect("issue link");
+        let vps = Machine::Remote("me@vps".parse().unwrap());
+        let mut sidebar = own_two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let harness = sidebar.kept_harness();
+        let dir = directory("/w/lune/main");
+        let number = NonZeroU32::new(892).unwrap();
+        let started = sidebar.chained(
+            Done::Pull {
+                on: vps,
+                target: PullTarget::Issue { dir, number },
+                pulls: Pulls::Agent(harness),
+            },
+            Origin::Sidebar,
+        );
+        let Asked::ResolveIssue { menu, .. } = started else {
+            panic!("expected ResolveIssue, got {started:?}");
+        };
+        sidebar.close_menu();
+        assert!(sidebar.working_on(), "closing menu tucks issue resolution");
+
+        assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
+        assert!(
+            sidebar
+                .notice
+                .as_deref()
+                .is_some_and(|note| note.contains("me@vps")),
+            "unreachable remote error is surfaced as notice: {:?}",
+            sidebar.notice
+        );
+        assert!(
+            !sidebar.working_on(),
+            "failed tucked issue resolution leaves no dangling work"
+        );
     }
 
     #[test]

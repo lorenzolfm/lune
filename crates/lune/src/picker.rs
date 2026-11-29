@@ -1386,7 +1386,11 @@ impl Picker {
     }
 
     fn switch_browse(&mut self, kind: BrowseKind) {
+        let was_scoped = self.worktree_scope().is_some();
         self.mode = Mode::Browse(Browse::of(kind));
+        if was_scoped {
+            self.rebuild(true);
+        }
     }
 
     fn results_title(&self) -> String {
@@ -4330,8 +4334,8 @@ mod tests {
         assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
         assert_eq!(
             rows(&picker),
-            ["lune › old", "lune › spike"],
-            "lune's w o scope stays across list switches"
+            ["lune › fix", "web › api", "lune › main", "lune › docs", "notes"],
+            "cycling away from w o clears its scope and rebuilds all worktrees"
         );
         assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Close);
     }
@@ -6286,5 +6290,26 @@ mod tests {
             said(&picker)
         );
         assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Close);
+    }
+
+    #[test]
+    fn leaving_a_scoped_worktree_list_via_switch_browse_rebuilds_unscoped_worktrees() {
+        let mut listing = works();
+        let old = projects::Dir::parse("/home/you/notes/old").unwrap();
+        set_unopened(
+            &mut listing.shelves[0].projects[1],
+            Unopened::Listed(vec![old]),
+        );
+        let mut picker = opened(listing);
+        down_to(&mut picker, "notes");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(rows(&picker), ["notes › old"]);
+
+        picker.key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER));
+        let all = rows(&picker);
+        assert!(
+            all.iter().any(|row| row.contains("fix")),
+            "Super j clears worktree scope and rebuilds all worktrees: {all:?}"
+        );
     }
 }
