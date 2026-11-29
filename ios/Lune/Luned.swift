@@ -141,7 +141,7 @@ final class Luned {
     }
 
     func saw(_ terminal: TerminalKey) {
-        let seen = Visit(machine: terminal.machine(), terminal: terminal.noted(), at: .now)
+        let seen = Visit(machine: terminal.machine(), terminal: terminal.visitKey(), at: .now)
         visits = visitsKept(visits: visits + [seen])
         keep()
         gather()

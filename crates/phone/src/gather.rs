@@ -5,7 +5,7 @@ use std::sync::Arc;
 use lune_protocol::machine::{MachineId, host_of};
 
 use crate::core::tailnet_name;
-use crate::marks::{self, Newses, Seen, Tally, Visit};
+use crate::marks::{self, NewsAt, Tally, Visit, Visited};
 use crate::model::{Agent, At, FlowAlert, Held, Machine, Model, Reached, Seated, Telling};
 use crate::unanswered::Unanswered;
 
@@ -24,11 +24,11 @@ struct Route<'a> {
     machine: Machine,
     agents: &'a [Agent],
     flows: &'a [FlowAlert],
-    newses: Option<&'a Newses>,
+    news_at: &'a NewsAt,
 }
 
 impl<'a> Route<'a> {
-    fn own(watched: &'a Watched) -> Route<'a> {
+    fn own(watched: &'a Watched, untold: &'a NewsAt) -> Route<'a> {
         let known = watched.known.and_then(MachineId::of);
         let Some(telling) = &watched.telling else {
             return Route {
@@ -42,7 +42,7 @@ impl<'a> Route<'a> {
                 },
                 agents: &[],
                 flows: &[],
-                newses: None,
+                news_at: untold,
             };
         };
         let own = &telling.own;
@@ -58,7 +58,7 @@ impl<'a> Route<'a> {
             },
             agents: &own.agents,
             flows: &own.flows,
-            newses: Some(&own.newses),
+            news_at: &own.news_at,
         }
     }
 
@@ -75,7 +75,7 @@ impl<'a> Route<'a> {
             },
             agents: &far.agents,
             flows: &far.flows,
-            newses: Some(&far.newses),
+            news_at: &far.news_at,
         }
     }
 
@@ -172,7 +172,8 @@ pub fn gathered(watched: &[Watched], visits: &[Visit]) -> Model {
         watched.len(),
         "each luned is watched once"
     );
-    let owns: Vec<Route<'_>> = watched.iter().map(Route::own).collect();
+    let untold = NewsAt::new();
+    let owns: Vec<Route<'_>> = watched.iter().map(|it| Route::own(it, &untold)).collect();
     let bridges: Vec<Route<'_>> = watched
         .iter()
         .filter_map(|it| Some((&it.reached, it.telling.as_ref()?)))
@@ -290,17 +291,16 @@ pub fn gathered(watched: &[Watched], visits: &[Visit]) -> Model {
     let routes: HashSet<&At> = shown.iter().map(|it| &it.machine.at).collect();
     assert_eq!(routes.len(), shown.len(), "each route reaches one machine");
 
-    let seen = Seen::of(visits);
-    let none = Newses::new();
+    let visited = Visited::of(visits);
     let mut machines = Vec::with_capacity(shown.len());
     let mut inbox = Vec::new();
     let mut flows = Vec::new();
     for (name, route) in names.iter().zip(shown) {
-        let newses = route.newses.unwrap_or(&none);
+        let news_at = route.news_at;
         let machine = route.machine.clone().shown_as(name);
-        machines.push(marks::read_machine(machine, newses, &seen));
-        let agents = route.agents.iter();
-        inbox.extend(agents.map(|agent| marks::read_agent(agent.on_machine(name), newses, &seen)));
+        machines.push(marks::read_machine(machine, news_at, &visited));
+        let agents = route.agents.iter().map(|agent| agent.on_machine(name));
+        inbox.extend(agents.map(|agent| marks::read_agent(agent, news_at, &visited)));
         flows.extend(route.flows.iter().map(|flow| FlowAlert {
             machine: name.clone(),
             ..flow.clone()
@@ -351,7 +351,7 @@ mod tests {
                 },
                 tally: Tally::default(),
             },
-            newses: Newses::new(),
+            news_at: NewsAt::new(),
         }
     }
 

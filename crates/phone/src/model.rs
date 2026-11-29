@@ -13,7 +13,7 @@ use lune_protocol::made::Made;
 
 use crate::api::project::clone;
 use crate::api::{self, project, projects, remote, terminal, worktree};
-use crate::marks::{self, Mark, Newses, Spot, Stamp, Tally};
+use crate::marks::{self, Mark, NewsAt, Spot, Stamp, Tally};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct At {
@@ -57,7 +57,7 @@ impl TerminalKey {
     }
 
     #[must_use]
-    pub fn noted(&self) -> String {
+    pub fn visit_key(&self) -> String {
         format!("{}-{}", self.id, self.made.nanos())
     }
 }
@@ -135,7 +135,7 @@ pub(crate) struct Seated {
     pub(crate) machine: Machine,
     pub(crate) agents: Vec<Agent>,
     pub(crate) flows: Vec<FlowAlert>,
-    pub(crate) newses: Newses,
+    pub(crate) news_at: NewsAt,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -489,36 +489,46 @@ impl Telling {
 }
 
 #[derive(Default)]
-struct Noting<'a> {
-    agents: HashMap<Spot, &'a api::Agent>,
-    newses: Newses,
+struct Noting {
+    agents: Vec<Stamp>,
+    at: HashMap<Spot, Stamp>,
+    news_at: NewsAt,
 }
 
-impl<'a> Noting<'a> {
-    fn of(seat: &Seat<'a>) -> Noting<'a> {
-        let mut agents = HashMap::with_capacity(seat.agents.len());
+impl Noting {
+    fn of(seat: &Seat<'_>) -> Noting {
+        let mut noting = Noting {
+            agents: Vec::with_capacity(seat.agents.len()),
+            at: HashMap::with_capacity(seat.agents.len()),
+            news_at: NewsAt::with_capacity(seat.agents.len()),
+        };
         for agent in seat.agents {
-            let Some(key) = agent.terminal.as_ref() else {
-                continue;
-            };
-            if let Ok(key) = TerminalKey::of(seat.name, key) {
-                agents.entry(key.spot()).or_insert(agent);
+            let (stamp, news) = marks::of_agent(agent);
+            let key = agent
+                .terminal
+                .as_ref()
+                .map(|key| TerminalKey::of(seat.name, key));
+            if let Some(Ok(key)) = key {
+                let spot = key.spot();
+                noting.at.entry(spot).or_insert_with(|| stamp.clone());
+                if let Some(news) = news {
+                    noting.news_at.entry(spot).or_insert(news);
+                }
             }
+            noting.agents.push(stamp);
         }
-        Noting {
-            agents,
-            newses: Newses::new(),
-        }
+        assert_eq!(noting.agents.len(), seat.agents.len());
+        noting
     }
 
     fn stamp(&mut self, key: &TerminalKey, shell: Option<&api::Shell>) -> Option<Stamp> {
         let spot = key.spot();
-        let (stamp, news) = match self.agents.get(&spot) {
-            Some(agent) => marks::of_agent(agent),
-            None => marks::of_shell(shell)?,
-        };
+        if let Some(stamp) = self.at.get(&spot) {
+            return Some(stamp.clone());
+        }
+        let (stamp, news) = marks::of_shell(shell)?;
         if let Some(news) = news {
-            self.newses.insert(spot, news);
+            self.news_at.insert(spot, news);
         }
         Some(stamp)
     }
@@ -527,11 +537,16 @@ impl<'a> Noting<'a> {
 fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
     let mut noting = Noting::of(seat);
     let held = held_of(seat, &mut noting);
-    let mut newses = noting.newses;
+    let Noting {
+        agents: stamps,
+        news_at,
+        ..
+    } = noting;
     let agents: Vec<Agent> = seat
         .agents
         .iter()
-        .map(|agent| agent_of(seat, &held, agent, &mut newses))
+        .zip(stamps)
+        .map(|(agent, stamp)| agent_of(seat, &held, agent, stamp))
         .collect();
     let mut machine = Machine {
         name: seat.name.to_owned(),
@@ -548,7 +563,7 @@ fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
         machine,
         agents,
         flows,
-        newses,
+        news_at,
     }
 }
 
@@ -599,7 +614,7 @@ fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
     flows
 }
 
-fn held_of(seat: &Seat<'_>, noting: &mut Noting<'_>) -> Held {
+fn held_of(seat: &Seat<'_>, noting: &mut Noting) -> Held {
     let kept = match seat.projects.and_then(|projects| projects.held.as_ref()) {
         Some(projects::Held::Kept(kept)) => kept,
         Some(projects::Held::Unkept(why)) => return Held::Unkept { why: why.clone() },
@@ -642,7 +657,7 @@ fn project_of(
     project: &api::Project,
     branches: &HashMap<&str, &str>,
     conflicts: &HashSet<&str>,
-    noting: &mut Noting<'_>,
+    noting: &mut Noting,
 ) -> Project {
     let holds = match &project.holds {
         Some(project::Holds::Folder(worktree)) => Holds::Folder {
@@ -683,7 +698,7 @@ fn worktree_of(
     worktree: &api::Worktree,
     branches: &HashMap<&str, &str>,
     conflicts: &HashSet<&str>,
-    noting: &mut Noting<'_>,
+    noting: &mut Noting,
 ) -> Worktree {
     let conflicting = conflicts.contains(worktree.folder.as_str());
     let seen = match worktree.seen {
@@ -760,7 +775,7 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
     })
 }
 
-fn view_of(machine: &str, view: &api::Terminal, noting: &mut Noting<'_>) -> View {
+fn view_of(machine: &str, view: &api::Terminal, noting: &mut Noting) -> View {
     let key_of = |key: Option<&api::TerminalKey>| match key {
         Some(key) => match TerminalKey::of(machine, key) {
             Ok(key) => Found::Key { key },
@@ -818,7 +833,7 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &mut Noting<'_>) -> View
     }
 }
 
-fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, newses: &mut Newses) -> Agent {
+fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, stamp: Stamp) -> Agent {
     let terminal = agent
         .terminal
         .as_ref()
@@ -842,10 +857,6 @@ fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, newses: &mut Newse
             }),
         _ => None,
     };
-    let (stamp, news) = marks::of_agent(agent);
-    if let (Some(terminal), Some(news)) = (&terminal, news) {
-        newses.entry(terminal.spot()).or_insert(news);
-    }
     Agent {
         machine: seat.name.to_owned(),
         terminal,
@@ -1884,7 +1895,9 @@ mod tests {
     fn visit(machine: &str, terminal: u32, secs: u64) -> Visit {
         Visit {
             machine: machine.to_owned(),
-            terminal: TerminalKey::of(machine, &key(terminal)).unwrap().noted(),
+            terminal: TerminalKey::of(machine, &key(terminal))
+                .unwrap()
+                .visit_key(),
             at: at(secs),
         }
     }
@@ -2029,6 +2042,18 @@ mod tests {
         let shown = marks(&model);
         assert_eq!(shown[3..6], [None, Some(Mark::Failed), Some(Mark::Ran)]);
         assert_eq!(first_project(&model).tally.dots, 2);
+    }
+
+    #[test]
+    fn a_shell_whose_report_does_not_read_shows_it_says_nothing_of_itself() {
+        let mut unread = on(1, None);
+        let Some(terminal::State::Running(running)) = &mut unread.state else {
+            panic!("the view runs");
+        };
+        running.shell = Some(api::Shell::default());
+        let model = told("nixos", &worktree_on(vec![unread, on(2, None)]));
+        assert_eq!(marks(&model), [Some(Mark::Unreported), None]);
+        assert_eq!(first_project(&model).tally, Tally::default());
     }
 
     #[test]

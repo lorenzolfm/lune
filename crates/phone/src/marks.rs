@@ -8,7 +8,7 @@ use lune_protocol::made::Made;
 use lune_protocol::shell::{Doing, Ending, Front};
 
 use crate::api;
-use crate::model::{Agent, Held, Machine, TerminalKey, Worktree};
+use crate::model::{Agent, Held, Machine, TerminalKey, View, Worktree};
 
 pub const VISITS_MAX: usize = 512;
 
@@ -53,19 +53,26 @@ pub struct Tally {
 
 impl Tally {
     fn of(marks: impl Iterator<Item = Mark>) -> Tally {
-        marks.fold(Tally::default(), |tally, mark| Tally {
-            waiting: tally.waiting + u32::from(mark == Mark::Waiting),
-            dots: tally.dots + u32::from(mark.is_news()),
-            busy: tally.busy + u32::from(mark == Mark::Busy),
+        marks.fold(Tally::default(), |tally, mark| {
+            tally.plus(Tally {
+                waiting: u32::from(mark == Mark::Waiting),
+                dots: u32::from(mark.is_news()),
+                busy: u32::from(mark == Mark::Busy),
+            })
         })
     }
 
     fn sum(tallies: impl Iterator<Item = Tally>) -> Tally {
-        tallies.fold(Tally::default(), |sum, it| Tally {
-            waiting: sum.waiting.saturating_add(it.waiting),
-            dots: sum.dots.saturating_add(it.dots),
-            busy: sum.busy.saturating_add(it.busy),
-        })
+        tallies.fold(Tally::default(), Tally::plus)
+    }
+
+    fn plus(self, other: Tally) -> Tally {
+        let counted = "a tally counts fewer views than a u32 holds";
+        Tally {
+            waiting: self.waiting.checked_add(other.waiting).expect(counted),
+            dots: self.dots.checked_add(other.dots).expect(counted),
+            busy: self.busy.checked_add(other.busy).expect(counted),
+        }
     }
 }
 
@@ -122,12 +129,20 @@ pub fn visits_kept(mut visits: Vec<Visit>) -> Vec<Visit> {
 pub(crate) type Spot = (NonZeroU32, Made);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct News {
-    ended: SystemTime,
-    read: Option<Mark>,
+pub(crate) enum News {
+    Agent { ended: SystemTime, read: Mark },
+    Shell { ended: SystemTime },
 }
 
-pub(crate) type Newses = HashMap<Spot, News>;
+impl News {
+    fn ended(&self) -> SystemTime {
+        match self {
+            News::Agent { ended, .. } | News::Shell { ended } => *ended,
+        }
+    }
+}
+
+pub(crate) type NewsAt = HashMap<Spot, News>;
 
 pub(crate) fn of_agent(agent: &api::Agent) -> (Stamp, Option<News>) {
     let status = AgentStatus::of_api(agent);
@@ -147,19 +162,25 @@ pub(crate) fn of_agent(agent: &api::Agent) -> (Stamp, Option<News>) {
         .and_then(|since| SystemTime::try_from(since).ok());
     let ended = since.filter(|_| status.is_finished_turn() || read == Mark::Error);
     let Some(ended) = ended else {
-        return (Stamp { mark: read, since }, None);
+        return stamped(Stamp { mark: read, since }, None);
     };
     let mark = if read == Mark::Error {
         Mark::Failed
     } else {
         Mark::Finished
     };
-    let read = Some(read);
-    (Stamp { mark, since }, Some(News { ended, read }))
+    stamped(Stamp { mark, since }, Some(News::Agent { ended, read }))
 }
 
 pub(crate) fn of_shell(shell: Option<&api::Shell>) -> Option<(Stamp, Option<News>)> {
-    match Doing::of_api(shell?).ok()? {
+    let Ok(doing) = Doing::of_api(shell?) else {
+        let unread = Stamp {
+            mark: Mark::Unreported,
+            since: None,
+        };
+        return Some(stamped(unread, None));
+    };
+    match doing {
         Doing::Going { since, front, .. } => {
             let mark = match front {
                 Front::Working => Mark::Busy,
@@ -167,7 +188,7 @@ pub(crate) fn of_shell(shell: Option<&api::Shell>) -> Option<(Stamp, Option<News
                 Front::Interactive => return None,
             };
             let since = Some(since);
-            Some((Stamp { mark, since }, None))
+            Some(stamped(Stamp { mark, since }, None))
         }
         Doing::Ended {
             at, ending, took, ..
@@ -180,20 +201,26 @@ pub(crate) fn of_shell(shell: Option<&api::Shell>) -> Option<(Stamp, Option<News
                 Some(Ending::Exited(_)) => Mark::Failed,
                 Some(Ending::Resumed) | None => Mark::Ran,
             };
-            let news = News {
-                ended: at,
-                read: None,
+            let stamp = Stamp {
+                mark,
+                since: Some(at),
             };
-            Some((
-                Stamp {
-                    mark,
-                    since: Some(at),
-                },
-                Some(news),
-            ))
+            Some(stamped(stamp, Some(News::Shell { ended: at })))
         }
         Doing::Stopped { .. } | Doing::Ready => None,
     }
+}
+
+fn stamped(stamp: Stamp, news: Option<News>) -> (Stamp, Option<News>) {
+    assert_eq!(
+        news.is_some(),
+        stamp.mark.is_news(),
+        "a mark is news exactly when what it shows ended"
+    );
+    if let Some(News::Agent { read, .. }) = &news {
+        assert!(!read.is_news(), "news reads as a mark that is not news");
+    }
+    (stamp, news)
 }
 
 fn initial(word: &str) -> Option<String> {
@@ -201,64 +228,94 @@ fn initial(word: &str) -> Option<String> {
     Some(initial.to_string())
 }
 
-pub(crate) struct Seen<'a> {
+pub(crate) struct Visited<'a> {
     at: HashMap<(&'a str, &'a str), SystemTime>,
 }
 
-impl<'a> Seen<'a> {
-    pub(crate) fn of(visits: &'a [Visit]) -> Seen<'a> {
+impl<'a> Visited<'a> {
+    pub(crate) fn of(visits: &'a [Visit]) -> Visited<'a> {
+        assert!(
+            visits.len() <= VISITS_MAX,
+            "the phone keeps {VISITS_MAX} visits at the most"
+        );
         let mut at: HashMap<(&str, &str), SystemTime> = HashMap::with_capacity(visits.len());
         for visit in visits {
             let spot = (visit.machine.as_str(), visit.terminal.as_str());
             let last = at.entry(spot).or_insert(visit.at);
             *last = (*last).max(visit.at);
         }
-        Seen { at }
+        Visited { at }
     }
 
     fn is_read(&self, terminal: &TerminalKey, news: &News) -> bool {
-        let noted = terminal.noted();
-        let spot = (terminal.machine_name(), noted.as_str());
-        self.at.get(&spot).is_some_and(|seen| *seen >= news.ended)
+        let visit_key = terminal.visit_key();
+        let spot = (terminal.machine_name(), visit_key.as_str());
+        self.at.get(&spot).is_some_and(|at| *at >= news.ended())
     }
 }
 
-pub(crate) fn read_agent(mut agent: Agent, newses: &Newses, seen: &Seen<'_>) -> Agent {
+pub(crate) fn read_agent(mut agent: Agent, news_at: &NewsAt, visited: &Visited<'_>) -> Agent {
     let Some(terminal) = agent.terminal.as_ref() else {
         return agent;
     };
-    let Some(news) = newses.get(&terminal.spot()) else {
+    if !agent.mark.is_news() {
         return agent;
-    };
-    if seen.is_read(terminal, news) {
-        let read = news.read.clone();
-        agent.mark = read.expect("an agent's news reads as the mark it settled on");
     }
+    let news = news_at
+        .get(&terminal.spot())
+        .expect("an agent's news is noted under its terminal");
+    if !visited.is_read(terminal, news) {
+        return agent;
+    }
+    let News::Agent { read, .. } = news else {
+        panic!("a terminal with an agent notes the agent's news, not its shell's");
+    };
+    agent.mark = read.clone();
+    assert!(!agent.mark.is_news());
     agent
 }
 
-pub(crate) fn read_machine(mut machine: Machine, newses: &Newses, seen: &Seen<'_>) -> Machine {
+pub(crate) fn read_machine(
+    mut machine: Machine,
+    news_at: &NewsAt,
+    visited: &Visited<'_>,
+) -> Machine {
     if let Held::Kept { projects } = &mut machine.held {
         for project in projects {
             for worktree in project.holds.worktrees_mut() {
                 for view in &mut worktree.views {
-                    let Some(terminal) = view.key() else {
-                        continue;
-                    };
-                    let Some(news) = newses.get(&terminal.spot()) else {
-                        continue;
-                    };
-                    if !seen.is_read(terminal, news) {
-                        continue;
-                    }
-                    let since = view.stamp.as_ref().and_then(|stamp| stamp.since);
-                    view.stamp = news.read.clone().map(|mark| Stamp { mark, since });
+                    read_view(view, news_at, visited);
                 }
             }
         }
     }
     tallied(&mut machine);
     machine
+}
+
+fn read_view(view: &mut View, news_at: &NewsAt, visited: &Visited<'_>) {
+    let Some(stamp) = &view.stamp else {
+        return;
+    };
+    if !stamp.mark.is_news() {
+        return;
+    }
+    let since = stamp.since;
+    let terminal = view.key().expect("a stamped view has its terminal's key");
+    let news = news_at
+        .get(&terminal.spot())
+        .expect("a view's news is noted under its terminal");
+    if !visited.is_read(terminal, news) {
+        return;
+    }
+    view.stamp = match news {
+        News::Agent { read, .. } => Some(Stamp {
+            mark: read.clone(),
+            since,
+        }),
+        News::Shell { .. } => None,
+    };
+    assert!(view.stamp.as_ref().is_none_or(|it| !it.mark.is_news()));
 }
 
 pub(crate) fn tallied(machine: &mut Machine) {
