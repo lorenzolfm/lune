@@ -204,13 +204,13 @@ fn flow_mergeable(said: Option<GhMergeability>) -> lune_domain::flows::Mergeable
 }
 
 fn parse_merge_state(
-    raw: Option<&str>,
-    review: Option<&str>,
+    merge_state_status: Option<&str>,
+    review_decision: Option<&str>,
 ) -> lune_domain::flows::MergeStateStatus {
     use lune_domain::flows::{Blocker, MergeStateStatus};
-    match raw {
+    match merge_state_status {
         Some("BEHIND") => MergeStateStatus::Behind,
-        Some("BLOCKED") => MergeStateStatus::Blocked(match review {
+        Some("BLOCKED") => MergeStateStatus::Blocked(match review_decision {
             Some("REVIEW_REQUIRED") => Blocker::ReviewRequired,
             Some("CHANGES_REQUESTED") => Blocker::ChangesRequested,
             _ => Blocker::Unsaid,
@@ -1263,15 +1263,20 @@ mod tests {
             );
             parse(said.as_bytes()).unwrap().merge_state
         };
-        let by = MergeStateStatus::Blocked;
-        assert_eq!(blocked(r#""REVIEW_REQUIRED""#), by(Blocker::ReviewRequired));
+        assert_eq!(
+            blocked(r#""REVIEW_REQUIRED""#),
+            MergeStateStatus::Blocked(Blocker::ReviewRequired)
+        );
         assert_eq!(
             blocked(r#""CHANGES_REQUESTED""#),
-            by(Blocker::ChangesRequested)
+            MergeStateStatus::Blocked(Blocker::ChangesRequested)
         );
-        assert_eq!(blocked(r#""APPROVED""#), by(Blocker::Unsaid));
-        assert_eq!(blocked(r#""""#), by(Blocker::Unsaid));
-        assert_eq!(blocked("null"), by(Blocker::Unsaid));
+        assert_eq!(
+            blocked(r#""APPROVED""#),
+            MergeStateStatus::Blocked(Blocker::Unsaid)
+        );
+        assert_eq!(blocked(r#""""#), MergeStateStatus::Blocked(Blocker::Unsaid));
+        assert_eq!(blocked("null"), MergeStateStatus::Blocked(Blocker::Unsaid));
     }
 
     #[test]
