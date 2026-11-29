@@ -1545,17 +1545,9 @@ impl Context {
             | Action::FlowTakeOver
             | Action::FlowAbort => {
                 let (worktree, flow) = self.worktree_flow()?;
-                let control = match action {
-                    Action::FlowAdvance => FlowControl::Advance,
-                    Action::FlowAutoRest => FlowControl::AutoRest,
-                    Action::FlowPause => FlowControl::Pause,
-                    Action::FlowResume => FlowControl::Resume,
-                    Action::FlowRetryStep => FlowControl::RetryStep,
-                    Action::FlowSkipStep => FlowControl::SkipStep,
-                    Action::FlowTakeOver => FlowControl::TakeOver,
-                    Action::FlowAbort => FlowControl::Abort,
-                    _ => unreachable!("matched flow control actions above"),
-                };
+                let control = action
+                    .flow_control()
+                    .expect("matched flow control actions above");
                 if !flow.is_some_and(|flow| flow.has_control(control)) {
                     return None;
                 }

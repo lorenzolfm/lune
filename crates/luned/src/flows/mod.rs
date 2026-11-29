@@ -277,6 +277,14 @@ fn log_config_warnings(warnings: &[String]) {
     }
 }
 
+fn close_flow_view(layouts: &SyncSender<layouts::Command>, view: ViewId) {
+    if layouts.send(layouts::Command::CloseFlowView(view)).is_err() {
+        log::say(&format!(
+            "flow view {view} did not close: the layouts actor stopped"
+        ));
+    }
+}
+
 fn log_alerts(effects: Vec<FlowEffect>) {
     for effect in effects {
         let FlowEffect::Alert {
@@ -1256,36 +1264,16 @@ impl Actor {
         self.spawn_open_terminal(worktree, generation, kind, opening, argv, worker_tx)
     }
 
-    fn close_step_view(&mut self, view: Option<ViewId>) {
+    fn close_step_view(&self, view: Option<ViewId>) {
         let Some(view) = view else {
             return;
         };
-        let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            log::say(&format!(
-                "flow view {view} stays open: worker limit {WORKERS_MAX} reached"
-            ));
-            return;
-        };
-        let layouts = self.layouts.clone();
-        let spawned = thread::Builder::new()
-            .name("flow-close".to_owned())
-            .spawn(move || {
-                let _slot = slot;
-                let closed = layouts::ask(&layouts, |answer| layouts::Command::CloseFlowView {
-                    view,
-                    answer,
-                });
-                match closed {
-                    Some(Ok(())) => {}
-                    Some(Err(why)) => log::say(&format!("flow view {view} did not close: {why}")),
-                    None => log::say(&format!(
-                        "flow view {view} did not close: the layouts actor stopped"
-                    )),
-                }
-            });
-        if let Err(error) = spawned {
-            log::say(&format!("flow view {view} did not close: {error}"));
-        }
+        let held = self
+            .registry
+            .iter()
+            .any(|(_, run)| run.active_view() == Some(view));
+        assert!(!held, "a flow never closes the view it shows: {view}");
+        close_flow_view(&self.layouts, view);
     }
 
     fn stop_step(&mut self, worktree: WorktreeId, view: ViewId) {
@@ -1366,10 +1354,7 @@ impl Actor {
                 Ok(argv) => argv,
                 Err(why) => {
                     if let Some(view) = replaces {
-                        let _ = layouts::ask(&layouts, |answer| layouts::Command::CloseFlowView {
-                            view,
-                            answer,
-                        });
+                        close_flow_view(&layouts, view);
                     }
                     return FlowEvent::ViewOpenFailed { why };
                 }
@@ -1583,9 +1568,8 @@ mod tests {
                             let _ = closed.send(replaced);
                         }
                     }
-                    layouts::Command::CloseFlowView { view, answer } => {
+                    layouts::Command::CloseFlowView(view) => {
                         let _ = closed.send(view);
-                        let _ = answer.send(Ok(()));
                     }
                     layouts::Command::FocusView { answer, .. } => {
                         let _ = answer.send(Ok(()));

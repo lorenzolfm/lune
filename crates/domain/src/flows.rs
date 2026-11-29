@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use lune_protocol::github::PullPage;
+use lune_protocol::github::{PULL_PAGE_BYTES_MAX, PullPage};
 use lune_protocol::moonlight::{self, Rgb};
 use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,14 @@ pub const BADGE_BYTES_MAX: usize = NAME_BYTES_MAX + 32;
 
 pub const PAST_STEPS_MAX: usize = 16;
 
+pub const PAUSE_LABEL_BYTES_MAX: usize = 24;
+
+const ADVICE_BYTES_MAX: usize = 64;
+
+const ADVICE_LEAD: &str = "; ";
+
+const PAGE_LEAD: &str = " · ";
+
 const _: () = assert!(STAGES_MAX >= 5);
 const _: () = assert!(FLOWS_MAX > 0);
 const _: () = assert!(REBASE_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
@@ -66,6 +74,20 @@ const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 const _: () = assert!(BADGE_BYTES_MAX > NAME_BYTES_MAX);
 const _: () = assert!(REASON_BYTES_MAX > ELLIPSIS.len());
 const _: () = assert!(PAST_STEPS_MAX >= STAGES_MAX);
+const _: () = assert!(PAUSE_LABEL_BYTES_MAX <= BADGE_BYTES_MAX);
+const _: () = assert!(
+    ADVICE_LEAD.len() + ADVICE_BYTES_MAX + PAGE_LEAD.len() + PULL_PAGE_BYTES_MAX + ELLIPSIS.len()
+        < REASON_BYTES_MAX
+);
+const _: () = {
+    let mut index = 0;
+    while index < PauseReason::ALL.len() {
+        let reason = PauseReason::ALL[index];
+        assert!(reason.label().len() <= PAUSE_LABEL_BYTES_MAX);
+        assert!(reason.remedy().1.len() <= ADVICE_BYTES_MAX);
+        index += 1;
+    }
+};
 
 const ELLIPSIS: &str = "…";
 
@@ -1722,12 +1744,7 @@ impl FlowRun {
                 (self.current_stage().label.clone(), session_id.clone())
             }
             FlowPhase::Paused(paused) => {
-                let name = match &paused.resumes {
-                    _ if !self.landing() => self.current_stage().label.clone(),
-                    Resumes::ResolveRebase { .. } => format!("rebase {}", self.rebase_attempts),
-                    _ => format!("fix-checks {}", self.fix_checks_attempts),
-                };
-                (name, paused.resume_session.clone())
+                (self.paused_view_name(paused), paused.resume_session.clone())
             }
             FlowPhase::Landing(_) | FlowPhase::ConfirmingMerge { .. } | FlowPhase::Done(_) => {
                 unreachable!("a phase with no view shows no step")
@@ -1740,6 +1757,26 @@ impl FlowRun {
         })
     }
 
+    fn paused_view_name(&self, paused: &PauseState) -> String {
+        assert!(
+            paused.view.is_some(),
+            "only a pause that holds a view names it"
+        );
+        if !self.landing() {
+            return self.current_stage().label.clone();
+        }
+        match paused.resumes {
+            Resumes::ResolveRebase { .. } => rebase_view_name(self.rebase_attempts),
+            Resumes::Restart => fix_checks_view_name(self.fix_checks_attempts),
+            Resumes::CheckStage
+            | Resumes::WaitInteractive
+            | Resumes::Rebase
+            | Resumes::PushRebase { .. } => {
+                unreachable!("a landing pause that holds a view resumes a rebase or a CI fix")
+            }
+        }
+    }
+
     fn retire_shown(&mut self, shown: Option<ShownStep>, effects: &mut Vec<FlowEffect>) {
         let Some(shown) = shown else {
             return;
@@ -1747,6 +1784,15 @@ impl FlowRun {
         if self.active_view() == Some(shown.view) {
             return;
         }
+        let closed_already = effects.iter().any(|effect| {
+            matches!(effect, FlowEffect::CloseStepView { view, .. } if *view == shown.view)
+        });
+        assert!(!closed_already, "a step's view closes once");
+        let named = validate_label("past step name", &shown.name);
+        assert!(
+            named.is_ok(),
+            "a past step is named as a load accepts: {named:?}"
+        );
         if let Some(session_id) = shown.session_id {
             if self.past_steps.len() == PAST_STEPS_MAX {
                 self.past_steps.remove(0);
@@ -1888,17 +1934,22 @@ impl FlowRun {
         let (_, advice) = paused.reason.remedy();
         let page = self.last_pr_url.as_ref().filter(|_| self.landing());
         let tail = match page {
-            Some(page) => format!("; {advice} · {}", page.url()),
-            None => format!("; {advice}"),
+            Some(page) => format!("{ADVICE_LEAD}{advice}{PAGE_LEAD}{}", page.url()),
+            None => format!("{ADVICE_LEAD}{advice}"),
         };
-        let room = REASON_BYTES_MAX.saturating_sub(tail.len());
-        if room <= ELLIPSIS.len() {
-            return clamp_reason(&format!("{}{tail}", paused.detail));
-        }
+        assert!(
+            tail.len() + ELLIPSIS.len() < REASON_BYTES_MAX,
+            "a pause's advice and page leave room for what happened"
+        );
+        let room = REASON_BYTES_MAX - tail.len();
         let said = format!("{}{tail}", clamp_bytes(&paused.detail, room));
         assert!(
             said.len() <= REASON_BYTES_MAX,
             "a pause's text fits its bound"
+        );
+        assert!(
+            said.ends_with(&tail),
+            "a pause's advice and page stay whole"
         );
         said
     }
@@ -2408,7 +2459,7 @@ impl FlowRun {
             }
             RebaseOutcome::Clean { new_head } => self.push_rebase(new_head, effects),
             RebaseOutcome::Stopped { onto, prompt } => {
-                let view_name = format!("rebase {}", self.rebase_attempts);
+                let view_name = rebase_view_name(self.rebase_attempts);
                 self.phase = FlowPhase::Landing(LandState::ResolvingRebase {
                     onto,
                     step: ActiveStep::fresh(view_name.clone()),
@@ -2469,7 +2520,7 @@ impl FlowRun {
         let expected_head = expected_head.clone();
         match result {
             Ok(prompt) => {
-                let view_name = format!("fix-checks {}", self.fix_checks_attempts);
+                let view_name = fix_checks_view_name(self.fix_checks_attempts);
                 self.phase = FlowPhase::Landing(LandState::FixingChecks {
                     expected_head,
                     step: ActiveStep::fresh(view_name.clone()),
@@ -2736,7 +2787,7 @@ impl FlowRun {
                 );
                 let step = ActiveStep {
                     view: paused.view,
-                    view_name: format!("rebase {}", self.rebase_attempts),
+                    view_name: rebase_view_name(self.rebase_attempts),
                     session_id: paused.resume_session,
                 };
                 self.phase = FlowPhase::Landing(LandState::CheckingRebase {
@@ -2942,6 +2993,16 @@ fn validate_onto(onto: &str) -> Result<(), String> {
         return Err("a rebase names an empty onto ref".to_owned());
     }
     Ok(())
+}
+
+fn rebase_view_name(attempt: u32) -> String {
+    assert!(attempt >= 1, "a rebase view counts from its first attempt");
+    format!("rebase {attempt}")
+}
+
+fn fix_checks_view_name(attempt: u32) -> String {
+    assert!(attempt >= 1, "a CI fix view counts from its first attempt");
+    format!("fix-checks {attempt}")
 }
 
 fn clamp_reason(detail: &str) -> String {
@@ -3861,11 +3922,6 @@ mod tests {
             assert!(
                 advice.starts_with(verb) || advice.contains(&format!(", then {verb}")),
                 "{reason:?} advises {advice:?} but offers {verb} first"
-            );
-            assert!(
-                reason.label().len() <= 24,
-                "{reason:?} label {:?} fits a sidebar line",
-                reason.label()
             );
             let mut run = FlowRun {
                 phase: FlowPhase::Paused(PauseState::bare(

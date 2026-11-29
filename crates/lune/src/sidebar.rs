@@ -7992,6 +7992,10 @@ impl SidebarState {
             let noun = if more == 1 { "flow" } else { "flows" };
             notes.push(format!("…and {more} more {noun} paused"));
         }
+        assert!(
+            notes.len() <= PAUSED_NOTES_MAX + 2,
+            "a merge note, the paused flows' notes and a count at most"
+        );
         notes
     }
 
@@ -9341,24 +9345,11 @@ fn flow_keys(flow: &FlowRow) -> String {
     );
     let keys: Vec<String> = offered
         .filter_map(|control| {
-            let key = control_action(control).sub_key()?;
+            let key = Action::of_flow_control(control).sub_key()?;
             Some(format!("m s {key} {}", control.label().to_lowercase()))
         })
         .collect();
     keys.join(", ")
-}
-
-const fn control_action(control: FlowControl) -> Action {
-    match control {
-        FlowControl::Advance => Action::FlowAdvance,
-        FlowControl::AutoRest => Action::FlowAutoRest,
-        FlowControl::Pause => Action::FlowPause,
-        FlowControl::Resume => Action::FlowResume,
-        FlowControl::RetryStep => Action::FlowRetryStep,
-        FlowControl::SkipStep => Action::FlowSkipStep,
-        FlowControl::TakeOver => Action::FlowTakeOver,
-        FlowControl::Abort => Action::FlowAbort,
-    }
 }
 
 fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {

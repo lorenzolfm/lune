@@ -165,10 +165,7 @@ pub enum Command {
         replaces: Option<ViewId>,
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
-    CloseFlowView {
-        view: ViewId,
-        answer: oneshot::Sender<Result<(), String>>,
-    },
+    CloseFlowView(ViewId),
     FocusView {
         view: ViewId,
         answer: oneshot::Sender<Result<(), String>>,
@@ -1028,8 +1025,11 @@ impl Layouts {
                 }
                 let _ = answer.send(opened);
             }
-            Command::CloseFlowView { view, answer } => {
-                let _ = answer.send(self.close_flow_view(view));
+            Command::CloseFlowView(view) => {
+                if let Err(why) = self.close_flow_view(view) {
+                    self.troubles
+                        .say(format!("flow view {view} did not close: {why}"));
+                }
             }
             Command::FocusView { view, answer } => {
                 let _ = answer.send(self.socket_focus_pane(view));
@@ -3319,6 +3319,7 @@ impl Layouts {
             .expect("a layout that holds a view is laid");
         let heir = tree.heir(view);
         let terminal = held_view.terminal().map(Terminal::id);
+        let history_count = self.closed_views.len();
         let snapshot = match recall {
             Recall::Kept => Some(self.snapshot_closed(project, held_in, held_view, source)),
             Recall::Forgotten => None,
@@ -3366,6 +3367,13 @@ impl Layouts {
             matches!(client.place, ClientPlace::Showing { focus, .. } if focus == Some(view))
         });
         assert!(!focused, "no client focuses view {view}, which closed");
+        if recall == Recall::Forgotten {
+            assert_eq!(
+                self.closed_views.len(),
+                history_count,
+                "a forgotten close leaves the undo-close history alone"
+            );
+        }
         Ok(())
     }
 

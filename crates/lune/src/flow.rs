@@ -357,8 +357,16 @@ fn print_past_steps(flow: &FlowSummary) {
         return;
     }
     let harness = Harness::said(Some(flow.harness));
+    let unshown = flow.past_steps.len().saturating_sub(flows::PAST_STEPS_MAX);
+    if unshown > 0 {
+        println!(
+            "luned sent {} past steps, more than {}; the oldest {unshown} are left out",
+            flow.past_steps.len(),
+            flows::PAST_STEPS_MAX
+        );
+    }
     println!("past steps, resumed from the worktree's folder:");
-    for step in &flow.past_steps {
+    for step in &flow.past_steps[unshown..] {
         match &harness {
             Ok(harness) => println!(
                 "  {}: {} {} {}",

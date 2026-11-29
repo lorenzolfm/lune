@@ -1,4 +1,5 @@
 use crossterm::event::{KeyCode, KeyModifiers};
+use lune_domain::flows::FlowControl;
 
 use crate::aloud;
 use crate::dictation;
@@ -844,6 +845,35 @@ impl Action {
     }
 
     #[must_use]
+    pub const fn of_flow_control(control: FlowControl) -> Action {
+        match control {
+            FlowControl::Advance => Action::FlowAdvance,
+            FlowControl::AutoRest => Action::FlowAutoRest,
+            FlowControl::Pause => Action::FlowPause,
+            FlowControl::Resume => Action::FlowResume,
+            FlowControl::RetryStep => Action::FlowRetryStep,
+            FlowControl::SkipStep => Action::FlowSkipStep,
+            FlowControl::TakeOver => Action::FlowTakeOver,
+            FlowControl::Abort => Action::FlowAbort,
+        }
+    }
+
+    #[must_use]
+    pub const fn flow_control(self) -> Option<FlowControl> {
+        match self {
+            Action::FlowAdvance => Some(FlowControl::Advance),
+            Action::FlowAutoRest => Some(FlowControl::AutoRest),
+            Action::FlowPause => Some(FlowControl::Pause),
+            Action::FlowResume => Some(FlowControl::Resume),
+            Action::FlowRetryStep => Some(FlowControl::RetryStep),
+            Action::FlowSkipStep => Some(FlowControl::SkipStep),
+            Action::FlowTakeOver => Some(FlowControl::TakeOver),
+            Action::FlowAbort => Some(FlowControl::Abort),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub const fn sub_key(self) -> Option<char> {
         match self.placement() {
             Placement::Sub { key, .. } => Some(key),
@@ -1128,6 +1158,14 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_flow_control_has_an_action_that_maps_back_to_it() {
+        for control in FlowControl::ALL {
+            let action = Action::of_flow_control(control);
+            assert_eq!(action.flow_control(), Some(control), "{action:?}");
+        }
+    }
 
     #[test]
     fn fifteen_domain_commands_have_exact_root_keys() {
