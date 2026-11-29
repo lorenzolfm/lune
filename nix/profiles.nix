@@ -218,11 +218,14 @@ let
           ]
       )
       ++ (
-        if (releaseProfile.codegen-units or 16) > 1 then
+        let
+          units = releaseProfile.codegen-units or 16;
+        in
+        if builtins.isInt units && units > 1 then
           [ ]
         else
           [
-            "Cargo.toml: [profile.release] sets codegen-units = ${builtins.toJSON releaseProfile.codegen-units}; one unit codegens each crate single-threaded and leaves lto = false no thin-local LTO to do"
+            "Cargo.toml: [profile.release] sets codegen-units = ${builtins.toJSON units}; it must be an integer of 2 or more, as one unit codegens each crate single-threaded, and under lto = false leaves thin-local LTO nothing to do"
           ]
       )
       ++ (
