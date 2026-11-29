@@ -27,7 +27,7 @@ use crate::api::change_projects_request::{
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
 use crate::model::{FlowControl, Telling, TerminalKey};
-use crate::terminal::{Appearance, TerminalView};
+use crate::terminal::TerminalView;
 use crate::unanswered::{Refusals, Unanswered};
 use crate::verbs::{
     Answer, Filed, Goes, Heard, IssueRepository, Landed, Listed, Marked, Order, Plan, Pruned,
@@ -524,14 +524,9 @@ impl Core {
     }
 
     #[must_use]
-    pub fn terminal(
-        &self,
-        on: Option<String>,
-        terminal: &TerminalKey,
-        appearance: Appearance,
-    ) -> Arc<TerminalView> {
+    pub fn terminal(&self, on: Option<String>, terminal: &TerminalKey) -> Arc<TerminalView> {
         let on = self::on(on);
-        TerminalView::open(self.rpc.clone(), &self.handle, on, terminal, appearance)
+        TerminalView::open(self.rpc.clone(), &self.handle, on, terminal)
     }
 
     pub async fn waiting(

@@ -6,6 +6,7 @@ pub mod git;
 pub mod github;
 pub mod machine;
 pub mod made;
+pub mod moonlight;
 pub mod process;
 pub mod program_resume;
 pub mod program_status;

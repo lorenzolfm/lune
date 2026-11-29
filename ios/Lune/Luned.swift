@@ -203,9 +203,9 @@ final class Luned {
         try await core.answer(on: far, screen: screen, answer: answer)
     }
 
-    func terminal(_ terminal: TerminalKey, appearance: Appearance) throws -> TerminalView {
+    func terminal(_ terminal: TerminalKey) throws -> TerminalView {
         let (core, far) = try route(to: terminal.machine())
-        return core.terminal(on: far, terminal: terminal, appearance: appearance)
+        return core.terminal(on: far, terminal: terminal)
     }
 
     private func projects(on machine: String) -> [Project] {

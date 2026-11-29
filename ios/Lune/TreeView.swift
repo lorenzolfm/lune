@@ -8,7 +8,7 @@ struct TreeView: View {
         NavigationStack {
             Group {
                 if let model = luned.model {
-                    List {
+                    MoonList {
                         ForEach(model.machines, id: \.name) { MachineSection(machine: $0) }
                     }
                 } else {
@@ -17,6 +17,7 @@ struct TreeView: View {
                         description: Text("The phone watches no machine yet"))
                 }
             }
+            .moonlit()
             .navigationTitle("Tree")
             .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
             .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
@@ -41,17 +42,17 @@ private struct MachineSection: View {
                             Text(project.name)
                             Text(project.missing ? "missing" : project.dir)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Palette.mute)
                                 .lineLimit(1)
                                 .truncationMode(.head)
                         }
                     }
                 }
             case .unkept(let why):
-                Text(why).foregroundStyle(.secondary)
+                Text(why).foregroundStyle(Palette.mute)
             case .untold:
                 if machine.reached.isReached {
-                    Text("No projects told").foregroundStyle(.secondary)
+                    Text("No projects told").foregroundStyle(Palette.mute)
                 }
             }
         } header: {

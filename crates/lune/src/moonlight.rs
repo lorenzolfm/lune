@@ -1,18 +1,24 @@
+use lune_protocol::moonlight::{self as palette, Rgb};
 use ratatui::style::Color;
 
-pub const INK: Color = Color::Rgb(0x1c, 0x1b, 0x29);
-pub const TEXT: Color = Color::Rgb(0xe2, 0xe0, 0xef);
-pub const SURFACE: Color = Color::Rgb(0x2d, 0x2b, 0x3d);
-pub const LIFTED: Color = Color::Rgb(0x3b, 0x38, 0x53);
-pub const RAISED: Color = Color::Rgb(0x4c, 0x48, 0x6a);
-pub const RED: Color = Color::Rgb(0xff, 0x8f, 0xa3);
-pub const GREEN: Color = Color::Rgb(0xa8, 0xe6, 0xa3);
-pub const YELLOW: Color = Color::Rgb(0xf7, 0xd8, 0x8b);
-pub const BLUE: Color = Color::Rgb(0x8c, 0xb4, 0xff);
-pub const MAUVE: Color = Color::Rgb(0xc6, 0xa7, 0xff);
-pub const CYAN: Color = Color::Rgb(0x86, 0xe1, 0xfc);
-pub const PEACH: Color = Color::Rgb(0xf8, 0xb4, 0x8c);
-pub const MUTE: Color = Color::Rgb(0x7f, 0x7b, 0x99);
+const fn of(Rgb { red, green, blue }: Rgb) -> Color {
+    Color::Rgb(red, green, blue)
+}
+
+pub const INK: Color = of(palette::INK);
+pub const TEXT: Color = of(palette::TEXT);
+pub const SURFACE: Color = of(palette::SURFACE);
+pub const LIFTED: Color = of(palette::LIFTED);
+pub const RAISED: Color = of(palette::RAISED);
+pub const RED: Color = of(palette::RED);
+pub const GREEN: Color = of(palette::GREEN);
+pub const YELLOW: Color = of(palette::YELLOW);
+pub const BLUE: Color = of(palette::BLUE);
+pub const MAUVE: Color = of(palette::MAUVE);
+pub const CYAN: Color = of(palette::CYAN);
+pub const PEACH: Color = of(palette::PEACH);
+pub const MUTE: Color = of(palette::MUTE);
+pub const ACCENT: Color = of(palette::ACCENT);
 
 #[cfg(test)]
 pub const ALL: [Color; 13] = [

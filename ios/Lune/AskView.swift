@@ -42,13 +42,13 @@ struct AskView: View {
     @FocusState private var typing: Bool
 
     var body: some View {
-        List {
+        MoonList {
             if turns.isEmpty {
                 Text(
                     place.cwd.map { "Claude answers in \($0)" }
                         ?? "Claude answers in your home folder"
                 )
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Palette.mute)
             }
             ForEach(turns) { turn in
                 Section {
@@ -56,7 +56,7 @@ struct AskView: View {
                         StepRow(step: step)
                     }
                     if let failed = turn.failed {
-                        Text(failed).foregroundStyle(.red)
+                        Text(failed).foregroundStyle(Palette.red)
                     }
                 } header: {
                     Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
@@ -109,7 +109,7 @@ struct AskView: View {
                     .gesture(TapGesture())
                     .accessibilityHidden(true)
             }
-            .background(.bar)
+            .background(Palette.surface)
         }
         .onDisappear { typing = false }
         .task {
@@ -168,9 +168,9 @@ private struct StepRow: View {
         case .ran(_, let command):
             Text("$ \(command)")
                 .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Palette.mute)
         case .denied:
-            Text("A command was denied").font(.caption).foregroundStyle(.orange)
+            Text("A command was denied").font(.caption).foregroundStyle(Palette.red)
         }
     }
 }

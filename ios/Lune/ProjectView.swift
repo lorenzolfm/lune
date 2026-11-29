@@ -14,12 +14,12 @@ struct ProjectView: View {
 
     var body: some View {
         let project = luned.project(at: seat)
-        List {
+        MoonList {
             if let project {
                 if let why = project.holds.unlisted {
                     Section {
                         Label(why, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Palette.mute)
                     }
                 }
                 ForEach(project.holds.worktrees, id: \.id) { worktree in
@@ -28,7 +28,7 @@ struct ProjectView: View {
                             ViewRow(view: view, failed: $failed)
                         }
                         if worktree.views.isEmpty {
-                            Text("No views").foregroundStyle(.secondary)
+                            Text("No views").foregroundStyle(Palette.mute)
                         }
                     } header: {
                         WorktreeHeader(
@@ -72,7 +72,7 @@ struct ProjectView: View {
                     }
                 }
             } else {
-                Text("luned no longer shows this project").foregroundStyle(.secondary)
+                Text("luned no longer shows this project").foregroundStyle(Palette.mute)
             }
         }
         .navigationTitle(project?.name ?? "Project")
@@ -158,7 +158,7 @@ private struct WorktreeHeader: View {
                 {
                     Text(detail)
                         .font(.caption2)
-                        .foregroundStyle(flow.badgeKind == .paused ? .red : .green)
+                        .foregroundStyle(Palette.flow(flow.badgeKind))
                         .textCase(nil)
                         .lineLimit(2)
                 }
@@ -216,14 +216,7 @@ private struct FlowBadge: View {
     }
 
     private var tint: Color {
-        switch flow.badgeKind {
-        case .running: .blue
-        case .waitingInteractive: .orange
-        case .confirmMerge: .green
-        case .paused: .red
-        case .merged: .purple
-        case .readyToMerge: .green
-        }
+        Palette.flow(flow.badgeKind)
     }
 }
 
@@ -273,7 +266,7 @@ private struct ViewRow: View {
             if let status {
                 Text(status)
                     .font(.caption)
-                    .foregroundStyle(waits ? .orange : .secondary)
+                    .foregroundStyle(waits ? Palette.accent : Palette.mute)
                     .lineLimit(1)
             }
         }

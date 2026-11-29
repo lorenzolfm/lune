@@ -137,7 +137,7 @@ const AGE_HOUR_SECONDS: u64 = 3600;
 const AGE_DAY_SECONDS: u64 = 86_400;
 const AGE_WEEK_SECONDS: u64 = 604_800;
 
-pub const ACCENT: Color = moonlight::MAUVE;
+pub const ACCENT: Color = moonlight::ACCENT;
 pub const NAME: Color = moonlight::TEXT;
 pub const TAG: Color = moonlight::YELLOW;
 pub const ERROR: Color = moonlight::RED;
