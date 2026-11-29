@@ -23,7 +23,7 @@ struct AgentView: View {
                         Text(place).foregroundStyle(Palette.mute)
                     }
                     Text(agent.status.words)
-                        .foregroundStyle(agent.waits ? Palette.accent : Palette.mute)
+                        .foregroundStyle(Palette.status(waits: agent.waits))
                 }
             } else {
                 Section {

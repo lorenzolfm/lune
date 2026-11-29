@@ -181,7 +181,7 @@ private struct AgentRow: View {
             }
             Text(agent.status.words)
                 .font(.subheadline)
-                .foregroundStyle(agent.waits ? Palette.accent : Palette.mute)
+                .foregroundStyle(Palette.status(waits: agent.waits))
         }
     }
 }

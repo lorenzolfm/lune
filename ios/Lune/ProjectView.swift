@@ -266,7 +266,7 @@ private struct ViewRow: View {
             if let status {
                 Text(status)
                     .font(.caption)
-                    .foregroundStyle(waits ? Palette.accent : Palette.mute)
+                    .foregroundStyle(Palette.status(waits: waits))
                     .lineLimit(1)
             }
         }

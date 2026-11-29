@@ -1,7 +1,7 @@
 use lune_protocol::moonlight::{self, Rgb};
 use ratatui::style::Color;
 
-const fn colour_of(Rgb { red, green, blue }: Rgb) -> Color {
+pub const fn colour_of(Rgb { red, green, blue }: Rgb) -> Color {
     Color::Rgb(red, green, blue)
 }
 

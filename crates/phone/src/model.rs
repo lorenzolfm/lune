@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+pub use lune_domain::flows::FlowBadgeKind;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::ParsedPullRequests;
@@ -244,7 +245,7 @@ pub struct Worktree {
     pub browsers: Option<Vec<u64>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+#[uniffi::remote(Enum)]
 pub enum FlowBadgeKind {
     Running,
     WaitingInteractive,
@@ -664,15 +665,7 @@ fn worktree_of(
 }
 
 fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
-    let badge_kind = match api::FlowBadgeKind::try_from(said.badge_kind) {
-        Ok(api::FlowBadgeKind::Running) => FlowBadgeKind::Running,
-        Ok(api::FlowBadgeKind::WaitingInteractive) => FlowBadgeKind::WaitingInteractive,
-        Ok(api::FlowBadgeKind::ConfirmMerge) => FlowBadgeKind::ConfirmMerge,
-        Ok(api::FlowBadgeKind::Paused) => FlowBadgeKind::Paused,
-        Ok(api::FlowBadgeKind::Merged) => FlowBadgeKind::Merged,
-        Ok(api::FlowBadgeKind::ReadyToMerge) => FlowBadgeKind::ReadyToMerge,
-        Ok(api::FlowBadgeKind::Unspecified) | Err(_) => return None,
-    };
+    let badge_kind = FlowBadgeKind::of_api(said.badge_kind).ok()?;
     let controls = said
         .controls
         .iter()

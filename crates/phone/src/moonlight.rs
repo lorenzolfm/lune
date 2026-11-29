@@ -1,3 +1,4 @@
+use lune_domain::flows::FlowBadgeKind;
 use lune_protocol::moonlight;
 
 use crate::terminal::Rgb;
@@ -39,6 +40,12 @@ pub fn moonlight() -> Moonlight {
         mute: moonlight::MUTE.into(),
         accent: moonlight::ACCENT.into(),
     }
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn flow_hue(kind: FlowBadgeKind) -> Rgb {
+    kind.hue().into()
 }
 
 #[cfg(test)]

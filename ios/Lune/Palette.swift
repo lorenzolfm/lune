@@ -8,20 +8,15 @@ enum Palette {
     static let surface = Color(moon.surface)
     static let lifted = Color(moon.lifted)
     static let red = Color(moon.red)
-    static let green = Color(moon.green)
-    static let cyan = Color(moon.cyan)
-    static let mauve = Color(moon.mauve)
     static let mute = Color(moon.mute)
     static let accent = Color(moon.accent)
 
     static func flow(_ kind: FlowBadgeKind) -> Color {
-        switch kind {
-        case .running: cyan
-        case .waitingInteractive: accent
-        case .confirmMerge, .readyToMerge: green
-        case .paused: red
-        case .merged: mauve
-        }
+        Color(flowHue(kind: kind))
+    }
+
+    static func status(waits: Bool) -> Color {
+        waits ? accent : mute
     }
 }
 

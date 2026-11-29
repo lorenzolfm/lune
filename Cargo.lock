@@ -1584,6 +1584,7 @@ name = "lune-phone"
 version = "0.3.0"
 dependencies = [
  "hyper-util",
+ "lune-domain",
  "lune-protocol",
  "prost",
  "prost-types",

@@ -16,7 +16,7 @@ pub use crate::model::{
     Agent, At, Flow, FlowAlert, FlowBadgeKind, FlowControl, Found, Held, Holds, Machine, Model,
     Placed, Project, Reached, Seen, Status, Telling, TerminalKey, Unopened, View, Why, Worktree,
 };
-pub use crate::moonlight::{Moonlight, moonlight};
+pub use crate::moonlight::{Moonlight, flow_hue, moonlight};
 pub use crate::terminal::{
     Cursor, CursorShape, Framed, Grid, KeyName, Rgb, Row, Run, SAID_HELD, SIDE_MAX, TerminalView,
 };

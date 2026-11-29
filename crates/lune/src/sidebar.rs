@@ -9197,27 +9197,22 @@ fn checkout_line(
 }
 
 fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
-    let (glyph, style) = match flow.badge_kind {
-        FlowBadgeKind::Running => ("▸ ", Style::new().fg(moonlight::CYAN)),
-        FlowBadgeKind::WaitingInteractive => ("◈ ", Style::new().fg(ACCENT)),
-        FlowBadgeKind::ConfirmMerge => (
-            "⇡ ",
-            Style::new()
-                .fg(moonlight::GREEN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        FlowBadgeKind::Paused => (
-            "⏸ ",
-            Style::new().fg(moonlight::RED).add_modifier(Modifier::BOLD),
-        ),
-        FlowBadgeKind::Merged => ("✓ ", Style::new().fg(moonlight::MAUVE)),
-        FlowBadgeKind::ReadyToMerge => (
-            "✓ ",
-            Style::new()
-                .fg(moonlight::GREEN)
-                .add_modifier(Modifier::BOLD),
-        ),
+    let (glyph, bold) = match flow.badge_kind {
+        FlowBadgeKind::Running => ("▸ ", false),
+        FlowBadgeKind::WaitingInteractive => ("◈ ", false),
+        FlowBadgeKind::ConfirmMerge => ("⇡ ", true),
+        FlowBadgeKind::Paused => ("⏸ ", true),
+        FlowBadgeKind::Merged => ("✓ ", false),
+        FlowBadgeKind::ReadyToMerge => ("✓ ", true),
     };
+    let weight = if bold {
+        Modifier::BOLD
+    } else {
+        Modifier::empty()
+    };
+    let style = Style::new()
+        .fg(moonlight::colour_of(flow.badge_kind.hue()))
+        .add_modifier(weight);
     let room = width.saturating_sub(LABEL + glyph.width() + 1);
     let badge = cut(&flow.badge, room);
     Line::from(vec![
