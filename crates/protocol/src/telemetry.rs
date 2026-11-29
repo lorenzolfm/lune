@@ -229,9 +229,31 @@ impl UsageWindow {
     }
 }
 
+const RESET_SKEW_MAX: Duration = Duration::from_secs(60);
+
+const _: () = assert!(RESET_SKEW_MAX.as_secs() > 0);
+
 impl UsageWindow {
+    fn resets_with(&self, other: &Self) -> bool {
+        match (self.resets_at, other.resets_at) {
+            (Some(mine), Some(theirs)) => {
+                let apart = match mine.duration_since(theirs) {
+                    Ok(apart) => apart,
+                    Err(earlier) => earlier.duration(),
+                };
+                apart < RESET_SKEW_MAX
+            }
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
+
     fn newer_than(&self, other: &Self) -> bool {
-        (self.resets_at, self.used_permille) > (other.resets_at, other.used_permille)
+        if self.resets_with(other) {
+            self.used_permille > other.used_permille
+        } else {
+            self.resets_at > other.resets_at
+        }
     }
 }
 
@@ -697,6 +719,23 @@ mod tests {
         let kept = alone.clone();
         share_windows([&mut alone]);
         assert_eq!(alone, kept);
+
+        let a_second_on = reset + Duration::from_secs(1);
+        let mut idle = told(vec![window("5h", 20, Some(a_second_on))], None);
+        let mut busy = told(vec![window("5h", 90, Some(reset))], None);
+        share_windows([&mut idle, &mut busy]);
+        assert_eq!(
+            labels(&idle),
+            [("5h".to_owned(), 90)],
+            "a reset told a second apart is the same window, and its higher use is the fresher"
+        );
+        assert_eq!(labels(&busy), [("5h".to_owned(), 90)]);
+
+        let next = reset + RESET_SKEW_MAX;
+        let mut before = told(vec![window("5h", 990, Some(reset))], None);
+        let mut after = told(vec![window("5h", 10, Some(next))], None);
+        share_windows([&mut before, &mut after]);
+        assert_eq!(labels(&before), [("5h".to_owned(), 10)]);
     }
 
     #[test]

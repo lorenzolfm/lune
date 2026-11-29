@@ -771,7 +771,17 @@ fn read_script_and_chain(
     Ok(Some((bytes, chain)))
 }
 
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
 fn own_command(script_path: &Path) -> io::Result<String> {
+    own_command_under(script_path, home().as_deref())
+}
+
+fn own_command_under(script_path: &Path, home: Option<&Path>) -> io::Result<String> {
     let Some(path) = script_path.to_str() else {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -779,7 +789,17 @@ fn own_command(script_path: &Path) -> io::Result<String> {
         ));
     };
     assert_ne!(path, "");
-    Ok(format!("exec {}", shell_quote(path)))
+    let under_home = home
+        .filter(|home| home.is_absolute() && home.parent().is_some())
+        .and_then(|home| script_path.strip_prefix(home).ok())
+        .and_then(Path::to_str)
+        .filter(|rest| !rest.is_empty());
+    let command = match under_home {
+        Some(rest) => format!("exec \"$HOME\"/{}", shell_quote(rest)),
+        None => format!("exec {}", shell_quote(path)),
+    };
+    assert!(command.starts_with("exec "));
+    Ok(command)
 }
 
 fn is_own_command(command: &str, script_path: &Path, ours: &str) -> bool {
@@ -1716,6 +1736,58 @@ mod tests {
             }),
             "a file on one line is written anew"
         );
+    }
+
+    #[test]
+    fn a_hook_under_home_is_named_from_home_so_every_machine_writes_the_same_command() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("home");
+        let claude = home.join(".claude");
+        let lune = scratch.path().join("lune");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(lune.join(FOLDER)).unwrap();
+        let script_path = claude.join(SCRIPT_FILE);
+
+        let ours = own_command_under(&script_path, Some(&home)).unwrap();
+        assert_eq!(ours, "exec \"$HOME\"/'.claude/lune-statusline.sh'");
+        let elsewhere = scratch.path().join("another");
+        let named_whole = own_command_under(&script_path, None).unwrap();
+        assert!(named_whole.contains(script_path.to_str().unwrap()));
+        assert_eq!(
+            own_command_under(&script_path, Some(&elsewhere)).unwrap(),
+            named_whole
+        );
+        assert_eq!(
+            own_command_under(&script_path, Some(Path::new("/"))).unwrap(),
+            named_whole
+        );
+        assert!(
+            is_own_command(&named_whole, &script_path, &ours),
+            "a command that names the hook whole is still ours, and is written anew"
+        );
+        let another_machine = "exec '/Users/someone/.claude/lune-statusline.sh'";
+        assert!(is_own_command(another_machine, &script_path, &ours));
+
+        let text = script(&lune, None).unwrap();
+        write_script(&script_path, &text, None).unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", &ours])
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = json!({ "session_id": "s1", "model": { "id": "claude-fable-5-2" } });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let written: Vec<PathBuf> = watch::listed(&lune.join(FOLDER)).unwrap();
+        assert_eq!(written.len(), 1, "the hook ran and wrote what claude told");
     }
 
     #[test]
