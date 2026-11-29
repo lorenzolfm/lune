@@ -88,7 +88,7 @@ impl ToHolder {
                 ToHolder::Selected(String::from_utf8(selected).ok()?)
             }
             "brief" => {
-                let brief = SELECTION.decode(words.next()?).ok()?;
+                let brief = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
                 ToHolder::Brief(String::from_utf8(brief).ok()?)
             }
             "stopped" => ToHolder::Stopped,
@@ -231,7 +231,10 @@ fn hear(number: u64, stream: UnixStream, events: &Sender<Event>) {
                 from: number,
                 selected,
             },
-            ToHolder::Brief(brief) => Event::ReadBrief(brief),
+            ToHolder::Brief(brief) => Event::ReadBrief {
+                from: number,
+                brief,
+            },
             ToHolder::Stopped => Event::StopAloud,
             ToHolder::Unfocuses => Event::Peers(Heard::Peer(number, Peered::Unfocuses)),
             ToHolder::Focused => Event::Peers(Heard::Peer(number, Peered::Focused)),
@@ -591,6 +594,7 @@ mod tests {
             ToHolder::Looks(vec![key(41), far(7)]),
             ToHolder::Selected(String::new()),
             ToHolder::Selected("two words\nand a line é".to_owned()),
+            ToHolder::Brief(String::new()),
             ToHolder::Brief("You have 2 sessions open:\n- lune: done é".to_owned()),
             ToHolder::Stopped,
             ToHolder::Dictating(true),
@@ -612,7 +616,6 @@ mod tests {
             "looks other-41",
             "clicked",
             "clicked lune-1 lune-2",
-            "brief",
             "brief !!",
         ];
         for text in unsaid.into_iter().chain(["focused x"]) {
@@ -788,7 +791,7 @@ mod tests {
         let brief = "You have 1 session open:\n- lune: done é";
         reaching.brief(brief);
         let briefs = |event| match event {
-            Event::ReadBrief(brief) => Some(brief),
+            Event::ReadBrief { brief, .. } => Some(brief),
             _ => None,
         };
         let read = Patience::begun().heard_first("the brief", &heard, briefs);

@@ -464,10 +464,10 @@ impl Aloud {
         Ok(())
     }
 
-    pub fn brief(&mut self, written: &str) {
+    pub fn brief(&mut self, written: &str) -> Result<(), NothingToRead> {
         let text = sentences(written);
         if text.is_empty() {
-            return;
+            return Err(NothingToRead);
         }
         let came = Some(Instant::now());
         self.queue.after(Waiting {
@@ -476,6 +476,7 @@ impl Aloud {
             came,
         });
         self.go_on();
+        Ok(())
     }
 
     pub fn press(&mut self, button: Button) {
@@ -1214,14 +1215,14 @@ mod tests {
     #[test]
     fn a_brief_waits_its_turn_behind_what_plays_and_pauses_nothing() {
         let (mut aloud, quiet) = aloud_reading();
-        aloud.brief("- lune: done");
+        assert_eq!(aloud.brief("- lune: done"), Ok(()));
         assert!(!quiet.held.load(Ordering::Relaxed));
         assert!(!quiet.cut.load(Ordering::Relaxed));
         assert!(!aloud.queue.paused);
         let next = aloud.queue.next(Instant::now()).expect("the brief waits");
         assert_eq!(next.whose, Whose::Brief);
         assert_eq!(next.spoken, "lune: done.");
-        aloud.brief("──");
+        assert_eq!(aloud.brief("──"), Err(NothingToRead));
         assert!(
             !aloud.queue.waits(),
             "a brief with nothing to say waits for nothing"

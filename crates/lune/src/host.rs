@@ -292,7 +292,10 @@ pub enum Event {
         from: u64,
         selected: String,
     },
-    ReadBrief(String),
+    ReadBrief {
+        from: u64,
+        brief: String,
+    },
     StopAloud,
     Folds,
     News,
@@ -1888,8 +1891,10 @@ impl App {
                 }
                 false
             }
-            Event::ReadBrief(brief) => {
-                self.aloud.brief(&brief);
+            Event::ReadBrief { from, brief } => {
+                if let Err(aloud::NothingToRead) = self.aloud.brief(&brief) {
+                    self.desktop.nothing_to_read(from);
+                }
                 false
             }
             Event::StopAloud => {
@@ -4175,7 +4180,12 @@ impl App {
     fn read_brief(&mut self, brief: &str) -> bool {
         let mut dirty = self.sidebar.clear_notice();
         match self.desktop.reader() {
-            Reader::This => self.aloud.brief(brief),
+            Reader::This => {
+                if let Err(nothing) = self.aloud.brief(brief) {
+                    self.sidebar.notify(nothing.to_string());
+                    dirty = true;
+                }
+            }
             Reader::Another(holder) => holder.brief(brief),
             Reader::Nobody(why) => {
                 self.sidebar.notify(why.to_owned());
