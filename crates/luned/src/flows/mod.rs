@@ -973,7 +973,7 @@ impl Actor {
                 view_name,
                 harness,
                 session_id,
-                fallback_view,
+                focus,
                 stopped_view,
             } => {
                 self.open_take_over(
@@ -981,7 +981,7 @@ impl Actor {
                     view_name,
                     harness,
                     session_id.as_ref(),
-                    fallback_view,
+                    focus,
                     stopped_view,
                 );
                 Vec::new()
@@ -1300,13 +1300,9 @@ impl Actor {
         view_name: String,
         harness: FlowHarness,
         session_id: Option<&SessionId>,
-        fallback_view: Option<ViewId>,
+        focus: Option<ViewId>,
         stopped_view: Option<ViewId>,
     ) {
-        let focus = match (session_id, fallback_view, stopped_view) {
-            (None, Some(view), None) => Some(view),
-            _ => None,
-        };
         let argv = match ops::takeover_argv(harness, session_id) {
             Ok(argv) => argv,
             Err(why) => {

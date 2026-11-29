@@ -774,7 +774,7 @@ pub enum FlowEffect {
         view_name: String,
         harness: FlowHarness,
         session_id: Option<SessionId>,
-        fallback_view: Option<ViewId>,
+        focus: Option<ViewId>,
         stopped_view: Option<ViewId>,
     },
     CheckStagePostConditions {
@@ -847,6 +847,7 @@ impl ActiveStep {
             detail,
             step: Some(self),
             resumes,
+            taken_over: false,
         }
     }
 }
@@ -1085,6 +1086,7 @@ pub struct PauseState {
     pub detail: String,
     pub step: Option<ActiveStep>,
     pub resumes: Resumes,
+    pub taken_over: bool,
 }
 
 impl PauseState {
@@ -1094,6 +1096,7 @@ impl PauseState {
             detail,
             step: None,
             resumes,
+            taken_over: false,
         }
     }
 }
@@ -1108,6 +1111,8 @@ struct PauseStateOnDisk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_name: Option<String>,
     resumes: Resumes,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    taken_over: bool,
 }
 
 impl From<PauseStateOnDisk> for PauseState {
@@ -1136,6 +1141,7 @@ impl From<PauseStateOnDisk> for PauseState {
             detail: said.detail,
             step,
             resumes: said.resumes,
+            taken_over: said.taken_over,
         }
     }
 }
@@ -1153,6 +1159,7 @@ impl From<PauseState> for PauseStateOnDisk {
             view,
             view_name,
             resumes: paused.resumes,
+            taken_over: paused.taken_over,
         }
     }
 }
@@ -1271,6 +1278,7 @@ struct ShownStep {
     view: ViewId,
     name: String,
     session_id: Option<SessionId>,
+    owned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1615,6 +1623,9 @@ impl FlowRun {
     }
 
     fn validate_pause(&self, paused: &PauseState, landing: bool) -> Result<(), String> {
+        if paused.taken_over && paused.step.as_ref().and_then(|step| step.view).is_none() {
+            return Err("a pause taken over in its step's view holds no view".to_owned());
+        }
         match &paused.resumes {
             Resumes::CheckStage | Resumes::WaitInteractive if landing => {
                 Err("a stage pause is on the land stage".to_owned())
@@ -1921,6 +1932,7 @@ impl FlowRun {
                 view: *view,
                 name: self.current_stage().label.clone(),
                 session_id: session_id.clone(),
+                owned: true,
             });
         }
         let step = self.held_step()?;
@@ -1928,7 +1940,18 @@ impl FlowRun {
             view: step.view?,
             name: step.view_name.clone(),
             session_id: step.session_id.clone(),
+            owned: !self.view_taken_over(),
         })
+    }
+
+    fn view_taken_over(&self) -> bool {
+        matches!(
+            self.phase,
+            FlowPhase::Paused(PauseState {
+                taken_over: true,
+                ..
+            })
+        )
     }
 
     fn retire_shown(&mut self, shown: Option<ShownStep>, effects: &mut Vec<FlowEffect>) {
@@ -1952,6 +1975,9 @@ impl FlowRun {
             });
         }
         assert!(self.past_steps.len() <= PAST_STEPS_MAX);
+        if !shown.owned {
+            return;
+        }
         let opening = effects.iter_mut().find_map(|effect| match effect {
             FlowEffect::OpenInteractiveStage { replaces, .. }
             | FlowEffect::OpenUnattendedStage { replaces, .. }
@@ -1992,6 +2018,7 @@ impl FlowRun {
         let mut effects = Vec::new();
         self.on_control(control, &mut effects);
         if control == FlowControl::Abort
+            && !self.view_taken_over()
             && let Some(view) = self.active_view()
         {
             effects.push(FlowEffect::CloseStepView {
@@ -2875,9 +2902,12 @@ impl FlowRun {
 
     fn on_take_over(&mut self, effects: &mut Vec<FlowEffect>) {
         let session_id = self.resume_session().cloned();
-        let fallback_view = self.active_view();
         let view_name = format!("{} (takeover)", self.current_stage().label);
         let stopped_view = self.running_headless_view();
+        let focus = match (&session_id, stopped_view) {
+            (None, None) => self.active_view(),
+            _ => None,
+        };
         if !matches!(self.phase, FlowPhase::Paused(_)) {
             let reason = PauseReason::UserPaused;
             let detail = format!("you took over at {}", self.current_stage().label);
@@ -2898,12 +2928,23 @@ impl FlowRun {
             self.stop_running_step(effects);
             self.phase = FlowPhase::Paused(paused);
         }
+        if let Some(view) = focus {
+            let FlowPhase::Paused(paused) = &mut self.phase else {
+                unreachable!("a take-over focuses a step's view only from a pause");
+            };
+            assert_eq!(
+                paused.step.as_ref().and_then(|step| step.view),
+                Some(view),
+                "a take-over focuses the view its pause holds"
+            );
+            paused.taken_over = true;
+        }
         effects.push(FlowEffect::OpenTakeOver {
             worktree: self.worktree,
             view_name,
             harness: self.harness,
             session_id,
-            fallback_view,
+            focus,
             stopped_view,
         });
     }
@@ -3616,6 +3657,73 @@ mod tests {
     }
 
     #[test]
+    fn a_take_over_in_the_paused_step_s_own_view_leaves_that_view_to_the_user() {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Interactive,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(20) });
+        assert_eq!(run.control(FlowControl::Pause).unwrap(), vec![]);
+        let effects = run.control(FlowControl::TakeOver).unwrap();
+        assert_eq!(
+            effects,
+            vec![FlowEffect::OpenTakeOver {
+                worktree: wt(1),
+                view_name: "tigerstyle (takeover)".to_owned(),
+                harness: FlowHarness::Antigravity,
+                session_id: None,
+                focus: Some(view(20)),
+                stopped_view: None,
+            }],
+            "with no session to resume, the take-over is the step's own view"
+        );
+        assert!(matches!(
+            &run.phase,
+            FlowPhase::Paused(PauseState {
+                taken_over: true,
+                ..
+            })
+        ));
+
+        let saved = serde_json::to_value(&run).unwrap();
+        let loaded: FlowRun = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, run, "a taken-over pause saves and loads whole");
+
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(1), run.clone());
+        assert_eq!(
+            registry.control(wt(1), FlowControl::Abort).unwrap(),
+            vec![],
+            "aborting leaves the user's view open"
+        );
+
+        let mut retried = run.clone();
+        let effects = retried.control(FlowControl::RetryStep).unwrap();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [FlowEffect::OpenInteractiveStage { replaces: None, .. }]
+            ),
+            "a retry opens beside the user's view, not in its place: {effects:?}"
+        );
+
+        let effects = run.control(FlowControl::Resume).unwrap();
+        assert_eq!(effects, vec![]);
+        assert_eq!(
+            run.phase,
+            FlowPhase::WaitingInteractive {
+                view: view(20),
+                session_id: None,
+            },
+            "resuming hands the view back to the flow"
+        );
+    }
+
+    #[test]
     fn a_flow_saved_before_past_steps_were_kept_still_loads() {
         let (run, _) = FlowRun::start(
             wt(1),
@@ -3696,7 +3804,7 @@ mod tests {
                 view_name: "implement (takeover)".to_owned(),
                 harness: FlowHarness::Antigravity,
                 session_id: Some(session("agy-conv-1")),
-                fallback_view: Some(view(20)),
+                focus: None,
                 stopped_view: None,
             }]
         );
@@ -4710,7 +4818,7 @@ mod tests {
                     view_name: "land (takeover)".to_owned(),
                     harness: FlowHarness::ClaudeCode,
                     session_id: None,
-                    fallback_view: Some(view(90)),
+                    focus: None,
                     stopped_view: Some(view(90)),
                 },
             ]
