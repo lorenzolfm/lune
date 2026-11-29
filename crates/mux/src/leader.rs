@@ -17,7 +17,7 @@ use crate::process::ProcessId;
 use crate::pty::Led;
 use crate::terminal::Exit;
 
-pub const GRACE: Duration = Duration::from_secs(2);
+pub const GRACE: Duration = lune_protocol::TERMINAL_END_GRACE;
 
 struct Unwaited;
 

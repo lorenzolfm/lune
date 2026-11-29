@@ -1,9 +1,8 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write};
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -15,8 +14,9 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::SessionId;
-use rustix::io::Errno;
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus};
+use lune_protocol::TERMINAL_END_GRACE;
+use luned::program::Alone;
+use rustix::process::Signal;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
@@ -86,6 +86,20 @@ const STOP_POLL: Duration = Duration::from_millis(STOP_POLL_MS);
 
 const STOP_POLLS_PER_STEP_MAX: usize =
     (TIMEOUT_SECS_MAX * 1000).div_ceil(STOP_POLL_MS) as usize + 1;
+
+const SIGNALLED_WAIT_MS: u64 = 500;
+
+const SIGNALLED_WAIT: Duration = Duration::from_millis(SIGNALLED_WAIT_MS);
+
+const SIGNALLED_END_MS: u64 = STOP_POLL_MS
+    + SIGNALLED_WAIT_MS
+    + CHILD_WAIT_POLL_MS
+    + 2 * SIGNAL_PERM_RETRIES_MAX as u64 * SIGNAL_PERM_RETRY_WAIT_MS;
+
+const _: () = assert!(
+    Duration::from_millis(SIGNALLED_END_MS * 2).as_millis() <= TERMINAL_END_GRACE.as_millis(),
+    "a signalled step kills its agent's group in half the grace lune-mux gives the step"
+);
 
 const _: () = assert!(TIMEOUT_SECS_MIN <= TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(TIMEOUT_SECS_DEFAULT <= TIMEOUT_SECS_MAX);
@@ -231,8 +245,12 @@ struct Stopping {
 }
 
 impl Stopping {
+    fn signalled(&self) -> bool {
+        self.signalled.load(Ordering::SeqCst)
+    }
+
     fn requested(&self) -> Option<String> {
-        if self.signalled.load(Ordering::SeqCst) {
+        if self.signalled() {
             return Some("the step was interrupted by a signal".to_owned());
         }
         let file = self.file.as_ref()?;
@@ -474,8 +492,7 @@ pub fn build_command(
         .env_remove("OSC7577_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     command
 }
 
@@ -602,10 +619,11 @@ fn run_turn(
 ) -> Result<Turn, String> {
     let harness = plan.harness.into_harness();
     let mut command = build_command(plan.harness, prompt, resume_handle);
-    let mut child = command
-        .spawn()
+    #[cfg(target_os = "linux")]
+    luned::program::ends_with_its_starter(&mut command);
+    let mut agent = Alone::started(&mut command)
         .map_err(|error| format!("{} could not be started: {error}", harness.program()))?;
-    let group = Pid::from_child(&child);
+    let child = agent.child();
     let stdout = child.stdout.take().expect("spawned child has piped stdout");
     let stderr = child.stderr.take().expect("spawned child has piped stderr");
 
@@ -674,7 +692,7 @@ fn run_turn(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if exited_at.is_none() {
-                    match poll_ended(group) {
+                    match poll_ended(&agent) {
                         Ok(true) => exited_at = Some(Instant::now()),
                         Ok(false) => {}
                         Err(error) => {
@@ -684,7 +702,7 @@ fn run_turn(
                     }
                 }
                 if exited_at.is_some_and(|at| at.elapsed() >= CHILD_WAIT_MAX) {
-                    signal_group(group, Signal::KILL)?;
+                    signal_group(&agent, Signal::KILL)?;
                 }
             }
         }
@@ -698,7 +716,7 @@ fn run_turn(
     if let Some(why) = failure {
         drop(line_rx);
         renderer.finish();
-        end_group(&mut child, group)?;
+        end_group(&mut agent, stopping)?;
         return Err(why);
     }
 
@@ -706,7 +724,7 @@ fn run_turn(
     stdout_thread
         .join()
         .map_err(|_| format!("{} stdout reader panicked", harness.program()))?;
-    let status = wait_child(&mut child, group, plan.deadline)?;
+    let status = wait_child(&mut agent, plan.deadline, stopping)?;
     let stderr_text = match stderr_rx.recv_timeout(CHILD_WAIT_MAX) {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => {
@@ -837,56 +855,52 @@ fn interpret_turn(
     }
 }
 
-fn poll_ended(pid: Pid) -> Result<bool, String> {
-    let now = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+fn poll_ended(agent: &Alone) -> Result<bool, String> {
     for _ in 0..WAITID_INTR_RETRIES_MAX {
-        match rustix::process::waitid(WaitId::Pid(pid), now) {
-            Ok(Some(status)) => return Ok(an_end(&status)),
-            Ok(None) => return Ok(false),
-            Err(Errno::INTR) => {}
+        match agent.ended() {
+            Ok(ended) => return Ok(ended),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(format!("failed to poll child status: {error}")),
         }
     }
     Ok(false)
 }
 
-fn has_ended(pid: Pid) -> bool {
-    matches!(poll_ended(pid), Ok(true))
-}
-
-fn an_end(status: &WaitIdStatus) -> bool {
-    status.exited() || status.killed() || status.dumped()
-}
-
-fn wait_child(child: &mut Child, group: Pid, deadline: Instant) -> Result<ExitStatus, String> {
+fn wait_child(
+    agent: &mut Alone,
+    deadline: Instant,
+    stopping: &Stopping,
+) -> Result<ExitStatus, String> {
     let wait_until = deadline.min(Instant::now() + CHILD_WAIT_MAX);
     for _ in 0..CHILD_WAIT_POLLS_MAX {
-        if poll_ended(group)? {
-            signal_group(group, Signal::KILL)?;
-            return child
+        if poll_ended(agent)? {
+            signal_group(agent, Signal::KILL)?;
+            return agent
+                .child()
                 .wait()
                 .map_err(|error| format!("failed to wait on child: {error}"));
         }
-        if Instant::now() >= wait_until {
+        if stopping.signalled() || Instant::now() >= wait_until {
             break;
         }
         thread::sleep(CHILD_WAIT_POLL);
     }
-    end_group(child, group)
+    end_group(agent, stopping)
 }
 
-fn signal_group(group: Pid, signal: Signal) -> Result<(), String> {
+fn signal_group(agent: &Alone, signal: Signal) -> Result<(), String> {
     for attempt in 0..SIGNAL_PERM_RETRIES_MAX {
-        match rustix::process::kill_process_group(group, signal) {
-            Ok(()) | Err(Errno::SRCH) => return Ok(()),
-            Err(Errno::PERM) if has_ended(group) => return Ok(()),
-            Err(Errno::PERM) if attempt + 1 < SIGNAL_PERM_RETRIES_MAX => {
+        match agent.signal(signal) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && attempt + 1 < SIGNAL_PERM_RETRIES_MAX =>
+            {
                 thread::sleep(SIGNAL_PERM_RETRY_WAIT);
             }
             Err(error) => {
                 return Err(format!(
-                    "process group {} could not be signalled: {error}",
-                    group.as_raw_nonzero()
+                    "the agent's process group could not be signalled: {error}"
                 ));
             }
         }
@@ -894,16 +908,21 @@ fn signal_group(group: Pid, signal: Signal) -> Result<(), String> {
     unreachable!("bounded retry loop returns on the final attempt")
 }
 
-fn end_group(child: &mut Child, group: Pid) -> Result<ExitStatus, String> {
-    signal_group(group, Signal::TERM)?;
+fn end_group(agent: &mut Alone, stopping: &Stopping) -> Result<ExitStatus, String> {
+    signal_group(agent, Signal::TERM)?;
+    let termed = Instant::now();
     for _ in 0..CHILD_WAIT_POLLS_MAX {
-        if poll_ended(group)? {
+        if poll_ended(agent)? {
+            break;
+        }
+        if stopping.signalled() && termed.elapsed() >= SIGNALLED_WAIT {
             break;
         }
         thread::sleep(CHILD_WAIT_POLL);
     }
-    signal_group(group, Signal::KILL)?;
-    child
+    signal_group(agent, Signal::KILL)?;
+    agent
+        .child()
         .wait()
         .map_err(|error| format!("failed to wait on child: {error}"))
 }
@@ -2230,24 +2249,27 @@ mod tests {
                 .args(["-c", "exit 0"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0);
-            let child = command.spawn().unwrap();
-            let group = Pid::from_child(&child);
+                .stderr(Stdio::null());
+            let agent = Alone::started(&mut command).unwrap();
             lune_waits::eventually("child becomes an unreaped zombie", || {
-                poll_ended(group).unwrap().then_some(())
+                poll_ended(&agent).unwrap().then_some(())
             });
-            (child, group)
+            agent
+        };
+        let stopping = Stopping {
+            file: None,
+            signalled: Arc::new(AtomicBool::new(false)),
         };
 
-        let (mut child, group) = spawn_exited();
-        assert!(signal_group(group, Signal::TERM).is_ok());
-        assert!(signal_group(group, Signal::KILL).is_ok());
-        let status = end_group(&mut child, group).unwrap();
+        let mut agent = spawn_exited();
+        assert!(signal_group(&agent, Signal::TERM).is_ok());
+        assert!(signal_group(&agent, Signal::KILL).is_ok());
+        let status = end_group(&mut agent, &stopping).unwrap();
         assert!(status.success());
 
-        let (mut child, group) = spawn_exited();
-        let status = wait_child(&mut child, group, Instant::now() + CHILD_WAIT_MAX).unwrap();
+        let mut agent = spawn_exited();
+        let deadline = Instant::now() + CHILD_WAIT_MAX;
+        let status = wait_child(&mut agent, deadline, &stopping).unwrap();
         assert!(status.success());
     }
 }

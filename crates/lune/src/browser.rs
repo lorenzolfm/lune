@@ -1,5 +1,4 @@
 use std::io::ErrorKind;
-use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
@@ -77,8 +76,7 @@ fn open_by(mut opener: Command, url: &str, events: &Sender<Event>) -> Result<(),
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut opening = opener
-        .process_group(0)
+    let mut opening = luned::program::alone(&mut opener)
         .spawn()
         .map_err(|error| match error.kind() {
             ErrorKind::NotFound => format!("{program} is not on the PATH"),

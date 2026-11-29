@@ -3,9 +3,8 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::num::NonZeroU16;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -613,24 +612,6 @@ fn opened() -> io::Result<Pty> {
     })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "std has no safe way to start a command in a session of its own on a terminal. The \
-              closure runs in the child, between its fork and its exec, where only what a signal \
-              handler may do is safe: `setsid` and the ioctl are system calls alone, and their \
-              errors hold no memory. Stdin is the terminal there, as std set it up first"
-)]
-fn leads(command: &mut Command) -> &mut Command {
-    unsafe {
-        command.pre_exec(|| {
-            rustix::process::setsid()?;
-            rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
-            Ok(())
-        });
-    }
-    command
-}
-
 struct Running(Child);
 
 impl Drop for Running {
@@ -695,8 +676,8 @@ impl Session {
             .env("COLORTERM", "truecolor");
         command.envs(run.env.iter().copied());
         let child = (|| {
-            command.stdin(stdio()?).stdout(stdio()?).stderr(stdio()?);
-            leads(&mut command).spawn()
+            command.stdout(stdio()?).stderr(stdio()?);
+            lune_mux::leads(&mut command, pty.far.try_clone()?).spawn()
         })()
         .map_err(|error| format!("starting {}: {error}", harness.program()))?;
         let Pty { near, far } = pty;
