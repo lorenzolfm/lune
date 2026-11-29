@@ -469,6 +469,7 @@ impl Aloud {
         if text.is_empty() {
             return Err(NothingToRead);
         }
+        self.queue.unpause();
         let came = Some(Instant::now());
         self.queue.after(Waiting {
             whose: Whose::Brief,
@@ -1227,6 +1228,22 @@ mod tests {
             !aloud.queue.waits(),
             "a brief with nothing to say waits for nothing"
         );
+    }
+
+    #[test]
+    fn a_brief_asked_while_reading_is_paused_goes_on_and_plays_after_it() {
+        let (mut aloud, quiet) = aloud_reading();
+        aloud.press(Button::Pause);
+        assert!(quiet.held.load(Ordering::Relaxed));
+        assert_eq!(aloud.brief("- lune: done"), Ok(()));
+        assert!(!aloud.queue.paused, "the brief isn't left behind a pause");
+        assert!(!quiet.held.load(Ordering::Relaxed));
+        assert!(
+            !quiet.cut.load(Ordering::Relaxed),
+            "what was paused goes on"
+        );
+        let next = aloud.queue.next(Instant::now()).expect("the brief waits");
+        assert_eq!(next.whose, Whose::Brief);
     }
 
     #[test]
