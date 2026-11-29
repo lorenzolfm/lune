@@ -4334,7 +4334,13 @@ mod tests {
         assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
         assert_eq!(
             rows(&picker),
-            ["lune › fix", "web › api", "lune › main", "lune › docs", "notes"],
+            [
+                "lune › fix",
+                "web › api",
+                "lune › main",
+                "lune › docs",
+                "notes"
+            ],
             "cycling away from w o clears its scope and rebuilds all worktrees"
         );
         assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Close);
