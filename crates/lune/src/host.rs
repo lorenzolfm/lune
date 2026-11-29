@@ -4143,7 +4143,7 @@ impl App {
     #[must_use]
     fn read_aloud(&mut self) -> bool {
         if let Some(Over::Brief(briefing)) = &mut self.over
-            && !matches!(self.desktop.reader(), Reader::Nobody(_))
+            && self.desktop.reads()
         {
             match briefing.read_aloud() {
                 ReadAloud::Now(brief) => return self.read_brief(&brief),
@@ -4151,7 +4151,7 @@ impl App {
                     let _ = self.sidebar.clear_notice();
                     return true;
                 }
-                ReadAloud::Asked => {}
+                ReadAloud::AskedBefore => {}
             }
         }
         let mut dirty = self.sidebar.clear_notice();
@@ -5112,7 +5112,7 @@ impl App {
         let buffer = frame.buffer_mut();
         let drawn = match &mut self.over {
             Some(Over::Brief(briefing)) => {
-                let reads = !matches!(self.desktop.reader(), Reader::Nobody(_));
+                let reads = self.desktop.reads();
                 cadence.merge(briefing.draw(buffer, right, now.system, reads));
                 Drawn::Nothing
             }

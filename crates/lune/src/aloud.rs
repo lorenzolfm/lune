@@ -335,20 +335,33 @@ fn drawn(c: char) -> bool {
         | 0xE000..=0xF8FF | 0xF0000..=0xF_FFFD)
 }
 
+const SENTENCE_ENDS: [char; 6] = ['.', '!', '?', ':', ';', ','];
+
+fn say_words<'a>(said: &mut String, words: impl Iterator<Item = &'a str>) {
+    for word in words {
+        if !said.is_empty() {
+            said.push(' ');
+        }
+        said.push_str(word);
+    }
+}
+
+fn end_sentence(said: &mut String) {
+    assert!(!said.is_empty(), "only something said ends a sentence");
+    if !said.ends_with(SENTENCE_ENDS) {
+        said.push('.');
+    }
+}
+
 fn plain(selected: &str) -> String {
     let mut plain = String::new();
     for line in selected.lines() {
         let said: String = line.chars().filter(|c| !drawn(*c)).collect();
-        for word in said.split_whitespace() {
-            if !plain.is_empty() {
-                plain.push(' ');
-            }
-            plain.push_str(word);
-        }
+        say_words(&mut plain, said.split_whitespace());
         let boxed = line.contains(|c| matches!(u32::from(c), 0x2500..=0x259F));
         let ends = said.trim().is_empty() || boxed;
-        if ends && !plain.is_empty() && !plain.ends_with(['.', '!', '?', ':', ';', ',']) {
-            plain.push('.');
+        if ends && !plain.is_empty() {
+            end_sentence(&mut plain);
         }
     }
     plain
@@ -356,34 +369,45 @@ fn plain(selected: &str) -> String {
 
 const LIST_MARKS: [&str; 4] = ["- ", "* ", "+ ", "• "];
 
-fn heard(written: &str) -> String {
-    let mut heard = String::new();
+fn sentences(written: &str) -> String {
+    let mut sentences = String::new();
     for line in written.lines() {
         let said: String = line
+            .replace("**", "")
             .chars()
-            .filter(|c| !drawn(*c) && !matches!(c, '`' | '*'))
+            .filter(|c| !drawn(*c) && *c != '`')
             .collect();
         let said = said.trim_start();
-        let said = said.trim_start_matches('#');
+        let said = match said.trim_start_matches('#') {
+            unheaded if unheaded.is_empty() || unheaded.starts_with(' ') => unheaded,
+            _ => said,
+        };
         let said = LIST_MARKS
             .iter()
             .find_map(|mark| said.strip_prefix(mark))
             .unwrap_or(said);
         let mut words = said.split_whitespace().peekable();
-        if words.peek().is_none() {
-            continue;
-        }
-        for word in words {
-            if !heard.is_empty() {
-                heard.push(' ');
-            }
-            heard.push_str(word);
-        }
-        if !heard.ends_with(['.', '!', '?', ':', ';', ',']) {
-            heard.push('.');
+        if words.peek().is_some() {
+            say_words(&mut sentences, words);
+            end_sentence(&mut sentences);
         }
     }
-    heard
+    assert!(
+        !sentences.contains(['\n', '`']),
+        "{sentences:?} is one line without code marks"
+    );
+    assert_eq!(
+        sentences.trim(),
+        sentences,
+        "no space leads or trails what is said"
+    );
+    if !sentences.is_empty() {
+        assert!(
+            sentences.ends_with(SENTENCE_ENDS),
+            "{sentences:?} ends a sentence"
+        );
+    }
+    sentences
 }
 
 pub struct Aloud {
@@ -441,7 +465,7 @@ impl Aloud {
     }
 
     pub fn brief(&mut self, written: &str) {
-        let text = heard(written);
+        let text = sentences(written);
         if text.is_empty() {
             return;
         }
@@ -1176,11 +1200,15 @@ mod tests {
                      ## Next\n\
                      • dotfiles on nixos: no agents\n";
         assert_eq!(
-            heard(brief),
+            sentences(brief),
             "You have 3 sessions open: cipher: an agent is waiting for CI to finish. lune: the \
              sidebar folds; it waits for your review. Next. dotfiles on nixos: no agents."
         );
-        assert_eq!(heard("──────\n\n- \n"), "");
+        assert_eq!(sentences("──────\n\n- \n"), "");
+        assert_eq!(
+            sentences("#255 is merged\n- the glob `*.rs` stays\n"),
+            "#255 is merged. the glob *.rs stays."
+        );
     }
 
     #[test]

@@ -30,6 +30,11 @@ const LINE_BYTES: u64 = 64 * 1024;
 
 const SELECTED_BYTES: usize = 40 * 1024;
 
+const _: () =
+    assert!("selected ".len() + SELECTED_BYTES.div_ceil(3) * 4 + "\n".len() <= LINE_BYTES as usize);
+const _: () =
+    assert!("brief ".len() + SELECTED_BYTES.div_ceil(3) * 4 + "\n".len() <= LINE_BYTES as usize);
+
 pub const NO_READER: &str = "this lune reads nothing aloud, and reaches no other that does";
 
 pub enum Heard {

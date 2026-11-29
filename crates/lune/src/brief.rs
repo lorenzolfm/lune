@@ -481,8 +481,8 @@ pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Sender<Event>) 
         stage: Stage::Asking {
             harness,
             _asking: asking,
+            read_once_written: false,
         },
-        aloud: Aloud::Unasked,
     }
 }
 
@@ -615,24 +615,29 @@ fn wrote(harness: Harness, ran: io::Result<Ran>) -> Result<String, String> {
     }
 }
 
+const READ_KEY: char = match aloud::KEY {
+    (KeyCode::Char(key), KeyModifiers::ALT) => key,
+    _ => panic!("the key that reads aloud is Alt and a letter, as the footer offers it"),
+};
+
 #[derive(Debug)]
 enum Stage {
-    Asking { harness: Harness, _asking: Asking },
-    Written(Written),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Aloud {
-    Unasked,
-    OnceWritten,
-    Asked,
+    Asking {
+        harness: Harness,
+        _asking: Asking,
+        read_once_written: bool,
+    },
+    Written {
+        written: Written,
+        read: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadAloud {
     Now(String),
     OnceWritten,
-    Asked,
+    AskedBefore,
 }
 
 #[derive(Debug)]
@@ -640,7 +645,6 @@ pub struct Briefing {
     number: u64,
     title: String,
     stage: Stage,
-    aloud: Aloud,
 }
 
 impl Briefing {
@@ -649,30 +653,46 @@ impl Briefing {
     }
 
     pub fn written(&mut self, written: Written) -> Option<String> {
-        if !matches!(self.stage, Stage::Asking { .. }) {
+        let Stage::Asking {
+            read_once_written, ..
+        } = self.stage
+        else {
             return None;
-        }
-        let read = (self.aloud == Aloud::OnceWritten).then(|| written.shown().to_owned());
-        if read.is_some() {
-            self.aloud = Aloud::Asked;
-        }
-        self.stage = Stage::Written(written);
+        };
+        let read = read_once_written.then(|| written.shown().to_owned());
+        self.stage = Stage::Written {
+            written,
+            read: read_once_written,
+        };
         read
     }
 
     pub fn read_aloud(&mut self) -> ReadAloud {
-        if self.aloud != Aloud::Unasked {
-            return ReadAloud::Asked;
-        }
-        match &self.stage {
-            Stage::Asking { .. } => {
-                self.aloud = Aloud::OnceWritten;
+        match &mut self.stage {
+            Stage::Asking {
+                read_once_written: true,
+                ..
+            }
+            | Stage::Written { read: true, .. } => ReadAloud::AskedBefore,
+            Stage::Asking {
+                read_once_written, ..
+            } => {
+                *read_once_written = true;
                 ReadAloud::OnceWritten
             }
-            Stage::Written(written) => {
-                self.aloud = Aloud::Asked;
+            Stage::Written { written, read } => {
+                *read = true;
                 ReadAloud::Now(written.shown().to_owned())
             }
+        }
+    }
+
+    fn aloud_unasked(&self) -> bool {
+        match &self.stage {
+            Stage::Asking {
+                read_once_written, ..
+            } => !read_once_written,
+            Stage::Written { read, .. } => !read,
         }
     }
 
@@ -682,11 +702,11 @@ impl Briefing {
             KeyCode::Char('c') => key.modifiers == KeyModifiers::CONTROL,
             _ => false,
         };
-        matches!(self.stage, Stage::Written(_)) || gives_up
+        matches!(self.stage, Stage::Written { .. }) || gives_up
     }
 
     pub fn clicked(&self) -> bool {
-        matches!(self.stage, Stage::Written(_))
+        matches!(self.stage, Stage::Written { .. })
     }
 
     #[cfg(test)]
@@ -700,23 +720,30 @@ impl Briefing {
             return cadence;
         };
         let dim = Style::new().add_modifier(Modifier::DIM);
-        let unasked = reads && self.aloud == Aloud::Unasked;
-        let (mut lines, keys, at, spinner) = match &self.stage {
-            Stage::Asking { harness, .. } => {
+        let offers = reads && self.aloud_unasked();
+        let (mut lines, closes, at, spinner) = match &self.stage {
+            Stage::Asking {
+                harness,
+                read_once_written,
+                ..
+            } => {
                 let mut asking = format!("Asking {}…", headless::writer(*harness, MODEL));
-                if self.aloud == Aloud::OnceWritten {
+                if *read_once_written {
                     asking.push_str(" It is read aloud once written.");
                 }
                 let asking = menu::waiting(&asking, inner, dim, sidebar::frame(wall));
                 let spinner = (!asking.is_empty()).then_some(0);
                 (asking, Hint::Esc, None, spinner)
             }
-            Stage::Written(Written { at, said }) => {
+            Stage::Written {
+                written: Written { at, said },
+                ..
+            } => {
                 let lines = match said {
                     Ok(said) => paragraphs(said, inner, Style::new()),
                     Err(why) => paragraphs(why, inner, Style::new().fg(moonlight::RED)),
                 };
-                let closes = if unasked {
+                let closes = if offers {
                     Hint::AnyOtherKey
                 } else {
                     Hint::AnyKey
@@ -729,15 +756,11 @@ impl Briefing {
                 )
             }
         };
-        let (code, _) = aloud::KEY;
-        let KeyCode::Char(key) = code else {
-            unreachable!("the key that reads aloud is a letter");
-        };
-        let reads = (Hint::Alt(key), "Read aloud");
-        let keys: &[(Hint, &str)] = if unasked {
-            &[reads, (keys, "Close")]
+        let read_key = (Hint::Alt(READ_KEY), "Read aloud");
+        let keys: &[(Hint, &str)] = if offers {
+            &[read_key, (closes, "Close")]
         } else {
-            &[(keys, "Close")]
+            &[(closes, "Close")]
         };
         let footer = [Line::default(), menu::keys_line(inner, keys)];
         let lines_room = room.saturating_sub(footer.len());
@@ -1511,8 +1534,8 @@ Its transcript is unknown: Claude Code names none for it.
             stage: Stage::Asking {
                 harness: Harness::ClaudeCode,
                 _asking: asking,
+                read_once_written: false,
             },
-            aloud: Aloud::Unasked,
         }
     }
 
@@ -1609,14 +1632,14 @@ Its transcript is unknown: Claude Code names none for it.
             briefing.read_aloud(),
             ReadAloud::Now("- lune: done".to_owned())
         );
-        assert_eq!(briefing.read_aloud(), ReadAloud::Asked);
+        assert_eq!(briefing.read_aloud(), ReadAloud::AskedBefore);
 
         let mut briefing = asked(2, "Brief of lune");
         assert_eq!(briefing.read_aloud(), ReadAloud::OnceWritten);
-        assert_eq!(briefing.read_aloud(), ReadAloud::Asked);
+        assert_eq!(briefing.read_aloud(), ReadAloud::AskedBefore);
         let why = "brief: claude is not on the PATH";
         assert_eq!(briefing.written(written(Err(why))), Some(why.to_owned()));
-        assert_eq!(briefing.read_aloud(), ReadAloud::Asked);
+        assert_eq!(briefing.read_aloud(), ReadAloud::AskedBefore);
         assert_eq!(briefing.written(written(Ok("late"))), None);
     }
 
