@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::Harness;
@@ -10,6 +10,7 @@ use lune_protocol::program_resume::{
 };
 
 use super::config::{BuiltinRule, ConfigState};
+use super::store::OwnedResumeRecord;
 use super::trust::{extract_kept_args, process_matches_program};
 use crate::agent::Agent;
 use crate::process::{self, AgentPid, ProcessMeta};
@@ -30,9 +31,21 @@ struct CachedAgent {
     placement: ProcessPlacement,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SynthesizedResume<'a> {
+    Live(&'a OwnedResumeRecord),
+    Grace(&'a OwnedResumeRecord),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivePhase {
+    Live,
+    Grace { exited_at: Instant },
+}
+
 struct ActiveSynthesized {
-    record: ResumeRecord,
-    exited_at: Option<Instant>,
+    record: OwnedResumeRecord,
+    phase: ActivePhase,
 }
 
 #[derive(Default)]
@@ -43,8 +56,23 @@ pub struct Synthesizer {
 
 impl Synthesizer {
     #[must_use]
-    pub fn get(&self, terminal: TerminalViewId) -> Option<&ResumeRecord> {
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    #[must_use]
+    pub fn get(&self, terminal: TerminalViewId) -> Option<&OwnedResumeRecord> {
+        assert!(self.active.len() <= VIEWS_MAX);
         self.active.get(&terminal).map(|entry| &entry.record)
+    }
+
+    #[must_use]
+    pub fn state(&self, terminal: TerminalViewId) -> Option<SynthesizedResume<'_>> {
+        assert!(self.active.len() <= VIEWS_MAX);
+        self.active.get(&terminal).map(|entry| match entry.phase {
+            ActivePhase::Live => SynthesizedResume::Live(&entry.record),
+            ActivePhase::Grace { .. } => SynthesizedResume::Grace(&entry.record),
+        })
     }
 
     pub fn refresh(
@@ -85,18 +113,19 @@ impl Synthesizer {
             let Some(&agent) = candidates.first() else {
                 continue;
             };
-            live_pids.push(agent.pid);
             if let Some(record) = self.build_record(agent, item.root_pid, config) {
+                live_pids.push(agent.pid);
                 seen_terminals.insert(item.terminal, record);
             }
         }
 
+        let refreshed: BTreeSet<TerminalViewId> = seen_terminals.keys().copied().collect();
         for (terminal, record) in seen_terminals {
             self.active.insert(
                 terminal,
                 ActiveSynthesized {
                     record,
-                    exited_at: None,
+                    phase: ActivePhase::Live,
                 },
             );
         }
@@ -112,15 +141,18 @@ impl Synthesizer {
             if has_osc {
                 return false;
             }
-            if live_pids
-                .iter()
-                .any(|pid| pid.get() == entry.record.pid().get())
-            {
-                entry.exited_at = None;
+            if refreshed.contains(terminal) {
                 return true;
             }
-            let exited_at = *entry.exited_at.get_or_insert(now);
-            now.saturating_duration_since(exited_at) < EXIT_GRACE
+            match entry.phase {
+                ActivePhase::Live => {
+                    entry.phase = ActivePhase::Grace { exited_at: now };
+                    true
+                }
+                ActivePhase::Grace { exited_at } => {
+                    now.saturating_duration_since(exited_at) < EXIT_GRACE
+                }
+            }
         });
 
         self.cache.retain(|pid, _| live_pids.contains(pid));
@@ -136,7 +168,7 @@ impl Synthesizer {
         agent: &Agent,
         root_pid: u32,
         config: &ConfigState,
-    ) -> Option<ResumeRecord> {
+    ) -> Option<OwnedResumeRecord> {
         let builtin = synthesized_builtin(agent.harness)?;
         let session_id = agent.session_id.as_ref()?.as_str();
         assert_ne!(session_id, "");
@@ -150,6 +182,9 @@ impl Synthesizer {
             (cached.meta.clone(), cached.placement)
         } else {
             let meta = process::meta(pid.get())?;
+            if meta.uid != rustix::process::getuid().as_raw() {
+                return None;
+            }
             let placement = process::placement(pid.get(), root_pid);
             self.cache.insert(
                 agent.pid,
@@ -196,7 +231,7 @@ impl Synthesizer {
             ReportedAt::from_system_time(agent.started_at.unwrap_or_else(SystemTime::now)).ok()?;
         let process_name = ProcessName::from_os(&meta.name);
         let process_exe = meta.exe.and_then(|exe| ProcessExe::parse(exe).ok());
-        Some(ResumeRecord::new(
+        OwnedResumeRecord::try_for_current_user(ResumeRecord::new(
             pid,
             proc_start,
             meta.uid,
@@ -249,4 +284,176 @@ fn is_in_terminal(pid: u32, root_pid: u32, parent_cache: &mut HashMap<u32, Optio
         current = parent;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::path::Path;
+
+    use lune_domain::mux::OwnMade;
+    use lune_domain::projects::{Id, Projects};
+    use lune_protocol::said::Said;
+
+    use super::super::config::parse_config_toml;
+    use super::*;
+    use crate::Directory;
+    use crate::process::AgentId;
+    use crate::statuses::Statuses;
+
+    fn sample_record(pid: u32) -> OwnedResumeRecord {
+        let uid = rustix::process::getuid().as_raw();
+        OwnedResumeRecord::try_for_current_user(ResumeRecord::new(
+            ProcessPid::new(pid).unwrap(),
+            ProcStart::parse("12345".to_owned()).unwrap(),
+            uid,
+            ProcessName::parse("claude".to_owned()).unwrap(),
+            None,
+            None,
+            ProcessPlacement::ShellHosted,
+            ResumeArgv::parse(vec![
+                "claude".to_owned(),
+                "--resume".to_owned(),
+                "abc".to_owned(),
+            ])
+            .unwrap(),
+            None,
+            ReportedAt::from_parts(100, 0).unwrap(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn state_distinguishes_live_from_grace_until_exit_grace_expires() {
+        let projects = Projects::default();
+        let terminal = projects
+            .fresh_terminal(&mut || Ok(Id::of(1).unwrap()))
+            .unwrap();
+        let record = sample_record(42);
+        let mut synth = Synthesizer::default();
+        assert!(synth.is_empty());
+        synth.active.insert(
+            terminal,
+            ActiveSynthesized {
+                record: record.clone(),
+                phase: ActivePhase::Live,
+            },
+        );
+        assert!(!synth.is_empty());
+        assert_eq!(
+            synth.state(terminal),
+            Some(SynthesizedResume::Live(&record))
+        );
+        assert_eq!(synth.get(terminal), Some(&record));
+
+        let live_terminal = LiveTerminal {
+            terminal,
+            key: TerminalKey {
+                id: NonZeroU32::new(1).unwrap(),
+                made: OwnMade::from_nanos(0),
+            },
+            root_pid: 10,
+            front_pid: Some(10),
+            has_osc_7577: false,
+        };
+        let config = parse_config_toml("", None, Some(Path::new("/home/u")));
+        let exited_at = Instant::now();
+        synth.refresh(
+            std::slice::from_ref(&live_terminal),
+            &[],
+            &config,
+            exited_at,
+        );
+        assert_eq!(
+            synth.state(terminal),
+            Some(SynthesizedResume::Grace(&record)),
+            "missing agent enters grace instead of staying live"
+        );
+        assert_eq!(synth.get(terminal), Some(&record));
+
+        let still_in_grace = exited_at + EXIT_GRACE.saturating_sub(Duration::from_millis(1));
+        synth.refresh(
+            std::slice::from_ref(&live_terminal),
+            &[],
+            &config,
+            still_in_grace,
+        );
+        assert_eq!(
+            synth.state(terminal),
+            Some(SynthesizedResume::Grace(&record))
+        );
+
+        let after_grace = exited_at + EXIT_GRACE;
+        synth.refresh(
+            std::slice::from_ref(&live_terminal),
+            &[],
+            &config,
+            after_grace,
+        );
+        assert_eq!(synth.state(terminal), None);
+        assert_eq!(synth.get(terminal), None);
+        assert!(synth.is_empty());
+    }
+
+    #[test]
+    fn failed_build_record_with_same_pid_transitions_to_grace_instead_of_staying_live() {
+        let projects = Projects::default();
+        let terminal = projects
+            .fresh_terminal(&mut || Ok(Id::of(1).unwrap()))
+            .unwrap();
+        let my_pid = std::process::id();
+        let record = sample_record(my_pid);
+        let mut synth = Synthesizer::default();
+        synth.active.insert(
+            terminal,
+            ActiveSynthesized {
+                record: record.clone(),
+                phase: ActivePhase::Live,
+            },
+        );
+        let key = TerminalKey {
+            id: NonZeroU32::new(1).unwrap(),
+            made: OwnMade::from_nanos(0),
+        };
+        let live_terminal = LiveTerminal {
+            terminal,
+            key,
+            root_pid: my_pid,
+            front_pid: Some(my_pid),
+            has_osc_7577: false,
+        };
+        let agent_pid = AgentPid::new(my_pid).unwrap();
+        let identity = AgentId::new(agent_pid, process::start(my_pid).unwrap());
+        let agent = Agent {
+            pid: agent_pid,
+            harness: Harness::ClaudeCode,
+            session_id: Some(Said::new("015d3962-6f9e-45c3-92bc-c7cef5068215".to_owned()).unwrap()),
+            cwd: Directory::parse("/tmp".to_owned()).unwrap(),
+            status: Statuses::default().decide(&identity),
+            started_at: None,
+            name: None,
+            entrypoint: None,
+            terminal: Some(key),
+        };
+        let config = parse_config_toml("", None, Some(Path::new("/home/u")));
+        let now = Instant::now();
+        synth.refresh(
+            std::slice::from_ref(&live_terminal),
+            std::slice::from_ref(&agent),
+            &config,
+            now,
+        );
+        assert_eq!(
+            synth.state(terminal),
+            Some(SynthesizedResume::Grace(&record)),
+            "a candidate whose build_record fails must enter grace, not stay live"
+        );
+        synth.refresh(
+            std::slice::from_ref(&live_terminal),
+            std::slice::from_ref(&agent),
+            &config,
+            now + EXIT_GRACE,
+        );
+        assert_eq!(synth.state(terminal), None);
+    }
 }
