@@ -45,68 +45,186 @@ pub fn revives((code, modifiers): Chord) -> bool {
 
 pub const REVIEW: &str = "thermo-nuclear-review";
 
-pub const YANK: char = 'y';
-
-pub const YANK_PULL: char = 'p';
-
-pub const OPEN: char = 'o';
-
-pub const SKILLS: char = 'c';
-
 pub const QUIT: char = 'q';
 
-pub const GIT: char = 'g';
-
-pub const FLOW: char = 'f';
-
-pub const MENU_GROUPS: [(char, &str); 6] = [
-    (SKILLS, "Skills"),
-    ('n', "New"),
-    ('d', "Close"),
-    ('b', "Brief"),
-    (GIT, "Git"),
-    (FLOW, "Flow"),
-];
-
-pub const ROW_GROUPS: [(char, &str); 2] = [(YANK, "Yank"), (OPEN, "Open")];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Noun {
-    View,
+pub enum Domain {
+    Terminal,
     Worktree,
     Project,
+    Ship,
+    Review,
+    Ask,
+    Issue,
+    Agent,
+    Browser,
+    Brief,
     Machine,
+    Git,
+    Voice,
+    Layout,
+    Quit,
 }
 
-const EVERY: &[Noun] = &[Noun::View, Noun::Worktree, Noun::Project, Noun::Machine];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomainKind {
+    Group,
+    Leaf,
+    LeafOrGroup,
+}
 
-const VIEW: &[Noun] = &[Noun::View];
+impl Domain {
+    pub const ALL: [Domain; 15] = [
+        Domain::Terminal,
+        Domain::Worktree,
+        Domain::Project,
+        Domain::Ship,
+        Domain::Review,
+        Domain::Ask,
+        Domain::Issue,
+        Domain::Agent,
+        Domain::Browser,
+        Domain::Brief,
+        Domain::Machine,
+        Domain::Git,
+        Domain::Voice,
+        Domain::Layout,
+        Domain::Quit,
+    ];
 
-const WORKTREE: &[Noun] = &[Noun::Worktree];
+    #[must_use]
+    pub const fn key(self) -> char {
+        match self {
+            Domain::Terminal => 't',
+            Domain::Worktree => 'w',
+            Domain::Project => 'p',
+            Domain::Ship => 's',
+            Domain::Review => 'r',
+            Domain::Ask => 'a',
+            Domain::Issue => 'i',
+            Domain::Agent => 'c',
+            Domain::Browser => 'o',
+            Domain::Brief => 'b',
+            Domain::Machine => 'm',
+            Domain::Git => 'g',
+            Domain::Voice => 'v',
+            Domain::Layout => 'l',
+            Domain::Quit => QUIT,
+        }
+    }
 
-const PROJECT: &[Noun] = &[Noun::Project];
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Domain::Terminal => "Terminal",
+            Domain::Worktree => "Worktree",
+            Domain::Project => "Project",
+            Domain::Ship => "Ship",
+            Domain::Review => "Review",
+            Domain::Ask => "Ask",
+            Domain::Issue => "Issue",
+            Domain::Agent => "Agent",
+            Domain::Browser => "Browser",
+            Domain::Brief => "Brief",
+            Domain::Machine => "Machine",
+            Domain::Git => "Git",
+            Domain::Voice => "Voice",
+            Domain::Layout => "Layout",
+            Domain::Quit => "Quit",
+        }
+    }
 
-const MACHINE: &[Noun] = &[Noun::Machine];
+    #[must_use]
+    pub const fn kind(self) -> DomainKind {
+        match self {
+            Domain::Ask | Domain::Quit => DomainKind::Leaf,
+            Domain::Browser => DomainKind::LeafOrGroup,
+            Domain::Terminal
+            | Domain::Worktree
+            | Domain::Project
+            | Domain::Ship
+            | Domain::Review
+            | Domain::Issue
+            | Domain::Agent
+            | Domain::Brief
+            | Domain::Machine
+            | Domain::Git
+            | Domain::Voice
+            | Domain::Layout => DomainKind::Group,
+        }
+    }
 
-const CHECKED_OUT: &[Noun] = &[Noun::View, Noun::Worktree];
+    #[must_use]
+    pub const fn launches_agent(self) -> bool {
+        matches!(
+            self,
+            Domain::Agent | Domain::Ship | Domain::Review | Domain::Issue
+        )
+    }
 
-const IN_A_PROJECT: &[Noun] = &[Noun::View, Noun::Worktree, Noun::Project];
+    #[must_use]
+    pub const fn leaf_summary(self) -> &'static str {
+        match self {
+            Domain::Ask => "open ask box",
+            Domain::Quit => "quit / detach lune",
+            Domain::Browser => "open url…",
+            Domain::Terminal
+            | Domain::Worktree
+            | Domain::Project
+            | Domain::Ship
+            | Domain::Review
+            | Domain::Issue
+            | Domain::Agent
+            | Domain::Brief
+            | Domain::Machine
+            | Domain::Git
+            | Domain::Voice
+            | Domain::Layout => "",
+        }
+    }
+
+    #[must_use]
+    pub fn direct_leaf(self, fitting: &[Action]) -> Option<Action> {
+        if matches!(self.kind(), DomainKind::Leaf) {
+            assert!(
+                fitting.len() <= 1,
+                "a leaf domain has at most one fitting action"
+            );
+        }
+        match (self.kind(), fitting) {
+            (DomainKind::Leaf | DomainKind::LeafOrGroup, [only]) => Some(*only),
+            _ => None,
+        }
+    }
+
+    pub fn actions(self) -> impl Iterator<Item = Action> {
+        Action::ALL
+            .into_iter()
+            .filter(move |action| action.domain() == Some(self))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    Menu(&'static [char]),
-    Row(&'static [char]),
-    RowAndMenu(&'static [char]),
+pub enum Placement {
+    Leaf {
+        domain: Domain,
+        chord: Option<Chord>,
+    },
+    Sub {
+        domain: Domain,
+        key: char,
+        chord: Option<Chord>,
+    },
+    Sidebar(char),
     Pasted(char),
-    Chord(Chord),
+    Global(Chord),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub name: &'static str,
     pub keywords: &'static [&'static str],
-    pub key: Key,
-    pub nouns: &'static [Noun],
+    pub placement: Placement,
 }
 
 macro_rules! actions {
@@ -123,75 +241,80 @@ macro_rules! actions {
 }
 
 actions! {
-    SearchSkills,
-    Ask,
-    FileIssue,
-    Review,
-    IllegalStates,
-    TigerStyle,
-    FixLast,
-    ExplainLast,
-    FixChecks,
-    NewView,
+    OpenTerminal,
+    CloseTerminal,
+    RenameTerminal,
+    ReviveTerminal,
     NewWelcome,
-    NewBrowser,
-    NewReview,
-    ShowTabs,
-    ShowPanes,
+    Worktrees,
     NewWorktree,
-    NewMachine,
-    RenameView,
+    OpenWorktree,
+    WorktreeFromLink,
     RenameWorktree,
-    RenameProject,
-    CloseView,
     CloseWorktree,
-    CloseProject,
-    ForgetMachine,
     DeleteMerged,
-    Rebase,
+    Projects,
+    RenameProject,
+    CloseProject,
+    ShipFromLink,
     FlowStartPrAuto,
     FlowStartPrInteractive,
     FlowStartPromptAuto,
     FlowStartPromptInteractive,
     FlowAdvance,
     FlowAutoRest,
-    FlowPause,
+    FlowTakeOver,
     FlowResume,
     FlowRetryStep,
     FlowSkipStep,
-    FlowTakeOver,
+    FlowPause,
     FlowAbort,
+    NewReview,
+    Review,
+    ReviewFromLink,
+    Ask,
+    FileIssue,
+    IssueFromLink,
+    Agents,
+    SearchSkills,
+    IllegalStates,
+    TigerStyle,
+    FixLast,
+    ExplainLast,
+    NewBrowser,
+    CloseBrowser,
     BriefEvery,
     BriefThis,
     BriefHighlighted,
+    NewMachine,
+    ForgetMachine,
+    Rebase,
+    OpenPull,
+    YankPull,
+    FixChecks,
+    ReadAloud,
+    StopAloud,
+    ShowTabs,
+    ShowPanes,
+    Collapse,
+    Swap,
+    Grow,
+    Shrink,
+    Quit,
     Search,
     Unread,
     Reorder,
-    OpenPull,
-    OpenWorktree,
-    YankPull,
-    Quit,
     PastedWorktree,
     PastedReview,
     PastedTackle,
     PastedShip,
-    Swap,
     ViewLeft,
     ViewDown,
     ViewUp,
     ViewRight,
-    Grow,
-    Shrink,
-    Collapse,
     Menu,
     Palette,
-    Worktrees,
-    Agents,
-    Projects,
-    ReviveView,
     Dictate,
-    ReadAloud,
-    StopAloud,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,7 +360,7 @@ impl Pasted {
             Pasted::Worktree => 'w',
             Pasted::Review => 'r',
             Pasted::Tackle => 't',
-            Pasted::Ship => 'f',
+            Pasted::Ship => 's',
         }
     }
 
@@ -252,359 +375,396 @@ impl Pasted {
     }
 }
 
-const fn spec(
-    name: &'static str,
-    keywords: &'static [&'static str],
-    key: Key,
-    nouns: &'static [Noun],
-) -> Spec {
+const fn spec(name: &'static str, keywords: &'static [&'static str], placement: Placement) -> Spec {
     Spec {
         name,
         keywords,
-        key,
-        nouns,
+        placement,
     }
 }
 
-const fn anywhere(name: &'static str, keywords: &'static [&'static str], chord: Chord) -> Spec {
-    spec(name, keywords, Key::Chord(chord), EVERY)
+const fn sub(
+    domain: Domain,
+    key: char,
+    name: &'static str,
+    keywords: &'static [&'static str],
+) -> Spec {
+    spec(
+        name,
+        keywords,
+        Placement::Sub {
+            domain,
+            key,
+            chord: None,
+        },
+    )
+}
+
+const fn sub_chord(
+    domain: Domain,
+    key: char,
+    chord: Chord,
+    name: &'static str,
+    keywords: &'static [&'static str],
+) -> Spec {
+    spec(
+        name,
+        keywords,
+        Placement::Sub {
+            domain,
+            key,
+            chord: Some(chord),
+        },
+    )
+}
+
+const fn leaf(domain: Domain, name: &'static str, keywords: &'static [&'static str]) -> Spec {
+    spec(
+        name,
+        keywords,
+        Placement::Leaf {
+            domain,
+            chord: None,
+        },
+    )
+}
+
+const fn global(name: &'static str, keywords: &'static [&'static str], chord: Chord) -> Spec {
+    spec(name, keywords, Placement::Global(chord))
 }
 
 impl Action {
     #[must_use]
     pub const fn spec(self) -> Spec {
-        let menu = Key::Menu;
         match self {
-            Action::SearchSkills => spec(
-                "Search skills",
-                &["slash command", "find"],
-                menu(&['/']),
-                VIEW,
+            Action::OpenTerminal => sub(
+                Domain::Terminal,
+                'o',
+                "Open",
+                &["new", "shell", "pane", "split", "tab"],
             ),
-            Action::Ask => spec("Ask", &["question", "chat"], menu(&['a']), EVERY),
-            Action::FileIssue => spec(
-                "File issue",
-                &["bug", "report", "github"],
-                menu(&['i']),
-                CHECKED_OUT,
+            Action::CloseTerminal => sub(
+                Domain::Terminal,
+                'd',
+                "Close",
+                &["kill", "exit", "pane", "end"],
             ),
-            Action::Review => spec(
-                "/thermo-nuclear-review",
-                &["critique", "audit"],
-                menu(&['c', 't']),
-                VIEW,
+            Action::RenameTerminal => sub(
+                Domain::Terminal,
+                'r',
+                "Rename…",
+                &["name", "title", "label"],
             ),
-            Action::IllegalStates => spec(
-                "/make-illegal-states-unrepresentable",
-                &["types", "model"],
-                menu(&['c', 'm']),
-                VIEW,
+            Action::ReviveTerminal => sub_chord(
+                Domain::Terminal,
+                'u',
+                REVIVE,
+                "Revive",
+                &["closed", "reopen", "undo", "last"],
             ),
-            Action::TigerStyle => {
-                spec("/tigerstyle", &["style", "safety"], menu(&['c', 's']), VIEW)
-            }
-            Action::FixLast => spec(
-                "fix the last command",
-                &["error", "shell"],
-                menu(&['c', 'f']),
-                VIEW,
+            Action::NewWelcome => sub(
+                Domain::Terminal,
+                'h',
+                "Welcome",
+                &["home", "start", "greeting"],
             ),
-            Action::ExplainLast => spec(
-                "explain the last command",
-                &["error", "shell", "why"],
-                menu(&['c', 'e']),
-                VIEW,
-            ),
-            Action::FixChecks => {
-                let checks = menu(&['c', 'c']);
-                spec(
-                    "fix the failing checks",
-                    &["ci", "pull request"],
-                    checks,
-                    VIEW,
-                )
-            }
-            Action::NewView => {
-                let new = menu(&['n', 'v']);
-                spec(
-                    "new view",
-                    &["pane", "split", "tab", "terminal", "shell"],
-                    new,
-                    VIEW,
-                )
-            }
-            Action::NewWelcome => {
-                let new = menu(&['n', 'h']);
-                spec(
-                    "new welcome view",
-                    &["home", "start", "greeting"],
-                    new,
-                    VIEW,
-                )
-            }
-            Action::NewBrowser => {
-                let new = menu(&['n', 'b']);
-                spec(
-                    "new browser view…",
-                    &["url", "page", "site", "http"],
-                    new,
-                    CHECKED_OUT,
-                )
-            }
-            Action::NewReview => {
-                let new = menu(&['n', 'r']);
-                spec(
-                    "new review view",
-                    &["changes", "patch", "pull request", "split"],
-                    new,
-                    VIEW,
-                )
-            }
-            Action::ShowTabs => spec(
-                "Show as tabs",
-                &["arrange", "layout", "views"],
-                menu(&['t']),
-                VIEW,
-            ),
-            Action::ShowPanes => spec(
-                "Show as panes",
-                &["arrange", "layout", "split"],
-                menu(&['s']),
-                VIEW,
+            Action::Worktrees => sub_chord(
+                Domain::Worktree,
+                's',
+                WORKTREES,
+                "Switch",
+                &["finder", "jump", "pick"],
             ),
             Action::NewWorktree => {
-                let keywords = &["branch", "task"];
-                spec("new worktree…", keywords, menu(&['n', 'w']), IN_A_PROJECT)
+                sub(Domain::Worktree, 'n', "New…", &["branch", "create", "task"])
             }
-            Action::NewMachine => spec(
-                "new machine…",
-                &["ssh", "host", "remote"],
-                menu(&['n', 'm']),
-                EVERY,
+            Action::OpenWorktree => sub(
+                Domain::Worktree,
+                'o',
+                "Open unopened",
+                &["checkout", "branch", "existing"],
             ),
-            Action::RenameView => {
-                let keywords = &["name", "pane", "terminal", "title"];
-                spec("Rename the view…", keywords, menu(&['r']), VIEW)
-            }
-            Action::RenameWorktree => spec(
-                "Rename the worktree…",
-                &["name", "title"],
-                menu(&['r']),
-                WORKTREE,
+            Action::WorktreeFromLink => sub(
+                Domain::Worktree,
+                'l',
+                "From link…",
+                &["url", "issue", "pull", "pr"],
             ),
-            Action::RenameProject => spec(
-                "Rename the project…",
-                &["name", "title"],
-                menu(&['r']),
-                PROJECT,
+            Action::RenameWorktree => sub(
+                Domain::Worktree,
+                'r',
+                "Rename…",
+                &["name", "title", "label"],
             ),
-            Action::CloseView => {
-                let keywords = &["pane", "kill", "exit", "terminal"];
-                spec("close the view", keywords, menu(&['d', 'd']), VIEW)
-            }
-            Action::CloseWorktree => spec(
-                "close the worktree",
+            Action::CloseWorktree => sub(
+                Domain::Worktree,
+                'd',
+                "Close",
                 &["kill", "end", "terminals"],
-                menu(&['d', 'd']),
-                WORKTREE,
             ),
-            Action::CloseProject => spec(
-                "close the project",
-                &["remove", "forget", "delete", "worktrees"],
-                menu(&['d', 'd']),
-                PROJECT,
-            ),
-            Action::ForgetMachine => {
-                let forget = menu(&['d', 'd']);
-                spec(
-                    "forget the machine",
-                    &["remove", "ssh", "host"],
-                    forget,
-                    MACHINE,
-                )
-            }
-            Action::DeleteMerged => spec(
-                "delete merged worktrees",
+            Action::DeleteMerged => sub(
+                Domain::Worktree,
+                'm',
+                "Delete merged",
                 &["prune", "clean", "branches"],
-                menu(&['d', 'm']),
-                CHECKED_OUT,
             ),
-            Action::Rebase => spec(
-                "rebase onto upstream",
-                &["update", "main", "conflicts", "branch"],
-                menu(&[GIT, 'r']),
-                CHECKED_OUT,
+            Action::Projects => sub_chord(
+                Domain::Project,
+                'o',
+                PROJECTS,
+                "Open",
+                &["finder", "folder", "directory", "repository", "new", "add"],
             ),
-            Action::FlowStartPrAuto => spec(
-                "start PR flow (auto)",
-                &["ship", "unattended", "pipeline"],
-                menu(&[FLOW, 'a']),
-                CHECKED_OUT,
+            Action::RenameProject => {
+                sub(Domain::Project, 'r', "Rename…", &["name", "title", "label"])
+            }
+            Action::CloseProject => sub(
+                Domain::Project,
+                'd',
+                "Close",
+                &["remove", "forget", "delete", "worktrees"],
             ),
-            Action::FlowStartPrInteractive => spec(
-                "start PR flow (interactive)",
-                &["ship", "manual", "pipeline"],
-                menu(&[FLOW, 'i']),
-                CHECKED_OUT,
+            Action::ShipFromLink => sub(
+                Domain::Ship,
+                'l',
+                "From link…",
+                &["url", "issue", "pr", "file", "flow"],
             ),
-            Action::FlowStartPromptAuto => spec(
-                "start prompt flow (auto)…",
-                &["implement", "ship", "unattended"],
-                menu(&[FLOW, 'p']),
-                CHECKED_OUT,
+            Action::FlowStartPrAuto => sub(
+                Domain::Ship,
+                'a',
+                "PR (auto)",
+                &["unattended", "pipeline", "flow"],
             ),
-            Action::FlowStartPromptInteractive => spec(
-                "start prompt flow (interactive)…",
-                &["implement", "manual", "pipeline"],
-                menu(&[FLOW, 'w']),
-                CHECKED_OUT,
+            Action::FlowStartPrInteractive => sub(
+                Domain::Ship,
+                'i',
+                "PR (interactive)",
+                &["manual", "pipeline", "flow"],
             ),
-            Action::FlowAdvance => spec(
-                "advance flow",
-                &["next", "stage", "continue"],
-                menu(&[FLOW, 'n']),
-                CHECKED_OUT,
+            Action::FlowStartPromptAuto => sub(
+                Domain::Ship,
+                'p',
+                "Prompt (auto)…",
+                &["implement", "unattended", "flow"],
             ),
-            Action::FlowAutoRest => spec(
-                "auto the rest",
-                &["unattended", "finish", "ship"],
-                menu(&[FLOW, 'u']),
-                CHECKED_OUT,
+            Action::FlowStartPromptInteractive => sub(
+                Domain::Ship,
+                'w',
+                "Prompt (interactive)…",
+                &["implement", "manual", "flow"],
             ),
-            Action::FlowPause => spec(
-                "pause flow",
-                &["halt", "stop", "hold"],
-                menu(&[FLOW, 'z']),
-                CHECKED_OUT,
+            Action::FlowAdvance => sub(
+                Domain::Ship,
+                'n',
+                "Advance",
+                &["next", "stage", "continue", "merge"],
             ),
-            Action::FlowResume => spec(
-                "resume flow",
-                &["continue", "unpause"],
-                menu(&[FLOW, 'r']),
-                CHECKED_OUT,
+            Action::FlowAutoRest => sub(
+                Domain::Ship,
+                'u',
+                "Auto the rest",
+                &["unattended", "finish", "flow"],
             ),
-            Action::FlowRetryStep => spec(
-                "retry step",
-                &["rerun", "again"],
-                menu(&[FLOW, 't']),
-                CHECKED_OUT,
-            ),
-            Action::FlowSkipStep => spec(
-                "skip step",
-                &["bypass", "next"],
-                menu(&[FLOW, 's']),
-                CHECKED_OUT,
-            ),
-            Action::FlowTakeOver => spec(
-                "take over",
+            Action::FlowTakeOver => sub(
+                Domain::Ship,
+                'o',
+                "Take over",
                 &["interactive", "session", "control"],
-                menu(&[FLOW, 'o']),
-                CHECKED_OUT,
             ),
-            Action::FlowAbort => spec(
-                "abort flow",
-                &["cancel", "terminate"],
-                menu(&[FLOW, 'x']),
-                CHECKED_OUT,
+            Action::FlowResume => sub(
+                Domain::Ship,
+                'r',
+                "Resume",
+                &["continue", "unpause", "flow"],
             ),
-            Action::BriefEvery => spec(
-                "Brief every session",
-                &["summary", "all"],
-                menu(&['b', 'z']),
-                EVERY,
+            Action::FlowRetryStep => {
+                sub(Domain::Ship, 't', "Retry step", &["rerun", "again", "flow"])
+            }
+            Action::FlowSkipStep => {
+                sub(Domain::Ship, 's', "Skip step", &["bypass", "next", "flow"])
+            }
+            Action::FlowPause => sub(
+                Domain::Ship,
+                'z',
+                "Pause",
+                &["halt", "stop", "hold", "flow"],
             ),
-            Action::BriefThis => spec(
-                "Brief this session",
-                &["summary", "project"],
-                menu(&['b', 's']),
-                EVERY,
+            Action::FlowAbort => sub(Domain::Ship, 'x', "Abort", &["cancel", "terminate", "flow"]),
+            Action::NewReview => sub(Domain::Review, 'd', "Diff", &["changes", "patch", "split"]),
+            Action::Review => sub(
+                Domain::Review,
+                't',
+                "/thermo-nuclear-review",
+                &["critique", "audit", "skill"],
             ),
-            Action::BriefHighlighted => {
-                let keywords = &["summary", "row", "agent"];
-                spec("Brief the highlighted", keywords, menu(&['b', 'h']), EVERY)
+            Action::ReviewFromLink => {
+                sub(Domain::Review, 'l', "From link…", &["url", "pr", "pull"])
             }
-            Action::Search => spec("Search", &["find", "filter"], Key::Row(&['/']), EVERY),
-            Action::Unread => spec("Unread", &["mark", "read", "dot"], Key::Row(&['u']), VIEW),
-            Action::Reorder => spec(
-                "Reorder",
-                &["move", "select"],
-                Key::Row(&['v']),
-                IN_A_PROJECT,
+            Action::Ask => leaf(Domain::Ask, "Ask", &["question", "chat"]),
+            Action::FileIssue => sub(
+                Domain::Issue,
+                'f',
+                "File…",
+                &["bug", "report", "github", "new"],
             ),
-            Action::OpenPull => {
-                let keywords = &["browser", "pull request"];
-                spec("Open the PR", keywords, Key::Row(&[OPEN, 'p']), CHECKED_OUT)
-            }
-            Action::OpenWorktree => {
-                let keywords = &["checkout", "branch", "unopened"];
-                spec(
-                    "Open a worktree",
-                    keywords,
-                    Key::Row(&[OPEN, 'w']),
-                    IN_A_PROJECT,
-                )
-            }
-            Action::YankPull => {
-                let yank = Key::Row(&[YANK, YANK_PULL]);
-                spec("Yank the PR link", &["copy", "url"], yank, CHECKED_OUT)
-            }
-            Action::Quit => {
-                let quit = Key::RowAndMenu(&[QUIT]);
-                spec("Quit lune", &["detach", "exit", "leave"], quit, EVERY)
-            }
-            Action::PastedWorktree => {
-                let worktree = Key::Pasted(Pasted::Worktree.key());
-                spec("worktree", &["checkout", "branch"], worktree, EVERY)
-            }
-            Action::PastedReview => {
-                let review = Key::Pasted(Pasted::Review.key());
-                spec(
-                    "/thermo-nuclear-review",
-                    &["critique", "pull request"],
-                    review,
-                    EVERY,
-                )
-            }
-            Action::PastedTackle => {
-                let tackle = Key::Pasted(Pasted::Tackle.key());
-                spec("tackle", &["issue", "work"], tackle, EVERY)
-            }
-            Action::PastedShip => {
-                let ship = Key::Pasted(Pasted::Ship.key());
-                spec("ship", &["flow", "automate", "pipeline"], ship, EVERY)
-            }
-            Action::Swap => anywhere("Sidebar or views", &["focus", "switch"], SWAP),
-            Action::ViewLeft => {
-                let name = "View left, the worktree before, or the sidebar";
-                anywhere(name, &["focus", "move"], LEFT)
-            }
-            Action::ViewDown => anywhere("View below", &["focus", "move"], DOWN),
-            Action::ViewUp => anywhere("View above", &["focus", "move"], UP),
-            Action::ViewRight => anywhere(
-                "View right, or the worktree after",
-                &["focus", "move"],
-                RIGHT,
+            Action::IssueFromLink => sub(
+                Domain::Issue,
+                'l',
+                "Tackle link…",
+                &["url", "github", "file", "work"],
             ),
-            Action::Grow => anywhere("Grow the view", &["resize", "bigger"], GROW),
-            Action::Shrink => anywhere("Shrink the view", &["resize", "smaller"], SHRINK),
-            Action::Collapse => anywhere("Collapse sidebar", &["hide", "fold"], COLLAPSE),
-            Action::Menu => anywhere("Menu over views", &["which-key", "actions"], MENU),
-            Action::Palette => anywhere("Pick an action", &["palette", "command", "run"], PALETTE),
-            Action::Worktrees => anywhere("Pick a worktree", &["finder", "switch"], WORKTREES),
-            Action::Agents => anywhere("Pick an agent", &["finder", "claude"], AGENTS),
-            Action::Projects => {
-                let keywords = &["finder", "folder", "directory", "repository", "new", "add"];
-                anywhere("Open a project", keywords, PROJECTS)
-            }
-            Action::ReviveView => {
-                let keywords = &[
-                    "closed", "reopen", "undo", "tab", "pane", "terminal", "browser",
-                ];
-                anywhere("Revive last view", keywords, REVIVE)
-            }
-            Action::Dictate => anywhere("Hold to dictate", &["voice", "speech"], dictation::KEY),
-            Action::ReadAloud => anywhere("Read aloud, pause", &["speak", "voice"], aloud::KEY),
-            Action::StopAloud => anywhere("Stop reading", &["speak", "voice"], aloud::STOPS),
+            Action::Agents => sub_chord(
+                Domain::Agent,
+                's',
+                AGENTS,
+                "Switch",
+                &["finder", "jump", "claude"],
+            ),
+            Action::SearchSkills => sub(
+                Domain::Agent,
+                '/',
+                "Search skills…",
+                &["slash", "command", "find"],
+            ),
+            Action::IllegalStates => sub(
+                Domain::Agent,
+                'm',
+                "/make-illegal-states-unrepresentable",
+                &["types", "model", "skill"],
+            ),
+            Action::TigerStyle => sub(
+                Domain::Agent,
+                't',
+                "/tigerstyle",
+                &["style", "safety", "skill"],
+            ),
+            Action::FixLast => sub(Domain::Agent, 'f', "Fix last command", &["error", "shell"]),
+            Action::ExplainLast => sub(
+                Domain::Agent,
+                'e',
+                "Explain last command",
+                &["error", "shell", "why"],
+            ),
+            Action::NewBrowser => sub(
+                Domain::Browser,
+                'o',
+                "Open…",
+                &["url", "page", "site", "http"],
+            ),
+            Action::CloseBrowser => sub(Domain::Browser, 'd', "Close", &["kill", "exit", "end"]),
+            Action::BriefEvery => sub(Domain::Brief, 'e', "Every session", &["summary", "all"]),
+            Action::BriefThis => sub(Domain::Brief, 't', "This session", &["summary", "project"]),
+            Action::BriefHighlighted => sub(
+                Domain::Brief,
+                'h',
+                "Highlighted",
+                &["summary", "row", "agent"],
+            ),
+            Action::NewMachine => sub(
+                Domain::Machine,
+                'a',
+                "Add…",
+                &["ssh", "host", "remote", "new"],
+            ),
+            Action::ForgetMachine => sub(
+                Domain::Machine,
+                'd',
+                "Forget",
+                &["remove", "ssh", "host", "delete"],
+            ),
+            Action::Rebase => sub(
+                Domain::Git,
+                'r',
+                "Rebase",
+                &["upstream", "update", "main", "conflicts", "branch"],
+            ),
+            Action::OpenPull => sub(Domain::Git, 'p', "Open PR", &["browser", "pull", "request"]),
+            Action::YankPull => sub(Domain::Git, 'y', "Yank PR link", &["copy", "url", "pull"]),
+            Action::FixChecks => sub(
+                Domain::Git,
+                'c',
+                "Fix failing checks",
+                &["ci", "pull", "request"],
+            ),
+            Action::ReadAloud => sub_chord(
+                Domain::Voice,
+                'r',
+                aloud::KEY,
+                "Read aloud",
+                &["speak", "pause", "tts"],
+            ),
+            Action::StopAloud => sub_chord(
+                Domain::Voice,
+                's',
+                aloud::STOPS,
+                "Stop reading",
+                &["speak", "silence", "tts"],
+            ),
+            Action::ShowTabs => sub(
+                Domain::Layout,
+                't',
+                "Show as tabs",
+                &["arrange", "terminals"],
+            ),
+            Action::ShowPanes => sub(Domain::Layout, 'p', "Show as panes", &["arrange", "split"]),
+            Action::Collapse => sub_chord(
+                Domain::Layout,
+                'c',
+                COLLAPSE,
+                "Collapse sidebar",
+                &["hide", "fold"],
+            ),
+            Action::Swap => sub_chord(
+                Domain::Layout,
+                's',
+                SWAP,
+                "Swap focus",
+                &["sidebar", "switch"],
+            ),
+            Action::Grow => sub_chord(Domain::Layout, '+', GROW, "Grow", &["resize", "bigger"]),
+            Action::Shrink => sub_chord(
+                Domain::Layout,
+                '-',
+                SHRINK,
+                "Shrink",
+                &["resize", "smaller"],
+            ),
+            Action::Quit => leaf(Domain::Quit, "Quit", &["detach", "exit", "leave"]),
+            Action::Search => spec("Search", &["find", "filter"], Placement::Sidebar('/')),
+            Action::Unread => spec("Unread", &["mark", "read", "dot"], Placement::Sidebar('u')),
+            Action::Reorder => spec("Reorder", &["move", "select"], Placement::Sidebar('v')),
+            Action::PastedWorktree => spec(
+                "Worktree",
+                &["checkout", "branch"],
+                Placement::Pasted(Pasted::Worktree.key()),
+            ),
+            Action::PastedReview => spec(
+                "/thermo-nuclear-review",
+                &["critique", "pull"],
+                Placement::Pasted(Pasted::Review.key()),
+            ),
+            Action::PastedTackle => spec(
+                "Tackle",
+                &["issue", "work"],
+                Placement::Pasted(Pasted::Tackle.key()),
+            ),
+            Action::PastedShip => spec(
+                "Ship",
+                &["flow", "automate", "pipeline"],
+                Placement::Pasted(Pasted::Ship.key()),
+            ),
+            Action::ViewLeft => global(
+                "Focus left, previous worktree, or sidebar",
+                &["move", "pane"],
+                LEFT,
+            ),
+            Action::ViewDown => global("Focus below", &["move", "pane"], DOWN),
+            Action::ViewUp => global("Focus above", &["move", "pane"], UP),
+            Action::ViewRight => global("Focus right, or next worktree", &["move", "pane"], RIGHT),
+            Action::Menu => global("Commands menu", &["which-key", "actions"], MENU),
+            Action::Palette => global("Command palette", &["actions", "run"], PALETTE),
+            Action::Dictate => global("Hold to dictate", &["voice", "speech"], dictation::KEY),
         }
     }
 
@@ -614,26 +774,36 @@ impl Action {
     }
 
     #[must_use]
-    pub const fn key(self) -> Key {
-        self.spec().key
+    pub const fn placement(self) -> Placement {
+        self.spec().placement
     }
 
     #[must_use]
-    pub fn fits(self, noun: Noun) -> bool {
-        self.spec().nouns.contains(&noun)
-    }
-
-    #[must_use]
-    pub const fn in_palette(self) -> bool {
-        match (self, self.key()) {
-            (_, Key::Pasted(_)) | (Action::Dictate | Action::Palette, _) => false,
-            (_, Key::Menu(_) | Key::Row(_) | Key::RowAndMenu(_) | Key::Chord(_)) => true,
+    pub const fn domain(self) -> Option<Domain> {
+        match self.placement() {
+            Placement::Leaf { domain, .. } | Placement::Sub { domain, .. } => Some(domain),
+            Placement::Sidebar(_) | Placement::Pasted(_) | Placement::Global(_) => None,
         }
     }
 
     #[must_use]
-    pub const fn starts_agent(self) -> bool {
-        matches!(self.key(), Key::Menu([SKILLS, _]))
+    pub const fn sub_key(self) -> Option<char> {
+        match self.placement() {
+            Placement::Sub { key, .. } => Some(key),
+            Placement::Leaf { .. }
+            | Placement::Sidebar(_)
+            | Placement::Pasted(_)
+            | Placement::Global(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn chord(self) -> Option<Chord> {
+        match self.placement() {
+            Placement::Leaf { chord, .. } | Placement::Sub { chord, .. } => chord,
+            Placement::Global(chord) => Some(chord),
+            Placement::Sidebar(_) | Placement::Pasted(_) => None,
+        }
     }
 
     #[must_use]
@@ -646,110 +816,67 @@ impl Action {
         }
     }
 
-    pub fn menu() -> impl Iterator<Item = (Action, &'static [char])> {
+    pub fn sidebar() -> impl Iterator<Item = (Action, char)> {
         Action::ALL
             .into_iter()
-            .filter_map(|action| match action.key() {
-                Key::Menu(path) | Key::RowAndMenu(path) => Some((action, path)),
-                Key::Row(_) | Key::Pasted(_) | Key::Chord(_) => None,
-            })
-    }
-
-    pub fn row() -> impl Iterator<Item = (Action, &'static [char])> {
-        Action::ALL
-            .into_iter()
-            .filter_map(|action| match action.key() {
-                Key::Row(path) | Key::RowAndMenu(path) => Some((action, path)),
-                Key::Menu(_) | Key::Pasted(_) | Key::Chord(_) => None,
+            .filter_map(|action| match action.placement() {
+                Placement::Sidebar(key) => Some((action, key)),
+                Placement::Leaf {
+                    domain: Domain::Quit,
+                    ..
+                } => Some((action, QUIT)),
+                Placement::Leaf { .. }
+                | Placement::Sub { .. }
+                | Placement::Pasted(_)
+                | Placement::Global(_) => None,
             })
     }
 
     pub fn pasted() -> impl Iterator<Item = (Action, char)> {
         Action::ALL
             .into_iter()
-            .filter_map(|action| match action.key() {
-                Key::Pasted(key) => Some((action, key)),
-                Key::Menu(_) | Key::Row(_) | Key::RowAndMenu(_) | Key::Chord(_) => None,
+            .filter_map(|action| match action.placement() {
+                Placement::Pasted(key) => Some((action, key)),
+                Placement::Leaf { .. }
+                | Placement::Sub { .. }
+                | Placement::Sidebar(_)
+                | Placement::Global(_) => None,
             })
     }
 
     pub fn anywhere() -> impl Iterator<Item = (Action, Chord)> {
         Action::ALL
             .into_iter()
-            .filter_map(|action| match action.key() {
-                Key::Chord(chord) => Some((action, chord)),
-                Key::Menu(_) | Key::Row(_) | Key::RowAndMenu(_) | Key::Pasted(_) => None,
-            })
+            .filter_map(|action| Some((action, action.chord()?)))
     }
 }
 
-#[must_use]
-pub fn group_name(groups: &[(char, &'static str)], key: char) -> Option<&'static str> {
-    groups
-        .iter()
-        .find(|(group, _)| *group == key)
-        .map(|(_, name)| *name)
+const fn chord_code_supported(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Char(_) | KeyCode::Enter | KeyCode::Esc | KeyCode::Tab | KeyCode::Backspace
+    )
 }
 
-const fn is_group(groups: &[(char, &str)], key: char) -> bool {
-    let mut at = 0;
-    while at < groups.len() {
-        if groups[at].0 == key {
-            return true;
-        }
-        at += 1;
-    }
-    false
-}
-
-const fn grouped(path: &[char], groups: &[(char, &str)]) -> bool {
-    match path {
-        [only] => !is_group(groups, *only),
-        [group, _] => is_group(groups, *group),
+const fn chord_eq(a: Chord, b: Chord) -> bool {
+    assert!(
+        chord_code_supported(a.0),
+        "global chord key code is supported by chord_eq"
+    );
+    assert!(
+        chord_code_supported(b.0),
+        "global chord key code is supported by chord_eq"
+    );
+    let code_eq = match (a.0, b.0) {
+        (KeyCode::Char(ca), KeyCode::Char(cb)) => ca == cb,
+        (KeyCode::Enter, KeyCode::Enter)
+        | (KeyCode::Esc, KeyCode::Esc)
+        | (KeyCode::Tab, KeyCode::Tab)
+        | (KeyCode::Backspace, KeyCode::Backspace) => true,
         _ => false,
-    }
+    };
+    code_eq && a.1.bits() == b.1.bits()
 }
-
-const _: () = {
-    let mut at = 0;
-    while at < Action::ALL.len() {
-        let action = Action::ALL[at];
-        let alone = matches!(action.key(), Key::Row([_]) | Key::RowAndMenu(_));
-        let command = "a key of the sidebar's own is a command's key, and a command's is its own";
-        assert!(alone == Command::of(action).is_some(), "{}", command);
-        match action.key() {
-            Key::Menu(path) => {
-                let menu = "a menu path is a key, or a named group's key then one of its own";
-                assert!(grouped(path, &MENU_GROUPS), "{}", menu);
-            }
-            Key::Row(path) => {
-                let row = "a sidebar path is a key, or a named group's key then one of its own";
-                assert!(grouped(path, &ROW_GROUPS), "{}", row);
-            }
-            Key::RowAndMenu(path) => {
-                let one = "a path of the sidebar and the menu is one key";
-                assert!(path.len() == 1, "{}", one);
-                let row = "a key of the sidebar and the menu opens no group of the sidebar";
-                assert!(!is_group(&ROW_GROUPS, path[0]), "{}", row);
-                let menu = "a key of the sidebar and the menu opens no group of the menu";
-                assert!(!is_group(&MENU_GROUPS, path[0]), "{}", menu);
-            }
-            Key::Pasted(key) => {
-                let answers = "a key for a pasted link is a Pasted's key";
-                assert!(pasted_key(key), "{}", answers);
-            }
-            Key::Chord(_) => {}
-        }
-        at += 1;
-    }
-    let mut at = 0;
-    while at < Pasted::ALL.len() {
-        let pasted = Pasted::ALL[at];
-        let keyed = matches!(pasted.action().key(), Key::Pasted(key) if key == pasted.key());
-        assert!(keyed, "{}", "a Pasted's action is keyed as it");
-        at += 1;
-    }
-};
 
 const fn pasted_key(key: char) -> bool {
     let mut at = 0;
@@ -762,50 +889,159 @@ const fn pasted_key(key: char) -> bool {
     false
 }
 
+const _: () = {
+    let mut i = 0;
+    while i < Domain::ALL.len() {
+        let mut j = i + 1;
+        while j < Domain::ALL.len() {
+            assert!(
+                Domain::ALL[i].key() != Domain::ALL[j].key(),
+                "every top-level domain command has a unique root key"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+
+    let mut d = 0;
+    while d < Domain::ALL.len() {
+        let domain = Domain::ALL[d];
+        let mut leaves = 0usize;
+        let mut subs = 0usize;
+        let mut a = 0;
+        while a < Action::ALL.len() {
+            let action = Action::ALL[a];
+            match action.placement() {
+                Placement::Leaf { domain: own, .. } if own as u8 == domain as u8 => {
+                    leaves += 1;
+                }
+                Placement::Sub {
+                    domain: own, key, ..
+                } if own as u8 == domain as u8 => {
+                    subs += 1;
+                    let mut b = a + 1;
+                    while b < Action::ALL.len() {
+                        if let Placement::Sub {
+                            domain: other_domain,
+                            key: other_key,
+                            ..
+                        } = Action::ALL[b].placement()
+                            && other_domain as u8 == domain as u8
+                        {
+                            assert!(
+                                key != other_key,
+                                "sub-action keys within a domain command are unique"
+                            );
+                        }
+                        b += 1;
+                    }
+                }
+                _ => {}
+            }
+            a += 1;
+        }
+        match domain.kind() {
+            DomainKind::Leaf => {
+                assert!(leaves == 1, "a leaf domain has exactly one leaf action");
+                assert!(subs == 0, "a leaf domain has no sub-actions");
+            }
+            DomainKind::Group | DomainKind::LeafOrGroup => {
+                assert!(leaves == 0, "a group domain has no leaf action");
+                assert!(subs > 0, "a group domain has at least one sub-action");
+            }
+        }
+        d += 1;
+    }
+
+    let mut a = 0;
+    while a < Action::ALL.len() {
+        let action = Action::ALL[a];
+        let is_sidebar = matches!(
+            action.placement(),
+            Placement::Sidebar(_)
+                | Placement::Leaf {
+                    domain: Domain::Quit,
+                    ..
+                }
+        );
+        assert!(
+            is_sidebar == Command::of(action).is_some(),
+            "sidebar commands match Command::of"
+        );
+        if let Placement::Pasted(key) = action.placement() {
+            assert!(pasted_key(key), "a pasted action uses a Pasted key");
+        }
+        if let Some(chord) = action.chord() {
+            assert!(
+                chord_code_supported(chord.0),
+                "every global chord uses a KeyCode variant compared by chord_eq"
+            );
+            let mut b = a + 1;
+            while b < Action::ALL.len() {
+                if let Some(other) = Action::ALL[b].chord() {
+                    assert!(!chord_eq(chord, other), "global chords are unique");
+                }
+                b += 1;
+            }
+        }
+        if let Placement::Sidebar(key) = action.placement() {
+            assert!(
+                key != QUIT,
+                "sidebar command key does not collide with quit"
+            );
+            let mut b = a + 1;
+            while b < Action::ALL.len() {
+                if let Placement::Sidebar(other) = Action::ALL[b].placement() {
+                    assert!(key != other, "sidebar command keys are unique");
+                }
+                b += 1;
+            }
+        }
+        a += 1;
+    }
+
+    let mut p = 0;
+    while p < Pasted::ALL.len() {
+        let pasted = Pasted::ALL[p];
+        let keyed =
+            matches!(pasted.action().placement(), Placement::Pasted(key) if key == pasted.key());
+        assert!(keyed, "a Pasted's action is keyed as it");
+        let mut q = p + 1;
+        while q < Pasted::ALL.len() {
+            assert!(
+                pasted.key() != Pasted::ALL[q].key(),
+                "pasted action keys are unique"
+            );
+            q += 1;
+        }
+        p += 1;
+    }
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn overlap(one: Action, other: Action) -> bool {
-        let (one, other) = (one.spec(), other.spec());
-        one.nouns.iter().any(|noun| other.nouns.contains(noun))
-    }
-
     #[test]
-    fn two_actions_on_one_key_fit_no_row_alike() {
-        let menu = |action: Action| Action::menu().find(|(it, _)| *it == action).map(|it| it.1);
-        let row = |action: Action| Action::row().find(|(it, _)| *it == action).map(|it| it.1);
-        for (at, one) in Action::ALL.into_iter().enumerate() {
-            for other in Action::ALL.into_iter().skip(at + 1) {
-                let in_the_menu = menu(one).is_some_and(|path| menu(other) == Some(path));
-                let in_the_sidebar = row(one).is_some_and(|path| row(other) == Some(path));
-                if one.key() == other.key() || in_the_menu || in_the_sidebar {
-                    assert!(
-                        !overlap(one, other),
-                        "{one:?} and {other:?} on {:?}",
-                        one.key()
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_skills_group_s_actions_alone_start_an_agent() {
-        let starting = Action::ALL
-            .into_iter()
-            .filter(|action| action.starts_agent());
-        let starting: Vec<Action> = starting.collect();
+    fn fifteen_domain_commands_have_exact_root_keys() {
+        let keys: Vec<char> = Domain::ALL.into_iter().map(Domain::key).collect();
         assert_eq!(
-            starting,
+            keys,
             [
-                Action::Review,
-                Action::IllegalStates,
-                Action::TigerStyle,
-                Action::FixLast,
-                Action::ExplainLast,
-                Action::FixChecks,
+                't', 'w', 'p', 's', 'r', 'a', 'i', 'c', 'o', 'b', 'm', 'g', 'v', 'l', 'q'
             ]
+        );
+    }
+
+    #[test]
+    fn agent_launching_domains_match_spec() {
+        let launching: Vec<Domain> = Domain::ALL
+            .into_iter()
+            .filter(|domain| domain.launches_agent())
+            .collect();
+        assert_eq!(
+            launching,
+            [Domain::Ship, Domain::Review, Domain::Issue, Domain::Agent]
         );
     }
 
@@ -823,7 +1059,11 @@ mod tests {
         for action in Action::ALL {
             let Spec { name, keywords, .. } = action.spec();
             assert!(!keywords.is_empty(), "{action:?}");
-            let named: Vec<String> = name.split([' ', '/', '-']).map(str::to_lowercase).collect();
+            let named: Vec<String> = name
+                .split([' ', '/', '-', '(', ')', '…'])
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+                .collect();
             for keyword in keywords {
                 assert!(
                     !named.contains(&(*keyword).to_owned()),

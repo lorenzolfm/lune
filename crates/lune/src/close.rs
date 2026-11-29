@@ -24,7 +24,8 @@ impl Scope {
     #[must_use]
     pub fn action(self) -> Action {
         match self {
-            Scope::View(_) => Action::CloseView,
+            Scope::View(ViewKey::Terminal(_)) => Action::CloseTerminal,
+            Scope::View(ViewKey::Browser(_)) => Action::CloseBrowser,
             Scope::Worktree(_) => Action::CloseWorktree,
             Scope::Project => Action::CloseProject,
         }
@@ -332,7 +333,11 @@ mod tests {
     fn a_scope_closes_by_its_own_action() {
         assert_eq!(
             Scope::View(ViewKey::terminal(4)).action(),
-            Action::CloseView
+            Action::CloseTerminal
+        );
+        assert_eq!(
+            Scope::View(ViewKey::browser(4)).action(),
+            Action::CloseBrowser
         );
         let worktree = WorktreeId::of(31).unwrap();
         assert_eq!(Scope::Worktree(worktree).action(), Action::CloseWorktree);

@@ -379,8 +379,14 @@ mod tests {
             paired,
             "the skill's actions have {marks} quote marks, one unpaired"
         );
-        let listed = Action::ALL.into_iter().filter(|action| action.in_palette());
-        let labels: Vec<&str> = listed.map(|action| action.spec().name).collect();
+        let listed = Action::ALL
+            .into_iter()
+            .filter(|action| action.domain().is_some());
+        let domains = actions::Domain::ALL.into_iter().map(actions::Domain::name);
+        let labels: Vec<&str> = listed
+            .map(|action| action.spec().name)
+            .chain(domains)
+            .collect();
         let quoted = section.split('"').skip(1).step_by(2);
         let quoted = quoted.map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "));
         quoted
@@ -421,11 +427,26 @@ mod tests {
         let origins = [Origin::Sidebar, Origin::Views];
         let spelled = |action| origins.map(|origin| menu::spelled(action, origin));
         let spelled = Action::ALL.into_iter().flat_map(spelled);
+        let domains = actions::Domain::ALL
+            .into_iter()
+            .map(|domain| domain.key().to_string());
+        let sub_paths = Action::ALL
+            .into_iter()
+            .filter_map(|action| match action.placement() {
+                actions::Placement::Sub { domain, key, .. } => {
+                    Some(format!("{} {key}", domain.key()))
+                }
+                _ => None,
+            });
         let moves = menu::MOVES
             .iter()
             .chain(&menu::MENU_MOVES)
             .map(|(label, _)| label.to_string());
-        let bound: Vec<String> = spelled.chain(moves).collect();
+        let bound: Vec<String> = spelled
+            .chain(domains)
+            .chain(sub_paths)
+            .chain(moves)
+            .collect();
         shown(skill)
             .into_iter()
             .filter(|said| keyed(said) && !bound.contains(said))
@@ -504,10 +525,10 @@ mod tests {
     #[test]
     fn the_lune_skill_names_only_actions_lune_lists() {
         assert_eq!(unlabelled(SKILL), Vec::<String>::new());
-        let stale = "## What the user does in lune\n\n- \"new view\" or \"split the\n  \
-                     view\", or \"tackle\".\n\n## Next\n\n\"not an action\"\n";
+        let stale = "## What the user does in lune\n\n- \"Open\" or \"split the\n  \
+                     view\", or \"Tackle\".\n\n## Next\n\n\"not an action\"\n";
         let why = "a name the menu lacks, across a line, and one only a pasted link offers";
-        assert_eq!(unlabelled(stale), ["split the view", "tackle"], "{why}");
+        assert_eq!(unlabelled(stale), ["split the view", "Tackle"], "{why}");
     }
 
     #[test]
@@ -525,7 +546,7 @@ mod tests {
     #[test]
     fn each_key_the_lune_skill_names_is_a_key_of_lune() {
         assert_eq!(unbound(SKILL), Vec::<String>::new());
-        let stale = "Press `Alt Z`, `q q q`, `Alt a`, `Tab`, the sidebar's `n m`, or a pasted \
+        let stale = "Press `Alt Z`, `q q q`, `Alt a`, `Tab`, `m a`, or a pasted \
                      link's `w`, past `-` and `~`.\n";
         let why = "a chord and a path lune binds to nothing";
         assert_eq!(unbound(stale), ["Alt Z", "q q q"], "{why}");

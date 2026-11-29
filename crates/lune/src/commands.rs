@@ -178,7 +178,7 @@ pub enum Command {
     },
     #[command(
         about = "Delete the worktrees of a repository whose pull requests are merged, with their \
-                 branches, as the menu's `d m` does. Without `--yes`, say what would go, what \
+                 branches, as the menu's `w m` does. Without `--yes`, say what would go, what \
                  stays and why, and the plan to tell `--yes`, and delete nothing. It asks gh of \
                  each worktree of the repository"
     )]

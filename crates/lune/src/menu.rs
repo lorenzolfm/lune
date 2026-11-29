@@ -25,9 +25,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions::{
-    self, Action, Command, Key, MENU_GROUPS, Noun, OPEN, Pasted, REVIEW, ROW_GROUPS, YANK,
-};
+use crate::actions::{self, Action, Command, Domain, DomainKind, Pasted, Placement, QUIT, REVIEW};
 use crate::agents::{self, Harness, Picked};
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
@@ -40,9 +38,11 @@ use crate::printed::{self, Printed};
 use crate::prune;
 use crate::pull::{At, Found, Kind, Link, Readied, Ready, Wanted, Work};
 use crate::rebase;
+#[cfg(test)]
+use crate::sidebar::ViewPlace;
 use crate::sidebar::{
     self, ACCENT, LIT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey,
-    ViewPlace, WorktreePlace,
+    WorktreePlace,
 };
 use crate::skills::{Name, Search, Skills};
 use crate::spots::{Drawn, Spots};
@@ -111,9 +111,9 @@ pub(crate) const MOVES: [(Label, &str); 10] = [
     (Label::char(' '), "Fold or unfold"),
     (Label::Two('J', 'K'), "Move what v holds"),
     (Label::code(KeyCode::Enter), "Go to the row"),
-    (Label::char('m'), "Menu"),
+    (Label::char('m'), "Commands"),
     (Label::char(ALL_KEYS), "All keys"),
-    (Label::code(KeyCode::Esc), "Back to the view"),
+    (Label::code(KeyCode::Esc), "Back to the terminal"),
 ];
 
 pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
@@ -128,11 +128,15 @@ const SSH_TITLE: &str = "ssh";
 const WORKTREE_TITLE: &str = "New worktree";
 const RENAME_TITLE: &str = "Rename";
 const BROWSER_TITLE: &str = "Browser";
-const FLOW_PROMPT_TITLE: &str = "Flow prompt";
+const SHIP_PROMPT_TITLE: &str = "Ship prompt";
+const SHIP_LINK_TITLE: &str = "Ship from link";
+const REVIEW_LINK_TITLE: &str = "Review PR";
+const TACKLE_LINK_TITLE: &str = "Tackle link";
+const WORKTREE_LINK_TITLE: &str = "Worktree from link";
 
 const NEXT_DOES: [&str; 2] = ["another agent", "another"];
 
-const VIEW_S: &str = ", the view's";
+const VIEW_S: &str = ", the terminal's";
 
 const GROUP: &str = "▸";
 
@@ -152,7 +156,6 @@ pub enum Top {
     Shift(isize),
     Fold(Option<bool>),
     Menu,
-    Group(char),
     AllKeys,
     Command(Command),
 }
@@ -170,15 +173,13 @@ impl Top {
             'l' => Some(Top::Fold(Some(false))),
             ' ' => Some(Top::Fold(None)),
             'm' => Some(Top::Menu),
-            YANK => Some(Top::Group(YANK)),
-            OPEN => Some(Top::Group(OPEN)),
             ALL_KEYS => Some(Top::AllKeys),
             _ => None,
         }
     }
 
     pub fn of(key: char) -> Option<Top> {
-        let command = Action::row().find(|(_, path)| *path == [key]);
+        let command = Action::sidebar().find(|(_, own)| *own == key);
         let command = command.and_then(|(action, _)| Command::of(action));
         Top::moves(key).or_else(|| command.map(Top::Command))
     }
@@ -302,11 +303,13 @@ impl Pull {
 enum Entry {
     Group {
         key: char,
+        domain: Domain,
         name: &'static str,
         entries: Vec<Entry>,
     },
     Act {
         key: char,
+        label: &'static str,
         action: Action,
     },
 }
@@ -321,41 +324,46 @@ impl Entry {
     fn does(&self) -> &'static str {
         match self {
             Entry::Group { name, .. } => name,
-            Entry::Act { action, .. } => action.name(),
+            Entry::Act { label, .. } => label,
         }
     }
 }
 
-fn tree(
-    actions: impl Iterator<Item = (Action, &'static [char])>,
-    groups: &[(char, &'static str)],
-) -> Vec<Entry> {
-    let mut root: Vec<Entry> = Vec::new();
-    for (action, path) in actions {
-        let (group, key) = match path {
-            [key] => (None, *key),
-            [group, key] => (Some(*group), *key),
-            _ => unreachable!("{action:?} on {path:?}: actions.rs keeps a path to one or two keys"),
-        };
-        let Some(group) = group else {
-            root.push(Entry::Act { key, action });
+fn domain_tree(context: &Context) -> Vec<Entry> {
+    let mut root = Vec::new();
+    for domain in Domain::ALL {
+        let fitting = context.fitting_in(domain);
+        if fitting.is_empty() {
             continue;
-        };
-        let held = |entry: &Entry| matches!(entry, Entry::Group { key, .. } if *key == group);
-        let at = root.iter().position(held).unwrap_or_else(|| {
-            let name = actions::group_name(groups, group);
-            let name = name.expect("actions.rs names the group of every path two keys long");
-            root.push(Entry::Group {
-                key: group,
-                name,
-                entries: Vec::new(),
+        }
+        if let Some(action) = domain.direct_leaf(&fitting) {
+            root.push(Entry::Act {
+                key: domain.key(),
+                label: domain.name(),
+                action,
             });
-            root.len() - 1
+            continue;
+        }
+        let entries: Vec<Entry> = fitting
+            .into_iter()
+            .map(|action| {
+                let key = action
+                    .sub_key()
+                    .expect("every non-leaf domain action has a sub-key");
+                Entry::Act {
+                    key,
+                    label: action.name(),
+                    action,
+                }
+            })
+            .collect();
+        assert!(!entries.is_empty(), "non-empty domain group has entries");
+        root.push(Entry::Group {
+            key: domain.key(),
+            domain,
+            name: domain.name(),
+            entries,
         });
-        let Some(Entry::Group { entries, .. }) = root.get_mut(at) else {
-            unreachable!("entry {at} of the root is the group {group:?}");
-        };
-        entries.push(Entry::Act { key, action });
     }
     root
 }
@@ -378,27 +386,27 @@ struct Keys {
 }
 
 impl Keys {
-    fn new(target: &Target, agent: Picked) -> Self {
-        let fitting = Action::menu().filter(|(action, _)| target.fits(*action));
+    fn new(context: &Context, agent: Picked) -> Self {
         Keys {
-            root: tree(fitting, &MENU_GROUPS),
+            root: domain_tree(context),
             open: Vec::new(),
             search: None,
             agent,
         }
     }
 
-    fn trail(&self) -> Vec<(&'static str, &[Entry])> {
+    fn trail(&self) -> Vec<(&'static str, Domain, &[Entry])> {
         let mut trail = Vec::with_capacity(self.open.len());
         let mut entries = self.root.as_slice();
         for at in &self.open {
             if let Some(Entry::Group {
+                domain,
                 name,
                 entries: inner,
                 ..
             }) = entries.get(*at)
             {
-                trail.push((*name, inner.as_slice()));
+                trail.push((*name, *domain, inner.as_slice()));
                 entries = inner;
             }
         }
@@ -408,19 +416,16 @@ impl Keys {
     fn entries(&self) -> &[Entry] {
         self.trail()
             .last()
-            .map_or(self.root.as_slice(), |(_, entries)| entries)
+            .map_or(self.root.as_slice(), |(_, _, entries)| entries)
     }
 
     fn starts(&self) -> bool {
         if self.search.is_some() {
             return true;
         }
-        if self.open.is_empty() {
-            return false;
-        }
-        let starting =
-            |entry: &Entry| matches!(entry, Entry::Act { action, .. } if action.starts_agent());
-        self.entries().iter().any(starting)
+        self.trail()
+            .last()
+            .is_some_and(|(_, domain, _)| domain.launches_agent())
     }
 
     fn key(&mut self, key: &KeyEvent) -> Pressed {
@@ -518,8 +523,171 @@ const BRANCH_HINT: &str = "its branch: one git has is checked out, and any other
 
 const BROWSER_HINT: &str = "a URL, or Enter for the start page";
 
-const FLOW_PROMPT_HINT: &str =
+const SHIP_PROMPT_HINT: &str =
     "what to implement before opening a PR and running the review stages";
+
+const SHIP_LINK_HINT: &str = "an issue or PR link, #issue, or a markdown file path";
+
+const REVIEW_LINK_HINT: &str = "a GitHub pull request link";
+
+const TACKLE_LINK_HINT: &str = "an issue link, #issue, or a markdown file path";
+
+const WORKTREE_LINK_HINT: &str = "an issue or PR link, or #issue";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    Ship,
+    Review,
+    Tackle,
+    Worktree,
+}
+
+impl LinkKind {
+    const fn title(self) -> &'static str {
+        match self {
+            LinkKind::Ship => SHIP_LINK_TITLE,
+            LinkKind::Review => REVIEW_LINK_TITLE,
+            LinkKind::Tackle => TACKLE_LINK_TITLE,
+            LinkKind::Worktree => WORKTREE_LINK_TITLE,
+        }
+    }
+
+    const fn hint(self) -> &'static str {
+        match self {
+            LinkKind::Ship => SHIP_LINK_HINT,
+            LinkKind::Review => REVIEW_LINK_HINT,
+            LinkKind::Tackle => TACKLE_LINK_HINT,
+            LinkKind::Worktree => WORKTREE_LINK_HINT,
+        }
+    }
+
+    const fn enter(self) -> &'static str {
+        match self {
+            LinkKind::Ship => "Ship",
+            LinkKind::Review => "Review",
+            LinkKind::Tackle => "Tackle",
+            LinkKind::Worktree => "Open",
+        }
+    }
+
+    const fn pull(self) -> Pull {
+        match self {
+            LinkKind::Ship => Pull::Ship,
+            LinkKind::Review | LinkKind::Tackle => Pull::Agent,
+            LinkKind::Worktree => Pull::Worktree,
+        }
+    }
+
+    const fn launches_agent(self) -> bool {
+        match self {
+            LinkKind::Ship | LinkKind::Review | LinkKind::Tackle => true,
+            LinkKind::Worktree => false,
+        }
+    }
+
+    fn parse(self, typed: &str, from: Option<Directory>) -> Result<PullTarget, String> {
+        let trimmed = typed.trim();
+        if trimmed.is_empty() {
+            return Err(match self {
+                LinkKind::Ship => "paste an issue or PR link, #issue, or file path".to_owned(),
+                LinkKind::Review => "paste a GitHub pull request link".to_owned(),
+                LinkKind::Tackle => "paste an issue link, #issue, or file path".to_owned(),
+                LinkKind::Worktree => "paste an issue or PR link, or #issue".to_owned(),
+            });
+        }
+        if let Some(link) = Link::parse(trimmed) {
+            return match (self, link.kind()) {
+                (LinkKind::Review, Kind::Issue) => {
+                    Err("that is an issue link: paste a pull request link".to_owned())
+                }
+                (LinkKind::Tackle, Kind::Pull) => Err(
+                    "that is a pull request link: paste an issue link, #issue, or file path"
+                        .to_owned(),
+                ),
+                _ => Ok(PullTarget::Work(Work::Link(link))),
+            };
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            if self == LinkKind::Review {
+                return Err("paste a full GitHub pull request link".to_owned());
+            }
+            let digits = !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit());
+            let number = rest
+                .parse::<NonZeroU32>()
+                .ok()
+                .filter(|_| digits)
+                .ok_or_else(|| format!("{trimmed} is no issue number"))?;
+            let dir = from.ok_or_else(|| {
+                format!("no repository in context for {trimmed}: paste the full link")
+            })?;
+            return Ok(PullTarget::Issue { dir, number });
+        }
+        if matches!(self, LinkKind::Ship | LinkKind::Tackle)
+            && let Some(work) = Work::parse(trimmed, from)
+        {
+            return Ok(PullTarget::Work(work));
+        }
+        Err(match self {
+            LinkKind::Ship => "not a GitHub issue or PR link, #issue, or .md file path".to_owned(),
+            LinkKind::Review => "not a GitHub pull request link".to_owned(),
+            LinkKind::Tackle => "not a GitHub issue link, #issue, or .md file path".to_owned(),
+            LinkKind::Worktree => "not a GitHub issue or PR link, or #issue".to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PullTarget {
+    Work(Work),
+    Issue { dir: Directory, number: NonZeroU32 },
+}
+
+impl PullTarget {
+    #[must_use]
+    pub fn tab(&self) -> String {
+        match self {
+            PullTarget::Work(work) => work.tab(),
+            PullTarget::Issue { number, .. } => format!("#{number}"),
+        }
+    }
+
+    #[must_use]
+    pub fn whence(&self) -> String {
+        match self {
+            PullTarget::Work(work) => whence(work),
+            PullTarget::Issue { dir, .. } => sidebar::short_cwd(dir.as_str()),
+        }
+    }
+
+    #[must_use]
+    pub fn wanted(&self, pull: Pull) -> Wanted {
+        match self {
+            PullTarget::Work(work) => pull.wanted(Asks::of(work)),
+            PullTarget::Issue { .. } => Wanted::AsItIs,
+        }
+    }
+
+    #[must_use]
+    pub fn off_branch(&self, checked_out: Option<&str>) -> String {
+        match self {
+            PullTarget::Work(work) => work.off_branch(checked_out),
+            PullTarget::Issue { number, .. } => {
+                let on =
+                    checked_out.map_or("on no branch".to_owned(), |branch| format!("on {branch}"));
+                format!("{on}, not issue-{number}")
+            }
+        }
+    }
+}
+
+impl fmt::Display for PullTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PullTarget::Work(work) => work.fmt(f),
+            PullTarget::Issue { number, .. } => write!(f, "#{number}"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrowserPlace {
@@ -536,6 +704,10 @@ enum Typing {
     FlowPrompt {
         worktree: WorktreeId,
         mode: FlowMode,
+    },
+    Link {
+        kind: LinkKind,
+        from: Option<Directory>,
     },
 }
 
@@ -557,17 +729,13 @@ impl Rename {
     #[must_use]
     pub fn noun(&self) -> &'static str {
         match self {
-            Rename::Terminal(..) => "view",
+            Rename::Terminal(..) => "terminal",
             Rename::Worktree(..) => "worktree",
             Rename::Project(..) => "project",
         }
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one is made on each Enter, and goes at once"
-)]
 enum Entered {
     Done(Done),
     Wrong(String),
@@ -580,7 +748,8 @@ impl Typing {
             Typing::Branch(_) => WORKTREE_TITLE,
             Typing::Rename(_) => RENAME_TITLE,
             Typing::Browser(_) => BROWSER_TITLE,
-            Typing::FlowPrompt { .. } => FLOW_PROMPT_TITLE,
+            Typing::FlowPrompt { .. } => SHIP_PROMPT_TITLE,
+            Typing::Link { kind, .. } => kind.title(),
         }
     }
 
@@ -591,7 +760,8 @@ impl Typing {
             Typing::Rename(Renames::Terminal(_) | Renames::Worktree(_)) => UNRENAME_HINT,
             Typing::Rename(Renames::Project(_)) => RENAME_HINT,
             Typing::Browser(_) => BROWSER_HINT,
-            Typing::FlowPrompt { .. } => FLOW_PROMPT_HINT,
+            Typing::FlowPrompt { .. } => SHIP_PROMPT_HINT,
+            Typing::Link { kind, .. } => kind.hint(),
         }
     }
 
@@ -601,11 +771,20 @@ impl Typing {
             Typing::Branch(_) => "Make",
             Typing::Rename(_) => "Rename",
             Typing::Browser(_) => "Open",
-            Typing::FlowPrompt { .. } => "Start",
+            Typing::FlowPrompt { .. } => "Ship",
+            Typing::Link { kind, .. } => kind.enter(),
         }
     }
 
-    fn typed(self, typed: &str, on: &Machine) -> Entered {
+    fn launches_agent(&self) -> bool {
+        match self {
+            Typing::FlowPrompt { .. } => true,
+            Typing::Link { kind, .. } => kind.launches_agent(),
+            Typing::Machine | Typing::Branch(_) | Typing::Rename(_) | Typing::Browser(_) => false,
+        }
+    }
+
+    fn typed(self, typed: &str, on: &Machine, harness: Harness) -> Entered {
         let renamed = |rename: Rename| Entered::Done(Done::Rename(on.clone(), rename));
         match self {
             Typing::Machine => match typed.parse::<Destination>() {
@@ -645,18 +824,30 @@ impl Typing {
             Typing::FlowPrompt { worktree, mode } => {
                 let prompt = typed.trim();
                 if prompt.is_empty() {
-                    Entered::Wrong("type a prompt for the flow".to_owned())
+                    Entered::Wrong("type a prompt to ship".to_owned())
                 } else {
-                    Entered::Done(Done::StartFlow {
-                        on: on.clone(),
-                        worktree,
-                        mode,
-                        harness: None,
-                        prompt: Some(prompt.to_owned()),
-                        go: None,
-                    })
+                    match FlowHarness::of(harness) {
+                        Ok(harness) => Entered::Done(Done::StartFlow {
+                            on: on.clone(),
+                            worktree,
+                            mode,
+                            harness: Some(harness),
+                            prompt: Some(prompt.to_owned()),
+                            go: None,
+                        }),
+                        Err(why) => Entered::Wrong(why),
+                    }
                 }
             }
+            Typing::Link { kind, from } => match kind.parse(typed, from) {
+                Ok(target) => Entered::Done(Done::Pull {
+                    on: on.clone(),
+                    target,
+                    pull: kind.pull(),
+                    harness,
+                }),
+                Err(why) => Entered::Wrong(why),
+            },
         }
     }
 }
@@ -699,8 +890,8 @@ impl Chain {
     }
 
     #[must_use]
-    pub fn of(target: &Target, action: Action) -> Option<Chain> {
-        Chain::offered(&target.offer(action)?)
+    pub fn of(context: &Context, action: Action) -> Option<Chain> {
+        Chain::offered(&context.offer(action)?)
     }
 
     #[must_use]
@@ -711,6 +902,11 @@ impl Chain {
     #[must_use]
     pub fn rename(renames: Renames) -> Chain {
         Chain::new(Typing::Rename(renames), String::new())
+    }
+
+    #[must_use]
+    pub fn launches_agent(&self) -> bool {
+        self.typing.launches_agent()
     }
 
     fn offered(offer: &Offer<'_>) -> Option<Chain> {
@@ -727,15 +923,19 @@ impl Chain {
                 worktree: *worktree,
                 mode: *mode,
             },
+            Offer::FromLink(kind, from) => Typing::Link {
+                kind: *kind,
+                from: from.clone(),
+            },
             Offer::FlowStart { prompt: false, .. }
             | Offer::FlowControl(..)
             | Offer::SearchSkills(_)
             | Offer::Skill(..)
             | Offer::Last(..)
             | Offer::FixChecks(_)
-            | Offer::NewView(_)
-            | Offer::NewWelcome(_)
-            | Offer::NewReview(_)
+            | Offer::OpenTerminal(_)
+            | Offer::NewWelcome(..)
+            | Offer::NewReview(..)
             | Offer::Arrange(..)
             | Offer::CloseView(_)
             | Offer::CloseWorktree(_)
@@ -743,6 +943,10 @@ impl Chain {
             | Offer::ForgetMachine(_)
             | Offer::DeleteMerged(_)
             | Offer::Rebase(_)
+            | Offer::OpenWorktree(_)
+            | Offer::OpenPull(_)
+            | Offer::YankPull(_)
+            | Offer::Chord(_)
             | Offer::Brief(_)
             | Offer::Ask
             | Offer::FileIssue(_)
@@ -752,7 +956,7 @@ impl Chain {
     }
 
     #[must_use]
-    pub fn key(mut self, key: &KeyEvent, on: &Machine) -> Chained {
+    pub fn key(mut self, key: &KeyEvent, on: &Machine, harness: Harness) -> Chained {
         match type_key(key, &mut self.typed) {
             Typed::Close => Chained::Close,
             Typed::Back => Chained::Back,
@@ -760,7 +964,7 @@ impl Chain {
                 self.wrong = None;
                 Chained::Typing(self)
             }
-            Typed::Enter => match self.typing.clone().typed(&self.typed, on) {
+            Typed::Enter => match self.typing.clone().typed(&self.typed, on, harness) {
                 Entered::Done(done) => Chained::Done(done),
                 Entered::Wrong(why) => {
                     self.wrong = Some(why);
@@ -864,30 +1068,48 @@ impl Close {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Target {
-    Project(Machine, ProjectTarget),
-    Worktree(Machine, WorktreeRow),
-    View(Machine, ViewRow),
-    Machine(Machine),
+pub struct Context {
+    machine: Machine,
+    project: Option<ProjectTarget>,
+    worktree: Option<WorktreeRow>,
+    view: Option<ViewRow>,
+    origin: Origin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectTarget {
     pub project: ProjectRow,
-    pub dir: String,
+    pub dir: Directory,
+}
+
+#[derive(Clone, Copy)]
+enum OpenPlace<'t> {
+    View(&'t ViewRow),
+    Worktree(WorktreeId),
+}
+
+enum SkillsIn<'t> {
+    View(&'t ViewRow),
+    Worktree(&'t WorktreeRow),
+}
+
+enum ChecksIn<'t> {
+    View(&'t ViewRow, &'t WorktreeRow),
+    Worktree(&'t WorktreeRow),
 }
 
 enum Offer<'t> {
-    SearchSkills(&'t ViewRow),
-    Skill(&'t ViewRow, &'static str),
+    SearchSkills(SkillsIn<'t>),
+    Skill(OpenPlace<'t>, &'static str),
     Last(&'t ViewRow, TerminalKey, &'t Ran, Last),
-    FixChecks(&'t ViewRow),
-    NewView(&'t ViewRow),
-    NewWelcome(&'t ViewRow),
+    FixChecks(ChecksIn<'t>),
+    OpenTerminal(OpenPlace<'t>),
+    NewWelcome(WorktreeId, Option<ViewKey>),
     NewBrowser(BrowserPlace),
-    NewReview(&'t ViewRow),
-    Arrange(&'t ViewRow, Arranged),
+    NewReview(WorktreeId, Option<ViewKey>),
+    Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(ProjectId),
+    OpenWorktree(ProjectRow),
     NewMachine,
     Rename(Renames),
     CloseView(&'t ViewRow),
@@ -896,6 +1118,9 @@ enum Offer<'t> {
     ForgetMachine(&'t Destination),
     DeleteMerged(Directory),
     Rebase(Rebases<'t>),
+    OpenPull(Option<&'t PullRequest>),
+    YankPull(Option<&'t PullRequest>),
+    FromLink(LinkKind, Option<Directory>),
     FlowStart {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -903,6 +1128,7 @@ enum Offer<'t> {
     },
     FlowControl(WorktreeId, FlowControl),
     Brief(Briefed),
+    Chord(actions::Chord),
     Ask,
     FileIssue(Repository),
     Quit,
@@ -915,6 +1141,8 @@ pub struct WorktreeRow {
     pub folder: Directory,
     pub branch: Option<Said>,
     pub repository: Option<String>,
+    pub pull_request: Option<PullRequest>,
+    pub arranged: Option<Arranged>,
     pub flow: Option<Box<FlowRow>>,
 }
 
@@ -933,8 +1161,6 @@ pub struct ViewRow {
     pub worktree: WorktreePlace,
     pub kind: ViewKind,
     pub cwd: Cwd,
-    pub arranged: Option<Arranged>,
-    pub flow: Option<Box<FlowRow>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -991,39 +1217,123 @@ pub struct Ended {
 
 fn view_named(view: ViewKey) -> String {
     match view {
-        ViewKey::Terminal(key) => format!("view {}", key.id),
+        ViewKey::Terminal(key) => format!("terminal {}", key.id),
         ViewKey::Browser(_) => "the browser view".to_owned(),
     }
 }
 
-impl Target {
+impl Context {
+    #[must_use]
+    pub fn of_machine(machine: Machine, origin: Origin) -> Context {
+        Context {
+            machine,
+            project: None,
+            worktree: None,
+            view: None,
+            origin,
+        }
+    }
+
+    #[must_use]
+    pub fn of_project(machine: Machine, project: ProjectTarget, origin: Origin) -> Context {
+        Context {
+            machine,
+            project: Some(project),
+            worktree: None,
+            view: None,
+            origin,
+        }
+    }
+
+    #[must_use]
+    pub fn of_worktree(
+        machine: Machine,
+        project: ProjectTarget,
+        worktree: WorktreeRow,
+        origin: Origin,
+    ) -> Context {
+        assert_eq!(
+            worktree.place.project.id(),
+            project.project.id(),
+            "worktree context belongs to its project"
+        );
+        Context {
+            machine,
+            project: Some(project),
+            worktree: Some(worktree),
+            view: None,
+            origin,
+        }
+    }
+
+    #[must_use]
+    pub fn of_view(
+        machine: Machine,
+        project: ProjectTarget,
+        worktree: WorktreeRow,
+        view: ViewRow,
+        origin: Origin,
+    ) -> Context {
+        assert_eq!(
+            worktree.place.project.id(),
+            project.project.id(),
+            "worktree context belongs to its project"
+        );
+        assert_eq!(
+            view.worktree.project.id(),
+            project.project.id(),
+            "view context belongs to its project"
+        );
+        assert_eq!(
+            view.worktree.worktree, worktree.place.worktree,
+            "view context belongs to its worktree"
+        );
+        Context {
+            machine,
+            project: Some(project),
+            worktree: Some(worktree),
+            view: Some(view),
+            origin,
+        }
+    }
+
+    #[must_use]
     pub fn machine(&self) -> &Machine {
-        match self {
-            Target::Project(machine, _)
-            | Target::Worktree(machine, _)
-            | Target::View(machine, _)
-            | Target::Machine(machine) => machine,
-        }
+        &self.machine
     }
 
     #[must_use]
-    pub fn place(&self) -> Option<Place> {
-        match self {
-            Target::Project(_, target) => Some(Place::Session(target.project.listed().clone())),
-            Target::Worktree(_, row) => Some(Place::Worktree(row.place.clone())),
-            Target::View(_, row) => Some(Place::View(row.place())),
-            Target::Machine(_) => None,
-        }
+    pub fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_origin(mut self, origin: Origin) -> Context {
+        self.origin = origin;
+        self
     }
 
     #[must_use]
-    pub fn noun(&self) -> Noun {
-        match self {
-            Target::Project(..) => Noun::Project,
-            Target::Worktree(..) => Noun::Worktree,
-            Target::View(..) => Noun::View,
-            Target::Machine(_) => Noun::Machine,
-        }
+    pub fn project_target(&self) -> Option<&ProjectTarget> {
+        self.project.as_ref()
+    }
+
+    #[must_use]
+    pub fn worktree_row(&self) -> Option<&WorktreeRow> {
+        self.worktree.as_ref()
+    }
+
+    #[must_use]
+    pub fn view_row(&self) -> Option<&ViewRow> {
+        self.view.as_ref()
+    }
+
+    #[must_use]
+    pub fn flow(&self) -> Option<&FlowRow> {
+        self.worktree
+            .as_ref()
+            .and_then(|worktree| worktree.flow.as_deref())
     }
 
     #[must_use]
@@ -1031,83 +1341,75 @@ impl Target {
         self.offer(action).is_some()
     }
 
-    fn offer(&self, action: Action) -> Option<Offer<'_>> {
-        if !action.fits(self.noun()) {
-            return None;
+    #[must_use]
+    pub fn fitting_in(&self, domain: Domain) -> Vec<Action> {
+        domain
+            .actions()
+            .filter(|action| self.fits(*action))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn available_domains(&self) -> Vec<Domain> {
+        Domain::ALL
+            .into_iter()
+            .filter(|domain| !self.fitting_in(*domain).is_empty())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn domain_summary(&self, domain: Domain) -> String {
+        let fitting = self.fitting_in(domain);
+        if domain.direct_leaf(&fitting).is_some() {
+            return domain.leaf_summary().to_owned();
         }
-        let offer = match (action, self) {
-            (Action::SearchSkills, Target::View(_, row)) => Offer::SearchSkills(row),
-            (Action::Review | Action::IllegalStates | Action::TigerStyle, Target::View(_, row)) => {
-                Offer::Skill(row, action.skill()?)
-            }
-            (Action::FixLast, Target::View(_, row)) => match &row.kind {
-                ViewKind::Terminal { key, ran, .. } => Offer::Last(row, *key, ran, Last::Fix),
-                ViewKind::Browser(_) => return None,
+        fitting
+            .into_iter()
+            .map(|action| action.name().to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    fn offer(&self, action: Action) -> Option<Offer<'_>> {
+        let offer = match action {
+            Action::OpenTerminal => match (&self.view, &self.worktree) {
+                (Some(row), _) => Offer::OpenTerminal(OpenPlace::View(row)),
+                (None, Some(worktree)) => {
+                    Offer::OpenTerminal(OpenPlace::Worktree(worktree.place.worktree))
+                }
+                (None, None) => return None,
             },
-            (Action::ExplainLast, Target::View(_, row)) => match &row.kind {
-                ViewKind::Terminal { key, ran, .. } => Offer::Last(row, *key, ran, Last::Explain),
-                ViewKind::Browser(_) => return None,
+            Action::CloseTerminal => match &self.view {
+                Some(row) if matches!(row.kind, ViewKind::Terminal { .. }) => Offer::CloseView(row),
+                _ => return None,
             },
-            (Action::FixChecks, Target::View(_, row)) => Offer::FixChecks(row),
-            (Action::NewView, Target::View(_, row)) => Offer::NewView(row),
-            (Action::NewWelcome, Target::View(_, row)) => Offer::NewWelcome(row),
-            (Action::NewBrowser, Target::View(_, row)) => Offer::NewBrowser(BrowserPlace::View {
-                session: row.listed().clone(),
-                view: row.view(),
-            }),
-            (Action::NewBrowser, Target::Worktree(_, row)) => {
-                Offer::NewBrowser(BrowserPlace::Worktree(row.place.worktree))
-            }
-            (Action::NewReview, Target::View(_, row)) => Offer::NewReview(row),
-            (Action::ShowTabs, Target::View(_, row)) if row.arranged == Some(Arranged::Panes) => {
-                Offer::Arrange(row, Arranged::Tabs)
-            }
-            (Action::ShowPanes, Target::View(_, row)) if row.arranged == Some(Arranged::Tabs) => {
-                Offer::Arrange(row, Arranged::Panes)
-            }
-            (Action::NewWorktree, _) => Offer::NewWorktree(self.project()?.id()),
-            (Action::NewMachine, _) => Offer::NewMachine,
-            (
-                Action::RenameView,
-                Target::View(
-                    _,
-                    ViewRow {
-                        kind: ViewKind::Terminal { id: Some(id), .. },
-                        ..
-                    },
-                ),
-            ) => Offer::Rename(Renames::Terminal(*id)),
-            (Action::RenameWorktree, Target::Worktree(_, row)) => {
-                Offer::Rename(Renames::Worktree(row.place.worktree))
-            }
-            (Action::RenameProject, Target::Project(_, ProjectTarget { project, .. })) => {
-                Offer::Rename(Renames::Project(project.id()))
-            }
-            (Action::CloseView, Target::View(_, row)) => Offer::CloseView(row),
-            (Action::CloseWorktree, Target::Worktree(_, row)) => Offer::CloseWorktree(row),
-            (Action::CloseProject, Target::Project(_, target)) => {
-                Offer::CloseProject(target.project.listed())
-            }
-            (Action::ForgetMachine, Target::Machine(Machine::Remote(destination))) => {
-                Offer::ForgetMachine(destination)
-            }
-            (Action::DeleteMerged, _) => Offer::DeleteMerged(self.merged_in()?),
-            (Action::Rebase, Target::View(_, row)) => {
-                let Folder {
-                    branch: Some(branch),
-                    repository: Some(_),
+            Action::RenameTerminal => match &self.view {
+                Some(ViewRow {
+                    kind: ViewKind::Terminal { id: Some(id), .. },
                     ..
-                } = row.cwd.at()?
-                else {
-                    return None;
-                };
-                let beside = row.beside().expect("a view at a folder works beside it");
-                Offer::Rebase(Rebases::View(beside, branch))
+                }) => Offer::Rename(Renames::Terminal(*id)),
+                _ => return None,
+            },
+            Action::ReviveTerminal => Offer::Chord(actions::REVIVE),
+            Action::NewWelcome => match (&self.view, &self.worktree) {
+                (Some(row), _) => Offer::NewWelcome(row.worktree.worktree, Some(row.view())),
+                (None, Some(worktree)) => Offer::NewWelcome(worktree.place.worktree, None),
+                (None, None) => return None,
+            },
+            Action::Worktrees => Offer::Chord(actions::WORKTREES),
+            Action::NewWorktree => Offer::NewWorktree(self.project()?.id()),
+            Action::OpenWorktree => Offer::OpenWorktree(self.project()?),
+            Action::WorktreeFromLink => Offer::FromLink(LinkKind::Worktree, self.link_dir()),
+            Action::RenameWorktree => {
+                Offer::Rename(Renames::Worktree(self.worktree.as_ref()?.place.worktree))
             }
-            (Action::Rebase, Target::Worktree(_, row)) if row.repository.is_some() => {
-                Offer::Rebase(Rebases::Worktree(row, row.branch.as_ref()?))
-            }
-            (Action::FlowStartPrAuto, _) => {
+            Action::CloseWorktree => Offer::CloseWorktree(self.worktree.as_ref()?),
+            Action::DeleteMerged => Offer::DeleteMerged(self.merged_in()?),
+            Action::Projects => Offer::Chord(actions::PROJECTS),
+            Action::RenameProject => Offer::Rename(Renames::Project(self.project()?.id())),
+            Action::CloseProject => Offer::CloseProject(self.project.as_ref()?.project.listed()),
+            Action::ShipFromLink => Offer::FromLink(LinkKind::Ship, self.link_dir()),
+            Action::FlowStartPrAuto => {
                 let (worktree, flow) = self.worktree_flow()?;
                 if !flow.is_none_or(FlowRow::is_finished) {
                     return None;
@@ -1118,7 +1420,7 @@ impl Target {
                     prompt: false,
                 }
             }
-            (Action::FlowStartPrInteractive, _) => {
+            Action::FlowStartPrInteractive => {
                 let (worktree, flow) = self.worktree_flow()?;
                 if !flow.is_none_or(FlowRow::is_finished) {
                     return None;
@@ -1129,7 +1431,7 @@ impl Target {
                     prompt: false,
                 }
             }
-            (Action::FlowStartPromptAuto, _) => {
+            Action::FlowStartPromptAuto => {
                 let (worktree, flow) = self.worktree_flow()?;
                 if !flow.is_none_or(FlowRow::is_finished) {
                     return None;
@@ -1140,7 +1442,7 @@ impl Target {
                     prompt: true,
                 }
             }
-            (Action::FlowStartPromptInteractive, _) => {
+            Action::FlowStartPromptInteractive => {
                 let (worktree, flow) = self.worktree_flow()?;
                 if !flow.is_none_or(FlowRow::is_finished) {
                     return None;
@@ -1151,17 +1453,14 @@ impl Target {
                     prompt: true,
                 }
             }
-            (
-                Action::FlowAdvance
-                | Action::FlowAutoRest
-                | Action::FlowPause
-                | Action::FlowResume
-                | Action::FlowRetryStep
-                | Action::FlowSkipStep
-                | Action::FlowTakeOver
-                | Action::FlowAbort,
-                _,
-            ) => {
+            Action::FlowAdvance
+            | Action::FlowAutoRest
+            | Action::FlowPause
+            | Action::FlowResume
+            | Action::FlowRetryStep
+            | Action::FlowSkipStep
+            | Action::FlowTakeOver
+            | Action::FlowAbort => {
                 let (worktree, flow) = self.worktree_flow()?;
                 let control = match action {
                     Action::FlowAdvance => FlowControl::Advance,
@@ -1179,64 +1478,215 @@ impl Target {
                 }
                 Offer::FlowControl(worktree, control)
             }
-            (Action::BriefEvery, _) => Offer::Brief(Briefed::Every),
-            (Action::BriefHighlighted, Target::View(machine, row)) => match &row.kind {
-                ViewKind::Terminal { key, .. } => {
-                    let session = row.listed().name().session().clone();
-                    Offer::Brief(Briefed::Agent(machine.clone(), session, *key))
-                }
-                ViewKind::Browser(_) => return None,
+            Action::NewReview => match (&self.view, &self.worktree) {
+                (Some(row), _) => Offer::NewReview(row.worktree.worktree, Some(row.view())),
+                (None, Some(worktree)) => Offer::NewReview(worktree.place.worktree, None),
+                (None, None) => return None,
             },
-            (Action::BriefThis | Action::BriefHighlighted, _) => Offer::Brief(self.brief_session()),
-            (Action::Ask, _) => Offer::Ask,
-            (Action::FileIssue, _) => Offer::FileIssue(self.repository()?),
-            (Action::Quit, _) => Offer::Quit,
-            _ => return None,
+            Action::Review | Action::IllegalStates | Action::TigerStyle => {
+                match (&self.view, &self.worktree) {
+                    (Some(row), _) => Offer::Skill(OpenPlace::View(row), action.skill()?),
+                    (None, Some(worktree)) => Offer::Skill(
+                        OpenPlace::Worktree(worktree.place.worktree),
+                        action.skill()?,
+                    ),
+                    (None, None) => return None,
+                }
+            }
+            Action::ReviewFromLink => Offer::FromLink(LinkKind::Review, self.link_dir()),
+            Action::Ask => Offer::Ask,
+            Action::FileIssue => Offer::FileIssue(self.repository()?),
+            Action::IssueFromLink => Offer::FromLink(LinkKind::Tackle, self.link_dir()),
+            Action::Agents => Offer::Chord(actions::AGENTS),
+            Action::SearchSkills => match (&self.view, &self.worktree) {
+                (Some(row), _) => Offer::SearchSkills(SkillsIn::View(row)),
+                (None, Some(worktree)) => Offer::SearchSkills(SkillsIn::Worktree(worktree)),
+                (None, None) => return None,
+            },
+            Action::FixLast => {
+                let row = self.view.as_ref()?;
+                match &row.kind {
+                    ViewKind::Terminal { key, ran, .. } => Offer::Last(row, *key, ran, Last::Fix),
+                    ViewKind::Browser(_) => return None,
+                }
+            }
+            Action::ExplainLast => {
+                let row = self.view.as_ref()?;
+                match &row.kind {
+                    ViewKind::Terminal { key, ran, .. } => {
+                        Offer::Last(row, *key, ran, Last::Explain)
+                    }
+                    ViewKind::Browser(_) => return None,
+                }
+            }
+            Action::NewBrowser => match (&self.view, &self.worktree) {
+                (Some(row), _) => Offer::NewBrowser(BrowserPlace::View {
+                    session: row.listed().clone(),
+                    view: row.view(),
+                }),
+                (None, Some(worktree)) => {
+                    Offer::NewBrowser(BrowserPlace::Worktree(worktree.place.worktree))
+                }
+                (None, None) => return None,
+            },
+            Action::CloseBrowser => match &self.view {
+                Some(row) if matches!(row.kind, ViewKind::Browser(_)) => Offer::CloseView(row),
+                _ => return None,
+            },
+            Action::BriefEvery => Offer::Brief(Briefed::Every),
+            Action::BriefThis => Offer::Brief(self.brief_session()),
+            Action::BriefHighlighted => match &self.view {
+                Some(row) => match &row.kind {
+                    ViewKind::Terminal { key, .. } => {
+                        let session = row.listed().name().session().clone();
+                        Offer::Brief(Briefed::Agent(self.machine.clone(), session, *key))
+                    }
+                    ViewKind::Browser(_) => Offer::Brief(self.brief_session()),
+                },
+                None => Offer::Brief(self.brief_session()),
+            },
+            Action::NewMachine => Offer::NewMachine,
+            Action::ForgetMachine => match &self.machine {
+                Machine::Remote(destination) => Offer::ForgetMachine(destination),
+                Machine::Local => return None,
+            },
+            Action::Rebase => Offer::Rebase(self.rebase_offer()?),
+            Action::OpenPull => {
+                self.worktree.as_ref()?;
+                Offer::OpenPull(self.pull_request())
+            }
+            Action::YankPull => {
+                self.worktree.as_ref()?;
+                Offer::YankPull(self.pull_request())
+            }
+            Action::FixChecks => match (&self.view, &self.worktree) {
+                (Some(row), Some(worktree)) => Offer::FixChecks(ChecksIn::View(row, worktree)),
+                (Some(_), None) => unreachable!("view context always carries its worktree"),
+                (None, Some(worktree)) => Offer::FixChecks(ChecksIn::Worktree(worktree)),
+                (None, None) => return None,
+            },
+            Action::ReadAloud => Offer::Chord(crate::aloud::KEY),
+            Action::StopAloud => Offer::Chord(crate::aloud::STOPS),
+            Action::ShowTabs => {
+                if self.arranged() != Some(Arranged::Panes) {
+                    return None;
+                }
+                let worktree = self.worktree_id()?;
+                let view = self.view.as_ref().map(ViewRow::view);
+                Offer::Arrange(worktree, view, Arranged::Tabs)
+            }
+            Action::ShowPanes => {
+                if self.arranged() != Some(Arranged::Tabs) {
+                    return None;
+                }
+                let worktree = self.worktree_id()?;
+                let view = self.view.as_ref().map(ViewRow::view);
+                Offer::Arrange(worktree, view, Arranged::Panes)
+            }
+            Action::Collapse => Offer::Chord(actions::COLLAPSE),
+            Action::Swap => Offer::Chord(actions::SWAP),
+            Action::Grow => Offer::Chord(actions::GROW),
+            Action::Shrink => Offer::Chord(actions::SHRINK),
+            Action::Quit => Offer::Quit,
+            Action::Search
+            | Action::Unread
+            | Action::Reorder
+            | Action::PastedWorktree
+            | Action::PastedReview
+            | Action::PastedTackle
+            | Action::PastedShip
+            | Action::ViewLeft
+            | Action::ViewDown
+            | Action::ViewUp
+            | Action::ViewRight
+            | Action::Menu
+            | Action::Palette
+            | Action::Dictate => return None,
         };
         Some(offer)
     }
 
-    pub fn project(&self) -> Option<ProjectRow> {
-        match self {
-            Target::Project(_, target) => Some(target.project.clone()),
-            Target::Worktree(_, row) => Some(row.place.project.clone()),
-            Target::View(_, row) => Some(row.worktree.project.clone()),
-            Target::Machine(_) => None,
+    fn rebase_offer(&self) -> Option<Rebases<'_>> {
+        if let Some(row) = &self.view
+            && let Some(Folder {
+                branch: Some(branch),
+                repository: Some(_),
+                ..
+            }) = row.cwd.at()
+        {
+            let beside = row.beside().expect("a view at a folder works beside it");
+            return Some(Rebases::View(beside, branch));
         }
+        let worktree = self.worktree.as_ref()?;
+        worktree.repository.as_ref()?;
+        let branch = worktree.branch.as_ref()?;
+        Some(Rebases::Worktree(worktree, branch))
+    }
+
+    #[must_use]
+    pub fn project(&self) -> Option<ProjectRow> {
+        self.project.as_ref().map(|target| target.project.clone())
+    }
+
+    #[must_use]
+    pub fn worktree_id(&self) -> Option<WorktreeId> {
+        if self.view.is_some() {
+            assert!(
+                self.worktree.is_some(),
+                "view context always carries its worktree"
+            );
+        }
+        self.worktree
+            .as_ref()
+            .map(|worktree| worktree.place.worktree)
+    }
+
+    #[must_use]
+    pub fn arranged(&self) -> Option<Arranged> {
+        self.worktree
+            .as_ref()
+            .and_then(|worktree| worktree.arranged)
+    }
+
+    fn pull_request(&self) -> Option<&PullRequest> {
+        self.view
+            .as_ref()
+            .and_then(|view| view.cwd.at()?.pull_request.as_ref())
+            .or_else(|| self.worktree.as_ref()?.pull_request.as_ref())
     }
 
     fn worktree_flow(&self) -> Option<(WorktreeId, Option<&FlowRow>)> {
-        match self {
-            Target::Worktree(_, row) => Some((row.place.worktree, row.flow.as_deref())),
-            Target::View(_, row) => Some((row.place().worktree().worktree, row.flow.as_deref())),
-            Target::Project(..) | Target::Machine(_) => None,
-        }
+        self.worktree
+            .as_ref()
+            .map(|worktree| (worktree.place.worktree, worktree.flow.as_deref()))
     }
 
+    #[must_use]
     pub fn cwd(&self) -> Option<&Directory> {
-        match self {
-            Target::Project(..) | Target::Machine(_) => None,
-            Target::Worktree(_, row) => Some(&row.folder),
-            Target::View(_, row) => row.cwd.at().map(|folder| &folder.dir),
+        if let Some(view) = &self.view {
+            return view.cwd.at().map(|folder| &folder.dir);
         }
+        self.worktree.as_ref().map(|row| &row.folder)
+    }
+
+    fn link_dir(&self) -> Option<Directory> {
+        self.cwd()
+            .cloned()
+            .or_else(|| self.project.as_ref().map(|target| target.dir.clone()))
     }
 
     fn in_repository(&self) -> Option<(&Directory, &str)> {
-        match self {
-            Target::Worktree(
-                _,
-                WorktreeRow {
-                    folder, repository, ..
-                },
-            ) => Some((folder, repository.as_deref()?)),
-            Target::View(_, row) => {
-                let Folder {
-                    dir, repository, ..
-                } = row.cwd.at()?;
-                Some((dir, repository.as_deref()?))
-            }
-            Target::Project(..) | Target::Machine(_) => None,
+        if let Some(row) = &self.view
+            && let Some(Folder {
+                dir,
+                repository: Some(repository),
+                ..
+            }) = row.cwd.at()
+        {
+            return Some((dir, repository.as_str()));
         }
+        let worktree = self.worktree.as_ref()?;
+        Some((&worktree.folder, worktree.repository.as_deref()?))
     }
 
     fn repository_name(&self) -> &str {
@@ -1246,7 +1696,7 @@ impl Target {
 
     fn repository(&self) -> Option<Repository> {
         let (dir, home) = self.in_repository()?;
-        let (on, name) = (self.machine().clone(), prunes::name_of(home).to_owned());
+        let (on, name) = (self.machine.clone(), prunes::name_of(home).to_owned());
         Some(Repository {
             on,
             dir: dir.clone(),
@@ -1259,28 +1709,24 @@ impl Target {
         self.in_repository().map(|(dir, _)| dir.clone())
     }
 
+    #[must_use]
     pub fn branch(&self) -> Option<&str> {
-        match self {
-            Target::Project(..) | Target::Machine(_) => None,
-            Target::Worktree(_, row) => row.branch.as_ref().map(Said::as_str),
-            Target::View(_, row) => row.cwd.at()?.branch.as_ref().map(Said::as_str),
+        if let Some(view) = &self.view {
+            return view.cwd.at()?.branch.as_ref().map(Said::as_str);
         }
+        self.worktree
+            .as_ref()
+            .and_then(|row| row.branch.as_ref().map(Said::as_str))
     }
 
     fn brief_session(&self) -> Briefed {
-        match self {
-            Target::Machine(machine) => Briefed::Machine(machine.clone()),
-            Target::Worktree(machine, WorktreeRow { place, .. }) => Briefed::Session(
-                machine.clone(),
-                place.project.listed().name().session().clone(),
-            ),
-            Target::Project(machine, ProjectTarget { project, .. }) => {
-                Briefed::Session(machine.clone(), project.listed().name().session().clone())
-            }
-            Target::View(machine, row) => {
-                Briefed::Session(machine.clone(), row.listed().name().session().clone())
-            }
+        if let Some(project) = &self.project {
+            return Briefed::Session(
+                self.machine.clone(),
+                project.project.listed().name().session().clone(),
+            );
         }
+        Briefed::Machine(self.machine.clone())
     }
 }
 
@@ -1292,18 +1738,45 @@ pub enum Origin {
 
 #[must_use]
 pub fn spelled(action: Action, origin: Origin) -> String {
+    if let Some((code, modifiers)) = action.chord() {
+        return Label::Key(code, modifiers).to_string();
+    }
     let (code, modifiers) = actions::MENU;
     let menu = Label::Key(code, modifiers);
-    match (action.key(), origin) {
-        (Key::Menu(keys) | Key::RowAndMenu(keys), Origin::Views) => {
-            format!("{menu} {}", typed_path(keys))
+    match (action.placement(), origin) {
+        (
+            Placement::Leaf {
+                domain: Domain::Quit,
+                ..
+            },
+            Origin::Sidebar,
+        ) => QUIT.to_string(),
+        (Placement::Leaf { domain, .. }, Origin::Sidebar) => format!("m {}", domain.key()),
+        (Placement::Leaf { domain, .. }, Origin::Views) => format!("{menu} {}", domain.key()),
+        (Placement::Sub { domain, key, .. }, Origin::Sidebar) => {
+            format!("m {} {key}", domain.key())
         }
-        (Key::Menu(keys @ [first, ..]), Origin::Sidebar) if Top::of(*first).is_some() => {
-            format!("m {}", typed_path(keys))
+        (Placement::Sub { domain, key, .. }, Origin::Views) => {
+            format!("{menu} {} {key}", domain.key())
         }
-        (Key::Menu(keys) | Key::RowAndMenu(keys) | Key::Row(keys), _) => typed_path(keys),
-        (Key::Pasted(key), _) => key.to_string(),
-        (Key::Chord((code, modifiers)), _) => Label::Key(code, modifiers).to_string(),
+        (Placement::Sidebar(key) | Placement::Pasted(key), _) => key.to_string(),
+        (Placement::Global((code, modifiers)), _) => Label::Key(code, modifiers).to_string(),
+    }
+}
+
+#[must_use]
+pub fn spelled_leaf(domain: Domain, action: Action, origin: Origin) -> String {
+    if let Some((code, modifiers)) = action.chord() {
+        return Label::Key(code, modifiers).to_string();
+    }
+    if domain == Domain::Quit && origin == Origin::Sidebar {
+        return QUIT.to_string();
+    }
+    let (code, modifiers) = actions::MENU;
+    let menu = Label::Key(code, modifiers);
+    match origin {
+        Origin::Sidebar => format!("m {}", domain.key()),
+        Origin::Views => format!("{menu} {}", domain.key()),
     }
 }
 
@@ -1315,31 +1788,39 @@ pub fn whence(work: &Work) -> String {
     }
 }
 
-fn typed_path(path: &[char]) -> String {
-    path.iter()
-        .map(char::to_string)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn started(keys: &Keys, on: &Machine, row: &ViewRow, skill: &str) -> Result<Done, String> {
-    let Beside { session, view, .. } = row.beside()?;
+fn started_skill(
+    keys: &Keys,
+    on: &Machine,
+    place: OpenPlace<'_>,
+    skill: &str,
+) -> Result<Done, String> {
     let argv = agents::on_skill(keys.agent.harness(), skill, None);
     let opens = Opens::Command(argv.map_err(|why| format!("menu: {skill}: {why}"))?);
-    Ok(Done::Open {
-        on: on.clone(),
-        session,
-        view,
-        opens,
-    })
+    match place {
+        OpenPlace::View(row) => {
+            let Beside { session, view, .. } = row.beside()?;
+            Ok(Done::Open {
+                on: on.clone(),
+                session,
+                view,
+                opens,
+            })
+        }
+        OpenPlace::Worktree(worktree) => Ok(Done::OpenIn {
+            on: on.clone(),
+            worktree,
+            opens,
+        }),
+    }
 }
 
 fn unstarted(what: impl std::fmt::Display, why: &str) -> Did {
     Did::Closed(Done::Wrong(format!("menu: {what}: {why}")))
 }
 
-const ASKS_FIRST: [Action; 4] = [
-    Action::CloseView,
+const ASKS_FIRST: [Action; 5] = [
+    Action::CloseTerminal,
+    Action::CloseBrowser,
     Action::CloseWorktree,
     Action::CloseProject,
     Action::DeleteMerged,
@@ -1348,10 +1829,9 @@ const ASKS_FIRST: [Action; 4] = [
 const _: () = {
     let mut at = 0;
     while at < ASKS_FIRST.len() {
-        let in_menu = matches!(ASKS_FIRST[at].key(), Key::Menu([_, ..]));
         assert!(
-            in_menu,
-            "an action that asks first is said yes to with its menu key"
+            ASKS_FIRST[at].sub_key().is_some(),
+            "an action that asks first is said yes to with its menu sub-key"
         );
         at += 1;
     }
@@ -1359,10 +1839,9 @@ const _: () = {
 
 fn yes_key(action: Action) -> char {
     assert!(ASKS_FIRST.contains(&action), "{action:?} asks no question");
-    let Key::Menu([.., last]) = action.key() else {
-        unreachable!("{action:?} asks first, and so is in the menu");
-    };
-    *last
+    action
+        .sub_key()
+        .expect("an action that asks first has a menu sub-key")
 }
 
 struct Beside {
@@ -1397,6 +1876,34 @@ impl Rebases<'_> {
     }
 }
 
+fn open_pull_page(pull_request: Option<&PullRequest>, subject: &str) -> Result<PullPage, String> {
+    let Some(PullRequest { page, state, .. }) = pull_request else {
+        return Err(format!(
+            "menu: gh has found no pull request of {subject}'s branch"
+        ));
+    };
+    let number = page.number();
+    match state {
+        State::Open { .. } => Ok(page.clone()),
+        State::Merged => Err(format!("menu: #{number} is merged")),
+        State::Closed => Err(format!("menu: #{number} is closed")),
+    }
+}
+
+fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<Link, String> {
+    let Some(pull_request) =
+        pull_request.filter(|pull_request| !matches!(pull_request.state, State::Closed))
+    else {
+        return Err("no pull request on this branch".to_owned());
+    };
+    Link::parse(pull_request.page.url()).ok_or_else(|| {
+        format!(
+            "#{}: luned says no link of it on github.com",
+            pull_request.page.number()
+        )
+    })
+}
+
 impl ViewRow {
     #[must_use]
     pub fn listed(&self) -> &Listed {
@@ -1411,6 +1918,7 @@ impl ViewRow {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn place(&self) -> ViewPlace {
         ViewPlace::of(&self.worktree, self.view())
@@ -1435,55 +1943,36 @@ impl ViewRow {
         })
     }
 
-    fn pulled(&self) -> Result<(Beside, PullPage), String> {
-        let (beside, view) = (self.beside()?, view_named(self.view()));
-        let pull_request = self
-            .cwd
-            .at()
-            .and_then(|folder| folder.pull_request.as_ref());
-        let Some(PullRequest { page, state, .. }) = pull_request else {
-            return Err(format!(
-                "menu: gh has found no pull request of {view}'s branch"
-            ));
-        };
-        let number = page.number();
-        match state {
-            State::Open { .. } => Ok((beside, page.clone())),
-            State::Merged => Err(format!("menu: #{number} is merged")),
-            State::Closed => Err(format!("menu: #{number} is closed")),
-        }
-    }
-
     fn ended(&self, terminal: TerminalKey, ran: &Ran) -> Result<(Beside, Ended), String> {
         let beside = self.beside()?;
         let view = terminal.id;
         match ran {
             Ran::Ended(ended) => Ok((beside, ended.clone())),
             Ran::Going(Some(command)) => Err(format!(
-                "menu: view {view} runs `{}` still, and what it prints is not over",
+                "menu: terminal {view} runs `{}` still, and what it prints is not over",
                 command.as_str()
             )),
             Ran::Going(None) => Err(format!(
-                "menu: view {view} runs a command still, and what it prints is not over"
+                "menu: terminal {view} runs a command still, and what it prints is not over"
             )),
             Ran::Stopped(Some(command)) => Err(format!(
-                "menu: `{}` is stopped in view {view}, and not over; bring it back with `fg`",
+                "menu: `{}` is stopped in terminal {view}, and not over; bring it back with `fg`",
                 command.as_str()
             )),
             Ran::Stopped(None) => Err(format!(
-                "menu: a job is stopped in view {view}, and not over; bring it back with `fg`"
+                "menu: a job is stopped in terminal {view}, and not over; bring it back with `fg`"
             )),
             Ran::EndedUnsaid => Err(format!(
-                "menu: view {view}'s shell said no line of the command it ran last, by which \
+                "menu: terminal {view}'s shell said no line of the command it ran last, by which \
                  lune finds what it printed"
             )),
             Ran::Unknown => Err(format!(
-                "menu: what view {view}'s shell ran is in words this lune cannot read, as a \
+                "menu: what terminal {view}'s shell ran is in words this lune cannot read, as a \
                  newer luned's"
             )),
-            Ran::Ready => Err(format!("menu: view {view}'s shell has run nothing yet")),
+            Ran::Ready => Err(format!("menu: terminal {view}'s shell has run nothing yet")),
             Ran::Unhooked => Err(format!(
-                "menu: view {view}'s shell marks none of the commands it runs; a shell that \
+                "menu: terminal {view}'s shell marks none of the commands it runs; a shell that \
                  writes OSC 133, as fish 4 does, marks them"
             )),
         }
@@ -1527,7 +2016,7 @@ pub enum Wants {
         dir: Directory,
         branch: Said,
     },
-    Pull(Work, Wanted),
+    Pull(PullTarget, Wanted),
     Printed {
         session: Listed,
         terminal: TerminalKey,
@@ -1556,11 +2045,21 @@ pub enum Done {
     Go(Machine, Place),
     Act(Machine, Act),
     Brief(Briefed),
-    Ask(Target),
+    Ask(Box<Context>),
     Issue(Repository),
     Ssh(Destination),
     Forget(Destination),
     Worktree(Machine, ProjectId, Branch),
+    OpenWorktree(Machine, ProjectRow),
+    Browse(Link),
+    Copy(Link),
+    Chord(actions::Chord),
+    Pull {
+        on: Machine,
+        target: PullTarget,
+        pull: Pull,
+        harness: Harness,
+    },
     Open {
         on: Machine,
         session: Listed,
@@ -1569,8 +2068,8 @@ pub enum Done {
     },
     Welcome {
         on: Machine,
-        session: Listed,
-        view: ViewKey,
+        worktree: WorktreeId,
+        view: Option<ViewKey>,
     },
     Browser {
         on: Machine,
@@ -1579,19 +2078,19 @@ pub enum Done {
     },
     Review {
         on: Machine,
-        session: Listed,
-        view: ViewKey,
+        worktree: WorktreeId,
+        view: Option<ViewKey>,
     },
     Arrange {
         on: Machine,
-        session: Listed,
-        view: ViewKey,
+        worktree: WorktreeId,
+        view: Option<ViewKey>,
         arranged: Arranged,
     },
     OpenIn {
         on: Machine,
         worktree: WorktreeId,
-        command: Argv,
+        opens: Opens,
     },
     StartFlow {
         on: Machine,
@@ -1659,13 +2158,13 @@ pub enum Menu {
 
 pub struct InteractiveMenu {
     number: MenuId,
-    target: Target,
+    context: Context,
     stage: InteractiveStage,
 }
 
 pub struct WaitingMenu {
     number: MenuId,
-    target: Target,
+    context: Context,
     stage: WaitingStage,
 }
 
@@ -1716,7 +2215,7 @@ enum WaitingStage {
     },
     Fetching {
         keys: Keys,
-        beside: Beside,
+        resolves: Resolves,
         page: PullPage,
     },
     Rebasing {
@@ -1725,36 +2224,20 @@ enum WaitingStage {
         branch: Said,
     },
     Pulling {
-        work: Work,
+        pull_target: PullTarget,
         pulls: Pulls,
     },
     OpeningPulled {
-        work: Work,
+        pull_target: PullTarget,
     },
 }
 
 impl Menu {
-    pub fn open(number: MenuId, target: Target, key: Option<char>, agent: Picked) -> Option<Did> {
-        let keys = Keys::new(&target, agent);
-        if key.is_some_and(|key| keys.root.iter().all(|entry| entry.key() != key)) {
-            return None;
-        }
-        let menu = InteractiveMenu {
-            number,
-            target,
-            stage: InteractiveStage::Choosing(keys),
-        };
-        Some(match key {
-            Some(key) => menu.key(&KeyEvent::from(KeyCode::Char(key))),
-            None => Did::Stays(Menu::Interactive(menu), Wants::Nothing),
-        })
-    }
-
-    pub fn acting(number: MenuId, target: &Target, action: Action, agent: Picked) -> Did {
-        let offer = target
+    pub fn acting(number: MenuId, context: &Context, action: Action, agent: Picked) -> Did {
+        let offer = context
             .offer(action)
-            .expect("the palette lists only actions its target fits");
-        InteractiveMenu::act(number, target, Keys::new(target, agent), offer)
+            .expect("the palette lists only actions its context fits");
+        InteractiveMenu::act(number, context, Keys::new(context, agent), offer)
     }
 
     #[must_use]
@@ -1766,10 +2249,10 @@ impl Menu {
     }
 
     #[must_use]
-    pub fn target(&self) -> &Target {
+    pub fn context(&self) -> &Context {
         match self {
-            Menu::Interactive(menu) => menu.target(),
-            Menu::Waiting(menu) => menu.target(),
+            Menu::Interactive(menu) => menu.context(),
+            Menu::Waiting(menu) => menu.context(),
         }
     }
 
@@ -1789,20 +2272,20 @@ impl Menu {
 
 impl InteractiveMenu {
     #[must_use]
-    pub fn new(number: MenuId, target: Target, agent: Picked) -> InteractiveMenu {
-        let keys = Keys::new(&target, agent);
+    pub fn new(number: MenuId, context: Context, agent: Picked) -> InteractiveMenu {
+        let keys = Keys::new(&context, agent);
         InteractiveMenu {
             number,
-            target,
+            context,
             stage: InteractiveStage::Choosing(keys),
         }
     }
 
     #[must_use]
-    pub fn pull(number: MenuId, target: Target, work: Work, agent: Harness) -> InteractiveMenu {
+    pub fn pull(number: MenuId, context: Context, work: Work, agent: Harness) -> InteractiveMenu {
         InteractiveMenu {
             number,
-            target,
+            context,
             stage: InteractiveStage::PullChoosing {
                 work,
                 agent,
@@ -1817,8 +2300,8 @@ impl InteractiveMenu {
     }
 
     #[must_use]
-    pub fn target(&self) -> &Target {
-        &self.target
+    pub fn context(&self) -> &Context {
+        &self.context
     }
 
     #[must_use]
@@ -1830,7 +2313,7 @@ impl InteractiveMenu {
                 ..
             } => Some(format!("menu: {wrong} once {} is pasted again", work.tab())),
             InteractiveStage::Swept { .. } => Some(
-                "menu: nothing deleted: the menu closed before you said yes; d m asks again"
+                "menu: nothing deleted: the menu closed before you said yes; w m asks again"
                     .to_owned(),
             ),
             InteractiveStage::PullChoosing { wrong: None, .. }
@@ -1849,12 +2332,12 @@ impl InteractiveMenu {
         true
     }
 
-    fn act(number: MenuId, target: &Target, mut keys: Keys, offer: Offer<'_>) -> Did {
+    fn act(number: MenuId, context: &Context, mut keys: Keys, offer: Offer<'_>) -> Did {
         let stays = |stage: InteractiveStage, wants: Wants| {
             Did::Stays(
                 Menu::Interactive(InteractiveMenu {
                     number,
-                    target: target.clone(),
+                    context: context.clone(),
                     stage,
                 }),
                 wants,
@@ -1864,7 +2347,7 @@ impl InteractiveMenu {
             Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
-                    target: target.clone(),
+                    context: context.clone(),
                     stage,
                 }),
                 wants,
@@ -1889,21 +2372,29 @@ impl InteractiveMenu {
         };
         let wrong = |reason: String| Did::Closed(Done::Wrong(reason));
         match offer {
-            Offer::SearchSkills(row) => match row.beside() {
-                Ok(Beside { cwd: dir, .. }) => {
-                    keys.search = Some(Search::new(dir.clone()));
-                    let wants = Wants::Skills {
-                        dir,
-                        agent: keys.agent.harness(),
-                    };
-                    stays(InteractiveStage::Choosing(keys), wants)
+            Offer::SearchSkills(where_in) => {
+                let dir = match where_in {
+                    SkillsIn::View(row) => row.beside().map(|beside| beside.cwd),
+                    SkillsIn::Worktree(worktree) => Ok(worktree.folder.clone()),
+                };
+                match dir {
+                    Ok(dir) => {
+                        keys.search = Some(Search::new(dir.clone()));
+                        let wants = Wants::Skills {
+                            dir,
+                            agent: keys.agent.harness(),
+                        };
+                        stays(InteractiveStage::Choosing(keys), wants)
+                    }
+                    Err(reason) => wrong(reason),
                 }
-                Err(reason) => wrong(reason),
-            },
-            Offer::Skill(row, skill) => match started(&keys, target.machine(), row, skill) {
-                Ok(done) => Did::Closed(done),
-                Err(reason) => wrong(reason),
-            },
+            }
+            Offer::Skill(place, skill) => {
+                match started_skill(&keys, context.machine(), place, skill) {
+                    Ok(done) => Did::Closed(done),
+                    Err(reason) => wrong(reason),
+                }
+            }
             Offer::Last(row, terminal, ran, last) => match row.ended(terminal, ran) {
                 Ok((beside, ended)) => {
                     let session = beside.session.clone();
@@ -1924,42 +2415,69 @@ impl InteractiveMenu {
                 }
                 Err(reason) => wrong(reason),
             },
-            Offer::FixChecks(row) => match row.pulled() {
-                Ok((beside, page)) => {
-                    let wants = Wants::Checks { page: page.clone() };
-                    pending(WaitingStage::Fetching { keys, beside, page }, wants)
+            Offer::FixChecks(where_in) => {
+                let resolved = match where_in {
+                    ChecksIn::View(row, worktree) => row.beside().and_then(|beside| {
+                        let pull_request = row
+                            .cwd
+                            .at()
+                            .and_then(|folder| folder.pull_request.as_ref())
+                            .or(worktree.pull_request.as_ref());
+                        let page = open_pull_page(pull_request, &view_named(row.view()))?;
+                        Ok((Resolves::Beside(beside), page))
+                    }),
+                    ChecksIn::Worktree(worktree) => {
+                        open_pull_page(worktree.pull_request.as_ref(), &worktree.name)
+                            .map(|page| (Resolves::In(worktree.place.worktree), page))
+                    }
+                };
+                match resolved {
+                    Ok((target, page)) => {
+                        let wants = Wants::Checks { page: page.clone() };
+                        pending(
+                            WaitingStage::Fetching {
+                                keys,
+                                resolves: target,
+                                page,
+                            },
+                            wants,
+                        )
+                    }
+                    Err(reason) => wrong(reason),
                 }
-                Err(reason) => wrong(reason),
-            },
-            Offer::NewView(row) => match row.beside() {
-                Ok(Beside { session, view, .. }) => Did::Closed(Done::Open {
-                    on: target.machine().clone(),
-                    session,
-                    view,
+            }
+            Offer::OpenTerminal(place) => match place {
+                OpenPlace::View(row) => match row.beside() {
+                    Ok(Beside { session, view, .. }) => Did::Closed(Done::Open {
+                        on: context.machine().clone(),
+                        session,
+                        view,
+                        opens: Opens::Shell,
+                    }),
+                    Err(reason) => wrong(reason),
+                },
+                OpenPlace::Worktree(worktree) => Did::Closed(Done::OpenIn {
+                    on: context.machine().clone(),
+                    worktree,
                     opens: Opens::Shell,
                 }),
-                Err(reason) => wrong(reason),
             },
-            Offer::NewWelcome(row) => {
-                let on = target.machine().clone();
-                let (session, view) = (row.listed().clone(), row.view());
-                Did::Closed(Done::Welcome { on, session, view })
-            }
-            Offer::NewReview(row) => {
-                let on = target.machine().clone();
-                let (session, view) = (row.listed().clone(), row.view());
-                Did::Closed(Done::Review { on, session, view })
-            }
-            Offer::Arrange(row, arranged) => {
-                let on = target.machine().clone();
-                let (session, view) = (row.listed().clone(), row.view());
-                Did::Closed(Done::Arrange {
-                    on,
-                    session,
-                    view,
-                    arranged,
-                })
-            }
+            Offer::NewWelcome(worktree, view) => Did::Closed(Done::Welcome {
+                on: context.machine().clone(),
+                worktree,
+                view,
+            }),
+            Offer::NewReview(worktree, view) => Did::Closed(Done::Review {
+                on: context.machine().clone(),
+                worktree,
+                view,
+            }),
+            Offer::Arrange(worktree, view, arranged) => Did::Closed(Done::Arrange {
+                on: context.machine().clone(),
+                worktree,
+                view,
+                arranged,
+            }),
             Offer::NewWorktree(project) => {
                 let chain = chained.expect("a new worktree is typed in a chain");
                 stays(
@@ -1967,31 +2485,45 @@ impl InteractiveMenu {
                     Wants::Cloned(project),
                 )
             }
+            Offer::OpenWorktree(project) => {
+                Did::Closed(Done::OpenWorktree(context.machine().clone(), project))
+            }
+            Offer::OpenPull(pull_request) => match github_pull_link(pull_request) {
+                Ok(link) => Did::Closed(Done::Browse(link)),
+                Err(reason) => wrong(reason),
+            },
+            Offer::YankPull(pull_request) => match github_pull_link(pull_request) {
+                Ok(link) => Did::Closed(Done::Copy(link)),
+                Err(reason) => wrong(reason),
+            },
+            Offer::Chord(chord) => Did::Closed(Done::Chord(chord)),
             Offer::FlowStart {
                 worktree,
                 mode,
                 prompt: false,
             } => match FlowHarness::of(keys.agent.harness()) {
                 Ok(harness) => Did::Closed(Done::StartFlow {
-                    on: target.machine().clone(),
+                    on: context.machine().clone(),
                     worktree,
                     mode,
                     harness: Some(harness),
                     prompt: None,
                     go: None,
                 }),
-                Err(why) => wrong(format!("flow: {why}")),
+                Err(why) => wrong(format!("ship: {why}")),
             },
             Offer::FlowControl(worktree, control) => Did::Closed(Done::ControlFlow {
-                on: target.machine().clone(),
+                on: context.machine().clone(),
                 worktree,
                 control,
             }),
             Offer::NewMachine
             | Offer::Rename(_)
             | Offer::NewBrowser(_)
+            | Offer::FromLink(..)
             | Offer::FlowStart { prompt: true, .. } => {
-                let chain = chained.expect("a machine, name, browser or flow prompt is typed");
+                let chain =
+                    chained.expect("a machine, name, browser, link or ship prompt is typed");
                 stays(InteractiveStage::Typing { keys, chain }, Wants::Nothing)
             }
             Offer::CloseView(row) => closing(keys, row.listed(), Scope::View(row.view())),
@@ -2021,7 +2553,7 @@ impl InteractiveMenu {
                 )
             }
             Offer::Brief(briefed) => Did::Closed(Done::Brief(briefed)),
-            Offer::Ask => Did::Closed(Done::Ask(target.clone())),
+            Offer::Ask => Did::Closed(Done::Ask(Box::new(context.clone()))),
             Offer::FileIssue(repository) => Did::Closed(Done::Issue(repository)),
             Offer::Quit => Did::Closed(Done::Quit),
         }
@@ -2030,14 +2562,14 @@ impl InteractiveMenu {
     pub fn key(self, key: &KeyEvent) -> Did {
         let InteractiveMenu {
             number,
-            target,
+            context,
             stage,
         } = self;
         let stays = |stage: InteractiveStage, wants: Wants| {
             Did::Stays(
                 Menu::Interactive(InteractiveMenu {
                     number,
-                    target: target.clone(),
+                    context: context.clone(),
                     stage,
                 }),
                 wants,
@@ -2047,16 +2579,16 @@ impl InteractiveMenu {
             Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
-                    target: target.clone(),
+                    context: context.clone(),
                     stage,
                 }),
                 wants,
             )
         };
         match stage {
-            InteractiveStage::Choosing(mut keys) => match (keys.key(key), &target) {
-                (Pressed::Close, _) => Did::Closed(Done::Nothing),
-                (Pressed::Switched(agent), _) if let Some(search) = &mut keys.search => {
+            InteractiveStage::Choosing(mut keys) => match keys.key(key) {
+                Pressed::Close => Did::Closed(Done::Nothing),
+                Pressed::Switched(agent) if let Some(search) = &mut keys.search => {
                     search.refind();
                     let wants = Wants::Refind {
                         dir: search.dir().clone(),
@@ -2064,32 +2596,55 @@ impl InteractiveMenu {
                     };
                     stays(InteractiveStage::Choosing(keys), wants)
                 }
-                (Pressed::Switched(agent), _) => {
+                Pressed::Switched(agent) => {
                     stays(InteractiveStage::Choosing(keys), Wants::Keep(agent))
                 }
-                (Pressed::Moved | Pressed::Nothing, _) => {
+                Pressed::Moved | Pressed::Nothing => {
                     stays(InteractiveStage::Choosing(keys), Wants::Nothing)
                 }
-                (Pressed::Start(skill), Target::View(on, row)) => {
-                    match started(&keys, on, row, &skill) {
-                        Ok(done) => Did::Closed(done),
-                        Err(reason) => Did::Closed(Done::Wrong(reason)),
+                Pressed::Start(skill) => {
+                    let place = if let Some(row) = &context.view {
+                        Some(OpenPlace::View(row))
+                    } else {
+                        context
+                            .worktree
+                            .as_ref()
+                            .map(|worktree| OpenPlace::Worktree(worktree.place.worktree))
+                    };
+                    match place {
+                        Some(place) => match started_skill(&keys, context.machine(), place, &skill)
+                        {
+                            Ok(done) => Did::Closed(done),
+                            Err(reason) => Did::Closed(Done::Wrong(reason)),
+                        },
+                        None => stays(InteractiveStage::Choosing(keys), Wants::Nothing),
                     }
                 }
-                (Pressed::Start(_), _) => stays(InteractiveStage::Choosing(keys), Wants::Nothing),
-                (Pressed::Act(action), _) => match target.offer(action) {
-                    Some(offer) => InteractiveMenu::act(number, &target, keys, offer),
+                Pressed::Act(action) => match context.offer(action) {
+                    Some(offer) => InteractiveMenu::act(number, &context, keys, offer),
                     None => stays(InteractiveStage::Choosing(keys), Wants::Nothing),
                 },
             },
-            InteractiveStage::Typing { keys, chain } => match chain.key(key, target.machine()) {
-                Chained::Close => Did::Closed(Done::Nothing),
-                Chained::Back => stays(InteractiveStage::Choosing(keys), Wants::Nothing),
-                Chained::Typing(chain) => {
-                    stays(InteractiveStage::Typing { keys, chain }, Wants::Nothing)
+            InteractiveStage::Typing { mut keys, chain }
+                if key.code == KeyCode::Tab && bare(key) && chain.launches_agent() =>
+            {
+                keys.agent = keys.agent.next();
+                let harness = keys.agent.harness();
+                stays(
+                    InteractiveStage::Typing { keys, chain },
+                    Wants::Keep(harness),
+                )
+            }
+            InteractiveStage::Typing { keys, chain } => {
+                match chain.key(key, context.machine(), keys.agent.harness()) {
+                    Chained::Close => Did::Closed(Done::Nothing),
+                    Chained::Back => stays(InteractiveStage::Choosing(keys), Wants::Nothing),
+                    Chained::Typing(chain) => {
+                        stays(InteractiveStage::Typing { keys, chain }, Wants::Nothing)
+                    }
+                    Chained::Done(done) => Did::Closed(done),
                 }
-                Chained::Done(done) => Did::Closed(done),
-            },
+            }
             InteractiveStage::Planning { .. } | InteractiveStage::PullChoosing { .. }
                 if closes(key) =>
             {
@@ -2112,8 +2667,12 @@ impl InteractiveMenu {
             InteractiveStage::PullChoosing { work, agent, wrong } => {
                 match Pull::pressed(key, &work).map(|pull| Pulls::of(pull, agent)) {
                     Some(Ok(pulls)) => {
-                        let (waiting, wants) =
-                            WaitingMenu::start_pull(number, target.clone(), work, pulls);
+                        let (waiting, wants) = WaitingMenu::start_pull(
+                            number,
+                            context.clone(),
+                            PullTarget::Work(work),
+                            pulls,
+                        );
                         Did::Stays(Menu::Waiting(waiting), wants)
                     }
                     Some(Err(why)) => unstarted(&work, &why),
@@ -2186,7 +2745,7 @@ impl InteractiveMenu {
     pub fn planned(self, plan: Result<Plan, String>) -> Did {
         let InteractiveMenu {
             number,
-            target,
+            context,
             stage,
         } = self;
         let InteractiveStage::Planning {
@@ -2198,7 +2757,7 @@ impl InteractiveMenu {
             return Did::Stays(
                 Menu::Interactive(InteractiveMenu {
                     number,
-                    target,
+                    context,
                     stage,
                 }),
                 Wants::Nothing,
@@ -2223,23 +2782,20 @@ impl InteractiveMenu {
             return Did::Stays(
                 Menu::Interactive(InteractiveMenu {
                     number,
-                    target,
+                    context,
                     stage,
                 }),
                 Wants::Nothing,
             );
         }
-        Did::Closed(Done::Act(target.machine().clone(), plan.into_act()))
+        Did::Closed(Done::Act(context.machine().clone(), plan.into_act()))
     }
 
     pub fn reran(&mut self, ran: Ran) {
-        if let Target::View(
-            _,
-            ViewRow {
-                kind: ViewKind::Terminal { ran: current, .. },
-                ..
-            },
-        ) = &mut self.target
+        if let Some(ViewRow {
+            kind: ViewKind::Terminal { ran: current, .. },
+            ..
+        }) = &mut self.context.view
         {
             *current = ran;
         }
@@ -2318,7 +2874,7 @@ impl InteractiveMenu {
     fn shown(&self, width: usize, body_room: usize, _frame: SpinnerFrame) -> Shown {
         let inner = width.saturating_sub(1);
         let right = self
-            .target
+            .context
             .cwd()
             .map_or_default(|cwd| sidebar::short_cwd(cwd.as_str()));
         let mut spots = Spots::default();
@@ -2326,6 +2882,7 @@ impl InteractiveMenu {
             InteractiveStage::PullChoosing { work, agent, wrong } => {
                 let entry = |(_, pasted): (Pull, Pasted)| Entry::Act {
                     key: pasted.key(),
+                    label: pasted.action().name(),
                     action: pasted.action(),
                 };
                 let entries = Pull::offered(work).map(entry);
@@ -2379,19 +2936,27 @@ impl InteractiveMenu {
                     keyed(width, hints),
                 )
             }
-            InteractiveStage::Typing { chain, .. } => {
+            InteractiveStage::Typing { keys, chain } => {
                 let typed = sidebar::tail(&format!("{}_", chain.typed()), width.saturating_sub(2));
                 let mut body = vec![Line::from(vec![
                     Span::raw(" "),
                     Span::styled(typed, Style::new().fg(ACCENT)),
                 ])];
                 body.extend(chain_says(chain, width));
-                let keys = [(Hint::Enter, chain.enter()), (Hint::Esc, "Back")];
+                if chain.launches_agent() {
+                    spots.add(
+                        body.len(),
+                        0..width,
+                        Choice::Key(KeyEvent::from(KeyCode::Tab)),
+                    );
+                    body.push(agent_line(keys.agent, inner));
+                }
+                let hints = [(Hint::Enter, chain.enter()), (Hint::Esc, "Back")];
                 (
                     chain.title().to_owned(),
                     String::new(),
                     body,
-                    keyed(width, &keys),
+                    keyed(width, &hints),
                 )
             }
         };
@@ -2411,16 +2976,17 @@ impl WaitingMenu {
     #[must_use]
     pub fn start_pull(
         number: MenuId,
-        target: Target,
-        work: Work,
+        context: Context,
+        pull_target: PullTarget,
         pulls: Pulls,
     ) -> (WaitingMenu, Wants) {
-        let wants = Wants::Pull(work.clone(), pulls.pull().wanted(Asks::of(&work)));
-        let stage = WaitingStage::Pulling { work, pulls };
+        let wanted = pull_target.wanted(pulls.pull());
+        let wants = Wants::Pull(pull_target.clone(), wanted);
+        let stage = WaitingStage::Pulling { pull_target, pulls };
         (
             WaitingMenu {
                 number,
-                target,
+                context,
                 stage,
             },
             wants,
@@ -2433,8 +2999,8 @@ impl WaitingMenu {
     }
 
     #[must_use]
-    pub fn target(&self) -> &Target {
-        &self.target
+    pub fn context(&self) -> &Context {
+        &self.context
     }
 
     #[must_use]
@@ -2456,7 +3022,7 @@ impl WaitingMenu {
     pub fn reading_view(&self) -> Option<(&Machine, &Listed, ViewKey)> {
         match &self.stage {
             WaitingStage::Reading { beside, .. } => {
-                Some((self.target.machine(), &beside.session, beside.view))
+                Some((self.context.machine(), &beside.session, beside.view))
             }
             WaitingStage::Sweeping { .. }
             | WaitingStage::Pruning { .. }
@@ -2488,9 +3054,9 @@ impl WaitingMenu {
     }
 
     #[must_use]
-    pub fn making(&self) -> Option<&Work> {
+    pub fn making(&self) -> Option<&PullTarget> {
         match &self.stage {
-            WaitingStage::Pulling { work, .. } => Some(work),
+            WaitingStage::Pulling { pull_target, .. } => Some(pull_target),
             WaitingStage::Sweeping { .. }
             | WaitingStage::Pruning { .. }
             | WaitingStage::Reading { .. }
@@ -2503,22 +3069,21 @@ impl WaitingMenu {
     #[must_use]
     pub fn doing(&self) -> String {
         match &self.stage {
-            WaitingStage::Sweeping { .. } => sweeping(self.target.repository_name()),
+            WaitingStage::Sweeping { .. } => sweeping(self.context.repository_name()),
             WaitingStage::Pruning { count, .. } => pruning(*count),
             WaitingStage::Reading { ended, .. } => reading(ended),
             WaitingStage::Fetching { page, .. } => fetching(page.number()),
             WaitingStage::Rebasing { branch, .. } => rebasing(branch),
-            WaitingStage::Pulling { work, pulls } => match pulls.pull().wanted(Asks::of(work)) {
-                Wanted::AtHead => format!("Syncing {}…", work.tab()),
-                Wanted::AsItIs => format!("Making a worktree of {}…", work.tab()),
-            },
-            WaitingStage::OpeningPulled { work, .. } => format!("Opening {}…", work.tab()),
+            WaitingStage::Pulling { pull_target, pulls } => {
+                match pull_target.wanted(pulls.pull()) {
+                    Wanted::AtHead => format!("Syncing {}…", pull_target.tab()),
+                    Wanted::AsItIs => format!("Making a worktree of {}…", pull_target.tab()),
+                }
+            }
+            WaitingStage::OpeningPulled { pull_target } => {
+                format!("Opening {}…", pull_target.tab())
+            }
         }
-    }
-
-    #[must_use]
-    pub fn quiet(&self) -> bool {
-        matches!(self.stage, WaitingStage::Reading { .. })
     }
 
     #[must_use]
@@ -2529,7 +3094,7 @@ impl WaitingMenu {
     #[must_use]
     pub fn off_branch(&self, found: &Result<Found, String>) -> Option<String> {
         let WaitingStage::Pulling {
-            work,
+            pull_target,
             pulls: Pulls::Worktree,
         } = &self.stage
         else {
@@ -2545,22 +3110,22 @@ impl WaitingMenu {
         };
         Some(format!(
             "{}'s worktree is {}",
-            work.tab(),
-            work.off_branch(branch.as_deref())
+            pull_target.tab(),
+            pull_target.off_branch(branch.as_deref())
         ))
     }
 
     pub fn swept(self, plan: Result<prunes::Plan, String>) -> Did {
         let WaitingMenu {
             number,
-            target,
+            context,
             stage,
         } = self;
         let WaitingStage::Sweeping { keys, dir } = stage else {
             return Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
-                    target,
+                    context,
                     stage,
                 }),
                 Wants::Nothing,
@@ -2573,7 +3138,7 @@ impl WaitingMenu {
         Did::Stays(
             Menu::Interactive(InteractiveMenu {
                 number,
-                target,
+                context,
                 stage: InteractiveStage::Swept { keys, dir, plan },
             }),
             Wants::Nothing,
@@ -2583,14 +3148,14 @@ impl WaitingMenu {
     pub fn changed(self, plan: prunes::Plan) -> Did {
         let WaitingMenu {
             number,
-            target,
+            context,
             stage,
         } = self;
         let WaitingStage::Pruning { keys, dir, .. } = stage else {
             return Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
-                    target,
+                    context,
                     stage,
                 }),
                 Wants::Nothing,
@@ -2599,7 +3164,7 @@ impl WaitingMenu {
         Did::Stays(
             Menu::Interactive(InteractiveMenu {
                 number,
-                target,
+                context,
                 stage: InteractiveStage::Swept { keys, dir, plan },
             }),
             Wants::Nothing,
@@ -2609,14 +3174,14 @@ impl WaitingMenu {
     pub fn pulled(self, found: Result<Found, String>) -> Did {
         let WaitingMenu {
             number,
-            target,
+            context,
             stage,
         } = self;
-        let WaitingStage::Pulling { work, pulls } = stage else {
+        let WaitingStage::Pulling { pull_target, pulls } = stage else {
             return Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
-                    target,
+                    context,
                     stage,
                 }),
                 Wants::Nothing,
@@ -2634,23 +3199,33 @@ impl WaitingMenu {
                 },
         } = match found {
             Ok(found) => found,
-            Err(why) => return Did::Closed(Done::Wrong(format!("menu: {work}: {why}"))),
+            Err(why) => return Did::Closed(Done::Wrong(format!("menu: {pull_target}: {why}"))),
         };
         if let (Some(agent), true) = (pulls.agent(), moved_off) {
-            let off = work.off_branch(branch.as_deref());
+            let off = pull_target.off_branch(branch.as_deref());
             let wrong = Some(format!(
                 "{folder} is {off}, so no agent starts there; w opens it"
             ));
+            let work = match (pull_target, readied) {
+                (PullTarget::Work(work), _) => work,
+                (PullTarget::Issue { .. }, Readied::Link(link)) => Work::Link(link),
+                (PullTarget::Issue { .. }, Readied::File { real }) => {
+                    return Did::Closed(Done::Wrong(format!(
+                        "{folder} is {off}, so no agent starts on {real}"
+                    )));
+                }
+            };
             let stage = InteractiveStage::PullChoosing { work, agent, wrong };
             return Did::Stays(
                 Menu::Interactive(InteractiveMenu {
                     number,
-                    target,
+                    context,
                     stage,
                 }),
                 Wants::Nothing,
             );
         }
+        let origin = context.origin;
         if let Pulls::Ship(harness) = pulls {
             let prompt = match &readied {
                 Readied::Link(link) => match link.kind() {
@@ -2674,15 +3249,15 @@ impl WaitingMenu {
                 At::Unopened => {
                     let wants = Wants::MakeAndShip {
                         cwd: folder,
-                        name: work.tab(),
+                        name: pull_target.tab(),
                         harness,
                         prompt,
                     };
-                    let stage = WaitingStage::OpeningPulled { work };
+                    let stage = WaitingStage::OpeningPulled { pull_target };
                     Did::Stays(
                         Menu::Waiting(WaitingMenu {
                             number,
-                            target: Target::Machine(on),
+                            context: Context::of_machine(on, origin),
                             stage,
                         }),
                         wants,
@@ -2703,7 +3278,7 @@ impl WaitingMenu {
         };
         let argv = match argv.transpose() {
             Ok(argv) => argv,
-            Err(why) => return unstarted(&work, &why),
+            Err(why) => return unstarted(&pull_target, &why),
         };
         match (at, argv) {
             (At::There(place), None) => Did::Closed(Done::Go(on, Place::View(place.view_place()))),
@@ -2716,14 +3291,14 @@ impl WaitingMenu {
             (At::Unopened, argv) => {
                 let wants = Wants::Make {
                     cwd: folder,
-                    name: work.tab(),
+                    name: pull_target.tab(),
                     agent: argv,
                 };
-                let stage = WaitingStage::OpeningPulled { work };
+                let stage = WaitingStage::OpeningPulled { pull_target };
                 Did::Stays(
                     Menu::Waiting(WaitingMenu {
                         number,
-                        target: Target::Machine(on),
+                        context: Context::of_machine(on, origin),
                         stage,
                     }),
                     wants,
@@ -2735,7 +3310,7 @@ impl WaitingMenu {
     pub fn printed(self, printed: Result<Printed, String>, current: &Ran) -> Did {
         let WaitingMenu {
             number,
-            target,
+            context,
             stage,
         } = self;
         let WaitingStage::Reading {
@@ -2748,7 +3323,7 @@ impl WaitingMenu {
             return Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
-                    target,
+                    context,
                     stage,
                 }),
                 Wants::Nothing,
@@ -2758,13 +3333,13 @@ impl WaitingMenu {
             Ok(printed) => printed,
             Err(why) => {
                 return Did::Closed(Done::Wrong(format!(
-                    "menu: what view {view} printed: {why}"
+                    "menu: what terminal {view} printed: {why}"
                 )));
             }
         };
         if !matches!(current, Ran::Ended(now) if *now == ended) {
             return Did::Closed(Done::Wrong(format!(
-                "menu: view {view}'s shell went on as lune read what `{}` printed; ask again",
+                "menu: terminal {view}'s shell went on as lune read what `{}` printed; ask again",
                 ended.command.as_str()
             )));
         }
@@ -2772,10 +3347,10 @@ impl WaitingMenu {
         let files: Vec<&str> = printed.file().into_iter().collect();
         let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
             Ok(argv) => Opens::Command(argv),
-            Err(why) => return unstarted(format!("what view {view} printed"), &why),
+            Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
         };
         Did::Closed(Done::Open {
-            on: target.machine().clone(),
+            on: context.machine().clone(),
             session,
             view,
             opens,
@@ -2785,19 +3360,19 @@ impl WaitingMenu {
     pub fn checked(self, checks: Result<Failing, String>) -> Did {
         let WaitingMenu {
             number: menu,
-            target,
+            context,
             stage,
         } = self;
         let WaitingStage::Fetching {
             keys,
-            beside: Beside { session, view, .. },
+            resolves,
             page,
         } = stage
         else {
             return Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number: menu,
-                    target,
+                    context,
                     stage,
                 }),
                 Wants::Nothing,
@@ -2826,18 +3401,26 @@ impl WaitingMenu {
             Ok(argv) => Opens::Command(argv),
             Err(why) => return unstarted(format!("the checks of #{number}"), &why),
         };
-        Did::Closed(Done::Open {
-            on: target.machine().clone(),
-            session,
-            view,
-            opens,
-        })
+        let on = context.machine().clone();
+        match resolves {
+            Resolves::Beside(Beside { session, view, .. }) => Did::Closed(Done::Open {
+                on,
+                session,
+                view,
+                opens,
+            }),
+            Resolves::In(worktree) => Did::Closed(Done::OpenIn {
+                on,
+                worktree,
+                opens,
+            }),
+        }
     }
 
     pub fn rebased(self, rebased: Result<Rebased, Unrebased>) -> Did {
         let WaitingMenu {
             number,
-            target,
+            context,
             stage,
         } = self;
         let WaitingStage::Rebasing {
@@ -2849,7 +3432,7 @@ impl WaitingMenu {
             return Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
-                    target,
+                    context,
                     stage,
                 }),
                 Wants::Nothing,
@@ -2873,7 +3456,7 @@ impl WaitingMenu {
             Ok(argv) => argv,
             Err(why) => return unstarted(branch.as_str(), &why),
         };
-        let on = target.machine().clone();
+        let on = context.machine().clone();
         match resolves {
             Resolves::Beside(Beside { session, view, .. }) => Did::Closed(Done::Open {
                 on,
@@ -2884,7 +3467,7 @@ impl WaitingMenu {
             Resolves::In(worktree) => Did::Closed(Done::OpenIn {
                 on,
                 worktree,
-                command,
+                opens: Opens::Command(command),
             }),
         }
     }
@@ -2929,24 +3512,25 @@ impl WaitingMenu {
 
     fn shown(&self, width: usize, body_room: usize, frame: SpinnerFrame) -> Shown {
         let right = self
-            .target
+            .context
             .cwd()
             .map_or_default(|cwd| sidebar::short_cwd(cwd.as_str()));
         let (title, right, body, (footer, keys)) = match &self.stage {
             WaitingStage::Reading { keys, .. } => {
                 return shown_keys(keys, false, right, width, body_room);
             }
-            WaitingStage::Pulling { work, .. } | WaitingStage::OpeningPulled { work, .. } => {
+            WaitingStage::Pulling { pull_target, .. }
+            | WaitingStage::OpeningPulled { pull_target } => {
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
                 (
-                    work.tab(),
-                    whence(work),
+                    pull_target.tab(),
+                    pull_target.whence(),
                     body,
                     keyed(width, &[(Hint::Esc, "Close")]),
                 )
             }
             WaitingStage::Sweeping { keys, .. } | WaitingStage::Pruning { keys, .. } => {
-                let repository = self.target.repository_name();
+                let repository = self.context.repository_name();
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
                 (
                     title(keys),
@@ -3428,7 +4012,7 @@ fn goes_lines(goes: &[prunes::Goes], width: usize, room: usize) -> Vec<Line<'sta
 }
 
 fn title(keys: &Keys) -> String {
-    let names: Vec<&str> = keys.trail().into_iter().map(|(name, _)| name).collect();
+    let names: Vec<&str> = keys.trail().into_iter().map(|(name, _, _)| name).collect();
     if names.is_empty() {
         TITLE.to_owned()
     } else {
@@ -3436,18 +4020,72 @@ fn title(keys: &Keys) -> String {
     }
 }
 
-pub fn legend(
-    target: Option<&Target>,
-    width: usize,
-    room: usize,
-) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
-    let mut entries = tree(Action::row(), &ROW_GROUPS);
-    if let Some(target) = target {
-        let fitting = Action::menu().filter(|(action, _)| target.fits(*action));
-        let shown = |entry: &Entry| Top::of(entry.key()).is_none();
-        entries.extend(tree(fitting, &MENU_GROUPS).into_iter().filter(shown));
+pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
+    const ITEMS: [(char, &str, &str, &str); 3] = [
+        ('m', "m", " commands", " cmd"),
+        ('/', "/", " search", " find"),
+        (ALL_KEYS, "?", " keys", " keys"),
+    ];
+    const {
+        assert!(ALL_KEYS == '?');
     }
-    listed(TITLE, &entries, width, room)
+    let room = width.saturating_sub(1);
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let accent = Style::new().fg(ACCENT);
+    let candidates: [(&str, [Option<&str>; 3]); 3] = [
+        (
+            " · ",
+            [Some(ITEMS[0].2), Some(ITEMS[1].2), Some(ITEMS[2].2)],
+        ),
+        (
+            " · ",
+            [Some(ITEMS[0].3), Some(ITEMS[1].3), Some(ITEMS[2].3)],
+        ),
+        (" · ", [None, None, None]),
+    ];
+    let measure = |(separator, labels): &(&str, [Option<&str>; 3])| -> usize {
+        let mut total = 0;
+        for (at, ((_, key_text, ..), label)) in ITEMS.iter().zip(labels).enumerate() {
+            if at > 0 {
+                total += separator.width();
+            }
+            total += key_text.width();
+            if let Some(label) = label {
+                total += label.width();
+            }
+        }
+        total
+    };
+    let (separator, labels) = candidates
+        .into_iter()
+        .find(|candidate| measure(candidate) <= room)
+        .unwrap_or((" ", [None, None, None]));
+    let mut spans = vec![Span::raw(" ")];
+    let mut spots = Spots::default();
+    let mut column = 1usize;
+    for (at, ((key, key_text, ..), label)) in ITEMS.iter().zip(labels).enumerate() {
+        if at > 0 {
+            spans.push(Span::styled(separator, dim));
+            column += separator.width();
+        }
+        let start = column;
+        spans.push(Span::styled(*key_text, accent));
+        column += key_text.width();
+        if let Some(label) = label {
+            column += label.width();
+            spans.push(Span::styled(label, dim));
+        }
+        if column <= width {
+            spots.add(0, start..column, KeyEvent::from(KeyCode::Char(*key)));
+        }
+    }
+    if measure(&(separator, labels)) <= room {
+        assert!(
+            column <= width,
+            "chosen sidebar hint fits within requested width"
+        );
+    }
+    (Line::from(spans), spots)
 }
 
 pub fn shortcuts(
@@ -3467,41 +4105,6 @@ pub fn shortcuts(
         (keys_line_of(spelled, column, does, inner), label.pressed())
     });
     fitted(title, rows.collect(), width, room)
-}
-
-pub fn grouped(group: char, width: usize, room: usize) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
-    let found = tree(Action::row(), &ROW_GROUPS)
-        .into_iter()
-        .find_map(|entry| match entry {
-            Entry::Group { key, name, entries } if key == group => Some((name, entries)),
-            Entry::Group { .. } | Entry::Act { .. } => None,
-        });
-    let (name, entries) = found.expect("a row group the sidebar opens is in the catalogue");
-    listed(name, &entries, width, room)
-}
-
-pub fn in_group(group: char, key: char) -> Option<Action> {
-    Action::row().find_map(|(action, path)| (*path == [group, key]).then_some(action))
-}
-
-pub fn in_menu_group(group: char, key: char) -> bool {
-    Action::menu().any(|(_, path)| *path == [group, key])
-}
-
-fn listed(
-    title: &str,
-    entries: &[Entry],
-    width: usize,
-    room: usize,
-) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
-    let inner = width.saturating_sub(1);
-    let line = |entry: &Entry| {
-        (
-            entry_line(entry, inner),
-            Some(KeyEvent::from(KeyCode::Char(entry.key()))),
-        )
-    };
-    fitted(title, entries.iter().map(line).collect(), width, room)
 }
 
 fn fitted(
@@ -3569,20 +4172,51 @@ impl AllKeys {
             };
             keys.iter().map(row).collect()
         };
-        let typed =
-            |(action, path): (Action, &'static [char])| KeysRow::of(action, typed_path(path));
-        let sidebar = Action::row().map(typed);
-        let menu = Action::menu().map(typed);
-        let mut menu: Vec<KeysRow> = menu.collect();
-        menu.extend(named(&MENU_MOVES));
+        let sidebar = Action::sidebar().map(|(action, key)| KeysRow::of(action, key.to_string()));
+        let mut commands = Vec::new();
+        for domain in Domain::ALL {
+            for action in domain.actions() {
+                let (keys, does) = match action.placement() {
+                    Placement::Leaf { .. } => (domain.key().to_string(), domain.name().to_owned()),
+                    Placement::Sub { key, .. } => {
+                        if domain.kind() == DomainKind::LeafOrGroup && key == domain.key() {
+                            (
+                                domain.key().to_string(),
+                                format!(
+                                    "{}: {} ({} {key} on browser)",
+                                    domain.name(),
+                                    action.name(),
+                                    domain.key(),
+                                ),
+                            )
+                        } else {
+                            (
+                                format!("{} {key}", domain.key()),
+                                format!("{}: {}", domain.name(), action.name()),
+                            )
+                        }
+                    }
+                    _ => continue,
+                };
+                commands.push(KeysRow { keys, does });
+            }
+        }
+        commands.extend(named(&MENU_MOVES));
         let pasted = Action::pasted().map(|(action, key)| KeysRow::of(action, key.to_string()));
         let anywhere = Action::anywhere().map(|(action, (code, modifiers))| {
-            KeysRow::of(action, Label::Key(code, modifiers).to_string())
+            let does = match action.domain() {
+                Some(domain) => format!("{}: {}", domain.name(), action.name()),
+                None => action.name().to_owned(),
+            };
+            KeysRow {
+                keys: Label::Key(code, modifiers).to_string(),
+                does,
+            }
         });
         [
             ("Move", named(&MOVES)),
             ("Sidebar", sidebar.collect()),
-            ("Menu", menu),
+            ("Commands", commands),
             ("Pasted link", pasted.collect()),
             ("Anywhere", anywhere.collect()),
         ]
@@ -3920,7 +4554,6 @@ mod tests {
     use ratatui::layout::Position;
 
     use super::*;
-    use crate::actions::GIT;
     use crate::close::Doing;
     use crate::printed::Kept;
     use crate::pull::{At, Found, Link, Readied, Ready, Work};
@@ -3958,8 +4591,6 @@ mod tests {
                 ran: Ran::Unhooked,
             },
             cwd: Cwd::At(folder),
-            arranged: Some(Arranged::Tabs),
-            flow: None,
         }
     }
 
@@ -3975,8 +4606,31 @@ mod tests {
         row
     }
 
-    fn view_row() -> Target {
-        Target::View(Machine::Local, row())
+    fn view_context_arranged(on: Machine, row: ViewRow, arranged: Option<Arranged>) -> Context {
+        let project = ProjectTarget {
+            project: row.worktree.project.clone(),
+            dir: directory("/w/lune"),
+        };
+        let folder = row.cwd.at();
+        let worktree = WorktreeRow {
+            place: row.worktree.clone(),
+            name: "main".to_owned(),
+            folder: folder.map_or_else(main_dir, |f| f.dir.clone()),
+            branch: folder.and_then(|f| f.branch.clone()),
+            repository: folder.and_then(|f| f.repository.clone()),
+            pull_request: folder.and_then(|f| f.pull_request.clone()),
+            arranged,
+            flow: None,
+        };
+        Context::of_view(on, project, worktree, row, Origin::Sidebar)
+    }
+
+    fn view_context_of(on: Machine, row: ViewRow) -> Context {
+        view_context_arranged(on, row, Some(Arranged::Tabs))
+    }
+
+    fn view_row() -> Context {
+        view_context_of(Machine::Local, row())
     }
 
     fn project() -> ProjectRow {
@@ -4000,22 +4654,23 @@ mod tests {
         }
     }
 
-    fn own_view() -> Target {
-        Target::View(Machine::Local, own_row())
+    fn own_view() -> Context {
+        view_context_of(Machine::Local, own_row())
     }
 
-    fn project_on(on: Machine) -> Target {
-        let dir = "/w/lune".to_owned();
-        Target::Project(
+    fn project_on(on: Machine) -> Context {
+        let dir = directory("/w/lune");
+        Context::of_project(
             on,
             ProjectTarget {
                 project: project(),
                 dir,
             },
+            Origin::Sidebar,
         )
     }
 
-    fn session_row() -> Target {
+    fn session_row() -> Context {
         project_on(Machine::Local)
     }
 
@@ -4023,21 +4678,32 @@ mod tests {
         WorktreeId::of(5).unwrap()
     }
 
-    fn worktree_on(on: Machine) -> Target {
+    fn worktree_row_data() -> WorktreeRow {
         let place = WorktreePlace {
             project: project(),
             worktree: worktree(),
         };
-        Target::Worktree(
+        WorktreeRow {
+            place,
+            name: "main".to_owned(),
+            folder: main_dir(),
+            branch: Said::new("feat/menu".to_owned()),
+            repository: Some("/w/lune".to_owned()),
+            pull_request: None,
+            arranged: Some(Arranged::Tabs),
+            flow: None,
+        }
+    }
+
+    fn worktree_on(on: Machine) -> Context {
+        Context::of_worktree(
             on,
-            WorktreeRow {
-                place,
-                name: "main".to_owned(),
-                folder: main_dir(),
-                branch: Said::new("feat/menu".to_owned()),
-                repository: Some("/w/lune".to_owned()),
-                flow: None,
+            ProjectTarget {
+                project: project(),
+                dir: directory("/w/lune"),
             },
+            worktree_row_data(),
+            Origin::Sidebar,
         )
     }
 
@@ -4058,8 +4724,16 @@ mod tests {
         }
     }
 
-    fn opened(target: Target, key: Option<char>) -> Did {
-        Menu::open(id(), target, key, PICKED).expect("a key of the menu")
+    fn open_menu(context: Context, key: Option<char>, agent: Picked) -> Did {
+        let menu = InteractiveMenu::new(id(), context, agent);
+        match key {
+            Some(key) => menu.key(&char(key)),
+            None => Did::Stays(Menu::Interactive(menu), Wants::Nothing),
+        }
+    }
+
+    fn opened(context: Context, key: Option<char>) -> Did {
+        open_menu(context, key, PICKED)
     }
 
     fn stays(did: Did) -> (InteractiveMenu, Wants) {
@@ -4106,30 +4780,28 @@ mod tests {
         for c in &named {
             assert!(Top::moves(*c).is_some(), "{c:?}");
         }
-        let group = |c: &char| ROW_GROUPS.iter().any(|(key, _)| key == c);
-        for c in (' '..='~').filter(|c| !group(c) && Top::moves(*c).is_some()) {
+        for c in (' '..='~').filter(|c| Top::moves(*c).is_some()) {
             assert!(named.contains(&c), "{c:?}");
         }
     }
 
     #[test]
-    fn a_key_opens_its_group_and_a_key_in_it_opens_a_view_beside_the_row() {
-        let (menu, wants) = stays(opened(own_view(), Some('n')));
+    fn a_key_opens_its_group_and_a_key_in_it_opens_a_terminal_beside_the_row() {
+        let (menu, wants) = stays(opened(own_view(), Some('t')));
         assert_eq!(wants, Wants::Nothing);
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
-                "─ New ───────────── lune/main ─",
-                " v  new view",
-                " h  new welcome view",
-                " b  new browser view…",
-                " r  new review view",
-                " w  new worktree…",
-                " m  new machine…",
+                "─ Terminal ──────── lune/main ─",
+                " o  Open",
+                " d  Close",
+                " r  Rename…",
+                " u  Revive",
+                " h  Welcome",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
-        let done = closed(menu.key(&char('v')));
+        let done = closed(menu.key(&char('o')));
         let opens = Opens::Shell;
         let (session, view) = (project().listed().clone(), ViewKey::terminal(4));
         assert_eq!(
@@ -4141,7 +4813,7 @@ mod tests {
                 opens
             }
         );
-        let (menu, _) = stays(opened(own_view(), Some('n')));
+        let (menu, _) = stays(opened(own_view(), Some('t')));
         assert_eq!(
             closed(menu.key(&KeyEvent::from(KeyCode::Esc))),
             Done::Nothing
@@ -4149,17 +4821,17 @@ mod tests {
     }
 
     #[test]
-    fn n_w_asks_for_a_branch_and_makes_its_worktree_in_the_row_s_project_on_its_machine() {
+    fn w_n_asks_for_a_branch_and_makes_its_worktree_in_the_row_s_project_on_its_machine() {
         let enter = KeyEvent::from(KeyCode::Enter);
-        let asked = |target: Target| {
-            let (menu, wants) = stays(stays(opened(target, Some('n'))).0.key(&char('w')));
+        let asked = |context: Context| {
+            let (menu, wants) = stays(stays(opened(context, Some('w'))).0.key(&char('n')));
             assert_eq!(wants, Wants::Cloned(project().id()));
             menu
         };
-        let made = |target: Target, typed: &str| {
+        let made = |context: Context, typed: &str| {
             let menu = typed
                 .chars()
-                .fold(asked(target), |menu, c| stays(menu.key(&char(c))).0);
+                .fold(asked(context), |menu, c| stays(menu.key(&char(c))).0);
             closed(menu.key(&enter))
         };
         let (id, here) = (project().id(), || Machine::Local);
@@ -4177,7 +4849,7 @@ mod tests {
             Done::Worktree(here(), id, branch())
         );
         let vps = || Machine::Remote("me@vps".parse().unwrap());
-        let far = Target::View(vps(), own_row());
+        let far = view_context_of(vps(), own_row());
         assert_eq!(made(far, "feat/x"), Done::Worktree(vps(), id, branch()));
         assert_eq!(
             made(worktree_on(vps()), "feat/x"),
@@ -4226,28 +4898,31 @@ mod tests {
     }
 
     #[test]
-    fn the_first_group_has_lune_s_keys_and_backspace_goes_back_to_it() {
+    fn the_first_group_has_all_fifteen_domains_and_backspace_goes_back_to_it() {
         let (menu, _) = stays(opened(own_view(), None));
         assert_eq!(
-            text(&menu.lines(31, 14, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 18, SpinnerFrame::REST).0),
             [
                 "─ lune ──────────── lune/main ─",
-                " /  Search skills",
+                " t  Terminal ▸",
+                " w  Worktree ▸",
+                " p  Project ▸",
+                " s  Ship ▸",
+                " r  Review ▸",
                 " a  Ask",
-                " i  File issue",
-                " c  Skills ▸",
-                " n  New ▸",
-                " s  Show as panes",
-                " r  Rename the view…",
-                " d  Close ▸",
-                " g  Git ▸",
-                " f  Flow ▸",
+                " i  Issue ▸",
+                " c  Agent ▸",
+                " o  Browser",
                 " b  Brief ▸",
-                " q  Quit lune",
+                " m  Machine ▸",
+                " g  Git ▸",
+                " v  Voice ▸",
+                " l  Layout ▸",
+                " q  Quit",
                 " <ESC> - Close",
             ]
         );
-        let (menu, _) = stays(menu.key(&char('d')));
+        let (menu, _) = stays(menu.key(&char('t')));
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[0],
@@ -4257,12 +4932,18 @@ mod tests {
             closed(menu.key(&KeyEvent::from(KeyCode::Backspace))),
             Done::Nothing
         );
-        assert!(Menu::open(id(), view_row(), Some('x'), PICKED).is_none());
+        let (menu, _) = stays(opened(view_row(), None));
+        let (menu, wants) = stays(menu.key(&char('x')));
+        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(
+            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[0],
+            "─ lune ──────────── lune/main ─"
+        );
     }
 
     #[test]
     fn an_own_session_s_view_opens_its_agents_beside_it() {
-        let done = closed(stays(opened(own_view(), Some('c'))).0.key(&char('t')));
+        let done = closed(stays(opened(own_view(), Some('r'))).0.key(&char('t')));
         let opens = agent(
             ["claude", "/thermo-nuclear-review"]
                 .map(str::to_owned)
@@ -4281,49 +4962,38 @@ mod tests {
     }
 
     #[test]
-    fn the_legend_lists_the_sidebar_s_commands_then_the_menu_s_groups_for_the_row() {
+    fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
         assert_eq!(
-            text(&legend(Some(&own_view()), 31, 16).0),
-            [
-                "─ lune ────────────────────────",
-                " /  Search",
-                " u  Unread",
-                " v  Reorder",
-                " o  Open ▸",
-                " y  Yank ▸",
-                " q  Quit lune",
-                " a  Ask",
-                " i  File issue",
-                " c  Skills ▸",
-                " n  New ▸",
-                " s  Show as panes",
-                " r  Rename the view…",
-                " d  Close ▸",
-                " f  Flow ▸",
-                " b  Brief ▸",
-            ]
+            sidebar_hint(31).0.to_string(),
+            " m commands · / search · ? keys"
         );
-        assert_eq!(
-            text(&legend(Some(&project_on(Machine::Local)), 31, 15).0)[7..],
-            [
-                " a  Ask",
-                " n  New ▸",
-                " r  Rename the project…",
-                " d  Close ▸",
-                " b  Brief ▸",
-            ]
+        assert_eq!(sidebar_hint(24).0.to_string(), " m cmd · / find · ? keys");
+        assert_eq!(sidebar_hint(12).0.to_string(), " m · / · ?");
+        let (_, narrow_spots) = sidebar_hint(4);
+        assert!(
+            narrow_spots
+                .at(ratatui::layout::Position::new(4, 0))
+                .is_none()
         );
-        assert_eq!(text(&legend(None, 31, 15).0).len(), 7);
+        let commands = AllKeys::groups()
+            .into_iter()
+            .find_map(|(name, rows)| (name == "Commands").then_some(rows))
+            .expect("AllKeys includes Commands");
+        assert!(
+            commands
+                .iter()
+                .any(|row| { row.keys == "o" && row.does == "Browser: Open… (o o on browser)" }),
+            "AllKeys shows both direct-leaf and grouped Browser: Open keys"
+        );
         assert_eq!(Top::of('m'), Some(Top::Menu));
         assert_eq!(Top::of('/'), Some(Top::Command(Command::Search)));
         assert_eq!(Top::of('u'), Some(Top::Command(Command::Unread)));
-        assert_eq!(Top::of('o'), Some(Top::Group(OPEN)));
-        assert_eq!(in_group(OPEN, 'p'), Some(Action::OpenPull));
-        assert_eq!(in_group(OPEN, 'w'), Some(Action::OpenWorktree));
-        assert_eq!(in_group(YANK, 'p'), Some(Action::YankPull));
-        assert_eq!(in_group(YANK, 'w'), None);
+        assert_eq!(Top::of('v'), Some(Top::Command(Command::Reorder)));
+        assert_eq!(Top::of('?'), Some(Top::AllKeys));
+        assert_eq!(Top::of('q'), Some(Top::Command(Command::Quit)));
+        assert_eq!(Top::of('o'), None);
+        assert_eq!(Top::of('y'), None);
         assert_eq!(Top::of('V'), None);
-        assert_eq!(Top::of('y'), Some(Top::Group(YANK)));
         assert_eq!(Top::of('a'), None);
         assert_eq!(Top::of('c'), None);
         assert_eq!(Top::of('n'), None);
@@ -4333,63 +5003,33 @@ mod tests {
     }
 
     #[test]
-    fn no_command_of_the_rows_nor_group_of_the_menu_is_on_a_key_the_sidebar_moves_with() {
-        for (action, path) in Action::row().chain(Action::menu()) {
-            let group = ROW_GROUPS.iter().any(|(key, _)| *key == path[0]);
-            let handed_on = path[0] == GIT && Top::moves(GIT) == Some(Top::First);
-            assert!(
-                Top::moves(path[0]).is_none() || group || handed_on,
-                "{action:?} on {path:?}"
-            );
-        }
-        assert!(
-            !in_menu_group(GIT, GIT),
-            "g g goes to the first row, and to no git action"
-        );
-        assert!(in_menu_group(GIT, 'r'));
-        for (_, path) in Action::row() {
-            let group = |(key, _): &(char, &str)| *key == path[0];
-            assert!(
-                !MENU_GROUPS.iter().any(group),
-                "{path:?} opens a group of the menu"
-            );
-        }
-    }
-
-    #[test]
     fn a_view_s_row_offers_only_the_arrangement_its_worktree_is_not_shown_as() {
-        let on = |arranged| Target::View(Machine::Local, ViewRow { arranged, ..row() });
-        let arrange = |arranged| {
-            let (session, view) = (listed(), ViewKey::terminal(4));
-            Done::Arrange {
-                on: Machine::Local,
-                session,
-                view,
-                arranged,
-            }
+        let on = |arranged| view_context_arranged(Machine::Local, row(), arranged);
+        let arrange = |arranged| Done::Arrange {
+            on: Machine::Local,
+            worktree: row().worktree.worktree,
+            view: Some(ViewKey::terminal(4)),
+            arranged,
         };
         let (tabs, panes) = (Some(Arranged::Tabs), Some(Arranged::Panes));
         assert_eq!(
-            closed(opened(on(tabs), Some('s'))),
+            closed(stays(opened(on(tabs), Some('l'))).0.key(&char('p'))),
             arrange(Arranged::Panes)
         );
         assert_eq!(
-            closed(opened(on(panes), Some('t'))),
+            closed(stays(opened(on(panes), Some('l'))).0.key(&char('t'))),
             arrange(Arranged::Tabs)
         );
-        let unoffered = |arranged, key| Menu::open(id(), on(arranged), Some(key), PICKED).is_none();
-        assert!(unoffered(tabs, 't'), "nothing that changes nothing");
-        assert!(unoffered(panes, 's'), "nothing that changes nothing");
-        assert!(unoffered(None, 't'), "neither, unknown how it is shown");
-        assert!(unoffered(None, 's'), "neither, unknown how it is shown");
+        assert!(!on(tabs).fits(Action::ShowTabs));
+        assert!(!on(panes).fits(Action::ShowPanes));
+        assert!(!on(None).fits(Action::ShowTabs));
+        assert!(!on(None).fits(Action::ShowPanes));
     }
 
     #[test]
-    fn each_action_of_the_menu_is_offered_on_some_row() {
+    fn each_domain_action_is_offered_on_some_context() {
         let vps = Machine::Remote("me@vps".parse().unwrap());
-        let Target::Worktree(_, mut flowing) = worktree_on(Machine::Local) else {
-            panic!("expected worktree target");
-        };
+        let mut flowing = worktree_row_data();
         flowing.flow = Some(Box::new(FlowRow {
             flow_name: "default".to_owned(),
             mode: FlowMode::Interactive,
@@ -4413,49 +5053,63 @@ mod tests {
                 FlowControl::Abort,
             ],
         }));
-        let rows = [
+        let flowing_ctx = Context::of_worktree(
+            Machine::Local,
+            ProjectTarget {
+                project: project(),
+                dir: directory("/w/lune"),
+            },
+            flowing,
+            Origin::Sidebar,
+        );
+        let browser = view_context_of(
+            Machine::Local,
+            ViewRow {
+                kind: ViewKind::Browser(ViewId::of(30).unwrap()),
+                ..row()
+            },
+        );
+        let contexts = [
             own_view(),
             view_row(),
+            browser,
             worktree_on(Machine::Local),
-            Target::Worktree(Machine::Local, flowing),
+            flowing_ctx,
             project_on(Machine::Local),
-            Target::Machine(vps),
-            Target::View(
-                Machine::Local,
-                ViewRow {
-                    arranged: Some(Arranged::Panes),
-                    ..row()
-                },
-            ),
+            Context::of_machine(vps, Origin::Sidebar),
+            view_context_arranged(Machine::Local, row(), Some(Arranged::Panes)),
         ];
-        for (action, _) in Action::menu() {
+        for action in Action::ALL
+            .into_iter()
+            .filter(|action| action.domain().is_some())
+        {
             assert!(
-                rows.iter().any(|row| row.offer(action).is_some()),
+                contexts.iter().any(|ctx| ctx.offer(action).is_some()),
                 "{action:?}"
             );
         }
     }
 
     #[test]
-    fn a_key_of_the_skills_group_starts_an_agent_on_its_skill_in_the_harness_named() {
+    fn a_key_of_the_agent_group_starts_an_agent_on_its_skill_in_the_harness_named() {
         let (menu, wants) = stays(opened(view_row(), Some('c')));
         assert_eq!(wants, Wants::Nothing);
         assert_eq!(
             text(&menu.lines(31, 10, SpinnerFrame::REST).0),
             [
-                "─ Skills ────────── lune/main ─",
-                " t  /thermo-nuclear-review",
+                "─ Agent ─────────── lune/main ─",
+                " s  Switch",
+                " /  Search skills…",
                 " m  /make-illegal-states-unrep…",
-                " s  /tigerstyle",
-                " f  fix the last command",
-                " e  explain the last command",
-                " c  fix the failing checks",
+                " t  /tigerstyle",
+                " f  Fix last command",
+                " e  Explain last command",
                 " \u{ec82} claude  <TAB> another agent",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
         let done = closed(menu.key(&char('t')));
-        let command = ["claude", "/thermo-nuclear-review"].map(str::to_owned);
+        let command = ["claude", "/tigerstyle"].map(str::to_owned);
         assert_eq!(done, beside_row(command.to_vec()));
 
         let (menu, _) = stays(opened(view_row(), Some('c')));
@@ -4465,28 +5119,31 @@ mod tests {
         assert_eq!(
             [lines[0].as_str(), lines[7].as_str()],
             [
-                "─ Skills ────────── lune/main ─",
+                "─ Agent ─────────── lune/main ─",
                 " \u{f03ff} pi  <TAB> another agent",
             ]
         );
         let done = closed(menu.key(&char('t')));
-        let command = ["pi", "/skill:thermo-nuclear-review"].map(str::to_owned);
+        let command = ["pi", "/skill:tigerstyle"].map(str::to_owned);
         assert_eq!(done, beside_row(command.to_vec()));
     }
 
     #[test]
-    fn the_agent_line_says_where_the_view_s_agent_picked_the_harness() {
+    fn the_agent_line_says_where_the_terminal_s_agent_picked_the_harness() {
         let pi = Picked::ByView(Harness::Pi);
-        let (menu, _) = stays(Menu::open(id(), view_row(), Some('c'), pi).unwrap());
+        let (menu, _) = stays(open_menu(view_row(), Some('c'), pi));
         let line = |menu: &InteractiveMenu, width| {
             text(&menu.lines(width, 10, SpinnerFrame::REST).0)[7].clone()
         };
         assert_eq!(
-            line(&menu, 38),
-            " \u{f03ff} pi, the view's  <TAB> another agent"
+            line(&menu, 42),
+            " \u{f03ff} pi, the terminal's  <TAB> another agent"
         );
-        assert_eq!(line(&menu, 37), " \u{f03ff} pi, the view's  <TAB> another");
-        assert_eq!(line(&menu, 31), " \u{f03ff} pi, the view's  <TAB>");
+        assert_eq!(
+            line(&menu, 41),
+            " \u{f03ff} pi, the terminal's  <TAB> another"
+        );
+        assert_eq!(line(&menu, 31), " \u{f03ff} pi, the terminal's  <TAB>");
         assert_eq!(line(&menu, 23), " \u{f03ff} pi  <TAB>");
         assert_eq!(line(&menu, 11), " \u{f03ff} pi");
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
@@ -4505,7 +5162,9 @@ mod tests {
         let (menu, _) = stays(opened(view_row(), None));
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
         assert_eq!(wants, Wants::Nothing);
-        let (_, wants) = stays(menu.key(&char('c')));
+        let (menu, wants) = stays(menu.key(&char('t')));
+        assert_eq!(wants, Wants::Nothing);
+        let (_, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
         assert_eq!(wants, Wants::Nothing);
     }
 
@@ -4518,8 +5177,8 @@ mod tests {
         }
     }
 
-    fn ended_row() -> Target {
-        Target::View(Machine::Local, row_ran(Ran::Ended(cargo_test())))
+    fn ended_row() -> Context {
+        view_context_of(Machine::Local, row_ran(Ran::Ended(cargo_test())))
     }
 
     #[test]
@@ -4529,7 +5188,8 @@ mod tests {
             let (menu, _) = waits(menu.key(&char('f')));
             closed(menu.printed(Ok(Printed::Nothing), &ran))
         };
-        let why = "menu: view 4's shell went on as lune read what `cargo test` printed; ask again";
+        let why =
+            "menu: terminal 4's shell went on as lune read what `cargo test` printed; ask again";
         let again = Ended {
             at: cargo_test().at + Duration::from_secs(5),
             ..cargo_test()
@@ -4543,8 +5203,10 @@ mod tests {
             assert_eq!(went(ran), Done::Wrong(why.to_owned()));
         }
 
-        let busy = row_ran(Ran::Going(Some(said("cargo test"))));
-        let busy = Target::View(Machine::Local, busy);
+        let busy = view_context_of(
+            Machine::Local,
+            row_ran(Ran::Going(Some(said("cargo test")))),
+        );
         let (mut menu, _) = stays(opened(busy, Some('c')));
         menu.reran(Ran::Ended(cargo_test()));
         let (_, wants) = waits(menu.key(&char('f')));
@@ -4588,7 +5250,7 @@ mod tests {
         assert_eq!(done, beside_row(command));
 
         let pi = Picked::ByView(Harness::Pi);
-        let (menu, _) = stays(Menu::open(id(), ended_row(), Some('c'), pi).unwrap());
+        let (menu, _) = stays(open_menu(ended_row(), Some('c'), pi));
         let (menu, _) = waits(menu.key(&char('e')));
         let kept = Kept {
             file: "/run/lune/printed/1.txt".to_owned(),
@@ -4610,17 +5272,17 @@ mod tests {
         let (menu, _) = stays(opened(ended_row(), Some('c')));
         let (menu, _) = waits(menu.key(&char('f')));
         let done = closed(menu.printed(Err("lune-mux: no such terminal".to_owned()), &current));
-        let why = "menu: what view 4 printed: lune-mux: no such terminal";
+        let why = "menu: what terminal 4 printed: lune-mux: no such terminal";
         assert_eq!(done, Done::Wrong(why.to_owned()));
     }
 
-    fn pull_row(state: State) -> Target {
+    fn pull_row(state: State) -> Context {
         let pull_request = Some(PullRequest {
             page: PullPage::parse(PULL).unwrap(),
             state,
             stale: false,
         });
-        Target::View(
+        view_context_of(
             Machine::Local,
             row_in(Folder {
                 pull_request,
@@ -4664,7 +5326,7 @@ mod tests {
 
     #[test]
     fn a_key_for_the_checks_starts_an_agent_on_those_that_failed() {
-        let (menu, _) = stays(opened(pull_row(open_state(true)), Some('c')));
+        let (menu, _) = stays(opened(pull_row(open_state(true)), Some('g')));
         let (menu, wants) = waits(menu.key(&char('c')));
         assert_eq!(
             wants,
@@ -4686,7 +5348,7 @@ mod tests {
         assert_eq!(done, beside_row(command));
 
         let fetched = |checks: Result<Failing, String>| {
-            let (menu, _) = stays(opened(pull_row(open_state(false)), Some('c')));
+            let (menu, _) = stays(opened(pull_row(open_state(false)), Some('g')));
             let (menu, _) = waits(menu.key(&char('c')));
             closed(menu.checked(checks))
         };
@@ -4725,8 +5387,8 @@ mod tests {
         })
     }
 
-    fn rebasing(target: Target) -> WaitingMenu {
-        let (menu, _) = stays(opened(target, Some(GIT)));
+    fn rebasing(context: Context) -> WaitingMenu {
+        let (menu, _) = stays(opened(context, Some('g')));
         let (menu, wants) = waits(menu.key(&char('r')));
         assert_eq!(
             wants,
@@ -4791,51 +5453,54 @@ mod tests {
 
         let worktree_row = worktree_on(Machine::Local);
         let done = closed(rebasing(worktree_row).rebased(Ok(rebased(on_conflicts()))));
-        let command = Argv::parse(command).unwrap();
+        let opens = Opens::Command(Argv::parse(command).unwrap());
         assert_eq!(
             done,
             Done::OpenIn {
                 on: Machine::Local,
                 worktree: worktree(),
-                command
+                opens,
             }
         );
     }
 
     #[test]
     fn only_a_view_or_worktree_on_a_branch_of_a_repository_is_rebased() {
-        let unbranched = row_in(Folder {
-            branch: None,
-            ..folder()
-        });
-        let outside = row_in(Folder {
-            repository: None,
-            ..folder()
-        });
-        for target in [
-            Target::View(Machine::Local, unbranched),
-            Target::View(Machine::Local, outside),
+        let unbranched = view_context_of(
+            Machine::Local,
+            row_in(Folder {
+                branch: None,
+                ..folder()
+            }),
+        );
+        let outside = view_context_of(
+            Machine::Local,
+            row_in(Folder {
+                repository: None,
+                ..folder()
+            }),
+        );
+        for context in [
+            unbranched,
+            outside,
             session_row(),
-            Target::Machine(Machine::Local),
+            Context::of_machine(Machine::Local, Origin::Sidebar),
         ] {
-            assert!(
-                Menu::open(id(), target.clone(), Some(GIT), PICKED).is_none(),
-                "{target:?}"
-            );
+            assert!(!context.fits(Action::Rebase), "{context:?}");
         }
         let far = Machine::Remote("me@vps".parse().unwrap());
         let menu = rebasing(worktree_on(far.clone()));
-        assert_eq!(menu.target().machine(), &far);
+        assert_eq!(menu.context().machine(), &far);
     }
 
     #[test]
     fn a_key_for_the_checks_needs_an_open_pull_request() {
-        let refused = |target: Target| {
-            let (menu, _) = stays(opened(target, Some('c')));
+        let refused = |context: Context| {
+            let (menu, _) = stays(opened(context, Some('g')));
             closed(menu.key(&char('c')))
         };
         let wrong = |why: &str| Done::Wrong(why.to_owned());
-        let none = "menu: gh has found no pull request of view 4's branch";
+        let none = "menu: gh has found no pull request of terminal 4's branch";
         assert_eq!(refused(view_row()), wrong(none));
         assert_eq!(
             refused(pull_row(State::Merged)),
@@ -4845,7 +5510,7 @@ mod tests {
             refused(pull_row(State::Closed)),
             wrong("menu: #328 is closed")
         );
-        let unsaid = Target::View(
+        let unsaid = view_context_of(
             Machine::Local,
             ViewRow {
                 cwd: Cwd::Unsaid,
@@ -4857,47 +5522,47 @@ mod tests {
 
     #[test]
     fn a_key_for_the_last_command_needs_a_shell_at_its_prompt_after_one() {
-        let refused = |target: Target| {
-            let (menu, _) = stays(opened(target, Some('c')));
+        let refused = |context: Context| {
+            let (menu, _) = stays(opened(context, Some('c')));
             match closed(menu.key(&char('f'))) {
                 Done::Wrong(why) => why,
                 done => panic!("it did {done:?}"),
             }
         };
-        let ran = |ran| Target::View(Machine::Local, row_ran(ran));
+        let ran = |ran| view_context_of(Machine::Local, row_ran(ran));
         assert_eq!(
             refused(ran(Ran::Going(Some(said("make"))))),
-            "menu: view 4 runs `make` still, and what it prints is not over"
+            "menu: terminal 4 runs `make` still, and what it prints is not over"
         );
         assert_eq!(
             refused(ran(Ran::Going(None))),
-            "menu: view 4 runs a command still, and what it prints is not over"
+            "menu: terminal 4 runs a command still, and what it prints is not over"
         );
         assert_eq!(
             refused(ran(Ran::Stopped(Some(said("vim"))))),
-            "menu: `vim` is stopped in view 4, and not over; bring it back with `fg`"
+            "menu: `vim` is stopped in terminal 4, and not over; bring it back with `fg`"
         );
         assert_eq!(
             refused(ran(Ran::Stopped(None))),
-            "menu: a job is stopped in view 4, and not over; bring it back with `fg`"
+            "menu: a job is stopped in terminal 4, and not over; bring it back with `fg`"
         );
         assert_eq!(
             refused(ran(Ran::EndedUnsaid)),
-            "menu: view 4's shell said no line of the command it ran last, by which lune \
+            "menu: terminal 4's shell said no line of the command it ran last, by which lune \
              finds what it printed"
         );
         assert_eq!(
             refused(ran(Ran::Ready)),
-            "menu: view 4's shell has run nothing yet"
+            "menu: terminal 4's shell has run nothing yet"
         );
         assert_eq!(
             refused(ran(Ran::Unhooked)),
-            "menu: view 4's shell marks none of the commands it runs; a shell that writes OSC \
+            "menu: terminal 4's shell marks none of the commands it runs; a shell that writes OSC \
              133, as fish 4 does, marks them"
         );
         assert_eq!(
             refused(ran(Ran::Unknown)),
-            "menu: what view 4's shell ran is in words this lune cannot read, as a newer \
+            "menu: what terminal 4's shell ran is in words this lune cannot read, as a newer \
              luned's"
         );
     }
@@ -4905,18 +5570,20 @@ mod tests {
     #[test]
     fn a_opens_the_ask_box_for_the_row_the_menu_is_for() {
         for row in [view_row(), session_row()] {
-            let did = Menu::open(id(), row.clone(), Some('a'), PICKED).expect("the menu has `a`");
-            assert_eq!(closed(did), Done::Ask(row.clone()));
+            assert_eq!(
+                closed(opened(row.clone(), Some('a'))),
+                Done::Ask(Box::new(row.clone()))
+            );
             let (menu, _) = stays(opened(row.clone(), None));
-            assert_eq!(closed(menu.key(&char('a'))), Done::Ask(row));
+            assert_eq!(closed(menu.key(&char('a'))), Done::Ask(Box::new(row)));
         }
     }
 
     #[test]
-    fn i_opens_the_issue_box_for_the_repository_of_the_row() {
+    fn i_f_opens_the_issue_box_for_the_repository_of_the_row() {
         let vps = Machine::Remote("vps".parse().unwrap());
         for on in [Machine::Local, vps] {
-            let row = Target::View(on.clone(), row());
+            let row = view_context_of(on.clone(), row());
             let (home, name) = ("/w/lune".to_owned(), "lune".to_owned());
             let repository = Repository {
                 on,
@@ -4924,17 +5591,17 @@ mod tests {
                 home,
                 name,
             };
-            let did = Menu::open(id(), row.clone(), Some('i'), PICKED).expect("the menu has `i`");
-            assert_eq!(closed(did), Done::Issue(repository.clone()));
-            let (menu, _) = stays(opened(row, None));
-            assert_eq!(closed(menu.key(&char('i'))), Done::Issue(repository));
+            let (menu, _) = stays(opened(row, Some('i')));
+            assert_eq!(closed(menu.key(&char('f'))), Done::Issue(repository));
         }
-        let unrepositoried = row_in(Folder {
-            repository: None,
-            ..folder()
-        });
-        let unrepositoried = Target::View(Machine::Local, unrepositoried);
-        let nowhere = Target::View(
+        let unrepositoried = view_context_of(
+            Machine::Local,
+            row_in(Folder {
+                repository: None,
+                ..folder()
+            }),
+        );
+        let nowhere = view_context_of(
             Machine::Local,
             ViewRow {
                 cwd: Cwd::Unsaid,
@@ -4943,17 +5610,14 @@ mod tests {
         );
         for row in [
             session_row(),
-            Target::Machine(Machine::Local),
+            Context::of_machine(Machine::Local, Origin::Sidebar),
             unrepositoried,
             nowhere,
         ] {
-            assert!(
-                Menu::open(id(), row.clone(), Some('i'), PICKED).is_none(),
-                "{row:?}"
-            );
-            let (menu, _) = stays(opened(row.clone(), None));
+            assert!(!row.fits(Action::FileIssue), "{row:?}");
+            let (menu, _) = stays(opened(row, Some('i')));
             let lines = text(&menu.lines(31, 12, SpinnerFrame::REST).0);
-            assert!(!lines.contains(&" i  File issue".to_owned()), "{lines:?}");
+            assert!(!lines.contains(&" f  File…".to_owned()), "{lines:?}");
         }
     }
 
@@ -4964,34 +5628,38 @@ mod tests {
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
                 "─ Brief ───────────────────────",
-                " z  Brief every session",
-                " s  Brief this session",
-                " h  Brief the highlighted",
+                " e  Every session",
+                " t  This session",
+                " h  Highlighted",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
         let lune = || listed().name().session().clone();
         for (row, key, briefed) in [
-            (view_row(), 'z', Briefed::Every),
-            (view_row(), 's', Briefed::Session(Machine::Local, lune())),
+            (view_row(), 'e', Briefed::Every),
+            (view_row(), 't', Briefed::Session(Machine::Local, lune())),
             (
                 view_row(),
                 'h',
                 Briefed::Agent(Machine::Local, lune(), at(4)),
             ),
-            (session_row(), 'h', Briefed::Session(Machine::Local, lune())),
+            (
+                session_row(),
+                'h',
+                Briefed::Session(Machine::Local, project().listed().name().session().clone()),
+            ),
         ] {
             let (menu, _) = stays(opened(row, Some('b')));
             assert_eq!(closed(menu.key(&char(key))), Done::Brief(briefed), "{key}");
         }
     }
 
-    fn local_header() -> Target {
-        Target::Machine(Machine::Local)
+    fn local_header() -> Context {
+        Context::of_machine(Machine::Local, Origin::Sidebar)
     }
 
-    fn remote_header() -> Target {
-        Target::Machine(Machine::Remote("me@vps".parse().unwrap()))
+    fn remote_header() -> Context {
+        Context::of_machine(Machine::Remote("me@vps".parse().unwrap()), Origin::Sidebar)
     }
 
     #[test]
@@ -4999,7 +5667,7 @@ mod tests {
         let vps = Machine::Remote("me@vps".parse().unwrap());
         let rows = [
             own_view(),
-            Target::View(vps.clone(), own_row()),
+            view_context_of(vps.clone(), own_row()),
             worktree_on(vps),
             project_on(Machine::Local),
             local_header(),
@@ -5015,36 +5683,37 @@ mod tests {
     }
 
     #[test]
-    fn r_renames_the_row_s_terminal_worktree_or_project() {
+    fn domain_rename_renames_terminal_worktree_or_project() {
         let vps = || Machine::Remote("me@vps".parse().unwrap());
         let enter = KeyEvent::from(KeyCode::Enter);
-        let renamed = |target: Target, to: &str| {
-            let (menu, _) = stays(opened(target, Some('r')));
+        let renamed = |context: Context, domain: char, to: &str| {
+            let (menu, _) = stays(opened(context, Some(domain)));
+            let (menu, _) = stays(menu.key(&char('r')));
             let menu = to.chars().fold(menu, |menu, c| stays(menu.key(&char(c))).0);
             menu.key(&enter)
         };
         let logs = || projects::Name::parse("logs").unwrap();
         let to = || Some(logs());
-        let done = closed(renamed(own_view(), "logs"));
+        let done = closed(renamed(own_view(), 't', "logs"));
         assert_eq!(
             done,
             Done::Rename(Machine::Local, Rename::Terminal(terminal(), to()))
         );
-        let done = closed(renamed(Target::View(vps(), own_row()), ""));
+        let done = closed(renamed(view_context_of(vps(), own_row()), 't', ""));
         assert_eq!(
             done,
             Done::Rename(vps(), Rename::Terminal(terminal(), None))
         );
-        let done = closed(renamed(worktree_on(vps()), "logs"));
+        let done = closed(renamed(worktree_on(vps()), 'w', "logs"));
         assert_eq!(
             done,
             Done::Rename(vps(), Rename::Worktree(worktree(), to()))
         );
-        let done = closed(renamed(session_row(), "logs"));
+        let done = closed(renamed(session_row(), 'p', "logs"));
         let logs = projects::ProjectName::parse("logs").unwrap();
         let project = Rename::Project(project().id(), logs);
         assert_eq!(done, Done::Rename(Machine::Local, project));
-        let (menu, _) = stays(renamed(session_row(), " "));
+        let (menu, _) = stays(renamed(session_row(), 'p', " "));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[..3],
             [
@@ -5054,7 +5723,7 @@ mod tests {
             ]
         );
         let long = "x".repeat(projects::NAME_CHARS_MAX + 1);
-        let (menu, _) = stays(renamed(worktree_on(Machine::Local), &long));
+        let (menu, _) = stays(renamed(worktree_on(Machine::Local), 'w', &long));
         let InteractiveStage::Typing {
             chain:
                 Chain {
@@ -5069,7 +5738,7 @@ mod tests {
         };
         assert_eq!(*typed, long);
         assert!(wrong.contains("longer than 64 characters"), "{wrong}");
-        let (menu, _) = stays(renamed(session_row(), "api/v2"));
+        let (menu, _) = stays(renamed(session_row(), 'p', "api/v2"));
         let InteractiveStage::Typing {
             chain: Chain {
                 wrong: Some(wrong), ..
@@ -5081,29 +5750,27 @@ mod tests {
         };
         assert!(wrong.contains("names no project"), "{wrong}");
         let api = Some(projects::Name::parse("api/v2").unwrap());
-        let done = closed(renamed(worktree_on(Machine::Local), "api/v2"));
+        let done = closed(renamed(worktree_on(Machine::Local), 'w', "api/v2"));
         assert_eq!(
             done,
             Done::Rename(Machine::Local, Rename::Worktree(worktree(), api))
         );
-        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('r')));
+        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
+        let (menu, _) = stays(menu.key(&char('r')));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
             [" _", " its new name; with none, it"]
         );
-        for target in [view_row(), local_header(), remote_header()] {
-            assert!(
-                Menu::open(id(), target.clone(), Some('r'), PICKED).is_none(),
-                "{target:?}"
-            );
-        }
+        assert!(!view_row().fits(Action::RenameTerminal));
+        assert!(!local_header().fits(Action::RenameTerminal));
+        assert!(!remote_header().fits(Action::RenameProject));
     }
 
     #[test]
-    fn n_m_opens_a_box_for_a_machine_s_destination() {
-        for target in [view_row(), session_row(), local_header(), remote_header()] {
-            let (menu, wants) = stays(opened(target, Some('n')));
-            let (menu, _) = stays(menu.key(&char('m')));
+    fn m_a_opens_a_box_for_a_machine_s_destination() {
+        for context in [view_row(), session_row(), local_header(), remote_header()] {
+            let (menu, wants) = stays(opened(context, Some('m')));
+            let (menu, _) = stays(menu.key(&char('a')));
             assert_eq!(wants, Wants::Nothing);
             let menu = "me x"
                 .chars()
@@ -5129,45 +5796,23 @@ mod tests {
             let added = closed(menu.key(&KeyEvent::from(KeyCode::Enter)));
             assert_eq!(added, Done::Ssh("me@v".parse().unwrap()));
         }
-        let (menu, _) = stays(opened(view_row(), Some('n')));
-        let (menu, _) = stays(menu.key(&char('m')));
+        let (menu, _) = stays(opened(view_row(), Some('m')));
+        let (menu, _) = stays(menu.key(&char('a')));
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         assert_eq!(
             title(match &menu.stage {
                 InteractiveStage::Choosing(keys) => keys,
                 _ => panic!("back to the keys"),
             }),
-            "New"
+            "Machine"
         );
     }
 
     #[test]
     fn another_machine_s_row_lists_what_works_there_and_does_it_there() {
         let vps = || Machine::Remote("me@vps".parse().unwrap());
-        let root = |target: Target| {
-            let (menu, _) = stays(opened(target, None));
-            text(&menu.lines(40, 14, SpinnerFrame::REST).0)[1..].to_vec()
-        };
-        let view = Target::View(vps(), own_row());
-        assert_eq!(
-            root(view.clone()),
-            [
-                " /  Search skills",
-                " a  Ask",
-                " i  File issue",
-                " c  Skills ▸",
-                " n  New ▸",
-                " s  Show as panes",
-                " r  Rename the view…",
-                " d  Close ▸",
-                " g  Git ▸",
-                " f  Flow ▸",
-                " b  Brief ▸",
-                " q  Quit lune",
-                " <ESC> - Close",
-            ]
-        );
-        let done = closed(stays(opened(view.clone(), Some('c'))).0.key(&char('t')));
+        let view = view_context_of(vps(), own_row());
+        let done = closed(stays(opened(view.clone(), Some('r'))).0.key(&char('t')));
         let opens = agent(
             ["claude", "/thermo-nuclear-review"]
                 .map(str::to_owned)
@@ -5183,27 +5828,7 @@ mod tests {
                 opens
             }
         );
-        let (menu, _) = stays(opened(view.clone(), Some('n')));
-        assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..7],
-            [
-                " v  new view",
-                " h  new welcome view",
-                " b  new browser view…",
-                " r  new review view",
-                " w  new worktree…",
-                " m  new machine…",
-            ]
-        );
-        let (menu, _) = stays(opened(view.clone(), Some('d')));
-        assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..4],
-            [
-                " d  close the view",
-                " m  delete merged worktrees",
-                " <BS> - Back, <ESC> - Close",
-            ]
-        );
+        let (menu, _) = stays(opened(view.clone(), Some('t')));
         let (_, wants) = stays(menu.key(&char('d')));
         let (session, scope) = (
             project().listed().clone(),
@@ -5211,7 +5836,7 @@ mod tests {
         );
         assert_eq!(wants, Wants::Plan { session, scope });
 
-        let (menu, _) = stays(opened(worktree_on(vps()), Some('d')));
+        let (menu, _) = stays(opened(worktree_on(vps()), Some('w')));
         let (menu, wants) = stays(menu.key(&char('d')));
         let (session, scope) = (project().listed().clone(), Scope::Worktree(worktree()));
         assert_eq!(wants, Wants::Plan { session, scope });
@@ -5224,14 +5849,17 @@ mod tests {
             (project_on(vps()), Briefed::Session(vps(), name())),
         ] {
             for (key, briefed) in [
-                ('z', Briefed::Every),
-                ('s', Briefed::Session(vps(), name())),
+                ('e', Briefed::Every),
+                ('t', Briefed::Session(vps(), name())),
                 ('h', highlighted),
             ] {
                 let (menu, _) = stays(opened(row.clone(), Some('b')));
                 assert_eq!(closed(menu.key(&char(key))), Done::Brief(briefed), "{key}");
             }
-            assert_eq!(closed(opened(row.clone(), Some('a'))), Done::Ask(row));
+            assert_eq!(
+                closed(opened(row.clone(), Some('a'))),
+                Done::Ask(Box::new(row))
+            );
         }
     }
 
@@ -5262,43 +5890,32 @@ mod tests {
 
     #[test]
     fn the_merged_worktrees_key_is_on_a_row_in_a_repository_alone() {
-        let (menu, _) = stays(opened(view_row(), Some('d')));
-        assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0),
-            [
-                "─ Close ─────────── lune/main ─",
-                " d  close the view",
-                " m  delete merged worktrees",
-                " <BS> - Back, <ESC> - Close",
-            ]
-        );
+        let (menu, _) = stays(opened(view_row(), Some('w')));
         let (menu, wants) = waits(menu.key(&char('m')));
         assert_eq!(wants, Wants::Prunes { dir: main_dir() });
         assert!(menu.sweeping() && menu.turning());
 
-        let outside = Target::View(
+        let outside = view_context_of(
             Machine::Local,
             row_in(Folder {
                 repository: None,
                 ..folder()
             }),
         );
-        let unplaced = Target::View(
+        let unplaced = view_context_of(
             Machine::Local,
             ViewRow {
                 cwd: Cwd::Unsaid,
                 ..row()
             },
         );
-        for target in [
+        for context in [
             outside,
             unplaced,
             project_on(Machine::Local),
             remote_header(),
         ] {
-            let (menu, _) = stays(opened(target.clone(), Some('d')));
-            let (_, wants) = stays(menu.key(&char('m')));
-            assert_eq!(wants, Wants::Nothing, "{target:?}");
+            assert!(!context.fits(Action::DeleteMerged), "{context:?}");
         }
     }
 
@@ -5315,14 +5932,14 @@ mod tests {
             number: 310,
             why: "it has a view".to_owned(),
         });
-        let (menu, _) = stays(opened(view_row(), Some('d')));
+        let (menu, _) = stays(opened(view_row(), Some('w')));
         let (menu, _) = waits(menu.key(&char('m')));
         let (menu, wants) = stays(menu.swept(Ok(plan)));
         assert_eq!(wants, Wants::Nothing);
         assert_eq!(
             text(&menu.lines(33, 20, SpinnerFrame::REST).0),
             [
-                "─ Close ────────────────── lune ─",
+                "─ Worktree ─────────────── lune ─",
                 " Delete 3 merged worktrees?",
                 "",
                 " issue-282  #297  4.5 GB",
@@ -5335,7 +5952,7 @@ mod tests {
         assert_eq!(
             text(&menu.lines(33, 7, SpinnerFrame::REST).0),
             [
-                "─ Close ────────────────── lune ─",
+                "─ Worktree ─────────────── lune ─",
                 " Delete 3 merged worktrees?",
                 "",
                 " issue-282  #297  4.5 GB",
@@ -5344,7 +5961,7 @@ mod tests {
                 " <y> Yes  <BS> Back  <ESC> Close",
             ]
         );
-        let (menu, _) = stays(opened(view_row(), Some('d')));
+        let (menu, _) = stays(opened(view_row(), Some('w')));
         let (menu, _) = waits(menu.key(&char('m')));
         let mut plan = merged_plan(&[]);
         for name in ["k1", "k2", "k3"] {
@@ -5358,7 +5975,7 @@ mod tests {
         assert_eq!(
             text(&menu.lines(33, 6, SpinnerFrame::REST).0),
             [
-                "─ Close ────────────────── lune ─",
+                "─ Worktree ─────────────── lune ─",
                 " No merged worktree to delete",
                 "",
                 " Keeps k1: it is locked",
@@ -5371,10 +5988,10 @@ mod tests {
     #[test]
     fn the_list_goes_ahead_on_yes_with_what_it_listed_alone() {
         let (one, two) = (("one", 1, 5), ("two", 2, 5));
-        let (menu, _) = stays(opened(view_row(), Some('d')));
+        let (menu, _) = stays(opened(view_row(), Some('w')));
         let (menu, _) = waits(menu.key(&char('m')));
         for key in ['y', 'm'] {
-            let (asked, _) = stays(opened(view_row(), Some('d')));
+            let (asked, _) = stays(opened(view_row(), Some('w')));
             let (asked, _) = waits(asked.key(&char('m')));
             let (asked, wants) = stays(asked.swept(Ok(merged_plan(&[one, two]))));
             assert_eq!(wants, Wants::Nothing);
@@ -5413,14 +6030,14 @@ mod tests {
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1],
-            " d  close the view"
+            " s  Switch"
         );
         let (menu, _) = waits(menu.key(&char('m')));
         let (menu, _) = stays(menu.swept(Ok(merged_plan(&[one]))));
         let (menu, _) = stays(menu.key(&char('n')));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1],
-            " d  close the view"
+            " s  Switch"
         );
         let (menu, _) = waits(menu.key(&char('m')));
         let (menu, _) = stays(menu.swept(Ok(merged_plan(&[one]))));
@@ -5433,7 +6050,7 @@ mod tests {
     #[test]
     fn the_list_asks_of_the_branches_that_go_on_a_remote_too() {
         let asked = |plan: prunes::Plan| {
-            let (menu, _) = stays(opened(view_row(), Some('d')));
+            let (menu, _) = stays(opened(view_row(), Some('w')));
             let (menu, _) = waits(menu.key(&char('m')));
             let (menu, _) = stays(menu.swept(Ok(plan)));
             text(&menu.lines(33, 20, SpinnerFrame::REST).0)[1..3].to_vec()
@@ -5460,14 +6077,14 @@ mod tests {
 
     #[test]
     fn nothing_to_delete_asks_nothing() {
-        let (menu, _) = stays(opened(view_row(), Some('d')));
+        let (menu, _) = stays(opened(view_row(), Some('w')));
         let (waiting, _) = waits(menu.key(&char('m')));
         assert!(waiting.sweeping());
         let (listed, _) = stays(waiting.swept(Ok(merged_plan(&[]))));
         assert_eq!(
             text(&listed.lines(33, 9, SpinnerFrame::REST).0),
             [
-                "─ Close ────────────────── lune ─",
+                "─ Worktree ─────────────── lune ─",
                 " No merged worktree to delete",
                 "",
                 " <BS> - Back, <ESC> - Close",
@@ -5480,7 +6097,7 @@ mod tests {
             Done::Nothing
         );
 
-        let (menu, _) = stays(opened(view_row(), Some('d')));
+        let (menu, _) = stays(opened(view_row(), Some('w')));
         let (menu, _) = waits(menu.key(&char('m')));
         let wrong = closed(menu.swept(Err("luned does not answer".to_owned())));
         assert_eq!(
@@ -5491,12 +6108,13 @@ mod tests {
 
     #[test]
     fn a_machine_s_header_has_the_menu_forget_it() {
-        let (menu, _) = stays(opened(remote_header(), Some('d')));
+        let (menu, _) = stays(opened(remote_header(), Some('m')));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
-                "─ Close ───────────────────────",
-                " d  forget the machine",
+                "─ Machine ─────────────────────",
+                " a  Add…",
+                " d  Forget",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
@@ -5508,8 +6126,8 @@ mod tests {
         let vps = || Machine::Remote("me@vps".parse().unwrap());
         for (header, machine) in [(local_header(), Machine::Local), (remote_header(), vps())] {
             let (menu, _) = stays(opened(header.clone(), Some('b')));
-            assert_eq!(closed(menu.key(&char('z'))), Done::Brief(Briefed::Every));
-            for key in ['s', 'h'] {
+            assert_eq!(closed(menu.key(&char('e'))), Done::Brief(Briefed::Every));
+            for key in ['t', 'h'] {
                 let (menu, _) = stays(opened(header.clone(), Some('b')));
                 let briefed = Briefed::Machine(machine.clone());
                 assert_eq!(closed(menu.key(&char(key))), Done::Brief(briefed), "{key}");
@@ -5518,116 +6136,64 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_lists_only_the_keys_that_work_on_its_row() {
-        let at = |target: Target, group: Option<char>| {
-            let (menu, _) = stays(opened(target, group));
-            text(&menu.lines(40, 14, SpinnerFrame::REST).0)[1..].to_vec()
+    fn the_menu_lists_only_the_keys_that_work_on_its_context() {
+        let at = |context: Context, group: Option<char>| {
+            let (menu, _) = stays(opened(context, group));
+            text(&menu.lines(40, 18, SpinnerFrame::REST).0)[1..].to_vec()
         };
         assert_eq!(
-            at(session_row(), None),
+            at(project_on(Machine::Local), Some('p')),
             [
-                " a  Ask",
-                " n  New ▸",
-                " r  Rename the project…",
-                " d  Close ▸",
-                " b  Brief ▸",
-                " q  Quit lune",
-                " <ESC> - Close",
-            ]
-        );
-        assert_eq!(
-            at(project_on(Machine::Local), Some('d')),
-            [" d  close the project", " <BS> - Back, <ESC> - Close",]
-        );
-        assert_eq!(
-            at(session_row(), Some('n')),
-            [
-                " w  new worktree…",
-                " m  new machine…",
+                " o  Open",
+                " r  Rename…",
+                " d  Close",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
         assert_eq!(
-            at(worktree_on(Machine::Local), None),
+            at(session_row(), Some('w')),
             [
-                " a  Ask",
-                " i  File issue",
-                " n  New ▸",
-                " r  Rename the worktree…",
-                " d  Close ▸",
-                " g  Git ▸",
-                " f  Flow ▸",
-                " b  Brief ▸",
-                " q  Quit lune",
-                " <ESC> - Close",
-            ]
-        );
-        assert_eq!(
-            at(worktree_on(Machine::Local), Some('d')),
-            [
-                " d  close the worktree",
-                " m  delete merged worktrees",
+                " s  Switch",
+                " n  New…",
+                " o  Open unopened",
+                " l  From link…",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
         assert_eq!(
-            at(own_view(), Some('d')),
+            at(worktree_on(Machine::Local), Some('w')),
             [
-                " d  close the view",
-                " m  delete merged worktrees",
+                " s  Switch",
+                " n  New…",
+                " o  Open unopened",
+                " l  From link…",
+                " r  Rename…",
+                " d  Close",
+                " m  Delete merged",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
         assert_eq!(
-            at(remote_header(), None),
-            [
-                " a  Ask",
-                " n  New ▸",
-                " d  Close ▸",
-                " b  Brief ▸",
-                " q  Quit lune",
-                " <ESC> - Close",
-            ]
+            at(local_header(), Some('m')),
+            [" a  Add…", " <BS> - Back, <ESC> - Close"]
         );
-        assert_eq!(
-            at(local_header(), Some('n')),
-            [" m  new machine…", " <BS> - Back, <ESC> - Close",]
-        );
-        assert!(Menu::open(id(), local_header(), Some('d'), PICKED).is_none());
-
-        let press = |target: &Target, group: Option<char>, key: char| {
-            let (menu, _) = stays(opened(target.clone(), group));
-            let (menu, wants) = stays(menu.key(&char(key)));
-            (
-                text(&menu.lines(31, 9, SpinnerFrame::REST).0)[0].clone(),
-                wants,
-            )
-        };
-        let first = || ("─ lune ────────────────────────".to_owned(), Wants::Nothing);
-        let new = || ("─ New ─────────────────────────".to_owned(), Wants::Nothing);
-        for target in [session_row(), local_header(), remote_header()] {
-            for group in ['/', 'c'] {
-                let menu = Menu::open(id(), target.clone(), Some(group), PICKED);
-                assert!(menu.is_none(), "{group}");
-                assert_eq!(press(&target, None, group), first(), "{group}");
-            }
-            assert_eq!(press(&target, Some('n'), 'v'), new());
-        }
-        assert_eq!(press(&local_header(), Some('n'), 'w'), new());
+        assert!(!local_header().fits(Action::ForgetMachine));
+        assert!(!local_header().fits(Action::NewWorktree));
+        assert!(!session_row().fits(Action::SearchSkills));
     }
 
     #[test]
     fn a_menu_that_cannot_open_beside_its_row_says_why() {
-        let unsaid = Target::View(
+        let unsaid = view_context_of(
             Machine::Local,
             ViewRow {
                 cwd: Cwd::Unsaid,
                 ..row()
             },
         );
-        let (menu, _) = stays(opened(unsaid, None));
+        let (menu, _) = stays(opened(unsaid, Some('c')));
         let done = closed(menu.key(&char('/')));
-        assert!(matches!(done, Done::Wrong(why) if why.contains("where view 4 works")));
+        assert!(matches!(done, Done::Wrong(why) if why.contains("where terminal 4 works")));
     }
 
     fn skills(names: &[&str]) -> Vec<Skill> {
@@ -5641,7 +6207,7 @@ mod tests {
 
     #[test]
     fn slash_searches_the_skills_and_enter_starts_an_agent_on_the_one_picked() {
-        let (menu, _) = stays(opened(view_row(), None));
+        let (menu, _) = stays(opened(view_row(), Some('c')));
         let (mut menu, wants) = stays(menu.key(&char('/')));
         assert_eq!(
             wants,
@@ -5684,7 +6250,8 @@ mod tests {
 
     #[test]
     fn tab_in_the_search_finds_the_skills_of_the_other_harness() {
-        let (mut menu, _) = stays(opened(view_row(), Some('/')));
+        let (menu, _) = stays(opened(view_row(), Some('c')));
+        let (mut menu, _) = stays(menu.key(&char('/')));
         menu.found(CLAUDE, Ok(skills(&["code-review", "tigerstyle"])));
         let (menu, _) = stays(menu.key(&char('t')));
         let (mut menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
@@ -5723,7 +6290,8 @@ mod tests {
 
     #[test]
     fn a_click_on_a_skill_starts_an_agent_on_it_as_enter_does() {
-        let (mut menu, _) = stays(opened(view_row(), Some('/')));
+        let (menu, _) = stays(opened(view_row(), Some('c')));
+        let (mut menu, _) = stays(menu.key(&char('/')));
         menu.found(CLAUDE, Ok(skills(&["code-review", "tigerstyle"])));
         let skill = |name: &str| Name::new(name.to_owned()).expect("a name");
         let (_, spots, _) = menu.lines(31, 6, SpinnerFrame::REST);
@@ -5807,7 +6375,7 @@ mod tests {
 
     #[test]
     fn a_close_with_no_agent_at_work_to_end_goes_ahead_at_once() {
-        let (menu, _) = stays(opened(view_row(), Some('d')));
+        let (menu, _) = stays(opened(view_row(), Some('t')));
         let (menu, wants) = stays(menu.key(&char('d')));
         let scope = Scope::View(ViewKey::terminal(4));
         assert_eq!(
@@ -5822,7 +6390,7 @@ mod tests {
             done,
             Done::Act(Machine::Local, Act::View(ViewKey::terminal(4)))
         );
-        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('d')));
+        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
         let (_, wants) = stays(menu.key(&char('d')));
         let (session, scope) = (project().listed().clone(), Scope::Worktree(worktree()));
         assert_eq!(wants, Wants::Plan { session, scope });
@@ -5831,14 +6399,14 @@ mod tests {
     #[test]
     fn a_close_that_would_end_an_agent_at_work_asks_first() {
         let busy = || vec![(4, Doing::Busy)];
-        let (menu, _) = stays(opened(view_row(), Some('d')));
+        let (menu, _) = stays(opened(view_row(), Some('t')));
         let (menu, _) = stays(menu.key(&char('d')));
         let (menu, wants) = stays(menu.planned(Ok(plan(busy()))));
         assert_eq!(wants, Wants::Nothing);
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
-                "─ Close ─────────── lune/main ─",
+                "─ Terminal ──────── lune/main ─",
                 " Close the view? 1 agent, 1",
                 " busy",
                 " <y> Yes <BS> Back <ESC> Close",
@@ -5889,7 +6457,7 @@ mod tests {
 
     #[test]
     fn a_close_of_a_worktree_whose_terminals_hold_unread_files_asks_first() {
-        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('d')));
+        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
         let (menu, _) = stays(menu.key(&char('d')));
         let (menu, wants) = stays(menu.planned(Ok(worktree_plan(vec![(5, Doing::Unknown)]))));
         assert_eq!(wants, Wants::Nothing);
@@ -5906,14 +6474,14 @@ mod tests {
         assert_eq!(wants, Wants::Plan { session, scope });
         let done = closed(menu.planned(Ok(worktree_plan(vec![(5, Doing::Unknown)]))));
         assert_eq!(done, Done::Act(Machine::Local, worktree_act()));
-        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('d')));
+        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
         let (menu, _) = stays(menu.key(&char('d')));
         let done = closed(menu.planned(Ok(worktree_plan(vec![(9, Doing::Busy)]))));
         assert_eq!(done, Done::Act(Machine::Local, worktree_act()));
     }
 
     #[test]
-    fn d_d_on_a_project_closes_it_with_its_worktrees_always_asking_first() {
+    fn p_d_on_a_project_closes_it_with_its_worktrees_always_asking_first() {
         let vps = || Machine::Remote("me@vps".parse().unwrap());
         let act = Act::Project {
             session: project().listed().name().session().clone(),
@@ -5924,7 +6492,7 @@ mod tests {
         };
         let planned = |agents: Vec<(u32, Doing)>| planned(act.clone(), agents);
         for on in [Machine::Local, vps()] {
-            let (menu, _) = stays(opened(project_on(on.clone()), Some('d')));
+            let (menu, _) = stays(opened(project_on(on.clone()), Some('p')));
             let (menu, wants) = stays(menu.key(&char('d')));
             let (session, scope) = (project().listed().clone(), Scope::Project);
             assert_eq!(wants, Wants::Plan { session, scope });
@@ -5936,7 +6504,7 @@ mod tests {
             let (menu, _) = stays(menu.key(&char('d')));
             let done = closed(menu.planned(Ok(planned(vec![(4, Doing::Busy)]))));
             assert_eq!(done, Done::Act(on.clone(), act.clone()));
-            let (menu, _) = stays(opened(project_on(on.clone()), Some('d')));
+            let (menu, _) = stays(opened(project_on(on.clone()), Some('p')));
             let (menu, _) = stays(menu.key(&char('d')));
             let (menu, _) = stays(menu.planned(Ok(planned(Vec::new()))));
             let asks = text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3].to_vec();
@@ -5993,21 +6561,25 @@ mod tests {
         let menu = InteractiveMenu::new(id(), view_row(), PICKED);
         let boxed = |inner: &str| format!("{}│{inner:<24}│", "z".repeat(24));
         assert_eq!(
-            floated(drawing(&menu), 50, 15),
+            floated(drawing(&menu), 50, 19),
             [
                 "z".repeat(50),
                 format!("{}┌─ lune ───── lune/main ─┐", "z".repeat(24)),
-                boxed(" /  Search skills"),
+                boxed(" t  Terminal ▸"),
+                boxed(" w  Worktree ▸"),
+                boxed(" p  Project ▸"),
+                boxed(" s  Ship ▸"),
+                boxed(" r  Review ▸"),
                 boxed(" a  Ask"),
-                boxed(" i  File issue"),
-                boxed(" c  Skills ▸"),
-                boxed(" n  New ▸"),
-                boxed(" s  Show as panes"),
-                boxed(" d  Close ▸"),
-                boxed(" g  Git ▸"),
-                boxed(" f  Flow ▸"),
+                boxed(" i  Issue ▸"),
+                boxed(" c  Agent ▸"),
+                boxed(" o  Browser"),
                 boxed(" b  Brief ▸"),
-                boxed(" q  Quit lune"),
+                boxed(" m  Machine ▸"),
+                boxed(" g  Git ▸"),
+                boxed(" v  Voice ▸"),
+                boxed(" l  Layout ▸"),
+                boxed(" q  Quit"),
                 boxed(" <ESC> - Close"),
                 format!("{}└{}┘", "z".repeat(24), "─".repeat(24)),
             ]
@@ -6015,27 +6587,27 @@ mod tests {
 
         let (menu, _) = stays(menu.key(&char('c')));
         let right = "z".repeat(7);
-        let rule = format!("─ Skills {} lune/main ─", "─".repeat(20));
+        let rule = format!("─ Agent {} lune/main ─", "─".repeat(21));
         assert_eq!(
             floated(drawing(&menu), 50, 11)[1..],
             [
                 format!("{right}┌{rule}┐"),
-                format!("{right}│{:<41}│", " t  /thermo-nuclear-review"),
+                format!("{right}│{:<41}│", " s  Switch"),
+                format!("{right}│{:<41}│", " /  Search skills…"),
                 format!(
                     "{right}│{:<41}│",
                     " m  /make-illegal-states-unrepresentable"
                 ),
-                format!("{right}│{:<41}│", " s  /tigerstyle"),
-                format!("{right}│{:<41}│", " f  fix the last command"),
-                format!("{right}│{:<41}│", " e  explain the last command"),
-                format!("{right}│{:<41}│", " c  fix the failing checks"),
+                format!("{right}│{:<41}│", " t  /tigerstyle"),
+                format!("{right}│{:<41}│", " f  Fix last command"),
+                format!("{right}│{:<41}│", " e  Explain last command"),
                 format!("{right}│{:<41}│", " \u{ec82} claude  <TAB> another agent"),
                 format!("{right}│{:<41}│", " <BS> - Back, <ESC> - Close"),
                 format!("{right}└{}┘", "─".repeat(41)),
             ]
         );
         let narrow = floated(drawing(&menu), 30, 11);
-        assert_eq!(narrow[2], format!("│{:<28}│", " t  /thermo-nuclear-review"));
+        assert_eq!(narrow[2], format!("│{:<28}│", " s  Switch"));
     }
 
     fn drawn_at(buffer: &Buffer, text: &str) -> Option<Position> {
@@ -6050,8 +6622,8 @@ mod tests {
     }
 
     fn clicked(menu: &InteractiveMenu, text: &str) -> Option<Choice> {
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 10));
-        let (drawn, _) = menu.draw(&mut buffer, Rect::new(10, 0, 50, 10), UNIX_EPOCH);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 60, 20));
+        let (drawn, _) = menu.draw(&mut buffer, Rect::new(10, 0, 50, 20), UNIX_EPOCH);
         let at = drawn_at(&buffer, text).expect("drawn");
         assert!(
             drawn.boxed().is_some_and(|area| area.contains(at)),
@@ -6070,23 +6642,20 @@ mod tests {
     #[test]
     fn a_click_on_an_entry_or_a_key_of_the_menu_presses_its_key() {
         let menu = InteractiveMenu::new(id(), view_row(), PICKED);
+        assert_eq!(clicked(&menu, "Agent ▸"), Some(pressed(KeyCode::Char('c'))));
         assert_eq!(
-            clicked(&menu, "Skills ▸"),
-            Some(pressed(KeyCode::Char('c')))
-        );
-        assert_eq!(
-            clicked(&menu, " /  Search"),
-            Some(pressed(KeyCode::Char('/')))
+            clicked(&menu, " t  Terminal"),
+            Some(pressed(KeyCode::Char('t')))
         );
         assert_eq!(clicked(&menu, "<ESC>"), Some(pressed(KeyCode::Esc)));
         assert_eq!(clicked(&menu, "- Close"), Some(pressed(KeyCode::Esc)));
-        assert_eq!(clicked(&menu, "Close ▸"), Some(pressed(KeyCode::Char('d'))));
+        assert_eq!(clicked(&menu, "Ask"), Some(pressed(KeyCode::Char('a'))));
         assert_eq!(clicked(&menu, "─ lune"), None);
 
         let (menu, _) = stays(menu.key(&char('c')));
         assert_eq!(
             clicked(&menu, "/tigerstyle"),
-            Some(pressed(KeyCode::Char('s')))
+            Some(pressed(KeyCode::Char('t')))
         );
         assert_eq!(
             clicked(&menu, "<BS> - Back"),
@@ -6096,13 +6665,10 @@ mod tests {
 
     #[test]
     fn a_click_on_a_close_asks_first_as_its_key_does() {
-        let (menu, _) = stays(opened(view_row(), Some('d')));
-        assert_eq!(
-            clicked(&menu, "close the view"),
-            Some(pressed(KeyCode::Char('d')))
-        );
+        let (menu, _) = stays(opened(view_row(), Some('t')));
+        assert_eq!(clicked(&menu, "Close"), Some(pressed(KeyCode::Char('d'))));
         let (menu, _) = stays(menu.key(&char('d')));
-        assert_eq!(clicked(&menu, "close the view"), None);
+        assert_eq!(clicked(&menu, "Close"), None);
         let busy = vec![(4, Doing::Busy)];
         let (menu, _) = stays(menu.planned(Ok(plan(busy))));
         assert_eq!(clicked(&menu, "<y>"), Some(pressed(KeyCode::Char('y'))));
@@ -6136,14 +6702,18 @@ mod tests {
         Work::Link(pull_request())
     }
 
-    fn pulling_on(row: Target, key: char) -> WaitingMenu {
+    fn pull_target() -> PullTarget {
+        PullTarget::Work(link())
+    }
+
+    fn pulling_on(row: Context, key: char) -> WaitingMenu {
         let (menu, wants) = waits(InteractiveMenu::pull(id(), row, link(), CLAUDE).key(&char(key)));
         let wanted = if key == 'r' {
             Wanted::AtHead
         } else {
             Wanted::AsItIs
         };
-        assert_eq!(wants, Wants::Pull(link(), wanted));
+        assert_eq!(wants, Wants::Pull(pull_target(), wanted));
         assert!(menu.pulling());
         menu
     }
@@ -6175,8 +6745,8 @@ mod tests {
             [
                 "─ #2736 ──────── cashubtc/cdk ─",
                 " r  /thermo-nuclear-review",
-                " f  ship",
-                " w  worktree",
+                " s  Ship",
+                " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
                 " <ESC> - Close",
             ]
@@ -6185,13 +6755,13 @@ mod tests {
         assert_eq!(wants, Wants::Nothing);
         let syncing = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
         let (syncing, wants) = waits(syncing.key(&char('r')));
-        assert_eq!(wants, Wants::Pull(link(), Wanted::AtHead));
+        assert_eq!(wants, Wants::Pull(pull_target(), Wanted::AtHead));
         assert_eq!(
             text(&syncing.lines(31, 9, SpinnerFrame::REST).0)[1],
             " ⠋ Syncing #2736…"
         );
         let (menu, wants) = waits(menu.key(&char('w')));
-        assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(pull_target(), Wanted::AsItIs));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
@@ -6234,8 +6804,8 @@ mod tests {
             let (cwd, name) = (directory(&folder), "#2736".to_owned());
             assert_eq!(wants, Wants::Make { cwd, name, agent });
             assert_eq!(
-                menu.target(),
-                &Target::Machine(Machine::Local),
+                menu.context(),
+                &Context::of_machine(Machine::Local, Origin::Sidebar),
                 "no view is in it"
             );
             assert!(menu.opens_pulled());
@@ -6312,9 +6882,9 @@ mod tests {
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
                 "─ #2736 ──────── cashubtc/cdk ─",
-                " t  tackle",
-                " f  ship",
-                " w  worktree",
+                " t  Tackle",
+                " s  Ship",
+                " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
                 " <ESC> - Close",
             ]
@@ -6322,7 +6892,7 @@ mod tests {
         let (menu, wants) = stays(menu.key(&char('r')));
         assert_eq!(wants, Wants::Nothing);
         let (menu, wants) = waits(menu.key(&char('t')));
-        assert_eq!(wants, Wants::Pull(issue, Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(PullTarget::Work(issue), Wanted::AsItIs));
         let folder = "/w/cdk/issue-2736".to_owned();
         let ready = Ready {
             at: At::Unopened,
@@ -6359,9 +6929,9 @@ mod tests {
         assert_eq!(wants, Wants::Nothing);
         let refused = [
             "─ #2736 ──────── cashubtc/cdk ─",
-            " t  tackle",
-            " f  ship",
-            " w  worktree",
+            " t  Tackle",
+            " s  Ship",
+            " w  Worktree",
             " \u{ec82} claude  <TAB> another agent",
             " /w/cdk/issue-2736 is on",
             " dev-docs, not issue-2736, so",
@@ -6381,7 +6951,7 @@ mod tests {
         assert_eq!(text(&menu.lines(31, 10, SpinnerFrame::REST).0), refused);
 
         let (menu, wants) = waits(menu.key(&char('w')));
-        assert_eq!(wants, Wants::Pull(issue, Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(PullTarget::Work(issue), Wanted::AsItIs));
         assert!(menu.pulling());
     }
 
@@ -6401,8 +6971,8 @@ mod tests {
             [
                 "─ #2736 ──────── cashubtc/cdk ─",
                 " r  /thermo-nuclear-review",
-                " f  ship",
-                " w  worktree",
+                " s  Ship",
+                " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
                 " /w/cdk/feat is on stacked,",
                 " not the pull request's head",
@@ -6413,7 +6983,7 @@ mod tests {
         );
 
         let (menu, wants) = waits(menu.key(&char('w')));
-        assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(pull_target(), Wanted::AsItIs));
         let found = Ok(here(ready));
         let note = "#2736's worktree is on stacked, not the pull request's head branch";
         assert_eq!(menu.off_branch(&found).as_deref(), Some(note));
@@ -6430,7 +7000,7 @@ mod tests {
     }
 
     #[test]
-    fn f_ships_on_the_agent_picked_and_one_that_runs_no_flow_is_refused_before_a_worktree_is_made()
+    fn s_ships_on_the_agent_picked_and_one_that_runs_no_ship_is_refused_before_a_worktree_is_made()
     {
         let ready = |at| Ready {
             at,
@@ -6440,8 +7010,8 @@ mod tests {
             work: Readied::Link(pull_request()),
         };
         let shipping = |agent| InteractiveMenu::pull(id(), view_row(), link(), agent);
-        let (menu, wants) = waits(shipping(Harness::Pi).key(&char('f')));
-        assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
+        let (menu, wants) = waits(shipping(Harness::Pi).key(&char('s')));
+        assert_eq!(wants, Wants::Pull(pull_target(), Wanted::AsItIs));
         let (_, wants) = waits(menu.pulled(Ok(here(ready(At::Unopened)))));
         assert_eq!(
             wants,
@@ -6452,7 +7022,7 @@ mod tests {
                 prompt: None,
             }
         );
-        let (menu, _) = waits(shipping(Harness::Pi).key(&char('f')));
+        let (menu, _) = waits(shipping(Harness::Pi).key(&char('s')));
         let there = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
         let done = closed(menu.pulled(Ok(here(ready(there)))));
         let Done::StartFlow { harness, go, .. } = done else {
@@ -6463,13 +7033,13 @@ mod tests {
 
         let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
         assert_eq!(
-            closed(shipping(Harness::Codex).key(&char('f'))),
+            closed(shipping(Harness::Codex).key(&char('s'))),
             Done::Wrong(format!("menu: {}: {unrun}", link())),
-            "nothing is pulled for a flow that cannot start"
+            "nothing is pulled for a ship that cannot start"
         );
         for other in ['r', 'w'] {
             let (menu, _) = waits(shipping(Harness::Codex).key(&char(other)));
-            assert!(menu.pulling(), "{other} asks no flow of Codex");
+            assert!(menu.pulling(), "{other} asks no ship of Codex");
         }
     }
 
@@ -6484,9 +7054,9 @@ mod tests {
             text(&menu.lines(38, 9, SpinnerFrame::REST).0),
             [
                 "─ sync-rework ─ plans/sync-rework.md ─",
-                " t  tackle",
-                " f  ship",
-                " w  worktree",
+                " t  Tackle",
+                " s  Ship",
+                " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
                 " <ESC> - Close",
             ]
@@ -6494,7 +7064,7 @@ mod tests {
         let (menu, wants) = stays(menu.key(&char('r')));
         assert_eq!(wants, Wants::Nothing);
         let (menu, wants) = waits(menu.key(&char('t')));
-        assert_eq!(wants, Wants::Pull(file(), Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(PullTarget::Work(file()), Wanted::AsItIs));
         assert_eq!(
             text(&menu.lines(38, 9, SpinnerFrame::REST).0)[1],
             " ⠋ Making a worktree of sync-rework…"
@@ -6570,19 +7140,19 @@ mod tests {
             };
             Ok(Found { on: vps(), ready })
         };
-        let row = || Target::View(vps(), row());
+        let row = || view_context_of(vps(), row());
         let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
         let there = ready(At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9)));
         assert_eq!(
             closed(pulling_on(row(), 'w').pulled(there)),
             Done::Go(vps(), place)
         );
-        for asked in [row(), Target::Machine(vps())] {
+        for asked in [row(), Context::of_machine(vps(), Origin::Sidebar)] {
             let (menu, wants) = waits(pulling_on(asked, 'w').pulled(ready(At::Unopened)));
             assert!(matches!(wants, Wants::Make { .. }), "{wants:?}");
             assert_eq!(
-                menu.target(),
-                &Target::Machine(vps()),
+                menu.context(),
+                &Context::of_machine(vps(), Origin::Sidebar),
                 "the machine that found it"
             );
         }
@@ -6603,7 +7173,7 @@ mod tests {
             };
             Ok(Found { on: vps(), ready })
         };
-        let rows = [session_row(), view_row(), Target::Machine(Machine::Local)];
+        let rows = [session_row(), view_row(), local_header()];
         for row in rows {
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
             let done = closed(pulling_on(row.clone(), 'r').pulled(found(at)));
@@ -6619,21 +7189,23 @@ mod tests {
 
             let (menu, wants) = waits(pulling_on(row, 'r').pulled(found(At::Unopened)));
             assert!(matches!(wants, Wants::Make { .. }), "{wants:?}");
-            assert_eq!(menu.target(), &Target::Machine(vps()));
+            assert_eq!(menu.context(), &Context::of_machine(vps(), Origin::Sidebar));
         }
     }
 
     #[test]
-    fn flow_menu_offers_start_when_idle_and_contextual_controls_when_active() {
-        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('f')));
+    fn ship_menu_offers_start_when_idle_and_contextual_controls_when_active() {
+        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('s')));
         assert_eq!(
-            text(&menu.lines(40, 10, SpinnerFrame::REST).0),
+            text(&menu.lines(40, 12, SpinnerFrame::REST).0),
             [
-                "─ Flow ───────────────────── lune/main ─",
-                " a  start PR flow (auto)",
-                " i  start PR flow (interactive)",
-                " p  start prompt flow (auto)…",
-                " w  start prompt flow (interactive)…",
+                "─ Ship ───────────────────── lune/main ─",
+                " l  From link…",
+                " a  PR (auto)",
+                " i  PR (interactive)",
+                " p  Prompt (auto)…",
+                " w  Prompt (interactive)…",
+                " \u{ec82} claude  <TAB> another agent",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
@@ -6649,13 +7221,12 @@ mod tests {
             }
         );
         let on_codex = Picked::ByYou(Harness::Codex);
-        let codex = Menu::open(id(), worktree_on(Machine::Local), Some('f'), on_codex);
-        let (menu, _) = stays(codex.expect("the flow key"));
+        let (menu, _) = stays(open_menu(worktree_on(Machine::Local), Some('s'), on_codex));
         let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
         assert_eq!(
             closed(menu.key(&char('a'))),
-            Done::Wrong(format!("flow: {unrun}")),
-            "a flow is asked of no agent that runs none"
+            Done::Wrong(format!("ship: {unrun}")),
+            "a ship is asked of no agent that runs none"
         );
 
         let paused_flow = FlowRow {
@@ -6676,19 +7247,27 @@ mod tests {
                 FlowControl::Abort,
             ],
         };
-        let Target::Worktree(_, mut wt_row) = worktree_on(Machine::Local) else {
-            panic!("expected worktree target");
-        };
+        let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));
-        let paused_target = Target::Worktree(Machine::Local, wt_row);
-        let (menu, _) = stays(opened(paused_target, Some('f')));
+        let paused_target = Context::of_worktree(
+            Machine::Local,
+            ProjectTarget {
+                project: project(),
+                dir: directory("/w/lune"),
+            },
+            wt_row,
+            Origin::Sidebar,
+        );
+        let (menu, _) = stays(opened(paused_target, Some('s')));
         assert_eq!(
             text(&menu.lines(40, 10, SpinnerFrame::REST).0),
             [
-                "─ Flow ───────────────────── lune/main ─",
-                " r  resume flow",
-                " o  take over",
-                " x  abort flow",
+                "─ Ship ───────────────────── lune/main ─",
+                " l  From link…",
+                " o  Take over",
+                " r  Resume",
+                " x  Abort",
+                " \u{ec82} claude  <TAB> another agent",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
@@ -6700,6 +7279,152 @@ mod tests {
                 control: FlowControl::TakeOver,
             }
         );
+    }
+
+    #[test]
+    fn from_link_prompts_validate_inline_and_cycle_harness_with_tab() {
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let tab = KeyEvent::from(KeyCode::Tab);
+        let type_in = |mut menu: InteractiveMenu, input: &str| {
+            for c in input.chars() {
+                menu = stays(menu.key(&char(c))).0;
+            }
+            menu
+        };
+
+        let (menu, _) = stays(opened(view_row(), Some('r')));
+        let (menu, _) = stays(menu.key(&char('l')));
+        let menu = type_in(menu, "https://github.com/cashubtc/cdk/issues/42");
+        let (menu, _) = stays(menu.key(&enter));
+        assert!(
+            matches!(
+                &menu.stage,
+                InteractiveStage::Typing {
+                    chain: Chain { wrong: Some(why), .. },
+                    ..
+                } if why.contains("pull request link")
+            ),
+            "Review => From link rejects an issue link inline"
+        );
+
+        let (menu, _) = stays(opened(view_row(), Some('r')));
+        let (menu, _) = stays(menu.key(&char('l')));
+        let (menu, wants) = stays(menu.key(&tab));
+        assert_eq!(wants, Wants::Keep(Harness::Pi));
+        let menu = type_in(menu, "https://github.com/cashubtc/cdk/pull/2736");
+        assert_eq!(
+            closed(menu.key(&enter)),
+            Done::Pull {
+                on: Machine::Local,
+                target: PullTarget::Work(link()),
+                pull: Pull::Agent,
+                harness: Harness::Pi,
+            }
+        );
+
+        let (menu, _) = stays(opened(view_row(), Some('i')));
+        let (menu, _) = stays(menu.key(&char('l')));
+        let menu = type_in(menu, "https://github.com/cashubtc/cdk/pull/2736");
+        let (menu, _) = stays(menu.key(&enter));
+        assert!(
+            matches!(
+                &menu.stage,
+                InteractiveStage::Typing {
+                    chain: Chain { wrong: Some(why), .. },
+                    ..
+                } if why.contains("issue link")
+            ),
+            "Issue => Tackle link rejects a PR link inline"
+        );
+
+        let (menu, _) = stays(opened(view_row(), Some('i')));
+        let (menu, _) = stays(menu.key(&char('l')));
+        let menu = type_in(menu, "#892");
+        assert_eq!(
+            closed(menu.key(&enter)),
+            Done::Pull {
+                on: Machine::Local,
+                target: PullTarget::Issue {
+                    dir: main_dir(),
+                    number: NonZeroU32::new(892).unwrap(),
+                },
+                pull: Pull::Agent,
+                harness: CLAUDE,
+            }
+        );
+
+        let (menu, _) = stays(opened(local_header(), Some('w')));
+        let (menu, _) = stays(menu.key(&char('l')));
+        let menu = type_in(menu, "#892");
+        let (menu, _) = stays(menu.key(&enter));
+        assert!(
+            matches!(
+                &menu.stage,
+                InteractiveStage::Typing {
+                    chain: Chain { wrong: Some(why), .. },
+                    ..
+                } if why.contains("no repository in context")
+            ),
+            "#issue without repository context asks for a full link inline"
+        );
+
+        let (menu, _) = stays(opened(view_row(), Some('s')));
+        let (menu, _) = stays(menu.key(&char('l')));
+        let menu = type_in(menu, "https://github.com/cashubtc/cdk/pull/2736");
+        assert_eq!(
+            closed(menu.key(&enter)),
+            Done::Pull {
+                on: Machine::Local,
+                target: PullTarget::Work(link()),
+                pull: Pull::Ship,
+                harness: CLAUDE,
+            }
+        );
+    }
+
+    #[test]
+    fn browser_is_direct_leaf_on_terminal_and_group_on_browser_view() {
+        let (menu, _) = stays(opened(view_row(), Some('o')));
+        assert!(
+            matches!(menu.stage, InteractiveStage::Typing { .. }),
+            "o on a terminal directly prompts for URL"
+        );
+
+        let worktree = WorktreePlace {
+            project: ProjectRow::new("lune", 1),
+            worktree: WorktreeId::of(2).unwrap(),
+        };
+        let folder = Folder {
+            dir: directory("/w/lune/main"),
+            branch: Said::new("main".to_owned()),
+            repository: Some("/w/lune".to_owned()),
+            pull_request: None,
+        };
+        let browser_row = ViewRow {
+            worktree,
+            kind: ViewKind::Browser(ViewId::of(30).unwrap()),
+            cwd: Cwd::At(folder),
+        };
+        let context = view_context_of(Machine::Local, browser_row);
+        let (menu, _) = stays(opened(context, Some('o')));
+        assert_eq!(
+            text(&menu.lines(31, 9, SpinnerFrame::REST).0),
+            [
+                "─ Browser ───────── lune/main ─",
+                " o  Open…",
+                " d  Close",
+                " <BS> - Back, <ESC> - Close",
+            ]
+        );
+        let (menu, wants) = stays(menu.key(&char('d')));
+        assert_eq!(
+            wants,
+            Wants::Plan {
+                session: listed(),
+                scope: Scope::View(ViewKey::Browser(ViewId::of(30).unwrap())),
+            }
+        );
+        let _ = menu;
     }
 
     #[test]
@@ -6718,13 +7443,7 @@ mod tests {
             worktree,
             kind: ViewKind::Browser(ViewId::of(30).unwrap()),
             cwd: Cwd::At(folder),
-            arranged: Some(Arranged::Tabs),
-            flow: None,
         };
-        assert_eq!(
-            row.pulled().err().as_deref(),
-            Some("menu: gh has found no pull request of the browser view's branch")
-        );
         let unsaid = ViewRow {
             cwd: Cwd::Unsaid,
             ..row.clone()
@@ -6735,17 +7454,17 @@ mod tests {
                 "menu: lune does not know yet where the browser view works; try again in a moment"
             )
         );
-        let target = Target::View(Machine::Local, row);
-        let mut menu = InteractiveMenu::new(id(), target.clone(), PICKED);
+        let context = view_context_of(Machine::Local, row);
+        let mut menu = InteractiveMenu::new(id(), context.clone(), PICKED);
         menu.reran(Ran::Ended(cargo_test()));
         assert_eq!(
-            menu.target(),
-            &target,
-            "reran leaves a browser target untouched"
+            menu.context(),
+            &context,
+            "reran leaves a browser context untouched"
         );
         for allowed in [
-            Action::CloseView,
-            Action::NewView,
+            Action::CloseBrowser,
+            Action::OpenTerminal,
             Action::NewBrowser,
             Action::NewWelcome,
             Action::NewReview,
@@ -6761,21 +7480,25 @@ mod tests {
             Action::Rebase,
             Action::BriefEvery,
             Action::BriefThis,
+            Action::BriefHighlighted,
             Action::Ask,
             Action::FileIssue,
             Action::Quit,
         ] {
-            assert!(target.fits(allowed), "{allowed:?} should fit a browser row");
+            assert!(
+                context.fits(allowed),
+                "{allowed:?} should fit a browser row"
+            );
         }
         for omitted in [
-            Action::RenameView,
+            Action::CloseTerminal,
+            Action::RenameTerminal,
             Action::FixLast,
             Action::ExplainLast,
-            Action::BriefHighlighted,
             Action::ShowTabs,
         ] {
             assert!(
-                !target.fits(omitted),
+                !context.fits(omitted),
                 "{omitted:?} must not fit a browser row"
             );
         }

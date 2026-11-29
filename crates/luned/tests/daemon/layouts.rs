@@ -3161,9 +3161,9 @@ fn lune_shows_another_machine_s_worktree_types_there_and_opens_a_terminal_beside
         held.map_or(0, |it| it.terminals.len())
     };
     window.send("\x1ba");
-    window.spot_of("New");
-    window.send("nv");
-    eventually("n v opens a terminal beside it, there", || {
+    window.spot_of("Terminal");
+    window.send("to");
+    eventually("t o opens a terminal beside it, there", || {
         (far_terminals() == 2).then_some(())
     });
 }
