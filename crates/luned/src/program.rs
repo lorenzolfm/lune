@@ -482,9 +482,58 @@ pub fn alone(command: &mut Command) -> &mut Command {
     command
 }
 
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "std has no safe way to have the kernel end a command with what started it. The \
+              closure runs in the child, between its fork and its exec, where only what a signal \
+              handler may do is safe: `prctl` and `getppid` are system calls alone, and their \
+              errors hold no memory"
+)]
+pub fn ends_with_its_starter(command: &mut Command) -> &mut Command {
+    let starter = process::getpid();
+    unsafe {
+        command.pre_exec(move || {
+            process::set_parent_process_death_signal(Some(Signal::KILL))?;
+            if process::getppid() == Some(starter) {
+                Ok(())
+            } else {
+                Err(io::Error::from(Errno::SRCH))
+            }
+        });
+    }
+    command
+}
+
+pub struct Alone(Child);
+
+impl Alone {
+    pub fn started(command: &mut Command) -> io::Result<Alone> {
+        alone(command).spawn().map(Alone)
+    }
+
+    pub fn child(&mut self) -> &mut Child {
+        &mut self.0
+    }
+
+    pub fn ended(&self) -> io::Result<bool> {
+        let now = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        let end = process::waitid(WaitId::Pid(Pid::from_child(&self.0)), now)?;
+        Ok(end.is_some_and(|status| an_end(&status)))
+    }
+
+    pub fn signal(&self, signal: Signal) -> io::Result<()> {
+        signal_group(&self.0, signal)
+    }
+}
+
 fn kill_group(child: &Child) -> io::Result<()> {
-    let pid = Pid::from_child(child);
-    match process::kill_process_group(pid, Signal::KILL) {
+    signal_group(child, Signal::KILL)
+}
+
+fn signal_group(leader: &Child, signal: Signal) -> io::Result<()> {
+    let pid = Pid::from_child(leader);
+    match process::kill_process_group(pid, signal) {
         Ok(()) | Err(Errno::SRCH) => Ok(()),
         Err(Errno::PERM) if has_ended(pid) => Ok(()),
         Err(error) => Err(error.into()),

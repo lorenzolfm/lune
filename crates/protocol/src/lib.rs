@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 pub mod agent_status;
 pub mod diff;
 pub mod git;
@@ -18,6 +20,8 @@ pub mod watch;
 pub mod work;
 
 pub const TAILNET_PORT: u16 = 7473;
+
+pub const TERMINAL_END_GRACE: Duration = Duration::from_secs(2);
 
 pub const TERMINAL_BROWSER_SOCKET: &str = "terminal-browser.sock";
 
