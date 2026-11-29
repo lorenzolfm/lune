@@ -489,7 +489,6 @@ fn pi_extension_emits_osc_7577_strips_token_resumes_and_clears_on_quit() {
     let token_check = owned.host.home.path().join("pi_token_after_load");
     let resumed_args = owned.host.home.path().join("pi_resumed_args");
     let trigger_quit = owned.host.home.path().join("pi_trigger_quit");
-    let quit_done = owned.host.home.path().join("pi_quit_done");
 
     let node = installed_node();
     enable_esm(owned.host.bin());
@@ -510,19 +509,23 @@ fn pi_extension_emits_osc_7577_strips_token_resumes_and_clears_on_quit() {
          fs.renameSync('{tok}.tmp', '{tok}');\n\
          const ctx = {{ cwd: '{cwd}', mode: 'tui', sessionManager: {{ getSessionId: () => 'pi-sess-1' }} }};\n\
          handlers.get('session_start')?.({{ reason: 'startup' }}, ctx);\n\
-         setInterval(() => {{\n\
-           if (fs.existsSync('{quit}') && !fs.existsSync('{qdone}')) {{\n\
-             handlers.get('session_shutdown')?.({{ reason: 'quit' }}, ctx);\n\
-             fs.writeFileSync('{qdone}', 'ok');\n\
-           }}\n\
-         }}, 25);\n",
+         if (args[0] === '--session') {{\n\
+           let quitDone = false;\n\
+           setInterval(() => {{\n\
+             if (!quitDone && fs.existsSync('{quit}')) {{\n\
+               quitDone = true;\n\
+               handlers.get('session_shutdown')?.({{ reason: 'quit' }}, ctx);\n\
+             }}\n\
+           }}, 25);\n\
+         }} else {{\n\
+           setInterval(() => {{}}, 1000);\n\
+         }}\n",
         node = node.display(),
         resumed = resumed_args.display(),
         ext = ext_path.display(),
         tok = token_check.display(),
         cwd = work_canon.display(),
         quit = trigger_quit.display(),
-        qdone = quit_done.display(),
     );
     fs::write(&fake_pi, pi_js).unwrap();
     fs::set_permissions(&fake_pi, fs::Permissions::from_mode(0o755)).unwrap();
@@ -568,7 +571,7 @@ fn pi_extension_emits_osc_7577_strips_token_resumes_and_clears_on_quit() {
         let rec = listed.terminals.first()?.records.first()?;
         (rec.source() == ResumeRecordSource::Osc7577
             && trusted_rule(rec).is_some()
-            && rec.persistence() != ResumePersistence::Tried)
+            && rec.persistence() == ResumePersistence::Saved)
             .then_some(())
     });
 
@@ -977,6 +980,7 @@ fn unlisted_flags_do_not_bypass_via_legacy_agent_and_pi_never_replays_prompt() {
          }} else {{\n\
            fs.writeFileSync('{pid}.tmp', String(process.pid));\n\
            fs.renameSync('{pid}.tmp', '{pid}');\n\
+           process.stdout.write('ready\\n');\n\
          }}\n\
          setInterval(() => {{}}, 1000);\n",
         node = node.display(),
@@ -1005,16 +1009,20 @@ fn unlisted_flags_do_not_bypass_via_legacy_agent_and_pi_never_replays_prompt() {
     )
     .unwrap();
 
+    let projects_file = crate::projects::kept(&owned.host);
     eventually(
-        "luned sees restricted claude on host without saving resume record",
+        "luned sees restricted claude and keeps its command without saving resume record",
         || {
             let seen = owned.host.host().agents.iter().any(|a| a.pid == claude_pid);
+            let projects_text = fs::read_to_string(&projects_file).ok()?;
+            let command_kept = projects_text.contains(r#""command":"#)
+                && projects_text.contains("claude --restricted");
             let listed = list_resume(&owned, Some(key.id));
             let empty = listed
                 .terminals
                 .first()
                 .is_some_and(|t| t.records.is_empty());
-            (seen && empty).then_some(())
+            (seen && command_kept && empty).then_some(())
         },
     );
 
@@ -1029,11 +1037,6 @@ fn unlisted_flags_do_not_bypass_via_legacy_agent_and_pi_never_replays_prompt() {
                 .then_some(())
         },
     );
-    let projects_file = owned
-        .host
-        .home
-        .path()
-        .join(".local/state/lune/projects.json");
     let projects_text = fs::read_to_string(&projects_file).unwrap_or_default();
     assert!(
         !projects_text.contains(CLAUDE_UUID),
@@ -1125,6 +1128,7 @@ fn custom_absolute_claude_override_without_flags_synthesizes_and_resumes() {
          }} else {{\n\
            fs.writeFileSync('{pid}.tmp', String(process.pid));\n\
            fs.renameSync('{pid}.tmp', '{pid}');\n\
+           process.stdout.write('ready\\n');\n\
          }}\n\
          setInterval(() => {{}}, 1000);\n",
         node = node.display(),
@@ -1220,6 +1224,7 @@ fn revive_view_resumes_a_closed_trusted_agent_session() {
          }} else {{\n\
            fs.writeFileSync('{pid}.tmp', String(process.pid));\n\
            fs.renameSync('{pid}.tmp', '{pid}');\n\
+           process.stdout.write('ready\\n');\n\
          }}\n\
          setInterval(() => {{}}, 1000);\n",
         node = node.display(),
