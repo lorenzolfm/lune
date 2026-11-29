@@ -1,0 +1,96 @@
+{
+  "first_prompt": [
+    {
+      "type": "session",
+      "version": 3,
+      "id": "9c696c75-660f-4097-934f-e1cc290e4bd1",
+      "timestamp": "2026-11-29T10:00:00.000Z",
+      "cwd": "/w"
+    },
+    {
+      "type": "model_change",
+      "id": "a0000001",
+      "parentId": null,
+      "timestamp": "2026-11-29T10:00:00.001Z",
+      "provider": "anthropic",
+      "modelId": "claude-sonnet-5-5"
+    },
+    {
+      "type": "message",
+      "id": "a0000002",
+      "parentId": "a0000001",
+      "timestamp": "2026-11-29T10:00:01.000Z",
+      "message": {
+        "role": "system",
+        "content": "",
+        "sections": { "preamble": "You are an expert coding assistant." },
+        "timestamp": 1795946401000
+      }
+    },
+    {
+      "type": "message",
+      "id": "a0000003",
+      "parentId": "a0000002",
+      "timestamp": "2026-11-29T10:00:02.000Z",
+      "message": {
+        "role": "user",
+        "content": [{ "type": "text", "text": "fix the sidebar fold" }],
+        "timestamp": 1795946402000
+      }
+    },
+    {
+      "type": "message",
+      "id": "a0000004",
+      "parentId": "a0000003",
+      "timestamp": "2026-11-29T10:00:03.000Z",
+      "message": {
+        "role": "assistant",
+        "content": [
+          { "type": "thinking", "thinking": "The fold lives in the sidebar." },
+          { "type": "text", "text": "Inspecting the sidebar fold state." },
+          {
+            "type": "toolCall",
+            "id": "call_1",
+            "name": "read",
+            "arguments": { "path": "/w/crates/lune/src/sidebar.rs" }
+          }
+        ],
+        "api": "anthropic-messages",
+        "provider": "anthropic",
+        "model": "claude-sonnet-5-5",
+        "stopReason": "toolUse",
+        "timestamp": 1795946403000
+      }
+    },
+    {
+      "type": "message",
+      "id": "a0000005",
+      "parentId": "a0000004",
+      "timestamp": "2026-11-29T10:00:04.000Z",
+      "message": {
+        "role": "toolResult",
+        "toolCallId": "call_1",
+        "toolName": "read",
+        "content": [{ "type": "text", "text": "fn fold() {}" }],
+        "isError": false,
+        "timestamp": 1795946404000
+      }
+    }
+  ],
+  "follow_up": [
+    {
+      "type": "message",
+      "id": "a0000006",
+      "parentId": "a0000005",
+      "timestamp": "2026-11-29T10:01:00.000Z",
+      "message": {
+        "role": "user",
+        "content": "now align the view tabs",
+        "timestamp": 1795946460000
+      }
+    }
+  ],
+  "expected_first_asked": "fix the sidebar fold",
+  "expected_step": "ran read: /w/crates/lune/src/sidebar.rs",
+  "expected_follow_up_asked": "now align the view tabs"
+}

@@ -36,16 +36,25 @@ const KINDS: [&str; 4] = [
 
 const AGY_KINDS: [&str; 2] = [r#""type":"USER_INPUT""#, r#""type":"PLANNER_RESPONSE""#];
 
-const ALL_KINDS: [&str; 6] = [
+const PI_KINDS: [&str; 3] = [
+    r#""role":"user""#,
+    r#""role":"assistant""#,
+    r#""role":"toolResult""#,
+];
+
+const ALL_KINDS: [&str; 9] = [
     r#""type":"ai-title""#,
     r#""type":"last-prompt""#,
     r#""type":"user""#,
     r#""type":"assistant""#,
     r#""type":"USER_INPUT""#,
     r#""type":"PLANNER_RESPONSE""#,
+    r#""role":"user""#,
+    r#""role":"assistant""#,
+    r#""role":"toolResult""#,
 ];
 
-const ON_WHAT_FIELDS: [&str; 13] = [
+const ON_WHAT_FIELDS: [&str; 14] = [
     "description",
     "command",
     "file_path",
@@ -59,9 +68,10 @@ const ON_WHAT_FIELDS: [&str; 13] = [
     "Description",
     "Query",
     "Url",
+    "path",
 ];
 
-const _: () = assert!(ALL_KINDS.len() == KINDS.len() + AGY_KINDS.len());
+const _: () = assert!(ALL_KINDS.len() == KINDS.len() + AGY_KINDS.len() + PI_KINDS.len());
 const _: () = assert!(WINDOW_BYTES > 0);
 const _: () = assert!(WINDOW_BYTES < u64::MAX);
 const _: () = assert!(WINDOW_BYTES < usize::MAX as u64);
@@ -74,6 +84,7 @@ const _: () = assert!(STEPS_MAX > 0);
 pub struct Folders {
     pub claude: Option<PathBuf>,
     pub agy: Option<PathBuf>,
+    pub pi: Option<PathBuf>,
 }
 
 impl Folders {
@@ -89,6 +100,7 @@ impl Folders {
         let path = match harness {
             TranscriptHarness::Claude => self.claude.as_deref(),
             TranscriptHarness::Antigravity => self.agy.as_deref(),
+            TranscriptHarness::Pi => self.pi.as_deref(),
         }?;
         assert!(
             !path.as_os_str().is_empty(),
@@ -103,6 +115,7 @@ impl Folders {
         let found = match harness {
             TranscriptHarness::Claude => find(&root.join("projects"), id),
             TranscriptHarness::Antigravity => agy_file(root, id),
+            TranscriptHarness::Pi => pi_found_in(&pi_dirs(root), id),
         };
         if let Some(path) = &found {
             assert!(
@@ -118,17 +131,22 @@ impl Folders {
 pub enum TranscriptHarness {
     Claude,
     Antigravity,
+    Pi,
 }
 
 impl TranscriptHarness {
-    pub const ALL: [TranscriptHarness; 2] =
-        [TranscriptHarness::Claude, TranscriptHarness::Antigravity];
+    pub const ALL: [TranscriptHarness; 3] = [
+        TranscriptHarness::Claude,
+        TranscriptHarness::Antigravity,
+        TranscriptHarness::Pi,
+    ];
 
     #[must_use]
     pub const fn index(self) -> usize {
         match self {
             TranscriptHarness::Claude => 0,
             TranscriptHarness::Antigravity => 1,
+            TranscriptHarness::Pi => 2,
         }
     }
 
@@ -137,6 +155,7 @@ impl TranscriptHarness {
         match self {
             TranscriptHarness::Claude => Harness::ClaudeCode,
             TranscriptHarness::Antigravity => Harness::Antigravity,
+            TranscriptHarness::Pi => Harness::Pi,
         }
     }
 
@@ -157,6 +176,7 @@ impl TranscriptHarness {
         match self {
             TranscriptHarness::Claude => &KINDS,
             TranscriptHarness::Antigravity => &AGY_KINDS,
+            TranscriptHarness::Pi => &PI_KINDS,
         }
     }
 
@@ -164,6 +184,7 @@ impl TranscriptHarness {
         match self {
             TranscriptHarness::Claude => note_claude,
             TranscriptHarness::Antigravity => note_agy,
+            TranscriptHarness::Pi => note_pi,
         }
     }
 }
@@ -234,6 +255,7 @@ impl TailLines {
 pub enum TranscriptEnd {
     Claude(TailLines),
     Antigravity(TailLines),
+    Pi(TailLines),
 }
 
 impl TranscriptEnd {
@@ -241,13 +263,16 @@ impl TranscriptEnd {
         match harness {
             TranscriptHarness::Claude => TranscriptEnd::Claude(lines),
             TranscriptHarness::Antigravity => TranscriptEnd::Antigravity(lines),
+            TranscriptHarness::Pi => TranscriptEnd::Pi(lines),
         }
     }
 
     #[must_use]
     pub fn lines(&self) -> &str {
         match self {
-            TranscriptEnd::Claude(lines) | TranscriptEnd::Antigravity(lines) => lines.as_str(),
+            TranscriptEnd::Claude(lines)
+            | TranscriptEnd::Antigravity(lines)
+            | TranscriptEnd::Pi(lines) => lines.as_str(),
         }
     }
 
@@ -256,6 +281,7 @@ impl TranscriptEnd {
         let (harness, lines) = match self {
             TranscriptEnd::Claude(lines) => (api::Harness::ClaudeCode, lines),
             TranscriptEnd::Antigravity(lines) => (api::Harness::Antigravity, lines),
+            TranscriptEnd::Pi(lines) => (api::Harness::Pi, lines),
         };
         api::transcript_ends_response::TranscriptEnd {
             harness: harness.into(),
@@ -268,7 +294,7 @@ impl TranscriptEnd {
         match api::Harness::try_from(said.harness) {
             Ok(api::Harness::ClaudeCode) => Ok(TranscriptEnd::Claude(lines)),
             Ok(api::Harness::Antigravity) => Ok(TranscriptEnd::Antigravity(lines)),
-            Ok(api::Harness::Pi) => Err("pi keeps no transcript this lune reads".to_owned()),
+            Ok(api::Harness::Pi) => Ok(TranscriptEnd::Pi(lines)),
             Ok(api::Harness::Codex) => Err("Codex keeps no transcript this lune reads".to_owned()),
             Ok(api::Harness::Unspecified) => Err("it names no harness".to_owned()),
             Err(_) => Err(format!(
@@ -382,6 +408,7 @@ impl Reading {
         let claude_dirs = folders
             .folder(TranscriptHarness::Claude)
             .map(|claude| project_dirs(&claude.join("projects")));
+        let pi_dirs = folders.folder(TranscriptHarness::Pi).map(pi_dirs);
         let mut ends = HashMap::new();
         for id in &self.ids {
             for harness in TranscriptHarness::ALL {
@@ -392,6 +419,9 @@ impl Reading {
                     TranscriptHarness::Antigravity => folders
                         .folder(TranscriptHarness::Antigravity)
                         .and_then(|agy| agy_file(agy, id)),
+                    TranscriptHarness::Pi => {
+                        pi_dirs.as_deref().and_then(|dirs| pi_found_in(dirs, id))
+                    }
                 };
                 let Some(path) = path else {
                     continue;
@@ -424,6 +454,36 @@ fn agy_file(agy: &Path, id: &SessionId) -> Option<PathBuf> {
         .join(id.as_str())
         .join(".system_generated/logs/transcript.jsonl");
     path.is_file().then_some(path)
+}
+
+fn pi_dirs(pi: &Path) -> Vec<PathBuf> {
+    project_dirs(&pi.join("sessions"))
+}
+
+fn pi_found_in(dirs: &[PathBuf], id: &SessionId) -> Option<PathBuf> {
+    assert_ne!(id.as_str(), "");
+    assert!(!id.as_str().contains('/'));
+    let suffix = format!("_{}.jsonl", id.as_str());
+    let mut found: Option<PathBuf> = None;
+    for dir in dirs {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let named = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.len() > suffix.len() && name.ends_with(&suffix));
+            let path = entry.path();
+            if !named || !path.is_file() {
+                continue;
+            }
+            if found.as_ref().is_none_or(|first| path < *first) {
+                found = Some(path);
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    found
 }
 
 fn project_dirs(projects: &Path) -> Vec<PathBuf> {
@@ -921,7 +981,8 @@ fn last_said_in(end: &str, chars_max: usize) -> Option<String> {
             }
             continue;
         }
-        if record["type"] != "assistant" {
+        let pi_said = record["type"] == "message" && record["message"]["role"] == "assistant";
+        if record["type"] != "assistant" && !pi_said {
             continue;
         }
         let blocks = record["message"]["content"]
@@ -1013,6 +1074,7 @@ pub fn digest_end(end: &TranscriptEnd, steps_max: StepsMax) -> Digest {
     let digest = match end {
         TranscriptEnd::Claude(lines) => fold(notes(lines, note_claude), steps_max),
         TranscriptEnd::Antigravity(lines) => fold(notes(lines, note_agy), steps_max),
+        TranscriptEnd::Pi(lines) => fold(notes(lines, note_pi), steps_max),
     };
     assert!(digest.steps.len() <= steps_max.get());
     digest
@@ -1159,16 +1221,83 @@ fn note_agy(record: &Value) -> Note {
                 let Some(name) = call["name"].as_str() else {
                     continue;
                 };
-                let args = agy_args(&call["args"]);
-                let text = match on_what(&args) {
-                    Some(what) => format!("ran {name}: {}", one_line(what, STEP_CHARS)),
-                    None => format!("ran {name}"),
-                };
-                stepped.extend(Said::new(text));
+                stepped.extend(Said::new(ran(name, &agy_args(&call["args"]))));
             }
             Note::stepped(stepped)
         }
         _ => Note::Silent,
+    }
+}
+
+fn note_pi(record: &Value) -> Note {
+    assert_ne!(record["isSidechain"].as_bool(), Some(true));
+    if record["type"] != "message" {
+        return Note::Silent;
+    }
+    let message = &record["message"];
+    match message["role"].as_str() {
+        Some("user") => pi_typed(&message["content"])
+            .map_or(Note::Silent, |typed| Note::Typed(Asked::typed(&typed))),
+        Some("assistant") => {
+            let blocks = message["content"].as_array().into_iter().flatten();
+            Note::stepped(blocks.filter_map(pi_step).collect())
+        }
+        _ => Note::Silent,
+    }
+}
+
+fn pi_typed(content: &Value) -> Option<String> {
+    let text = match content {
+        Value::String(text) => text.as_str(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .find(|block| block["type"] == "text")
+            .and_then(|block| block["text"].as_str())?,
+        _ => return None,
+    };
+    let text = text.trim();
+    let typed = match text.strip_prefix(PI_SKILL_OPEN) {
+        Some(skill) => pi_skill_typed(skill)?,
+        None if text.starts_with('<') => return None,
+        None => text.to_owned(),
+    };
+    assert!(!typed.starts_with('<'), "a typed prompt is not pi's markup");
+    (!typed.is_empty()).then_some(typed)
+}
+
+const PI_SKILL_OPEN: &str = "<skill name=\"";
+const PI_SKILL_CLOSE: &str = "</skill>";
+
+fn pi_skill_typed(skill: &str) -> Option<String> {
+    let (name, body) = skill.split_once('"')?;
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    let (_, rest) = body.rsplit_once(PI_SKILL_CLOSE)?;
+    let rest = rest.trim();
+    Some(if rest.is_empty() {
+        format!("/skill:{name}")
+    } else {
+        format!("/skill:{name} {rest}")
+    })
+}
+
+fn pi_step(block: &Value) -> Option<Said> {
+    let text = match block["type"].as_str()? {
+        "text" => {
+            let text = block["text"].as_str()?.trim();
+            (!text.is_empty()).then(|| format!("said: {}", one_line(text, STEP_CHARS)))?
+        }
+        "toolCall" => ran(block["name"].as_str()?, &block["arguments"]),
+        _ => return None,
+    };
+    Said::new(text)
+}
+
+fn ran(name: &str, input: &Value) -> String {
+    match on_what(input) {
+        Some(what) => format!("ran {name}: {}", one_line(what, STEP_CHARS)),
+        None => format!("ran {name}"),
     }
 }
 
@@ -1178,19 +1307,19 @@ pub struct Turn {
     pub said: Option<String>,
 }
 
-struct ClaudeCall {
+struct Call {
     id: String,
     name: String,
     input: Value,
 }
 
-impl ClaudeCall {
-    fn of(block: &Value) -> Option<Self> {
+impl Call {
+    fn of(block: &Value, input: &str) -> Option<Self> {
         let (id, name) = (block["id"].as_str()?, block["name"].as_str()?);
-        Some(ClaudeCall {
+        Some(Call {
             id: id.to_owned(),
             name: name.to_owned(),
-            input: block["input"].clone(),
+            input: block[input].clone(),
         })
     }
 }
@@ -1201,12 +1330,13 @@ impl Turn {
         match end {
             TranscriptEnd::Claude(lines) => turn_of_claude(lines.as_str()),
             TranscriptEnd::Antigravity(lines) => turn_of_agy(lines.as_str()),
+            TranscriptEnd::Pi(lines) => turn_of_pi(lines.as_str()),
         }
     }
 }
 
 fn turn_of_claude(end: &str) -> Turn {
-    let mut calls: Vec<ClaudeCall> = Vec::new();
+    let mut calls: Vec<Call> = Vec::new();
     let mut said = None;
     for line in end.lines() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
@@ -1230,7 +1360,7 @@ fn turn_of_claude(end: &str) -> Turn {
                                 .filter(|t| !t.is_empty());
                             said = text.map(str::to_owned).or(said);
                         }
-                        Some("tool_use") => calls.extend(ClaudeCall::of(block)),
+                        Some("tool_use") => calls.extend(Call::of(block, "input")),
                         _ => {}
                     }
                 }
@@ -1242,6 +1372,46 @@ fn turn_of_claude(end: &str) -> Turn {
                     }
                 }
             }
+            _ => {}
+        }
+    }
+    let tool = calls.pop().map(|call| (call.name, call.input));
+    Turn { tool, said }
+}
+
+fn turn_of_pi(end: &str) -> Turn {
+    let mut calls: Vec<Call> = Vec::new();
+    let mut said = None;
+    for line in end.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if record["type"] != "message" {
+            continue;
+        }
+        let message = &record["message"];
+        match message["role"].as_str() {
+            Some("assistant") => {
+                for block in message["content"].as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("text") => {
+                            let text = block["text"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty());
+                            said = text.map(str::to_owned).or(said);
+                        }
+                        Some("toolCall") => calls.extend(Call::of(block, "arguments")),
+                        _ => {}
+                    }
+                }
+            }
+            Some("toolResult") => {
+                if let Some(answered) = message["toolCallId"].as_str() {
+                    calls.retain(|call| call.id != answered);
+                }
+            }
+            Some("user") => calls.clear(),
             _ => {}
         }
     }
@@ -1428,13 +1598,7 @@ fn step(block: &Value) -> Option<Said> {
             let text = block["text"].as_str()?.trim();
             (!text.is_empty()).then(|| format!("said: {}", one_line(text, STEP_CHARS)))?
         }
-        "tool_use" => {
-            let name = block["name"].as_str()?;
-            match on_what(&block["input"]) {
-                Some(what) => format!("ran {name}: {}", one_line(what, STEP_CHARS)),
-                None => format!("ran {name}"),
-            }
-        }
+        "tool_use" => ran(block["name"].as_str()?, &block["input"]),
         _ => return None,
     };
     Said::new(text)
@@ -1761,6 +1925,7 @@ mod tests {
         let folders = Folders {
             claude: None,
             agy: Some(agy),
+            pi: None,
         };
         let ends = reading.ends(&folders);
         let expected = TranscriptEnd::Antigravity(TailLines::new(line.to_string()).unwrap());
@@ -1819,6 +1984,173 @@ mod tests {
         let literal_args = agy_args(&json!({"Query": "true", "Description": "123"}));
         assert_eq!(on_what(&literal_args), Some("123"));
         assert_eq!(literal_args["Query"], json!("true"));
+    }
+
+    fn pi_message(
+        id: &str,
+        parent: Option<&str>,
+        message: &serde_json::Value,
+    ) -> serde_json::Value {
+        json!({
+            "type": "message",
+            "id": id,
+            "parentId": parent,
+            "timestamp": "2026-11-29T10:00:00.000Z",
+            "message": message
+        })
+    }
+
+    #[test]
+    fn a_pi_transcript_digests_what_you_typed_and_what_it_said_and_ran() {
+        let header = json!({"type": "session", "version": 3, "id": "s", "cwd": "/w"});
+        let system = pi_message(
+            "a1",
+            None,
+            &json!({"role": "system", "content": "", "sections": {"preamble": "be terse"}}),
+        );
+        let typed = pi_message(
+            "a2",
+            Some("a1"),
+            &json!({"role": "user", "content": [{"type": "text", "text": "  fix\nthe fold "}]}),
+        );
+        let did = pi_message(
+            "a3",
+            Some("a2"),
+            &json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "Where is the fold?"},
+                {"type": "text", "text": "Reading the sidebar."},
+                {"type": "toolCall", "id": "c1", "name": "read", "arguments": {"path": "/w/sidebar.rs"}},
+                {"type": "toolCall", "id": "c2", "name": "bash", "arguments": {"command": "cargo test"}}
+            ]}),
+        );
+        let result = pi_message(
+            "a4",
+            Some("a3"),
+            &json!({"role": "toolResult", "toolCallId": "c1", "toolName": "read",
+                    "content": [{"type": "text", "text": "fn fold() {}"}]}),
+        );
+        let custom = json!({"type": "custom", "id": "a5", "parentId": "a4",
+                            "customType": "lune-gate", "data": {"role": "user"}});
+        let end = [header, system, typed, did, result, custom]
+            .map(|record| record.to_string())
+            .join("\n");
+        let digest = digest_with(&end, TranscriptHarness::Pi, 4);
+        assert_eq!(digest.title, None);
+        assert_eq!(digest.asked, Some(Asked::Whole("fix the fold".to_owned())));
+        assert_eq!(
+            digest.steps,
+            [
+                "said: Reading the sidebar.",
+                "ran read: /w/sidebar.rs",
+                "ran bash: cargo test"
+            ]
+        );
+        assert_eq!(
+            last_said_in(&end, 100),
+            Some("Reading the sidebar.".to_owned())
+        );
+        let turn = Turn::of(&TranscriptEnd::Pi(TailLines::new(end).unwrap()));
+        assert_eq!(
+            turn.tool,
+            Some(("bash".to_owned(), json!({"command": "cargo test"})))
+        );
+        assert_eq!(turn.said.as_deref(), Some("Reading the sidebar."));
+    }
+
+    #[test]
+    fn a_pi_skill_is_asked_as_you_typed_it_and_pi_s_other_markup_is_not() {
+        let skill =
+            "<skill name=\"fold-check\" location=\"/s/SKILL.md\">\nRead the fold.\n</skill>";
+        assert_eq!(
+            pi_typed(&json!(format!("{skill}\n\nin the sidebar"))),
+            Some("/skill:fold-check in the sidebar".to_owned())
+        );
+        assert_eq!(
+            pi_typed(&json!(skill)),
+            Some("/skill:fold-check".to_owned())
+        );
+        assert_eq!(pi_typed(&json!("<skill name=\"open")), None);
+        assert_eq!(
+            pi_typed(&json!("<context>from an extension</context>")),
+            None
+        );
+        assert_eq!(pi_typed(&json!("   ")), None);
+        assert_eq!(
+            pi_typed(
+                &json!([{"type": "image", "data": "", "mimeType": "image/png"},
+                             {"type": "text", "text": "this screenshot"}])
+            ),
+            Some("this screenshot".to_owned())
+        );
+        let user = |content| pi_message("a1", None, &json!({"role": "user", "content": content}));
+        assert_eq!(note_pi(&user(json!("<context>x</context>"))), Note::Silent);
+        let bash = pi_message(
+            "a2",
+            None,
+            &json!({"role": "bashExecution", "command": "ls"}),
+        );
+        assert_eq!(note_pi(&bash), Note::Silent);
+    }
+
+    #[test]
+    fn a_pi_turn_holds_no_tool_once_it_was_answered_or_you_spoke() {
+        let call = pi_message(
+            "a1",
+            None,
+            &json!({"role": "assistant", "content": [
+                {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "ls"}}
+            ]}),
+        );
+        let answered = pi_message(
+            "a2",
+            Some("a1"),
+            &json!({"role": "toolResult", "toolCallId": "c1", "toolName": "bash"}),
+        );
+        let spoke = pi_message(
+            "a2",
+            Some("a1"),
+            &json!({"role": "user", "content": "stop"}),
+        );
+        let turn = |records: &[&serde_json::Value]| {
+            let lines = records.iter().map(ToString::to_string).collect::<Vec<_>>();
+            Turn::of(&TranscriptEnd::Pi(
+                TailLines::new(lines.join("\n")).unwrap(),
+            ))
+        };
+        assert!(turn(&[&call]).tool.is_some());
+        assert_eq!(turn(&[&call, &answered]), Turn::default());
+        assert_eq!(turn(&[&call, &spoke]), Turn::default());
+    }
+
+    #[test]
+    fn a_reading_finds_a_pi_transcript_by_the_id_its_name_ends_in() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pi = scratch.path().join("pi");
+        let id = SessionId::parse("01a2215a-a12d-70e9-af3a-ec1a4e09cb88").unwrap();
+        let other = SessionId::parse("01a2215a-a12d-70e9-af3a-ec1a4e09cb89").unwrap();
+        let sessions = pi.join("sessions");
+        let (here, there) = (sessions.join("--w-a--"), sessions.join("--w-b--"));
+        fs::create_dir_all(&here).unwrap();
+        fs::create_dir_all(&there).unwrap();
+        let line = pi_message("a1", None, &json!({"role": "user", "content": "hi"}));
+        let model = json!({"type": "model_change", "id": "a2", "parentId": "a1", "modelId": "m"});
+        let path = there.join(format!("2026-11-29T10-00-00-000Z_{}.jsonl", id.as_str()));
+        fs::write(&path, format!("{line}\n{model}\n")).unwrap();
+        fs::write(here.join(format!("_{}.jsonl", id.as_str())), "").unwrap();
+        fs::write(here.join(format!("x_{}.jsonl.bak", id.as_str())), "").unwrap();
+
+        let folders = Folders {
+            claude: None,
+            agy: None,
+            pi: Some(pi),
+        };
+        assert_eq!(folders.find(TranscriptHarness::Pi, &id), Some(path));
+        assert_eq!(folders.find(TranscriptHarness::Pi, &other), None);
+        let reading = Reading::new(vec![id.clone(), other], 4096).unwrap();
+        let ends = reading.ends(&folders);
+        let expected = TranscriptEnd::Pi(TailLines::new(line.to_string()).unwrap());
+        assert_eq!(ends, HashMap::from([(id, expected.clone())]));
+        assert_eq!(TranscriptEnd::of_api(expected.to_api()), Ok(expected));
     }
 
     const TEST_LIMITS: TailLimits =

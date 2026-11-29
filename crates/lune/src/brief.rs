@@ -37,7 +37,8 @@ const CLOCK: Duration = Duration::from_secs(1);
 
 const GIVING_UP: Duration = Duration::from_millis(100);
 
-const UNREAD_HARNESS: &str = "lune reads only Claude Code's and Antigravity's transcripts so far";
+const UNREAD_HARNESS: &str =
+    "lune reads only Claude Code's, Antigravity's and pi's transcripts so far";
 
 const MAX_NOTES: usize = 32;
 const _: () = assert!(MAX_NOTES <= IDS_MAX);
@@ -1326,7 +1327,7 @@ Sessions, in order: a
 Agent \"fold\" in session a
 Status: idle
 Works in /w/a
-Its transcript was not read: lune reads only Claude Code's and Antigravity's transcripts so far
+Its transcript was not read: lune reads only Claude Code's, Antigravity's and pi's transcripts so far
 
 Agent \"tree\" in session a
 Status: idle

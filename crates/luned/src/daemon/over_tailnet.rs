@@ -511,6 +511,7 @@ mod tests {
                 machine: None,
                 claude_folder: None,
                 agy_folder: None,
+                pi_folder: None,
                 core,
                 watchers: Arc::default(),
                 bridges: Arc::default(),

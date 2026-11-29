@@ -1405,6 +1405,55 @@ mod tests {
         );
     }
 
+    fn pi_end(records: &[Value]) -> TranscriptEnd {
+        let lines = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        TranscriptEnd::Pi(luned::transcripts::TailLines::new(lines).unwrap())
+    }
+
+    fn pi_message(message: &Value) -> Value {
+        json!({"type": "message", "id": "a1", "parentId": null, "message": message})
+    }
+
+    #[test]
+    fn a_pi_transcript_fills_permission_and_done_notifications() {
+        let call = |id: &str, command: &str| json!({"type": "toolCall", "id": id, "name": "bash", "arguments": {"command": command}});
+        let result = |id: &str| {
+            pi_message(&json!({"role": "toolResult", "toolCallId": id, "toolName": "bash"}))
+        };
+        let perm = pi_end(&[
+            pi_message(&json!({"role": "assistant", "content": [call("c1", "ls")]})),
+            result("c1"),
+            pi_message(&json!({"role": "assistant", "content": [call("c2", "cargo test")]})),
+        ]);
+        let alert = Alert::of(
+            &due(Want::Wait(Wait::Permission), Machine::Local),
+            Some(&perm),
+        );
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Permission, "bash: cargo test")
+        );
+
+        let done = pi_end(&[
+            pi_message(&json!({"role": "user", "content": "run the tests"})),
+            pi_message(&json!({"role": "assistant", "content": [call("c3", "cargo test")]})),
+            result("c3"),
+            pi_message(&json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "They pass."},
+                {"type": "text", "text": "All tests pass."}
+            ]})),
+        ]);
+        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&done));
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Done, "All tests pass.")
+        );
+    }
+
     #[test]
     fn osc_7501_done_error_auth_and_interrupted_idle_behave_distinctly() {
         use luned::api::StatusRung;

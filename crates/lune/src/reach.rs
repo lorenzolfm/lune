@@ -772,17 +772,17 @@ mod tests {
     fn transcript_ends_this_lune_cannot_read_are_said_and_not_dropped_unsaid() {
         use luned::api::transcript_ends_response::TranscriptEnd as Typed;
         let claude = "0b7c5e1a-2f3d-4c6b-9a8e-1d2c3b4a5f60";
-        let pi = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
+        let codex = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
         let unasked = "9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b";
         let id = |id: &str| SessionId::parse(id).unwrap();
-        let reading = Reading::new(vec![id(claude), id(pi)], TAILS_BYTES / 2).unwrap();
+        let reading = Reading::new(vec![id(claude), id(codex)], TAILS_BYTES / 2).unwrap();
         let typed = |harness: luned::api::Harness| Typed {
             harness: harness.into(),
             lines: "l".to_owned(),
         };
         let typed_ends = HashMap::from([
             (claude.to_owned(), typed(luned::api::Harness::ClaudeCode)),
-            (pi.to_owned(), typed(luned::api::Harness::Pi)),
+            (codex.to_owned(), typed(luned::api::Harness::Codex)),
             (unasked.to_owned(), typed(luned::api::Harness::ClaudeCode)),
             ("../x".to_owned(), typed(luned::api::Harness::ClaudeCode)),
             (
@@ -803,7 +803,7 @@ mod tests {
                 "{}: harness 99 is one this lune does not know",
                 claude.replace('0', "1")
             ),
-            format!("{pi}: pi keeps no transcript this lune reads"),
+            format!("{codex}: Codex keeps no transcript this lune reads"),
             format!("{unasked}: was not asked for"),
         ];
         assert_eq!(unread.notes, unread_said);
@@ -813,7 +813,7 @@ mod tests {
         let ends = [
             (claude.to_owned(), "l".to_owned()),
             ("x".to_owned(), "l".to_owned()),
-            (pi.to_owned(), "x".repeat(over_share)),
+            (codex.to_owned(), "x".repeat(over_share)),
         ];
         let (ends, typed_ends) = (HashMap::from(ends), HashMap::new());
         let older = TranscriptEndsResponse { ends, typed_ends };
@@ -824,17 +824,17 @@ mod tests {
             vec![
                 "\"x\" names no session".to_owned(),
                 format!(
-                    "{pi}: transcript end: {over_share} bytes, of {} asked for at the most",
+                    "{codex}: transcript end: {over_share} bytes, of {} asked for at the most",
                     TAILS_BYTES / 2
                 ),
             ]
         );
         assert_eq!(unread.count, 2);
 
-        let over_tails = Reading::new(vec![id(claude), id(pi)], TAILS_BYTES / 2).unwrap();
+        let over_tails = Reading::new(vec![id(claude), id(codex)], TAILS_BYTES / 2).unwrap();
         let ends = HashMap::from([
             (claude.to_owned(), "l".to_owned()),
-            (pi.to_owned(), "x".repeat(TAILS_BYTES + 1)),
+            (codex.to_owned(), "x".repeat(TAILS_BYTES + 1)),
         ]);
         let (read, unread) = ends_of(
             TranscriptEndsResponse {
@@ -847,7 +847,7 @@ mod tests {
         assert_eq!(
             unread.notes,
             vec![format!(
-                "{pi}: transcript end: {} bytes, of {TAILS_BYTES} at the most",
+                "{codex}: transcript end: {} bytes, of {TAILS_BYTES} at the most",
                 TAILS_BYTES + 1
             )]
         );

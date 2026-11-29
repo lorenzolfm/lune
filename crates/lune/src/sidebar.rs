@@ -16239,31 +16239,32 @@ mod tests {
     }
 
     #[test]
-    fn a_brief_of_pi_s_agents_alone_leaves_a_note() {
+    fn a_brief_of_codex_s_agents_alone_leaves_a_note() {
         let mut sidebar = fresh();
-        let (of_pi_id, of_claude_id) = ("01a05a24-2bcb-7198", "7c22-5d4c-3b2a");
-        let of_pi = |agent: Agent| Agent {
-            harness: Some(Harness::Pi.into()),
-            session_id: Some(of_pi_id.to_owned()),
+        let (of_codex_id, of_claude_id) = ("01a05a24-2bcb-7198", "7c22-5d4c-3b2a");
+        let of_codex = |agent: Agent| Agent {
+            harness: Some(Harness::Codex.into()),
+            session_id: Some(of_codex_id.to_owned()),
             ..agent
         };
-        let pi = of_pi(agent("both", 1, Status::Idle, Some("pi")));
+        let codex = of_codex(agent("both", 1, Status::Idle, Some("codex")));
         let claude = Agent {
             session_id: Some(of_claude_id.to_owned()),
             ..agent("both", 2, Status::Idle, Some("claude"))
         };
-        let alone = of_pi(agent("alone", 3, Status::Idle, Some("alone")));
+        let alone = of_codex(agent("alone", 3, Status::Idle, Some("alone")));
         let sessions = vec![
             session(
                 "both",
                 10,
-                vec![view(1, 0, "/w/a", "pi"), view(2, 1, "/w/b", "claude")],
+                vec![view(1, 0, "/w/a", "codex"), view(2, 1, "/w/b", "claude")],
             ),
-            session("alone", 20, vec![view(3, 0, "/w/c", "pi")]),
+            session("alone", 20, vec![view(3, 0, "/w/c", "codex")]),
         ];
-        sidebar.hear(host(sessions, vec![pi, claude, alone]));
+        sidebar.hear(host(sessions, vec![codex, claude, alone]));
         sidebar.focus(Keys::Sidebar, test_wall());
-        let note = "brief: lune reads only Claude Code's and Antigravity's transcripts so far";
+        let note =
+            "brief: lune reads only Claude Code's, Antigravity's and pi's transcripts so far";
 
         for (place, key) in [
             (view_of("both", 10, 1), 'h'),
@@ -16293,7 +16294,7 @@ mod tests {
             transcript,
         };
         let notes = vec![
-            told(1, "pi", "/w/a", Transcript::NotRead),
+            told(1, "codex", "/w/a", Transcript::NotRead),
             told(
                 2,
                 "claude",

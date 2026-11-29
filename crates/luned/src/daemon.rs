@@ -249,6 +249,7 @@ pub async fn serve(
     let (end, ending) = oneshot::channel();
     let claude_folder = claude::folder();
     let agy_folder = agy::folder();
+    let pi_folder = pi::folder();
     let watchers = Arc::new(Watchers::default());
     let owns = Arc::new(AtomicBool::new(false));
     follow(
@@ -256,6 +257,7 @@ pub async fn serve(
         &claim.folder,
         claude_folder.clone(),
         agy_folder.clone(),
+        pi_folder.clone(),
     )?;
     tokio::spawn(stand(watchers.clone(), owns.clone(), bound.clone(), end));
     owns::follow(
@@ -282,6 +284,7 @@ pub async fn serve(
     let transcript_folders = transcripts::Folders {
         claude: claude_folder.clone(),
         agy: agy_folder.clone(),
+        pi: pi_folder.clone(),
     };
     if transcript_folders.any() {
         topics::follow(
@@ -304,6 +307,7 @@ pub async fn serve(
         machine,
         claude_folder,
         agy_folder,
+        pi_folder,
         core,
         watchers,
         bridges,
@@ -449,6 +453,7 @@ fn follow(
     folder: &Path,
     claude_folder: Option<PathBuf>,
     agy_folder: Option<PathBuf>,
+    pi_folder: Option<PathBuf>,
 ) -> io::Result<()> {
     match &claude_folder {
         Some(claude_dir) => {
@@ -497,7 +502,7 @@ fn follow(
         claude_status_pids,
         tell,
     )?;
-    let mut files = pi::AgentFiles::new(folder, pi::folder());
+    let mut files = pi::AgentFiles::new(folder, pi_folder);
     let dir = files.dir().to_owned();
     let read = move || files.scan();
     let tell = {
@@ -683,6 +688,7 @@ struct Host {
     machine: Option<MachineId>,
     claude_folder: Option<PathBuf>,
     agy_folder: Option<PathBuf>,
+    pi_folder: Option<PathBuf>,
     core: SyncSender<Command>,
     watchers: Arc<Watchers>,
     bridges: Arc<Bridges>,
@@ -979,6 +985,7 @@ impl Daemon for Host {
         let folders = transcripts::Folders {
             claude: self.claude_folder.clone(),
             agy: self.agy_folder.clone(),
+            pi: self.pi_folder.clone(),
         };
         if !folders.any() {
             return Ok(Response::new(TranscriptEndsResponse::default()));
@@ -2493,6 +2500,7 @@ mod tests {
                 machine: None,
                 claude_folder: None,
                 agy_folder: None,
+                pi_folder: None,
                 core,
                 watchers: Arc::default(),
                 bridges: Arc::default(),

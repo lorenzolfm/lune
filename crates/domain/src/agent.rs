@@ -691,8 +691,8 @@ const CLAUDE_CODE_TOPICS: TopicSource = TopicSource::Transcript {
     terminal_title: true,
 };
 
-const PI_TOPICS: TopicSource = TopicSource::No {
-    why: "pi's session transcripts are not read by luned yet",
+const PI_TOPICS: TopicSource = TopicSource::Transcript {
+    terminal_title: false,
 };
 
 const ANTIGRAVITY_TOPICS: TopicSource = TopicSource::Transcript {
@@ -987,7 +987,7 @@ mod tests {
         assert!(Harness::ClaudeCode.topics().has_terminal_title());
         assert!(Harness::Antigravity.topics().has_transcript());
         assert!(!Harness::Antigravity.topics().has_terminal_title());
-        assert!(!Harness::Pi.topics().has_transcript());
+        assert!(Harness::Pi.topics().has_transcript());
         assert!(!Harness::Pi.topics().has_terminal_title());
         assert!(!Harness::Codex.topics().has_transcript());
         assert!(!Harness::Codex.topics().has_terminal_title());
