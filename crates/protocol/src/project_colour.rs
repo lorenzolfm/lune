@@ -9,6 +9,27 @@ pub const ALL: [Rgb; 6] = [
     moonlight::GREEN,
 ];
 
+const _: () = assert!(apart(&ALL));
+
+const fn same(one: Rgb, other: Rgb) -> bool {
+    one.red == other.red && one.green == other.green && one.blue == other.blue
+}
+
+const fn apart(hues: &[Rgb]) -> bool {
+    let mut at = 0;
+    while at < hues.len() {
+        let mut next = at + 1;
+        while next < hues.len() {
+            if same(hues[at], hues[next]) {
+                return false;
+            }
+            next += 1;
+        }
+        at += 1;
+    }
+    true
+}
+
 #[must_use]
 pub fn of(project: u64) -> Rgb {
     let count = u64::try_from(ALL.len()).expect("six colours");
@@ -32,8 +53,7 @@ mod tests {
     }
 
     #[test]
-    fn no_two_projects_in_a_row_of_six_share_a_colour() {
-        let distinct: std::collections::HashSet<Rgb> = ALL.into_iter().collect();
-        assert_eq!(distinct.len(), ALL.len());
+    fn hues_with_a_repeat_are_not_apart() {
+        assert!(!apart(&[BLUE, YELLOW, BLUE]));
     }
 }

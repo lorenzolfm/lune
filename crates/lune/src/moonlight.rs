@@ -1,5 +1,4 @@
 use lune_protocol::moonlight::{self, Rgb};
-use lune_protocol::project_colour;
 use ratatui::style::Color;
 
 pub const fn colour_of(Rgb { red, green, blue }: Rgb) -> Color {
@@ -20,10 +19,6 @@ pub const CYAN: Color = colour_of(moonlight::CYAN);
 pub const PEACH: Color = colour_of(moonlight::PEACH);
 pub const MUTE: Color = colour_of(moonlight::MUTE);
 pub const ACCENT: Color = colour_of(moonlight::ACCENT);
-
-pub fn project(id: u64) -> Color {
-    colour_of(project_colour::of(id))
-}
 
 #[cfg(test)]
 pub fn all() -> [Color; 13] {

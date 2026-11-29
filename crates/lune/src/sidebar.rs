@@ -17,6 +17,7 @@ use lune_domain::rows::{self, FlowRow, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{Mergeability, ParsedPullRequests, PullRequest, State, Verdict};
+use lune_protocol::project_colour;
 use lune_protocol::said::Said;
 use lune_protocol::shell::{Doing, Ending, Front};
 use lune_protocol::telemetry::{AgentTelemetry, AgentUsage};
@@ -9005,7 +9006,7 @@ pub fn lit(
 }
 
 pub(crate) fn colour_of(project: ProjectId) -> Color {
-    moonlight::project(project.get())
+    moonlight::colour_of(project_colour::of(project.get()))
 }
 
 fn margin(here: bool) -> Span<'static> {
@@ -9902,7 +9903,7 @@ mod tests {
                 cell.symbol(),
                 cell.fg
             );
-            let named = lune_protocol::project_colour::ALL
+            let named = project_colour::ALL
                 .map(moonlight::colour_of)
                 .contains(&cell.bg)
                 && cell.fg == moonlight::INK;
