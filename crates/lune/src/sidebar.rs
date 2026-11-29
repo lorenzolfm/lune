@@ -9936,7 +9936,7 @@ mod tests {
     fn in_moonlight(buffer: &Buffer, backgrounds: &[Color]) {
         for cell in buffer.content() {
             assert!(
-                moonlight::ALL.contains(&cell.fg),
+                moonlight::all().contains(&cell.fg),
                 "{:?} in {:?}",
                 cell.symbol(),
                 cell.fg

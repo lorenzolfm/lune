@@ -729,7 +729,7 @@ mod tests {
         );
         for cell in buffer.content().iter().filter(|cell| cell.symbol() != "z") {
             assert!(
-                moonlight::ALL.contains(&cell.fg),
+                moonlight::all().contains(&cell.fg),
                 "{:?} in {:?}",
                 cell.symbol(),
                 cell.fg

@@ -160,37 +160,50 @@ const fn rgb(red: u8, green: u8, blue: u8) -> Rgb {
     Rgb { red, green, blue }
 }
 
-const fn moon(moonlight::Rgb { red, green, blue }: moonlight::Rgb) -> Rgb {
+const fn rgb_of(moonlight::Rgb { red, green, blue }: moonlight::Rgb) -> Rgb {
     rgb(red, green, blue)
+}
+
+const fn same(one: Rgb, other: Rgb) -> bool {
+    one.red == other.red && one.green == other.green && one.blue == other.blue
 }
 
 impl From<moonlight::Rgb> for Rgb {
     fn from(colour: moonlight::Rgb) -> Rgb {
-        moon(colour)
+        rgb_of(colour)
     }
 }
 
 const MOONLIGHT: Palette = Palette {
-    foreground: moon(moonlight::TEXT),
-    background: moon(moonlight::INK),
+    foreground: rgb_of(moonlight::TEXT),
+    background: rgb_of(moonlight::INK),
     ansi: [
-        moon(moonlight::LIFTED),
-        moon(moonlight::RED),
-        moon(moonlight::GREEN),
-        moon(moonlight::YELLOW),
-        moon(moonlight::BLUE),
-        moon(moonlight::MAUVE),
-        moon(moonlight::CYAN),
-        moon(moonlight::TEXT),
-        moon(moonlight::MUTE),
-        moon(moonlight::RED),
-        moon(moonlight::GREEN),
-        moon(moonlight::YELLOW),
-        moon(moonlight::BLUE),
-        moon(moonlight::MAUVE),
-        moon(moonlight::CYAN),
-        moon(moonlight::TEXT),
+        rgb_of(moonlight::LIFTED),
+        rgb_of(moonlight::RED),
+        rgb_of(moonlight::GREEN),
+        rgb_of(moonlight::YELLOW),
+        rgb_of(moonlight::BLUE),
+        rgb_of(moonlight::MAUVE),
+        rgb_of(moonlight::CYAN),
+        rgb_of(moonlight::TEXT),
+        rgb_of(moonlight::MUTE),
+        rgb_of(moonlight::RED),
+        rgb_of(moonlight::GREEN),
+        rgb_of(moonlight::YELLOW),
+        rgb_of(moonlight::BLUE),
+        rgb_of(moonlight::MAUVE),
+        rgb_of(moonlight::CYAN),
+        rgb_of(moonlight::TEXT),
     ],
+};
+
+const _: () = assert!(!same(MOONLIGHT.foreground, MOONLIGHT.background));
+const _: () = {
+    let mut index = 0;
+    while index < MOONLIGHT.ansi.len() {
+        assert!(!same(MOONLIGHT.ansi[index], MOONLIGHT.background));
+        index += 1;
+    }
 };
 
 fn greeting() -> mux::Greeting {

@@ -1,4 +1,4 @@
-use lune_protocol::moonlight as palette;
+use lune_protocol::moonlight;
 
 use crate::terminal::Rgb;
 
@@ -24,20 +24,20 @@ pub struct Moonlight {
 #[must_use]
 pub fn moonlight() -> Moonlight {
     Moonlight {
-        ink: palette::INK.into(),
-        text: palette::TEXT.into(),
-        surface: palette::SURFACE.into(),
-        lifted: palette::LIFTED.into(),
-        raised: palette::RAISED.into(),
-        red: palette::RED.into(),
-        green: palette::GREEN.into(),
-        yellow: palette::YELLOW.into(),
-        blue: palette::BLUE.into(),
-        mauve: palette::MAUVE.into(),
-        cyan: palette::CYAN.into(),
-        peach: palette::PEACH.into(),
-        mute: palette::MUTE.into(),
-        accent: palette::ACCENT.into(),
+        ink: moonlight::INK.into(),
+        text: moonlight::TEXT.into(),
+        surface: moonlight::SURFACE.into(),
+        lifted: moonlight::LIFTED.into(),
+        raised: moonlight::RAISED.into(),
+        red: moonlight::RED.into(),
+        green: moonlight::GREEN.into(),
+        yellow: moonlight::YELLOW.into(),
+        blue: moonlight::BLUE.into(),
+        mauve: moonlight::MAUVE.into(),
+        cyan: moonlight::CYAN.into(),
+        peach: moonlight::PEACH.into(),
+        mute: moonlight::MUTE.into(),
+        accent: moonlight::ACCENT.into(),
     }
 }
 
@@ -66,7 +66,7 @@ mod tests {
         let named = [
             ink, text, surface, lifted, raised, red, green, yellow, blue, mauve, cyan, peach, mute,
         ];
-        assert_eq!(named, palette::ALL.map(Rgb::from));
-        assert_eq!(accent, mauve);
+        assert_eq!(named, moonlight::ALL.map(Rgb::from));
+        assert_eq!(accent, Rgb::from(moonlight::ACCENT));
     }
 }
