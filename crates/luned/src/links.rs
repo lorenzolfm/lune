@@ -6,8 +6,8 @@ use std::io::{self, ErrorKind};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
 use lune_protocol::said::Said;
@@ -38,7 +38,8 @@ const READ_BY_WORKTREES: &str = "lune reads a bare repository only through its w
 
 const ASKING: Duration = Duration::from_secs(30);
 
-pub const PATIENCE: Duration = Duration::from_secs(3 * MAKING.as_secs() + ASKING.as_secs() + 60);
+pub const PATIENCE: Duration =
+    Duration::from_secs(BASING_MOST.as_secs() + MAKING.as_secs() + ASKING.as_secs() + 60);
 
 pub const WORKTREE_PATIENCE: Duration = Duration::from_secs(MAKING.as_secs() + 60);
 
@@ -1385,10 +1386,64 @@ fn page(link: &Link) -> Result<Link, String> {
     Link::parse(said).ok_or_else(|| format!("gh issue view said {said}, which is no link"))
 }
 
-static BASING: Mutex<()> = Mutex::new(());
+const BASING_MOST: Duration = Duration::from_secs(2 * MAKING.as_secs());
+
+struct Basing {
+    busy: Mutex<bool>,
+    freed: Condvar,
+}
+
+static BASING: Basing = Basing {
+    busy: Mutex::new(false),
+    freed: Condvar::new(),
+};
+
+struct Based(&'static Basing);
+
+impl Basing {
+    fn taken(&'static self, until: Instant) -> Result<Based, String> {
+        let busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let wait = until.saturating_duration_since(Instant::now());
+        let waited = self.freed.wait_timeout_while(busy, wait, |busy| *busy);
+        let (mut busy, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        if *busy {
+            return Err(basing_ran_out());
+        }
+        *busy = true;
+        Ok(Based(self))
+    }
+}
+
+impl Drop for Based {
+    fn drop(&mut self) {
+        let Based(basing) = self;
+        let mut busy = basing.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(*busy, "a branch is made by one at a time");
+        *busy = false;
+        drop(busy);
+        basing.freed.notify_one();
+    }
+}
+
+fn basing_ran_out() -> String {
+    let minutes = BASING_MOST.as_secs() / 60;
+    format!("nothing made: making the branch ran out of its {minutes} minutes")
+}
+
+fn basing_left(until: Instant) -> Result<Duration, String> {
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(basing_ran_out());
+    }
+    Ok(left.min(MAKING))
+}
 
 fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
-    let _basing = BASING.lock().unwrap_or_else(PoisonError::into_inner);
+    base_by(dir, remote, branch, Instant::now() + BASING_MOST)
+}
+
+fn base_by(dir: &str, remote: &str, branch: &str, until: Instant) -> Result<(), String> {
+    let _based = BASING.taken(until)?;
     let head = format!("refs/heads/{branch}");
     let mut git = Git::at(dir, "rev-parse");
     git.args(["--verify", "--quiet"]);
@@ -1401,20 +1456,26 @@ fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
     } else {
         vec!["HEAD"]
     };
-    let said_by_remote = advertised(dir, remote, &asked)?;
-    let said = default_branch(&said_by_remote)
-        .ok_or_else(|| format!("{remote} did not say which branch its HEAD is on"))?;
-    let default = NamedBranch::parse(dir, said, ANSWER)?.ok_or_else(|| {
-        format!("{remote} said its HEAD is on {said:?}, which no branch is named")
-    })?;
+    let said_by_remote = advertised(dir, remote, &asked, basing_left(until)?)?;
     let said_by_origin = if from_origin {
         said_by_remote.clone()
     } else {
-        advertised(dir, ORIGIN, &[&head])?
+        advertised(dir, ORIGIN, &[&head], basing_left(until)?)?
     };
     let pushed = said_by_origin
         .lines()
         .any(|line| line.split('\t').nth(1) == Some(head.as_str()));
+    let default = match default_branch(&said_by_remote) {
+        Some(said) => NamedBranch::parse(dir, said, ANSWER)?.ok_or_else(|| {
+            format!("{remote} said its HEAD is on {said:?}, which no branch is named")
+        }),
+        None => Err(format!("{remote} did not say which branch its HEAD is on")),
+    };
+    let default = match default {
+        Ok(default) => default,
+        Err(_) if pushed => return Ok(()),
+        Err(why) => return Err(why),
+    };
     let at = |command| Git::at(dir, command);
     git::point(at, Symbolic::RemoteHead(remote), &default, ANSWER)?;
     let tracked = format!("+refs/heads/{default}:refs/remotes/{remote}/{default}");
@@ -1424,16 +1485,16 @@ fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
     } else {
         vec![remote, tracked.as_str(), made.as_str()]
     };
-    fetch_all_or_none(dir, &fetched)
+    fetch_all_or_none(dir, &fetched, basing_left(until)?)
 }
 
-fn advertised(dir: &str, remote: &str, names: &[&str]) -> Result<String, String> {
+fn advertised(dir: &str, remote: &str, names: &[&str], limit: Duration) -> Result<String, String> {
     assert!(!names.is_empty(), "ls-remote is asked for named refs only");
     let mut git = Git::at(dir, "ls-remote");
     git.arg("--symref");
     let ran = git
         .named(std::iter::once(remote).chain(names.iter().copied()))
-        .run_alone(MAKING)
+        .run_alone(limit)
         .map_err(|error| format!("git ls-remote could not be run: {error}"))?;
     let said = ran
         .answer()
@@ -1448,12 +1509,12 @@ fn default_branch(said: &str) -> Option<&str> {
     })
 }
 
-fn fetch_all_or_none(dir: &str, args: &[&str]) -> Result<(), String> {
+fn fetch_all_or_none(dir: &str, args: &[&str], limit: Duration) -> Result<(), String> {
     let mut git = Git::at(dir, "fetch");
-    git.args(["--atomic", "--quiet"]);
+    git.args(["--atomic", "--quiet", "--refmap="]);
     let ran = git
         .named(args)
-        .run_alone(MAKING)
+        .run_alone(limit)
         .map_err(|error| format!("git fetch could not be run: {error}"))?;
     ran.answer()
         .map(drop)
@@ -2353,6 +2414,45 @@ mod tests {
         let at = |command| Git::at(&clone, command);
         let pointed = git::pointed(at, Symbolic::RemoteHead(ORIGIN), ANSWER);
         assert_eq!(pointed, Ok(Some("main".to_owned())));
+    }
+
+    #[test]
+    fn a_branch_waiting_behind_another_past_its_time_is_not_made() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_, clone) = moved_clone(scratch.path());
+        let held = BASING.taken(Instant::now() + BASING_MOST).unwrap();
+        let refused = base_by(&clone, ORIGIN, "issue-1", Instant::now()).unwrap_err();
+        drop(held);
+        assert_eq!(refused, basing_ran_out());
+        let issue = "refs/heads/issue-1";
+        assert_eq!(git(&clone, &["rev-parse", "--verify", "-q", issue]), None);
+    }
+
+    #[test]
+    fn a_pushed_branch_needs_no_default_from_a_remote_whose_head_is_on_no_branch() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (up, clone) = moved_clone(scratch.path());
+        assert!(git(&up, &["branch", "issue-1"]).is_some());
+        assert!(git(&up, &["checkout", "-q", "--detach"]).is_some());
+        assert_eq!(base(&clone, ORIGIN, "issue-1"), Ok(()));
+        let issue = "refs/heads/issue-1";
+        assert_eq!(git(&clone, &["rev-parse", "--verify", "-q", issue]), None);
+        let refused = base(&clone, ORIGIN, "issue-2").unwrap_err();
+        assert!(refused.contains("did not say which branch"), "{refused}");
+    }
+
+    #[test]
+    fn a_branch_is_made_whatever_the_clone_fetches_its_remote_s_branches_into() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (up, clone) = moved_clone(scratch.path());
+        let fetch = ["config", "remote.origin.fetch", "refs/heads/*:refs/heads/*"];
+        assert!(git(&clone, &fetch).is_some());
+        let main = || git(&clone, &["rev-parse", "refs/heads/main"]);
+        let was = main();
+        assert_eq!(base(&clone, ORIGIN, "issue-1"), Ok(()));
+        assert_eq!(main(), was);
+        let now = git(&up, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&clone, &["rev-parse", "refs/heads/issue-1"]), now);
     }
 
     #[test]
