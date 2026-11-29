@@ -356,26 +356,25 @@ fn print_past_steps(flow: &FlowSummary) {
     if flow.past_steps.is_empty() {
         return;
     }
+    let past_steps = match flows::PastStep::list_of_api(&flow.past_steps) {
+        Ok(past_steps) => past_steps,
+        Err(why) => {
+            println!("past steps: {why}");
+            return;
+        }
+    };
     let harness = Harness::said(Some(flow.harness));
-    let unshown = flow.past_steps.len().saturating_sub(flows::PAST_STEPS_MAX);
-    if unshown > 0 {
-        println!(
-            "luned sent {} past steps, more than {}; the oldest {unshown} are left out",
-            flow.past_steps.len(),
-            flows::PAST_STEPS_MAX
-        );
-    }
     println!("past steps, resumed from the worktree's folder:");
-    for step in &flow.past_steps[unshown..] {
+    for step in &past_steps {
         match &harness {
             Ok(harness) => println!(
                 "  {}: {} {} {}",
                 step.name,
                 harness.program(),
                 harness.resumes(),
-                step.session_id
+                step.session_id.as_str()
             ),
-            Err(_) => println!("  {}: session {}", step.name, step.session_id),
+            Err(_) => println!("  {}: session {}", step.name, step.session_id.as_str()),
         }
     }
 }

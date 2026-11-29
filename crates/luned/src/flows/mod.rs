@@ -101,7 +101,7 @@ struct WorkerDone {
 enum WorkerKind {
     PrPoll,
     Operation,
-    OpenStep { stop: PathBuf },
+    OpenStep { stop: PathBuf, view_name: String },
 }
 
 struct WorkerSlot {
@@ -520,10 +520,8 @@ impl Actor {
             return Err("worktree has no active flow".to_owned());
         };
         let held_view = match &run.phase {
-            FlowPhase::Paused(paused)
-                if !matches!(control, FlowControl::Pause | FlowControl::Abort) =>
-            {
-                paused.view
+            FlowPhase::Paused(_) if !matches!(control, FlowControl::Pause | FlowControl::Abort) => {
+                run.active_view()
             }
             _ => None,
         };
@@ -735,7 +733,7 @@ impl Actor {
     }
 
     fn abandoned(&mut self, done: WorkerDone) {
-        let WorkerKind::OpenStep { stop } = done.kind else {
+        let WorkerKind::OpenStep { stop, view_name } = done.kind else {
             return;
         };
         let Some(FlowEvent::ViewOpened { view }) = done.event else {
@@ -748,9 +746,10 @@ impl Actor {
                 done.worktree
             ));
         }
-        let effects = self
-            .registry
-            .handle(done.worktree, FlowEvent::AbandonedViewOpened { view });
+        let effects = self.registry.handle(
+            done.worktree,
+            FlowEvent::AbandonedViewOpened { view, view_name },
+        );
         log_alerts(effects);
         self.dirty = true;
         let adopted = self
@@ -1260,7 +1259,10 @@ impl Actor {
             };
             ops::unattended_step_argv(&lune_bin, harness, &stage_label, &files, timeout_secs)
         };
-        let kind = WorkerKind::OpenStep { stop };
+        let kind = WorkerKind::OpenStep {
+            stop,
+            view_name: opening.view_name.clone(),
+        };
         self.spawn_open_terminal(worktree, generation, kind, opening, argv, worker_tx)
     }
 
@@ -1723,7 +1725,7 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the failed step pauses the flow: {:?}", h.phase());
         };
-        assert_eq!(paused.view, Some(step_view));
+        assert_eq!(paused.step.and_then(|step| step.view), Some(step_view));
     }
 
     #[test]
@@ -1874,7 +1876,7 @@ mod tests {
             panic!("the flow stays paused: {:?}", h.phase());
         };
         assert!(
-            paused.view.is_some(),
+            paused.step.is_some_and(|step| step.view.is_some()),
             "the pause holds the late step's view"
         );
 
