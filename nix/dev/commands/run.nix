@@ -2,16 +2,22 @@
   pkgs,
   buildTools,
   compileEnv,
+  testRun,
   ...
 }:
 {
   name = "run";
   usage = "[args...]";
-  help = "the daemon, cargo run of luned";
-  tools = buildTools ++ [ pkgs.git ];
+  help = "the daemon, luned built with the packages the tests build";
+  tools = buildTools ++ [
+    pkgs.git
+    pkgs.jq
+  ];
   inheritPath = true;
   text = ''
     ${compileEnv}
-    exec cargo run --locked -p luned --bin luned "$@"
+    cargo build --locked ${testRun}
+    target="$(cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)/debug"
+    exec "$target/luned" "$@"
   '';
 }

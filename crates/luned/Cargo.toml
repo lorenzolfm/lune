@@ -20,7 +20,7 @@ lune-protocol = { path = "../protocol" }
 notify = "8.2.0"
 prost = "0.14.4"
 prost-types = "0.14.4"
-rustix = { version = "1.1.4", features = ["event", "fs", "param", "process", "pty", "system", "termios", "time"] }
+rustix = { version = "1.1.4", features = ["event", "fs", "param", "process", "pty", "stdio", "system", "termios", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3.27.0"

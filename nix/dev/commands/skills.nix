@@ -2,6 +2,7 @@
   pkgs,
   buildTools,
   compileEnv,
+  testRun,
   ...
 }:
 {
@@ -19,7 +20,7 @@
   text = ''
     ${compileEnv}
     dir="$(cd "''${1:-$DEV_HERE}" && pwd -P)"
-    LUNE_SKILLS_DIR="$dir" cargo test --locked -p luned --lib \
+    LUNE_SKILLS_DIR="$dir" cargo test --locked ${testRun} --lib \
       skills::tests::the_finder_finds_what_claude_code_runs -- --ignored --exact
   '';
 }

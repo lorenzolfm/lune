@@ -368,7 +368,7 @@
             checksArgs
             // {
               pname = "luned-checks";
-              cargoExtraArgs = "--locked ${daemonPackages}";
+              cargoExtraArgs = "--locked ${testRun}";
               doCheck = true;
               disallowedRequisites = [
                 toolchain
@@ -478,7 +478,7 @@
               cargoExtraArgs = "--locked";
               cargoClippyExtraArgs = "${vendoredClippyRun} -- -D warnings";
               postBuild = ''
-                cargoWithProfile clippy --locked ${daemonPackages} -- -D warnings
+                cargoWithProfile clippy --locked ${testRun} -- -D warnings
               '';
               doCheck = false;
               doInstallCargoArtifacts = false;
@@ -547,7 +547,7 @@
               cargoArtifacts = clippyCrossDeps;
               cargoClippyExtraArgs = "${vendoredClippyRun} -- -D warnings";
               postBuild = ''
-                cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} ${daemonPackages} -- -D warnings
+                cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} ${testRun} -- -D warnings
               '';
               doInstallCargoArtifacts = false;
               allowedReferences = [ ];
