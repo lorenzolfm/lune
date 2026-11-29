@@ -27,7 +27,7 @@ const MENU: &str = "\x1b[97;3u";
 
 const ESC: &str = "\x1b[27u";
 
-const MENU_ROOT: &str = "n  New ▸";
+const MENU_ROOT: &str = "t  Terminal ▸";
 
 const MENU_GIT: &str = "g  Git ▸";
 

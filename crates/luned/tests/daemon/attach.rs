@@ -42,23 +42,21 @@ const PROJECTS: &str = "\x1b[111;9u";
 
 const ESC: &str = "\x1b[27u";
 
-const MENU_SHOWS: &str = "n  New ▸";
-
-const FOR_TERMINALS: &str = "the menu is for terminals";
+const MENU_SHOWS: &str = "t  Terminal ▸";
 
 const LEGEND: &str = " /  Search";
 
 const WELCOMES: &str = "d d  close it";
 
-const CLOSE: &str = "\x1b[97;3udd";
+const CLOSE: &str = "\x1b[97;3utd";
 
-const WELCOME: &str = "\x1b[97;3unh";
+const WELCOME: &str = "\x1b[97;3uth";
 
-const REVIEW: &str = "\x1b[97;3unr";
+const REVIEW: &str = "\x1b[97;3urd";
 
-const PANES: &str = "\x1b[97;3us";
+const PANES: &str = "\x1b[97;3ulp";
 
-const TABS: &str = "\x1b[97;3ut";
+const TABS: &str = "\x1b[97;3ult";
 
 fn as_panes(owned: &Owned, window: &mut Window, folder: &Path) {
     window.send(PANES);
@@ -363,10 +361,10 @@ fn the_menu_and_its_note_over_the_view_give_the_keys_back_as_they_close() {
     window.send(WELCOME);
     window.spot_of(WELCOMES);
     window.send(MENU);
-    window.spot_of(FOR_TERMINALS);
-    window.send("x");
-    eventually("a key closes the note", || {
-        (!window.shows(FOR_TERMINALS)).then_some(())
+    window.spot_of(MENU_SHOWS);
+    window.send(ESC);
+    eventually("Esc closes the menu over welcome", || {
+        (!window.shows(MENU_SHOWS)).then_some(())
     });
     window.send("dd");
     eventually("the welcome view has the keys again", || {
@@ -382,8 +380,10 @@ fn super_k_runs_an_action_and_asks_for_a_name_in_its_own_box() {
     eventually("lune shows work", || shown(&owned, &dir.path));
     window.seated("work/main");
     window.send(PALETTE);
-    window.spot_of("─ Actions ");
-    window.send("new view\r");
+    window.spot_of("─ Commands ");
+    window.send("terminal\r");
+    window.spot_of("─ Terminal ");
+    window.send("open\r");
     eventually("the palette opens a second terminal", || {
         let terminals = shown(&owned, &dir.path)?.terminals;
         let found = terminals
@@ -391,13 +391,15 @@ fn super_k_runs_an_action_and_asks_for_a_name_in_its_own_box() {
             .filter(|it| matches!(it.found, Some(Found::Key(_))));
         let screen = window.screen();
         let ready = found.count() == 2
-            && !screen.iter().any(|line| line.contains("─ Actions "))
+            && !screen.iter().any(|line| line.contains("─ Commands "))
             && sidebar_view_rows(&screen, "work/main") == 2
             && seats_in(&screen, "work/main");
         ready.then_some(())
     });
     window.send(PALETTE);
-    window.spot_of("─ Actions ");
+    window.spot_of("─ Commands ");
+    window.send("terminal\r");
+    window.spot_of("─ Terminal ");
     window.send("rename\r");
     window.spot_of("its new name");
     window.send("logs\r");
@@ -438,8 +440,8 @@ fn a_view_opened_from_the_sidebar_or_its_menu_takes_the_keys() {
     as_panes(&owned, &mut window, &dir.path);
     let mut before = tops(&window);
     for (keys, count) in [
-        (format!("{SIDEBAR}nv"), 2),
-        (format!("{SIDEBAR}{MENU}nv"), 3),
+        (format!("{SIDEBAR}mto"), 2),
+        (format!("{SIDEBAR}{MENU}to"), 3),
     ] {
         window.send(&keys);
         let drawn = eventually(&format!("{count} terminals are drawn"), || {
@@ -467,7 +469,7 @@ fn a_view_opened_from_the_sidebar_or_its_menu_takes_the_keys() {
         );
         before = drawn;
     }
-    window.send(&format!("{SIDEBAR}nh"));
+    window.send(&format!("{SIDEBAR}mth"));
     eventually("a welcome view is drawn", || {
         (tops(&window).len() == 4 && window.shows(WELCOMES)).then_some(())
     });
@@ -506,8 +508,10 @@ fn a_worktree_opened_or_made_while_lune_shows_none_takes_the_keys() {
     window.send(TYPED);
     window.spot_of(PRINTED);
     unshow(&mut window);
-    window.send("ow");
-    eventually("o w lists main", || window.shows("not open").then_some(()));
+    window.send("mwo");
+    eventually("m w o lists main", || {
+        window.shows("not open").then_some(())
+    });
     window.send("\r");
     typed_in(&mut window, &dir.path, 1);
     unshow(&mut window);
@@ -533,7 +537,7 @@ fn a_menu_opened_while_a_project_is_made_keeps_the_keys() {
     eventually("the typed folder is listed", || {
         window.shows(" new project ").then_some(())
     });
-    window.send(&format!("\r{SIDEBAR}n"));
+    window.send(&format!("\r{SIDEBAR}mt"));
     eventually("lune shows the new project's worktree", || {
         shown(&owned, &other.path)
     });
@@ -541,7 +545,7 @@ fn a_menu_opened_while_a_project_is_made_keeps_the_keys() {
         window.shows(" other ").then_some(())
     });
     eventually("the menu opened meanwhile stays open", || {
-        window.shows("─ New ─").then_some(())
+        window.shows("─ Terminal ─").then_some(())
     });
 }
 

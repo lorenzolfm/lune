@@ -8,12 +8,13 @@ and on the others you watch, and what the agent in each terminal is doing.
 - A **project** is a folder: the root of a clone that
   [`wt clone`](https://github.com/lorenzolfm/wt) made, which holds each of its
   worktrees, or a plain folder, whose one worktree is the folder itself.
-- A **worktree** has a row in the sidebar once you open it. Its **views** are
+- A **worktree** has a row in the sidebar once you open it. Its **terminals** are
   terminals of `lune-mux`, lune's own multiplexer, each running a shell or an
-  agent (Claude Code, pi, Antigravity or Codex).
-- **luned**, lune's daemon, keeps the projects, their worktrees and their views,
-  and watches the agents in them. It outlives `lune`, so the shells and agents
-  keep running when you close it.
+  agent (Claude Code, pi, Antigravity or Codex); a worktree can also hold
+  embedded browser views and diff review views.
+- **luned**, lune's daemon, keeps the projects, their worktrees and their
+  terminals, and watches the agents in them. It outlives `lune`, so the shells
+  and agents keep running when you close it.
 - luned can watch other machines over ssh, and an iPhone app reaches it over
   Tailscale.
 
@@ -39,7 +40,7 @@ lune calls these programs when it finds them on the `PATH`:
 | `gh`, logged in | pull requests, issues and their checks |
 | `zoxide` | the folders you work in, to open as projects |
 | `eza` | listing a folder's contents |
-| `claude`, `pi`, `agy`, `codex` | the agents a view runs; the one picked last in lune's menu also answers its ask box, writes its briefs and the issues it files (with `agy` or `codex` picked, the ask box that runs lune's commands is `claude`'s, as nothing holds either to them; `codex` answers and writes without your `config.toml`, on its default model; no flow runs on `codex` yet) |
+| `claude`, `pi`, `agy`, `codex` | the agents a terminal runs; the one picked last in lune's menu or palette also answers its ask box, writes its briefs and the issues it files (with `agy` or `codex` picked, the ask box that runs lune's commands is `claude`'s, as nothing holds either to them; `codex` answers and writes without your `config.toml`, on its default model; no ship runs on `codex` yet) |
 | `ssh` | watching another machine, which needs lune installed there too |
 
 lune makes worktrees with [wt](https://github.com/lorenzolfm/wt)'s code, built
@@ -57,8 +58,12 @@ lune --help          # every command
 ```
 
 `lune` starts luned if none runs, and luned starts `lune-mux` when it needs a
-terminal. `Alt a` opens the menu and `Super k` the palette, which list each
-action with its key.
+terminal. `Alt a` (or `m` in the sidebar) opens the which-key command menu, and
+`Super k` opens the two-step command palette — both share the same domain-first
+commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,
+`Agent`, `Browser`, `Brief`, `Machine`, `Git`, `Voice`, `Layout`, `Quit`).
+`Super j`, `Super o`, and `Ctrl b` jump directly to worktrees, projects, and
+agents.
 
 [`skills/lune/SKILL.md`](skills/lune/SKILL.md) teaches an agent the `lune`
 commands, and is the best tour of what they do.

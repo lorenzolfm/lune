@@ -430,7 +430,7 @@ mod tests {
 
     fn remote(name: &str, on: &str) -> Remote {
         Remote {
-            name: name.to_owned(),
+            name: lune_protocol::said::Said::new(name.to_owned()).unwrap(),
             on: github(on),
         }
     }

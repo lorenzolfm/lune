@@ -22,7 +22,7 @@ use crate::copied::Excerpt;
 use crate::due::Due;
 use crate::host::Event;
 use crate::machines::Machine;
-use crate::menu::{self, Hint, ProjectTarget, Target};
+use crate::menu::{self, Context, Focus, Hint, ProjectTarget};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, SpinnerFrame, ViewKey};
@@ -399,22 +399,22 @@ pub struct Ask {
 }
 
 impl Ask {
-    pub fn new(number: u64, target: &Target, dir: &Path) -> Self {
-        let works = match (target, target.machine()) {
-            (_, Machine::Local) => {
-                let cwd = target.cwd().map(|cwd| PathBuf::from(cwd.as_str()));
+    pub fn new(number: u64, context: &Context, dir: &Path) -> Self {
+        let works = match context.machine() {
+            Machine::Local => {
+                let cwd = context.cwd().map(|cwd| PathBuf::from(cwd.as_str()));
                 Works::Here(cwd.unwrap_or_else(|| dir.to_owned()))
             }
-            (_, Machine::Remote(on)) => Works::There {
+            Machine::Remote(on) => Works::There {
                 on: on.clone(),
-                cwd: target.cwd().cloned(),
+                cwd: context.cwd().cloned(),
             },
         };
         Ask {
             number,
             works,
             mode: AskMode::General {
-                highlighted: highlighted(target),
+                highlighted: highlighted(context),
                 pinned: None,
                 turned: None,
             },
@@ -1220,26 +1220,27 @@ fn plain(text: &str) -> String {
     spaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn highlighted(target: &Target) -> String {
-    let row = match target {
-        Target::Project(_, ProjectTarget { project, .. }) => {
+fn highlighted(context: &Context) -> String {
+    let row = match context.focus() {
+        Focus::View { worktree, view, .. } => {
+            let name = worktree.place.project.listed().name();
+            match view.view() {
+                ViewKey::Terminal(key) => format!("view {name}:{}", key.id),
+                ViewKey::Browser(_) => format!("a browser view in {name}"),
+            }
+        }
+        Focus::Worktree { worktree, .. } => format!(
+            "worktree {} of project {}",
+            worktree.name,
+            worktree.place.project.listed().name()
+        ),
+        Focus::Project(ProjectTarget { project, .. }) => {
             format!("project {}", project.listed().name())
         }
-        Target::Worktree(_, row) => {
-            format!(
-                "worktree {} of project {}",
-                row.name,
-                row.place.project.listed().name()
-            )
-        }
-        Target::View(_, row) => match row.view() {
-            ViewKey::Terminal(key) => format!("view {}:{}", row.listed().name(), key.id),
-            ViewKey::Browser(_) => format!("a browser view in {}", row.listed().name()),
-        },
-        Target::Machine(_) => "the header of this machine".to_owned(),
+        Focus::Machine => "the header of this machine".to_owned(),
     };
-    let cwd = target.cwd().map_or_default(|cwd| format!(", in {cwd}"));
-    let branch = target
+    let cwd = context.cwd().map_or_default(|cwd| format!(", in {cwd}"));
+    let branch = context
         .branch()
         .map(|branch| format!(", on branch {branch}"));
     let row = format!("{row}{cwd}{}", branch.unwrap_or_default());
@@ -1257,14 +1258,15 @@ mod tests {
     use crate::menu::{Cwd, Folder, Ran, ViewKind, ViewRow};
     use crate::sidebar::{Listed, ProjectRow, ViewPlace};
 
-    fn project_on(on: Machine) -> Target {
+    fn project_on(on: Machine) -> Context {
         let project = ProjectRow::of(Listed::new_project("lune", 3));
-        Target::Project(
+        Context::of_project(
             on,
             ProjectTarget {
                 project,
-                dir: "/w/lune".to_owned(),
+                dir: Directory::parse("/w/lune".to_owned()).unwrap(),
             },
+            menu::Origin::Sidebar,
         )
     }
 
@@ -1272,34 +1274,38 @@ mod tests {
         Machine::Remote("nixos".parse().unwrap())
     }
 
-    fn view_row_on(machine: Machine) -> Target {
+    fn view_row_on(machine: Machine) -> Context {
         let place = ViewPlace::new_in("lune", 3, 1, 4);
+        let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
+        let branch = lune_protocol::said::Said::new("feat/ask".to_owned());
         let row = ViewRow {
-            worktree: place.worktree().clone(),
             kind: ViewKind::Terminal {
                 key: place.view().terminal_key().unwrap(),
                 id: None,
                 ran: Ran::Unhooked,
             },
-            cwd: Cwd::of(
-                Some(Directory::parse("/w/lune/main".to_owned()).unwrap()),
-                |dir| {
-                    let branch = lune_protocol::said::Said::new("feat/ask".to_owned());
-                    Folder {
-                        dir,
-                        branch,
-                        repository: None,
-                        pull_request: None,
-                    }
-                },
-            ),
+            cwd: Cwd::of(Some(dir.clone()), |dir| Folder {
+                dir,
+                branch: branch.clone(),
+                repository: None,
+                pull_request: None,
+            }),
+        };
+        let worktree = menu::WorktreeRow {
+            place: place.worktree().clone(),
+            name: "main".to_owned(),
+            folder: dir,
+            branch,
+            repository: None,
+            pull_request: None,
             arranged: None,
             flow: None,
         };
-        Target::View(machine, row)
+        let project_dir = Directory::parse("/w/lune".to_owned()).unwrap();
+        Context::of_view(machine, project_dir, worktree, row, menu::Origin::Sidebar)
     }
 
-    fn view_row() -> Target {
+    fn view_row() -> Context {
         view_row_on(Machine::Local)
     }
 
@@ -1582,23 +1588,35 @@ mod tests {
             top(&mut session),
             "┌─ Ask ─────────────────── ~ on nixos ─┐"
         );
-        let browser_row = Target::View(
+        let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
+        let branch = lune_protocol::said::Said::new("feat/ask".to_owned());
+        let wt_place = sidebar::WorktreePlace {
+            project: sidebar::ProjectRow::new("lune", 1),
+            worktree: lune_domain::projects::WorktreeId::of(2).unwrap(),
+        };
+        let browser_row = Context::of_view(
             Machine::Local,
-            menu::ViewRow {
-                worktree: sidebar::WorktreePlace {
-                    project: sidebar::ProjectRow::new("lune", 1),
-                    worktree: lune_domain::projects::WorktreeId::of(2).unwrap(),
-                },
-                kind: menu::ViewKind::Browser(lune_domain::projects::ViewId::of(30).unwrap()),
-                cwd: menu::Cwd::At(menu::Folder {
-                    dir: Directory::parse("/w/lune/main".to_owned()).unwrap(),
-                    branch: lune_protocol::said::Said::new("feat/ask".to_owned()),
-                    repository: None,
-                    pull_request: None,
-                }),
+            Directory::parse("/w/lune".to_owned()).unwrap(),
+            menu::WorktreeRow {
+                place: wt_place,
+                name: "main".to_owned(),
+                folder: dir.clone(),
+                branch: branch.clone(),
+                repository: None,
+                pull_request: None,
                 arranged: None,
                 flow: None,
             },
+            menu::ViewRow {
+                kind: menu::ViewKind::Browser(lune_domain::projects::ViewId::of(30).unwrap()),
+                cwd: menu::Cwd::At(menu::Folder {
+                    dir,
+                    branch,
+                    repository: None,
+                    pull_request: None,
+                }),
+            },
+            menu::Origin::Sidebar,
         );
         let browser = Ask::new(6, &browser_row, Path::new("/w"));
         assert!(
@@ -1608,7 +1626,11 @@ mod tests {
             "{}",
             general_highlighted(&browser)
         );
-        let header = Ask::new(5, &Target::Machine(nixos()), Path::new("/w"));
+        let header = Ask::new(
+            5,
+            &Context::of_machine(nixos(), menu::Origin::Sidebar),
+            Path::new("/w"),
+        );
         assert_eq!(header.works, there(None));
         let row = "is the header of this machine: \"this\"";
         assert!(

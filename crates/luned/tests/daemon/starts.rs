@@ -34,7 +34,7 @@ use crate::worktree::{cloned_as_wt, git, worktree_added};
 
 pub const UNSHOWN: &str = "No worktree to show yet.";
 
-pub const SPLIT: &str = "\x1b[97;3unv";
+pub const SPLIT: &str = "\x1b[97;3uto";
 
 const CD_FEAT: &str = "cd ../feat && printf '\\033]7;file://localhost%s\\007' \"$PWD\"\r";
 
@@ -526,7 +526,7 @@ fn a_new_worktree_on_a_view_in_a_folder_of_a_project_shows_that_folder_in_the_pr
     });
     window.send(CD_FEAT);
     window.seated("work/feat");
-    window.send("\x1b[97;3unw");
+    window.send("\x1b[97;3uwnfeat\r");
     eventually("lune shows feat", || shown(&owned, &feat));
     let projects = projects_of(&owned);
     let folders: Vec<(&str, Vec<&str>)> = projects
@@ -810,9 +810,9 @@ fn super_shift_t_in_lune_revives_a_closed_view() {
 
     window.send("\x1b[97;3u");
     eventually("menu opens over the view", || {
-        (window.shows("n  New ▸") && window.shows("d  Close ▸")).then_some(())
+        (window.shows("t  Terminal ▸") && window.shows("w  Worktree ▸")).then_some(())
     });
-    window.send("dd");
+    window.send("td");
     eventually("closing the last view unviews lune", || {
         (shown(&owned, &dir.path).is_none() && window.shows(UNSHOWN)).then_some(())
     });

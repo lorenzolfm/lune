@@ -1540,10 +1540,6 @@ impl Viewed {
         self.layout.welcomes()
     }
 
-    pub fn browses(&self) -> bool {
-        self.layout.browses()
-    }
-
     pub fn browser(&mut self, view: ViewId, heard: embedded::Heard) -> Heeded {
         let failed = matches!(heard, embedded::Heard::Exited(embedded::Exit::Failed(_)));
         let title_before = self.browsers.title(view).map(str::to_owned);

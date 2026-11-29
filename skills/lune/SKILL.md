@@ -6,12 +6,14 @@ description: Drive lune for the user with the `lune` CLI - start work in a workt
 # Drive lune
 
 lune shows a sidebar of the user's projects, on this machine and on the others
-it watches, beside the views of the worktree they are on. A project is a folder:
-the root of a clone `wt clone` made, which holds each of its worktrees, or a plain
-folder, whose one worktree is the folder itself. A worktree has a row in the
-sidebar once it is opened. Its views are terminals of lune-mux, lune's own
-multiplexer, each running a shell or an agent. luned, lune's daemon, keeps
-the projects, their worktrees and their views, and the commands below ask it.
+it watches, beside the terminals of the worktree they are on. A project is a
+folder: the root of a clone `wt clone` made, which holds each of its worktrees,
+or a plain folder, whose one worktree is the folder itself. A worktree has a row
+in the sidebar once it is opened. Its terminals are terminals of lune-mux,
+lune's own multiplexer, each running a shell or an agent (a worktree can also
+hold embedded browser views and diff review views). luned, lune's daemon, keeps
+the projects, their worktrees and their terminals, and the commands below ask
+it.
 
 You run in one of those terminals, where `$LUNE_MUX_TERMINAL` holds its id, in
 lune's ask box, or in a terminal of the user's own. `lune` alone, or with a
@@ -71,7 +73,7 @@ lune info
   [Merged worktrees](#merged-worktrees).
 - `rebase` rebases the branch of a worktree onto upstream: see
   [Rebase onto upstream](#rebase-onto-upstream).
-- `ssh` has luned watch another machine, as the sidebar's `n m` does: it adds
+- `ssh` has luned watch another machine, as **Machine => Add…** (`m a`) does: it adds
   the machine to lune's hosts file, and says how the first ssh to it went.
   luned's ssh asks nothing, so a machine whose host key ssh has yet to know is
   reached once the user has run `ssh` to it themselves. Tell them so.
@@ -92,34 +94,42 @@ terminal instead.
 ## What the user does in lune
 
 Past what `start`, `browse` and `rebase` open, the worktrees `prune` deletes, and what
-`terminate` ends and forgets, no command opens, closes, moves or renames a view,
+`terminate` ends and forgets, no command opens, closes, moves or renames a terminal,
 a worktree's row or a project, and only `start` takes the user anywhere.
-The user does those in lune, whose menu (`Alt a`) and palette (`Super k`) list
-each action by name. When they ask you for one, tell them which:
+The user does those in lune, whose which-key menu (`Alt a`, or `m` in the
+sidebar) and two-step command palette (`Super k`) share the same domain-first
+commands. When they ask you for one, tell them which:
 
-- "Open a project" (`Super o`) lists their projects, used last first, then
-  the clones `wt clone` made that are no project yet, and takes a folder's
-  path typed in it. Enter goes to a project, or makes one of the clone or the
-  folder.
-- "new view" opens a shell beside the view they are on.
-- "new browser view…" (`n b`) opens an embedded browser view on a URL (or its
-  start page) beside the view they are on.
-- "close the view", "close the worktree" and "close the project" end the
-  shells and agents in their views.
-- "Revive last view" (`Super T`) reopens the most recently closed view.
-- "/thermo-nuclear-review", "/tigerstyle" and
-  "/make-illegal-states-unrepresentable" start an agent on that skill beside
-  the view they are on. "Search skills" finds any other skill.
-- "start PR flow (auto)" (`f a`) and "start prompt flow (auto)…" (`f p`) start
-  a worktree flow from the sidebar; when a flow is running or paused, "advance
-  flow" (`f n`), "auto the rest" (`f u`), "take over" (`f o`), "resume flow"
-  (`f r`), "retry step" (`f t`), "skip step" (`f s`), "pause flow" (`f z`) and
-  "abort flow" (`f x`) control it.
+- **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
+  first, then the clones `wt clone` made that are no project yet, and takes a
+  folder's path typed in it. Enter goes to a project, or makes one of the clone
+  or the folder.
+- **Terminal** => "Open" (`t o`) opens a shell beside the terminal they are on;
+  **Terminal** => "Revive" (`Super T`, or `t u`) reopens the most recently
+  closed terminal; **Terminal** => "Close" (`t d`), **Worktree** => "Close"
+  (`w d`) and **Project** => "Close" (`p d`) end the shells and agents in them.
+- "Browser" (`o`) opens an embedded browser view on a URL (or its start page);
+  when focused on a browser view, it offers "Open…" (`o o`) and "Close"
+  (`o d`).
+- "Agent" (`c`) starts "/tigerstyle" (`c t`) or
+  "/make-illegal-states-unrepresentable" (`c m`), searches any other skill with
+  "Search skills…" (`c /`), switches agents (`Ctrl b` / `c s`), or runs "Fix
+  last command" (`c f`) / "Explain last command" (`c e`). "Review" (`r`) opens
+  "Diff" (`r d`), runs "/thermo-nuclear-review" (`r t`), or reviews a PR with
+  "From link…" (`r l`).
+- "Ship" (`s`) starts a ship workflow on the current worktree — "PR (auto)"
+  (`s a`), "PR (interactive)" (`s i`), "Prompt (auto)…" (`s p`), "Prompt
+  (interactive)…" (`s w`), or "From link…" (`s l`). While a ship is active,
+  "Advance" (`s n`), "Auto the rest" (`s u`), "Take over" (`s o`), "Resume"
+  (`s r`), "Retry step" (`s t`), "Skip step" (`s s`), "Pause" (`s z`) and
+  "Abort" (`s x`) control it.
+- "Issue" (`i`) runs "File…" (`i f`) or "Tackle link…" (`i l`). **Worktree** =>
+  "From link…" (`w l`) opens a worktree from an issue or PR link.
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` for
-  /thermo-nuclear-review on a pull request, `f` to ship it with a worktree
-  flow, and `w` for its worktree. A pull request's link goes straight to its
-  worktree when the sidebar has one row of it. Pasted in the palette, a link
-  lists the same choices, and Enter starts the agent.
+  /thermo-nuclear-review on a pull request, `s` to ship it, and `w` for its
+  worktree. A pull request's link goes straight to its worktree when the
+  sidebar has one row of it. Pasted in the palette (`Super k`), a link lists
+  the same choices, `Tab` cycles the agent harness, and Enter starts the agent.
 
 ## Start a worktree
 
@@ -181,11 +191,12 @@ Report each issue and the folder `start` printed for it.
 ### A skill on a pull request
 
 `lune start <PR link>` checks the pull request out in a worktree and opens it,
-with no agent. Then tell the user to start the skill from lune's menu on a view
-of that worktree. For /thermo-nuclear-review, the PR's link pasted in lune's
-palette and its /thermo-nuclear-review row does both, on the pull request's
-head. So does the link pasted in the sidebar and `r`, unless the sidebar has
-one row of the PR's worktree.
+with no agent. Then tell the user to start the skill from lune's menu on a
+terminal of that worktree. For /thermo-nuclear-review, **Review => From link…**
+(`r l`), or pasting the PR's link in lune's palette (`Super k`) and picking
+/thermo-nuclear-review, does both on the pull request's head. So does pasting
+the link in the sidebar and pressing `r`, unless the sidebar has one row of the
+PR's worktree.
 
 ## Merged worktrees
 

@@ -44,7 +44,9 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 
-use crate::actions::{COLLAPSE, Chord, DOWN, GROW, LEFT, MENU, RIGHT, SHRINK, SWAP, UP, revives};
+use crate::actions::{
+    COLLAPSE, Chord, DOWN, GROW, LEFT, MENU, RIGHT, SHRINK, SWAP, Shortcut, UP, revives,
+};
 use crate::agents::{self, Kept};
 use crate::alerts::{self, Alerts};
 use crate::aloud::{self, Aloud};
@@ -83,7 +85,7 @@ use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, Listed, Place, Reorder, RightTarget, Seat,
+    self, Asked, Floating, HereAgent, Holding, Keys, Place, Reorder, RightTarget, Seat,
     SeatedLayout, Sidebar, SidebarView, Sitting, SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
@@ -162,19 +164,9 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
-const WELCOME_MENU: &str = "the menu is for terminals: d d closes this welcome view";
-
-const BROWSER_MENU: &str =
-    "Super k opens actions; Ctrl w closes the browser; Ctrl hjkl switches view";
-
-const REVIEW_MENU: &str =
-    "the menu is for terminals: d d closes this review view, e explains, ? asks";
-
-const HOME_MENU: &str = "the menu is for terminals: the project's is on its row in the sidebar";
-
 const UNSHOWN: [&str; 2] = [
     "No worktree to show yet.",
-    "o w on a project's row opens one.",
+    "Super k or m w o on a project's row opens one.",
 ];
 
 const UNSHOWN_CURSOR: (CursorShape, bool) = (CursorShape::HollowBlock, false);
@@ -234,6 +226,10 @@ pub enum Event {
     Pulled {
         menu: MenuId,
         found: Result<Found, String>,
+    },
+    IssueResolved {
+        menu: MenuId,
+        resolved: Result<pull::Link, String>,
     },
     Prunes {
         menu: MenuId,
@@ -1737,6 +1733,11 @@ impl App {
                 self.follow(asked, now);
                 true
             }
+            Event::IssueResolved { menu, resolved } => {
+                let asked = self.sidebar.issue_resolved(menu, resolved);
+                self.follow(asked, now);
+                true
+            }
             Event::Printed { menu, printed } => {
                 let asked = self.sidebar.printed(menu, printed);
                 self.follow(asked, now);
@@ -2402,57 +2403,74 @@ impl App {
         }
     }
 
+    fn open_picker(&mut self, list: List, now: SystemTime) {
+        self.pickers += 1;
+        let aim = match (list, self.pane.side()) {
+            (List::Projects, SplitSide::Sidebar) => self.sidebar.on_header(),
+            _ => None,
+        };
+        let aim = aim.unwrap_or_default();
+        let (listing, palette) = (self.sidebar.listing(), self.palette());
+        let picker = Box::new(Picker::open(self.pickers, list, listing, aim, palette));
+        self.give(self.pane.side(), Some(Over::Picker(picker)), now);
+    }
+
+    fn swap_focus(&mut self, now: SystemTime) {
+        let on_terminal = matches!(self.holder(), Holder::Terminal);
+        self.give(
+            if on_terminal {
+                SplitSide::Sidebar
+            } else {
+                SplitSide::Session
+            },
+            None,
+            now,
+        );
+    }
+
+    fn toggle_collapse(&mut self, now: SystemTime) {
+        self.give(
+            if self.pane.collapsed() {
+                SplitSide::Session
+            } else {
+                SplitSide::Collapsed
+            },
+            None,
+            now,
+        );
+    }
+
+    fn resize_view(&mut self, change: Growth, now: SystemTime) {
+        self.leave(now);
+        if let Some(right) = self.viewed_mut() {
+            right.grow(change);
+        }
+    }
+
     fn chord(&mut self, chord: Chord, now: SystemTime) -> bool {
         if chord == MENU {
             self.let_go_chrome();
-            if matches!(self.pane.right(), Some(Right::Home(_))) {
-                self.sidebar.float_note(HOME_MENU.to_owned());
-            } else if self.viewed().is_some_and(Viewed::welcomes) {
-                self.sidebar.float_note(WELCOME_MENU.to_owned());
-            } else if self.viewed().is_some_and(Viewed::browses) {
-                self.sidebar.float_note(BROWSER_MENU.to_owned());
-            } else if self.viewed().is_some_and(Viewed::reviews) {
-                self.sidebar.float_note(REVIEW_MENU.to_owned());
+            if self.pane.side() == SplitSide::Sidebar {
+                if self.sidebar.holding() == Holding::Menu {
+                    self.sidebar.close_menu();
+                } else {
+                    self.sidebar.open_menu_for(self.context());
+                }
             } else {
-                self.sidebar.float_menu();
+                self.sidebar.float_menu(self.context());
             }
             return true;
         }
         if let Some(list) = List::opened_by(chord) {
-            self.pickers += 1;
-            let aim = match (list, self.pane.side()) {
-                (List::Projects, SplitSide::Sidebar) => self.sidebar.on_header(),
-                _ => None,
-            };
-            let aim = aim.unwrap_or_default();
-            let (listing, palette) = (self.sidebar.listing(), self.palette());
-            let picker = Box::new(Picker::open(self.pickers, list, listing, aim, palette));
-            self.give(self.pane.side(), Some(Over::Picker(picker)), now);
+            self.open_picker(list, now);
             return true;
         }
         if chord == SWAP {
-            let on_terminal = matches!(self.holder(), Holder::Terminal);
-            self.give(
-                if on_terminal {
-                    SplitSide::Sidebar
-                } else {
-                    SplitSide::Session
-                },
-                None,
-                now,
-            );
+            self.swap_focus(now);
             return true;
         }
         if chord == COLLAPSE {
-            self.give(
-                if self.pane.collapsed() {
-                    SplitSide::Session
-                } else {
-                    SplitSide::Collapsed
-                },
-                None,
-                now,
-            );
+            self.toggle_collapse(now);
             return true;
         }
         if let Some(direction) = stepped(chord) {
@@ -2460,10 +2478,7 @@ impl App {
             return true;
         }
         if let Some(change) = resized(chord) {
-            self.leave(now);
-            if let Some(right) = self.viewed_mut() {
-                right.grow(change);
-            }
+            self.resize_view(change, now);
             return true;
         }
         if revives(chord) {
@@ -2473,18 +2488,43 @@ impl App {
         false
     }
 
-    fn palette(&self) -> Palette {
-        let aims_worktree = self
-            .viewed()
-            .is_some_and(|right| right.welcomes() || right.reviews());
-        let (aim, origin) = match self.pane.side() {
-            SplitSide::Sidebar => (self.sidebar.aimed_row(), Origin::Sidebar),
-            SplitSide::Session | SplitSide::Collapsed if aims_worktree => {
-                (self.sidebar.aimed_worktree(), Origin::Views)
+    fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
+        match shortcut {
+            Shortcut::Revive => self.revive_view(),
+            Shortcut::Worktrees => self.open_picker(List::Worktrees, wall),
+            Shortcut::Projects => self.open_picker(List::Projects, wall),
+            Shortcut::Agents => self.open_picker(List::Agents, wall),
+            Shortcut::ReadAloud => {
+                let _ = self.read_aloud();
             }
-            SplitSide::Session | SplitSide::Collapsed => (self.sidebar.aimed_view(), Origin::Views),
-        };
-        Palette { aim, origin }
+            Shortcut::StopAloud => {
+                let _ = self.stop_aloud();
+            }
+            Shortcut::Collapse => self.toggle_collapse(wall),
+            Shortcut::Swap => self.swap_focus(wall),
+            Shortcut::Grow => self.resize_view(Growth::Grow, wall),
+            Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
+        }
+    }
+
+    fn context(&self) -> menu::Context {
+        match self.pane.side() {
+            SplitSide::Sidebar => self.sidebar.row_context(),
+            SplitSide::Session | SplitSide::Collapsed => match self.pane.right() {
+                Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
+                Some(Right::Worktree(viewed)) if viewed.welcomes() || viewed.reviews() => {
+                    self.sidebar.worktree_context()
+                }
+                Some(Right::Worktree(_)) => self.sidebar.view_context(),
+                None => menu::Context::of_machine(Machine::Local, Origin::Views),
+            },
+        }
+    }
+
+    fn palette(&self) -> Palette {
+        let context = self.context();
+        let agent = self.sidebar.agent_for(&context);
+        Palette { context, agent }
     }
 
     #[must_use]
@@ -3228,10 +3268,10 @@ impl App {
             Asked::Welcome {
                 asking,
                 on,
-                session,
+                worktree,
                 view,
             } => {
-                self.welcome(asking, &on, &session, view, wall);
+                self.welcome(asking, &on, worktree, view, wall);
             }
             Asked::Browser {
                 asking,
@@ -3244,28 +3284,28 @@ impl App {
             Asked::Review {
                 asking,
                 on,
-                session,
+                worktree,
                 view,
             } => {
-                self.review(asking, &on, &session, view, wall);
+                self.review(asking, &on, worktree, view, wall);
             }
             Asked::Arrange {
                 asking,
                 on,
-                session,
+                worktree,
                 view,
                 arranged,
             } => {
-                self.arrange(asking, &on, &session, view, arranged, wall);
+                self.arrange(asking, &on, worktree, view, arranged, wall);
             }
             Asked::OpenIn {
                 asking,
                 on,
                 worktree,
-                command,
+                opens,
             } => {
                 self.go_worktree(&on, worktree, None, wall);
-                self.shown().open_beside_focused(Opens::Command(command));
+                self.shown().open_beside_focused(opens);
                 self.give_opened(Opener::of(asking), wall);
             }
             Asked::NewWorktree {
@@ -3381,6 +3421,14 @@ impl App {
                 };
                 pull::prepare(menu, asking, &self.events);
             }
+            Asked::ResolveIssue {
+                menu,
+                on,
+                dir,
+                number,
+            } => {
+                pull::resolve_issue(menu, on, dir, number, &self.events);
+            }
             Asked::Prunes { menu, on, dir } => prune::plan(menu, on, dir, &self.events),
             Asked::Rebase {
                 menu,
@@ -3430,6 +3478,7 @@ impl App {
                 printed::read(menu, on, terminal, ended, &self.events);
             }
             Asked::Checks { menu, on, page } => checks::fetch(menu, &on, page, &self.events),
+            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
             Asked::Brief(brief) => {
                 self.briefs += 1;
                 let briefing = brief::ask(
@@ -3440,9 +3489,9 @@ impl App {
                 );
                 self.give(self.pane.side(), Some(Over::Brief(briefing)), wall);
             }
-            Asked::Ask(target) => {
+            Asked::Ask(context) => {
                 self.asks += 1;
-                let ask = Ask::new(self.asks, &target, &self.dir);
+                let ask = Ask::new(self.asks, &context, &self.dir);
                 self.give(self.pane.side(), Some(Over::Ask(ask)), wall);
             }
             Asked::Issue(repository) => {
@@ -3644,20 +3693,37 @@ impl App {
         }));
     }
 
+    fn locate_worktree_view(
+        &self,
+        on: &Machine,
+        worktree: WorktreeId,
+        view: Option<ViewKey>,
+    ) -> Result<(WorktreeId, Option<ViewId>), String> {
+        let Some(view) = view else {
+            return Ok((worktree, None));
+        };
+        let Some((project, _)) = self.projected.holding(on, worktree) else {
+            return Err(no_view(view));
+        };
+        let Some((found, target)) = view_location(project, view) else {
+            return Err(no_view(view));
+        };
+        Ok((found, Some(target)))
+    }
+
     fn welcome(
         &mut self,
         asking: sidebar::Held,
         on: &Machine,
-        session: &Listed,
-        view: ViewKey,
+        worktree: WorktreeId,
+        view: Option<ViewKey>,
         now: SystemTime,
     ) {
-        let project = self.projected.project(on, session.project());
-        let held = project.and_then(|project| view_location(project, view));
-        let Some((worktree, target)) = held else {
-            return self.sidebar.notify(no_view(view));
+        let (worktree, target) = match self.locate_worktree_view(on, worktree, view) {
+            Ok(located) => located,
+            Err(why) => return self.sidebar.notify(why),
         };
-        self.go_worktree(on, worktree, Some(target), now);
+        self.go_worktree(on, worktree, target, now);
         self.shown().welcome();
         self.give_opened(Opener::of(asking), now);
     }
@@ -3729,16 +3795,15 @@ impl App {
         &mut self,
         asking: sidebar::Held,
         on: &Machine,
-        session: &Listed,
-        view: ViewKey,
+        worktree: WorktreeId,
+        view: Option<ViewKey>,
         now: SystemTime,
     ) {
-        let project = self.projected.project(on, session.project());
-        let held = project.and_then(|project| view_location(project, view));
-        let Some((worktree, target)) = held else {
-            return self.sidebar.notify(no_view(view));
+        let (worktree, target) = match self.locate_worktree_view(on, worktree, view) {
+            Ok(located) => located,
+            Err(why) => return self.sidebar.notify(why),
         };
-        self.go_worktree(on, worktree, Some(target), now);
+        self.go_worktree(on, worktree, target, now);
         self.shown().review();
         self.give_opened(Opener::of(asking), now);
     }
@@ -3851,17 +3916,16 @@ impl App {
         &mut self,
         asking: sidebar::Held,
         on: &Machine,
-        session: &Listed,
-        view: ViewKey,
+        worktree: WorktreeId,
+        view: Option<ViewKey>,
         arranged: Arranged,
         now: SystemTime,
     ) {
-        let project = self.projected.project(on, session.project());
-        let held = project.and_then(|project| view_location(project, view));
-        let Some((worktree, target)) = held else {
-            return self.sidebar.notify(no_view(view));
+        let (worktree, target) = match self.locate_worktree_view(on, worktree, view) {
+            Ok(located) => located,
+            Err(why) => return self.sidebar.notify(why),
         };
-        self.go_worktree(on, worktree, Some(target), now);
+        self.go_worktree(on, worktree, target, now);
         self.shown().arrange(arranged);
         self.give_opened(Opener::of(asking), now);
     }
@@ -3905,6 +3969,7 @@ impl App {
         match picked {
             Picked::Nothing => {}
             Picked::Close => self.give(self.pane.side(), None, wall),
+            Picked::KeepAgent(harness) => self.sidebar.keep_agent(harness),
             Picked::Go { on, place } => {
                 self.go(&on, &place, wall);
                 self.give(self.pane.side().session(), None, wall);
@@ -3937,43 +4002,26 @@ impl App {
                 self.project_act(on, act, ticket);
                 self.give(self.pane.side().session(), None, wall);
             }
-            Picked::Chord(chord) => {
+            Picked::Shortcut(shortcut) => {
                 self.give(self.pane.side(), None, wall);
-                match chord {
-                    aloud::KEY => {
-                        let _ = self.read_aloud();
-                    }
-                    chord if aloud::stops(chord) => {
-                        let _ = self.stop_aloud();
-                    }
-                    chord => {
-                        let ran = self.chord(chord, wall);
-                        assert!(ran, "every chord the palette lists is one App::chord runs");
-                    }
-                }
+                self.run_shortcut(shortcut, wall);
             }
             Picked::Menu {
-                target,
-                origin,
+                context,
                 action,
+                agent,
             } => {
                 self.give(self.pane.side(), None, wall);
-                let asked = self.sidebar.act_in_menu(&target, action, origin);
+                let asked = self.sidebar.act_in_menu(&context, action, agent);
                 self.follow(asked, now);
             }
             Picked::Pull {
-                target,
+                context,
                 work,
-                pull,
-                origin,
+                pulls,
             } => {
                 self.give(self.pane.side(), None, wall);
-                let asked = self.sidebar.pull_in_menu(target, work, pull, origin);
-                self.follow(asked, now);
-            }
-            Picked::Row { target, action } => {
-                self.give(self.pane.side(), None, wall);
-                let asked = self.sidebar.act_on_row(&target, action, wall);
+                let asked = self.sidebar.pull_in_menu(context, work, pulls);
                 self.follow(asked, now);
             }
             Picked::Done { done, origin } => {
@@ -5251,7 +5299,7 @@ mod tests {
             panic!("dropped")
         });
         let said = unrenamed(&view, panicked.unwrap_err());
-        let maybe = "menu: lune could not ask luned for the rename: asking panicked, so the view may be renamed";
+        let maybe = "menu: lune could not ask luned for the rename: asking panicked, so the terminal may be renamed";
         assert_eq!(said, maybe);
         assert!(!said.contains("name the session"), "{said}");
         let refused = doubted(RENAME_PANICKED, || {
@@ -6034,12 +6082,10 @@ mod tests {
     }
 
     fn start_test_pull(app: &mut App, url: &str, pull: menu::Pull, origin: Origin) {
-        let target = match app.sidebar.aimed_row() {
-            picker::Aim::At { target, .. } => (*target).clone(),
-            picker::Aim::Unplaced(why) => panic!("expected an aimed target: {why}"),
-        };
+        let context = app.sidebar.row_context().with_origin(origin);
         let work = luned::links::Work::parse(url, None).expect("valid GitHub link");
-        let asked = app.sidebar.pull_in_menu(target, work, pull, origin);
+        let pulls = menu::Pulls::of(pull, app.sidebar.kept_harness()).expect("supported harness");
+        let asked = app.sidebar.pull_in_menu(context, work, pulls);
         assert!(matches!(asked, Asked::Pull { .. }), "{asked:?}");
     }
 
@@ -6127,7 +6173,7 @@ mod tests {
             "dismissing the box redraws"
         );
 
-        let before_step = app.sidebar.aimed_row();
+        let before_step = app.sidebar.row_context();
         start_test_pull(
             &mut app,
             "https://github.com/lorenzolfm/lune/issues/2",
@@ -6144,7 +6190,7 @@ mod tests {
             now,
         );
         assert_ne!(
-            app.sidebar.aimed_row(),
+            app.sidebar.row_context(),
             before_step,
             "j moves sidebar while tackle loads"
         );
@@ -6547,7 +6593,7 @@ mod tests {
             now,
         )
         .unwrap();
-        let before_step = app.sidebar.aimed_row();
+        let before_step = app.sidebar.row_context();
         let now = next();
         press_key(
             &mut app,
@@ -6557,7 +6603,7 @@ mod tests {
             now,
         );
         assert!(app.sidebar.floating().is_none());
-        assert_ne!(app.sidebar.aimed_row(), before_step);
+        assert_ne!(app.sidebar.row_context(), before_step);
         let sidebar_area = app.areas().0;
         let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 24));
         let _ = app.sidebar.draw(&mut buffer, sidebar_area, now.system);
@@ -6633,7 +6679,8 @@ mod tests {
             },
             now.system,
         );
-        app.sidebar.float_menu();
+        let context = app.context();
+        app.sidebar.float_menu(context);
         assert!(app.sidebar.floating().is_some());
         assert!(!app.sidebar.floating_waits());
         assert!(
@@ -6733,7 +6780,11 @@ mod tests {
             system: system + Duration::from_millis(ms),
         };
 
-        let mut ask = Ask::new(1, &menu::Target::Machine(Machine::Local), Path::new("/w"));
+        let mut ask = Ask::new(
+            1,
+            &menu::Context::of_machine(Machine::Local, Origin::Views),
+            Path::new("/w"),
+        );
         ask.in_a_turn(agents::Harness::ClaudeCode, None);
         ask.heard(ask::Heard::Step(luned::asks::Step::Said(
             "copy this answer".to_owned(),
@@ -7069,7 +7120,7 @@ mod tests {
             SplitSide::Sidebar,
             Some(Over::Ask(Ask::new(
                 99,
-                &menu::Target::Machine(Machine::Local),
+                &menu::Context::of_machine(Machine::Local, Origin::Views),
                 Path::new("/w"),
             ))),
             system,
@@ -7239,7 +7290,11 @@ mod tests {
         );
         assert_eq!(app.held, Held::Nothing);
 
-        let mut ask = Ask::new(99, &menu::Target::Machine(Machine::Local), Path::new("/w"));
+        let mut ask = Ask::new(
+            99,
+            &menu::Context::of_machine(Machine::Local, Origin::Views),
+            Path::new("/w"),
+        );
         ask.in_a_turn(agents::Harness::ClaudeCode, None);
         ask.heard(ask::Heard::Step(luned::asks::Step::Said(
             "overlay burst text".to_owned(),
@@ -7323,7 +7378,7 @@ mod tests {
             SplitSide::Sidebar,
             Some(Over::Ask(Ask::new(
                 1,
-                &menu::Target::Machine(Machine::Local),
+                &menu::Context::of_machine(Machine::Local, Origin::Views),
                 Path::new("/w"),
             ))),
             system,
@@ -8147,6 +8202,67 @@ mod tests {
             "clicking the status bar must not capture session or expand collapsed sidebar"
         );
         assert!(app.pane.collapsed());
+    }
+
+    #[test]
+    fn alt_a_opens_interactive_menu_on_home_sidebar_and_worktree_views() {
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let at = |ms| Moment {
+            steady: start + Duration::from_millis(ms),
+            system: system + Duration::from_millis(ms),
+        };
+
+        app.handle_at(
+            Event::Daemon(Ok(busy_host(2, "work"))),
+            &mut terminal,
+            at(0),
+        )
+        .unwrap();
+
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), system);
+        app.give(SplitSide::Session, None, system);
+        press_key(&mut app, &mut terminal, MENU.0, MENU.1, at(10));
+        assert!(
+            matches!(app.sidebar.floating(), Some(Floating::Menu(_))),
+            "Alt a opens an interactive menu on project home instead of a blocker note"
+        );
+        press_key(&mut app, &mut terminal, MENU.0, MENU.1, at(20));
+        assert!(app.sidebar.floating().is_none());
+
+        app.go_worktree(&Machine::Local, WorktreeId::of(100).unwrap(), None, system);
+        app.shown().welcome();
+        app.give(SplitSide::Session, None, system);
+        press_key(&mut app, &mut terminal, MENU.0, MENU.1, at(30));
+        assert!(
+            matches!(app.sidebar.floating(), Some(Floating::Menu(_))),
+            "Alt a opens an interactive menu on welcome view"
+        );
+        press_key(&mut app, &mut terminal, MENU.0, MENU.1, at(40));
+
+        app.shown().review();
+        press_key(&mut app, &mut terminal, MENU.0, MENU.1, at(50));
+        assert!(
+            matches!(app.sidebar.floating(), Some(Floating::Menu(_))),
+            "Alt a opens an interactive menu on review view"
+        );
+        press_key(&mut app, &mut terminal, MENU.0, MENU.1, at(60));
+
+        app.give(SplitSide::Sidebar, None, system);
+        press_key(&mut app, &mut terminal, MENU.0, MENU.1, at(70));
+        assert_eq!(
+            app.sidebar.holding(),
+            Holding::Menu,
+            "Alt a opens docked menu when sidebar is focused"
+        );
+        press_key(&mut app, &mut terminal, MENU.0, MENU.1, at(80));
+        assert_eq!(
+            app.sidebar.holding(),
+            Holding::Nothing,
+            "Alt a toggles docked sidebar menu closed"
+        );
     }
 
     #[test]

@@ -1,6 +1,8 @@
+use std::num::NonZeroU32;
 use std::sync::mpsc::Sender;
 use std::thread;
 
+use luned::Directory;
 use luned::links::{self, Pasted, Unready};
 pub use luned::links::{At, Kind, Link, Readied, Wanted, Work};
 use luned::log;
@@ -48,6 +50,29 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Sender<Event>) {
         others,
     } = asking;
     thread::spawn(move || due.pay(first_found(on, &work, wanted, worked, others, asked)));
+}
+
+pub fn resolve_issue(
+    menu: MenuId,
+    on: Machine,
+    dir: Directory,
+    number: NonZeroU32,
+    events: &Sender<Event>,
+) {
+    let due = Due::new(events, move |resolved| Event::IssueResolved {
+        menu,
+        resolved,
+    });
+    thread::spawn(move || due.pay(issue_link(&on, &dir, number)));
+}
+
+fn issue_link(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link, String> {
+    let remotes = Luned::on(on, reach::ANSWER)?.issue_remotes(dir)?;
+    let remote = remotes
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("no GitHub remote in {dir} for #{number}"))?;
+    Ok(remote.on.issue(number))
 }
 
 fn asked(on: &Machine, pasted: &Pasted) -> Result<links::Ready<usize>, Unready> {

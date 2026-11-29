@@ -127,7 +127,7 @@ pub struct OnGitHub {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remote {
-    pub name: String,
+    pub name: Said,
     pub on: OnGitHub,
 }
 
@@ -205,6 +205,16 @@ impl OnGitHub {
         self.owner.eq_ignore_ascii_case(&other.owner) && self.name.eq_ignore_ascii_case(&other.name)
     }
 
+    #[must_use]
+    pub fn issue(&self, number: std::num::NonZeroU32) -> Link {
+        Link::from_parts(
+            self.owner.clone(),
+            self.name.clone(),
+            links::Kind::Issue,
+            number,
+        )
+    }
+
     fn repo(&self) -> String {
         format!("github.com/{self}")
     }
@@ -220,18 +230,18 @@ impl Remote {
     #[must_use]
     pub fn answer(self) -> IssueRepository {
         IssueRepository {
-            remote: self.name,
+            remote: String::from(self.name),
             repository: self.on.to_string(),
         }
     }
 
     pub fn of(answer: IssueRepository) -> Result<Remote, String> {
         let IssueRepository { remote, repository } = answer;
-        if remote.is_empty() {
+        let Some(name) = Said::new(remote) else {
             return Err(format!("a remote of {repository:?} has no name"));
-        }
+        };
         Ok(Remote {
-            name: remote,
+            name,
             on: OnGitHub::parse(&repository)?,
         })
     }
@@ -280,11 +290,10 @@ fn on_github(listed: &str, mut ssh_host: impl FnMut(&str) -> Option<String>) -> 
             owner: owner.to_owned(),
             name: repository.to_owned(),
         };
-        if remotes.iter().all(|remote| !remote.on.is(&on)) {
-            remotes.push(Remote {
-                name: name.to_owned(),
-                on,
-            });
+        if remotes.iter().all(|remote| !remote.on.is(&on))
+            && let Some(name) = Said::new(name.to_owned())
+        {
+            remotes.push(Remote { name, on });
         }
     }
     remotes
@@ -1236,7 +1245,7 @@ mod tests {
         let names = |listed: &str| -> Vec<(String, String)> {
             let remotes = on_github(listed, ssh_host).into_iter();
             remotes
-                .map(|remote| (remote.name, remote.on.to_string()))
+                .map(|remote| (String::from(remote.name), remote.on.to_string()))
                 .collect()
         };
         let pair = |name: &str, on: &str| (name.to_owned(), on.to_owned());
@@ -1266,7 +1275,7 @@ mod tests {
     #[test]
     fn a_daemon_s_remote_reads_as_it_was() {
         let remote = Remote {
-            name: "upstream".to_owned(),
+            name: Said::new("upstream".to_owned()).unwrap(),
             on: on("cashubtc/cdk"),
         };
         assert_eq!(Remote::of(remote.clone().answer()), Ok(remote.clone()));

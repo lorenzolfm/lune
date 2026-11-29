@@ -74,6 +74,20 @@ impl Kind {
 
 impl Link {
     #[must_use]
+    pub(crate) fn from_parts(owner: String, name: String, kind: Kind, number: NonZeroU32) -> Link {
+        assert!(
+            named(&owner) && named(&name),
+            "Link::from_parts requires validated GitHub owner/name"
+        );
+        Link {
+            owner,
+            name,
+            kind,
+            number,
+        }
+    }
+
+    #[must_use]
     pub fn parse(text: &str) -> Option<Link> {
         let rest = on_github(text)?;
         let path = rest.split(['?', '#']).next().unwrap_or_default();
