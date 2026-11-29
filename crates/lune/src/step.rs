@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write};
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -474,8 +473,8 @@ pub fn build_command(
         .env_remove("OSC7577_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    luned::program::alone(&mut command);
     command
 }
 
@@ -1690,6 +1689,7 @@ pub fn osc_7501_error(harness: Harness, stage: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::os::unix::process::CommandExt as _;
 
     use super::*;
 

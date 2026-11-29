@@ -1,9 +1,14 @@
 use std::fs;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use lune::step::ACTING_DIVIDER;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::pty::{self, OpenptFlags};
 
 fn path_with_front(dir: &Path) -> std::ffi::OsString {
     let original = std::env::var_os("PATH").unwrap_or_default();
@@ -361,6 +366,57 @@ fn a_stop_file_ends_the_agent_and_everything_it_started() {
     lune_waits::eventually("the agent's tool ends with the step", || {
         (!process_alive(&tool_pid)).then_some(())
     });
+}
+
+#[expect(
+    unsafe_code,
+    reason = "std has no safe way to start a command that leads a session on a terminal, as \
+              lune-mux starts a step. The closure runs in the child, between its fork and its \
+              exec, where only what a signal handler may do is safe: `setsid` and the ioctl are \
+              system calls alone, and their errors hold no memory. Stdin is open there, as std \
+              set it up before the closure"
+)]
+fn leading_a_terminal(command: &mut Command) -> OwnedFd {
+    let controller = pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("open a terminal");
+    fcntl_setfd(&controller, FdFlags::CLOEXEC).expect("keep the terminal from the agent");
+    pty::grantpt(&controller).expect("grant the terminal");
+    pty::unlockpt(&controller).expect("unlock the terminal");
+    let path = pty::ptsname(&controller, Vec::new())
+        .expect("name the terminal")
+        .into_string()
+        .expect("the terminal's name is UTF-8");
+    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let tty = rustix::fs::open(&path, flags, Mode::empty()).expect("open the terminal's far end");
+    command.stdin(Stdio::from(tty));
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
+            Ok(())
+        });
+    }
+    controller
+}
+
+#[test]
+fn an_agent_that_sets_its_terminal_finds_none_and_is_not_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = r#"#!/bin/sh
+if (stty -echo </dev/tty) 2>/dev/null; then terminal=set; else terminal=none; fi
+printf '{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"terminal %s"}}\n' "$terminal"
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"done"}}'
+"#;
+    write_script(dir.path(), "agy", body);
+    let mut command = step_command(dir.path(), "agy");
+    command.args(["--timeout-secs", "30"]);
+    let _controller = leading_a_terminal(&mut command);
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "an agent the terminal stopped runs past the step's deadline: {stdout}"
+    );
+    assert!(stdout.contains("terminal none"), "{stdout}");
 }
 
 #[test]

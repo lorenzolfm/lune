@@ -46,6 +46,7 @@ zbus ={ version = "6.2.1", default-features = false, features = ["proxy", "tokio
 
 [dev-dependencies]
 lune-waits = { path = "../waits" }
+rustix = { version = "1.1.4", features = ["fs", "pty"] }
 tempfile = "3.27.0"
 
 [lints]
