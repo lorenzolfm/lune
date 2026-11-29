@@ -203,11 +203,16 @@ let
       ]
     else
       (
-        if (releaseProfile.lto or null) == true then
+        if
+          builtins.elem (releaseProfile.lto or null) [
+            false
+            "thin"
+          ]
+        then
           [ ]
         else
           [
-            "Cargo.toml: [profile.release] must explicitly set lto = true for shipped release binaries"
+            "Cargo.toml: [profile.release] must explicitly set lto = false or lto = \"thin\"; fat LTO links lune single-threaded for minutes on every release build"
           ]
       )
       ++ (
