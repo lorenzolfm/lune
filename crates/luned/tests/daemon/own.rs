@@ -393,6 +393,15 @@ impl Owned {
             .runs_through(span, what);
     }
 
+    pub fn stall_daemon(&self) -> StalledDaemon {
+        let daemon = self.daemon.as_ref().expect("a daemon was started");
+        let pid = i32::try_from(daemon.pid()).expect("a pid fits in i32");
+        let pid = rustix::process::Pid::from_raw(pid).expect("a daemon's pid is positive");
+        rustix::process::kill_process(pid, rustix::process::Signal::STOP)
+            .unwrap_or_else(|error| panic!("luned (pid {pid}) did not take SIGSTOP: {error}"));
+        StalledDaemon(pid)
+    }
+
     pub fn start_daemon(&mut self) {
         assert!(self.daemon.is_none(), "one daemon runs at a time");
         self.daemon = Some(start(self.host.vars()).unwrap());
@@ -949,6 +958,15 @@ impl MuxHandle {
                 eprintln!("lune-mux (pid {pid}) exit wait timed out while unwinding");
             }
         }
+    }
+}
+
+#[must_use]
+pub struct StalledDaemon(rustix::process::Pid);
+
+impl Drop for StalledDaemon {
+    fn drop(&mut self) {
+        let _ = rustix::process::kill_process(self.0, rustix::process::Signal::CONT);
     }
 }
 

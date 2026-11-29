@@ -646,7 +646,17 @@ fn an_edge_answered_after_the_keys_went_and_came_back_leaves_them_with_the_view(
     eventually("the view has the keys", || {
         window.cursor().is_some().then_some(())
     });
-    window.send(&format!("{LEFT}{SIDEBAR}{SIDEBAR}{TYPED}"));
+    let stalled = owned.stall_daemon();
+    window.send(&format!("{LEFT}{SIDEBAR}"));
+    eventually("Ctrl a gives the sidebar the keys", || {
+        window.cursor().is_none().then_some(())
+    });
+    window.send(SIDEBAR);
+    eventually("Ctrl a again gives the view the keys", || {
+        window.cursor().is_some().then_some(())
+    });
+    drop(stalled);
+    window.send(TYPED);
     eventually("the shell has the keys", || {
         window.shows(PRINTED).then_some(())
     });
