@@ -44,7 +44,9 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 
-use crate::actions::{COLLAPSE, Chord, DOWN, GROW, LEFT, MENU, RIGHT, SHRINK, SWAP, UP, revives};
+use crate::actions::{
+    COLLAPSE, Chord, DOWN, GROW, LEFT, MENU, RIGHT, SHRINK, SWAP, Shortcut, UP, revives,
+};
 use crate::agents::{self, Kept};
 use crate::alerts::{self, Alerts};
 use crate::aloud::{self, Aloud};
@@ -224,6 +226,10 @@ pub enum Event {
     Pulled {
         menu: MenuId,
         found: Result<Found, String>,
+    },
+    IssueResolved {
+        menu: MenuId,
+        resolved: Result<pull::Link, String>,
     },
     Prunes {
         menu: MenuId,
@@ -1727,6 +1733,11 @@ impl App {
                 self.follow(asked, now);
                 true
             }
+            Event::IssueResolved { menu, resolved } => {
+                let asked = self.sidebar.issue_resolved(menu, resolved);
+                self.follow(asked, now);
+                true
+            }
             Event::Printed { menu, printed } => {
                 let asked = self.sidebar.printed(menu, printed);
                 self.follow(asked, now);
@@ -2392,6 +2403,50 @@ impl App {
         }
     }
 
+    fn open_picker(&mut self, list: List, now: SystemTime) {
+        self.pickers += 1;
+        let aim = match (list, self.pane.side()) {
+            (List::Projects, SplitSide::Sidebar) => self.sidebar.on_header(),
+            _ => None,
+        };
+        let aim = aim.unwrap_or_default();
+        let (listing, palette) = (self.sidebar.listing(), self.palette());
+        let picker = Box::new(Picker::open(self.pickers, list, listing, aim, palette));
+        self.give(self.pane.side(), Some(Over::Picker(picker)), now);
+    }
+
+    fn swap_focus(&mut self, now: SystemTime) {
+        let on_terminal = matches!(self.holder(), Holder::Terminal);
+        self.give(
+            if on_terminal {
+                SplitSide::Sidebar
+            } else {
+                SplitSide::Session
+            },
+            None,
+            now,
+        );
+    }
+
+    fn toggle_collapse(&mut self, now: SystemTime) {
+        self.give(
+            if self.pane.collapsed() {
+                SplitSide::Session
+            } else {
+                SplitSide::Collapsed
+            },
+            None,
+            now,
+        );
+    }
+
+    fn resize_view(&mut self, change: Growth, now: SystemTime) {
+        self.leave(now);
+        if let Some(right) = self.viewed_mut() {
+            right.grow(change);
+        }
+    }
+
     fn chord(&mut self, chord: Chord, now: SystemTime) -> bool {
         if chord == MENU {
             self.let_go_chrome();
@@ -2407,40 +2462,15 @@ impl App {
             return true;
         }
         if let Some(list) = List::opened_by(chord) {
-            self.pickers += 1;
-            let aim = match (list, self.pane.side()) {
-                (List::Projects, SplitSide::Sidebar) => self.sidebar.on_header(),
-                _ => None,
-            };
-            let aim = aim.unwrap_or_default();
-            let (listing, palette) = (self.sidebar.listing(), self.palette());
-            let picker = Box::new(Picker::open(self.pickers, list, listing, aim, palette));
-            self.give(self.pane.side(), Some(Over::Picker(picker)), now);
+            self.open_picker(list, now);
             return true;
         }
         if chord == SWAP {
-            let on_terminal = matches!(self.holder(), Holder::Terminal);
-            self.give(
-                if on_terminal {
-                    SplitSide::Sidebar
-                } else {
-                    SplitSide::Session
-                },
-                None,
-                now,
-            );
+            self.swap_focus(now);
             return true;
         }
         if chord == COLLAPSE {
-            self.give(
-                if self.pane.collapsed() {
-                    SplitSide::Session
-                } else {
-                    SplitSide::Collapsed
-                },
-                None,
-                now,
-            );
+            self.toggle_collapse(now);
             return true;
         }
         if let Some(direction) = stepped(chord) {
@@ -2448,10 +2478,7 @@ impl App {
             return true;
         }
         if let Some(change) = resized(chord) {
-            self.leave(now);
-            if let Some(right) = self.viewed_mut() {
-                right.grow(change);
-            }
+            self.resize_view(change, now);
             return true;
         }
         if revives(chord) {
@@ -2461,18 +2488,22 @@ impl App {
         false
     }
 
-    fn run_chord(&mut self, chord: Chord, wall: SystemTime) {
-        match chord {
-            aloud::KEY => {
+    fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
+        match shortcut {
+            Shortcut::Revive => self.revive_view(),
+            Shortcut::Worktrees => self.open_picker(List::Worktrees, wall),
+            Shortcut::Projects => self.open_picker(List::Projects, wall),
+            Shortcut::Agents => self.open_picker(List::Agents, wall),
+            Shortcut::ReadAloud => {
                 let _ = self.read_aloud();
             }
-            chord if aloud::stops(chord) => {
+            Shortcut::StopAloud => {
                 let _ = self.stop_aloud();
             }
-            chord => {
-                let ran = self.chord(chord, wall);
-                assert!(ran, "every chord a command lists is one App::chord runs");
-            }
+            Shortcut::Collapse => self.toggle_collapse(wall),
+            Shortcut::Swap => self.swap_focus(wall),
+            Shortcut::Grow => self.resize_view(Growth::Grow, wall),
+            Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
         }
     }
 
@@ -3390,24 +3421,13 @@ impl App {
                 };
                 pull::prepare(menu, asking, &self.events);
             }
-            Asked::PullIssue {
+            Asked::ResolveIssue {
                 menu,
                 on,
                 dir,
                 number,
-                wanted,
-                worked,
-                others,
             } => {
-                let asking = pull::AskingIssue {
-                    on,
-                    dir,
-                    number,
-                    wanted,
-                    worked,
-                    others,
-                };
-                pull::prepare_issue(menu, asking, &self.events);
+                pull::resolve_issue(menu, on, dir, number, &self.events);
             }
             Asked::Prunes { menu, on, dir } => prune::plan(menu, on, dir, &self.events),
             Asked::Rebase {
@@ -3458,7 +3478,7 @@ impl App {
                 printed::read(menu, on, terminal, ended, &self.events);
             }
             Asked::Checks { menu, on, page } => checks::fetch(menu, &on, page, &self.events),
-            Asked::Chord(chord) => self.run_chord(chord, wall),
+            Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
             Asked::Brief(brief) => {
                 self.briefs += 1;
                 let briefing = brief::ask(
@@ -3982,9 +4002,9 @@ impl App {
                 self.project_act(on, act, ticket);
                 self.give(self.pane.side().session(), None, wall);
             }
-            Picked::Chord(chord) => {
+            Picked::Shortcut(shortcut) => {
                 self.give(self.pane.side(), None, wall);
-                self.run_chord(chord, wall);
+                self.run_shortcut(shortcut, wall);
             }
             Picked::Menu {
                 context,
@@ -3998,11 +4018,10 @@ impl App {
             Picked::Pull {
                 context,
                 work,
-                pull,
-                harness,
+                pulls,
             } => {
                 self.give(self.pane.side(), None, wall);
-                let asked = self.sidebar.pull_in_menu(context, work, pull, harness);
+                let asked = self.sidebar.pull_in_menu(context, work, pulls);
                 self.follow(asked, now);
             }
             Picked::Done { done, origin } => {
@@ -6065,8 +6084,8 @@ mod tests {
     fn start_test_pull(app: &mut App, url: &str, pull: menu::Pull, origin: Origin) {
         let context = app.sidebar.row_context().with_origin(origin);
         let work = luned::links::Work::parse(url, None).expect("valid GitHub link");
-        let harness = app.sidebar.kept_harness();
-        let asked = app.sidebar.pull_in_menu(context, work, pull, harness);
+        let pulls = menu::Pulls::of(pull, app.sidebar.kept_harness()).expect("supported harness");
+        let asked = app.sidebar.pull_in_menu(context, work, pulls);
         assert!(matches!(asked, Asked::Pull { .. }), "{asked:?}");
     }
 

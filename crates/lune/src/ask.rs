@@ -22,7 +22,7 @@ use crate::copied::Excerpt;
 use crate::due::Due;
 use crate::host::Event;
 use crate::machines::Machine;
-use crate::menu::{self, Context, Hint, ProjectTarget};
+use crate::menu::{self, Context, Focus, Hint, ProjectTarget};
 use crate::moonlight;
 use crate::reach::{self, Luned};
 use crate::sidebar::{self, ACCENT, SpinnerFrame, ViewKey};
@@ -1221,21 +1221,23 @@ fn plain(text: &str) -> String {
 }
 
 fn highlighted(context: &Context) -> String {
-    let row = if let Some(row) = context.view_row() {
-        match row.view() {
-            ViewKey::Terminal(key) => format!("view {}:{}", row.listed().name(), key.id),
-            ViewKey::Browser(_) => format!("a browser view in {}", row.listed().name()),
+    let row = match context.focus() {
+        Focus::View { worktree, view, .. } => {
+            let name = worktree.place.project.listed().name();
+            match view.view() {
+                ViewKey::Terminal(key) => format!("view {name}:{}", key.id),
+                ViewKey::Browser(_) => format!("a browser view in {name}"),
+            }
         }
-    } else if let Some(row) = context.worktree_row() {
-        format!(
+        Focus::Worktree { worktree, .. } => format!(
             "worktree {} of project {}",
-            row.name,
-            row.place.project.listed().name()
-        )
-    } else if let Some(ProjectTarget { project, .. }) = context.project_target() {
-        format!("project {}", project.listed().name())
-    } else {
-        "the header of this machine".to_owned()
+            worktree.name,
+            worktree.place.project.listed().name()
+        ),
+        Focus::Project(ProjectTarget { project, .. }) => {
+            format!("project {}", project.listed().name())
+        }
+        Focus::Machine => "the header of this machine".to_owned(),
     };
     let cwd = context.cwd().map_or_default(|cwd| format!(", in {cwd}"));
     let branch = context
@@ -1277,7 +1279,6 @@ mod tests {
         let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
         let branch = lune_protocol::said::Said::new("feat/ask".to_owned());
         let row = ViewRow {
-            worktree: place.worktree().clone(),
             kind: ViewKind::Terminal {
                 key: place.view().terminal_key().unwrap(),
                 id: None,
@@ -1300,11 +1301,8 @@ mod tests {
             arranged: None,
             flow: None,
         };
-        let project = ProjectTarget {
-            project: place.worktree().project.clone(),
-            dir: Directory::parse("/w/lune".to_owned()).unwrap(),
-        };
-        Context::of_view(machine, project, worktree, row, menu::Origin::Sidebar)
+        let project_dir = Directory::parse("/w/lune".to_owned()).unwrap();
+        Context::of_view(machine, project_dir, worktree, row, menu::Origin::Sidebar)
     }
 
     fn view_row() -> Context {
@@ -1598,12 +1596,9 @@ mod tests {
         };
         let browser_row = Context::of_view(
             Machine::Local,
-            ProjectTarget {
-                project: wt_place.project.clone(),
-                dir: Directory::parse("/w/lune".to_owned()).unwrap(),
-            },
+            Directory::parse("/w/lune".to_owned()).unwrap(),
             menu::WorktreeRow {
-                place: wt_place.clone(),
+                place: wt_place,
                 name: "main".to_owned(),
                 folder: dir.clone(),
                 branch: branch.clone(),
@@ -1613,7 +1608,6 @@ mod tests {
                 flow: None,
             },
             menu::ViewRow {
-                worktree: wt_place,
                 kind: menu::ViewKind::Browser(lune_domain::projects::ViewId::of(30).unwrap()),
                 cwd: menu::Cwd::At(menu::Folder {
                     dir,

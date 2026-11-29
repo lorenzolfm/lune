@@ -43,7 +43,7 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::actions::{self, Action, Command, QUIT};
+use crate::actions::{Action, Command, QUIT, Shortcut};
 use crate::agents::{self, Kept};
 use crate::alerts::{self, Reach};
 use crate::aloud;
@@ -62,8 +62,8 @@ use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::machines::{self, Machine};
 use crate::menu::{
-    self, AllKeys, Briefed, Choice, Context, Cwd, Did, Done, Folder, Hint, InteractiveMenu, Label,
-    Menu, MenuId, Origin, ProjectTarget, Pull, PullTarget, Pulls, Ran, Rename, Top, ViewKind,
+    self, AllKeys, Briefed, Choice, Context, Cwd, Did, Done, Focus, Folder, Hint, InteractiveMenu,
+    Label, Menu, MenuId, Origin, ProjectTarget, PullTarget, Pulls, Ran, Rename, Top, ViewKind,
     ViewRow, WaitingMenu, Wants, WorktreeRow,
 };
 use crate::moonlight;
@@ -1987,14 +1987,11 @@ pub enum Asked {
         worked: Vec<Worked>,
         others: Others,
     },
-    PullIssue {
+    ResolveIssue {
         menu: MenuId,
         on: Machine,
         dir: Directory,
         number: NonZeroU32,
-        wanted: Wanted,
-        worked: Vec<Worked>,
-        others: Others,
     },
     Find {
         menu: MenuId,
@@ -2014,7 +2011,7 @@ pub enum Asked {
         on: Machine,
         page: checks::PullPage,
     },
-    Chord(actions::Chord),
+    Shortcut(Shortcut),
     Brief(Brief),
     Ask(Box<Context>),
     Issue(Repository),
@@ -2037,7 +2034,7 @@ impl Asked {
             | Asked::Make { menu, .. }
             | Asked::MakeAndShip { menu, .. }
             | Asked::Pull { menu, .. }
-            | Asked::PullIssue { menu, .. }
+            | Asked::ResolveIssue { menu, .. }
             | Asked::Find { menu, .. }
             | Asked::Printed { menu, .. }
             | Asked::Checks { menu, .. } => Some(*menu),
@@ -2060,7 +2057,7 @@ impl Asked {
             | Asked::StartFlow { .. }
             | Asked::ControlFlow { .. }
             | Asked::Rename { .. }
-            | Asked::Chord(_)
+            | Asked::Shortcut(_)
             | Asked::Brief(_)
             | Asked::Ask(_)
             | Asked::Issue(_)
@@ -3037,14 +3034,8 @@ impl Sidebar {
         self.edit(|state| state.paste(text, wall))
     }
 
-    pub fn pull_in_menu(
-        &mut self,
-        context: Context,
-        work: Work,
-        pull: Pull,
-        harness: agents::Harness,
-    ) -> Asked {
-        self.edit(|state| state.pull_in_menu(context, work, pull, harness))
+    pub fn pull_in_menu(&mut self, context: Context, work: Work, pulls: Pulls) -> Asked {
+        self.edit(|state| state.pull_in_menu(context, work, pulls))
     }
 
     pub fn chose(&mut self, menu: MenuId, choice: Choice, now: Moment) -> Asked {
@@ -3069,6 +3060,10 @@ impl Sidebar {
 
     pub fn pulled(&mut self, menu: MenuId, found: Result<Found, String>) -> Asked {
         self.edit(|state| state.pulled(menu, found))
+    }
+
+    pub fn issue_resolved(&mut self, menu: MenuId, resolved: Result<Link, String>) -> Asked {
+        self.edit(|state| state.issue_resolved(menu, resolved))
     }
 
     pub fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
@@ -5565,13 +5560,15 @@ impl SidebarState {
     }
 
     fn harness_in(&self, context: &Context) -> Option<agents::Harness> {
-        let row = context.view_row()?;
-        let ViewKind::Terminal { key, .. } = row.kind else {
+        let Focus::View { worktree, view, .. } = context.focus() else {
+            return None;
+        };
+        let ViewKind::Terminal { key, .. } = view.kind else {
             return None;
         };
         let machine = context.machine();
         let seen = self.seen(machine)?;
-        let shown = self.terminal_of(machine, row.listed(), key)?;
+        let shown = self.terminal_of(machine, worktree.place.project.listed(), key)?;
         seen.seated()
             .get(&shown.key)
             .and_then(|agent| agents::of(agent))
@@ -5628,7 +5625,7 @@ impl SidebarState {
                 let worktree = self.worktree_row_of(machine, place)?;
                 Some(Context::of_worktree(
                     machine.clone(),
-                    project,
+                    project.dir,
                     worktree,
                     origin,
                 ))
@@ -5636,10 +5633,10 @@ impl SidebarState {
             Place::View(place) => {
                 let project = self.project_target_of(machine, place.listed())?;
                 let worktree = self.worktree_row_of(machine, place.worktree.clone())?;
-                let view = self.view_row_of(machine, place);
+                let view = self.view_row_of(machine, &place);
                 Some(Context::of_view(
                     machine.clone(),
-                    project,
+                    project.dir,
                     worktree,
                     view,
                     origin,
@@ -5648,7 +5645,7 @@ impl SidebarState {
         }
     }
 
-    fn view_row_of(&self, machine: &Machine, place: ViewPlace) -> ViewRow {
+    fn view_row_of(&self, machine: &Machine, place: &ViewPlace) -> ViewRow {
         let (session, view) = (place.listed(), place.view);
         let seen = self.seen(machine);
         let view_id = view_id_of(&self.shelves, machine, session, view);
@@ -5689,11 +5686,7 @@ impl SidebarState {
                 pull_request,
             }
         });
-        ViewRow {
-            worktree: place.worktree,
-            kind,
-            cwd,
-        }
+        ViewRow { kind, cwd }
     }
 
     fn browser_folder_of(
@@ -5764,13 +5757,17 @@ impl SidebarState {
         let Some(Menu::Interactive(menu)) = self.open() else {
             return;
         };
-        let Some(row) = menu.context().view_row() else {
+        let Focus::View { worktree, view, .. } = menu.context().focus() else {
             return;
         };
-        let ViewKind::Terminal { key, .. } = row.kind else {
+        let ViewKind::Terminal { key, .. } = view.kind else {
             return;
         };
-        let ran = self.ran_in(menu.context().machine(), row.listed(), key);
+        let ran = self.ran_in(
+            menu.context().machine(),
+            worktree.place.project.listed(),
+            key,
+        );
         if let Some(Menu::Interactive(menu)) = self.open_mut() {
             menu.reran(ran);
         }
@@ -5826,9 +5823,8 @@ impl SidebarState {
         let Some(work) = Work::parse(text, from) else {
             return Asked::Nothing;
         };
-        let target = PullTarget::Work(work.clone());
         let menu_afloat = matches!(self.mode, Mode::Afloat { .. });
-        if let Some(notice) = self.on_its_way(&target) {
+        if let Some(notice) = self.on_its_way(&work) {
             if menu_afloat {
                 self.say_of(Taken::Open(Placed::Afloat), notice);
             } else {
@@ -5906,16 +5902,9 @@ impl SidebarState {
         None
     }
 
-    fn pull_in_menu(
-        &mut self,
-        context: Context,
-        work: Work,
-        pull: Pull,
-        harness: agents::Harness,
-    ) -> Asked {
+    fn pull_in_menu(&mut self, context: Context, work: Work, pulls: Pulls) -> Asked {
         let origin = context.origin();
-        let target = PullTarget::Work(work);
-        if let Some(notice) = self.on_its_way(&target) {
+        if let Some(notice) = self.on_its_way(&work) {
             if origin == Origin::Views {
                 self.end_mode();
                 self.say_of(Taken::Open(Placed::Afloat), notice);
@@ -5924,16 +5913,9 @@ impl SidebarState {
             }
             return Asked::Nothing;
         }
-        let pulls = match Pulls::of(pull, harness) {
-            Ok(pulls) => pulls,
-            Err(why) => {
-                self.say(format!("menu: {target}: {why}"));
-                return Asked::Nothing;
-            }
-        };
         self.end_mode();
         let number = self.next_menu();
-        let (waiting, wants) = WaitingMenu::start_pull(number, context, target, pulls);
+        let (waiting, wants) = WaitingMenu::start_pull(number, context, work, pulls);
         if origin == Origin::Views {
             let _ = self.let_go();
         }
@@ -5943,25 +5925,7 @@ impl SidebarState {
         )
     }
 
-    fn start_pull(
-        &mut self,
-        taken: Taken,
-        on: Machine,
-        target: PullTarget,
-        pull: Pull,
-        harness: agents::Harness,
-    ) -> Asked {
-        if let Some(notice) = self.on_its_way(&target) {
-            self.say_of(taken, notice);
-            return Asked::Nothing;
-        }
-        let pulls = match Pulls::of(pull, harness) {
-            Ok(pulls) => pulls,
-            Err(why) => {
-                self.say_of(taken, format!("menu: {target}: {why}"));
-                return Asked::Nothing;
-            }
-        };
+    fn start_pull(&mut self, taken: Taken, on: Machine, target: PullTarget, pulls: Pulls) -> Asked {
         let placed = match taken {
             Taken::Open(placed) => placed,
             Taken::Kept => Placed::Sidebar,
@@ -5970,28 +5934,51 @@ impl SidebarState {
             Placed::Sidebar => Origin::Sidebar,
             Placed::Afloat => Origin::Views,
         };
-        let number = self.next_menu();
         let context = Context::of_machine(on, origin);
-        let (waiting, wants) = WaitingMenu::start_pull(number, context, target, pulls);
+        let (waiting, wants) = match target {
+            PullTarget::Work(work) => {
+                if let Some(notice) = self.on_its_way(&work) {
+                    self.say_of(taken, notice);
+                    return Asked::Nothing;
+                }
+                let number = self.next_menu();
+                WaitingMenu::start_pull(number, context, work, pulls)
+            }
+            PullTarget::Issue { dir, number: issue } => {
+                if let Some(notice) = self.resolving_on_its_way(&dir, issue) {
+                    self.say_of(taken, notice);
+                    return Asked::Nothing;
+                }
+                let number = self.next_menu();
+                WaitingMenu::start_resolve_issue(number, context, dir, issue, pulls)
+            }
+        };
         if origin == Origin::Views {
             let _ = self.let_go();
         }
         self.menu_did(placed, Did::Stays(Menu::Waiting(waiting), wants))
     }
 
-    fn on_its_way(&self, target: &PullTarget) -> Option<String> {
+    fn waiting_menus(&self) -> impl Iterator<Item = &WaitingMenu> {
         let open = match self.open() {
             Some(Menu::Waiting(menu)) => Some(menu),
             Some(Menu::Interactive(_)) | None => None,
         };
-        let making = open
-            .into_iter()
-            .chain(self.working.values())
-            .filter_map(WaitingMenu::making);
-        making
-            .into_iter()
-            .any(|making| making == target)
-            .then(|| format!("{} is on its way", target.tab()))
+        open.into_iter().chain(self.working.values())
+    }
+
+    fn on_its_way(&self, work: &Work) -> Option<String> {
+        self.waiting_menus()
+            .filter_map(WaitingMenu::making)
+            .any(|making| making == work)
+            .then(|| format!("{} is on its way", work.tab()))
+    }
+
+    fn resolving_on_its_way(&self, dir: &Directory, number: NonZeroU32) -> Option<String> {
+        self.waiting_menus()
+            .filter_map(WaitingMenu::resolving)
+            .any(|(at, issue)| at == dir && issue == number)
+            .then(|| format!("#{number} is on its way"))
     }
 
     fn chose(&mut self, menu: MenuId, choice: Choice, now: Moment) -> Asked {
@@ -6087,13 +6074,8 @@ impl SidebarState {
                     Done::OpenWorktree(on, project) => Asked::OpenWorktree { on, project },
                     Done::Browse(link) => Asked::Browse(link),
                     Done::Copy(link) => Asked::Copy(link),
-                    Done::Chord(chord) => Asked::Chord(chord),
-                    Done::Pull {
-                        on,
-                        target,
-                        pull,
-                        harness,
-                    } => self.start_pull(taken, on, target, pull, harness),
+                    Done::Shortcut(shortcut) => Asked::Shortcut(shortcut),
+                    Done::Pull { on, target, pulls } => self.start_pull(taken, on, target, pulls),
                     Done::Open {
                         on,
                         session,
@@ -6153,23 +6135,14 @@ impl SidebarState {
                         harness,
                         prompt,
                         go,
-                    } => {
-                        let picked = || FlowHarness::of(self.agent.harness());
-                        match harness.map_or_else(picked, Ok) {
-                            Ok(harness) => Asked::StartFlow {
-                                on,
-                                worktree,
-                                mode,
-                                harness,
-                                prompt,
-                                go,
-                            },
-                            Err(why) => {
-                                self.say_of(taken, format!("ship: {why}"));
-                                Asked::Nothing
-                            }
-                        }
-                    }
+                    } => Asked::StartFlow {
+                        on,
+                        worktree,
+                        mode,
+                        harness,
+                        prompt,
+                        go,
+                    },
                     Done::ControlFlow {
                         on,
                         worktree,
@@ -6261,30 +6234,25 @@ impl SidebarState {
                     agent,
                 }
             }
-            Wants::Pull(target, wanted) => match self.worked(&on) {
+            Wants::Pull(work, wanted) => match self.worked(&on) {
                 Ok(worked) => {
                     let others = self.others(&on);
-                    match target {
-                        PullTarget::Work(work) => Asked::Pull {
-                            menu: number,
-                            on,
-                            work,
-                            wanted,
-                            worked,
-                            others,
-                        },
-                        PullTarget::Issue { dir, number: issue } => Asked::PullIssue {
-                            menu: number,
-                            on,
-                            dir,
-                            number: issue,
-                            wanted,
-                            worked,
-                            others,
-                        },
+                    Asked::Pull {
+                        menu: number,
+                        on,
+                        work,
+                        wanted,
+                        worked,
+                        others,
                     }
                 }
                 Err(why) => self.pulled(number, Err(why)),
+            },
+            Wants::ResolveIssue { dir, number: issue } => Asked::ResolveIssue {
+                menu: number,
+                on,
+                dir,
+                number: issue,
             },
             Wants::Printed {
                 session,
@@ -6406,6 +6374,31 @@ impl SidebarState {
             self.say_of(taken, off_branch);
         }
         self.menu_did_after(taken, waiting.pulled(found))
+    }
+
+    fn issue_resolved(&mut self, menu: MenuId, resolved: Result<Link, String>) -> Asked {
+        let Some((waiting, taken)) = self.take_waited(menu, WaitingMenu::resolving_issue) else {
+            return Asked::Nothing;
+        };
+        let Ok((number, context, issue, pulls)) = waiting.into_resolved_issue() else {
+            return Asked::Nothing;
+        };
+        let link = match resolved {
+            Ok(link) => link,
+            Err(why) => {
+                return self.menu_did_after(
+                    taken,
+                    Did::Closed(Done::Wrong(format!("menu: #{issue}: {why}"))),
+                );
+            }
+        };
+        let work = Work::Link(link);
+        if let Some(notice) = self.on_its_way(&work) {
+            self.say_of(taken, notice);
+            return Asked::Nothing;
+        }
+        let (waiting, wants) = WaitingMenu::start_pull(number, context, work, pulls);
+        self.menu_did_after(taken, Did::Stays(Menu::Waiting(waiting), wants))
     }
 
     fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
@@ -14740,7 +14733,7 @@ mod tests {
         let work = Work::parse(page, None).expect("a pull request's link");
         let harness = picked.kept_harness();
         let pull = |sidebar: &mut Sidebar| {
-            sidebar.pull_in_menu(context.clone(), work.clone(), Pull::Agent, harness)
+            sidebar.pull_in_menu(context.clone(), work.clone(), Pulls::Agent(harness))
         };
         assert_eq!(pull(&mut picked), keyed);
         assert_eq!(pull(&mut picked), Asked::Nothing);
@@ -14748,27 +14741,34 @@ mod tests {
     }
 
     #[test]
-    fn a_ship_picked_with_an_agent_that_runs_no_flow_says_why_and_pulls_nothing() {
-        let page = "https://github.com/lorenzolfm/lune/pull/5";
+    fn a_resolved_issue_pull_is_deduplicated_against_an_in_flight_url_pull() {
+        let issue_url = "https://github.com/lorenzolfm/lune/issues/892";
+        let link = Link::parse(issue_url).expect("issue link");
+        let work = Work::Link(link.clone());
         let mut sidebar = own_two_sessions();
-        sidebar
-            .edit(|state| state.agent.keep(agents::Harness::Codex))
-            .unwrap();
         sidebar.focus(Keys::Sidebar, test_wall());
         let context = sidebar.row_context();
-        let work = Work::parse(page, None).expect("a pull request's link");
-        let shipped = sidebar.pull_in_menu(
-            context.clone(),
-            work.clone(),
-            Pull::Ship,
-            agents::Harness::Codex,
+        let harness = sidebar.kept_harness();
+        let first = sidebar.pull_in_menu(context.clone(), work, Pulls::Agent(harness));
+        assert!(matches!(first, Asked::Pull { .. }), "{first:?}");
+        sidebar.close_menu();
+
+        let dir = directory("/w/lune/main");
+        let number = NonZeroU32::new(892).unwrap();
+        let second = sidebar.chained(
+            Done::Pull {
+                on: Machine::Local,
+                target: PullTarget::Issue { dir, number },
+                pulls: Pulls::Agent(harness),
+            },
+            Origin::Sidebar,
         );
-        assert_eq!(shipped, Asked::Nothing);
-        let unrun = FlowHarness::of(agents::Harness::Codex).unwrap_err();
-        assert_eq!(sidebar.notice, Some(format!("menu: {work}: {unrun}")));
-        assert!(sidebar.open().is_none(), "no menu waits on a pull not made");
-        let pulled = sidebar.pull_in_menu(context, work, Pull::Worktree, agents::Harness::Codex);
-        assert!(matches!(pulled, Asked::Pull { .. }), "{pulled:?}");
+        let Asked::ResolveIssue { menu, .. } = second else {
+            panic!("expected ResolveIssue, got {second:?}");
+        };
+        assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
+        assert_eq!(sidebar.notice.as_deref(), Some("#892 is on its way"));
+        assert!(sidebar.open().is_none());
     }
 
     #[test]
@@ -15319,7 +15319,6 @@ mod tests {
         assert_eq!(
             view,
             Some(ViewRow {
-                worktree: view_place("older", 1, 0, 1).worktree().clone(),
                 kind: ViewKind::Terminal {
                     key: terminal_key(1, 1),
                     id: Some(view_id_in(1, 1)),
@@ -15600,15 +15599,12 @@ mod tests {
         );
         sit(&mut sidebar, &view_of("older", 10, 1));
         let view_ctx = sidebar.view_context();
-        assert_eq!(
-            view_ctx.view_row().map(ViewRow::place),
-            Some(view_place("older", 10, 0, 1))
-        );
+        assert_eq!(view_ctx.view_place(), Some(view_place("older", 10, 0, 1)));
         assert_eq!(
             view_ctx.worktree_row().map(|wt| wt.place.worktree),
             Some(tab_of(10, 0))
         );
-        assert!(view_ctx.project_target().is_some());
+        assert!(view_ctx.project().is_some());
 
         let wt_ctx = sidebar.worktree_context();
         assert!(wt_ctx.view_row().is_none());
@@ -17504,9 +17500,7 @@ mod tests {
             repository: None,
             pull_request: None,
         });
-        let worktree = view_place("main", 20, 0, 1).worktree().clone();
         let row = ViewRow {
-            worktree,
             kind: ViewKind::Terminal {
                 key: terminal_key(20, 1),
                 id: Some(view_id_in(20, 1)),
@@ -19416,7 +19410,7 @@ mod tests {
             .context_at(&Machine::Local, own_view_of("older", 1, 1), Origin::Views)
             .unwrap();
         let harness = sidebar.kept_harness();
-        let Asked::Pull { menu, .. } = sidebar.pull_in_menu(context, work, Pull::Agent, harness)
+        let Asked::Pull { menu, .. } = sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
         else {
             panic!("floating tackle did not start");
         };
@@ -20051,14 +20045,13 @@ mod tests {
         assert_eq!(browser_context.machine(), &Machine::Local);
         assert!(browser_context.worktree_row().is_some());
         assert_eq!(browser_context.arranged(), Some(Arranged::Tabs));
+        assert_eq!(browser_context.view_place(), Some(browser_20.clone()));
         assert!(matches!(
             browser_context.view_row(),
-            Some(
-                row @ ViewRow {
-                    kind: ViewKind::Browser(_),
-                    ..
-                }
-            ) if row.place() == browser_20
+            Some(ViewRow {
+                kind: ViewKind::Browser(_),
+                ..
+            })
         ));
         let gone_browser = ViewPlace::new(worktree_place.clone(), ViewKey::browser(99));
         let gone_context = sidebar

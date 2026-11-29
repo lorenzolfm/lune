@@ -40,15 +40,6 @@ pub struct Asking {
     pub others: Others,
 }
 
-pub struct AskingIssue {
-    pub on: Machine,
-    pub dir: Directory,
-    pub number: NonZeroU32,
-    pub wanted: Wanted,
-    pub worked: Vec<Worked>,
-    pub others: Others,
-}
-
 pub fn prepare(menu: MenuId, asking: Asking, events: &Sender<Event>) {
     let due = Due::new(events, move |found| Event::Pulled { menu, found });
     let Asking {
@@ -61,42 +52,27 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Sender<Event>) {
     thread::spawn(move || due.pay(first_found(on, &work, wanted, worked, others, asked)));
 }
 
-pub fn prepare_issue(menu: MenuId, asking: AskingIssue, events: &Sender<Event>) {
-    let due = Due::new(events, move |found| Event::Pulled { menu, found });
-    let AskingIssue {
-        on,
-        dir,
-        number,
-        wanted,
-        worked,
-        others,
-    } = asking;
-    thread::spawn(move || {
-        let found = resolve_issue(&on, &dir, number)
-            .and_then(|link| first_found(on, &Work::Link(link), wanted, worked, others, asked));
-        due.pay(found);
+pub fn resolve_issue(
+    menu: MenuId,
+    on: Machine,
+    dir: Directory,
+    number: NonZeroU32,
+    events: &Sender<Event>,
+) {
+    let due = Due::new(events, move |resolved| Event::IssueResolved {
+        menu,
+        resolved,
     });
+    thread::spawn(move || due.pay(issue_link(&on, &dir, number)));
 }
 
-fn resolve_issue(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link, String> {
+fn issue_link(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link, String> {
     let remotes = Luned::on(on, reach::ANSWER)?.issue_remotes(dir)?;
     let remote = remotes
         .into_iter()
         .next()
         .ok_or_else(|| format!("no GitHub remote in {dir} for #{number}"))?;
-    assert!(
-        !remote.name.is_empty(),
-        "luned returns named remotes in priority order"
-    );
-    let url = format!("https://github.com/{}/issues/{number}", remote.on);
-    let link = Link::parse(&url).expect("OnGitHub owner/name and NonZeroU32 form a valid link");
-    assert_eq!(link.kind(), Kind::Issue, "resolved #issue link is an issue");
-    assert_eq!(
-        link.number(),
-        number,
-        "resolved #issue link preserves issue number"
-    );
-    Ok(link)
+    Ok(remote.on.issue(number))
 }
 
 fn asked(on: &Machine, pasted: &Pasted) -> Result<links::Ready<usize>, Unready> {

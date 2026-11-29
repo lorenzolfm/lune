@@ -25,7 +25,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions::{self, Action, Command, Domain, DomainKind, Pasted, Placement, QUIT, REVIEW};
+use crate::actions::{
+    self, Action, Command, Domain, DomainKind, Pasted, Placement, REVIEW, Shortcut,
+};
 use crate::agents::{self, Harness, Picked};
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
@@ -300,57 +302,56 @@ impl Pull {
     }
 }
 
-enum Entry {
+struct SubEntry {
+    key: char,
+    label: &'static str,
+    action: Action,
+}
+
+enum RootEntry {
     Group {
         key: char,
         domain: Domain,
         name: &'static str,
-        entries: Vec<Entry>,
+        entries: Vec<SubEntry>,
     },
-    Act {
+    Leaf {
         key: char,
         label: &'static str,
         action: Action,
     },
 }
 
-impl Entry {
+impl RootEntry {
     fn key(&self) -> char {
         match self {
-            Entry::Group { key, .. } | Entry::Act { key, .. } => *key,
-        }
-    }
-
-    fn does(&self) -> &'static str {
-        match self {
-            Entry::Group { name, .. } => name,
-            Entry::Act { label, .. } => label,
+            RootEntry::Group { key, .. } | RootEntry::Leaf { key, .. } => *key,
         }
     }
 }
 
-fn domain_tree(context: &Context) -> Vec<Entry> {
+fn domain_tree(context: &Context) -> Vec<RootEntry> {
     let mut root = Vec::new();
     for domain in Domain::ALL {
         let fitting = context.fitting_in(domain);
         if fitting.is_empty() {
             continue;
         }
-        if let Some(action) = domain.direct_leaf(&fitting) {
-            root.push(Entry::Act {
+        if let Some(leaf) = domain.direct_leaf(&fitting) {
+            root.push(RootEntry::Leaf {
                 key: domain.key(),
                 label: domain.name(),
-                action,
+                action: leaf.action,
             });
             continue;
         }
-        let entries: Vec<Entry> = fitting
+        let entries: Vec<SubEntry> = fitting
             .into_iter()
             .map(|action| {
                 let key = action
                     .sub_key()
                     .expect("every non-leaf domain action has a sub-key");
-                Entry::Act {
+                SubEntry {
                     key,
                     label: action.name(),
                     action,
@@ -358,7 +359,7 @@ fn domain_tree(context: &Context) -> Vec<Entry> {
             })
             .collect();
         assert!(!entries.is_empty(), "non-empty domain group has entries");
-        root.push(Entry::Group {
+        root.push(RootEntry::Group {
             key: domain.key(),
             domain,
             name: domain.name(),
@@ -378,10 +379,15 @@ enum Pressed {
     Nothing,
 }
 
+enum KeysAt {
+    Root,
+    Domain(usize),
+    Skills { from: Option<usize>, search: Search },
+}
+
 struct Keys {
-    root: Vec<Entry>,
-    open: Vec<usize>,
-    search: Option<Search>,
+    root: Vec<RootEntry>,
+    at: KeysAt,
     agent: Picked,
 }
 
@@ -389,43 +395,57 @@ impl Keys {
     fn new(context: &Context, agent: Picked) -> Self {
         Keys {
             root: domain_tree(context),
-            open: Vec::new(),
-            search: None,
+            at: KeysAt::Root,
             agent,
         }
     }
 
-    fn trail(&self) -> Vec<(&'static str, Domain, &[Entry])> {
-        let mut trail = Vec::with_capacity(self.open.len());
-        let mut entries = self.root.as_slice();
-        for at in &self.open {
-            if let Some(Entry::Group {
+    fn open_group(&self) -> Option<(Domain, &'static str, &[SubEntry])> {
+        let idx = match &self.at {
+            KeysAt::Root => return None,
+            KeysAt::Domain(idx) => *idx,
+            KeysAt::Skills { from, .. } => (*from)?,
+        };
+        match self.root.get(idx) {
+            Some(RootEntry::Group {
                 domain,
                 name,
-                entries: inner,
+                entries,
                 ..
-            }) = entries.get(*at)
-            {
-                trail.push((*name, *domain, inner.as_slice()));
-                entries = inner;
-            }
+            }) => Some((*domain, *name, entries.as_slice())),
+            Some(RootEntry::Leaf { .. }) | None => None,
         }
-        trail
     }
 
-    fn entries(&self) -> &[Entry] {
-        self.trail()
-            .last()
-            .map_or(self.root.as_slice(), |(_, _, entries)| entries)
+    fn search(&self) -> Option<&Search> {
+        match &self.at {
+            KeysAt::Skills { search, .. } => Some(search),
+            KeysAt::Root | KeysAt::Domain(_) => None,
+        }
+    }
+
+    fn search_mut(&mut self) -> Option<&mut Search> {
+        match &mut self.at {
+            KeysAt::Skills { search, .. } => Some(search),
+            KeysAt::Root | KeysAt::Domain(_) => None,
+        }
+    }
+
+    fn open_search(&mut self, search: Search) {
+        let from = match self.at {
+            KeysAt::Domain(idx) => Some(idx),
+            KeysAt::Skills { from, .. } => from,
+            KeysAt::Root => None,
+        };
+        self.at = KeysAt::Skills { from, search };
     }
 
     fn starts(&self) -> bool {
-        if self.search.is_some() {
+        if self.search().is_some() {
             return true;
         }
-        self.trail()
-            .last()
-            .is_some_and(|(_, domain, _)| domain.launches_agent())
+        self.open_group()
+            .is_some_and(|(domain, _, _)| domain.launches_agent())
     }
 
     fn key(&mut self, key: &KeyEvent) -> Pressed {
@@ -433,10 +453,13 @@ impl Keys {
             self.agent = self.agent.next();
             return Pressed::Switched(self.agent.harness());
         }
-        if let Some(search) = &mut self.search {
+        if let KeysAt::Skills { from, search } = &mut self.at {
             let (pressed, open) = searched(search, key);
             if !open {
-                self.search = None;
+                self.at = match *from {
+                    Some(idx) => KeysAt::Domain(idx),
+                    None => KeysAt::Root,
+                };
             }
             return pressed;
         }
@@ -447,9 +470,13 @@ impl Keys {
             return Pressed::Nothing;
         }
         match key.code {
-            KeyCode::Backspace => match self.open.pop() {
-                Some(_) => Pressed::Moved,
-                None => Pressed::Close,
+            KeyCode::Backspace => match self.at {
+                KeysAt::Domain(_) => {
+                    self.at = KeysAt::Root;
+                    Pressed::Moved
+                }
+                KeysAt::Root => Pressed::Close,
+                KeysAt::Skills { .. } => unreachable!("skills search handled above"),
             },
             KeyCode::Char(c) => self.press(c),
             _ => Pressed::Nothing,
@@ -457,15 +484,30 @@ impl Keys {
     }
 
     fn press(&mut self, key: char) -> Pressed {
-        let entries = self.entries();
-        let Some(at) = entries.iter().position(|entry| entry.key() == key) else {
-            return Pressed::Nothing;
-        };
-        if let Entry::Act { action, .. } = &entries[at] {
-            return Pressed::Act(*action);
+        match self.at {
+            KeysAt::Root => {
+                let Some(at) = self.root.iter().position(|entry| entry.key() == key) else {
+                    return Pressed::Nothing;
+                };
+                match &self.root[at] {
+                    RootEntry::Leaf { action, .. } => Pressed::Act(*action),
+                    RootEntry::Group { .. } => {
+                        self.at = KeysAt::Domain(at);
+                        Pressed::Moved
+                    }
+                }
+            }
+            KeysAt::Domain(idx) => {
+                let Some(RootEntry::Group { entries, .. }) = self.root.get(idx) else {
+                    return Pressed::Nothing;
+                };
+                entries
+                    .iter()
+                    .find(|entry| entry.key == key)
+                    .map_or(Pressed::Nothing, |entry| Pressed::Act(entry.action))
+            }
+            KeysAt::Skills { .. } => unreachable!("skills search handled before press"),
         }
-        self.open.push(at);
-        Pressed::Moved
     }
 }
 
@@ -642,53 +684,6 @@ pub enum PullTarget {
     Issue { dir: Directory, number: NonZeroU32 },
 }
 
-impl PullTarget {
-    #[must_use]
-    pub fn tab(&self) -> String {
-        match self {
-            PullTarget::Work(work) => work.tab(),
-            PullTarget::Issue { number, .. } => format!("#{number}"),
-        }
-    }
-
-    #[must_use]
-    pub fn whence(&self) -> String {
-        match self {
-            PullTarget::Work(work) => whence(work),
-            PullTarget::Issue { dir, .. } => sidebar::short_cwd(dir.as_str()),
-        }
-    }
-
-    #[must_use]
-    pub fn wanted(&self, pull: Pull) -> Wanted {
-        match self {
-            PullTarget::Work(work) => pull.wanted(Asks::of(work)),
-            PullTarget::Issue { .. } => Wanted::AsItIs,
-        }
-    }
-
-    #[must_use]
-    pub fn off_branch(&self, checked_out: Option<&str>) -> String {
-        match self {
-            PullTarget::Work(work) => work.off_branch(checked_out),
-            PullTarget::Issue { number, .. } => {
-                let on =
-                    checked_out.map_or("on no branch".to_owned(), |branch| format!("on {branch}"));
-                format!("{on}, not issue-{number}")
-            }
-        }
-    }
-}
-
-impl fmt::Display for PullTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PullTarget::Work(work) => work.fmt(f),
-            PullTarget::Issue { number, .. } => write!(f, "#{number}"),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrowserPlace {
     View { session: Listed, view: ViewKey },
@@ -831,7 +826,7 @@ impl Typing {
                             on: on.clone(),
                             worktree,
                             mode,
-                            harness: Some(harness),
+                            harness,
                             prompt: Some(prompt.to_owned()),
                             go: None,
                         }),
@@ -840,12 +835,14 @@ impl Typing {
                 }
             }
             Typing::Link { kind, from } => match kind.parse(typed, from) {
-                Ok(target) => Entered::Done(Done::Pull {
-                    on: on.clone(),
-                    target,
-                    pull: kind.pull(),
-                    harness,
-                }),
+                Ok(target) => match Pulls::of(kind.pull(), harness) {
+                    Ok(pulls) => Entered::Done(Done::Pull {
+                        on: on.clone(),
+                        target,
+                        pulls,
+                    }),
+                    Err(why) => Entered::Wrong(why),
+                },
                 Err(why) => Entered::Wrong(why),
             },
         }
@@ -910,24 +907,10 @@ impl Chain {
     }
 
     fn offered(offer: &Offer<'_>) -> Option<Chain> {
-        let typing = match offer {
-            Offer::NewWorktree(project) => return Some(Chain::branch(*project)),
-            Offer::NewMachine => Typing::Machine,
-            Offer::Rename(renames) => return Some(Chain::rename(*renames)),
-            Offer::NewBrowser(place) => Typing::Browser(place.clone()),
-            Offer::FlowStart {
-                worktree,
-                mode,
-                prompt: true,
-            } => Typing::FlowPrompt {
-                worktree: *worktree,
-                mode: *mode,
-            },
-            Offer::FromLink(kind, from) => Typing::Link {
-                kind: *kind,
-                from: from.clone(),
-            },
-            Offer::FlowStart { prompt: false, .. }
+        match offer {
+            Offer::NewWorktree(project) => Some(Chain::branch(*project)),
+            Offer::Typed(typing) => Some(Chain::new(typing.clone(), String::new())),
+            Offer::FlowStartPr { .. }
             | Offer::FlowControl(..)
             | Offer::SearchSkills(_)
             | Offer::Skill(..)
@@ -946,13 +929,12 @@ impl Chain {
             | Offer::OpenWorktree(_)
             | Offer::OpenPull(_)
             | Offer::YankPull(_)
-            | Offer::Chord(_)
+            | Offer::Shortcut(_)
             | Offer::Brief(_)
             | Offer::Ask
             | Offer::FileIssue(_)
-            | Offer::Quit => return None,
-        };
-        Some(Chain::new(typing, String::new()))
+            | Offer::Quit => None,
+        }
     }
 
     #[must_use]
@@ -1070,10 +1052,23 @@ impl Close {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
     machine: Machine,
-    project: Option<ProjectTarget>,
-    worktree: Option<WorktreeRow>,
-    view: Option<ViewRow>,
+    focus: Focus,
     origin: Origin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Machine,
+    Project(ProjectTarget),
+    Worktree {
+        project_dir: Directory,
+        worktree: WorktreeRow,
+    },
+    View {
+        project_dir: Directory,
+        worktree: WorktreeRow,
+        view: ViewRow,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1083,36 +1078,94 @@ pub struct ProjectTarget {
 }
 
 #[derive(Clone, Copy)]
+struct ViewAt<'t> {
+    worktree: &'t WorktreeRow,
+    view: &'t ViewRow,
+}
+
+impl<'t> ViewAt<'t> {
+    fn listed(self) -> &'t Listed {
+        self.worktree.place.project.listed()
+    }
+
+    fn view_key(self) -> ViewKey {
+        self.view.view()
+    }
+
+    fn beside(self) -> Result<Beside, String> {
+        let cwd = self.view.folder()?.dir.clone();
+        Ok(Beside {
+            session: self.listed().clone(),
+            view: self.view_key(),
+            cwd,
+        })
+    }
+
+    fn ended(self, terminal: TerminalKey, ran: &Ran) -> Result<(Beside, Ended), String> {
+        let beside = self.beside()?;
+        let view = terminal.id;
+        match ran {
+            Ran::Ended(ended) => Ok((beside, ended.clone())),
+            Ran::Going(Some(command)) => Err(format!(
+                "menu: terminal {view} runs `{}` still, and what it prints is not over",
+                command.as_str()
+            )),
+            Ran::Going(None) => Err(format!(
+                "menu: terminal {view} runs a command still, and what it prints is not over"
+            )),
+            Ran::Stopped(Some(command)) => Err(format!(
+                "menu: `{}` is stopped in terminal {view}, and not over; bring it back with `fg`",
+                command.as_str()
+            )),
+            Ran::Stopped(None) => Err(format!(
+                "menu: a job is stopped in terminal {view}, and not over; bring it back with `fg`"
+            )),
+            Ran::EndedUnsaid => Err(format!(
+                "menu: terminal {view}'s shell said no line of the command it ran last, by which \
+                 lune finds what it printed"
+            )),
+            Ran::Unknown => Err(format!(
+                "menu: what terminal {view}'s shell ran is in words this lune cannot read, as a \
+                 newer luned's"
+            )),
+            Ran::Ready => Err(format!("menu: terminal {view}'s shell has run nothing yet")),
+            Ran::Unhooked => Err(format!(
+                "menu: terminal {view}'s shell marks none of the commands it runs; a shell that \
+                 writes OSC 133, as fish 4 does, marks them"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum OpenPlace<'t> {
-    View(&'t ViewRow),
+    View(ViewAt<'t>),
     Worktree(WorktreeId),
 }
 
 enum SkillsIn<'t> {
-    View(&'t ViewRow),
+    View(ViewAt<'t>),
     Worktree(&'t WorktreeRow),
 }
 
 enum ChecksIn<'t> {
-    View(&'t ViewRow, &'t WorktreeRow),
+    View(ViewAt<'t>),
     Worktree(&'t WorktreeRow),
 }
 
 enum Offer<'t> {
     SearchSkills(SkillsIn<'t>),
     Skill(OpenPlace<'t>, &'static str),
-    Last(&'t ViewRow, TerminalKey, &'t Ran, Last),
+    Last(ViewAt<'t>, TerminalKey, &'t Ran, Last),
     FixChecks(ChecksIn<'t>),
     OpenTerminal(OpenPlace<'t>),
     NewWelcome(WorktreeId, Option<ViewKey>),
-    NewBrowser(BrowserPlace),
     NewReview(WorktreeId, Option<ViewKey>),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(ProjectId),
     OpenWorktree(ProjectRow),
-    NewMachine,
-    Rename(Renames),
-    CloseView(&'t ViewRow),
+    Typed(Typing),
+    CloseView(ViewAt<'t>),
     CloseWorktree(&'t WorktreeRow),
     CloseProject(&'t Listed),
     ForgetMachine(&'t Destination),
@@ -1120,15 +1173,13 @@ enum Offer<'t> {
     Rebase(Rebases<'t>),
     OpenPull(Option<&'t PullRequest>),
     YankPull(Option<&'t PullRequest>),
-    FromLink(LinkKind, Option<Directory>),
-    FlowStart {
+    FlowStartPr {
         worktree: WorktreeId,
         mode: FlowMode,
-        prompt: bool,
     },
     FlowControl(WorktreeId, FlowControl),
     Brief(Briefed),
-    Chord(actions::Chord),
+    Shortcut(Shortcut),
     Ask,
     FileIssue(Repository),
     Quit,
@@ -1158,7 +1209,6 @@ pub enum ViewKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewRow {
-    pub worktree: WorktreePlace,
     pub kind: ViewKind,
     pub cwd: Cwd,
 }
@@ -1227,9 +1277,7 @@ impl Context {
     pub fn of_machine(machine: Machine, origin: Origin) -> Context {
         Context {
             machine,
-            project: None,
-            worktree: None,
-            view: None,
+            focus: Focus::Machine,
             origin,
         }
     }
@@ -1238,9 +1286,7 @@ impl Context {
     pub fn of_project(machine: Machine, project: ProjectTarget, origin: Origin) -> Context {
         Context {
             machine,
-            project: Some(project),
-            worktree: None,
-            view: None,
+            focus: Focus::Project(project),
             origin,
         }
     }
@@ -1248,20 +1294,16 @@ impl Context {
     #[must_use]
     pub fn of_worktree(
         machine: Machine,
-        project: ProjectTarget,
+        project_dir: Directory,
         worktree: WorktreeRow,
         origin: Origin,
     ) -> Context {
-        assert_eq!(
-            worktree.place.project.id(),
-            project.project.id(),
-            "worktree context belongs to its project"
-        );
         Context {
             machine,
-            project: Some(project),
-            worktree: Some(worktree),
-            view: None,
+            focus: Focus::Worktree {
+                project_dir,
+                worktree,
+            },
             origin,
         }
     }
@@ -1269,30 +1311,18 @@ impl Context {
     #[must_use]
     pub fn of_view(
         machine: Machine,
-        project: ProjectTarget,
+        project_dir: Directory,
         worktree: WorktreeRow,
         view: ViewRow,
         origin: Origin,
     ) -> Context {
-        assert_eq!(
-            worktree.place.project.id(),
-            project.project.id(),
-            "worktree context belongs to its project"
-        );
-        assert_eq!(
-            view.worktree.project.id(),
-            project.project.id(),
-            "view context belongs to its project"
-        );
-        assert_eq!(
-            view.worktree.worktree, worktree.place.worktree,
-            "view context belongs to its worktree"
-        );
         Context {
             machine,
-            project: Some(project),
-            worktree: Some(worktree),
-            view: Some(view),
+            focus: Focus::View {
+                project_dir,
+                worktree,
+                view,
+            },
             origin,
         }
     }
@@ -1300,6 +1330,11 @@ impl Context {
     #[must_use]
     pub fn machine(&self) -> &Machine {
         &self.machine
+    }
+
+    #[must_use]
+    pub fn focus(&self) -> &Focus {
+        &self.focus
     }
 
     #[must_use]
@@ -1315,24 +1350,60 @@ impl Context {
     }
 
     #[must_use]
-    pub fn project_target(&self) -> Option<&ProjectTarget> {
-        self.project.as_ref()
-    }
-
-    #[must_use]
     pub fn worktree_row(&self) -> Option<&WorktreeRow> {
-        self.worktree.as_ref()
+        match &self.focus {
+            Focus::Worktree { worktree, .. } | Focus::View { worktree, .. } => Some(worktree),
+            Focus::Machine | Focus::Project(_) => None,
+        }
     }
 
     #[must_use]
     pub fn view_row(&self) -> Option<&ViewRow> {
-        self.view.as_ref()
+        match &self.focus {
+            Focus::View { view, .. } => Some(view),
+            Focus::Machine | Focus::Project(_) | Focus::Worktree { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn view_place(&self) -> Option<ViewPlace> {
+        match &self.focus {
+            Focus::View { worktree, view, .. } => Some(ViewPlace::of(&worktree.place, view.view())),
+            Focus::Machine | Focus::Project(_) | Focus::Worktree { .. } => None,
+        }
+    }
+
+    fn view_at(&self) -> Option<ViewAt<'_>> {
+        match &self.focus {
+            Focus::View { worktree, view, .. } => Some(ViewAt { worktree, view }),
+            Focus::Machine | Focus::Project(_) | Focus::Worktree { .. } => None,
+        }
+    }
+
+    fn project_row(&self) -> Option<&ProjectRow> {
+        match &self.focus {
+            Focus::Machine => None,
+            Focus::Project(target) => Some(&target.project),
+            Focus::Worktree { worktree, .. } | Focus::View { worktree, .. } => {
+                Some(&worktree.place.project)
+            }
+        }
+    }
+
+    fn project_dir(&self) -> Option<&Directory> {
+        match &self.focus {
+            Focus::Machine => None,
+            Focus::Project(target) => Some(&target.dir),
+            Focus::Worktree { project_dir, .. } | Focus::View { project_dir, .. } => {
+                Some(project_dir)
+            }
+        }
     }
 
     #[must_use]
     pub fn flow(&self) -> Option<&FlowRow> {
-        self.worktree
-            .as_ref()
+        self.worktree_row()
             .and_then(|worktree| worktree.flow.as_deref())
     }
 
@@ -1360,8 +1431,8 @@ impl Context {
     #[must_use]
     pub fn domain_summary(&self, domain: Domain) -> String {
         let fitting = self.fitting_in(domain);
-        if domain.direct_leaf(&fitting).is_some() {
-            return domain.leaf_summary().to_owned();
+        if let Some(leaf) = domain.direct_leaf(&fitting) {
+            return leaf.summary.to_owned();
         }
         fitting
             .into_iter()
@@ -1372,52 +1443,67 @@ impl Context {
 
     fn offer(&self, action: Action) -> Option<Offer<'_>> {
         let offer = match action {
-            Action::OpenTerminal => match (&self.view, &self.worktree) {
-                (Some(row), _) => Offer::OpenTerminal(OpenPlace::View(row)),
-                (None, Some(worktree)) => {
+            Action::OpenTerminal => match &self.focus {
+                Focus::View { worktree, view, .. } => {
+                    Offer::OpenTerminal(OpenPlace::View(ViewAt { worktree, view }))
+                }
+                Focus::Worktree { worktree, .. } => {
                     Offer::OpenTerminal(OpenPlace::Worktree(worktree.place.worktree))
                 }
-                (None, None) => return None,
+                Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::CloseTerminal => match &self.view {
-                Some(row) if matches!(row.kind, ViewKind::Terminal { .. }) => Offer::CloseView(row),
+            Action::CloseTerminal => match self.view_at() {
+                Some(at) if matches!(at.view.kind, ViewKind::Terminal { .. }) => {
+                    Offer::CloseView(at)
+                }
                 _ => return None,
             },
-            Action::RenameTerminal => match &self.view {
+            Action::RenameTerminal => match self.view_row() {
                 Some(ViewRow {
                     kind: ViewKind::Terminal { id: Some(id), .. },
                     ..
-                }) => Offer::Rename(Renames::Terminal(*id)),
+                }) => Offer::Typed(Typing::Rename(Renames::Terminal(*id))),
                 _ => return None,
             },
-            Action::ReviveTerminal => Offer::Chord(actions::REVIVE),
-            Action::NewWelcome => match (&self.view, &self.worktree) {
-                (Some(row), _) => Offer::NewWelcome(row.worktree.worktree, Some(row.view())),
-                (None, Some(worktree)) => Offer::NewWelcome(worktree.place.worktree, None),
-                (None, None) => return None,
+            Action::ReviveTerminal => Offer::Shortcut(Shortcut::Revive),
+            Action::NewWelcome => match &self.focus {
+                Focus::View { worktree, view, .. } => {
+                    Offer::NewWelcome(worktree.place.worktree, Some(view.view()))
+                }
+                Focus::Worktree { worktree, .. } => {
+                    Offer::NewWelcome(worktree.place.worktree, None)
+                }
+                Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::Worktrees => Offer::Chord(actions::WORKTREES),
+            Action::Worktrees => Offer::Shortcut(Shortcut::Worktrees),
             Action::NewWorktree => Offer::NewWorktree(self.project()?.id()),
             Action::OpenWorktree => Offer::OpenWorktree(self.project()?),
-            Action::WorktreeFromLink => Offer::FromLink(LinkKind::Worktree, self.link_dir()),
-            Action::RenameWorktree => {
-                Offer::Rename(Renames::Worktree(self.worktree.as_ref()?.place.worktree))
-            }
-            Action::CloseWorktree => Offer::CloseWorktree(self.worktree.as_ref()?),
+            Action::WorktreeFromLink => Offer::Typed(Typing::Link {
+                kind: LinkKind::Worktree,
+                from: self.link_dir(),
+            }),
+            Action::RenameWorktree => Offer::Typed(Typing::Rename(Renames::Worktree(
+                self.worktree_row()?.place.worktree,
+            ))),
+            Action::CloseWorktree => Offer::CloseWorktree(self.worktree_row()?),
             Action::DeleteMerged => Offer::DeleteMerged(self.merged_in()?),
-            Action::Projects => Offer::Chord(actions::PROJECTS),
-            Action::RenameProject => Offer::Rename(Renames::Project(self.project()?.id())),
-            Action::CloseProject => Offer::CloseProject(self.project.as_ref()?.project.listed()),
-            Action::ShipFromLink => Offer::FromLink(LinkKind::Ship, self.link_dir()),
+            Action::Projects => Offer::Shortcut(Shortcut::Projects),
+            Action::RenameProject => {
+                Offer::Typed(Typing::Rename(Renames::Project(self.project()?.id())))
+            }
+            Action::CloseProject => Offer::CloseProject(self.project_row()?.listed()),
+            Action::ShipFromLink => Offer::Typed(Typing::Link {
+                kind: LinkKind::Ship,
+                from: self.link_dir(),
+            }),
             Action::FlowStartPrAuto => {
                 let (worktree, flow) = self.worktree_flow()?;
                 if !flow.is_none_or(FlowRow::is_finished) {
                     return None;
                 }
-                Offer::FlowStart {
+                Offer::FlowStartPr {
                     worktree,
                     mode: FlowMode::Unattended,
-                    prompt: false,
                 }
             }
             Action::FlowStartPrInteractive => {
@@ -1425,10 +1511,9 @@ impl Context {
                 if !flow.is_none_or(FlowRow::is_finished) {
                     return None;
                 }
-                Offer::FlowStart {
+                Offer::FlowStartPr {
                     worktree,
                     mode: FlowMode::Interactive,
-                    prompt: false,
                 }
             }
             Action::FlowStartPromptAuto => {
@@ -1436,22 +1521,20 @@ impl Context {
                 if !flow.is_none_or(FlowRow::is_finished) {
                     return None;
                 }
-                Offer::FlowStart {
+                Offer::Typed(Typing::FlowPrompt {
                     worktree,
                     mode: FlowMode::Unattended,
-                    prompt: true,
-                }
+                })
             }
             Action::FlowStartPromptInteractive => {
                 let (worktree, flow) = self.worktree_flow()?;
                 if !flow.is_none_or(FlowRow::is_finished) {
                     return None;
                 }
-                Offer::FlowStart {
+                Offer::Typed(Typing::FlowPrompt {
                     worktree,
                     mode: FlowMode::Interactive,
-                    prompt: true,
-                }
+                })
             }
             Action::FlowAdvance
             | Action::FlowAutoRest
@@ -1478,101 +1561,124 @@ impl Context {
                 }
                 Offer::FlowControl(worktree, control)
             }
-            Action::NewReview => match (&self.view, &self.worktree) {
-                (Some(row), _) => Offer::NewReview(row.worktree.worktree, Some(row.view())),
-                (None, Some(worktree)) => Offer::NewReview(worktree.place.worktree, None),
-                (None, None) => return None,
-            },
-            Action::Review | Action::IllegalStates | Action::TigerStyle => {
-                match (&self.view, &self.worktree) {
-                    (Some(row), _) => Offer::Skill(OpenPlace::View(row), action.skill()?),
-                    (None, Some(worktree)) => Offer::Skill(
-                        OpenPlace::Worktree(worktree.place.worktree),
-                        action.skill()?,
-                    ),
-                    (None, None) => return None,
+            Action::NewReview => match &self.focus {
+                Focus::View { worktree, view, .. } => {
+                    Offer::NewReview(worktree.place.worktree, Some(view.view()))
                 }
-            }
-            Action::ReviewFromLink => Offer::FromLink(LinkKind::Review, self.link_dir()),
+                Focus::Worktree { worktree, .. } => Offer::NewReview(worktree.place.worktree, None),
+                Focus::Machine | Focus::Project(_) => return None,
+            },
+            Action::Review | Action::IllegalStates | Action::TigerStyle => match &self.focus {
+                Focus::View { worktree, view, .. } => {
+                    Offer::Skill(OpenPlace::View(ViewAt { worktree, view }), action.skill()?)
+                }
+                Focus::Worktree { worktree, .. } => Offer::Skill(
+                    OpenPlace::Worktree(worktree.place.worktree),
+                    action.skill()?,
+                ),
+                Focus::Machine | Focus::Project(_) => return None,
+            },
+            Action::ReviewFromLink => Offer::Typed(Typing::Link {
+                kind: LinkKind::Review,
+                from: self.link_dir(),
+            }),
             Action::Ask => Offer::Ask,
             Action::FileIssue => Offer::FileIssue(self.repository()?),
-            Action::IssueFromLink => Offer::FromLink(LinkKind::Tackle, self.link_dir()),
-            Action::Agents => Offer::Chord(actions::AGENTS),
-            Action::SearchSkills => match (&self.view, &self.worktree) {
-                (Some(row), _) => Offer::SearchSkills(SkillsIn::View(row)),
-                (None, Some(worktree)) => Offer::SearchSkills(SkillsIn::Worktree(worktree)),
-                (None, None) => return None,
+            Action::IssueFromLink => Offer::Typed(Typing::Link {
+                kind: LinkKind::Tackle,
+                from: self.link_dir(),
+            }),
+            Action::Agents => Offer::Shortcut(Shortcut::Agents),
+            Action::SearchSkills => match &self.focus {
+                Focus::View { worktree, view, .. } => {
+                    Offer::SearchSkills(SkillsIn::View(ViewAt { worktree, view }))
+                }
+                Focus::Worktree { worktree, .. } => {
+                    Offer::SearchSkills(SkillsIn::Worktree(worktree))
+                }
+                Focus::Machine | Focus::Project(_) => return None,
             },
             Action::FixLast => {
-                let row = self.view.as_ref()?;
-                match &row.kind {
-                    ViewKind::Terminal { key, ran, .. } => Offer::Last(row, *key, ran, Last::Fix),
+                let at = self.view_at()?;
+                match &at.view.kind {
+                    ViewKind::Terminal { key, ran, .. } => Offer::Last(at, *key, ran, Last::Fix),
                     ViewKind::Browser(_) => return None,
                 }
             }
             Action::ExplainLast => {
-                let row = self.view.as_ref()?;
-                match &row.kind {
+                let at = self.view_at()?;
+                match &at.view.kind {
                     ViewKind::Terminal { key, ran, .. } => {
-                        Offer::Last(row, *key, ran, Last::Explain)
+                        Offer::Last(at, *key, ran, Last::Explain)
                     }
                     ViewKind::Browser(_) => return None,
                 }
             }
-            Action::NewBrowser => match (&self.view, &self.worktree) {
-                (Some(row), _) => Offer::NewBrowser(BrowserPlace::View {
-                    session: row.listed().clone(),
-                    view: row.view(),
-                }),
-                (None, Some(worktree)) => {
-                    Offer::NewBrowser(BrowserPlace::Worktree(worktree.place.worktree))
+            Action::NewBrowser => match &self.focus {
+                Focus::View { worktree, view, .. } => {
+                    Offer::Typed(Typing::Browser(BrowserPlace::View {
+                        session: worktree.place.project.listed().clone(),
+                        view: view.view(),
+                    }))
                 }
-                (None, None) => return None,
+                Focus::Worktree { worktree, .. } => Offer::Typed(Typing::Browser(
+                    BrowserPlace::Worktree(worktree.place.worktree),
+                )),
+                Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::CloseBrowser => match &self.view {
-                Some(row) if matches!(row.kind, ViewKind::Browser(_)) => Offer::CloseView(row),
+            Action::CloseBrowser => match self.view_at() {
+                Some(at) if matches!(at.view.kind, ViewKind::Browser(_)) => Offer::CloseView(at),
                 _ => return None,
             },
             Action::BriefEvery => Offer::Brief(Briefed::Every),
             Action::BriefThis => Offer::Brief(self.brief_session()),
-            Action::BriefHighlighted => match &self.view {
-                Some(row) => match &row.kind {
-                    ViewKind::Terminal { key, .. } => {
-                        let session = row.listed().name().session().clone();
-                        Offer::Brief(Briefed::Agent(self.machine.clone(), session, *key))
-                    }
-                    ViewKind::Browser(_) => Offer::Brief(self.brief_session()),
-                },
-                None => Offer::Brief(self.brief_session()),
+            Action::BriefHighlighted => match &self.focus {
+                Focus::View {
+                    worktree,
+                    view:
+                        ViewRow {
+                            kind: ViewKind::Terminal { key, .. },
+                            ..
+                        },
+                    ..
+                } => {
+                    let session = worktree.place.project.listed().name().session().clone();
+                    Offer::Brief(Briefed::Agent(self.machine.clone(), session, *key))
+                }
+                Focus::Machine
+                | Focus::Project(_)
+                | Focus::Worktree { .. }
+                | Focus::View { .. } => Offer::Brief(self.brief_session()),
             },
-            Action::NewMachine => Offer::NewMachine,
+            Action::NewMachine => Offer::Typed(Typing::Machine),
             Action::ForgetMachine => match &self.machine {
                 Machine::Remote(destination) => Offer::ForgetMachine(destination),
                 Machine::Local => return None,
             },
             Action::Rebase => Offer::Rebase(self.rebase_offer()?),
             Action::OpenPull => {
-                self.worktree.as_ref()?;
+                self.worktree_row()?;
                 Offer::OpenPull(self.pull_request())
             }
             Action::YankPull => {
-                self.worktree.as_ref()?;
+                self.worktree_row()?;
                 Offer::YankPull(self.pull_request())
             }
-            Action::FixChecks => match (&self.view, &self.worktree) {
-                (Some(row), Some(worktree)) => Offer::FixChecks(ChecksIn::View(row, worktree)),
-                (Some(_), None) => unreachable!("view context always carries its worktree"),
-                (None, Some(worktree)) => Offer::FixChecks(ChecksIn::Worktree(worktree)),
-                (None, None) => return None,
+            Action::FixChecks => match &self.focus {
+                Focus::View { worktree, view, .. } => {
+                    Offer::FixChecks(ChecksIn::View(ViewAt { worktree, view }))
+                }
+                Focus::Worktree { worktree, .. } => Offer::FixChecks(ChecksIn::Worktree(worktree)),
+                Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::ReadAloud => Offer::Chord(crate::aloud::KEY),
-            Action::StopAloud => Offer::Chord(crate::aloud::STOPS),
+            Action::ReadAloud => Offer::Shortcut(Shortcut::ReadAloud),
+            Action::StopAloud => Offer::Shortcut(Shortcut::StopAloud),
             Action::ShowTabs => {
                 if self.arranged() != Some(Arranged::Panes) {
                     return None;
                 }
                 let worktree = self.worktree_id()?;
-                let view = self.view.as_ref().map(ViewRow::view);
+                let view = self.view_row().map(ViewRow::view);
                 Offer::Arrange(worktree, view, Arranged::Tabs)
             }
             Action::ShowPanes => {
@@ -1580,13 +1686,13 @@ impl Context {
                     return None;
                 }
                 let worktree = self.worktree_id()?;
-                let view = self.view.as_ref().map(ViewRow::view);
+                let view = self.view_row().map(ViewRow::view);
                 Offer::Arrange(worktree, view, Arranged::Panes)
             }
-            Action::Collapse => Offer::Chord(actions::COLLAPSE),
-            Action::Swap => Offer::Chord(actions::SWAP),
-            Action::Grow => Offer::Chord(actions::GROW),
-            Action::Shrink => Offer::Chord(actions::SHRINK),
+            Action::Collapse => Offer::Shortcut(Shortcut::Collapse),
+            Action::Swap => Offer::Shortcut(Shortcut::Swap),
+            Action::Grow => Offer::Shortcut(Shortcut::Grow),
+            Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
             Action::Quit => Offer::Quit,
             Action::Search
             | Action::Unread
@@ -1607,17 +1713,22 @@ impl Context {
     }
 
     fn rebase_offer(&self) -> Option<Rebases<'_>> {
-        if let Some(row) = &self.view
+        if let Focus::View { worktree, view, .. } = &self.focus
             && let Some(Folder {
+                dir,
                 branch: Some(branch),
                 repository: Some(_),
                 ..
-            }) = row.cwd.at()
+            }) = view.cwd.at()
         {
-            let beside = row.beside().expect("a view at a folder works beside it");
+            let beside = Beside {
+                session: worktree.place.project.listed().clone(),
+                view: view.view(),
+                cwd: dir.clone(),
+            };
             return Some(Rebases::View(beside, branch));
         }
-        let worktree = self.worktree.as_ref()?;
+        let worktree = self.worktree_row()?;
         worktree.repository.as_ref()?;
         let branch = worktree.branch.as_ref()?;
         Some(Rebases::Worktree(worktree, branch))
@@ -1625,58 +1736,51 @@ impl Context {
 
     #[must_use]
     pub fn project(&self) -> Option<ProjectRow> {
-        self.project.as_ref().map(|target| target.project.clone())
+        self.project_row().cloned()
     }
 
     #[must_use]
     pub fn worktree_id(&self) -> Option<WorktreeId> {
-        if self.view.is_some() {
-            assert!(
-                self.worktree.is_some(),
-                "view context always carries its worktree"
-            );
-        }
-        self.worktree
-            .as_ref()
-            .map(|worktree| worktree.place.worktree)
+        self.worktree_row().map(|worktree| worktree.place.worktree)
     }
 
     #[must_use]
     pub fn arranged(&self) -> Option<Arranged> {
-        self.worktree
-            .as_ref()
-            .and_then(|worktree| worktree.arranged)
+        self.worktree_row().and_then(|worktree| worktree.arranged)
     }
 
     fn pull_request(&self) -> Option<&PullRequest> {
-        self.view
-            .as_ref()
-            .and_then(|view| view.cwd.at()?.pull_request.as_ref())
-            .or_else(|| self.worktree.as_ref()?.pull_request.as_ref())
+        match &self.focus {
+            Focus::View { worktree, view, .. } => view
+                .cwd
+                .at()
+                .and_then(|folder| folder.pull_request.as_ref())
+                .or(worktree.pull_request.as_ref()),
+            Focus::Worktree { worktree, .. } => worktree.pull_request.as_ref(),
+            Focus::Machine | Focus::Project(_) => None,
+        }
     }
 
     fn worktree_flow(&self) -> Option<(WorktreeId, Option<&FlowRow>)> {
-        self.worktree
-            .as_ref()
+        self.worktree_row()
             .map(|worktree| (worktree.place.worktree, worktree.flow.as_deref()))
     }
 
     #[must_use]
     pub fn cwd(&self) -> Option<&Directory> {
-        if let Some(view) = &self.view {
-            return view.cwd.at().map(|folder| &folder.dir);
+        match &self.focus {
+            Focus::View { view, .. } => view.cwd.at().map(|folder| &folder.dir),
+            Focus::Worktree { worktree, .. } => Some(&worktree.folder),
+            Focus::Machine | Focus::Project(_) => None,
         }
-        self.worktree.as_ref().map(|row| &row.folder)
     }
 
     fn link_dir(&self) -> Option<Directory> {
-        self.cwd()
-            .cloned()
-            .or_else(|| self.project.as_ref().map(|target| target.dir.clone()))
+        self.cwd().cloned().or_else(|| self.project_dir().cloned())
     }
 
     fn in_repository(&self) -> Option<(&Directory, &str)> {
-        if let Some(row) = &self.view
+        if let Some(row) = self.view_row()
             && let Some(Folder {
                 dir,
                 repository: Some(repository),
@@ -1685,7 +1789,7 @@ impl Context {
         {
             return Some((dir, repository.as_str()));
         }
-        let worktree = self.worktree.as_ref()?;
+        let worktree = self.worktree_row()?;
         Some((&worktree.folder, worktree.repository.as_deref()?))
     }
 
@@ -1711,19 +1815,18 @@ impl Context {
 
     #[must_use]
     pub fn branch(&self) -> Option<&str> {
-        if let Some(view) = &self.view {
-            return view.cwd.at()?.branch.as_ref().map(Said::as_str);
+        match &self.focus {
+            Focus::View { view, .. } => view.cwd.at()?.branch.as_ref().map(Said::as_str),
+            Focus::Worktree { worktree, .. } => worktree.branch.as_ref().map(Said::as_str),
+            Focus::Machine | Focus::Project(_) => None,
         }
-        self.worktree
-            .as_ref()
-            .and_then(|row| row.branch.as_ref().map(Said::as_str))
     }
 
     fn brief_session(&self) -> Briefed {
-        if let Some(project) = &self.project {
+        if let Some(project) = self.project_row() {
             return Briefed::Session(
                 self.machine.clone(),
-                project.project.listed().name().session().clone(),
+                project.listed().name().session().clone(),
             );
         }
         Briefed::Machine(self.machine.clone())
@@ -1746,11 +1849,11 @@ pub fn spelled(action: Action, origin: Origin) -> String {
     match (action.placement(), origin) {
         (
             Placement::Leaf {
-                domain: Domain::Quit,
-                ..
+                sidebar: Some(key), ..
             },
             Origin::Sidebar,
-        ) => QUIT.to_string(),
+        )
+        | (Placement::Sidebar(key) | Placement::Pasted(key), _) => key.to_string(),
         (Placement::Leaf { domain, .. }, Origin::Sidebar) => format!("m {}", domain.key()),
         (Placement::Leaf { domain, .. }, Origin::Views) => format!("{menu} {}", domain.key()),
         (Placement::Sub { domain, key, .. }, Origin::Sidebar) => {
@@ -1759,7 +1862,6 @@ pub fn spelled(action: Action, origin: Origin) -> String {
         (Placement::Sub { domain, key, .. }, Origin::Views) => {
             format!("{menu} {} {key}", domain.key())
         }
-        (Placement::Sidebar(key) | Placement::Pasted(key), _) => key.to_string(),
         (Placement::Global((code, modifiers)), _) => Label::Key(code, modifiers).to_string(),
     }
 }
@@ -1769,8 +1871,10 @@ pub fn spelled_leaf(domain: Domain, action: Action, origin: Origin) -> String {
     if let Some((code, modifiers)) = action.chord() {
         return Label::Key(code, modifiers).to_string();
     }
-    if domain == Domain::Quit && origin == Origin::Sidebar {
-        return QUIT.to_string();
+    if origin == Origin::Sidebar
+        && let Some(key) = action.sidebar_key()
+    {
+        return key.to_string();
     }
     let (code, modifiers) = actions::MENU;
     let menu = Label::Key(code, modifiers);
@@ -1906,22 +2010,11 @@ fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<Link, String> 
 
 impl ViewRow {
     #[must_use]
-    pub fn listed(&self) -> &Listed {
-        self.worktree.project.listed()
-    }
-
-    #[must_use]
     pub fn view(&self) -> ViewKey {
         match &self.kind {
             ViewKind::Terminal { key, .. } => ViewKey::Terminal(*key),
             ViewKind::Browser(id) => ViewKey::Browser(*id),
         }
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn place(&self) -> ViewPlace {
-        ViewPlace::of(&self.worktree, self.view())
     }
 
     fn folder(&self) -> Result<&Folder, String> {
@@ -1930,50 +2023,6 @@ impl ViewRow {
             Cwd::At(folder) => Ok(folder),
             Cwd::Unsaid => Err(format!(
                 "menu: lune does not know yet where {view} works; try again in a moment"
-            )),
-        }
-    }
-
-    fn beside(&self) -> Result<Beside, String> {
-        let cwd = self.folder()?.dir.clone();
-        Ok(Beside {
-            session: self.listed().clone(),
-            view: self.view(),
-            cwd,
-        })
-    }
-
-    fn ended(&self, terminal: TerminalKey, ran: &Ran) -> Result<(Beside, Ended), String> {
-        let beside = self.beside()?;
-        let view = terminal.id;
-        match ran {
-            Ran::Ended(ended) => Ok((beside, ended.clone())),
-            Ran::Going(Some(command)) => Err(format!(
-                "menu: terminal {view} runs `{}` still, and what it prints is not over",
-                command.as_str()
-            )),
-            Ran::Going(None) => Err(format!(
-                "menu: terminal {view} runs a command still, and what it prints is not over"
-            )),
-            Ran::Stopped(Some(command)) => Err(format!(
-                "menu: `{}` is stopped in terminal {view}, and not over; bring it back with `fg`",
-                command.as_str()
-            )),
-            Ran::Stopped(None) => Err(format!(
-                "menu: a job is stopped in terminal {view}, and not over; bring it back with `fg`"
-            )),
-            Ran::EndedUnsaid => Err(format!(
-                "menu: terminal {view}'s shell said no line of the command it ran last, by which \
-                 lune finds what it printed"
-            )),
-            Ran::Unknown => Err(format!(
-                "menu: what terminal {view}'s shell ran is in words this lune cannot read, as a \
-                 newer luned's"
-            )),
-            Ran::Ready => Err(format!("menu: terminal {view}'s shell has run nothing yet")),
-            Ran::Unhooked => Err(format!(
-                "menu: terminal {view}'s shell marks none of the commands it runs; a shell that \
-                 writes OSC 133, as fish 4 does, marks them"
             )),
         }
     }
@@ -2016,7 +2065,11 @@ pub enum Wants {
         dir: Directory,
         branch: Said,
     },
-    Pull(PullTarget, Wanted),
+    Pull(Work, Wanted),
+    ResolveIssue {
+        dir: Directory,
+        number: NonZeroU32,
+    },
     Printed {
         session: Listed,
         terminal: TerminalKey,
@@ -2053,12 +2106,11 @@ pub enum Done {
     OpenWorktree(Machine, ProjectRow),
     Browse(Link),
     Copy(Link),
-    Chord(actions::Chord),
+    Shortcut(Shortcut),
     Pull {
         on: Machine,
         target: PullTarget,
-        pull: Pull,
-        harness: Harness,
+        pulls: Pulls,
     },
     Open {
         on: Machine,
@@ -2096,7 +2148,7 @@ pub enum Done {
         on: Machine,
         worktree: WorktreeId,
         mode: FlowMode,
-        harness: Option<FlowHarness>,
+        harness: FlowHarness,
         prompt: Option<String>,
         go: Option<Place>,
     },
@@ -2223,12 +2275,17 @@ enum WaitingStage {
         resolves: Resolves,
         branch: Said,
     },
+    ResolvingIssue {
+        dir: Directory,
+        number: NonZeroU32,
+        pulls: Pulls,
+    },
     Pulling {
-        pull_target: PullTarget,
+        work: Work,
         pulls: Pulls,
     },
     OpeningPulled {
-        pull_target: PullTarget,
+        work: Work,
     },
 }
 
@@ -2353,7 +2410,6 @@ impl InteractiveMenu {
                 wants,
             )
         };
-        let chained = Chain::offered(&offer);
         let closing = |keys: Keys, session: &Listed, scope: Scope| {
             let session = session.clone();
             let wants = Wants::Plan {
@@ -2379,7 +2435,7 @@ impl InteractiveMenu {
                 };
                 match dir {
                     Ok(dir) => {
-                        keys.search = Some(Search::new(dir.clone()));
+                        keys.open_search(Search::new(dir.clone()));
                         let wants = Wants::Skills {
                             dir,
                             agent: keys.agent.harness(),
@@ -2417,13 +2473,14 @@ impl InteractiveMenu {
             },
             Offer::FixChecks(where_in) => {
                 let resolved = match where_in {
-                    ChecksIn::View(row, worktree) => row.beside().and_then(|beside| {
-                        let pull_request = row
+                    ChecksIn::View(at) => at.beside().and_then(|beside| {
+                        let pull_request = at
+                            .view
                             .cwd
                             .at()
                             .and_then(|folder| folder.pull_request.as_ref())
-                            .or(worktree.pull_request.as_ref());
-                        let page = open_pull_page(pull_request, &view_named(row.view()))?;
+                            .or(at.worktree.pull_request.as_ref());
+                        let page = open_pull_page(pull_request, &view_named(at.view_key()))?;
                         Ok((Resolves::Beside(beside), page))
                     }),
                     ChecksIn::Worktree(worktree) => {
@@ -2478,13 +2535,13 @@ impl InteractiveMenu {
                 view,
                 arranged,
             }),
-            Offer::NewWorktree(project) => {
-                let chain = chained.expect("a new worktree is typed in a chain");
-                stays(
-                    InteractiveStage::Typing { keys, chain },
-                    Wants::Cloned(project),
-                )
-            }
+            Offer::NewWorktree(project) => stays(
+                InteractiveStage::Typing {
+                    keys,
+                    chain: Chain::branch(project),
+                },
+                Wants::Cloned(project),
+            ),
             Offer::OpenWorktree(project) => {
                 Did::Closed(Done::OpenWorktree(context.machine().clone(), project))
             }
@@ -2496,17 +2553,13 @@ impl InteractiveMenu {
                 Ok(link) => Did::Closed(Done::Copy(link)),
                 Err(reason) => wrong(reason),
             },
-            Offer::Chord(chord) => Did::Closed(Done::Chord(chord)),
-            Offer::FlowStart {
-                worktree,
-                mode,
-                prompt: false,
-            } => match FlowHarness::of(keys.agent.harness()) {
+            Offer::Shortcut(shortcut) => Did::Closed(Done::Shortcut(shortcut)),
+            Offer::FlowStartPr { worktree, mode } => match FlowHarness::of(keys.agent.harness()) {
                 Ok(harness) => Did::Closed(Done::StartFlow {
                     on: context.machine().clone(),
                     worktree,
                     mode,
-                    harness: Some(harness),
+                    harness,
                     prompt: None,
                     go: None,
                 }),
@@ -2517,16 +2570,14 @@ impl InteractiveMenu {
                 worktree,
                 control,
             }),
-            Offer::NewMachine
-            | Offer::Rename(_)
-            | Offer::NewBrowser(_)
-            | Offer::FromLink(..)
-            | Offer::FlowStart { prompt: true, .. } => {
-                let chain =
-                    chained.expect("a machine, name, browser, link or ship prompt is typed");
-                stays(InteractiveStage::Typing { keys, chain }, Wants::Nothing)
-            }
-            Offer::CloseView(row) => closing(keys, row.listed(), Scope::View(row.view())),
+            Offer::Typed(typing) => stays(
+                InteractiveStage::Typing {
+                    keys,
+                    chain: Chain::new(typing, String::new()),
+                },
+                Wants::Nothing,
+            ),
+            Offer::CloseView(at) => closing(keys, at.listed(), Scope::View(at.view_key())),
             Offer::CloseWorktree(row) => {
                 let scope = Scope::Worktree(row.place.worktree);
                 closing(keys, row.place.project.listed(), scope)
@@ -2588,7 +2639,7 @@ impl InteractiveMenu {
         match stage {
             InteractiveStage::Choosing(mut keys) => match keys.key(key) {
                 Pressed::Close => Did::Closed(Done::Nothing),
-                Pressed::Switched(agent) if let Some(search) = &mut keys.search => {
+                Pressed::Switched(agent) if let Some(search) = keys.search_mut() => {
                     search.refind();
                     let wants = Wants::Refind {
                         dir: search.dir().clone(),
@@ -2603,13 +2654,14 @@ impl InteractiveMenu {
                     stays(InteractiveStage::Choosing(keys), Wants::Nothing)
                 }
                 Pressed::Start(skill) => {
-                    let place = if let Some(row) = &context.view {
-                        Some(OpenPlace::View(row))
-                    } else {
-                        context
-                            .worktree
-                            .as_ref()
-                            .map(|worktree| OpenPlace::Worktree(worktree.place.worktree))
+                    let place = match &context.focus {
+                        Focus::View { worktree, view, .. } => {
+                            Some(OpenPlace::View(ViewAt { worktree, view }))
+                        }
+                        Focus::Worktree { worktree, .. } => {
+                            Some(OpenPlace::Worktree(worktree.place.worktree))
+                        }
+                        Focus::Machine | Focus::Project(_) => None,
                     };
                     match place {
                         Some(place) => match started_skill(&keys, context.machine(), place, &skill)
@@ -2667,12 +2719,8 @@ impl InteractiveMenu {
             InteractiveStage::PullChoosing { work, agent, wrong } => {
                 match Pull::pressed(key, &work).map(|pull| Pulls::of(pull, agent)) {
                     Some(Ok(pulls)) => {
-                        let (waiting, wants) = WaitingMenu::start_pull(
-                            number,
-                            context.clone(),
-                            PullTarget::Work(work),
-                            pulls,
-                        );
+                        let (waiting, wants) =
+                            WaitingMenu::start_pull(number, context.clone(), work, pulls);
                         Did::Stays(Menu::Waiting(waiting), wants)
                     }
                     Some(Err(why)) => unstarted(&work, &why),
@@ -2792,10 +2840,14 @@ impl InteractiveMenu {
     }
 
     pub fn reran(&mut self, ran: Ran) {
-        if let Some(ViewRow {
-            kind: ViewKind::Terminal { ran: current, .. },
+        if let Focus::View {
+            view:
+                ViewRow {
+                    kind: ViewKind::Terminal { ran: current, .. },
+                    ..
+                },
             ..
-        }) = &mut self.context.view
+        } = &mut self.context.focus
         {
             *current = ran;
         }
@@ -2804,7 +2856,7 @@ impl InteractiveMenu {
     pub fn found(&mut self, agent: Harness, skills: Result<Vec<crate::skills::Skill>, String>) {
         if let InteractiveStage::Choosing(keys) = &mut self.stage
             && keys.agent.harness() == agent
-            && let Some(search) = &mut keys.search
+            && let Some(search) = keys.search_mut()
         {
             search.fill(skills);
         }
@@ -2812,7 +2864,7 @@ impl InteractiveMenu {
 
     pub fn pick(mut self, name: &Name) -> Did {
         if let InteractiveStage::Choosing(keys) = &mut self.stage
-            && let Some(search) = &mut keys.search
+            && let Some(search) = keys.search_mut()
             && search.select(name)
         {
             return self.key(&KeyEvent::from(KeyCode::Enter));
@@ -2822,7 +2874,7 @@ impl InteractiveMenu {
 
     pub fn scroll(&mut self, by: isize) {
         if let InteractiveStage::Choosing(keys) = &mut self.stage
-            && let Some(search) = &mut keys.search
+            && let Some(search) = keys.search_mut()
         {
             search.move_by(by);
         }
@@ -2845,7 +2897,7 @@ impl InteractiveMenu {
 
     #[must_use]
     pub fn lists(&self) -> bool {
-        matches!(&self.stage, InteractiveStage::Choosing(keys) if keys.search.is_none())
+        matches!(&self.stage, InteractiveStage::Choosing(keys) if keys.search().is_none())
     }
 
     pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> (Drawn, Cadence) {
@@ -2862,7 +2914,7 @@ impl InteractiveMenu {
     fn searching(&self) -> bool {
         match &self.stage {
             InteractiveStage::Choosing(keys) | InteractiveStage::Planning { keys, .. } => {
-                keys.search.is_some()
+                keys.search().is_some()
             }
             InteractiveStage::Typing { .. } => true,
             InteractiveStage::Asking { .. }
@@ -2880,17 +2932,14 @@ impl InteractiveMenu {
         let mut spots = Spots::default();
         let (title, right, body, (footer, keys)) = match &self.stage {
             InteractiveStage::PullChoosing { work, agent, wrong } => {
-                let entry = |(_, pasted): (Pull, Pasted)| Entry::Act {
+                let entry = |(_, pasted): (Pull, Pasted)| SubEntry {
                     key: pasted.key(),
                     label: pasted.action().name(),
                     action: pasted.action(),
                 };
                 let entries = Pull::offered(work).map(entry);
-                spots = entry_spots(&entries, width).map(Choice::Key);
-                let mut body: Vec<_> = entries
-                    .iter()
-                    .map(|entry| entry_line(entry, inner))
-                    .collect();
+                spots = sub_spots(&entries, width).map(Choice::Key);
+                let mut body: Vec<_> = entries.iter().map(|entry| sub_line(entry, inner)).collect();
                 spots.add(
                     body.len(),
                     0..width,
@@ -2977,12 +3026,39 @@ impl WaitingMenu {
     pub fn start_pull(
         number: MenuId,
         context: Context,
-        pull_target: PullTarget,
+        work: Work,
         pulls: Pulls,
     ) -> (WaitingMenu, Wants) {
-        let wanted = pull_target.wanted(pulls.pull());
-        let wants = Wants::Pull(pull_target.clone(), wanted);
-        let stage = WaitingStage::Pulling { pull_target, pulls };
+        let wanted = pulls.pull().wanted(Asks::of(&work));
+        let wants = Wants::Pull(work.clone(), wanted);
+        let stage = WaitingStage::Pulling { work, pulls };
+        (
+            WaitingMenu {
+                number,
+                context,
+                stage,
+            },
+            wants,
+        )
+    }
+
+    #[must_use]
+    pub fn start_resolve_issue(
+        number: MenuId,
+        context: Context,
+        dir: Directory,
+        issue: NonZeroU32,
+        pulls: Pulls,
+    ) -> (WaitingMenu, Wants) {
+        let wants = Wants::ResolveIssue {
+            dir: dir.clone(),
+            number: issue,
+        };
+        let stage = WaitingStage::ResolvingIssue {
+            dir,
+            number: issue,
+            pulls,
+        };
         (
             WaitingMenu {
                 number,
@@ -3028,6 +3104,7 @@ impl WaitingMenu {
             | WaitingStage::Pruning { .. }
             | WaitingStage::Fetching { .. }
             | WaitingStage::Rebasing { .. }
+            | WaitingStage::ResolvingIssue { .. }
             | WaitingStage::Pulling { .. }
             | WaitingStage::OpeningPulled { .. } => None,
         }
@@ -3044,6 +3121,11 @@ impl WaitingMenu {
     }
 
     #[must_use]
+    pub fn resolving_issue(&self) -> bool {
+        matches!(self.stage, WaitingStage::ResolvingIssue { .. })
+    }
+
+    #[must_use]
     pub fn pulling(&self) -> bool {
         matches!(self.stage, WaitingStage::Pulling { .. })
     }
@@ -3054,15 +3136,43 @@ impl WaitingMenu {
     }
 
     #[must_use]
-    pub fn making(&self) -> Option<&PullTarget> {
+    pub fn making(&self) -> Option<&Work> {
         match &self.stage {
-            WaitingStage::Pulling { pull_target, .. } => Some(pull_target),
+            WaitingStage::Pulling { work, .. } => Some(work),
             WaitingStage::Sweeping { .. }
             | WaitingStage::Pruning { .. }
             | WaitingStage::Reading { .. }
             | WaitingStage::Fetching { .. }
             | WaitingStage::Rebasing { .. }
+            | WaitingStage::ResolvingIssue { .. }
             | WaitingStage::OpeningPulled { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn resolving(&self) -> Option<(&Directory, NonZeroU32)> {
+        match &self.stage {
+            WaitingStage::ResolvingIssue { dir, number, .. } => Some((dir, *number)),
+            WaitingStage::Sweeping { .. }
+            | WaitingStage::Pruning { .. }
+            | WaitingStage::Reading { .. }
+            | WaitingStage::Fetching { .. }
+            | WaitingStage::Rebasing { .. }
+            | WaitingStage::Pulling { .. }
+            | WaitingStage::OpeningPulled { .. } => None,
+        }
+    }
+
+    pub fn into_resolved_issue(self) -> Result<(MenuId, Context, NonZeroU32, Pulls), Self> {
+        match self.stage {
+            WaitingStage::ResolvingIssue { number, pulls, .. } => {
+                Ok((self.number, self.context, number, pulls))
+            }
+            stage => Err(WaitingMenu {
+                number: self.number,
+                context: self.context,
+                stage,
+            }),
         }
     }
 
@@ -3074,14 +3184,13 @@ impl WaitingMenu {
             WaitingStage::Reading { ended, .. } => reading(ended),
             WaitingStage::Fetching { page, .. } => fetching(page.number()),
             WaitingStage::Rebasing { branch, .. } => rebasing(branch),
-            WaitingStage::Pulling { pull_target, pulls } => {
-                match pull_target.wanted(pulls.pull()) {
-                    Wanted::AtHead => format!("Syncing {}…", pull_target.tab()),
-                    Wanted::AsItIs => format!("Making a worktree of {}…", pull_target.tab()),
-                }
-            }
-            WaitingStage::OpeningPulled { pull_target } => {
-                format!("Opening {}…", pull_target.tab())
+            WaitingStage::ResolvingIssue { number, .. } => format!("Finding #{number}…"),
+            WaitingStage::Pulling { work, pulls } => match pulls.pull().wanted(Asks::of(work)) {
+                Wanted::AtHead => format!("Syncing {}…", work.tab()),
+                Wanted::AsItIs => format!("Making a worktree of {}…", work.tab()),
+            },
+            WaitingStage::OpeningPulled { work } => {
+                format!("Opening {}…", work.tab())
             }
         }
     }
@@ -3094,7 +3203,7 @@ impl WaitingMenu {
     #[must_use]
     pub fn off_branch(&self, found: &Result<Found, String>) -> Option<String> {
         let WaitingStage::Pulling {
-            pull_target,
+            work,
             pulls: Pulls::Worktree,
         } = &self.stage
         else {
@@ -3110,8 +3219,8 @@ impl WaitingMenu {
         };
         Some(format!(
             "{}'s worktree is {}",
-            pull_target.tab(),
-            pull_target.off_branch(branch.as_deref())
+            work.tab(),
+            work.off_branch(branch.as_deref())
         ))
     }
 
@@ -3177,7 +3286,7 @@ impl WaitingMenu {
             context,
             stage,
         } = self;
-        let WaitingStage::Pulling { pull_target, pulls } = stage else {
+        let WaitingStage::Pulling { work, pulls } = stage else {
             return Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
@@ -3199,22 +3308,13 @@ impl WaitingMenu {
                 },
         } = match found {
             Ok(found) => found,
-            Err(why) => return Did::Closed(Done::Wrong(format!("menu: {pull_target}: {why}"))),
+            Err(why) => return Did::Closed(Done::Wrong(format!("menu: {work}: {why}"))),
         };
         if let (Some(agent), true) = (pulls.agent(), moved_off) {
-            let off = pull_target.off_branch(branch.as_deref());
+            let off = work.off_branch(branch.as_deref());
             let wrong = Some(format!(
                 "{folder} is {off}, so no agent starts there; w opens it"
             ));
-            let work = match (pull_target, readied) {
-                (PullTarget::Work(work), _) => work,
-                (PullTarget::Issue { .. }, Readied::Link(link)) => Work::Link(link),
-                (PullTarget::Issue { .. }, Readied::File { real }) => {
-                    return Did::Closed(Done::Wrong(format!(
-                        "{folder} is {off}, so no agent starts on {real}"
-                    )));
-                }
-            };
             let stage = InteractiveStage::PullChoosing { work, agent, wrong };
             return Did::Stays(
                 Menu::Interactive(InteractiveMenu {
@@ -3241,7 +3341,7 @@ impl WaitingMenu {
                         on,
                         worktree: view.worktree().worktree,
                         mode: FlowMode::Unattended,
-                        harness: Some(harness),
+                        harness,
                         prompt,
                         go: Some(Place::View(view)),
                     })
@@ -3249,11 +3349,11 @@ impl WaitingMenu {
                 At::Unopened => {
                     let wants = Wants::MakeAndShip {
                         cwd: folder,
-                        name: pull_target.tab(),
+                        name: work.tab(),
                         harness,
                         prompt,
                     };
-                    let stage = WaitingStage::OpeningPulled { pull_target };
+                    let stage = WaitingStage::OpeningPulled { work };
                     Did::Stays(
                         Menu::Waiting(WaitingMenu {
                             number,
@@ -3278,7 +3378,7 @@ impl WaitingMenu {
         };
         let argv = match argv.transpose() {
             Ok(argv) => argv,
-            Err(why) => return unstarted(&pull_target, &why),
+            Err(why) => return unstarted(&work, &why),
         };
         match (at, argv) {
             (At::There(place), None) => Did::Closed(Done::Go(on, Place::View(place.view_place()))),
@@ -3291,10 +3391,10 @@ impl WaitingMenu {
             (At::Unopened, argv) => {
                 let wants = Wants::Make {
                     cwd: folder,
-                    name: pull_target.tab(),
+                    name: work.tab(),
                     agent: argv,
                 };
-                let stage = WaitingStage::OpeningPulled { pull_target };
+                let stage = WaitingStage::OpeningPulled { work };
                 Did::Stays(
                     Menu::Waiting(WaitingMenu {
                         number,
@@ -3489,25 +3589,9 @@ impl WaitingMenu {
 
     pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> (Drawn, Cadence) {
         let frame = sidebar::frame(wall);
-        render_draw(
-            self.number,
-            self.searching(),
-            buffer,
-            over,
-            |width, body| self.shown(width, body, frame),
-        )
-    }
-
-    fn searching(&self) -> bool {
-        match &self.stage {
-            WaitingStage::Reading { keys, .. } => keys.search.is_some(),
-            WaitingStage::Sweeping { .. }
-            | WaitingStage::Pruning { .. }
-            | WaitingStage::Fetching { .. }
-            | WaitingStage::Rebasing { .. }
-            | WaitingStage::Pulling { .. }
-            | WaitingStage::OpeningPulled { .. } => false,
-        }
+        render_draw(self.number, false, buffer, over, |width, body| {
+            self.shown(width, body, frame)
+        })
     }
 
     fn shown(&self, width: usize, body_room: usize, frame: SpinnerFrame) -> Shown {
@@ -3519,12 +3603,20 @@ impl WaitingMenu {
             WaitingStage::Reading { keys, .. } => {
                 return shown_keys(keys, false, right, width, body_room);
             }
-            WaitingStage::Pulling { pull_target, .. }
-            | WaitingStage::OpeningPulled { pull_target } => {
+            WaitingStage::ResolvingIssue { dir, number, .. } => {
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
                 (
-                    pull_target.tab(),
-                    pull_target.whence(),
+                    format!("#{number}"),
+                    sidebar::short_cwd(dir.as_str()),
+                    body,
+                    keyed(width, &[(Hint::Esc, "Close")]),
+                )
+            }
+            WaitingStage::Pulling { work, .. } | WaitingStage::OpeningPulled { work } => {
+                let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
+                (
+                    work.tab(),
+                    whence(work),
                     body,
                     keyed(width, &[(Hint::Esc, "Close")]),
                 )
@@ -3607,7 +3699,7 @@ fn shown_keys(keys: &Keys, choosing: bool, right: String, width: usize, body_roo
     let inner = width.saturating_sub(1);
     let mut spots = Spots::default();
     let tab = Choice::Key(KeyEvent::from(KeyCode::Tab));
-    let (title, body, (footer, footer_keys)) = if let Some(search) = &keys.search {
+    let (title, body, (footer, footer_keys)) = if let Some(search) = keys.search() {
         let moves = [
             (Hint::Moves, "Move"),
             (Hint::Enter, "Start"),
@@ -3625,25 +3717,28 @@ fn shown_keys(keys: &Keys, choosing: bool, right: String, width: usize, body_roo
             body.push(agent_line(keys.agent, inner));
         }
         (SEARCH_TITLE.to_owned(), body, keyed(width, &moves))
-    } else {
-        let back: &[(Hint, &str)] = if keys.open.is_empty() {
-            &[(Hint::Esc, "Close")]
-        } else {
-            &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")]
-        };
-        let entries = keys.entries();
-        let mut body: Vec<_> = entries
-            .iter()
-            .map(|entry| entry_line(entry, inner))
-            .collect();
+    } else if let Some((_, _, entries)) = keys.open_group() {
+        let back: &[(Hint, &str)] = &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")];
+        let mut body: Vec<_> = entries.iter().map(|entry| sub_line(entry, inner)).collect();
         if choosing {
-            spots = entry_spots(entries, width).map(Choice::Key);
+            spots = sub_spots(entries, width).map(Choice::Key);
         }
         if keys.starts() {
             if choosing {
                 spots.add(body.len(), 0..width, tab);
             }
             body.push(agent_line(keys.agent, inner));
+        }
+        (title(keys), body, keyed(width, back))
+    } else {
+        let back: &[(Hint, &str)] = &[(Hint::Esc, "Close")];
+        let body: Vec<_> = keys
+            .root
+            .iter()
+            .map(|entry| root_line(entry, inner))
+            .collect();
+        if choosing {
+            spots = root_spots(&keys.root, width).map(Choice::Key);
         }
         (title(keys), body, keyed(width, back))
     };
@@ -4012,12 +4107,8 @@ fn goes_lines(goes: &[prunes::Goes], width: usize, room: usize) -> Vec<Line<'sta
 }
 
 fn title(keys: &Keys) -> String {
-    let names: Vec<&str> = keys.trail().into_iter().map(|(name, _, _)| name).collect();
-    if names.is_empty() {
-        TITLE.to_owned()
-    } else {
-        names.join(" › ")
-    }
+    keys.open_group()
+        .map_or_else(|| TITLE.to_owned(), |(_, name, _)| name.to_owned())
 }
 
 pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
@@ -4179,11 +4270,17 @@ impl AllKeys {
                 let (keys, does) = match action.placement() {
                     Placement::Leaf { .. } => (domain.key().to_string(), domain.name().to_owned()),
                     Placement::Sub { key, .. } => {
-                        if domain.kind() == DomainKind::LeafOrGroup && key == domain.key() {
+                        if let DomainKind::LeafOrGroup {
+                            default,
+                            group_context,
+                            ..
+                        } = domain.kind()
+                            && action == default
+                        {
                             (
                                 domain.key().to_string(),
                                 format!(
-                                    "{}: {} ({} {key} on browser)",
+                                    "{}: {} ({} {key} {group_context})",
                                     domain.name(),
                                     action.name(),
                                     domain.key(),
@@ -4268,10 +4365,18 @@ impl AllKeys {
     }
 }
 
-fn entry_spots(entries: &[Entry], width: usize) -> Spots<KeyEvent> {
+fn root_spots(entries: &[RootEntry], width: usize) -> Spots<KeyEvent> {
     let mut spots = Spots::default();
     for (line, entry) in entries.iter().enumerate() {
         spots.add(line, 0..width, KeyEvent::from(KeyCode::Char(entry.key())));
+    }
+    spots
+}
+
+fn sub_spots(entries: &[SubEntry], width: usize) -> Spots<KeyEvent> {
+    let mut spots = Spots::default();
+    for (line, entry) in entries.iter().enumerate() {
+        spots.add(line, 0..width, KeyEvent::from(KeyCode::Char(entry.key)));
     }
     spots
 }
@@ -4311,20 +4416,27 @@ pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn entry_line(entry: &Entry, inner: usize) -> Line<'static> {
+fn root_line(entry: &RootEntry, inner: usize) -> Line<'static> {
     let key = entry.key().to_string();
-    let Entry::Group { name, .. } = entry else {
-        return keys_line_of(&key, key.width(), entry.does(), inner);
-    };
-    let room = inner.saturating_sub(key.width() + GAP);
-    Line::from(vec![
-        Span::raw(" "),
-        Span::styled(key, Style::new().fg(ACCENT)),
-        Span::raw(" ".repeat(GAP)),
-        Span::raw(sidebar::cut(name, room.saturating_sub(1 + GROUP.width()))),
-        Span::raw(" "),
-        Span::styled(GROUP, Style::new().fg(TAG)),
-    ])
+    match entry {
+        RootEntry::Leaf { label, .. } => keys_line_of(&key, key.width(), label, inner),
+        RootEntry::Group { name, .. } => {
+            let room = inner.saturating_sub(key.width() + GAP);
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(key, Style::new().fg(ACCENT)),
+                Span::raw(" ".repeat(GAP)),
+                Span::raw(sidebar::cut(name, room.saturating_sub(1 + GROUP.width()))),
+                Span::raw(" "),
+                Span::styled(GROUP, Style::new().fg(TAG)),
+            ])
+        }
+    }
+}
+
+fn sub_line(entry: &SubEntry, inner: usize) -> Line<'static> {
+    let key = entry.key.to_string();
+    keys_line_of(&key, key.width(), entry.label, inner)
 }
 
 fn keys_line_of(keys: &str, column: usize, does: &str, inner: usize) -> Line<'static> {
@@ -4582,9 +4694,7 @@ mod tests {
     }
 
     fn row_in(folder: Folder) -> ViewRow {
-        let place = ViewPlace::new_in("lune", 1, 1, 4);
         ViewRow {
-            worktree: place.worktree().clone(),
             kind: ViewKind::Terminal {
                 key: at(4),
                 id: None,
@@ -4606,14 +4716,15 @@ mod tests {
         row
     }
 
-    fn view_context_arranged(on: Machine, row: ViewRow, arranged: Option<Arranged>) -> Context {
-        let project = ProjectTarget {
-            project: row.worktree.project.clone(),
-            dir: directory("/w/lune"),
-        };
+    fn view_context_at(
+        on: Machine,
+        place: WorktreePlace,
+        row: ViewRow,
+        arranged: Option<Arranged>,
+    ) -> Context {
         let folder = row.cwd.at();
         let worktree = WorktreeRow {
-            place: row.worktree.clone(),
+            place,
             name: "main".to_owned(),
             folder: folder.map_or_else(main_dir, |f| f.dir.clone()),
             branch: folder.and_then(|f| f.branch.clone()),
@@ -4622,7 +4733,12 @@ mod tests {
             arranged,
             flow: None,
         };
-        Context::of_view(on, project, worktree, row, Origin::Sidebar)
+        Context::of_view(on, directory("/w/lune"), worktree, row, Origin::Sidebar)
+    }
+
+    fn view_context_arranged(on: Machine, row: ViewRow, arranged: Option<Arranged>) -> Context {
+        let place = ViewPlace::new_in("lune", 1, 1, 4).worktree().clone();
+        view_context_at(on, place, row, arranged)
     }
 
     fn view_context_of(on: Machine, row: ViewRow) -> Context {
@@ -4642,9 +4758,7 @@ mod tests {
     }
 
     fn own_row() -> ViewRow {
-        let place = ViewPlace::new_in("lune", 3, 1, 4);
         ViewRow {
-            worktree: place.worktree().clone(),
             kind: ViewKind::Terminal {
                 key: at(4),
                 id: Some(terminal()),
@@ -4654,8 +4768,13 @@ mod tests {
         }
     }
 
+    fn own_view_on(on: Machine) -> Context {
+        let place = ViewPlace::new_in("lune", 3, 1, 4).worktree().clone();
+        view_context_at(on, place, own_row(), Some(Arranged::Tabs))
+    }
+
     fn own_view() -> Context {
-        view_context_of(Machine::Local, own_row())
+        own_view_on(Machine::Local)
     }
 
     fn project_on(on: Machine) -> Context {
@@ -4698,10 +4817,7 @@ mod tests {
     fn worktree_on(on: Machine) -> Context {
         Context::of_worktree(
             on,
-            ProjectTarget {
-                project: project(),
-                dir: directory("/w/lune"),
-            },
+            directory("/w/lune"),
             worktree_row_data(),
             Origin::Sidebar,
         )
@@ -4849,7 +4965,7 @@ mod tests {
             Done::Worktree(here(), id, branch())
         );
         let vps = || Machine::Remote("me@vps".parse().unwrap());
-        let far = view_context_of(vps(), own_row());
+        let far = own_view_on(vps());
         assert_eq!(made(far, "feat/x"), Done::Worktree(vps(), id, branch()));
         assert_eq!(
             made(worktree_on(vps()), "feat/x"),
@@ -5007,7 +5123,7 @@ mod tests {
         let on = |arranged| view_context_arranged(Machine::Local, row(), arranged);
         let arrange = |arranged| Done::Arrange {
             on: Machine::Local,
-            worktree: row().worktree.worktree,
+            worktree: WorktreeId::of(1).unwrap(),
             view: Some(ViewKey::terminal(4)),
             arranged,
         };
@@ -5055,10 +5171,7 @@ mod tests {
         }));
         let flowing_ctx = Context::of_worktree(
             Machine::Local,
-            ProjectTarget {
-                project: project(),
-                dir: directory("/w/lune"),
-            },
+            directory("/w/lune"),
             flowing,
             Origin::Sidebar,
         );
@@ -5811,7 +5924,7 @@ mod tests {
     #[test]
     fn another_machine_s_row_lists_what_works_there_and_does_it_there() {
         let vps = || Machine::Remote("me@vps".parse().unwrap());
-        let view = view_context_of(vps(), own_row());
+        let view = own_view_on(vps());
         let done = closed(stays(opened(view.clone(), Some('r'))).0.key(&char('t')));
         let opens = agent(
             ["claude", "/thermo-nuclear-review"]
@@ -6702,10 +6815,6 @@ mod tests {
         Work::Link(pull_request())
     }
 
-    fn pull_target() -> PullTarget {
-        PullTarget::Work(link())
-    }
-
     fn pulling_on(row: Context, key: char) -> WaitingMenu {
         let (menu, wants) = waits(InteractiveMenu::pull(id(), row, link(), CLAUDE).key(&char(key)));
         let wanted = if key == 'r' {
@@ -6713,7 +6822,7 @@ mod tests {
         } else {
             Wanted::AsItIs
         };
-        assert_eq!(wants, Wants::Pull(pull_target(), wanted));
+        assert_eq!(wants, Wants::Pull(link(), wanted));
         assert!(menu.pulling());
         menu
     }
@@ -6755,13 +6864,13 @@ mod tests {
         assert_eq!(wants, Wants::Nothing);
         let syncing = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
         let (syncing, wants) = waits(syncing.key(&char('r')));
-        assert_eq!(wants, Wants::Pull(pull_target(), Wanted::AtHead));
+        assert_eq!(wants, Wants::Pull(link(), Wanted::AtHead));
         assert_eq!(
             text(&syncing.lines(31, 9, SpinnerFrame::REST).0)[1],
             " ⠋ Syncing #2736…"
         );
         let (menu, wants) = waits(menu.key(&char('w')));
-        assert_eq!(wants, Wants::Pull(pull_target(), Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
@@ -6892,7 +7001,7 @@ mod tests {
         let (menu, wants) = stays(menu.key(&char('r')));
         assert_eq!(wants, Wants::Nothing);
         let (menu, wants) = waits(menu.key(&char('t')));
-        assert_eq!(wants, Wants::Pull(PullTarget::Work(issue), Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(issue, Wanted::AsItIs));
         let folder = "/w/cdk/issue-2736".to_owned();
         let ready = Ready {
             at: At::Unopened,
@@ -6951,7 +7060,7 @@ mod tests {
         assert_eq!(text(&menu.lines(31, 10, SpinnerFrame::REST).0), refused);
 
         let (menu, wants) = waits(menu.key(&char('w')));
-        assert_eq!(wants, Wants::Pull(PullTarget::Work(issue), Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(issue, Wanted::AsItIs));
         assert!(menu.pulling());
     }
 
@@ -6983,7 +7092,7 @@ mod tests {
         );
 
         let (menu, wants) = waits(menu.key(&char('w')));
-        assert_eq!(wants, Wants::Pull(pull_target(), Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
         let found = Ok(here(ready));
         let note = "#2736's worktree is on stacked, not the pull request's head branch";
         assert_eq!(menu.off_branch(&found).as_deref(), Some(note));
@@ -7011,7 +7120,7 @@ mod tests {
         };
         let shipping = |agent| InteractiveMenu::pull(id(), view_row(), link(), agent);
         let (menu, wants) = waits(shipping(Harness::Pi).key(&char('s')));
-        assert_eq!(wants, Wants::Pull(pull_target(), Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
         let (_, wants) = waits(menu.pulled(Ok(here(ready(At::Unopened)))));
         assert_eq!(
             wants,
@@ -7028,7 +7137,7 @@ mod tests {
         let Done::StartFlow { harness, go, .. } = done else {
             panic!("a worktree that is open ships where it is: {done:?}");
         };
-        assert_eq!(harness, Some(FlowHarness::Pi));
+        assert_eq!(harness, FlowHarness::Pi);
         assert_eq!(go, Some(Place::View(ViewPlace::new_in("cdk", 2, 1, 9))));
 
         let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
@@ -7064,7 +7173,7 @@ mod tests {
         let (menu, wants) = stays(menu.key(&char('r')));
         assert_eq!(wants, Wants::Nothing);
         let (menu, wants) = waits(menu.key(&char('t')));
-        assert_eq!(wants, Wants::Pull(PullTarget::Work(file()), Wanted::AsItIs));
+        assert_eq!(wants, Wants::Pull(file(), Wanted::AsItIs));
         assert_eq!(
             text(&menu.lines(38, 9, SpinnerFrame::REST).0)[1],
             " ⠋ Making a worktree of sync-rework…"
@@ -7215,7 +7324,7 @@ mod tests {
                 on: Machine::Local,
                 worktree: worktree(),
                 mode: FlowMode::Unattended,
-                harness: Some(FlowHarness::ClaudeCode),
+                harness: FlowHarness::ClaudeCode,
                 prompt: None,
                 go: None,
             }
@@ -7251,10 +7360,7 @@ mod tests {
         wt_row.flow = Some(Box::new(paused_flow));
         let paused_target = Context::of_worktree(
             Machine::Local,
-            ProjectTarget {
-                project: project(),
-                dir: directory("/w/lune"),
-            },
+            directory("/w/lune"),
             wt_row,
             Origin::Sidebar,
         );
@@ -7317,8 +7423,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pull: Pull::Agent,
-                harness: Harness::Pi,
+                pulls: Pulls::Agent(Harness::Pi),
             }
         );
 
@@ -7348,8 +7453,7 @@ mod tests {
                     dir: main_dir(),
                     number: NonZeroU32::new(892).unwrap(),
                 },
-                pull: Pull::Agent,
-                harness: CLAUDE,
+                pulls: Pulls::Agent(CLAUDE),
             }
         );
 
@@ -7376,8 +7480,43 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pull: Pull::Ship,
-                harness: CLAUDE,
+                pulls: Pulls::Ship(FlowHarness::ClaudeCode),
+            }
+        );
+    }
+
+    #[test]
+    fn ship_from_link_rejects_unsupported_harness_inline_and_recovers_on_tab() {
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let tab = KeyEvent::from(KeyCode::Tab);
+        let (menu, _) = stays(open_menu(
+            view_row(),
+            Some('s'),
+            Picked::ByYou(Harness::Codex),
+        ));
+        let (mut menu, _) = stays(menu.key(&char('l')));
+        for c in "https://github.com/cashubtc/cdk/pull/2736".chars() {
+            menu = stays(menu.key(&char(c))).0;
+        }
+        let (menu, _) = stays(menu.key(&enter));
+        assert!(
+            matches!(
+                &menu.stage,
+                InteractiveStage::Typing {
+                    chain: Chain { wrong: Some(why), .. },
+                    ..
+                } if !why.is_empty()
+            ),
+            "Ship => From link with Codex rejects inline and keeps the prompt open"
+        );
+        let (menu, wants) = stays(menu.key(&tab));
+        assert_eq!(wants, Wants::Keep(Harness::ClaudeCode));
+        assert_eq!(
+            closed(menu.key(&enter)),
+            Done::Pull {
+                on: Machine::Local,
+                target: PullTarget::Work(link()),
+                pulls: Pulls::Ship(FlowHarness::ClaudeCode),
             }
         );
     }
@@ -7401,11 +7540,10 @@ mod tests {
             pull_request: None,
         };
         let browser_row = ViewRow {
-            worktree,
             kind: ViewKind::Browser(ViewId::of(30).unwrap()),
             cwd: Cwd::At(folder),
         };
-        let context = view_context_of(Machine::Local, browser_row);
+        let context = view_context_at(Machine::Local, worktree, browser_row, Some(Arranged::Tabs));
         let (menu, _) = stays(opened(context, Some('o')));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
@@ -7440,7 +7578,6 @@ mod tests {
             pull_request: None,
         };
         let row = ViewRow {
-            worktree,
             kind: ViewKind::Browser(ViewId::of(30).unwrap()),
             cwd: Cwd::At(folder),
         };
@@ -7454,7 +7591,7 @@ mod tests {
                 "menu: lune does not know yet where the browser view works; try again in a moment"
             )
         );
-        let context = view_context_of(Machine::Local, row);
+        let context = view_context_at(Machine::Local, worktree, row, Some(Arranged::Tabs));
         let mut menu = InteractiveMenu::new(id(), context.clone(), PICKED);
         menu.reran(Ran::Ended(cargo_test()));
         assert_eq!(

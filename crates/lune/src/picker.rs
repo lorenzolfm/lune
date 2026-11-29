@@ -27,7 +27,7 @@ use luned::repositories::{self, Repository};
 use luned::transcripts::SessionId;
 use luned::{Destination, Directory, screens};
 
-use crate::actions::{self, Action, Domain, Pasted, Spec};
+use crate::actions::{self, Action, Domain, Pasted, Shortcut, Spec};
 use crate::agents;
 use crate::alerts::Doing;
 use crate::cadence::Cadence;
@@ -35,7 +35,7 @@ use crate::close::{self, Act, Plan};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::host::Event;
 use crate::machines::Machine;
-use crate::menu::{self, Chain, Chained, Context, Done, Hint, Origin, Pull};
+use crate::menu::{self, Chain, Chained, Context, Done, Focus, Hint, Origin, Pull, Pulls};
 use crate::moonlight;
 use crate::projected::{self, Projected};
 use crate::reach::{self, Luned};
@@ -240,38 +240,100 @@ impl List {
             _ => None,
         }
     }
+}
 
-    fn next(self) -> List {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowseKind {
+    Worktrees,
+    Agents,
+    Projects,
+}
+
+impl BrowseKind {
+    fn next(self) -> BrowseKind {
         match self {
-            List::Actions => List::Actions,
-            List::Worktrees => List::Agents,
-            List::Agents => List::Projects,
-            List::Projects => List::Worktrees,
+            BrowseKind::Worktrees => BrowseKind::Agents,
+            BrowseKind::Agents => BrowseKind::Projects,
+            BrowseKind::Projects => BrowseKind::Worktrees,
         }
     }
 
-    fn back(self) -> List {
+    fn back(self) -> BrowseKind {
         match self {
-            List::Actions => List::Actions,
-            List::Worktrees => List::Projects,
-            List::Agents => List::Worktrees,
-            List::Projects => List::Agents,
-        }
-    }
-
-    fn previews(self) -> bool {
-        match self {
-            List::Actions => false,
-            List::Worktrees | List::Agents | List::Projects => true,
+            BrowseKind::Worktrees => BrowseKind::Projects,
+            BrowseKind::Agents => BrowseKind::Worktrees,
+            BrowseKind::Projects => BrowseKind::Agents,
         }
     }
 
     fn title(self) -> &'static str {
         match self {
-            List::Actions => "Commands",
-            List::Worktrees => "Worktrees",
-            List::Agents => "Agents",
-            List::Projects => "Projects",
+            BrowseKind::Worktrees => "Worktrees",
+            BrowseKind::Agents => "Agents",
+            BrowseKind::Projects => "Projects",
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Browse {
+    Worktrees { scope: Option<Scope> },
+    Agents,
+    Projects,
+}
+
+impl Browse {
+    fn of(kind: BrowseKind) -> Browse {
+        match kind {
+            BrowseKind::Worktrees => Browse::Worktrees { scope: None },
+            BrowseKind::Agents => Browse::Agents,
+            BrowseKind::Projects => Browse::Projects,
+        }
+    }
+
+    fn kind(&self) -> BrowseKind {
+        match self {
+            Browse::Worktrees { .. } => BrowseKind::Worktrees,
+            Browse::Agents => BrowseKind::Agents,
+            Browse::Projects => BrowseKind::Projects,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Mode {
+    Commands { domain: Option<Domain> },
+    Browse(Browse),
+}
+
+impl Mode {
+    fn of(list: List) -> Mode {
+        match list {
+            List::Actions => Mode::Commands { domain: None },
+            List::Worktrees => Mode::Browse(Browse::Worktrees { scope: None }),
+            List::Agents => Mode::Browse(Browse::Agents),
+            List::Projects => Mode::Browse(Browse::Projects),
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Mode::Commands { .. } => "Commands",
+            Mode::Browse(browse) => browse.kind().title(),
+        }
+    }
+
+    fn previews(&self) -> bool {
+        matches!(self, Mode::Browse(_))
+    }
+
+    #[cfg(test)]
+    fn list(&self) -> List {
+        match self {
+            Mode::Commands { .. } => List::Actions,
+            Mode::Browse(Browse::Worktrees { .. }) => List::Worktrees,
+            Mode::Browse(Browse::Agents) => List::Agents,
+            Mode::Browse(Browse::Projects) => List::Projects,
         }
     }
 }
@@ -303,7 +365,7 @@ pub enum Picked {
         on: Machine,
         act: Act,
     },
-    Chord(actions::Chord),
+    Shortcut(Shortcut),
     Menu {
         context: Context,
         action: Action,
@@ -312,8 +374,7 @@ pub enum Picked {
     Pull {
         context: Context,
         work: Work,
-        pull: Pull,
-        harness: agents::Harness,
+        pulls: Pulls,
     },
     Done {
         done: Done,
@@ -764,7 +825,7 @@ enum Lookup {
 #[derive(Debug)]
 pub struct Picker {
     number: u64,
-    list: List,
+    mode: Mode,
     term: String,
     stage: Stage,
     listing: Listing,
@@ -780,9 +841,7 @@ pub struct Picker {
     asking: Vec<Ask>,
     aim: Machine,
     aiming: bool,
-    scope: Option<Scope>,
     palette: Palette,
-    domain: Option<Domain>,
     actions: Rows,
 }
 
@@ -796,7 +855,7 @@ struct Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Back {
     Close,
-    To(List),
+    To(BrowseKind),
 }
 
 impl Picker {
@@ -807,10 +866,12 @@ impl Picker {
         palette: Palette,
     ) -> Picker {
         let mut picker = Picker::open(number, List::Worktrees, listing, on.clone(), palette);
-        picker.scope = Some(Scope {
-            on,
-            project,
-            back: Back::Close,
+        picker.mode = Mode::Browse(Browse::Worktrees {
+            scope: Some(Scope {
+                on,
+                project,
+                back: Back::Close,
+            }),
         });
         picker.rebuild(true);
         picker
@@ -825,7 +886,7 @@ impl Picker {
     ) -> Picker {
         let mut picker = Picker {
             number,
-            list,
+            mode: Mode::of(list),
             term: String::new(),
             stage: Stage::Search,
             listing,
@@ -841,9 +902,7 @@ impl Picker {
             asking: Vec::new(),
             aim,
             aiming: true,
-            scope: None,
             palette,
-            domain: None,
             actions: Rows::default(),
         };
         picker.ask_repositories();
@@ -1224,11 +1283,9 @@ impl Picker {
 
     pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> (Drawn, Cadence) {
         let mut cadence = Cadence::default();
-        let palette = self.list == List::Actions;
-        let area = if palette {
-            Picker::compact(over)
-        } else {
-            Picker::area(over)
+        let area = match &self.mode {
+            Mode::Commands { .. } => Picker::compact(over),
+            Mode::Browse(_) => Picker::area(over),
         };
         let (Some(width), Some(height)) = (area.width.checked_sub(2), area.height.checked_sub(2))
         else {
@@ -1243,7 +1300,7 @@ impl Picker {
         };
         framed(buffer, area, TITLE, "", Vec::new());
         let layout = Layout::of(Rect::new(area.x + 1, area.y + 1, width, height));
-        let layout = if self.list.previews() {
+        let layout = if self.mode.previews() {
             layout
         } else {
             Layout {
@@ -1292,11 +1349,12 @@ impl Picker {
             cadence.merge(self.draw_preview(buffer, preview, wall));
         }
         let prompt = self.prompt(usize::from(layout.input.width.saturating_sub(2)));
-        let title = if palette {
-            self.active_domain()
-                .map_or_else(|| self.aimed_at(), |domain| domain.name().to_owned())
-        } else {
-            self.list.title().to_owned()
+        let title = match &self.mode {
+            Mode::Commands {
+                domain: Some(domain),
+            } => domain.name().to_owned(),
+            Mode::Commands { domain: None } => self.aimed_at(),
+            Mode::Browse(browse) => browse.kind().title().to_owned(),
         };
         let input_right = self
             .palette_uses_agent()
@@ -1314,32 +1372,34 @@ impl Picker {
     }
 
     fn active_domain(&self) -> Option<Domain> {
-        if self.list != List::Actions {
-            assert!(
-                self.domain.is_none(),
-                "domain drill-down is active only in the commands list"
-            );
+        match &self.mode {
+            Mode::Commands { domain } => *domain,
+            Mode::Browse(_) => None,
         }
-        self.domain
     }
 
-    fn switch_list(&mut self, list: List) {
-        self.list = list;
-        self.domain = None;
+    fn worktree_scope(&self) -> Option<&Scope> {
+        match &self.mode {
+            Mode::Browse(Browse::Worktrees { scope }) => scope.as_ref(),
+            Mode::Commands { .. } | Mode::Browse(Browse::Agents | Browse::Projects) => None,
+        }
+    }
+
+    fn switch_browse(&mut self, kind: BrowseKind) {
+        self.mode = Mode::Browse(Browse::of(kind));
     }
 
     fn results_title(&self) -> String {
         if let Some(domain) = self.active_domain() {
             return format!("{} · {}", domain.name(), self.aimed_at());
         }
-        self.list.title().to_owned()
+        self.mode.title().to_owned()
     }
 
     fn palette_uses_agent(&self) -> bool {
-        if self.list != List::Actions {
+        let Mode::Commands { domain } = &self.mode else {
             return false;
-        }
-        let domain = self.active_domain();
+        };
         match &self.stage {
             Stage::Search => {
                 if domain.is_some_and(Domain::launches_agent) {
@@ -1390,20 +1450,20 @@ impl Picker {
     }
 
     fn rows(&self) -> &Rows {
-        match self.list {
-            List::Actions => &self.actions,
-            List::Worktrees => &self.worktrees,
-            List::Agents => &self.agents,
-            List::Projects => &self.projects,
+        match &self.mode {
+            Mode::Commands { .. } => &self.actions,
+            Mode::Browse(Browse::Worktrees { .. }) => &self.worktrees,
+            Mode::Browse(Browse::Agents) => &self.agents,
+            Mode::Browse(Browse::Projects) => &self.projects,
         }
     }
 
     fn rows_mut(&mut self) -> &mut Rows {
-        match self.list {
-            List::Actions => &mut self.actions,
-            List::Worktrees => &mut self.worktrees,
-            List::Agents => &mut self.agents,
-            List::Projects => &mut self.projects,
+        match &self.mode {
+            Mode::Commands { .. } => &mut self.actions,
+            Mode::Browse(Browse::Worktrees { .. }) => &mut self.worktrees,
+            Mode::Browse(Browse::Agents) => &mut self.agents,
+            Mode::Browse(Browse::Projects) => &mut self.projects,
         }
     }
 
@@ -1411,45 +1471,48 @@ impl Picker {
         let control = key.modifiers == KeyModifiers::CONTROL;
         let held_super = key.modifiers == KeyModifiers::SUPER;
         if (key.code, key.modifiers) == actions::PALETTE {
-            if self.list == List::Actions {
+            if matches!(self.mode, Mode::Commands { .. }) {
                 return Picked::Close;
             }
-            self.switch_list(List::Actions);
-            self.scope = None;
+            self.mode = Mode::Commands { domain: None };
             self.term.clear();
             self.rebuild(true);
             return Picked::Nothing;
         }
         match key.code {
             KeyCode::Esc => self.escape(),
-            KeyCode::Tab => {
-                if self.list == List::Actions {
+            KeyCode::Tab => match &self.mode {
+                Mode::Commands { .. } => {
                     if self.palette_uses_agent() {
                         self.palette.agent = self.palette.agent.next();
                         return Picked::KeepAgent(self.palette.agent.harness());
                     }
-                    return Picked::Nothing;
+                    Picked::Nothing
                 }
-                self.switch_list(self.list.next());
-                Picked::Nothing
-            }
-            KeyCode::BackTab => {
-                if self.list == List::Actions {
-                    return Picked::Nothing;
+                Mode::Browse(browse) => {
+                    let next = browse.kind().next();
+                    self.switch_browse(next);
+                    Picked::Nothing
                 }
-                self.switch_list(self.list.back());
-                Picked::Nothing
-            }
+            },
+            KeyCode::BackTab => match &self.mode {
+                Mode::Commands { .. } => Picked::Nothing,
+                Mode::Browse(browse) => {
+                    let back = browse.kind().back();
+                    self.switch_browse(back);
+                    Picked::Nothing
+                }
+            },
             KeyCode::Char('j') if held_super => {
-                self.switch_list(List::Worktrees);
+                self.switch_browse(BrowseKind::Worktrees);
                 Picked::Nothing
             }
             KeyCode::Char('b') if control => {
-                self.switch_list(List::Agents);
+                self.switch_browse(BrowseKind::Agents);
                 Picked::Nothing
             }
             KeyCode::Char('o') if held_super => {
-                self.switch_list(List::Projects);
+                self.switch_browse(BrowseKind::Projects);
                 Picked::Nothing
             }
             KeyCode::Char('r') if control => {
@@ -1468,9 +1531,11 @@ impl Picker {
             }
             KeyCode::Backspace => {
                 if self.term.is_empty()
-                    && let Some(domain) = self.active_domain()
+                    && let Mode::Commands {
+                        domain: Some(domain),
+                    } = self.mode
                 {
-                    self.domain = None;
+                    self.mode = Mode::Commands { domain: None };
                     self.rebuild(true);
                     self.actions
                         .light(|key| matches!(key, Key::Domain(at) if *at == domain));
@@ -1491,25 +1556,29 @@ impl Picker {
     }
 
     fn escape(&mut self) -> Picked {
-        if let Some(domain) = self.active_domain() {
-            self.domain = None;
+        if let Mode::Commands {
+            domain: Some(domain),
+        } = self.mode
+        {
+            self.mode = Mode::Commands { domain: None };
             self.term.clear();
             self.rebuild(true);
             self.actions
                 .light(|key| matches!(key, Key::Domain(at) if *at == domain));
             return Picked::Nothing;
         }
+        let Mode::Browse(Browse::Worktrees { scope }) = &mut self.mode else {
+            return Picked::Close;
+        };
         let Some(Scope {
             on,
             project,
-            back: Back::To(list),
-        }) = self
-            .scope
-            .take_if(|scope| matches!(scope.back, Back::To(_)))
+            back: Back::To(kind),
+        }) = scope.take_if(|scope| matches!(scope.back, Back::To(_)))
         else {
             return Picked::Close;
         };
-        self.switch_list(list);
+        self.switch_browse(kind);
         self.term.clear();
         self.rebuild(true);
         let row = |key: &Key| matches!(key, Key::Project { on: at, project: row, .. } if *at == on && row.id() == project);
@@ -1536,12 +1605,13 @@ impl Picker {
                 }
                 Lone::NoneOpen => {
                     let (on, project) = (on.clone(), project.id());
-                    self.scope = Some(Scope {
-                        on,
-                        project,
-                        back: Back::To(self.list),
+                    let back = match &self.mode {
+                        Mode::Browse(browse) => Back::To(browse.kind()),
+                        Mode::Commands { .. } => Back::Close,
+                    };
+                    self.mode = Mode::Browse(Browse::Worktrees {
+                        scope: Some(Scope { on, project, back }),
                     });
-                    self.list = List::Worktrees;
                     self.term.clear();
                     self.rebuild(true);
                     let listed = self.worktrees.rows.len();
@@ -1607,15 +1677,12 @@ impl Picker {
             Key::Domain(domain) => {
                 let domain = *domain;
                 let fitting = self.palette.context.fitting_in(domain);
-                if let Some(action) = domain.direct_leaf(&fitting) {
-                    self.act(action)
+                if let Some(leaf) = domain.direct_leaf(&fitting) {
+                    self.act(leaf.action)
                 } else {
-                    assert_eq!(
-                        self.list,
-                        List::Actions,
-                        "domain rows appear only in the commands list"
-                    );
-                    self.domain = Some(domain);
+                    self.mode = Mode::Commands {
+                        domain: Some(domain),
+                    };
                     self.term.clear();
                     self.rebuild(true);
                     Picked::Nothing
@@ -1629,23 +1696,31 @@ impl Picker {
                     Some(work),
                     "pasted rows are rebuilt with the term"
                 );
-                let (work, pull) = (work.clone(), *pull);
+                let pulls = match Pulls::of(*pull, self.palette.agent.harness()) {
+                    Ok(pulls) => pulls,
+                    Err(why) => {
+                        self.error = Some(why);
+                        return Picked::Nothing;
+                    }
+                };
                 Picked::Pull {
                     context: self.palette.context.clone(),
-                    work,
-                    pull,
-                    harness: self.palette.agent.harness(),
+                    work: work.clone(),
+                    pulls,
                 }
             }
         }
     }
 
     fn act(&mut self, action: Action) -> Picked {
-        if let Some(chord) = action.chord() {
-            let Some(list) = List::opened_by(chord) else {
-                return Picked::Chord(chord);
+        if let Some(shortcut) = action.shortcut() {
+            let browse = match shortcut {
+                Shortcut::Worktrees => BrowseKind::Worktrees,
+                Shortcut::Projects => BrowseKind::Projects,
+                Shortcut::Agents => BrowseKind::Agents,
+                other => return Picked::Shortcut(other),
             };
-            self.switch_list(list);
+            self.switch_browse(browse);
             self.term.clear();
             self.rebuild(true);
             return Picked::Nothing;
@@ -1762,23 +1837,21 @@ impl Picker {
     fn aimed_at(&self) -> String {
         let context = &self.palette.context;
         let on = context.machine();
-        let named = if let Some(view) = context.view_row() {
-            let project = view.listed().name();
-            let kind = match view.view() {
-                ViewKey::Terminal(key) => format!("terminal {}", key.id),
-                ViewKey::Browser(_) => "browser".to_owned(),
-            };
-            let worktree = context
-                .worktree_row()
-                .expect("view context always carries its worktree");
-            let named = in_project(project, &worktree.name);
-            format!("{named} · {kind}")
-        } else if let Some(worktree) = context.worktree_row() {
-            in_project(worktree.place.project.listed().name(), &worktree.name)
-        } else if let Some(project) = context.project_target() {
-            project.project.listed().name().to_string()
-        } else {
-            return self.machine_name(on);
+        let named = match context.focus() {
+            Focus::View { worktree, view, .. } => {
+                let project = worktree.place.project.listed().name();
+                let kind = match view.view() {
+                    ViewKey::Terminal(key) => format!("terminal {}", key.id),
+                    ViewKey::Browser(_) => "browser".to_owned(),
+                };
+                let named = in_project(project, &worktree.name);
+                format!("{named} · {kind}")
+            }
+            Focus::Worktree { worktree, .. } => {
+                in_project(worktree.place.project.listed().name(), &worktree.name)
+            }
+            Focus::Project(project) => project.project.listed().name().to_string(),
+            Focus::Machine => return self.machine_name(on),
         };
         there(&named, on)
     }
@@ -1883,7 +1956,7 @@ impl Picker {
     }
 
     fn rename(&mut self) {
-        if self.list != List::Worktrees {
+        if !matches!(self.mode, Mode::Browse(Browse::Worktrees { .. })) {
             return;
         }
         let (on, renames, aimed) = match self.worktrees.selected().map(|row| &row.key) {
@@ -1959,7 +2032,7 @@ impl Picker {
             let finder = Finder::of(&self.term, typos);
             self.worktree_rows(finder.as_ref())
         });
-        if worktrees.is_empty() && self.scope.is_none() {
+        if worktrees.is_empty() && self.worktree_scope().is_none() {
             worktrees = self.typed_rows();
         }
         let (projects, aimed) = self.project_rows();
@@ -1985,7 +2058,7 @@ impl Picker {
     }
 
     fn worktree_rows(&self, finder: Option<&Finder>) -> Vec<Row> {
-        if let Some(Scope { on, project, .. }) = &self.scope {
+        if let Some(Scope { on, project, .. }) = self.worktree_scope() {
             return self.worktree_rows_scoped(finder, on, *project);
         }
         self.listed_worktrees(finder)
@@ -2173,7 +2246,7 @@ impl Picker {
     }
 
     fn follow(&mut self) {
-        let selected = self.rows().selected().filter(|_| self.list.previews());
+        let selected = self.rows().selected().filter(|_| self.mode.previews());
         let preview = match selected.map(|row| &row.key) {
             Some(Key::Worktree { on, place }) => {
                 let focus = self.focus(on, self.row_worktree(on, place));
@@ -2234,15 +2307,15 @@ impl Picker {
         if let Some(why) = &self.error {
             notes.extend(menu::wrap(why, width, error));
         }
-        match self.list {
-            List::Actions | List::Worktrees => {}
-            List::Agents => {
+        match &self.mode {
+            Mode::Commands { .. } | Mode::Browse(Browse::Worktrees { .. }) => {}
+            Mode::Browse(Browse::Agents) => {
                 if let Some(why) = &self.listing.away {
                     let why = format!("luned does not answer: {why}");
                     notes.extend(menu::wrap(&why, width, error));
                 }
             }
-            List::Projects => {
+            Mode::Browse(Browse::Projects) => {
                 for on in self.machines() {
                     match self.lookups.get(&on) {
                         Some(Lookup::Failed(why)) => notes.extend(menu::wrap(why, width, error)),
@@ -2281,7 +2354,7 @@ impl Picker {
         let mut spots = Spots::default();
         let mut cadence = Cadence::default();
         let mut room = room;
-        if self.list == List::Agents
+        if matches!(self.mode, Mode::Browse(Browse::Agents))
             && let Some((yours, agents)) = self.yours()
         {
             if room == 0 {
@@ -2466,8 +2539,8 @@ impl Picker {
                 let fitting = self.palette.context.fitting_in(*domain);
                 let summary = self.palette.context.domain_summary(*domain);
                 let right = match domain.direct_leaf(&fitting) {
-                    Some(action) => {
-                        menu::spelled_leaf(*domain, action, self.palette.context.origin())
+                    Some(leaf) => {
+                        menu::spelled_leaf(*domain, leaf.action, self.palette.context.origin())
                     }
                     None => "▸".to_owned(),
                 };
@@ -2555,15 +2628,19 @@ impl Picker {
         if !self.term.is_empty() {
             return format!("no match for \"{}\"", self.term);
         }
-        match self.list {
-            List::Actions => "no action fits here".to_owned(),
-            List::Worktrees if let Some(scope) = &self.scope => self.scoped_empty(scope),
-            List::Worktrees if self.listing.away.is_some() => "no worktrees".to_owned(),
-            List::Worktrees => "luned keeps no worktree yet".to_owned(),
-            List::Agents if self.listing.away.is_some() => "no agents".to_owned(),
-            List::Agents if self.yours().is_some() => "no other agents".to_owned(),
-            List::Agents => "no agents running".to_owned(),
-            List::Projects => {
+        match &self.mode {
+            Mode::Commands { .. } => "no action fits here".to_owned(),
+            Mode::Browse(Browse::Worktrees { scope: Some(scope) }) => self.scoped_empty(scope),
+            Mode::Browse(Browse::Worktrees { scope: None }) if self.listing.away.is_some() => {
+                "no worktrees".to_owned()
+            }
+            Mode::Browse(Browse::Worktrees { scope: None }) => {
+                "luned keeps no worktree yet".to_owned()
+            }
+            Mode::Browse(Browse::Agents) if self.listing.away.is_some() => "no agents".to_owned(),
+            Mode::Browse(Browse::Agents) if self.yours().is_some() => "no other agents".to_owned(),
+            Mode::Browse(Browse::Agents) => "no agents running".to_owned(),
+            Mode::Browse(Browse::Projects) => {
                 let lookups = self
                     .machines()
                     .into_iter()
@@ -2589,7 +2666,7 @@ impl Picker {
         let Some(row) = self.rows().selected() else {
             let mut lines = vec![Line::styled(" nothing highlighted", grey)];
             let makes = |(_, housed): (_, &Housed)| housed.refuses_new_worktree().is_none();
-            let offers = self.list == List::Worktrees && self.scope.is_none();
+            let offers = matches!(self.mode, Mode::Browse(Browse::Worktrees { scope: None }));
             if offers && self.here_project().is_some_and(makes) {
                 lines.push(Line::default());
                 lines.push(Line::styled(" type a branch to make its worktree", grey));
@@ -2843,8 +2920,7 @@ impl Picker {
                 }
                 Key::Action(_) | Key::Pasted { .. } => Ok("Run".to_owned()),
             },
-            None if self.list == List::Worktrees
-                && self.scope.is_none()
+            None if matches!(self.mode, Mode::Browse(Browse::Worktrees { scope: None }))
                 && !self.term.is_empty() =>
             {
                 match self.new_key() {
@@ -2885,7 +2961,7 @@ impl Picker {
     }
 
     fn keys(&self) -> Vec<(Hint, &'static str)> {
-        match (&self.stage, self.list) {
+        match (&self.stage, &self.mode) {
             (Stage::Asking { .. }, _) => {
                 vec![(Hint::Char('y'), "Yes"), (Hint::AnyOtherKey, "No")]
             }
@@ -2901,7 +2977,7 @@ impl Picker {
                     vec![(Hint::Enter, chain.enter()), (Hint::Esc, "Back")]
                 }
             }
-            (Stage::Search, List::Actions) => {
+            (Stage::Search, Mode::Commands { domain }) => {
                 let mut hints = vec![
                     (Hint::Moves, "Move"),
                     (Hint::Enter, self.palette_enter_label()),
@@ -2909,35 +2985,28 @@ impl Picker {
                 if self.palette_uses_agent() {
                     hints.push((Hint::Tab, agents::name(self.palette.agent.harness())));
                 }
-                hints.push((
-                    Hint::Esc,
-                    if self.active_domain().is_some() {
-                        "Back"
-                    } else {
-                        "Close"
-                    },
-                ));
+                hints.push((Hint::Esc, if domain.is_some() { "Back" } else { "Close" }));
                 hints
             }
-            (Stage::Search, List::Worktrees) => vec![
+            (Stage::Search, Mode::Browse(Browse::Worktrees { .. })) => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Enter, "Go"),
-                (Hint::Tab, List::Worktrees.next().title()),
+                (Hint::Tab, BrowseKind::Worktrees.next().title()),
                 (Hint::Ctrl('r'), "Rename"),
                 (Hint::Delete, "Close it"),
                 (Hint::Esc, "Close"),
             ],
-            (Stage::Search, List::Agents) => vec![
+            (Stage::Search, Mode::Browse(Browse::Agents)) => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Enter, "Go"),
-                (Hint::Tab, List::Agents.next().title()),
+                (Hint::Tab, BrowseKind::Agents.next().title()),
                 (Hint::Delete, "Close its terminal"),
                 (Hint::Esc, "Close"),
             ],
-            (Stage::Search, List::Projects) => vec![
+            (Stage::Search, Mode::Browse(Browse::Projects)) => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Enter, "Open"),
-                (Hint::Tab, List::Projects.next().title()),
+                (Hint::Tab, BrowseKind::Projects.next().title()),
                 (Hint::Esc, "Close"),
             ],
         }
@@ -3672,13 +3741,6 @@ mod tests {
         }
     }
 
-    fn fix_project() -> menu::ProjectTarget {
-        menu::ProjectTarget {
-            project: fix().project.clone(),
-            dir: directory("/home/you"),
-        }
-    }
-
     fn fix_worktree_row() -> WorktreeRow {
         WorktreeRow {
             place: fix(),
@@ -3694,7 +3756,6 @@ mod tests {
 
     fn fix_view_row() -> ViewRow {
         ViewRow {
-            worktree: fix(),
             kind: ViewKind::Terminal {
                 key: terminal_key(3),
                 id: ViewId::of(3),
@@ -3712,7 +3773,7 @@ mod tests {
     fn fix_context(origin: Origin) -> Context {
         Context::of_view(
             Machine::Local,
-            fix_project(),
+            directory("/home/you"),
             fix_worktree_row(),
             fix_view_row(),
             origin,
@@ -5071,15 +5132,23 @@ mod tests {
         let none = Listing::default();
         let mut picker = Picker::open(1, List::Agents, none, Machine::Local, at_host());
         control(&mut picker, 'j');
-        assert_eq!(picker.list, List::Agents, "Ctrl j is the views' Down");
+        assert_eq!(
+            picker.mode.list(),
+            List::Agents,
+            "Ctrl j is the views' Down"
+        );
         picker.key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER));
-        assert_eq!(picker.list, List::Worktrees);
+        assert_eq!(picker.mode.list(), List::Worktrees);
         control(&mut picker, 'd');
-        assert_eq!(picker.list, List::Worktrees, "Ctrl d is the terminal's");
+        assert_eq!(
+            picker.mode.list(),
+            List::Worktrees,
+            "Ctrl d is the terminal's"
+        );
         picker.key(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::SUPER));
-        assert_eq!(picker.list, List::Projects);
+        assert_eq!(picker.mode.list(), List::Projects);
         control(&mut picker, 'b');
-        assert_eq!(picker.list, List::Agents);
+        assert_eq!(picker.mode.list(), List::Agents);
         assert_eq!(picker.term, "", "no key typed into the search");
     }
 
@@ -5787,7 +5856,11 @@ mod tests {
         );
 
         assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
-        assert_eq!(picker.domain, None, "Esc in Step 2 returns to Step 1");
+        assert_eq!(
+            picker.active_domain(),
+            None,
+            "Esc in Step 2 returns to Step 1"
+        );
         let (_, lit) = shown_actions(&picker);
         assert!(
             lit.as_deref()
@@ -5796,10 +5869,11 @@ mod tests {
         );
 
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-        assert_eq!(picker.domain, Some(Domain::Terminal));
+        assert_eq!(picker.active_domain(), Some(Domain::Terminal));
         assert_eq!(press(&mut picker, KeyCode::Backspace), Picked::Nothing);
         assert_eq!(
-            picker.domain, None,
+            picker.active_domain(),
+            None,
             "Backspace on empty search in Step 2 returns to Step 1"
         );
         assert_eq!(
@@ -5865,15 +5939,15 @@ mod tests {
         let mut picker = palette(Origin::Views);
         assert_eq!(press(&mut picker, KeyCode::Tab), Picked::Nothing);
         assert_eq!(
-            picker.list,
+            picker.mode.list(),
             List::Actions,
             "Tab in Step 1 never switches lists"
         );
         assert_eq!(press(&mut picker, KeyCode::BackTab), Picked::Nothing);
-        assert_eq!(picker.list, List::Actions);
+        assert_eq!(picker.mode.list(), List::Actions);
 
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-        assert_eq!(picker.domain, Some(Domain::Terminal));
+        assert_eq!(picker.active_domain(), Some(Domain::Terminal));
         assert_eq!(
             press(&mut picker, KeyCode::Tab),
             Picked::Nothing,
@@ -5915,8 +5989,7 @@ mod tests {
                 done: Done::Pull {
                     on: Machine::Local,
                     target: menu::PullTarget::Work(work),
-                    pull: Pull::Ship,
-                    harness: agents::Harness::Pi,
+                    pulls: Pulls::Ship(lune_domain::agent::FlowHarness::Pi),
                 },
                 origin: Origin::Views,
             }
@@ -5993,7 +6066,7 @@ mod tests {
         typed(&mut picker, "swap");
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
-            Picked::Chord(actions::SWAP)
+            Picked::Shortcut(Shortcut::Swap)
         );
 
         let mut picker = palette(Origin::Views);
@@ -6048,8 +6121,7 @@ mod tests {
         let tackle = Picked::Pull {
             context: fix_context(Origin::Views),
             work,
-            pull: Pull::Agent,
-            harness: agents::Harness::Pi,
+            pulls: Pulls::Agent(agents::Harness::Pi),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), tackle);
     }
@@ -6068,8 +6140,7 @@ mod tests {
         let worktree = Picked::Pull {
             context: fix_context(Origin::Views),
             work,
-            pull: Pull::Worktree,
-            harness: agents::Harness::ClaudeCode,
+            pulls: Pulls::Worktree,
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), worktree);
 
@@ -6086,8 +6157,7 @@ mod tests {
         let review = Picked::Pull {
             context: fix_context(Origin::Sidebar),
             work,
-            pull: Pull::Agent,
-            harness: agents::Harness::ClaudeCode,
+            pulls: Pulls::Agent(agents::Harness::ClaudeCode),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), review);
     }
@@ -6117,7 +6187,6 @@ mod tests {
     #[test]
     fn a_browser_palette_drills_into_browser_group_and_names_itself_browser() {
         let browser = ViewRow {
-            worktree: fix(),
             kind: ViewKind::Browser(ViewId::of(30).unwrap()),
             cwd: Cwd::At(Folder {
                 dir: directory("/home/you/fix"),
@@ -6128,7 +6197,7 @@ mod tests {
         };
         let context = Context::of_view(
             Machine::Local,
-            fix_project(),
+            directory("/home/you"),
             fix_worktree_row(),
             browser,
             Origin::Views,
@@ -6179,5 +6248,43 @@ mod tests {
             "leaf domain shows Run: {:?}",
             picker.keys()
         );
+    }
+
+    #[test]
+    fn pasted_link_ship_with_unsupported_harness_stays_open_with_error() {
+        let aimed = Palette {
+            context: fix_context(Origin::Views),
+            agent: agents::Picked::ByYou(agents::Harness::Codex),
+        };
+        let mut picker = palette_on(works(), aimed);
+        picker.paste("https://github.com/lorenzolfm/lune/pull/650\n");
+        press(&mut picker, KeyCode::Down);
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(
+            said(&picker).contains("codex"),
+            "unsupported ship harness error is shown inline: {}",
+            said(&picker)
+        );
+    }
+
+    #[test]
+    fn tabbing_away_from_a_scoped_project_list_does_not_return_to_worktrees_on_esc() {
+        let mut listing = works();
+        let old = projects::Dir::parse("/home/you/notes/old").unwrap();
+        set_unopened(
+            &mut listing.shelves[0].projects[1],
+            Unopened::Listed(vec![old]),
+        );
+        let mut picker = opened(listing);
+        down_to(&mut picker, "notes");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(rows(&picker), ["notes › old"]);
+        press(&mut picker, KeyCode::Tab);
+        assert!(
+            said(&picker).contains("─ Agents"),
+            "tabbing moves to agents: {}",
+            said(&picker)
+        );
+        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Close);
     }
 }

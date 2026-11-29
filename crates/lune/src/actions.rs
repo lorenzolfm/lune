@@ -69,8 +69,21 @@ pub enum Domain {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DomainKind {
     Group,
-    Leaf,
-    LeafOrGroup,
+    Leaf {
+        action: Action,
+        summary: &'static str,
+    },
+    LeafOrGroup {
+        default: Action,
+        summary: &'static str,
+        group_context: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectLeaf {
+    pub action: Action,
+    pub summary: &'static str,
 }
 
 impl Domain {
@@ -137,8 +150,19 @@ impl Domain {
     #[must_use]
     pub const fn kind(self) -> DomainKind {
         match self {
-            Domain::Ask | Domain::Quit => DomainKind::Leaf,
-            Domain::Browser => DomainKind::LeafOrGroup,
+            Domain::Ask => DomainKind::Leaf {
+                action: Action::Ask,
+                summary: "open ask box",
+            },
+            Domain::Quit => DomainKind::Leaf {
+                action: Action::Quit,
+                summary: "quit / detach lune",
+            },
+            Domain::Browser => DomainKind::LeafOrGroup {
+                default: Action::NewBrowser,
+                summary: "open url…",
+                group_context: "on browser",
+            },
             Domain::Terminal
             | Domain::Worktree
             | Domain::Project
@@ -163,36 +187,17 @@ impl Domain {
     }
 
     #[must_use]
-    pub const fn leaf_summary(self) -> &'static str {
-        match self {
-            Domain::Ask => "open ask box",
-            Domain::Quit => "quit / detach lune",
-            Domain::Browser => "open url…",
-            Domain::Terminal
-            | Domain::Worktree
-            | Domain::Project
-            | Domain::Ship
-            | Domain::Review
-            | Domain::Issue
-            | Domain::Agent
-            | Domain::Brief
-            | Domain::Machine
-            | Domain::Git
-            | Domain::Voice
-            | Domain::Layout => "",
-        }
-    }
-
-    #[must_use]
-    pub fn direct_leaf(self, fitting: &[Action]) -> Option<Action> {
-        if matches!(self.kind(), DomainKind::Leaf) {
-            assert!(
-                fitting.len() <= 1,
-                "a leaf domain has at most one fitting action"
-            );
-        }
+    pub fn direct_leaf(self, fitting: &[Action]) -> Option<DirectLeaf> {
         match (self.kind(), fitting) {
-            (DomainKind::Leaf | DomainKind::LeafOrGroup, [only]) => Some(*only),
+            (
+                DomainKind::Leaf { action, summary }
+                | DomainKind::LeafOrGroup {
+                    default: action,
+                    summary,
+                    ..
+                },
+                [only],
+            ) if *only == action => Some(DirectLeaf { action, summary }),
             _ => None,
         }
     }
@@ -204,10 +209,43 @@ impl Domain {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shortcut {
+    Revive,
+    Worktrees,
+    Projects,
+    Agents,
+    ReadAloud,
+    StopAloud,
+    Collapse,
+    Swap,
+    Grow,
+    Shrink,
+}
+
+impl Shortcut {
+    #[must_use]
+    pub const fn chord(self) -> Chord {
+        match self {
+            Shortcut::Revive => REVIVE,
+            Shortcut::Worktrees => WORKTREES,
+            Shortcut::Projects => PROJECTS,
+            Shortcut::Agents => AGENTS,
+            Shortcut::ReadAloud => aloud::KEY,
+            Shortcut::StopAloud => aloud::STOPS,
+            Shortcut::Collapse => COLLAPSE,
+            Shortcut::Swap => SWAP,
+            Shortcut::Grow => GROW,
+            Shortcut::Shrink => SHRINK,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
     Leaf {
         domain: Domain,
+        sidebar: Option<char>,
         chord: Option<Chord>,
     },
     Sub {
@@ -418,12 +456,18 @@ const fn sub_chord(
     )
 }
 
-const fn leaf(domain: Domain, name: &'static str, keywords: &'static [&'static str]) -> Spec {
+const fn leaf(
+    domain: Domain,
+    sidebar: Option<char>,
+    name: &'static str,
+    keywords: &'static [&'static str],
+) -> Spec {
     spec(
         name,
         keywords,
         Placement::Leaf {
             domain,
+            sidebar,
             chord: None,
         },
     )
@@ -601,7 +645,7 @@ impl Action {
             Action::ReviewFromLink => {
                 sub(Domain::Review, 'l', "From link…", &["url", "pr", "pull"])
             }
-            Action::Ask => leaf(Domain::Ask, "Ask", &["question", "chat"]),
+            Action::Ask => leaf(Domain::Ask, None, "Ask", &["question", "chat"]),
             Action::FileIssue => sub(
                 Domain::Issue,
                 'f',
@@ -730,7 +774,12 @@ impl Action {
                 "Shrink",
                 &["resize", "smaller"],
             ),
-            Action::Quit => leaf(Domain::Quit, "Quit", &["detach", "exit", "leave"]),
+            Action::Quit => leaf(
+                Domain::Quit,
+                Some(QUIT),
+                "Quit",
+                &["detach", "exit", "leave"],
+            ),
             Action::Search => spec("Search", &["find", "filter"], Placement::Sidebar('/')),
             Action::Unread => spec("Unread", &["mark", "read", "dot"], Placement::Sidebar('u')),
             Action::Reorder => spec("Reorder", &["move", "select"], Placement::Sidebar('v')),
@@ -807,6 +856,23 @@ impl Action {
     }
 
     #[must_use]
+    pub const fn shortcut(self) -> Option<Shortcut> {
+        match self {
+            Action::ReviveTerminal => Some(Shortcut::Revive),
+            Action::Worktrees => Some(Shortcut::Worktrees),
+            Action::Projects => Some(Shortcut::Projects),
+            Action::Agents => Some(Shortcut::Agents),
+            Action::ReadAloud => Some(Shortcut::ReadAloud),
+            Action::StopAloud => Some(Shortcut::StopAloud),
+            Action::Collapse => Some(Shortcut::Collapse),
+            Action::Swap => Some(Shortcut::Swap),
+            Action::Grow => Some(Shortcut::Grow),
+            Action::Shrink => Some(Shortcut::Shrink),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub const fn skill(self) -> Option<&'static str> {
         match self {
             Action::Review | Action::PastedReview => Some(REVIEW),
@@ -816,20 +882,24 @@ impl Action {
         }
     }
 
+    #[must_use]
+    pub const fn sidebar_key(self) -> Option<char> {
+        match self.placement() {
+            Placement::Sidebar(key)
+            | Placement::Leaf {
+                sidebar: Some(key), ..
+            } => Some(key),
+            Placement::Leaf { sidebar: None, .. }
+            | Placement::Sub { .. }
+            | Placement::Pasted(_)
+            | Placement::Global(_) => None,
+        }
+    }
+
     pub fn sidebar() -> impl Iterator<Item = (Action, char)> {
         Action::ALL
             .into_iter()
-            .filter_map(|action| match action.placement() {
-                Placement::Sidebar(key) => Some((action, key)),
-                Placement::Leaf {
-                    domain: Domain::Quit,
-                    ..
-                } => Some((action, QUIT)),
-                Placement::Leaf { .. }
-                | Placement::Sub { .. }
-                | Placement::Pasted(_)
-                | Placement::Global(_) => None,
-            })
+            .filter_map(|action| Some((action, action.sidebar_key()?)))
     }
 
     pub fn pasted() -> impl Iterator<Item = (Action, char)> {
@@ -941,11 +1011,38 @@ const _: () = {
             a += 1;
         }
         match domain.kind() {
-            DomainKind::Leaf => {
+            DomainKind::Leaf { action, summary } => {
                 assert!(leaves == 1, "a leaf domain has exactly one leaf action");
                 assert!(subs == 0, "a leaf domain has no sub-actions");
+                assert!(
+                    matches!(
+                        action.placement(),
+                        Placement::Leaf { domain: own, .. } if own as u8 == domain as u8
+                    ),
+                    "a leaf domain names its own leaf action"
+                );
+                assert!(!summary.is_empty(), "a leaf domain has a non-empty summary");
             }
-            DomainKind::Group | DomainKind::LeafOrGroup => {
+            DomainKind::LeafOrGroup {
+                default,
+                summary,
+                group_context,
+            } => {
+                assert!(leaves == 0, "a leaf-or-group domain has no leaf placement");
+                assert!(subs > 0, "a leaf-or-group domain has sub-actions");
+                assert!(
+                    matches!(
+                        default.placement(),
+                        Placement::Sub { domain: own, .. } if own as u8 == domain as u8
+                    ),
+                    "a leaf-or-group domain names one of its own sub-actions"
+                );
+                assert!(
+                    !summary.is_empty() && !group_context.is_empty(),
+                    "a leaf-or-group domain has a summary and group context"
+                );
+            }
+            DomainKind::Group => {
                 assert!(leaves == 0, "a group domain has no leaf action");
                 assert!(subs > 0, "a group domain has at least one sub-action");
             }
@@ -956,20 +1053,26 @@ const _: () = {
     let mut a = 0;
     while a < Action::ALL.len() {
         let action = Action::ALL[a];
-        let is_sidebar = matches!(
-            action.placement(),
-            Placement::Sidebar(_)
-                | Placement::Leaf {
-                    domain: Domain::Quit,
-                    ..
-                }
-        );
         assert!(
-            is_sidebar == Command::of(action).is_some(),
+            action.sidebar_key().is_some() == Command::of(action).is_some(),
             "sidebar commands match Command::of"
         );
         if let Placement::Pasted(key) = action.placement() {
             assert!(pasted_key(key), "a pasted action uses a Pasted key");
+        }
+        if let Some(shortcut) = action.shortcut() {
+            let Some(chord) = action.chord() else {
+                panic!("every shortcut action lists its chord");
+            };
+            assert!(
+                chord_eq(chord, shortcut.chord()),
+                "action shortcut matches its listed chord"
+            );
+        } else if action.domain().is_some() {
+            assert!(
+                action.chord().is_none(),
+                "every domain action with a chord has a Shortcut variant"
+            );
         }
         if let Some(chord) = action.chord() {
             assert!(
@@ -984,14 +1087,10 @@ const _: () = {
                 b += 1;
             }
         }
-        if let Placement::Sidebar(key) = action.placement() {
-            assert!(
-                key != QUIT,
-                "sidebar command key does not collide with quit"
-            );
+        if let Some(key) = action.sidebar_key() {
             let mut b = a + 1;
             while b < Action::ALL.len() {
-                if let Placement::Sidebar(other) = Action::ALL[b].placement() {
+                if let Some(other) = Action::ALL[b].sidebar_key() {
                     assert!(key != other, "sidebar command keys are unique");
                 }
                 b += 1;
