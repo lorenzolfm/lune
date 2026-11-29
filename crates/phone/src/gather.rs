@@ -1,8 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::IpAddr;
+use std::sync::Arc;
+
+use lune_protocol::machine::{MachineId, host_of};
 
 use crate::core::tailnet_name;
-use crate::model::{Agent, At, FlowAlert, Held, Machine, Model, Reached};
+use crate::model::{Agent, At, FlowAlert, Held, Machine, Model, Reached, Seated, Telling};
 use crate::unanswered::Unanswered;
 
 pub const MACHINES_MAX: usize = 16;
@@ -11,107 +14,80 @@ pub const MACHINES_MAX: usize = 16;
 pub struct Watched {
     pub luned: String,
     pub reached: Reached,
-    pub model: Option<Model>,
+    pub known: Option<u64>,
+    pub telling: Option<Arc<Telling>>,
 }
 
-struct Luned {
-    own: Machine,
-    bridged: Vec<Machine>,
-    inbox: Vec<Agent>,
-    flows: Vec<FlowAlert>,
+struct Route<'a> {
+    id: Option<MachineId>,
+    machine: Machine,
+    agents: &'a [Agent],
+    flows: &'a [FlowAlert],
 }
 
-impl Luned {
-    fn of(watched: Watched) -> Luned {
-        let Watched {
-            luned,
-            reached,
-            model,
-        } = watched;
-        let Model {
-            machines,
-            inbox,
-            flows,
-        } = model.unwrap_or(Model {
-            machines: Vec::new(),
-            inbox: Vec::new(),
-            flows: Vec::new(),
-        });
-        let mut own = Machine {
-            at: At::luned(&luned),
-            name: luned,
-            reached,
-            held: Held::Untold,
+impl<'a> Route<'a> {
+    fn own(watched: &'a Watched) -> Route<'a> {
+        let known = watched.known.and_then(MachineId::of);
+        let Some(telling) = &watched.telling else {
+            return Route {
+                id: known,
+                machine: Machine {
+                    at: At::luned(&watched.luned),
+                    name: watched.luned.clone(),
+                    reached: watched.reached.clone(),
+                    held: Held::Untold,
+                },
+                agents: &[],
+                flows: &[],
+            };
         };
-        let mut bridged: Vec<Machine> = Vec::with_capacity(machines.len().saturating_sub(1));
-        for machine in machines {
-            assert_eq!(
-                machine.at.via, own.name,
-                "a luned's model holds what that luned told"
-            );
-            if machine.at.on.is_none() {
-                assert_eq!(machine.name, own.name);
-                own.held = machine.held;
-            } else {
-                assert!(!machine.name.is_empty(), "a machine has a name");
-                assert_ne!(machine.name, own.name);
-                assert!(
-                    bridged.iter().all(|told| told.name != machine.name),
-                    "a luned tells each machine once"
-                );
-                let reached = if own.is_reached() {
-                    machine.reached
-                } else {
-                    own.reached.clone()
-                };
-                bridged.push(Machine { reached, ..machine });
-            }
+        let own = &telling.own;
+        assert_eq!(
+            own.machine.name, watched.luned,
+            "a telling is watched under the name of the luned that told it"
+        );
+        Route {
+            id: own.id.or(known),
+            machine: Machine {
+                reached: watched.reached.clone(),
+                ..own.machine.clone()
+            },
+            agents: &own.agents,
+            flows: &own.flows,
         }
-        let luned = Luned {
-            own,
-            bridged,
-            inbox,
-            flows,
-        };
-        for agent in &luned.inbox {
-            assert!(
-                luned.told(&agent.machine),
-                "an agent runs on a machine its luned told"
-            );
-        }
-        for flow in &luned.flows {
-            assert!(
-                luned.told(&flow.machine),
-                "a flow runs on a machine its luned told"
-            );
-        }
-        luned
     }
 
-    fn told(&self, machine: &str) -> bool {
-        self.own.name == machine || self.bridged.iter().any(|told| told.name == machine)
+    fn bridged(reached: &Reached, far: &'a Seated) -> Route<'a> {
+        let reached = match reached {
+            Reached::Reached => far.machine.reached.clone(),
+            Reached::Reaching | Reached::Unreached { .. } => reached.clone(),
+        };
+        Route {
+            id: far.id,
+            machine: Machine {
+                reached,
+                ..far.machine.clone()
+            },
+            agents: &far.agents,
+            flows: &far.flows,
+        }
+    }
+
+    fn is(&self, id: Option<MachineId>, names: &[&str]) -> bool {
+        match (self.id, id) {
+            (Some(one), Some(other)) => one == other,
+            (None, _) | (_, None) => names.iter().any(|name| same_name(&self.machine.name, name)),
+        }
     }
 }
 
-fn host_of(destination: &str) -> &str {
-    let (authority, uri) = match destination.strip_prefix("ssh://") {
-        Some(uri) => (uri.split('/').next().unwrap_or_default(), true),
-        None => (destination, false),
-    };
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = match host.strip_prefix('[') {
-        Some(bracketed) => bracketed
-            .split_once(']')
-            .map_or(bracketed, |(host, _)| host),
-        None if uri => host.split_once(':').map_or(host, |(host, _)| host),
-        None => host,
-    };
-    host.strip_suffix('.').unwrap_or(host)
+struct Group<'a> {
+    id: Option<MachineId>,
+    members: Vec<usize>,
+    names: Vec<&'a str>,
 }
 
-fn same_machine(one: &str, other: &str) -> bool {
+fn same_name(one: &str, other: &str) -> bool {
     if one == other {
         return true;
     }
@@ -138,7 +114,7 @@ fn same_machine(one: &str, other: &str) -> bool {
 pub fn admitted(named: &str, watched: &[String]) -> Result<String, Unanswered> {
     let name = tailnet_name(named)?;
     assert!(!name.is_empty(), "a machine has a name");
-    if let Some(same) = watched.iter().find(|it| same_machine(it, &name)) {
+    if let Some(same) = watched.iter().find(|it| same_name(it, &name)) {
         let why = if *same == name {
             format!("the phone already watches {name}")
         } else {
@@ -172,127 +148,152 @@ pub fn watchable(kept: &[String]) -> Vec<String> {
     watched
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Teller<'a> {
-    luned: usize,
-    told: &'a str,
+fn through(far: &Machine) -> String {
+    let on = far.at.on.as_deref().unwrap_or(&far.name);
+    format!("{on} through {}", far.at.via)
 }
 
 #[uniffi::export]
 #[must_use]
-pub fn gathered(watched: Vec<Watched>) -> Model {
+pub fn gathered(watched: &[Watched]) -> Model {
     assert!(
         watched.len() <= MACHINES_MAX,
         "the phone watches {MACHINES_MAX} machines at the most"
     );
-    let luneds: Vec<Luned> = watched.into_iter().map(Luned::of).collect();
-    let luneds_named: HashSet<&str> = luneds.iter().map(|it| it.own.name.as_str()).collect();
+    let luneds_named: HashSet<&str> = watched.iter().map(|it| it.luned.as_str()).collect();
     assert_eq!(
         luneds_named.len(),
-        luneds.len(),
+        watched.len(),
         "each luned is watched once"
     );
-    let mut machines: Vec<Machine> = Vec::with_capacity(luneds.len());
-    let mut tellers: Vec<Teller<'_>> = Vec::with_capacity(luneds.len());
-    let mut bridges_taken: HashSet<&At> = HashSet::new();
-    for (index, luned) in luneds.iter().enumerate() {
-        let bridge = if luned.own.is_reached() {
-            None
-        } else {
-            luneds
-                .iter()
-                .enumerate()
-                .flat_map(|(teller, other)| other.bridged.iter().map(move |far| (teller, far)))
-                .filter(|(_, far)| far.is_reached())
-                .filter(|(_, far)| !bridges_taken.contains(&far.at))
-                .find(|(_, far)| same_machine(&far.name, &luned.own.name))
-        };
-        if let Some((teller, far)) = bridge {
-            assert_ne!(teller, index, "a luned out of reach bridges to nothing");
-            bridges_taken.insert(&far.at);
-            machines.push(far.clone().shown_as(&luned.own.name));
-            tellers.push(Teller {
-                luned: teller,
-                told: &far.name,
-            });
-        } else {
-            machines.push(luned.own.clone());
-            tellers.push(Teller {
-                luned: index,
-                told: &luned.own.name,
-            });
-        }
-    }
-    let watched_count = machines.len();
-    assert_eq!(watched_count, luneds.len());
-    for (teller, luned) in luneds.iter().enumerate() {
-        for far in &luned.bridged {
-            let is_watched = luneds
-                .iter()
-                .any(|it| same_machine(&it.own.name, &far.name));
-            if is_watched {
-                continue;
-            }
-            assert!(!bridges_taken.contains(&far.at));
-            let teller = Teller {
-                luned: teller,
-                told: &far.name,
-            };
-            let listed = (watched_count..machines.len())
-                .find(|&listed| same_machine(&machines[listed].name, &far.name));
-            match listed {
-                None => {
-                    machines.push(far.clone());
-                    tellers.push(teller);
-                }
-                Some(listed) => {
-                    if machines[listed].is_reached() {
-                        continue;
-                    }
-                    if far.is_reached() {
-                        let name = machines[listed].name.clone();
-                        machines[listed] = far.clone().shown_as(&name);
-                        tellers[listed] = teller;
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(machines.len(), tellers.len());
-    let names: HashSet<&str> = machines.iter().map(|it| it.name.as_str()).collect();
-    assert_eq!(names.len(), machines.len(), "each machine is shown once");
-    let routes: HashSet<&At> = machines.iter().map(|it| &it.at).collect();
-    assert_eq!(
-        routes.len(),
-        machines.len(),
-        "each route reaches one machine"
-    );
-    let shown_as: HashMap<Teller<'_>, &str> = tellers
+    let owns: Vec<Route<'_>> = watched.iter().map(Route::own).collect();
+    let bridges: Vec<Route<'_>> = watched
         .iter()
-        .zip(&machines)
-        .map(|(&teller, machine)| (teller, machine.name.as_str()))
+        .filter_map(|it| Some((&it.reached, it.telling.as_ref()?)))
+        .flat_map(|(reached, telling)| {
+            telling
+                .bridged
+                .iter()
+                .map(move |far| Route::bridged(reached, far))
+        })
         .collect();
-    assert_eq!(shown_as.len(), machines.len());
+
+    let mut groups: Vec<Group<'_>> = Vec::with_capacity(owns.len());
+    for (index, own) in owns.iter().enumerate() {
+        let listed = own.id.and_then(|id| {
+            groups
+                .iter()
+                .position(|group: &Group<'_>| group.id == Some(id))
+        });
+        match listed {
+            Some(listed) => {
+                groups[listed].members.push(index);
+                groups[listed].names.push(&own.machine.name);
+            }
+            None => groups.push(Group {
+                id: own.id,
+                members: vec![index],
+                names: vec![&own.machine.name],
+            }),
+        }
+    }
+    assert!(!groups.iter().any(|group| group.members.is_empty()));
+    assert!(groups.len() <= owns.len());
+
+    let owner = |far: &Route<'_>| {
+        far.id
+            .and_then(|id| groups.iter().position(|group| group.id == Some(id)))
+    };
+    let mut names: Vec<String> = Vec::with_capacity(groups.len());
+    let mut shown: Vec<&Route<'_>> = Vec::with_capacity(groups.len());
+    let mut taken = vec![false; bridges.len()];
+    for (index, group) in groups.iter().enumerate() {
+        let own = group
+            .members
+            .iter()
+            .map(|&member| &owns[member])
+            .find(|own| own.machine.is_reached());
+        let through = || {
+            (0..bridges.len()).find(|&bridge| {
+                let far = &bridges[bridge];
+                let is_this = match owner(far) {
+                    Some(owner) => owner == index,
+                    None => far.is(group.id, &group.names),
+                };
+                !taken[bridge] && far.machine.is_reached() && is_this
+            })
+        };
+        let bridge = if own.is_some() { None } else { through() };
+        let route = match (own, bridge) {
+            (Some(own), _) => own,
+            (None, Some(bridge)) => {
+                taken[bridge] = true;
+                &bridges[bridge]
+            }
+            (None, None) => &owns[group.members[0]],
+        };
+        names.push(group.names[0].to_owned());
+        shown.push(route);
+    }
+    let watched_count = shown.len();
+    assert_eq!(watched_count, groups.len());
+
+    let mut firsts: Vec<&str> = Vec::new();
+    for (bridge, far) in bridges.iter().enumerate() {
+        let is_watched =
+            owner(far).is_some() || groups.iter().any(|group| far.is(group.id, &group.names));
+        if is_watched {
+            continue;
+        }
+        assert!(!taken[bridge], "a bridge taken is a watched machine's");
+        let only = watched_count..shown.len();
+        let known = far
+            .id
+            .and_then(|id| only.clone().find(|&listed| shown[listed].id == Some(id)));
+        let listed = known.or_else(|| {
+            only.clone().find(|&listed| {
+                let told = [
+                    firsts[listed - watched_count],
+                    shown[listed].machine.name.as_str(),
+                ];
+                far.is(shown[listed].id, &told)
+            })
+        });
+        match listed {
+            None => {
+                let name = if names.contains(&far.machine.name) {
+                    through(&far.machine)
+                } else {
+                    far.machine.name.clone()
+                };
+                names.push(name);
+                shown.push(far);
+                firsts.push(&far.machine.name);
+            }
+            Some(listed) => {
+                if !shown[listed].machine.is_reached() && far.machine.is_reached() {
+                    shown[listed] = far;
+                }
+            }
+        }
+    }
+    assert_eq!(firsts.len(), shown.len() - watched_count);
+    assert_eq!(names.len(), shown.len());
+    let distinct: HashSet<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(distinct.len(), names.len(), "each machine is shown once");
+    let routes: HashSet<&At> = shown.iter().map(|it| &it.machine.at).collect();
+    assert_eq!(routes.len(), shown.len(), "each route reaches one machine");
+
+    let mut machines = Vec::with_capacity(shown.len());
     let mut inbox = Vec::new();
     let mut flows = Vec::new();
-    for (index, luned) in luneds.iter().enumerate() {
-        let shown = |told: &str| {
-            let teller = Teller { luned: index, told };
-            shown_as.get(&teller).copied()
-        };
-        for agent in &luned.inbox {
-            if let Some(machine) = shown(&agent.machine) {
-                inbox.push(agent.on_machine(machine));
-            }
-        }
-        for flow in &luned.flows {
-            if let Some(machine) = shown(&flow.machine) {
-                flows.push(FlowAlert {
-                    machine: machine.to_owned(),
-                    ..flow.clone()
-                });
-            }
-        }
+    for (name, route) in names.iter().zip(shown) {
+        machines.push(route.machine.clone().shown_as(name));
+        inbox.extend(route.agents.iter().map(|agent| agent.on_machine(name)));
+        flows.extend(route.flows.iter().map(|flow| FlowAlert {
+            machine: name.clone(),
+            ..flow.clone()
+        }));
     }
     Model::newest_first(machines, inbox, flows)
 }
@@ -319,13 +320,22 @@ mod tests {
         }
     }
 
-    fn machine(at: &At, reached: Reached) -> Machine {
-        Machine {
-            name: at.on.clone().unwrap_or_else(|| at.via.clone()),
-            at: at.clone(),
-            reached,
-            held: Held::Kept {
-                projects: Vec::new(),
+    fn seated(at: &At, id: u64, reached: Reached, agents: &[(&str, u64)]) -> Seated {
+        let name = at.on.clone().unwrap_or_else(|| at.via.clone());
+        Seated {
+            id: MachineId::of(id),
+            agents: agents
+                .iter()
+                .map(|&(agent_name, since)| agent(&name, agent_name, since))
+                .collect(),
+            flows: Vec::new(),
+            machine: Machine {
+                name,
+                at: at.clone(),
+                reached,
+                held: Held::Kept {
+                    projects: Vec::new(),
+                },
             },
         }
     }
@@ -337,31 +347,47 @@ mod tests {
         }
     }
 
-    fn told(luned: &str, far: &[(&str, Reached)], agents: &[(Option<&str>, &str, u64)]) -> Model {
-        let mut machines = vec![machine(&At::luned(luned), Reached::Reached)];
-        for (on, reached) in far {
-            machines.push(machine(&bridged(luned, on), reached.clone()));
-        }
-        let inbox = agents
+    type Rows<'a> = &'a [(Option<&'a str>, &'a str, u64)];
+
+    fn told_by(luned: (&str, u64), far: &[(&str, u64, Reached)], agents: Rows<'_>) -> Arc<Telling> {
+        let (luned, id) = luned;
+        let on = |on: Option<&str>| -> Vec<(&str, u64)> {
+            let run = agents.iter().filter(|(ran, _, _)| *ran == on);
+            run.map(|&(_, name, since)| (name, since)).collect()
+        };
+        let own = seated(&At::luned(luned), id, Reached::Reached, &on(None));
+        let bridged = far
             .iter()
-            .map(|&(on, name, since)| agent(on.unwrap_or(luned), name, since))
+            .map(|(far, id, reached)| {
+                seated(&bridged(luned, far), *id, reached.clone(), &on(Some(far)))
+            })
             .collect();
-        Model::newest_first(machines, inbox, Vec::new())
+        Arc::new(Telling { own, bridged })
     }
 
-    fn heard(luned: &str, model: Model) -> Watched {
+    fn told(luned: &str, far: &[(&str, Reached)], agents: Rows<'_>) -> Arc<Telling> {
+        let far: Vec<(&str, u64, Reached)> = far
+            .iter()
+            .map(|(far, reached)| (*far, 0, reached.clone()))
+            .collect();
+        told_by((luned, 0), &far, agents)
+    }
+
+    fn heard(luned: &str, telling: Arc<Telling>) -> Watched {
         Watched {
             luned: luned.to_owned(),
             reached: Reached::Reached,
-            model: Some(model),
+            known: None,
+            telling: Some(telling),
         }
     }
 
-    fn lost(luned: &str, model: Option<Model>) -> Watched {
+    fn lost(luned: &str, telling: Option<Arc<Telling>>) -> Watched {
         Watched {
             luned: luned.to_owned(),
             reached: unreached(),
-            model,
+            known: None,
+            telling,
         }
     }
 
@@ -369,7 +395,8 @@ mod tests {
         Watched {
             luned: luned.to_owned(),
             reached: Reached::Reaching,
-            model: None,
+            known: None,
+            telling: None,
         }
     }
 
@@ -408,7 +435,7 @@ mod tests {
                 (Some("lorenzo@nixos"), "fix", 40),
             ],
         );
-        let model = gathered(vec![heard("nixos", nixos), heard("mac", mac)]);
+        let model = gathered(&[heard("nixos", nixos), heard("mac", mac)]);
         assert_eq!(
             shown(&model),
             [
@@ -432,7 +459,7 @@ mod tests {
             lost("laptop", None),
             reaching("desk"),
         ];
-        let model = gathered(watched);
+        let model = gathered(&watched);
         assert_eq!(
             shown(&model),
             [
@@ -460,7 +487,7 @@ mod tests {
             &[(Some("lorenzo@nixos"), "fix", 40)],
         );
         let through = bridged("mac", "lorenzo@nixos");
-        let model = gathered(vec![lost("nixos", Some(stale)), heard("mac", mac.clone())]);
+        let model = gathered(&[lost("nixos", Some(stale)), heard("mac", Arc::clone(&mac))]);
         assert_eq!(
             shown(&model),
             [
@@ -470,7 +497,7 @@ mod tests {
         );
         assert_eq!(rows(&model), [("nixos", "fix")]);
 
-        let neither = gathered(vec![lost("nixos", None), lost("mac", Some(mac))]);
+        let neither = gathered(&[lost("nixos", None), lost("mac", Some(mac))]);
         assert_eq!(
             shown(&neither),
             [
@@ -488,7 +515,7 @@ mod tests {
             &[("lorenzo@nixos", Reached::Reached)],
             &[(Some("lorenzo@nixos"), "fix", 40)],
         );
-        let model = gathered(vec![
+        let model = gathered(&[
             reaching("nixos.lan"),
             reaching("nixos.tail174781.ts.net"),
             heard("mac", mac),
@@ -509,7 +536,7 @@ mod tests {
         assert_eq!(rows(&model), [("nixos.lan", "fix")]);
 
         let mac = told("mac", &[("lorenzo@nixos", Reached::Reached)], &[]);
-        let twice = gathered(vec![
+        let twice = gathered(&[
             reaching("nixos"),
             reaching("nixos.tail174781.ts.net"),
             heard("mac", mac),
@@ -532,10 +559,7 @@ mod tests {
             &[("vps.example.com", Reached::Reached)],
             &[(Some("vps.example.com"), "deploy", 7)],
         );
-        let model = gathered(vec![
-            heard("nixos", nixos.clone()),
-            heard("mac", mac.clone()),
-        ]);
+        let model = gathered(&[heard("nixos", Arc::clone(&nixos)), heard("mac", mac)]);
         let through = bridged("mac", "vps.example.com");
         assert_eq!(
             shown(&model),
@@ -548,7 +572,7 @@ mod tests {
         assert_eq!(rows(&model), [("me@vps", "deploy")]);
 
         let down = told("mac", &[("vps.example.com", unreached_far.clone())], &[]);
-        let model = gathered(vec![heard("nixos", nixos), heard("mac", down)]);
+        let model = gathered(&[heard("nixos", nixos), heard("mac", down)]);
         assert_eq!(
             shown(&model)[2],
             ("me@vps", &bridged("nixos", "me@vps"), &unreached_far),
@@ -557,7 +581,132 @@ mod tests {
     }
 
     #[test]
-    fn two_names_are_one_machine_when_a_short_name_is_the_other_s_first_label() {
+    fn a_machine_is_the_one_whose_id_its_luned_tells_whatever_each_calls_it() {
+        let nixos = told_by(("nixos", 7), &[], &[(None, "fix", 40)]);
+        let mac = told_by(
+            ("mac", 3),
+            &[
+                ("lorenzo@100.64.0.7", 7, Reached::Reached),
+                ("deploy@nixos.example.com", 9, Reached::Reached),
+            ],
+            &[
+                (Some("lorenzo@100.64.0.7"), "fix", 40),
+                (Some("deploy@nixos.example.com"), "deploy", 20),
+            ],
+        );
+        let other = bridged("mac", "deploy@nixos.example.com");
+        let both = vec![
+            heard("nixos", Arc::clone(&nixos)),
+            heard("mac", Arc::clone(&mac)),
+        ];
+        let model = gathered(&both);
+        assert_eq!(
+            shown(&model),
+            [
+                ("nixos", &At::luned("nixos"), &Reached::Reached),
+                ("mac", &At::luned("mac"), &Reached::Reached),
+                ("deploy@nixos.example.com", &other, &Reached::Reached),
+            ],
+            "an address is the machine of its id, and a like name of another id is not"
+        );
+        assert_eq!(
+            rows(&model),
+            [("nixos", "fix"), ("deploy@nixos.example.com", "deploy")]
+        );
+
+        let through = bridged("mac", "lorenzo@100.64.0.7");
+        let last_told = vec![lost("nixos", Some(nixos)), heard("mac", Arc::clone(&mac))];
+        let kept = Watched {
+            known: Some(7),
+            ..lost("nixos", None)
+        };
+        for watched in [last_told, vec![kept, heard("mac", Arc::clone(&mac))]] {
+            let model = gathered(&watched);
+            assert_eq!(
+                shown(&model),
+                [
+                    ("nixos", &through, &Reached::Reached),
+                    ("mac", &At::luned("mac"), &Reached::Reached),
+                    ("deploy@nixos.example.com", &other, &Reached::Reached),
+                ]
+            );
+            assert_eq!(
+                rows(&model),
+                [("nixos", "fix"), ("deploy@nixos.example.com", "deploy")]
+            );
+        }
+
+        let unknown = gathered(&[lost("nixos", None), heard("mac", mac)]);
+        assert_eq!(
+            shown(&unknown)[0],
+            ("nixos", &other, &Reached::Reached),
+            "with no id ever told, the name is all there is to go by"
+        );
+    }
+
+    #[test]
+    fn two_machines_of_one_name_are_two_machines_when_their_ids_differ() {
+        let vps = told_by(("vps", 1), &[], &[(None, "ours", 30)]);
+        let mac = told_by(
+            ("mac", 3),
+            &[("vps", 2, Reached::Reached)],
+            &[(Some("vps"), "theirs", 20)],
+        );
+        let mini = told_by(
+            ("mini", 4),
+            &[("vps", 5, Reached::Reached), ("vps.lan", 2, unreached())],
+            &[],
+        );
+        let model = gathered(&[heard("vps", vps), heard("mac", mac), heard("mini", mini)]);
+        assert_eq!(
+            shown(&model),
+            [
+                ("vps", &At::luned("vps"), &Reached::Reached),
+                ("mac", &At::luned("mac"), &Reached::Reached),
+                ("mini", &At::luned("mini"), &Reached::Reached),
+                ("vps through mac", &bridged("mac", "vps"), &Reached::Reached),
+                (
+                    "vps through mini",
+                    &bridged("mini", "vps"),
+                    &Reached::Reached
+                ),
+            ]
+        );
+        assert_eq!(
+            rows(&model),
+            [("vps", "ours"), ("vps through mac", "theirs")]
+        );
+    }
+
+    #[test]
+    fn a_machine_listed_under_two_names_is_shown_once_by_the_one_that_reaches_it() {
+        let by_name = told_by(("nixos", 7), &[], &[(None, "stale", 5)]);
+        let by_address = told_by(("100.64.0.7", 7), &[], &[(None, "fix", 40)]);
+        let model = gathered(&[
+            lost("nixos", Some(by_name)),
+            heard("100.64.0.7", Arc::clone(&by_address)),
+            reaching("mac"),
+        ]);
+        assert_eq!(
+            shown(&model),
+            [
+                ("nixos", &At::luned("100.64.0.7"), &Reached::Reached),
+                ("mac", &At::luned("mac"), &Reached::Reaching),
+            ]
+        );
+        assert_eq!(rows(&model), [("nixos", "fix")]);
+
+        let first = gathered(&[heard("100.64.0.7", by_address), reaching("nixos")]);
+        let names: Vec<&str> = first.machines.iter().map(|it| it.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["100.64.0.7", "nixos"],
+            "a name with no id told is a machine of its own"
+        );
+    }
+
+    #[test]
+    fn two_names_are_one_machine_s_when_a_short_name_is_the_other_s_first_label() {
         let same = [
             ("nixos", "lorenzo@nixos"),
             ("nixos", "NixOS"),
@@ -570,8 +719,8 @@ mod tests {
             ("lorenzo@", "lorenzo@"),
         ];
         for (one, other) in same {
-            assert!(same_machine(one, other), "{one} is {other}");
-            assert!(same_machine(other, one), "{other} is {one}");
+            assert!(same_name(one, other), "{one} is {other}");
+            assert!(same_name(other, one), "{other} is {one}");
         }
         let different = [
             ("nixos", "lorenzo@mac"),
@@ -582,8 +731,8 @@ mod tests {
             ("", "lorenzo@"),
         ];
         for (one, other) in different {
-            assert!(!same_machine(one, other), "{one} is not {other}");
-            assert!(!same_machine(other, one), "{other} is not {one}");
+            assert!(!same_name(one, other), "{one} is not {other}");
+            assert!(!same_name(other, one), "{other} is not {one}");
         }
     }
 

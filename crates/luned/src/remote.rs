@@ -118,26 +118,7 @@ impl Destination {
     }
 
     fn host(&self) -> &str {
-        let Some(uri) = self.0.strip_prefix("ssh://") else {
-            let host = self
-                .0
-                .rsplit_once('@')
-                .map_or(self.0.as_str(), |(_, host)| host);
-            return host
-                .strip_prefix('[')
-                .and_then(|host| host.strip_suffix(']'))
-                .unwrap_or(host);
-        };
-        let authority = uri.split('/').next().unwrap_or_default();
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-        match host.strip_prefix('[') {
-            Some(bracketed) => bracketed
-                .split_once(']')
-                .map_or(bracketed, |(host, _)| host),
-            None => host.split_once(':').map_or(host, |(host, _)| host),
-        }
+        lune_protocol::machine::host_of(&self.0)
     }
 }
 

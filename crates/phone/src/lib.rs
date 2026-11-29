@@ -13,7 +13,7 @@ pub use crate::core::{Asking, Backoff, Conversation, Core, Observer, TACKLE, tai
 pub use crate::gather::{MACHINES_MAX, Watched, admitted, gathered, watchable};
 pub use crate::model::{
     Agent, At, Flow, FlowAlert, FlowBadgeKind, FlowControl, Found, Held, Holds, Machine, Model,
-    Placed, Project, Reached, Seen, Status, TerminalKey, Unopened, View, Why, Worktree,
+    Placed, Project, Reached, Seen, Status, Telling, TerminalKey, Unopened, View, Why, Worktree,
 };
 pub use crate::terminal::{
     Appearance, Cursor, CursorShape, Framed, Grid, KeyName, Rgb, Row, Run, SAID_HELD, SIDE_MAX,

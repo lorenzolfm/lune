@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::ParsedPullRequests;
+use lune_protocol::machine::MachineId;
 use lune_protocol::made::Made;
 
 use crate::api::project::clone;
@@ -97,6 +98,28 @@ pub struct Model {
     pub machines: Vec<Machine>,
     pub inbox: Vec<Agent>,
     pub flows: Vec<FlowAlert>,
+}
+
+#[derive(Debug, PartialEq, Eq, uniffi::Object)]
+pub struct Telling {
+    pub(crate) own: Seated,
+    pub(crate) bridged: Vec<Seated>,
+}
+
+#[uniffi::export]
+impl Telling {
+    #[must_use]
+    pub fn id(&self) -> Option<u64> {
+        self.own.id.map(MachineId::get)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Seated {
+    pub(crate) id: Option<MachineId>,
+    pub(crate) machine: Machine,
+    pub(crate) agents: Vec<Agent>,
+    pub(crate) flows: Vec<FlowAlert>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -374,6 +397,7 @@ pub enum Why {
 
 struct Seat<'a> {
     name: &'a str,
+    id: Option<MachineId>,
     at: At,
     agents: &'a [api::Agent],
     git_statuses: &'a [api::GitStatus],
@@ -381,31 +405,29 @@ struct Seat<'a> {
     projects: Option<&'a api::Projects>,
 }
 
-impl Model {
+impl Telling {
     #[must_use]
-    pub fn of(luned: &str, host: &api::Host) -> Model {
+    pub fn of(luned: &str, host: &api::Host) -> Telling {
         let here = Seat {
             name: luned,
+            id: MachineId::of(host.id),
             at: At::luned(luned),
             agents: &host.agents,
             git_statuses: &host.git_statuses,
             pull_requests: &host.pull_requests,
             projects: host.projects.as_ref(),
         };
-        let mut seats = Vec::with_capacity(1 + host.remotes.len());
-        let mut named = HashSet::with_capacity(1 + host.remotes.len());
-        named.insert(luned);
-        seats.push((here, Reached::Reached));
+        let own = seated(&here, Reached::Reached);
+        let mut bridged: Vec<Seated> = Vec::with_capacity(host.remotes.len());
+        let mut named = HashSet::with_capacity(host.remotes.len());
         for remote in &host.remotes {
             let on = remote.destination.as_str();
-            if on.is_empty() {
+            if on.is_empty() || on.contains(char::is_whitespace) || !named.insert(on) {
                 continue;
             }
-            if !named.insert(on) {
-                continue;
-            }
-            let seat = |agents, git_statuses, pull_requests, projects| Seat {
+            let seat = |id, agents, git_statuses, pull_requests, projects| Seat {
                 name: on,
+                id,
                 at: At::bridged(luned, on),
                 agents,
                 git_statuses,
@@ -416,54 +438,59 @@ impl Model {
                 Some(remote::Reached::Here(())) => {}
                 Some(remote::Reached::Host(far)) => {
                     let seat = seat(
+                        MachineId::of(far.id),
                         &far.agents,
                         &far.git_statuses,
                         &far.pull_requests,
                         far.projects.as_ref(),
                     );
-                    seats.push((seat, Reached::Reached));
+                    bridged.push(seated(&seat, Reached::Reached));
                 }
                 Some(remote::Reached::Unreached(unreached)) => {
                     let since = unreached
                         .since
                         .and_then(|since| SystemTime::try_from(since).ok());
                     let why = unreached.why.clone();
-                    let seat = seat(&[], &[], &[], unreached.projects.as_ref());
-                    seats.push((seat, Reached::Unreached { why, since }));
+                    let seat = seat(None, &[], &[], &[], unreached.projects.as_ref());
+                    bridged.push(seated(&seat, Reached::Unreached { why, since }));
                 }
                 Some(remote::Reached::Reaching(())) | None => {
-                    seats.push((seat(&[], &[], &[], None), Reached::Reaching));
+                    let seat = seat(None, &[], &[], &[], None);
+                    bridged.push(seated(&seat, Reached::Reaching));
                 }
             }
         }
-        assert!(seats.len() <= 1 + host.remotes.len());
-        let agents_count: usize = seats.iter().map(|(seat, _)| seat.agents.len()).sum();
-        let mut inbox = Vec::with_capacity(agents_count);
-        let mut machines = Vec::with_capacity(seats.len());
-        for (seat, reached) in seats {
-            let held = held_of(&seat);
-            inbox.extend(
-                seat.agents
-                    .iter()
-                    .map(|agent| agent_of(&seat, &held, agent)),
-            );
-            machines.push(Machine {
-                name: seat.name.to_owned(),
-                at: seat.at,
-                reached,
-                held,
-            });
-        }
-        assert_eq!(inbox.len(), agents_count);
-        assert_eq!(machines[0].name, luned);
-        assert_eq!(machines[0].at.on, None);
-        let flows = machines
-            .iter()
-            .flat_map(|machine| flows_of(machine, &inbox))
-            .collect();
-        Model::newest_first(machines, inbox, flows)
+        assert!(bridged.len() <= host.remotes.len());
+        assert_eq!(own.machine.name, luned);
+        assert_eq!(own.machine.at.on, None);
+        Telling { own, bridged }
     }
+}
 
+fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
+    let held = held_of(seat);
+    let agents: Vec<Agent> = seat
+        .agents
+        .iter()
+        .map(|agent| agent_of(seat, &held, agent))
+        .collect();
+    let machine = Machine {
+        name: seat.name.to_owned(),
+        at: seat.at.clone(),
+        reached,
+        held,
+    };
+    let flows = flows_of(&machine, &agents);
+    assert_eq!(agents.len(), seat.agents.len());
+    Seated {
+        id: seat.id,
+        machine,
+        agents,
+        flows,
+    }
+}
+
+impl Model {
     pub(crate) fn newest_first(
         machines: Vec<Machine>,
         mut inbox: Vec<Agent>,
@@ -479,14 +506,13 @@ impl Model {
     }
 }
 
-fn flows_of(machine: &Machine, inbox: &[Agent]) -> Vec<FlowAlert> {
+fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
     let Held::Kept { projects } = &machine.held else {
         return Vec::new();
     };
     let changed = |worktree: u64| {
-        inbox
+        agents
             .iter()
-            .filter(|agent| agent.machine == machine.name)
             .filter(|agent| agent.placed.as_ref().map(|placed| placed.worktree) == Some(worktree))
             .filter_map(|agent| agent.since)
             .max()
@@ -820,6 +846,16 @@ mod tests {
     use prost_types::Timestamp;
 
     use super::*;
+    use crate::gather::{Watched, gathered};
+
+    fn told(luned: &str, host: &api::Host) -> Model {
+        gathered(&[Watched {
+            luned: luned.to_owned(),
+            reached: Reached::Reached,
+            known: None,
+            telling: Some(Arc::new(Telling::of(luned, host))),
+        }])
+    }
 
     fn key(id: u32) -> api::TerminalKey {
         api::TerminalKey {
@@ -932,7 +968,7 @@ mod tests {
             ],
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         let names: Vec<&str> = model
             .inbox
             .iter()
@@ -968,7 +1004,7 @@ mod tests {
             }],
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         let rows: Vec<&str> = model
             .inbox
             .iter()
@@ -1005,13 +1041,57 @@ mod tests {
                 remote(""),
                 remote("nixos"),
                 remote("mac"),
+                remote("two words"),
                 remote("vps"),
             ],
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let telling = Telling::of("nixos", &host);
+        let bridged: Vec<&str> = telling
+            .bridged
+            .iter()
+            .map(|it| it.machine.name.as_str())
+            .collect();
+        assert_eq!(bridged, ["mac", "nixos", "vps"]);
+        let model = told("nixos", &host);
         let machines: Vec<&str> = model.machines.iter().map(|it| it.name.as_str()).collect();
-        assert_eq!(machines, ["nixos", "mac", "vps"]);
+        assert_eq!(
+            machines,
+            ["nixos", "mac", "vps"],
+            "with no id told, a destination that is the luned's name is the luned"
+        );
+    }
+
+    #[test]
+    fn a_telling_holds_the_id_its_luned_and_each_machine_it_reaches_told() {
+        let far = |id| {
+            Some(remote::Reached::Host(remote::Host {
+                id,
+                ..remote::Host::default()
+            }))
+        };
+        let remote = |destination: &str, reached| api::Remote {
+            destination: destination.to_owned(),
+            reached,
+        };
+        let host = api::Host {
+            id: 7,
+            remotes: vec![
+                remote("mac", far(9)),
+                remote("old", far(0)),
+                remote("down", Some(remote::Reached::Reaching(()))),
+            ],
+            ..api::Host::default()
+        };
+        let telling = Telling::of("nixos", &host);
+        assert_eq!(telling.id(), Some(7));
+        let ids: Vec<Option<u64>> = telling
+            .bridged
+            .iter()
+            .map(|it| it.id.map(MachineId::get))
+            .collect();
+        assert_eq!(ids, [Some(9), None, None]);
+        assert_eq!(Telling::of("nixos", &api::Host::default()).id(), None);
     }
 
     #[test]
@@ -1034,20 +1114,21 @@ mod tests {
             }],
             ..api::Host::default()
         };
-        let watched = |luned: &str, reached: Reached, host: &api::Host| crate::gather::Watched {
+        let watched = |luned: &str, reached: Reached, host: &api::Host| Watched {
             luned: luned.to_owned(),
             reached,
-            model: Some(Model::of(luned, host)),
+            known: None,
+            telling: Some(Arc::new(Telling::of(luned, host))),
         };
         let lost = Reached::Unreached {
             why: "luned is out of reach".to_owned(),
             since: None,
         };
-        let direct = crate::gather::gathered(vec![
+        let direct = gathered(&[
             watched("nixos", Reached::Reached, &own),
             watched("mac", Reached::Reached, &bridge),
         ]);
-        let through = crate::gather::gathered(vec![
+        let through = gathered(&[
             watched("nixos", lost, &own),
             watched("mac", Reached::Reached, &bridge),
         ]);
@@ -1092,7 +1173,7 @@ mod tests {
             projects: Some(kept(vec![clone_of(worktrees)])),
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         let since = |secs: u64| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs));
         let flows: Vec<(&str, Option<SystemTime>)> = model
             .flows
@@ -1141,7 +1222,7 @@ mod tests {
             projects: Some(kept(vec![clone_of(worktrees)])),
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         let agent = &model.inbox[0];
         let placed = Placed {
             project: 1,
@@ -1181,7 +1262,7 @@ mod tests {
             projects: Some(kept(vec![clone_of(vec![worktree_with(5, "fix", 9)])])),
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         let Held::Kept { projects } = here(&model) else {
             panic!("the projects are kept");
         };
@@ -1265,7 +1346,7 @@ mod tests {
             projects: Some(kept(vec![clone_of(worktrees)])),
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         let Held::Kept { projects } = here(&model) else {
             panic!("the projects are kept");
         };
@@ -1428,7 +1509,7 @@ mod tests {
                 projects: Some(kept(vec![project])),
                 ..api::Host::default()
             };
-            match Model::of("nixos", &host).machines.remove(0).held {
+            match told("nixos", &host).machines.remove(0).held {
                 Held::Kept { mut projects } => match projects.remove(0).holds {
                     Holds::Clone {
                         worktrees,
@@ -1471,7 +1552,7 @@ mod tests {
             ],
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         let far: Vec<(&str, &Reached)> = model
             .machines
             .iter()
@@ -1530,7 +1611,7 @@ mod tests {
             ],
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         assert_eq!(
             model.inbox[0].status,
             Status::Done {
@@ -1561,7 +1642,7 @@ mod tests {
             projects: Some(kept(vec![clone_of(vec![wt])])),
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         let Held::Kept { projects } = here(&model) else {
             panic!("the projects are kept");
         };
@@ -1646,7 +1727,7 @@ mod tests {
             ])])),
             ..api::Host::default()
         };
-        let model = Model::of("nixos", &host);
+        let model = told("nixos", &host);
         let Held::Kept { projects } = here(&model) else {
             panic!("the projects are kept");
         };

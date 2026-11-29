@@ -9,9 +9,9 @@ struct ProjectSeat: Hashable {
 
 enum Heard {
     case nothing
-    case model(Model)
-    case stale(Model)
-    case lost(Model?, why: String, since: Date?)
+    case told(Telling)
+    case stale(Telling)
+    case lost(Telling?, why: String, since: Date?)
 }
 
 enum Wire {
@@ -29,20 +29,20 @@ struct Reach: Identifiable {
         case .refused(let why): .unreached(why: why, since: nil)
         case .watching(_, .lost(_, let why, let since)): .unreached(why: why, since: since)
         case .watching(_, .nothing): .reaching
-        case .watching(_, .model), .watching(_, .stale): .reached
+        case .watching(_, .told), .watching(_, .stale): .reached
         }
     }
 
-    fileprivate var model: Model? {
+    fileprivate var telling: Telling? {
         switch wire {
         case .refused, .watching(_, .nothing): nil
-        case .watching(_, .model(let model)), .watching(_, .stale(let model)): model
-        case .watching(_, .lost(let model, _, _)): model
+        case .watching(_, .told(let telling)), .watching(_, .stale(let telling)): telling
+        case .watching(_, .lost(let telling, _, _)): telling
         }
     }
 
-    fileprivate var watched: Watched {
-        Watched(luned: host, reached: reached, model: model)
+    fileprivate func watched(known: UInt64?) -> Watched {
+        Watched(luned: host, reached: reached, known: known, telling: telling)
     }
 }
 
@@ -51,10 +51,12 @@ final class Luned {
     private static let hostsKey = "hosts"
     private static let hostKey = "host"
     private static let reachedKey = "reached"
+    private static let idsKey = "ids"
 
     private(set) var reaches: [Reach] = []
     private(set) var model: Model?
     private var lastReached: [String: Date]
+    private var ids: [String: UInt64]
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
@@ -67,6 +69,9 @@ final class Luned {
                 ?? kept.string(forKey: Luned.hostKey).map { [$0] } ?? [])
         lastReached = (kept.dictionary(forKey: Luned.reachedKey) ?? [:]).compactMapValues {
             $0 as? Date
+        }
+        ids = (kept.dictionary(forKey: Luned.idsKey) ?? [:]).compactMapValues {
+            ($0 as? NSNumber)?.uint64Value
         }
         reaches = hosts.map(reaching)
         gather()
@@ -92,6 +97,7 @@ final class Luned {
         }
         reaches.remove(at: index)
         lastReached[host] = nil
+        ids[host] = nil
         keep()
         gather()
     }
@@ -121,7 +127,7 @@ final class Luned {
         for index in reaches.indices {
             guard case .watching(let core, let heard) = reaches[index].wire else { continue }
             core.stop()
-            if case .model = heard {
+            if case .told = heard {
                 lastReached[reaches[index].host] = .now
             }
             reaches[index].wire = .watching(core: core, heard: heard.unwatched)
@@ -239,10 +245,13 @@ final class Luned {
     private func keep() {
         UserDefaults.standard.set(hosts, forKey: Luned.hostsKey)
         UserDefaults.standard.set(lastReached, forKey: Luned.reachedKey)
+        UserDefaults.standard.set(ids.mapValues { NSNumber(value: $0) }, forKey: Luned.idsKey)
     }
 
     private func gather() {
-        model = reaches.isEmpty ? nil : gathered(watched: reaches.map(\.watched))
+        model =
+            reaches.isEmpty
+            ? nil : gathered(watched: reaches.map { $0.watched(known: ids[$0.host]) })
     }
 
     private func regather() {
@@ -255,8 +264,14 @@ final class Luned {
         }
     }
 
-    fileprivate func changed(_ model: Model, of reach: UInt64, in watch: UInt64) {
-        hear(reach, in: watch) { _, _ in .model(model) }
+    fileprivate func changed(_ telling: Telling, of reach: UInt64, in watch: UInt64) {
+        hear(reach, in: watch) { host, _ in
+            if let id = telling.id(), ids[host] != id {
+                ids[host] = id
+                keep()
+            }
+            return .told(telling)
+        }
     }
 
     fileprivate func lost(_ why: String, of reach: UInt64, in watch: UInt64) {
@@ -264,14 +279,14 @@ final class Luned {
             switch heard {
             case .nothing:
                 return .lost(nil, why: why, since: lastReached[host])
-            case .stale(let model):
-                return .lost(model, why: why, since: lastReached[host])
-            case .model(let model):
+            case .stale(let telling):
+                return .lost(telling, why: why, since: lastReached[host])
+            case .told(let telling):
                 lastReached[host] = .now
                 keep()
-                return .lost(model, why: why, since: .now)
-            case .lost(let model, _, let since):
-                return .lost(model, why: why, since: since)
+                return .lost(telling, why: why, since: .now)
+            case .lost(let telling, _, let since):
+                return .lost(telling, why: why, since: since)
             }
         }
     }
@@ -289,8 +304,9 @@ final class Luned {
 extension Heard {
     fileprivate var unwatched: Heard {
         switch self {
-        case .nothing, .lost(nil, _, _): .nothing
-        case .model(let model), .stale(let model), .lost(let model?, _, _): .stale(model)
+        case .nothing: .nothing
+        case .told(let telling), .stale(let telling): .stale(telling)
+        case .lost: self
         }
     }
 }
@@ -315,8 +331,8 @@ nonisolated private final class Watcher: Observer {
         self.watch = watch
     }
 
-    func changed(model: Model) {
-        Task { @MainActor in luned.changed(model, of: reach, in: watch) }
+    func changed(telling: Telling) {
+        Task { @MainActor in luned.changed(telling, of: reach, in: watch) }
     }
 
     func lost(why: String) {

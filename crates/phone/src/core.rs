@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
+use std::net::Ipv6Addr;
 use std::num::NonZeroU32;
 use std::panic;
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use crate::api::change_projects_request::{
 };
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
-use crate::model::{FlowControl, Model, TerminalKey};
+use crate::model::{FlowControl, Telling, TerminalKey};
 use crate::terminal::{Appearance, TerminalView};
 use crate::unanswered::{Refusals, Unanswered};
 use crate::verbs::{
@@ -50,7 +51,7 @@ pub const TACKLE: &str = "Tackle these";
 
 #[uniffi::export(foreign)]
 pub trait Observer: Send + Sync {
-    fn changed(&self, model: Model);
+    fn changed(&self, telling: Arc<Telling>);
     fn lost(&self, why: String);
 }
 
@@ -307,25 +308,36 @@ fn on(on: Option<String>) -> Option<On> {
 
 #[uniffi::export]
 pub fn tailnet_name(named: &str) -> Result<String, Unanswered> {
+    tailnet_uri(named).map(|(host, _)| host)
+}
+
+fn tailnet_uri(named: &str) -> Result<(String, Uri), Unanswered> {
     let host = named.trim();
+    let unnamed = || Unanswered::refused(format!("{host:?} names no machine"));
     let odd = |char: char| char.is_whitespace() || "/@?#".contains(char);
     if host.is_empty() || host.contains(odd) {
-        return Err(Unanswered::refused(format!("{host:?} names no machine")));
+        return Err(unnamed());
     }
-    Ok(host.to_owned())
+    let address = |text: &str| text.parse::<Ipv6Addr>().is_ok();
+    let authority = match host.strip_prefix('[') {
+        Some(rest) => match rest.strip_suffix(']') {
+            Some(inner) if address(inner) => host.to_owned(),
+            Some(_) | None => return Err(unnamed()),
+        },
+        None if !host.contains(':') => host.to_owned(),
+        None if address(host) => format!("[{host}]"),
+        None => return Err(unnamed()),
+    };
+    let uri = format!("http://{authority}:{}", lune_protocol::TAILNET_PORT);
+    let uri = uri
+        .parse::<Uri>()
+        .map_err(|error| Unanswered::refused(format!("{host:?}: {error}")))?;
+    Ok((host.to_owned(), uri))
 }
 
 fn tailnet(named: &str) -> Result<Endpoint, Unanswered> {
-    let host = tailnet_name(named)?;
-    let named = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.clone()
-    };
-    let uri = format!("http://{named}:{}", lune_protocol::TAILNET_PORT);
-    let endpoint = Endpoint::from_shared(uri)
-        .map_err(|error| Unanswered::refused(format!("{host:?}: {error}")))?;
-    Ok(endpoint
+    let (_, uri) = tailnet_uri(named)?;
+    Ok(Endpoint::from(uri)
         .connect_timeout(CONNECT)
         .http2_keep_alive_interval(QUIET)
         .keep_alive_timeout(PONG)
@@ -948,7 +960,7 @@ enum Watch {
     Heard {
         after: HostVersion,
         mode: WatchMode,
-        shown: Model,
+        shown: Arc<Telling>,
     },
     Lost {
         why: Said,
@@ -970,20 +982,20 @@ impl Watch {
         }
     }
 
-    fn heard(self, after: HostVersion, mode: WatchMode, model: Model) -> (Watch, Option<Model>) {
-        let changed = match self {
-            Watch::Heard { shown, .. } => shown != model,
-            Watch::Fresh | Watch::Lost { .. } | Watch::Woken { .. } => true,
+    fn heard(
+        self,
+        after: HostVersion,
+        mode: WatchMode,
+        telling: Telling,
+    ) -> (Watch, Option<Arc<Telling>>) {
+        let (shown, changed) = match self {
+            Watch::Heard { shown, .. } if *shown == telling => (shown, false),
+            Watch::Heard { .. } | Watch::Fresh | Watch::Lost { .. } | Watch::Woken { .. } => {
+                (Arc::new(telling), true)
+            }
         };
-        let shown = changed.then(|| model.clone());
-        (
-            Watch::Heard {
-                after,
-                mode,
-                shown: model,
-            },
-            shown,
-        )
+        let told = changed.then(|| Arc::clone(&shown));
+        (Watch::Heard { after, mode, shown }, told)
     }
 
     fn unchanged(self, mode: WatchMode) -> Watch {
@@ -1111,11 +1123,11 @@ async fn watched(
         }
         let why = match poll_watch(&mut daemon, deadline, patience, poll).await {
             Ok(PollOutcome::Host { host, mode }) => {
-                let (next, model) =
-                    watch.heard(host.version(), mode, Model::of(&luned, host.host()));
+                let (next, telling) =
+                    watch.heard(host.version(), mode, Telling::of(&luned, host.host()));
                 watch = next;
-                if let Some(model) = model {
-                    observer.changed(model);
+                if let Some(telling) = telling {
+                    observer.changed(telling);
                 }
                 sleep_until(asked_at + waits::PACE).await;
                 continue;
@@ -1344,10 +1356,29 @@ mod tests {
             uri("fd7a:115c:a1e0::1").unwrap(),
             "http://[fd7a:115c:a1e0::1]:7473/"
         );
-        for odd in ["", "me@desktop", "desktop/x", "two words"] {
+        assert_eq!(
+            uri("[fd7a:115c:a1e0::1]").unwrap(),
+            "http://[fd7a:115c:a1e0::1]:7473/"
+        );
+        let odd = [
+            "",
+            "me@desktop",
+            "desktop/x",
+            "two words",
+            "desktop:7473",
+            "[desktop]",
+            "[fd7a::1",
+            "fd7a::1]",
+            "[fd7a::1]:7473",
+        ];
+        for odd in odd {
             assert!(
                 matches!(tailnet(odd), Err(Unanswered::Refused { .. })),
                 "{odd:?}"
+            );
+            assert!(
+                matches!(tailnet_name(odd), Err(Unanswered::Refused { .. })),
+                "a name the core cannot reach is no name: {odd:?}"
             );
         }
         assert_eq!(
@@ -1452,11 +1483,11 @@ mod tests {
     #[test]
     fn a_woken_watch_starts_its_backoff_over_without_repeating_the_same_loss() {
         let version = |seq| HostVersion::new(NonZeroU32::new(1).unwrap(), seq);
-        let model = Model::of("nixos", &api::Host::default());
+        let telling = || Telling::of("nixos", &api::Host::default());
         let watch = Watch::Fresh;
         assert_eq!(watch.poll(), Poll::Immediate);
-        let (watch, shown) = watch.heard(version(1), WatchMode::Changes, model.clone());
-        assert_eq!(shown, Some(model.clone()));
+        let (watch, shown) = watch.heard(version(1), WatchMode::Changes, telling());
+        assert_eq!(shown, Some(Arc::new(telling())));
         assert_eq!(
             watch.poll(),
             Poll::Long {
@@ -1472,7 +1503,7 @@ mod tests {
                 mode: WatchMode::Legacy
             }
         );
-        let (watch, shown) = watch.heard(version(2), WatchMode::Legacy, model.clone());
+        let (watch, shown) = watch.heard(version(2), WatchMode::Legacy, telling());
         assert_eq!(shown, None, "an unchanged model is not told twice");
         assert_eq!(
             watch.poll(),
@@ -1503,10 +1534,10 @@ mod tests {
         assert_eq!((other.tell(), other.failed().get()), (Some("other"), 1));
         let (watch, shown) = other
             .wake()
-            .heard(version(3), WatchMode::Changes, model.clone());
+            .heard(version(3), WatchMode::Changes, telling());
         assert_eq!(
             shown,
-            Some(model),
+            Some(Arc::new(telling())),
             "even the same model as before brings Tree and Inbox back",
         );
         assert_eq!(

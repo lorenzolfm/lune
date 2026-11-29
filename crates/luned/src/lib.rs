@@ -28,6 +28,7 @@ mod keeps;
 mod layouts;
 pub mod links;
 pub mod log;
+mod machine;
 pub mod mux;
 mod osc_7501;
 mod owns;
