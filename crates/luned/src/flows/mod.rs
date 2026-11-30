@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 
 use crate::api;
 use crate::core;
-use crate::layouts;
+use crate::layouts::{self, Rooted};
 use crate::log;
 use crate::panics::{self, Panicked};
 use crate::projects::Revision;
@@ -65,15 +65,17 @@ const _: () = assert!(ASK_PATIENCE.as_secs() > 0);
 const _: () = assert!(UNCLAIMED_EXITS_MAX > 0);
 const _: () = assert!(TAKEOVER_WAIT_POLLS_MAX > 0);
 
-pub struct Folder {
-    pub dir: String,
-    pub revision: Revision,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+enum Seen {
+    Known,
+    Gone,
 }
 
 pub enum Command {
     Start {
         worktree: WorktreeId,
-        folder: Folder,
+        folder: Rooted,
         flow_name: Option<String>,
         mode: FlowMode,
         harness: FlowHarness,
@@ -82,7 +84,7 @@ pub enum Command {
     },
     Control {
         worktree: WorktreeId,
-        folder: Option<Folder>,
+        folder: Option<Rooted>,
         control: FlowControl,
         answer: oneshot::Sender<Result<Option<api::FlowSummary>, String>>,
     },
@@ -296,6 +298,10 @@ fn close_flow_view(layouts: &SyncSender<layouts::Command>, view: ViewId) {
     }
 }
 
+fn unknown_worktree(worktree: WorktreeId) -> String {
+    format!("no worktree has the id {worktree}")
+}
+
 fn log_alerts(effects: Vec<FlowEffect>) {
     for effect in effects {
         let FlowEffect::Alert {
@@ -476,18 +482,39 @@ impl Actor {
         self.last_pr_poll.remove(&worktree);
     }
 
-    fn saw(&mut self, worktree: WorktreeId, folder: Folder) -> bool {
-        let Folder { dir, revision } = folder;
-        let stale = self.known_revision.is_some_and(|known| revision <= known);
-        if stale && !self.worktree_dirs.contains_key(&worktree) {
-            return false;
-        }
-        self.worktree_dirs.insert(worktree, dir);
-        if !stale {
+    fn saw(&mut self, worktree: WorktreeId, folder: Rooted) -> Seen {
+        let Rooted { dir, revision } = folder;
+        let fresh = self.known_revision.is_none_or(|known| known < revision);
+        if fresh {
+            self.worktree_dirs.insert(worktree, dir.as_str().to_owned());
             let seen = self.seen_after_known.entry(worktree).or_insert(revision);
             *seen = (*seen).max(revision);
         }
-        true
+        self.assert_seen_after_known();
+        if self.worktree_dirs.contains_key(&worktree) {
+            Seen::Known
+        } else {
+            assert!(!fresh, "a fresh folder is kept");
+            assert!(
+                self.registry.get(worktree).is_none(),
+                "a flow's worktree outlives the snapshots that keep it"
+            );
+            Seen::Gone
+        }
+    }
+
+    fn assert_seen_after_known(&self) {
+        assert!(self.seen_after_known.len() <= self.worktree_dirs.len());
+        for (worktree, seen) in &self.seen_after_known {
+            assert!(
+                self.worktree_dirs.contains_key(worktree),
+                "a worktree seen after the snapshot has its folder"
+            );
+            assert!(
+                self.known_revision.is_none_or(|known| known < *seen),
+                "a worktree is seen after the snapshot only at a later revision"
+            );
+        }
     }
 
     fn known_at(
@@ -496,12 +523,16 @@ impl Actor {
         revision: Revision,
     ) -> BTreeMap<WorktreeId, String> {
         assert!(self.known_revision.is_none_or(|known| known <= revision));
+        self.assert_seen_after_known();
         self.known_revision = Some(revision);
         self.seen_after_known.retain(|_, seen| revision < *seen);
+        self.assert_seen_after_known();
         for worktree in self.seen_after_known.keys() {
-            if let Some(dir) = self.worktree_dirs.get(worktree) {
-                dirs.insert(*worktree, dir.clone());
-            }
+            let dir = self
+                .worktree_dirs
+                .get(worktree)
+                .expect("a worktree seen after the snapshot has its folder");
+            dirs.insert(*worktree, dir.clone());
         }
         dirs
     }
@@ -527,15 +558,15 @@ impl Actor {
     fn start_flow(
         &mut self,
         worktree: WorktreeId,
-        folder: Folder,
+        folder: Rooted,
         flow_name: Option<&str>,
         mode: FlowMode,
         harness: FlowHarness,
         entry: FlowEntry,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        if !self.saw(worktree, folder) {
-            return Err(format!("no worktree has the id {worktree}"));
+        if self.saw(worktree, folder) == Seen::Gone {
+            return Err(unknown_worktree(worktree));
         }
         if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
             return Err("worktree already has an active flow".to_owned());
@@ -651,10 +682,10 @@ impl Actor {
                 control,
                 answer,
             } => {
-                if let Some(folder) = folder {
-                    self.saw(worktree, folder);
-                }
-                let result = self.control_flow(worktree, control, worker_tx);
+                let result = match folder.map(|folder| self.saw(worktree, folder)) {
+                    Some(Seen::Gone) => Err(unknown_worktree(worktree)),
+                    Some(Seen::Known) | None => self.control_flow(worktree, control, worker_tx),
+                };
                 let _ = answer.send(result);
             }
             Command::List { answer } => {
@@ -890,7 +921,7 @@ impl Actor {
         self.worktree_dirs
             .get(&worktree)
             .cloned()
-            .ok_or_else(|| format!("no worktree has the id {worktree}"))
+            .ok_or_else(|| unknown_worktree(worktree))
     }
 
     fn dispatch(&mut self, initial: Vec<FlowEffect>, worker_tx: &SyncSender<WorkerDone>) {
@@ -1575,6 +1606,7 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use lune_domain::flows::{FlowSpec, GitOid, LandState, StageKind, StageSpec};
+    use lune_domain::projects::Dir;
 
     use super::*;
 
@@ -1686,9 +1718,9 @@ mod tests {
             self.folder.path().to_string_lossy().into_owned()
         }
 
-        fn folder_at(&self, revision: Revision) -> Folder {
-            Folder {
-                dir: self.dir(),
+        fn folder_at(&self, revision: Revision) -> Rooted {
+            Rooted {
+                dir: Dir::parse(&self.dir()).unwrap(),
                 revision,
             }
         }
@@ -1718,6 +1750,25 @@ mod tests {
         fn known(&mut self, dirs: BTreeMap<WorktreeId, String>, revision: Revision) {
             self.actor
                 .handle_command(Command::WorktreesKnown { dirs, revision }, &self.worker_tx);
+        }
+
+        fn control_at(
+            &mut self,
+            control: FlowControl,
+            revision: Revision,
+        ) -> Result<Option<api::FlowSummary>, String> {
+            let folder = Some(self.folder_at(revision));
+            let (answer, mut answered) = oneshot::channel();
+            self.actor.handle_command(
+                Command::Control {
+                    worktree: wt(1),
+                    folder,
+                    control,
+                    answer,
+                },
+                &self.worker_tx,
+            );
+            answered.try_recv().expect("a control is answered at once")
         }
 
         fn phase(&self) -> FlowPhase {
@@ -1866,13 +1917,42 @@ mod tests {
         let mut h = harnessed(spec.clone());
         h.known(BTreeMap::new(), revision(4));
         let refused = h.start_at(&spec, FlowMode::Unattended, revision(3));
-        assert!(refused.unwrap_err().contains("no worktree"));
+        assert_eq!(refused.unwrap_err(), unknown_worktree(wt(1)));
         assert!(h.actor.registry.is_empty());
         assert!(h.actor.worktree_dir(wt(1)).is_err());
 
         h.start_at(&spec, FlowMode::Unattended, revision(5))
             .unwrap();
         assert_eq!(h.phase(), FlowPhase::Landing(LandState::Pushing));
+    }
+
+    #[test]
+    fn a_start_older_than_the_snapshot_keeps_the_snapshot_s_folder() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        let snapshot = tempfile::tempdir().unwrap();
+        let moved = snapshot.path().to_string_lossy().into_owned();
+        h.known(BTreeMap::from([(wt(1), moved.clone())]), revision(4));
+        h.start_at(&spec, FlowMode::Unattended, revision(3))
+            .unwrap();
+        assert_eq!(h.actor.worktree_dir(wt(1)), Ok(moved));
+    }
+
+    #[test]
+    fn a_control_keeps_or_refuses_its_worktree_by_the_revision_it_read() {
+        let spec = land_spec();
+        let mut h = harnessed(spec);
+        h.known(BTreeMap::new(), revision(4));
+        let refused = h.control_at(FlowControl::Abort, revision(4));
+        assert_eq!(refused, Err(unknown_worktree(wt(1))));
+        assert!(h.actor.worktree_dir(wt(1)).is_err());
+
+        let unflowed = h.control_at(FlowControl::Abort, revision(5));
+        assert_eq!(unflowed, Err("worktree has no active flow".to_owned()));
+        h.known(BTreeMap::new(), revision(4));
+        assert_eq!(h.actor.worktree_dir(wt(1)), Ok(h.dir()));
+        h.known(BTreeMap::new(), revision(5));
+        assert!(h.actor.worktree_dir(wt(1)).is_err());
     }
 
     #[test]

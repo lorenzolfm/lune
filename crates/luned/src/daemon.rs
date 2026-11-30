@@ -1636,15 +1636,12 @@ impl Daemon for Host {
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
         let started = task::spawn_blocking(move || {
-            let Rooted { dir, revision } = worktree_folder(&layouts, worktree_id)?;
-            flows::ops::check_start(dir.as_str(), &parsed_entry)
+            let folder = worktree_folder(&layouts, worktree_id)?;
+            flows::ops::check_start(folder.dir.as_str(), &parsed_entry)
                 .map_err(Status::failed_precondition)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
-                folder: flows::Folder {
-                    dir: dir.as_str().to_owned(),
-                    revision,
-                },
+                folder,
                 flow_name,
                 mode: parsed_mode,
                 harness: flow_harness,
@@ -1687,13 +1684,7 @@ impl Daemon for Host {
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
         let updated = task::spawn_blocking(move || {
-            let folder =
-                worktree_folder(&layouts, worktree_id)
-                    .ok()
-                    .map(|Rooted { dir, revision }| flows::Folder {
-                        dir: dir.as_str().to_owned(),
-                        revision,
-                    });
+            let folder = worktree_folder(&layouts, worktree_id).ok();
             let result = flows::ask(&flows, |answer| flows::Command::Control {
                 worktree: worktree_id,
                 folder,

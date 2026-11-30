@@ -52,7 +52,7 @@ impl Revision {
     }
 
     #[must_use]
-    pub fn next(self) -> Revision {
+    pub(crate) fn next(self) -> Revision {
         Revision(
             self.0
                 .checked_add(1)
