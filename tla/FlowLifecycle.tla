@@ -16,8 +16,7 @@ VARIABLES
     flowState,
     flowView,
     flowGen,
-    flowStarted,
-    flowAborted,
+    flowRun,
     nextViewId,
     views,
     openWorkers,
@@ -25,7 +24,7 @@ VARIABLES
 
 vars == <<
     layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-    flowState, flowView, flowGen, flowStarted, flowAborted,
+    flowState, flowView, flowGen, flowRun,
     nextViewId, views, openWorkers, takeoverWorkers
 >>
 
@@ -43,8 +42,7 @@ Init ==
     /\ flowState = "none"
     /\ flowView = 0
     /\ flowGen = 0
-    /\ flowStarted = FALSE
-    /\ flowAborted = FALSE
+    /\ flowRun = "unstarted"
     /\ nextViewId = 1
     /\ views = [v \in ViewIds |-> "unused"]
     /\ openWorkers = {}
@@ -59,12 +57,14 @@ TypeOK ==
     /\ Len(flowsWorktreeQueue) <= 2
     /\ flowState \in {"none", "running_unattended", "running_interactive", "waiting_interactive", "paused"}
     /\ flowView \in 0..MaxViews
-    /\ flowState = "none" => flowView = 0
+    /\ flowState \in {"none", "running_interactive"} => flowView = 0
+    /\ flowState = "waiting_interactive" => flowView /= 0
     /\ flowGen \in 0..5
-    /\ flowStarted \in BOOLEAN
-    /\ flowAborted \in BOOLEAN
+    /\ flowRun \in {"unstarted", "started", "aborted"}
     /\ nextViewId \in 1..(MaxViews + 1)
     /\ views \in [ViewIds -> {"unused", "running_step", "running_interactive", "running_takeover", "exited", "closed"}]
+    /\ \A v \in ViewIds : (views[v] = "unused") = (v >= nextViewId)
+    /\ flowView = 0 \/ flowView \in OpenStepViews
     /\ openWorkers \subseteq [gen : 1..5, kind : {"unattended", "interactive"}, state : {"spawning", "opened"}, view : 0..MaxViews]
     /\ \A w \in openWorkers : (w.state = "spawning") = (w.view = 0)
     /\ takeoverWorkers \subseteq [gen : 1..5, stoppedView : 0..MaxViews, state : {"waiting", "ready", "done", "opened_stale"}]
@@ -76,13 +76,13 @@ LayoutsCreateWorktree ==
     /\ Len(coreProjectsQueue) < 2
     /\ layoutsHasW' = TRUE
     /\ coreProjectsQueue' = Append(coreProjectsQueue, TRUE)
-    /\ UNCHANGED <<coreHasW, flowsWorktreeQueue, flowState, flowView, flowGen, flowStarted, flowAborted,
+    /\ UNCHANGED <<coreHasW, flowsWorktreeQueue, flowState, flowView, flowGen, flowRun,
                    nextViewId, views, openWorkers, takeoverWorkers>>
 
 CoreNotifyWorktrees ==
     /\ Len(flowsWorktreeQueue) < 2
     /\ flowsWorktreeQueue' = Append(flowsWorktreeQueue, coreHasW)
-    /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowState, flowView, flowGen, flowStarted, flowAborted,
+    /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowState, flowView, flowGen, flowRun,
                    nextViewId, views, openWorkers, takeoverWorkers>>
 
 CoreProcessProjects ==
@@ -92,7 +92,7 @@ CoreProcessProjects ==
         /\ coreHasW' = hasW
         /\ coreProjectsQueue' = Tail(coreProjectsQueue)
         /\ flowsWorktreeQueue' = Append(flowsWorktreeQueue, hasW)
-    /\ UNCHANGED <<layoutsHasW, flowState, flowView, flowGen, flowStarted, flowAborted,
+    /\ UNCHANGED <<layoutsHasW, flowState, flowView, flowGen, flowRun,
                    nextViewId, views, openWorkers, takeoverWorkers>>
 
 FlowsHandleWorktreesKnown ==
@@ -104,7 +104,7 @@ FlowsHandleWorktreesKnown ==
                 /\ flowView' = 0
                 /\ flowGen' = 0
            ELSE UNCHANGED <<flowState, flowView, flowGen>>
-    /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowStarted, flowAborted,
+    /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowRun,
                    nextViewId, views, openWorkers, takeoverWorkers>>
 
 -----------------------------------------------------------------------------
@@ -112,13 +112,12 @@ FlowsHandleWorktreesKnown ==
 StartFlowUnattended ==
     /\ layoutsHasW
     /\ flowState = "none"
-    /\ ~flowStarted
+    /\ flowRun = "unstarted"
     /\ flowGen < 5
     /\ flowState' = "running_unattended"
     /\ flowView' = 0
     /\ flowGen' = flowGen + 1
-    /\ flowStarted' = TRUE
-    /\ flowAborted' = FALSE
+    /\ flowRun' = "started"
     /\ openWorkers' = openWorkers \cup {[gen |-> flowGen + 1, kind |-> "unattended", state |-> "spawning", view |-> 0]}
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
                    nextViewId, views, takeoverWorkers>>
@@ -126,13 +125,12 @@ StartFlowUnattended ==
 StartFlowInteractive ==
     /\ layoutsHasW
     /\ flowState = "none"
-    /\ ~flowStarted
+    /\ flowRun = "unstarted"
     /\ flowGen < 5
     /\ flowState' = "running_interactive"
     /\ flowView' = 0
     /\ flowGen' = flowGen + 1
-    /\ flowStarted' = TRUE
-    /\ flowAborted' = FALSE
+    /\ flowRun' = "started"
     /\ openWorkers' = openWorkers \cup {[gen |-> flowGen + 1, kind |-> "interactive", state |-> "spawning", view |-> 0]}
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
                    nextViewId, views, takeoverWorkers>>
@@ -150,7 +148,7 @@ WorkerOpenNamedTerminal(w) ==
         /\ views' = [views EXCEPT ![v] = vState]
         /\ openWorkers' = (openWorkers \ {w}) \cup {[w EXCEPT !.state = "opened", !.view = v]}
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-                   flowState, flowView, flowGen, flowStarted, flowAborted, takeoverWorkers>>
+                   flowState, flowView, flowGen, flowRun, takeoverWorkers>>
 
 FlowsHandleOpenWorkerDone(w) ==
     /\ w \in openWorkers
@@ -174,14 +172,14 @@ FlowsHandleOpenWorkerDone(w) ==
                  /\ UNCHANGED views
             ELSE UNCHANGED <<flowState, flowView, views>>
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-                   flowGen, flowStarted, flowAborted, nextViewId, takeoverWorkers>>
+                   flowGen, flowRun, nextViewId, takeoverWorkers>>
 
 StepViewExits(v) ==
     /\ v \in ViewIds
     /\ views[v] = "running_step"
     /\ views' = [views EXCEPT ![v] = "exited"]
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-                   flowState, flowView, flowGen, flowStarted, flowAborted,
+                   flowState, flowView, flowGen, flowRun,
                    nextViewId, openWorkers, takeoverWorkers>>
 
 -----------------------------------------------------------------------------
@@ -192,7 +190,7 @@ ControlPause ==
     /\ flowState' = "paused"
     /\ flowGen' = flowGen + 1
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-                   flowView, flowStarted, flowAborted, nextViewId, views, openWorkers, takeoverWorkers>>
+                   flowView, flowRun, nextViewId, views, openWorkers, takeoverWorkers>>
 
 ControlResume ==
     /\ flowState = "paused"
@@ -205,7 +203,7 @@ ControlResume ==
     /\ openWorkers' = openWorkers \cup {[gen |-> flowGen + 1, kind |-> "unattended", state |-> "spawning", view |-> 0]}
     /\ views' = IF flowView /= 0 THEN [views EXCEPT ![flowView] = "closed"] ELSE views
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-                   flowStarted, flowAborted, nextViewId, takeoverWorkers>>
+                   flowRun, nextViewId, takeoverWorkers>>
 
 ControlTakeOver ==
     /\ flowState = "running_unattended"
@@ -216,7 +214,7 @@ ControlTakeOver ==
     /\ flowGen' = flowGen + 1
     /\ takeoverWorkers' = takeoverWorkers \cup {[gen |-> flowGen + 1, stoppedView |-> flowView, state |-> "waiting"]}
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-                   flowView, flowStarted, flowAborted, nextViewId, views, openWorkers>>
+                   flowView, flowRun, nextViewId, views, openWorkers>>
 
 TakeOverWorkerReady(tw) ==
     /\ tw \in takeoverWorkers
@@ -224,7 +222,7 @@ TakeOverWorkerReady(tw) ==
     /\ IF tw.stoppedView = 0 THEN TRUE ELSE views[tw.stoppedView] /= "running_step"
     /\ takeoverWorkers' = (takeoverWorkers \ {tw}) \cup {[tw EXCEPT !.state = "ready"]}
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-                   flowState, flowView, flowGen, flowStarted, flowAborted,
+                   flowState, flowView, flowGen, flowRun,
                    nextViewId, views, openWorkers>>
 
 TakeOverWorkerOpen(tw) ==
@@ -241,7 +239,7 @@ TakeOverWorkerOpen(tw) ==
             /\ views' = [views EXCEPT ![v] = "running_takeover"]
             /\ takeoverWorkers' = (takeoverWorkers \ {tw}) \cup {[tw EXCEPT !.state = nextState]}
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-                   flowState, flowView, flowGen, flowStarted, flowAborted, openWorkers>>
+                   flowState, flowView, flowGen, flowRun, openWorkers>>
 
 ControlAbort ==
     /\ flowState /= "none"
@@ -249,10 +247,10 @@ ControlAbort ==
     /\ flowState' = "none"
     /\ flowView' = 0
     /\ flowGen' = flowGen + 1
-    /\ flowAborted' = TRUE
+    /\ flowRun' = "aborted"
     /\ views' = IF flowView /= 0 THEN [views EXCEPT ![flowView] = "closed"] ELSE views
     /\ UNCHANGED <<layoutsHasW, coreProjectsQueue, coreHasW, flowsWorktreeQueue,
-                   flowStarted, nextViewId, openWorkers, takeoverWorkers>>
+                   nextViewId, openWorkers, takeoverWorkers>>
 
 -----------------------------------------------------------------------------
 
@@ -282,10 +280,10 @@ AtMostOneActiveAgent ==
     /\ ~(\E tw \in takeoverWorkers : tw.state = "opened_stale")
 
 NoOrphanedViewAfterAbort ==
-    (flowAborted /\ openWorkers = {} /\ \A tw \in takeoverWorkers : tw.state \in {"done", "opened_stale"})
+    (flowRun = "aborted" /\ openWorkers = {} /\ \A tw \in takeoverWorkers : tw.state \in {"done", "opened_stale"})
         => OpenStepViews = {}
 
 StartedFlowSurvivesCoreSync ==
-    (flowStarted /\ ~flowAborted /\ layoutsHasW) => flowState /= "none"
+    (flowRun = "started" /\ layoutsHasW) => flowState /= "none"
 
 =============================================================================

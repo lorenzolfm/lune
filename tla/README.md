@@ -5,11 +5,11 @@ with [everystate](https://github.com/mattzcarey/everystate) 0.4.3 in #926. Each 
 (#927–#934). They are kept here so the races can be checked again whenever `flows`, `layouts`, `owns`, `lune-mux` or
 daemon startup and shutdown change.
 
-| Spec | What races | Distinct states, every guard on |
-|---|---|---|
-| [`FlowLifecycle.tla`](FlowLifecycle.tla) | `flows` ↔ `layouts` ↔ `core` ↔ the flow worker threads | 1,760 |
-| [`MuxReconcile.tla`](MuxReconcile.tla) | `layouts` ↔ `owns` ↔ `lune-mux` | 138 |
-| [`DaemonStartup.tla`](DaemonStartup.tla) | `lune::daemon::reach` ↔ luned's lock, socket and drain | 330 |
+| Spec | What races |
+|---|---|
+| [`FlowLifecycle.tla`](FlowLifecycle.tla) | `flows` ↔ `layouts` ↔ `core` ↔ the flow worker threads |
+| [`MuxReconcile.tla`](MuxReconcile.tla) | `layouts` ↔ `owns` ↔ `lune-mux` |
+| [`DaemonStartup.tla`](DaemonStartup.tla) | `lune::daemon::reach` ↔ luned's lock, socket and drain |
 
 The repo bans comments in code, and that includes these specs. What they mean, and where each part lives in the Rust,
 is written down here instead.
@@ -21,12 +21,17 @@ dev verify
 ```
 
 This runs `lune-tla` (from [`nix/tla.nix`](../nix/tla.nix)) over this folder, using an everystate pinned by hash from
-npm. CI runs the same check as part of `checks.x86_64-linux.lints`. The dev shell puts that everystate on `PATH`, so
-you can run one config by hand, or read a counterexample trace, from the checkout's root:
+npm, and prints how many distinct states each spec covers. CI runs the same check as part of
+`checks.x86_64-linux.lints`. To read the counterexample trace of one guard's broken config:
+
+```sh
+dev verify FlowLifecycle.GuardInFlightOpen
+```
+
+The dev shell puts that everystate on `PATH`, so you can also run a spec's own config by hand from the checkout's root:
 
 ```sh
 everystate -workers auto -config tla/FlowLifecycle.cfg tla/FlowLifecycle.tla
-everystate -workers auto -config tla/broken/FlowLifecycle.GuardInFlightOpen.cfg tla/FlowLifecycle.tla
 ```
 
 `npx -y everystate@0.4.3 …` also works. everystate exits 0 when every invariant holds, and 12 when one breaks.
@@ -37,10 +42,15 @@ Each fix that an issue proposes is a boolean constant in its spec, called a *gua
 code today.
 
 - `<Spec>.cfg` turns every guard on and checks every invariant. It must find no error.
-- `broken/<Spec>.<Guard>.cfg` turns that one guard off and checks only the invariant the missing guard should break.
-  everystate must report that invariant as violated (exit 12).
+- `broken/<Spec>.<Guard>.cfg` holds only an `INVARIANTS` block: the invariant the missing guard should break.
+  `lune-tla` builds the config to check from `<Spec>.cfg`, with that one guard `FALSE` and that block in place of its
+  invariants, so a broken config can't drift from its spec's bounds or turn off a second guard. everystate must report
+  that invariant as violated (exit 12).
 - Every guard that `<Spec>.cfg` turns on needs a `broken/` config, and every invariant except `TypeOK` must be broken
   by at least one of them. A property that no mutation can break proves nothing, so `lune-tla` rejects it.
+- `lune-tla` reads only `SPECIFICATION Spec`, `CONSTANTS` with one `Name = Value` a line, `INVARIANTS` with one name a
+  line, and `CHECK_DEADLOCK FALSE`, each entry indented four spaces. It rejects any other line, even one TLC accepts
+  (`INVARIANT X`, `G=TRUE`), rather than miss a guard or an invariant in it.
 
 When a fix lands, its guard stays in the spec: the flag still documents what the code does and what breaks without it.
 Update the *Confirmed against* line below once you've re-read the code it touches.
@@ -87,7 +97,7 @@ Invariants:
   dropped from `flows`' registry.
 
 Bounds: `MaxViews = 3` terminals in total; at most 2 messages in each queue; `flowGen < 5`; fewer than 2 take-over
-workers; a single `Start` (`~flowStarted`), so no restart after an abort or a wipe. Workers are sets of records, so
+workers; a single `Start` (`flowRun = "unstarted"`), so no restart after an abort or a wipe. Workers are sets of records, so
 identical workers merge into one. Safety only: no fairness, and `CHECK_DEADLOCK FALSE`.
 
 Where the model differs from the code at `34e4026`:
@@ -146,6 +156,10 @@ Where the model differs from the code at `34e4026`:
 - `ownsWoken` is a latch that nothing consumes. The socket-folder watcher also feeds `wake_owns` when M2 binds
   `mux.sock`, so the missed wake hurts only when that watcher is absent or has failed.
 - `Mux1Empties` can fire while `v2` is live in M1, which the code can't reach. It's harmless to the invariants.
+- `OwnsHearsEmptied` can follow `Mux1Crashes`, as both leave the same state and the model doesn't record how M1 ended.
+  `lune-mux` sends `Ending::Emptied` only from `Model::end_if_empty`, so the code can't reach that order. It only adds
+  behaviours, so the passing config still proves what it says, and the `KeepMadeOnEnd` trace takes the real order
+  (`Mux1Empties`).
 
 ## DaemonStartup
 

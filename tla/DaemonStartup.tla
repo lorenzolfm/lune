@@ -14,7 +14,7 @@ VARIABLES
     dState,
     dBuild,
     dDrainUntil,
-    dTermed,
+    termed,
     cPhase,
     cBuild,
     cStarting,
@@ -23,7 +23,7 @@ VARIABLES
 
 vars == <<
     clock, lockHolder, sockOwner,
-    nextDaemon, dState, dBuild, dDrainUntil, dTermed,
+    nextDaemon, dState, dBuild, dDrainUntil, termed,
     cPhase, cBuild, cStarting, cChild, cDeadline
 >>
 
@@ -37,7 +37,7 @@ Init ==
     /\ dState = [d \in Daemons |-> IF d = 1 THEN "serving" ELSE "unborn"]
     /\ dBuild = [d \in Daemons |-> IF d = 1 THEN 2 ELSE 0]
     /\ dDrainUntil = [d \in Daemons |-> 0]
-    /\ dTermed = [d \in Daemons |-> FALSE]
+    /\ termed = 0
     /\ cPhase = [c \in Clients |-> "idle"]
     /\ cBuild = [c \in Clients |-> 2]
     /\ cStarting = [c \in Clients |-> "not_yet"]
@@ -52,17 +52,20 @@ TypeOK ==
     /\ dState \in [Daemons -> {"unborn", "starting", "serving", "draining", "dead"}]
     /\ dBuild \in [Daemons -> 0..3]
     /\ dDrainUntil \in [Daemons -> 0..5]
-    /\ dTermed \in [Daemons -> BOOLEAN]
+    /\ termed \in 0..2
     /\ cPhase \in [Clients -> {"idle", "probing", "reached", "failed_timeout"}]
     /\ cBuild \in [Clients -> 0..3]
     /\ cStarting \in [Clients -> {"not_yet", "started", "stopped"}]
     /\ cChild \in [Clients -> 0..3]
     /\ cDeadline \in [Clients -> 0..11]
     /\ \A c \in Clients : (cStarting[c] = "started") = (cChild[c] /= 0)
+    /\ \A d \in Daemons : (dState[d] = "unborn") = (d >= nextDaemon)
+    /\ lockHolder /= 0 => dState[lockHolder] \in {"serving", "draining"}
+    /\ sockOwner /= 0 => (sockOwner = lockHolder /\ dState[sockOwner] = "serving")
+    /\ termed /= 0 => dState[termed] = "dead"
 
 Reaches(c) ==
     /\ sockOwner /= 0
-    /\ dState[sockOwner] = "serving"
     /\ dBuild[sockOwner] = cBuild[c]
 
 MaySpawn(c) ==
@@ -84,7 +87,7 @@ DaemonBeginDrain(d) ==
     /\ dDrainUntil' = [dDrainUntil EXCEPT ![d] = clock + 5]
     /\ sockOwner' = IF sockOwner = d THEN 0 ELSE sockOwner
     /\ lockHolder' = IF DropClaimBeforeDrain /\ lockHolder = d THEN 0 ELSE lockHolder
-    /\ UNCHANGED <<clock, nextDaemon, dBuild, dTermed, cPhase, cBuild, cStarting, cChild, cDeadline>>
+    /\ UNCHANGED <<clock, nextDaemon, dBuild, termed, cPhase, cBuild, cStarting, cChild, cDeadline>>
 
 DaemonFinishDrain(d) ==
     /\ d \in Daemons
@@ -92,7 +95,7 @@ DaemonFinishDrain(d) ==
     /\ clock >= dDrainUntil[d]
     /\ dState' = [dState EXCEPT ![d] = "dead"]
     /\ lockHolder' = IF lockHolder = d THEN 0 ELSE lockHolder
-    /\ UNCHANGED <<clock, sockOwner, nextDaemon, dBuild, dDrainUntil, dTermed,
+    /\ UNCHANGED <<clock, sockOwner, nextDaemon, dBuild, dDrainUntil, termed,
                    cPhase, cBuild, cStarting, cChild, cDeadline>>
 
 DaemonTryClaimAndBind(d) ==
@@ -104,15 +107,15 @@ DaemonTryClaimAndBind(d) ==
             /\ dState' = [dState EXCEPT ![d] = "serving"]
        ELSE /\ dState' = [dState EXCEPT ![d] = "dead"]
             /\ UNCHANGED <<lockHolder, sockOwner>>
-    /\ UNCHANGED <<clock, nextDaemon, dBuild, dDrainUntil, dTermed,
+    /\ UNCHANGED <<clock, nextDaemon, dBuild, dDrainUntil, termed,
                    cPhase, cBuild, cStarting, cChild, cDeadline>>
 
 ExternalSigtermDaemon(d) ==
     /\ d \in {1, 2}
     /\ dState[d] = "serving"
-    /\ \A e \in Daemons : ~dTermed[e]
+    /\ termed = 0
     /\ dState' = [dState EXCEPT ![d] = "dead"]
-    /\ dTermed' = [dTermed EXCEPT ![d] = TRUE]
+    /\ termed' = d
     /\ lockHolder' = IF lockHolder = d THEN 0 ELSE lockHolder
     /\ sockOwner' = IF sockOwner = d THEN 0 ELSE sockOwner
     /\ UNCHANGED <<clock, nextDaemon, dBuild, dDrainUntil,
@@ -125,7 +128,7 @@ ClientStart(c) ==
     /\ cPhase[c] = "idle"
     /\ cPhase' = [cPhase EXCEPT ![c] = "probing"]
     /\ cDeadline' = [cDeadline EXCEPT ![c] = clock + 5]
-    /\ UNCHANGED <<clock, lockHolder, sockOwner, nextDaemon, dState, dBuild, dDrainUntil, dTermed,
+    /\ UNCHANGED <<clock, lockHolder, sockOwner, nextDaemon, dState, dBuild, dDrainUntil, termed,
                    cBuild, cStarting, cChild>>
 
 ClientStep(c) ==
@@ -144,7 +147,7 @@ ClientStep(c) ==
                   /\ cChild' = [cChild EXCEPT ![c] = d]
                   /\ cPhase' = cPhase
             ELSE IF ChildDied(c)
-            THEN /\ IF dTermed[cChild[c]]
+            THEN /\ IF termed = cChild[c]
                     THEN cStarting' = [cStarting EXCEPT ![c] = IF ResetStoppedOnRetry THEN "not_yet" ELSE "stopped"]
                     ELSE cStarting' = [cStarting EXCEPT ![c] = "not_yet"]
                  /\ cChild' = [cChild EXCEPT ![c] = 0]
@@ -154,7 +157,7 @@ ClientStep(c) ==
                     THEN cPhase' = [cPhase EXCEPT ![c] = "failed_timeout"]
                     ELSE cPhase' = cPhase
                  /\ UNCHANGED <<nextDaemon, dState, dBuild, cStarting, cChild>>
-    /\ UNCHANGED <<clock, lockHolder, sockOwner, dDrainUntil, dTermed, cBuild, cDeadline>>
+    /\ UNCHANGED <<clock, lockHolder, sockOwner, dDrainUntil, termed, cBuild, cDeadline>>
 
 Tick ==
     /\ clock < 6
@@ -165,7 +168,7 @@ Tick ==
             /\ ~MaySpawn(c)
             /\ ~ChildDied(c)
     /\ clock' = clock + 1
-    /\ UNCHANGED <<lockHolder, sockOwner, nextDaemon, dState, dBuild, dDrainUntil, dTermed,
+    /\ UNCHANGED <<lockHolder, sockOwner, nextDaemon, dState, dBuild, dDrainUntil, termed,
                    cPhase, cBuild, cStarting, cChild, cDeadline>>
 
 -----------------------------------------------------------------------------

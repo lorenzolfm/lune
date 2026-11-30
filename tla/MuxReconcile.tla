@@ -16,17 +16,22 @@ VARIABLES
     known,
     ownsWoken,
     ownsState,
-    ownsGen,
-    ownsSince,
     ownsToLayouts
 
 vars == <<
     clock, muxGen, muxLive, muxPending,
     storeViews, known, ownsWoken,
-    ownsState, ownsGen, ownsSince, ownsToLayouts
+    ownsState, ownsToLayouts
 >>
 
-Unknown == [present |-> FALSE, gen |-> 0, heard |-> "none", madeAt |-> 0]
+Unknown == [heard |-> "none"]
+
+Known ==
+    {Unknown}
+        \cup [gen : 1..2, heard : {"seen"}]
+        \cup [gen : 1..2, heard : {"made"}, madeAt : 1..5]
+
+OwnsSince == 0
 
 Init ==
     /\ clock = 1
@@ -36,12 +41,10 @@ Init ==
     /\ storeViews = {"v1"}
     /\ known = [v \in Views |->
             IF v = "v1"
-            THEN [present |-> TRUE, gen |-> 1, heard |-> "seen", madeAt |-> 0]
+            THEN [gen |-> 1, heard |-> "seen"]
             ELSE Unknown]
     /\ ownsWoken = FALSE
     /\ ownsState = "watching"
-    /\ ownsGen = 1
-    /\ ownsSince = 0
     /\ ownsToLayouts = << >>
 
 TypeOK ==
@@ -50,12 +53,9 @@ TypeOK ==
     /\ muxLive \in [Views -> 0..2]
     /\ muxPending \subseteq [view : Views, gen : 1..2, timedOut : BOOLEAN]
     /\ storeViews \subseteq Views
-    /\ known \in [Views -> [present : BOOLEAN, gen : 0..2, heard : {"none", "seen", "made"}, madeAt : 0..5]]
-    /\ \A v \in Views : known[v].present \/ known[v] = Unknown
+    /\ known \in [Views -> Known]
     /\ ownsWoken \in BOOLEAN
     /\ ownsState \in {"sleeping", "watching"}
-    /\ ownsGen \in 0..2
-    /\ ownsSince \in 0..5
     /\ ownsToLayouts \in Seq([kind : {"emptied", "crashed"}, since : 0..5])
     /\ Len(ownsToLayouts) <= 2
 
@@ -68,7 +68,7 @@ Mux1Empties ==
     /\ muxLive' = [muxLive EXCEPT !["v1"] = 0]
     /\ muxGen' = 0
     /\ UNCHANGED <<clock, muxPending, storeViews, known, ownsWoken,
-                   ownsState, ownsGen, ownsSince, ownsToLayouts>>
+                   ownsState, ownsToLayouts>>
 
 Mux1Crashes ==
     /\ muxGen = 1
@@ -77,29 +77,25 @@ Mux1Crashes ==
     /\ muxLive' = [v \in Views |-> IF muxLive[v] = 1 THEN 0 ELSE muxLive[v]]
     /\ muxGen' = 0
     /\ UNCHANGED <<clock, muxPending, storeViews, known, ownsWoken,
-                   ownsState, ownsGen, ownsSince, ownsToLayouts>>
+                   ownsState, ownsToLayouts>>
 
 OwnsHearsEmptied ==
     /\ ownsState = "watching"
-    /\ ownsGen = 1
     /\ muxGen /= 1
     /\ muxLive["v1"] = 0
     /\ Len(ownsToLayouts) < 2
-    /\ ownsToLayouts' = Append(ownsToLayouts, [kind |-> "emptied", since |-> ownsSince])
+    /\ ownsToLayouts' = Append(ownsToLayouts, [kind |-> "emptied", since |-> OwnsSince])
     /\ ownsState' = "sleeping"
-    /\ ownsGen' = 0
-    /\ UNCHANGED <<clock, muxGen, muxLive, muxPending, storeViews, known, ownsWoken, ownsSince>>
+    /\ UNCHANGED <<clock, muxGen, muxLive, muxPending, storeViews, known, ownsWoken>>
 
 OwnsHearsCrashed ==
     /\ ownsState = "watching"
-    /\ ownsGen = 1
     /\ muxGen /= 1
     /\ muxLive["v1"] = 0
     /\ Len(ownsToLayouts) < 2
-    /\ ownsToLayouts' = Append(ownsToLayouts, [kind |-> "crashed", since |-> ownsSince])
+    /\ ownsToLayouts' = Append(ownsToLayouts, [kind |-> "crashed", since |-> OwnsSince])
     /\ ownsState' = "sleeping"
-    /\ ownsGen' = 0
-    /\ UNCHANGED <<clock, muxGen, muxLive, muxPending, storeViews, known, ownsWoken, ownsSince>>
+    /\ UNCHANGED <<clock, muxGen, muxLive, muxPending, storeViews, known, ownsWoken>>
 
 -----------------------------------------------------------------------------
 
@@ -109,16 +105,16 @@ LayoutsOpenV2Success ==
     /\ ~(\E p \in muxPending : p.view = "v2")
     /\ clock < 5
     /\ LET newGen == IF muxGen = 0 THEN 2 ELSE muxGen
-           heardNone == ~(\E u \in Views : known[u].present /\ known[u].heard = "seen")
+           heardNone == ~(\E u \in Views : known[u].heard = "seen")
            t == clock + 1
        IN
         /\ clock' = t
         /\ muxGen' = newGen
         /\ muxLive' = [muxLive EXCEPT !["v2"] = newGen]
         /\ storeViews' = storeViews \cup {"v2"}
-        /\ known' = [known EXCEPT !["v2"] = [present |-> TRUE, gen |-> newGen, heard |-> "made", madeAt |-> t]]
+        /\ known' = [known EXCEPT !["v2"] = [gen |-> newGen, heard |-> "made", madeAt |-> t]]
         /\ ownsWoken' = IF AlwaysWakeOwns \/ heardNone THEN TRUE ELSE ownsWoken
-    /\ UNCHANGED <<muxPending, ownsState, ownsGen, ownsSince, ownsToLayouts>>
+    /\ UNCHANGED <<muxPending, ownsState, ownsToLayouts>>
 
 LayoutsOpenV2Timeout ==
     /\ "v2" \notin storeViews
@@ -129,7 +125,7 @@ LayoutsOpenV2Timeout ==
         /\ clock' = clock + 1
         /\ muxGen' = newGen
         /\ muxPending' = muxPending \cup {[view |-> "v2", gen |-> newGen, timedOut |-> TRUE]}
-    /\ UNCHANGED <<muxLive, storeViews, known, ownsWoken, ownsState, ownsGen, ownsSince, ownsToLayouts>>
+    /\ UNCHANGED <<muxLive, storeViews, known, ownsWoken, ownsState, ownsToLayouts>>
 
 MuxFinishPendingSpawn(p) ==
     /\ p \in muxPending
@@ -138,7 +134,7 @@ MuxFinishPendingSpawn(p) ==
        THEN muxLive' = [muxLive EXCEPT ![p.view] = p.gen]
        ELSE UNCHANGED muxLive
     /\ UNCHANGED <<clock, muxGen, storeViews, known, ownsWoken,
-                   ownsState, ownsGen, ownsSince, ownsToLayouts>>
+                   ownsState, ownsToLayouts>>
 
 -----------------------------------------------------------------------------
 
@@ -146,12 +142,12 @@ LayoutsHandleOwnsMsg ==
     /\ Len(ownsToLayouts) > 0
     /\ LET msg == Head(ownsToLayouts) IN
         /\ ownsToLayouts' = Tail(ownsToLayouts)
-        /\ LET ended(u) == known[u].present /\ (known[u].heard = "seen" \/ known[u].madeAt < msg.since)
-               kept(u) == KeepMadeOnEnd /\ known[u].present /\ known[u].heard = "made" /\ known[u].madeAt >= msg.since
+        /\ LET ended(u) == known[u].heard = "seen" \/ (known[u].heard = "made" /\ known[u].madeAt < msg.since)
+               kept(u) == KeepMadeOnEnd /\ known[u].heard = "made" /\ known[u].madeAt >= msg.since
            IN
             /\ storeViews' = IF msg.kind = "emptied" THEN storeViews \ {u \in Views : ended(u)} ELSE storeViews
             /\ known' = [u \in Views |-> IF kept(u) THEN known[u] ELSE Unknown]
-    /\ UNCHANGED <<clock, muxGen, muxLive, muxPending, ownsWoken, ownsState, ownsGen, ownsSince>>
+    /\ UNCHANGED <<clock, muxGen, muxLive, muxPending, ownsWoken, ownsState>>
 
 -----------------------------------------------------------------------------
 
@@ -171,14 +167,14 @@ Spec == Init /\ [][Next]_vars
 
 LiveMadeNotWiped ==
     \A v \in Views :
-        (v \in storeViews /\ muxGen > 0 /\ muxLive[v] = muxGen) => known[v].present
+        (v \in storeViews /\ muxGen > 0 /\ muxLive[v] = muxGen) => known[v].heard /= "none"
 
 NoOrphanedMuxTerminal ==
     \A v \in Views :
         (muxGen > 0 /\ muxLive[v] = muxGen) => (v \in storeViews)
 
 NoMissedOwnsWake ==
-    (ownsState = "sleeping" /\ muxGen = 2 /\ muxLive["v2"] = 2 /\ known["v2"].present)
+    (ownsState = "sleeping" /\ muxGen = 2 /\ muxLive["v2"] = 2 /\ known["v2"].heard /= "none")
         => ownsWoken = TRUE
 
 =============================================================================
