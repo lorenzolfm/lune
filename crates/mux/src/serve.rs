@@ -114,11 +114,7 @@ impl mux_server::Mux for Service {
         let opens = Opens::parse("opens", request.opens)?;
         let tag = Tag::parse("tag", request.tag)?;
         let size = Size::parse("size", request.size)?;
-        let reserved = self.mux.reserve_terminal()?;
-        let started = tokio::task::spawn_blocking(move || reserved.start(&opens, tag, size));
-        let key = started.await.map_err(|error| {
-            Status::internal(format!("the terminal's start was not waited for: {error}"))
-        })??;
+        let key = self.mux.new_terminal(opens, tag, size).await?;
         Ok(Response::new(api::NewTerminalResponse {
             terminal: Some(key.said()),
         }))
