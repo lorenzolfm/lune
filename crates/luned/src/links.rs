@@ -6,6 +6,7 @@ use std::io::{self, ErrorKind};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -986,9 +987,18 @@ fn ready(
     let work = Readied::Link(link.clone());
     let remote = seen.get(&repository).and_then(Looked::remote);
     if let Some(branch) = link.branch() {
+        let refusal = Refusal::default();
         let moved = thread::scope(|scope| {
-            let vetting = scope.spawn(|| kind_holds(link));
-            let footing = footing(&repository, &root, &branch, remote, link, reads_moved_off);
+            let vetting = scope.spawn(|| kind_holds(link).inspect_err(|_| BASING.refuse(&refusal)));
+            let footing = footing(
+                &repository,
+                &root,
+                &branch,
+                remote,
+                link,
+                reads_moved_off,
+                &refusal,
+            );
             joined(vetting)?;
             match footing? {
                 Footing::MovedOff(moved) => Ok(Some(moved)),
@@ -1405,19 +1415,44 @@ static BASING: Basing = Basing {
 
 struct Based(&'static Basing);
 
+#[derive(Default)]
+struct Refusal(AtomicBool);
+
+impl Refusal {
+    fn refused(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 impl Basing {
     fn taken(&'static self, until: Instant) -> Result<Based, String> {
+        self.taken_unless(until, &Refusal::default())
+    }
+
+    fn taken_unless(&'static self, until: Instant, refusal: &Refusal) -> Result<Based, String> {
         let busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
         let wait = until.saturating_duration_since(Instant::now());
-        let waited = self.freed.wait_timeout_while(busy, wait, |busy| *busy);
+        let waiting = |busy: &mut bool| *busy && !refusal.refused();
+        let waited = self.freed.wait_timeout_while(busy, wait, waiting);
         let (mut busy, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        if refusal.refused() {
+            return Err(PASTE_REFUSED.to_owned());
+        }
         if *busy {
             return Err(basing_ran_out());
         }
         *busy = true;
         Ok(Based(self))
     }
+
+    fn refuse(&self, refusal: &Refusal) {
+        refusal.0.store(true, Ordering::SeqCst);
+        drop(self.busy.lock().unwrap_or_else(PoisonError::into_inner));
+        self.freed.notify_all();
+    }
 }
+
+const PASTE_REFUSED: &str = "nothing made: the paste was refused";
 
 impl Drop for Based {
     fn drop(&mut self) {
@@ -1426,7 +1461,7 @@ impl Drop for Based {
         assert!(*busy, "a branch is made by one at a time");
         *busy = false;
         drop(busy);
-        basing.freed.notify_one();
+        basing.freed.notify_all();
     }
 }
 
@@ -1455,6 +1490,7 @@ fn footing<'a>(
     remote: Option<&'a str>,
     link: &Link,
     reads_moved_off: bool,
+    refusal: &Refusal,
 ) -> Result<Footing<'a>, String> {
     if reads_moved_off && let Some(moved) = moved_off(dir, root, branch)? {
         return Ok(Footing::MovedOff(moved));
@@ -1465,7 +1501,7 @@ fn footing<'a>(
             link.repository()
         )
     })?;
-    asked(dir, remote, branch, Instant::now() + BASING_MOST).map(Footing::Asked)
+    asked(dir, remote, branch, Instant::now() + BASING_MOST, refusal).map(Footing::Asked)
 }
 
 struct Asked<'a> {
@@ -1487,7 +1523,7 @@ fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
 }
 
 fn base_by(dir: &str, remote: &str, branch: &str, until: Instant) -> Result<(), String> {
-    asked(dir, remote, branch, until)?.map_or(Ok(()), branched)
+    asked(dir, remote, branch, until, &Refusal::default())?.map_or(Ok(()), branched)
 }
 
 fn asked<'a>(
@@ -1495,8 +1531,9 @@ fn asked<'a>(
     remote: &'a str,
     branch: &str,
     until: Instant,
+    refusal: &Refusal,
 ) -> Result<Option<Asked<'a>>, String> {
-    let _based = BASING.taken(until)?;
+    let _based = BASING.taken_unless(until, refusal)?;
     let head = format!("refs/heads/{branch}");
     if branch_made(dir, &head) {
         return Ok(None);
@@ -2614,16 +2651,23 @@ mod tests {
         let until = || Instant::now() + BASING_MOST;
         let issue = "refs/heads/issue-1";
         let made_now = || git(&clone, &["rev-parse", "--verify", "-q", issue]);
-        let first = asked(&clone, ORIGIN, "issue-1", until()).unwrap().unwrap();
-        let second = asked(&clone, ORIGIN, "issue-1", until()).unwrap().unwrap();
-        drop(BASING.taken(Instant::now()).unwrap());
+        let first = asked(&clone, ORIGIN, "issue-1", until(), &Refusal::default())
+            .unwrap()
+            .unwrap();
+        let second = asked(&clone, ORIGIN, "issue-1", until(), &Refusal::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(made_now(), None);
         let now = git(&up, &["rev-parse", "HEAD"]);
         assert_eq!(branched(first), Ok(()));
         assert_eq!(made_now(), now);
         assert_eq!(branched(second), Ok(()));
         assert_eq!(made_now(), now);
-        assert!(asked(&clone, ORIGIN, "issue-1", until()).unwrap().is_none());
+        assert!(
+            asked(&clone, ORIGIN, "issue-1", until(), &Refusal::default())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -2631,9 +2675,13 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let (up, clone) = moved_clone(scratch.path());
         let until = || Instant::now() + BASING_MOST;
-        let earlier = asked(&clone, ORIGIN, "issue-1", until()).unwrap().unwrap();
+        let earlier = asked(&clone, ORIGIN, "issue-1", until(), &Refusal::default())
+            .unwrap()
+            .unwrap();
         assert!(git(&up, &["branch", "-m", "main", "trunk"]).is_some());
-        let later = asked(&clone, ORIGIN, "issue-2", until()).unwrap().unwrap();
+        let later = asked(&clone, ORIGIN, "issue-2", until(), &Refusal::default())
+            .unwrap()
+            .unwrap();
         assert_eq!(branched(later), Ok(()));
         assert_eq!(branched(earlier), Ok(()));
         let at = |command| Git::at(&clone, command);
@@ -2646,7 +2694,9 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let (up, clone) = moved_clone(scratch.path());
         let until = Instant::now() + BASING_MOST;
-        let asked = asked(&clone, ORIGIN, "issue-1", until).unwrap().unwrap();
+        let asked = asked(&clone, ORIGIN, "issue-1", until, &Refusal::default())
+            .unwrap()
+            .unwrap();
         assert!(matches!(asked.base, Base::Tracked { .. }));
         let tracked = "refs/remotes/origin/main";
         let before = git(&clone, &["rev-parse", "refs/heads/main"]).unwrap();
@@ -2655,6 +2705,24 @@ mod tests {
         let now = git(&up, &["rev-parse", "HEAD"]);
         assert_eq!(git(&clone, &["rev-parse", "refs/heads/issue-1"]), now);
         assert_eq!(git(&clone, &["rev-parse", tracked]), now);
+    }
+
+    #[test]
+    fn a_paste_refused_while_it_waits_behind_another_stops_waiting() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_, clone) = moved_clone(scratch.path());
+        let held = BASING.taken(Instant::now() + BASING_MOST).unwrap();
+        let refusal = Refusal::default();
+        let until = Instant::now() + BASING_MOST;
+        let refused = thread::scope(|scope| {
+            let waiting = scope.spawn(|| asked(&clone, ORIGIN, "issue-1", until, &refusal).err());
+            BASING.refuse(&refusal);
+            joined(waiting)
+        });
+        drop(held);
+        assert_eq!(refused.as_deref(), Some(PASTE_REFUSED));
+        let issue = "refs/heads/issue-1";
+        assert_eq!(git(&clone, &["rev-parse", "--verify", "-q", issue]), None);
     }
 
     #[test]
