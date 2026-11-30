@@ -1,0 +1,11 @@
+id: no-tlaplus-comments
+valid:
+  - "---- MODULE A ----\nX == \"\\\\* a\"\n===="
+  - "---- MODULE A ----\nX == \"(* a *)\"\n===="
+  - "SPECIFICATION Spec\nCONSTANTS\n    M = 3\nINVARIANTS\n    TypeOK"
+invalid:
+  - "---- MODULE A ----\n\\* a\nX == 1\n===="
+  - "---- MODULE A ----\nX == 1 \\* a\n===="
+  - "---- MODULE A ----\n(* a *)\nX == 1\n===="
+  - "a\n---- MODULE A ----\nX == 1\n===="
+  - "SPECIFICATION Spec\n\\* a\nINVARIANTS\n    TypeOK"

@@ -1,0 +1,9 @@
+id: no-tlaplus-comments
+language: tlaplus
+message: >-
+  No comments. Say it in the code: a name, a type, a test.
+rule:
+  any:
+    - kind: comment
+    - kind: block_comment
+    - kind: extramodular_text
