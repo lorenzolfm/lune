@@ -3970,9 +3970,7 @@ impl Layouts {
         } = listed;
         self.looked |= whole;
         for known in self.known.values_mut() {
-            if let Heard::Made(made) = known.heard
-                && made < since
-            {
+            if !known.made_since(since) {
                 known.heard = Heard::Seen;
             }
         }
