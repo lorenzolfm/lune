@@ -571,6 +571,7 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Self {
+        lune_protocol::stamp!();
         let bin = tempfile::tempdir().unwrap();
         let gh = FakeGh::new(bin.path());
         Host {

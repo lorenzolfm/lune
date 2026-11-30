@@ -1,0 +1,13 @@
+id: builds-stamp-through-the-macro
+language: rust
+files:
+  - crates/**
+ignores:
+  - crates/protocol/src/release.rs
+message: >-
+  Stamp a build with lune_protocol::stamp!(), which reads LUNE_BUILT where it
+  is compiled: stamp_from_macro takes any build, so a process could say one
+  its binaries are not of.
+rule:
+  kind: identifier
+  regex: ^stamp_from_macro$

@@ -1,34 +1,84 @@
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-pub const BUILT: Option<u64> = match option_env!("LUNE_BUILT") {
-    Some(seconds) => match u64::from_str_radix(seconds, 10) {
-        Ok(seconds) => Some(seconds),
-        Err(_) => panic!("LUNE_BUILT is no number of seconds"),
-    },
-    None => None,
-};
 
 const _: () = assert!(
     env!("CARGO_PKG_VERSION_PRE").is_empty(),
     "a release has no pre-release"
 );
 
-pub const OWN: Build = Build {
-    release: match (
-        number(env!("CARGO_PKG_VERSION_MAJOR")),
-        number(env!("CARGO_PKG_VERSION_MINOR")),
-        number(env!("CARGO_PKG_VERSION_PATCH")),
-    ) {
-        (Some(major), Some(minor), Some(patch)) => Release(major, minor, patch),
-        _ => panic!("CARGO_PKG_VERSION is no three numbers"),
-    },
-    built: BUILT,
+const RELEASE: Release = match (
+    number(env!("CARGO_PKG_VERSION_MAJOR")),
+    number(env!("CARGO_PKG_VERSION_MINOR")),
+    number(env!("CARGO_PKG_VERSION_PATCH")),
+) {
+    (Some(major), Some(minor), Some(patch)) => Release(major, minor, patch),
+    _ => panic!("CARGO_PKG_VERSION is no three numbers"),
 };
 
-pub static SAID: LazyLock<String> = LazyLock::new(|| spelled(VERSION, BUILT));
+#[macro_export]
+macro_rules! stamp {
+    () => {
+        $crate::release::stamp_from_macro(
+            const {
+                match option_env!("LUNE_BUILT") {
+                    Some(seconds) => match u64::from_str_radix(seconds, 10) {
+                        Ok(seconds) => Some(seconds),
+                        Err(_) => panic!("LUNE_BUILT is no number of seconds"),
+                    },
+                    None => None,
+                }
+            },
+        )
+    };
+}
+
+struct Stamped {
+    own: Build,
+    said: String,
+}
+
+static STAMPED: OnceLock<Stamped> = OnceLock::new();
+
+#[doc(hidden)]
+pub fn stamp_from_macro(built: Option<u64>) {
+    let stamped = STAMPED.get_or_init(|| {
+        let own = Build {
+            release: RELEASE,
+            built,
+        };
+        let said = own.to_string();
+        assert_eq!(
+            Build::parse(&said),
+            Some(own),
+            "a build reads back as it is spelled"
+        );
+        Stamped { own, said }
+    });
+    assert_eq!(stamped.own.built, built, "a process is of one build");
+}
+
+fn stamped() -> &'static Stamped {
+    STAMPED
+        .get()
+        .expect("a program stamps its build with lune_protocol::stamp! before it reads it")
+}
+
+#[must_use]
+pub fn built() -> Option<u64> {
+    stamped().own.built
+}
+
+#[must_use]
+pub fn own() -> Build {
+    stamped().own
+}
+
+#[must_use]
+pub fn said() -> &'static str {
+    &stamped().said
+}
 
 const fn number(said: &str) -> Option<u64> {
     match u64::from_str_radix(said, 10) {
@@ -113,7 +163,7 @@ impl Other {
 
     #[must_use]
     pub fn is_newer(&self) -> bool {
-        self.build.is_some_and(|build| build > OWN)
+        self.build.is_some_and(|build| build > own())
     }
 }
 
@@ -126,7 +176,7 @@ impl fmt::Display for Other {
 #[must_use]
 pub fn of(version: &str, built: Option<u64>) -> Of {
     let theirs = Build::of(version, built);
-    if theirs == Some(OWN) {
+    if theirs == Some(own()) {
         return Of::Own;
     }
     Of::Other(Other {
@@ -149,14 +199,15 @@ mod tests {
 
     #[test]
     fn a_build_reads_back_as_it_is_spelled() {
+        crate::stamp!();
         for built in [None, Some(1793301121)] {
             assert_eq!(
                 Build::parse(&spelled("0.2.2", built)),
                 Build::of("0.2.2", built)
             );
         }
-        assert_eq!(Build::parse(&SAID), Some(OWN));
-        assert_eq!(OWN.to_string(), *SAID);
+        assert_eq!(Build::parse(said()), Some(own()));
+        assert_eq!(own().to_string(), said());
         assert_eq!(Build::parse("0.2.2+"), None);
         assert_eq!(Build::parse("0.2.2+x"), None);
         assert_eq!(Build::parse("0.2+1"), None);
@@ -164,21 +215,22 @@ mod tests {
 
     #[test]
     fn only_this_build_is_own_and_another_says_how_it_is_spelled() {
-        assert_eq!(of(VERSION, BUILT), Of::Own);
+        crate::stamp!();
+        assert_eq!(of(VERSION, built()), Of::Own);
         let other = |version, built| match of(version, built) {
             Of::Other(other) => other,
             Of::Own => panic!(
                 "{} is another build than {}",
                 spelled(version, built),
-                *SAID
+                said()
             ),
         };
-        let stamp = Some(BUILT.map_or(0, |built| built + 1));
-        assert_eq!(other(VERSION, stamp).to_string(), spelled(VERSION, stamp));
-        let unread = other("0.3.0-rc.1", BUILT);
+        let theirs = Some(built().map_or(0, |built| built + 1));
+        assert_eq!(other(VERSION, theirs).to_string(), spelled(VERSION, theirs));
+        let unread = other("0.3.0-rc.1", built());
         assert_eq!((unread.build(), unread.is_newer()), (None, false));
-        assert!(other("999.0.0", BUILT).is_newer());
-        assert!(!other("0.0.0", BUILT).is_newer());
+        assert!(other("999.0.0", built()).is_newer());
+        assert!(!other("0.0.0", built()).is_newer());
     }
 
     #[test]

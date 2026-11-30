@@ -1081,7 +1081,7 @@ impl Unmatched {
 impl fmt::Display for Unmatched {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let pid = self.pid.map_or_default(|pid| format!(" (pid {pid})"));
-        let (daemon, own) = (format!("luned {}{pid}", self.other), release::SAID.as_str());
+        let (daemon, own) = (format!("luned {}{pid}", self.other), release::said());
         if self.other.is_newer() {
             write!(
                 f,
@@ -1798,9 +1798,10 @@ mod tests {
 
     impl Stub {
         fn own() -> Stub {
+            lune_protocol::stamp!();
             Stub {
                 version: release::VERSION.to_owned(),
-                built: release::BUILT,
+                built: release::built(),
                 pid: std::process::id(),
                 infos: Arc::new(AtomicUsize::new(0)),
                 agents: Arc::new(Mutex::new(AgentsAnswer::Ok)),

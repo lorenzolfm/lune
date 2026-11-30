@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use lune_mux::{folder, panics, resume_exec, serve};
 
 fn main() -> ExitCode {
+    lune_protocol::stamp!();
     panics::abort_on_panic();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [flag, path] = args.as_slice()

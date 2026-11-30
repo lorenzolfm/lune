@@ -1,0 +1,7 @@
+id: builds-stamp-through-the-macro
+valid:
+  - "fn main() { lune_protocol::stamp!(); }"
+  - "fn f() { let why = \"stamp_from_macro takes any build\"; }"
+invalid:
+  - "fn f() { lune_protocol::release::stamp_from_macro(Some(5)); }"
+  - "use lune_protocol::release::stamp_from_macro;"

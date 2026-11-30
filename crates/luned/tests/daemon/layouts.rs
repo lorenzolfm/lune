@@ -2263,7 +2263,7 @@ fn luned_stops_a_lune_mux_that_says_no_build_and_restores_its_terminals() {
     eventually("its last command is typed at the prompt", || {
         owned.dumped(restored).contains("sleep 602").then_some(())
     });
-    let own = release::SAID.as_str();
+    let own = release::said();
     let said = format!("lune-mux (pid {pid}) says no build, as one older than {own} does");
     let log = logged(&owned);
     assert!(log.contains(&format!("{said}, and is stopped")), "{log}");
@@ -2282,7 +2282,7 @@ fn luned_stops_a_lune_mux_of_an_older_build_and_names_both() {
         stopped.signal(),
         Some(rustix::process::Signal::TERM.as_raw())
     );
-    let own = release::SAID.as_str();
+    let own = release::said();
     let said = format!("lune-mux {theirs} (pid {pid}) is another build than {own}, and is stopped");
     eventually("luned says why it stopped it", || {
         logged(&owned).contains(&said).then_some(())
@@ -2301,7 +2301,7 @@ fn luned_leaves_a_newer_lune_mux_be_and_restores_its_terminals_once_it_ends() {
     let theirs = newer_build();
     let pid = owned.stand_in_mux(Some(&theirs));
     owned.start_daemon();
-    let own = release::SAID.as_str();
+    let own = release::said();
     let said = format!("lune-mux {theirs} (pid {pid}) is newer than {own}");
     let left = format!("{said}, so luned leaves it be: open a lune of its build, or end it");
     eventually("luned says why it leaves it be", || {
@@ -2333,7 +2333,7 @@ fn luned_stops_no_lune_mux_it_started_of_another_build_and_names_its_path() {
     owned.kill_mux();
     let beside = own::beside_a_stand_in_mux(&older_build());
     owned.start_daemon_from(&beside.path().join("luned"));
-    let own = release::SAID.as_str();
+    let own = release::said();
     let from = fs::canonicalize(beside.path()).unwrap().join("lune-mux");
     let from = from.display();
     let refused = format!("is another build than {own}, though luned started it from {from}");
@@ -2357,11 +2357,11 @@ fn luned_stops_no_lune_mux_it_started_of_another_build_and_names_its_path() {
 }
 
 fn older_build() -> String {
-    release::spelled("0.0.0", release::BUILT)
+    release::spelled("0.0.0", release::built())
 }
 
 fn newer_build() -> String {
-    let built = release::BUILT.map_or(1, |built| built + 1);
+    let built = release::built().map_or(1, |built| built + 1);
     release::spelled(release::VERSION, Some(built))
 }
 

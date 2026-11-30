@@ -1196,7 +1196,7 @@ async fn matched(
 
 fn unmatched(other: &release::Other, pid: Option<client::PeerPid>) -> String {
     let pid = pid.map_or_default(|pid| format!(" (pid {pid})"));
-    let own = release::SAID.as_str();
+    let own = release::said();
     format!("luned {other}{pid} is another build than this one, {own}")
 }
 

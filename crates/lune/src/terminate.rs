@@ -809,6 +809,7 @@ mod tests {
 
     #[test]
     fn a_machine_says_what_ends_on_it_with_the_agents_in_its_terminals() {
+        lune_protocol::stamp!();
         let running = Running {
             lunes: vec![lune(1, &[]), lune(2, &["api"]), lune(3, &["bridge"])],
             luneds: vec![id(4)],
@@ -911,6 +912,7 @@ mod tests {
 
     #[test]
     fn a_plan_s_key_holds_whether_an_agent_is_busy_or_a_command_or_a_helper_runs() {
+        lune_protocol::stamp!();
         let lunes = vec![lune(1, &[])];
         let running = Running {
             lunes,
@@ -981,6 +983,7 @@ mod tests {
 
     #[test]
     fn only_a_lune_with_no_command_is_a_front_end() {
+        lune_protocol::stamp!();
         assert_eq!(role(&lune(1, &[]).argv), Role::Front);
         assert_eq!(role(&lune(1, &["floresta"]).argv), Role::Front);
         for command in [
