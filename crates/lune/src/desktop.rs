@@ -261,6 +261,13 @@ impl Desktop {
         }
     }
 
+    pub fn hand_goes(&mut self, going: &peers::Goes) -> bool {
+        match &mut self.role {
+            Role::Holder { peers, .. } => peers.hand_goes(going),
+            Role::Peer(_) | Role::Undecided | Role::Elsewhere => false,
+        }
+    }
+
     pub fn nothing_to_read(&mut self, number: u64) {
         match &mut self.role {
             Role::Holder { peers, .. } => peers.nothing_to_read(number),

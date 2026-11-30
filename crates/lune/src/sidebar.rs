@@ -2986,6 +2986,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn hears_luned(&self) -> bool {
+        self.state().host.is_some()
+    }
+
+    #[must_use]
     pub fn place_of(&self, going: &Goes) -> Option<Place> {
         self.state().place_of(going)
     }

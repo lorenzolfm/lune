@@ -491,7 +491,7 @@ mod mac {
     fn watch(folder: PathBuf) {
         thread::spawn(move || {
             let (events, heard) = mpsc::channel();
-            crate::watch::start(folder.clone(), events.clone(), LocalWatch::Client);
+            crate::watch::start(folder.clone(), events.clone(), LocalWatch::Stays);
             let news = News::within(&folder);
             let news_watched = news::watch(&news, events);
             if let Err(why) = &news_watched {

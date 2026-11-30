@@ -82,11 +82,12 @@ launchd.user.agents.lune-tray = {
   serviceConfig = {
     ProgramArguments = [ "${lune.packages.${pkgs.system}.default}/bin/lune" "tray" ];
     RunAtLoad = true;
-    KeepAlive = true;
+    KeepAlive.SuccessfulExit = false;
   };
 };
 ```
 
+launchd starts the tray again when it fails, but not after "Quit the tray".
 The tray starts luned when none runs, and that luned keeps the tray's
 environment, so give the agent the `PATH` your shell has: under launchd alone
 it finds neither `git` nor the agents.

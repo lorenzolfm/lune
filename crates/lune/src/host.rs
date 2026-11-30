@@ -858,6 +858,7 @@ pub struct App {
     desktop: Desktop,
     flow_states: Option<FlowStates>,
     quit_asked: bool,
+    unheard_goes: Option<peers::Goes>,
 }
 
 pub fn run(named: Option<&str>, folder: Result<PathBuf, String>) -> ExitCode {
@@ -1305,6 +1306,7 @@ impl App {
             desktop,
             flow_states: None,
             quit_asked: false,
+            unheard_goes: None,
         };
         app.watch();
         if let Some(root) = root {
@@ -1648,6 +1650,9 @@ impl App {
                 self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
                 self.seat(now.system);
+                if let Some(going) = self.unheard_goes.take() {
+                    changed |= self.goes(going, now.system);
+                }
                 self.record_usage(now.system);
                 if review_status != self.diff.git_status {
                     self.diff.git_status = review_status;
@@ -1707,7 +1712,7 @@ impl App {
                 false
             }
             Event::Clicked(key) => self.clicked(&key, now.system),
-            Event::Goes(going) => self.goes(&going, now.system),
+            Event::Goes(going) => self.goes(going, now.system),
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Filed(link)) => self.browse_link(&link, now),
             #[cfg(not(target_os = "macos"))]
@@ -2170,8 +2175,15 @@ impl App {
         true
     }
 
-    fn goes(&mut self, going: &peers::Goes, now: SystemTime) -> bool {
-        let Some(place) = self.sidebar.place_of(going) else {
+    fn goes(&mut self, going: peers::Goes, now: SystemTime) -> bool {
+        if self.desktop.hand_goes(&going) {
+            return false;
+        }
+        if !self.sidebar.hears_luned() {
+            self.unheard_goes = Some(going);
+            return false;
+        }
+        let Some(place) = self.sidebar.place_of(&going) else {
             self.sidebar.notify(
                 "the tray asked for a worktree or view this sidebar no longer lists".to_owned(),
             );
@@ -8492,5 +8504,27 @@ mod tests {
             None,
             "a usage whose windows have all reset is not the last one seen"
         );
+    }
+
+    #[test]
+    fn the_tray_s_click_before_luned_answers_goes_once_it_does() {
+        let (mut terminal, _written) = test_terminal(80, 8);
+        let (mut app, _inbox, _state) = test_app(80, 8);
+        let worktree = WorktreeId::of(100).unwrap();
+        let going = peers::Goes {
+            on: Machine::Local,
+            project: lune_domain::projects::ProjectId::of(1).unwrap(),
+            worktree,
+            view: None,
+        };
+        let now = Moment::now();
+        app.handle_at(Event::Goes(going.clone()), &mut terminal, now)
+            .unwrap();
+        assert!(app.viewed().is_none(), "nothing is listed to go to yet");
+        assert_eq!(app.unheard_goes, Some(going));
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "fix"))), &mut terminal, now)
+            .unwrap();
+        assert_eq!(app.unheard_goes, None);
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
     }
 }

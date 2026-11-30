@@ -389,12 +389,13 @@ impl std::error::Error for WatchError {
 pub enum LocalWatch {
     Client,
     Window,
+    Stays,
 }
 
 impl LocalWatch {
     const fn shown(self) -> bool {
         match self {
-            LocalWatch::Client => false,
+            LocalWatch::Client | LocalWatch::Stays => false,
             LocalWatch::Window => true,
         }
     }
@@ -403,6 +404,7 @@ impl LocalWatch {
         match self {
             LocalWatch::Client => api::ClientWaiter::Client,
             LocalWatch::Window => api::ClientWaiter::Window,
+            LocalWatch::Stays => api::ClientWaiter::Stays,
         }
     }
 }
