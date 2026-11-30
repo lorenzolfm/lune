@@ -44,7 +44,7 @@ mod tests {
         folders: fn(&Path) -> Folders,
     }
 
-    const TRANSCRIPT_SCENARIOS: [TranscriptScenario; 2] = [
+    const TRANSCRIPT_SCENARIOS: [TranscriptScenario; 3] = [
         TranscriptScenario {
             harness: Harness::ClaudeCode,
             reads: claude::READS,
@@ -52,6 +52,7 @@ mod tests {
             folders: |root| Folders {
                 claude: Some(root.to_owned()),
                 agy: None,
+                pi: None,
             },
         },
         TranscriptScenario {
@@ -61,6 +62,17 @@ mod tests {
             folders: |root| Folders {
                 claude: None,
                 agy: Some(root.to_owned()),
+                pi: None,
+            },
+        },
+        TranscriptScenario {
+            harness: Harness::Pi,
+            reads: pi::READS,
+            write_records: write_pi_records,
+            folders: |root| Folders {
+                claude: None,
+                agy: None,
+                pi: Some(root.to_owned()),
             },
         },
     ];
@@ -176,6 +188,13 @@ mod tests {
         append_jsonl(&path, records);
     }
 
+    fn write_pi_records(root: &Path, id: &SessionId, records: &[Value]) {
+        let path = root
+            .join("sessions/--w--")
+            .join(format!("2026-11-29T10-00-00-000Z_{}.jsonl", id.as_str()));
+        append_jsonl(&path, records);
+    }
+
     fn began() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_mins(1)
     }
@@ -217,7 +236,7 @@ mod tests {
         assert!(folders.any(), "{harness:?}: folders reports present");
         (scenario.write_records)(scratch.path(), &id, &fixture.first_prompt);
         assert!(
-            folders.find(reader, &id).is_some(),
+            folders.find(reader, &id).unwrap().is_some(),
             "{harness:?}: transcript is found on disk"
         );
 
@@ -386,15 +405,17 @@ mod tests {
         let session = SessionId::parse(SESSION_ID).unwrap();
         let claude_topic = Said::new("Claude work".to_owned()).unwrap();
         let agy_topic = Said::new("Antigravity work".to_owned()).unwrap();
+        let pi_topic = Said::new("pi work".to_owned()).unwrap();
         let sent = HashMap::from([
             (
                 TopicKey::new(TranscriptHarness::Claude, session.clone()),
                 claude_topic,
             ),
             (
-                TopicKey::new(TranscriptHarness::Antigravity, session),
+                TopicKey::new(TranscriptHarness::Antigravity, session.clone()),
                 agy_topic,
             ),
+            (TopicKey::new(TranscriptHarness::Pi, session), pi_topic),
         ]);
         core.send(Command::Topics(sent)).unwrap();
 
@@ -407,6 +428,6 @@ mod tests {
         };
         assert_eq!(topic_of(101), Some("Claude work"));
         assert_eq!(topic_of(102), Some("Antigravity work"));
-        assert_eq!(topic_of(103), None);
+        assert_eq!(topic_of(103), Some("pi work"));
     }
 }

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::agents::{file_for, process};
 use crate::agy::Agy;
 use crate::host::{Host, PATIENT, Running, Slot, Waits, folder_in, script, side_by_side, start};
+use crate::pi::Pi;
 use crate::remote::{FakeSsh, hosts};
 
 const ID: &str = "0b7c5e1a-2f3d-4c6b-9a8e-1d2c3b4a5f60";
@@ -116,6 +117,10 @@ fn the_topics_a_window_has_named_hold_side_by_side() {
                 (
                     "this daemon names an agy agent's topic",
                     a_window_has_the_daemon_name_an_agy_agent_s_topic_on_each_new_prompt,
+                ),
+                (
+                    "this daemon names a pi agent's topic",
+                    a_window_has_the_daemon_name_a_pi_agent_s_topic_on_each_new_prompt,
                 ),
             ])
         },
@@ -329,4 +334,83 @@ fn a_window_has_the_daemon_name_an_agy_agent_s_topic_on_each_new_prompt(_: Slot)
         "{called:?}"
     );
     assert_eq!(topic(&host.host().agents), Some("Tab order"));
+}
+
+fn pi_prompted(host: &Host, step: usize, words: &str) {
+    let path = host
+        .home
+        .path()
+        .join(".pi/agent/sessions/--w--")
+        .join(format!("2026-11-29T10-00-00-000Z_{ID}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    let record = json!({
+        "type": "message",
+        "id": format!("{step:08x}"),
+        "parentId": null,
+        "timestamp": "2026-11-29T10:00:00.000Z",
+        "message": {"role": "user", "content": [{"type": "text", "text": words}]}
+    });
+    writeln!(file, "{record}").unwrap();
+}
+
+fn a_window_has_the_daemon_name_a_pi_agent_s_topic_on_each_new_prompt(_: Slot) {
+    let host = Host::new();
+    claude_that_names_topics(&host);
+    let pi_dir = host.home.path().join(".pi/agent");
+    fs::create_dir_all(&pi_dir).unwrap();
+    assert!(!host.home.path().join(".claude").exists());
+    let _daemon = start(host.vars()).unwrap();
+    let extension = pi_dir.join("extensions/lune.ts");
+    eventually("luned puts its extension where pi finds it", || {
+        extension.is_file().then_some(())
+    });
+
+    let mut pi = Pi::start_from(host.vars(), &extension, "tui");
+    pi.says(&json!({ "load": ID }));
+    pi.says(&json!({ "type": "session_start", "reason": "startup" }));
+    eventually("the pi agent appears at its prompt", || {
+        host.host().agents.into_iter().find(|agent| {
+            agent.session_id.as_deref() == Some(ID)
+                && agent.runs_in() == Harness::Pi
+                && agent.at_a_prompt()
+        })
+    });
+    pi_prompted(&host, 0, "fold the sessions");
+    pi.says(&json!({ "type": "agent_start" }));
+
+    lune_waits::through(
+        SWEEPS,
+        "no topic is named with no window to show it",
+        || topic(&host.host().agents).map(str::to_owned),
+    );
+    assert_eq!(calls(&host), Vec::<String>::new());
+
+    eventually("the pi topic is named", || {
+        (topic(&seen(&host).agents) == Some("Session folds")).then_some(())
+    });
+    let called = calls(&host);
+    let [first] = called.as_slice() else {
+        panic!("{called:?}");
+    };
+    assert!(
+        first.contains("The developer last asked it: fold the sessions"),
+        "{first}"
+    );
+
+    pi_prompted(&host, 1, "and now the tabs");
+    pi.says(&json!({ "type": "agent_start" }));
+    eventually("the pi topic moves with the next prompt", || {
+        (topic(&seen(&host).agents) == Some("Tab order")).then_some(())
+    });
+    let called = calls(&host);
+    assert_eq!(called.len(), 2, "{called:?}");
+    assert!(
+        called[1].contains("The topic the row goes by now: Session folds"),
+        "{called:?}"
+    );
 }

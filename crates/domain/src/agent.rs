@@ -304,6 +304,17 @@ impl TopicSource {
         )
     }
 
+    #[must_use]
+    pub const fn unread_why(self) -> Option<&'static str> {
+        match self {
+            TopicSource::Transcript { .. } => None,
+            TopicSource::TerminalTitle => {
+                Some("its topic is read from its terminal title, and no transcript of it")
+            }
+            TopicSource::No { why } => Some(why),
+        }
+    }
+
     const fn gap_explained(self) -> bool {
         match self {
             TopicSource::Transcript { .. } | TopicSource::TerminalTitle => true,
@@ -691,8 +702,8 @@ const CLAUDE_CODE_TOPICS: TopicSource = TopicSource::Transcript {
     terminal_title: true,
 };
 
-const PI_TOPICS: TopicSource = TopicSource::No {
-    why: "pi's session transcripts are not read by luned yet",
+const PI_TOPICS: TopicSource = TopicSource::Transcript {
+    terminal_title: false,
 };
 
 const ANTIGRAVITY_TOPICS: TopicSource = TopicSource::Transcript {
@@ -982,12 +993,21 @@ mod tests {
                     );
                 }
             }
+            assert_eq!(
+                harness.topics().unread_why().is_none(),
+                harness.topics().has_transcript(),
+                "{harness:?}: says why its transcript is unread exactly when it has none"
+            );
         }
+        assert_eq!(
+            Harness::Codex.topics().unread_why(),
+            Some("Codex's rollouts are not read by luned yet")
+        );
         assert!(Harness::ClaudeCode.topics().has_transcript());
         assert!(Harness::ClaudeCode.topics().has_terminal_title());
         assert!(Harness::Antigravity.topics().has_transcript());
         assert!(!Harness::Antigravity.topics().has_terminal_title());
-        assert!(!Harness::Pi.topics().has_transcript());
+        assert!(Harness::Pi.topics().has_transcript());
         assert!(!Harness::Pi.topics().has_terminal_title());
         assert!(!Harness::Codex.topics().has_transcript());
         assert!(!Harness::Codex.topics().has_terminal_title());

@@ -8177,15 +8177,17 @@ fn moved<T: Clone>(items: &[T], taken: Range<usize>, to: usize) -> Vec<T> {
 }
 
 fn transcript(agent: &Agent) -> Transcript {
-    if agents::of(agent).is_some_and(|harness| harness.topics().has_transcript()) {
-        agent
-            .session_id
-            .as_deref()
-            .and_then(SessionId::parse)
-            .map_or(Transcript::Unnamed, Transcript::Named)
-    } else {
-        Transcript::NotRead
+    let Some(harness) = agents::of(agent) else {
+        return Transcript::NotRead("it runs in a harness this lune does not know");
+    };
+    if let Some(why) = harness.topics().unread_why() {
+        return Transcript::NotRead(why);
     }
+    agent
+        .session_id
+        .as_deref()
+        .and_then(SessionId::parse)
+        .map_or(Transcript::Unnamed, Transcript::Named)
 }
 
 fn remote_machine_name(machine: &Machine) -> Option<String> {
@@ -16239,31 +16241,31 @@ mod tests {
     }
 
     #[test]
-    fn a_brief_of_pi_s_agents_alone_leaves_a_note() {
+    fn a_brief_of_codex_s_agents_alone_leaves_a_note() {
         let mut sidebar = fresh();
-        let (of_pi_id, of_claude_id) = ("01a05a24-2bcb-7198", "7c22-5d4c-3b2a");
-        let of_pi = |agent: Agent| Agent {
-            harness: Some(Harness::Pi.into()),
-            session_id: Some(of_pi_id.to_owned()),
+        let (of_codex_id, of_claude_id) = ("01a05a24-2bcb-7198", "7c22-5d4c-3b2a");
+        let of_codex = |agent: Agent| Agent {
+            harness: Some(Harness::Codex.into()),
+            session_id: Some(of_codex_id.to_owned()),
             ..agent
         };
-        let pi = of_pi(agent("both", 1, Status::Idle, Some("pi")));
+        let codex = of_codex(agent("both", 1, Status::Idle, Some("codex")));
         let claude = Agent {
             session_id: Some(of_claude_id.to_owned()),
             ..agent("both", 2, Status::Idle, Some("claude"))
         };
-        let alone = of_pi(agent("alone", 3, Status::Idle, Some("alone")));
+        let alone = of_codex(agent("alone", 3, Status::Idle, Some("alone")));
         let sessions = vec![
             session(
                 "both",
                 10,
-                vec![view(1, 0, "/w/a", "pi"), view(2, 1, "/w/b", "claude")],
+                vec![view(1, 0, "/w/a", "codex"), view(2, 1, "/w/b", "claude")],
             ),
-            session("alone", 20, vec![view(3, 0, "/w/c", "pi")]),
+            session("alone", 20, vec![view(3, 0, "/w/c", "codex")]),
         ];
-        sidebar.hear(host(sessions, vec![pi, claude, alone]));
+        sidebar.hear(host(sessions, vec![codex, claude, alone]));
         sidebar.focus(Keys::Sidebar, test_wall());
-        let note = "brief: lune reads only Claude Code's and Antigravity's transcripts so far";
+        let note = "brief: Codex's rollouts are not read by luned yet";
 
         for (place, key) in [
             (view_of("both", 10, 1), 'h'),
@@ -16293,7 +16295,12 @@ mod tests {
             transcript,
         };
         let notes = vec![
-            told(1, "pi", "/w/a", Transcript::NotRead),
+            told(
+                1,
+                "codex",
+                "/w/a",
+                Transcript::NotRead("Codex's rollouts are not read by luned yet"),
+            ),
             told(
                 2,
                 "claude",

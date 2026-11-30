@@ -70,7 +70,7 @@ fn with_pi() -> (Host, Daemon) {
     (host, daemon)
 }
 
-struct Pi {
+pub(crate) struct Pi {
     process: Running,
     events: ChildStdin,
     told: BufReader<ChildStdout>,
@@ -82,10 +82,14 @@ impl Pi {
     }
 
     fn start_with(host: &Host, vars: Vars<'_>, mode: &str) -> Self {
+        Self::start_from(vars, &extension(host), mode)
+    }
+
+    pub(crate) fn start_from(vars: Vars<'_>, extension: &Path, mode: &str) -> Self {
         let mut command = vars.command("node");
         command
             .args(["--input-type=module", "--eval", PI])
-            .arg(extension(host))
+            .arg(extension)
             .arg(mode)
             .env("LUNE_MUX_TERMINAL", "3")
             .env("LUNE_MUX_TERMINAL_MADE", MADE_NANOS.to_string())
@@ -100,7 +104,7 @@ impl Pi {
         }
     }
 
-    fn says(&mut self, event: &Value) {
+    pub(crate) fn says(&mut self, event: &Value) {
         writeln!(self.events, "{event}").unwrap();
         let mut told = String::new();
         self.told.read_line(&mut told).unwrap();
