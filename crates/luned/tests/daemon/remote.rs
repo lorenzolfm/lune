@@ -2297,6 +2297,34 @@ fn a_link_whose_clone_no_project_holds_and_none_can_be_named_for_makes_nothing()
 }
 
 #[test]
+fn an_issue_that_is_a_pull_request_makes_no_branch_once_the_remote_has_answered() {
+    let host = Host::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let clone = clone_with_issue_7(&host, &scratch);
+    host.gh.issue(8, "https://github.com/o/n/pull/8");
+    let _daemon = start(host.vars()).unwrap();
+    let link = Work::Link(Link::parse("https://github.com/o/n/issues/8").unwrap());
+
+    let refused = pasted_here(&host, &Pasted::new(link, Vec::new())).unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+    let paste = "it is a pull request on GitHub: paste https://github.com/o/n/pull/8";
+    assert_eq!(refused.message(), paste, "{refused:?}");
+    let bare = clone.join(".bare");
+    assert_eq!(
+        git_said(&bare, &["symbolic-ref", "refs/remotes/upstream/HEAD"]),
+        "refs/remotes/upstream/main",
+        "the remote answered before the paste was refused"
+    );
+    assert_eq!(
+        git_said(&bare, &["for-each-ref", "refs/heads/issue-8"]),
+        "",
+        "no branch is made"
+    );
+    assert!(!clone.join("issue-8").exists(), "no worktree is made");
+}
+
+#[test]
 fn a_link_makes_nothing_in_a_bare_repository_a_session_works_in_and_runs_none_of_its_hooks() {
     let host = Host::new();
     let scratch = tempfile::tempdir().unwrap();

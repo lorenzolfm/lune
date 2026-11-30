@@ -10,6 +10,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
 use lune_protocol::said::Said;
 use tokio::time::timeout;
@@ -1472,9 +1473,13 @@ struct Asked<'a> {
     remote: &'a str,
     head: String,
     until: Instant,
-    said_by_remote: String,
-    said_by_origin: String,
-    refreshed: Option<NamedBranch>,
+    base: Base,
+}
+
+enum Base {
+    Pushed { untracked: Option<NamedBranch> },
+    Tracked { default: NamedBranch, at: GitOid },
+    Untracked { default: NamedBranch },
 }
 
 fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
@@ -1526,15 +1531,51 @@ fn asked<'a>(
         Some(said) => said?,
         None => said_by_remote.clone(),
     };
+    let pushed = said_by_origin
+        .lines()
+        .any(|line| line.split('\t').nth(1) == Some(head.as_str()));
+    let base = based(dir, remote, &said_by_remote, pushed, refreshed.as_ref())?;
     Ok(Some(Asked {
         dir,
         remote,
         head,
         until,
-        said_by_remote,
-        said_by_origin,
-        refreshed,
+        base,
     }))
+}
+
+fn based(
+    dir: &str,
+    remote: &str,
+    said: &str,
+    pushed: bool,
+    refreshed: Option<&NamedBranch>,
+) -> Result<Base, String> {
+    let default = match default_branch(said) {
+        Some(named) => NamedBranch::parse(dir, named, ANSWER)?.ok_or_else(|| {
+            format!("{remote} said its HEAD is on {named:?}, which no branch is named")
+        }),
+        None => Err(format!("{remote} did not say which branch its HEAD is on")),
+    };
+    let default = match default {
+        Ok(default) => default,
+        Err(_) if pushed => return Ok(Base::Pushed { untracked: None }),
+        Err(why) => return Err(why),
+    };
+    let at = |command| Git::at(dir, command);
+    git::point(at, Symbolic::RemoteHead(remote), &default, ANSWER)?;
+    let fresh = refreshed == Some(&default);
+    if pushed {
+        let untracked = (!fresh).then_some(default);
+        return Ok(Base::Pushed { untracked });
+    }
+    if fresh
+        && let Some(at) = tracked_at(dir, remote, &default)
+        && advertised_head(said) == Some(at.as_str())
+    {
+        return Ok(Base::Tracked { default, at });
+    }
+    Ok(Base::Untracked { default })
 }
 
 fn branch_made(dir: &str, head: &str) -> bool {
@@ -1549,47 +1590,31 @@ fn branched(asked: Asked<'_>) -> Result<(), String> {
         remote,
         head,
         until,
-        said_by_remote,
-        said_by_origin,
-        refreshed,
+        base,
     } = asked;
     let _based = BASING.taken(until)?;
     if branch_made(dir, &head) {
         return Ok(());
     }
-    let pushed = said_by_origin
-        .lines()
-        .any(|line| line.split('\t').nth(1) == Some(head.as_str()));
-    let default = match default_branch(&said_by_remote) {
-        Some(said) => NamedBranch::parse(dir, said, ANSWER)?.ok_or_else(|| {
-            format!("{remote} said its HEAD is on {said:?}, which no branch is named")
-        }),
-        None => Err(format!("{remote} did not say which branch its HEAD is on")),
-    };
-    let default = match default {
-        Ok(default) => default,
-        Err(_) if pushed => return Ok(()),
-        Err(why) => return Err(why),
-    };
-    let at = |command| Git::at(dir, command);
-    git::point(at, Symbolic::RemoteHead(remote), &default, ANSWER)?;
-    if refreshed.as_ref() == Some(&default) {
-        if pushed {
-            return Ok(());
+    let default = match base {
+        Base::Pushed { untracked: None } => return Ok(()),
+        Base::Pushed {
+            untracked: Some(default),
+        } => {
+            let tracked = tracking(remote, &default);
+            return fetch_all_or_none(dir, &[remote, tracked.as_str()], basing_left(until)?);
         }
-        if let Some(tracked) = tracked_at(dir, remote, &default)
-            && advertised_head(&said_by_remote) == Some(tracked.as_str())
-        {
-            return made_at(dir, &head, &tracked);
+        Base::Tracked { default, at } => {
+            if made_at(dir, remote, &default, &head, &at).is_ok() || branch_made(dir, &head) {
+                return Ok(());
+            }
+            default
         }
-    }
+        Base::Untracked { default } => default,
+    };
     let tracked = tracking(remote, &default);
     let made = format!("refs/heads/{default}:{head}");
-    let fetched = if pushed {
-        vec![remote, tracked.as_str()]
-    } else {
-        vec![remote, tracked.as_str(), made.as_str()]
-    };
+    let fetched = [remote, tracked.as_str(), made.as_str()];
     fetch_all_or_none(dir, &fetched, basing_left(until)?)
 }
 
@@ -1623,13 +1648,15 @@ fn tracking(remote: &str, default: &NamedBranch) -> String {
     format!("+refs/heads/{default}:refs/remotes/{remote}/{default}")
 }
 
-fn tracked_at(dir: &str, remote: &str, default: &NamedBranch) -> Option<String> {
+fn tracked_at(dir: &str, remote: &str, default: &NamedBranch) -> Option<GitOid> {
     let mut git = Git::at(dir, "rev-parse");
     git.args(["--verify", "--quiet"]);
-    said(
-        git.named([format!("refs/remotes/{remote}/{default}")])
-            .run(ANSWER),
-    )
+    let said = said(git.named([tracked_ref(remote, default)]).run(ANSWER))?;
+    GitOid::parse(&said).ok()
+}
+
+fn tracked_ref(remote: &str, default: &NamedBranch) -> String {
+    format!("refs/remotes/{remote}/{default}")
 }
 
 fn advertised_head(said: &str) -> Option<&str> {
@@ -1639,13 +1666,28 @@ fn advertised_head(said: &str) -> Option<&str> {
     })
 }
 
-fn made_at(dir: &str, head: &str, tip: &str) -> Result<(), String> {
+fn made_at(
+    dir: &str,
+    remote: &str,
+    default: &NamedBranch,
+    head: &str,
+    tip: &GitOid,
+) -> Result<(), String> {
+    let tracked = tracked_ref(remote, default);
+    let asked = format!("verify {tracked}\0{tip}\0create {head}\0{tip}\0");
+    let unrun = |error| format!("git update-ref could not be run: {error}");
+    let asked = program::saying(&asked).map_err(unrun)?;
     let mut git = Git::at(dir, "update-ref");
-    git.args(["-m", "luned: branch made from its remote's default"]);
+    git.args([
+        "-m",
+        "luned: branch made from its remote's default",
+        "--stdin",
+        "-z",
+    ]);
     let ran = git
-        .named([head, tip, ""])
-        .run(ANSWER)
-        .map_err(|error| format!("git update-ref could not be run: {error}"))?;
+        .named(std::iter::empty::<&str>())
+        .run_reading(ANSWER, asked)
+        .map_err(unrun)?;
     ran.answer()
         .map(drop)
         .map_err(|why| format!("git update-ref {head}: {why}"))
@@ -2582,6 +2624,37 @@ mod tests {
         assert_eq!(branched(second), Ok(()));
         assert_eq!(made_now(), now);
         assert!(asked(&clone, ORIGIN, "issue-1", until()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_paste_asked_before_the_remote_renamed_its_default_does_not_point_its_head_back() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (up, clone) = moved_clone(scratch.path());
+        let until = || Instant::now() + BASING_MOST;
+        let earlier = asked(&clone, ORIGIN, "issue-1", until()).unwrap().unwrap();
+        assert!(git(&up, &["branch", "-m", "main", "trunk"]).is_some());
+        let later = asked(&clone, ORIGIN, "issue-2", until()).unwrap().unwrap();
+        assert_eq!(branched(later), Ok(()));
+        assert_eq!(branched(earlier), Ok(()));
+        let at = |command| Git::at(&clone, command);
+        let pointed = git::pointed(at, Symbolic::RemoteHead(ORIGIN), ANSWER);
+        assert_eq!(pointed, Ok(Some("trunk".to_owned())));
+    }
+
+    #[test]
+    fn a_branch_whose_tracking_ref_moved_after_the_ask_is_made_where_it_agrees_with_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (up, clone) = moved_clone(scratch.path());
+        let until = Instant::now() + BASING_MOST;
+        let asked = asked(&clone, ORIGIN, "issue-1", until).unwrap().unwrap();
+        assert!(matches!(asked.base, Base::Tracked { .. }));
+        let tracked = "refs/remotes/origin/main";
+        let before = git(&clone, &["rev-parse", "refs/heads/main"]).unwrap();
+        assert!(git(&clone, &["update-ref", tracked, &before]).is_some());
+        assert_eq!(branched(asked), Ok(()));
+        let now = git(&up, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&clone, &["rev-parse", "refs/heads/issue-1"]), now);
+        assert_eq!(git(&clone, &["rev-parse", tracked]), now);
     }
 
     #[test]
