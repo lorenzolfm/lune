@@ -1699,7 +1699,10 @@ impl Known {
         if let Some(dirs) = self.worktree_dirs()
             && self.told_worktrees.as_ref() != Some(&dirs)
             && sink
-                .try_send(crate::flows::Command::WorktreesKnown(dirs.clone()))
+                .try_send(crate::flows::Command::WorktreesKnown {
+                    dirs: dirs.clone(),
+                    revision: self.revision,
+                })
                 .is_ok()
         {
             self.told_worktrees = Some(dirs);

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowEntry;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Dir, ProjectId, WorktreeId};
 use lune_domain::projects::{Holders, Made, Opens, OwnedFolder, folder_has_one_worktree};
+use lune_domain::projects::{ProjectId, WorktreeId};
 use lune_protocol::machine::MachineId;
 use lune_protocol::said::Said;
 use lune_protocol::socket::{self, Bound, Found};
@@ -64,7 +64,7 @@ use crate::directory::Directory;
 use crate::folder::{self, LOCK, Refusal, SOCKET};
 use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Filing, Remote, Unfiled};
-use crate::layouts::{self, Root, Unrooted};
+use crate::layouts::{self, Root, Rooted, Unrooted};
 use crate::links::{self, Branch, Of, Pasted, Unready};
 use crate::mux::Failure;
 use crate::mux::own::api::{FromViewer, ToViewer};
@@ -1490,7 +1490,7 @@ impl Daemon for Host {
         }
         let layouts = self.layouts.clone();
         let answer = late(move || {
-            let dir = worktree_folder(&layouts, worktree)?;
+            let Rooted { dir, .. } = worktree_folder(&layouts, worktree)?;
             let out = git::patch(&dir).map_err(Status::failed_precondition)?;
             Ok(out.into_api())
         });
@@ -1636,12 +1636,15 @@ impl Daemon for Host {
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
         let started = task::spawn_blocking(move || {
-            let dir = worktree_folder(&layouts, worktree_id)?;
+            let Rooted { dir, revision } = worktree_folder(&layouts, worktree_id)?;
             flows::ops::check_start(dir.as_str(), &parsed_entry)
                 .map_err(Status::failed_precondition)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
-                dir: dir.as_str().to_owned(),
+                folder: flows::Folder {
+                    dir: dir.as_str().to_owned(),
+                    revision,
+                },
                 flow_name,
                 mode: parsed_mode,
                 harness: flow_harness,
@@ -1684,12 +1687,16 @@ impl Daemon for Host {
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
         let updated = task::spawn_blocking(move || {
-            let dir = worktree_folder(&layouts, worktree_id)
-                .ok()
-                .map(|dir| dir.as_str().to_owned());
+            let folder =
+                worktree_folder(&layouts, worktree_id)
+                    .ok()
+                    .map(|Rooted { dir, revision }| flows::Folder {
+                        dir: dir.as_str().to_owned(),
+                        revision,
+                    });
             let result = flows::ask(&flows, |answer| flows::Command::Control {
                 worktree: worktree_id,
-                dir,
+                folder,
                 control: parsed_control,
                 answer,
             })
@@ -2020,7 +2027,7 @@ fn rooted(layouts: &SyncSender<layouts::Command>, project: ProjectId) -> Result<
 fn worktree_folder(
     layouts: &SyncSender<layouts::Command>,
     worktree: WorktreeId,
-) -> Result<Dir, Status> {
+) -> Result<Rooted, Status> {
     let asked = layouts::ask(layouts, |answer| layouts::Command::WorktreeFolder {
         worktree,
         answer,
