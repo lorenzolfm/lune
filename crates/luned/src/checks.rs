@@ -220,6 +220,8 @@ enum Unfetched {
 #[derive(Deserialize)]
 struct JobRan {
     #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
     steps: Vec<serde::de::IgnoredAny>,
 }
 
@@ -325,7 +327,7 @@ fn never_started(job: &Job) -> Option<String> {
 
 fn never_started_said(ran: &[u8], annotations: impl FnOnce() -> Option<Vec<u8>>) -> Option<String> {
     let ran: JobRan = serde_json::from_slice(ran).ok()?;
-    if !ran.steps.is_empty() {
+    if !ran.steps.is_empty() || ran.conclusion.as_deref() != Some("failure") {
         return None;
     }
     let said = annotations()
@@ -862,6 +864,10 @@ mod tests {
         let asked = || -> Option<Vec<u8>> { panic!("a job that ran has its own log to read") };
         assert_eq!(never_started_said(ran, asked), None);
         assert_eq!(never_started_said(b"not json", || None), None);
+        let cancelled = br#"{"status":"completed","conclusion":"cancelled","steps":[]}"#;
+        let asked =
+            || -> Option<Vec<u8>> { panic!("a job cancelled before it ran was not failed") };
+        assert_eq!(never_started_said(cancelled, asked), None);
 
         let long =
             serde_json::json!([{ "annotation_level": "failure", "message": "é".repeat(400) }]);

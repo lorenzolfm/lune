@@ -2,7 +2,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
@@ -30,9 +30,15 @@ const FIXED_ON_GITHUB_LOOKS: u32 = 12;
 
 const FIXED_ON_GITHUB_PAUSE: Duration = Duration::from_secs(5);
 
+const FIXED_ON_GITHUB_WAIT: Duration = Duration::from_secs(90);
+
+const FIXED_ON_GITHUB_FAILURES_MAX: u32 = 3;
+
 const _: () = assert!(MERGE_LIMIT.as_secs() > 0);
 const _: () = assert!(FIXED_ON_GITHUB_LOOKS > 1);
 const _: () = assert!(FIXED_ON_GITHUB_PAUSE.as_secs() * FIXED_ON_GITHUB_LOOKS as u64 <= 120);
+const _: () = assert!(FIXED_ON_GITHUB_WAIT.as_secs() <= 120);
+const _: () = assert!(FIXED_ON_GITHUB_FAILURES_MAX > 0);
 const _: () = assert!(DEFAULT_BRANCH_TIMEOUT.as_secs() > 0);
 
 const REVIEW_FOLLOWUP: &str = "Act on the recommended findings from your audit above. Make the \
@@ -168,8 +174,13 @@ pub fn check_fix_checks_post_conditions(
 }
 
 fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
+    let until = Instant::now() + FIXED_ON_GITHUB_WAIT;
+    let mut failures = 0;
     for look in 0..FIXED_ON_GITHUB_LOOKS {
         if look > 0 {
+            if Instant::now() + FIXED_ON_GITHUB_PAUSE >= until {
+                return false;
+            }
             thread::sleep(FIXED_ON_GITHUB_PAUSE);
         }
         match poll_pr(dir) {
@@ -177,9 +188,15 @@ fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
             Ok(Some(pr)) if pr.failed_checks == 0 => return true,
             Ok(Some(_)) => {}
             Ok(None) => return false,
-            Err(why) => log::say(&format!(
-                "flows {dir}: no telling whether a CI fix made on GitHub took: {why}"
-            )),
+            Err(why) => {
+                failures += 1;
+                log::say(&format!(
+                    "flows {dir}: no telling whether a CI fix made on GitHub took: {why}"
+                ));
+                if failures >= FIXED_ON_GITHUB_FAILURES_MAX {
+                    return false;
+                }
+            }
         }
     }
     false
@@ -280,14 +297,21 @@ fn fetched_checks(failing: &Failing, pr_url: &str) -> FetchedChecks {
         })
         .collect();
     if never_started.is_empty() {
-        FetchedChecks::Fixable {
+        return FetchedChecks::Fixable {
             prompt: format_checks_prompt(failing, pr_url),
-        }
-    } else {
-        FetchedChecks::NeverStarted {
-            detail: never_started.join("; "),
-        }
+        };
     }
+    let ran: Vec<&str> = failing
+        .failed
+        .iter()
+        .filter(|check| !matches!(check.log, Log::NeverStarted(_)))
+        .map(|check| check.name.as_str())
+        .collect();
+    let mut detail = never_started.join("; ");
+    if !ran.is_empty() {
+        detail.push_str(&format!("; also failed: {}", ran.join(", ")));
+    }
+    FetchedChecks::NeverStarted { detail }
 }
 
 fn format_checks_prompt(failing: &Failing, pr_url: &str) -> String {
@@ -596,7 +620,7 @@ mod tests {
             fetched_checks(&mixed, url),
             FetchedChecks::NeverStarted {
                 detail: "ci / clippy never started: payments failed; ci / test never started: \
-                         payments failed"
+                         payments failed; also failed: pr-title"
                     .to_owned()
             }
         );
