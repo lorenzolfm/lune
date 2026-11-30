@@ -157,7 +157,7 @@ pub enum Command {
     Socket(SocketCommand),
     WorktreeFolder {
         worktree: WorktreeId,
-        answer: oneshot::Sender<Result<Dir, Unrooted>>,
+        answer: oneshot::Sender<Result<Rooted, Unrooted>>,
     },
     AttachFlows(SyncSender<crate::flows::Command>),
     OpenNamedTerminal {
@@ -191,6 +191,12 @@ impl Root {
             Root::Clone(dir) | Root::Folder { dir, .. } => dir,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rooted {
+    pub dir: Dir,
+    pub revision: projects::Revision,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2034,10 +2040,14 @@ impl Layouts {
         })
     }
 
-    fn worktree_folder(&self, worktree: WorktreeId) -> Result<Dir, Unrooted> {
+    fn worktree_folder(&self, worktree: WorktreeId) -> Result<Rooted, Unrooted> {
         let projects = self.kept().map_err(Unrooted::Unkept)?;
         let (project, found) = projects.find(worktree).ok_or(Unrooted::Unknown)?;
-        project.folder(found.id()).ok_or(Unrooted::Unknown)
+        let dir = project.folder(found.id()).ok_or(Unrooted::Unknown)?;
+        Ok(Rooted {
+            dir,
+            revision: self.store.revision(),
+        })
     }
 
     fn close_flow_view(&mut self, view: ViewId) -> Result<(), String> {
