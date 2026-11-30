@@ -116,8 +116,9 @@ struct Asker {
 }
 
 impl Asker {
-    fn answered(mut self) {
+    fn answered(mut self) -> TerminalKey {
         self.waits = false;
+        self.key
     }
 }
 
@@ -214,10 +215,15 @@ impl Mux {
         let reserved = self.reserve_terminal()?;
         let asker = reserved.asker();
         let started = tokio::task::spawn_blocking(move || reserved.start(&opens, tag, size));
-        let key = started.await.map_err(|error| {
-            Status::internal(format!("the terminal's start was not waited for: {error}"))
-        })??;
-        asker.answered();
+        let answer = started
+            .await
+            .map_err(|error| {
+                Status::internal(format!("the terminal's start was not waited for: {error}"))
+            })
+            .and_then(|started| started);
+        let reserved_key = asker.answered();
+        let key = answer?;
+        assert_eq!(key, reserved_key, "terminal {} is the one reserved", key.id);
         Ok(key)
     }
 
@@ -674,17 +680,15 @@ mod model {
                 .slots
                 .get_mut(&key.id)
                 .expect("a reserved terminal has its slot");
-            if matches!(slot, Slot::Abandoned) {
-                let id = key.id;
-                let went = format!("terminal {id}'s asker went before it was placed");
-                return Err(Status::cancelled(went));
+            match slot {
+                Slot::Starting => *slot = Slot::Placed(Box::new(terminal)),
+                Slot::Abandoned => {
+                    let id = key.id;
+                    let went = format!("terminal {id}'s asker went before it was placed");
+                    return Err(Status::cancelled(went));
+                }
+                Slot::Placed(_) => unreachable!("terminal {} is placed once", key.id),
             }
-            assert!(
-                matches!(slot, Slot::Starting),
-                "terminal {} is placed once",
-                key.id
-            );
-            *slot = Slot::Placed(Box::new(terminal));
             holding.terminals.empty = Empty::Ends;
             placing.placed();
             Ok(key)
@@ -698,28 +702,27 @@ mod model {
                 return;
             };
             match slot {
-                Slot::Starting | Slot::Abandoned => {
-                    assert!(
-                        matches!(slot, Slot::Starting),
-                        "terminal {} is abandoned once",
-                        key.id
-                    );
-                    *slot = Slot::Abandoned;
-                }
+                Slot::Starting => *slot = Slot::Abandoned,
+                Slot::Abandoned => unreachable!("terminal {} is abandoned once", key.id),
                 Slot::Placed(placed) => {
                     assert_eq!(placed.key, key, "terminal {} keeps its key", key.id);
-                    self.close(key.id);
+                    let closed = holding.close(key.id);
+                    assert!(closed, "placed terminal {} closes", key.id);
+                    self.end_if_empty();
                 }
             }
         }
 
         pub(super) fn unreserve(&mut self, terminal: TerminalId) {
-            if let Model::Holds(holding) = self
-                && let Some(Slot::Starting | Slot::Abandoned) =
-                    holding.terminals.slots.get(&terminal)
-            {
-                holding.terminals.slots.remove(&terminal);
-                self.end_if_empty();
+            let Model::Holds(holding) = self else {
+                return;
+            };
+            match holding.terminals.slots.get(&terminal) {
+                Some(Slot::Starting | Slot::Abandoned) => {
+                    holding.terminals.slots.remove(&terminal);
+                    self.end_if_empty();
+                }
+                Some(Slot::Placed(_)) | None => {}
             }
         }
 
@@ -1258,9 +1261,9 @@ pub(crate) mod tests {
         listing.map(|terminal| terminal.key.unwrap().id).collect()
     }
 
-    fn timed(blocking_threads: usize) -> Runtime {
+    fn one_blocking_thread() -> Runtime {
         runtime::Builder::new_current_thread()
-            .max_blocking_threads(blocking_threads)
+            .max_blocking_threads(1)
             .enable_time()
             .build()
             .unwrap()
@@ -1376,7 +1379,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_new_terminal_whose_asker_goes_while_it_starts_is_not_placed() {
-        let runtime = timed(1);
+        let runtime = one_blocking_thread();
         let (free, freed) = std_mpsc::channel::<()>();
         let busy = runtime.spawn_blocking(move || freed.recv());
         let mux = Mux::new();
@@ -1385,9 +1388,14 @@ pub(crate) mod tests {
             poll_fn(|context| Poll::Ready(asked.as_mut().poll(context).is_pending())).await
         });
         assert!(waited, "the start waits behind the busy blocking thread");
+        mux.end_if_unused();
+        assert!(matches!(*mux.watched().borrow(), Listed::Holds(_)));
+        assert!(
+            listed(&mux).is_empty(),
+            "the abandoned terminal is not listed"
+        );
         free.send(()).unwrap();
         runtime.block_on(busy).unwrap().unwrap();
-        mux.end_if_unused();
         eventually("the abandoned terminal gives its place back", || {
             (*mux.watched().borrow() == Listed::Ended(Ending::Emptied)).then_some(())
         });
@@ -1396,7 +1404,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_terminal_whose_asker_goes_once_it_is_placed_is_closed() {
-        let runtime = timed(1);
+        let runtime = one_blocking_thread();
         let mux = Mux::new();
         let reserved = mux.reserve_terminal().unwrap();
         let asker = reserved.asker();
