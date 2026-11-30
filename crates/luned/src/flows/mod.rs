@@ -215,9 +215,9 @@ pub fn start(
 fn pi_sessions_kept(registry: &FlowRegistry) -> Vec<PathBuf> {
     registry
         .iter()
-        .filter(|(_, run)| run.harness == FlowHarness::Pi)
+        .filter(|(_, run)| run.harness() == FlowHarness::Pi)
         .flat_map(|(_, run)| {
-            let past = run.past_steps.iter().map(|step| &step.session_id);
+            let past = run.past_steps().iter().map(|step| &step.session_id);
             run.resume_session().into_iter().chain(past)
         })
         .map(|session| PathBuf::from(session.as_str()))
@@ -546,7 +546,7 @@ impl Actor {
         assert!(
             self.registry
                 .get(worktree)
-                .is_none_or(|run| matches!(run.phase, FlowPhase::Paused(_))),
+                .is_none_or(|run| matches!(run.phase(), FlowPhase::Paused(_))),
             "only a flow that let go of its step stops the step still opening"
         );
         let Some(opening) = self.step_openings.get_mut(&worktree) else {
@@ -604,8 +604,8 @@ impl Actor {
         self.dispatch(effects, worker_tx);
         self.flush_dirty();
         self.registry
-            .get(worktree)
-            .map(|run| summary_to_api(&run.summary()))
+            .summary(worktree)
+            .map(|summary| summary_to_api(&summary))
             .ok_or_else(|| "flow ended immediately on start".to_owned())
     }
 
@@ -620,7 +620,7 @@ impl Actor {
             return Err("worktree has no active flow".to_owned());
         };
         let stops_the_step = matches!(control, FlowControl::Pause | FlowControl::Abort);
-        let held_view = match &run.phase {
+        let held_view = match run.phase() {
             FlowPhase::Paused(_) if !stops_the_step => run.active_view(),
             _ => None,
         };
@@ -634,13 +634,13 @@ impl Actor {
                 "the step in view {view} is still running; wait for it to end, or abort the flow"
             ));
         }
-        let before = run.phase.clone();
-        let effects = self.registry.control(worktree, control)?;
+        let before = run.phase().clone();
+        let effects = self.registry.control(worktree, control, unix_now_secs())?;
         self.dirty = true;
         let moved = self
             .registry
             .get(worktree)
-            .is_none_or(|run| run.phase != before);
+            .is_none_or(|run| *run.phase() != before);
         if moved || control == FlowControl::TakeOver {
             self.bump_generation(worktree);
         }
@@ -656,8 +656,8 @@ impl Actor {
         }
         Ok(self
             .registry
-            .get(worktree)
-            .map(|run| summary_to_api(&run.summary())))
+            .summary(worktree)
+            .map(|summary| summary_to_api(&summary)))
     }
 
     fn tell_core(&mut self) {
@@ -1027,7 +1027,7 @@ impl Actor {
                 let pr_url = self
                     .registry
                     .get(worktree)
-                    .and_then(|run| run.last_pr_url.clone());
+                    .and_then(|run| run.last_pr_url().cloned());
                 let dir = match self.worktree_dir(worktree) {
                     Ok(dir) => dir,
                     Err(why) => {
@@ -1066,7 +1066,7 @@ impl Actor {
                 let pr_url = self
                     .registry
                     .get(worktree)
-                    .and_then(|run| run.last_pr_url.clone());
+                    .and_then(|run| run.last_pr_url().cloned());
                 let dir = match self.worktree_dir(worktree) {
                     Ok(dir) => dir,
                     Err(why) => {
@@ -1508,7 +1508,7 @@ impl Actor {
         let paused = self
             .registry
             .get(worktree)
-            .is_some_and(|run| matches!(run.phase, FlowPhase::Paused(_)));
+            .is_some_and(|run| matches!(run.phase(), FlowPhase::Paused(_)));
         if paused {
             Ok(())
         } else {
@@ -1925,7 +1925,7 @@ mod tests {
         }
 
         fn phase(&self) -> FlowPhase {
-            self.actor.registry.get(wt(1)).unwrap().phase.clone()
+            self.actor.registry.get(wt(1)).unwrap().phase().clone()
         }
 
         fn next_worker_done(&self) -> WorkerDone {
@@ -2015,7 +2015,10 @@ mod tests {
         let spec = land_spec();
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
-        assert_eq!(h.phase(), FlowPhase::Landing(LandState::Pushing));
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Landing(LandState::Pushing { .. })
+        ));
         let pushed = worker_done(
             &h,
             FlowEvent::PushFinished {
@@ -2045,7 +2048,10 @@ mod tests {
         let again = h.start_at(&spec, FlowMode::Unattended, Revision::default());
         assert!(again.is_err());
         assert_eq!(h.actor.generation(wt(1)), generation);
-        assert_eq!(h.phase(), FlowPhase::Landing(LandState::Pushing));
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Landing(LandState::Pushing { .. })
+        ));
     }
 
     #[test]
@@ -2259,7 +2265,10 @@ mod tests {
 
         h.start_at(&spec, FlowMode::Unattended, revision(5))
             .unwrap();
-        assert_eq!(h.phase(), FlowPhase::Landing(LandState::Pushing));
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Landing(LandState::Pushing { .. })
+        ));
     }
 
     #[test]
