@@ -750,6 +750,15 @@ enum Heard {
     Seen,
 }
 
+impl Known {
+    fn made_since(&self, since: Instant) -> bool {
+        match self.heard {
+            Heard::Made(made) => made >= since,
+            Heard::Seen => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Remade {
     at: Instant,
@@ -965,14 +974,23 @@ impl Layouts {
             }
             Command::Listed(listed) => self.heard_listed(listed),
             Command::Emptied { since } => {
+                assert!(
+                    since <= Instant::now(),
+                    "lune-mux emptied after a watch already begun"
+                );
                 let none = TerminalsListed {
                     terminals: BTreeMap::new(),
                     whole: true,
                     since,
                 };
                 self.heard_listed(none);
-                self.known
-                    .retain(|_, known| matches!(known.heard, Heard::Made(made) if made >= since));
+                assert!(
+                    self.known
+                        .values()
+                        .all(|known| known.heard == Heard::Seen || known.made_since(since)),
+                    "a whole listing hears a terminal made before it as seen"
+                );
+                self.known.retain(|_, known| known.made_since(since));
                 self.listed.clear();
             }
             Command::Worktrees { root, listed, seen } => {
@@ -1057,10 +1075,11 @@ impl Layouts {
                 }
             }
             Command::Crashed { since } | Command::Unreached { since } => {
-                let gone = |known: &Known| match known.heard {
-                    Heard::Made(made) => made < since,
-                    Heard::Seen => true,
-                };
+                assert!(
+                    since <= Instant::now(),
+                    "lune-mux went after a round already begun"
+                );
+                let gone = |known: &Known| !known.made_since(since);
                 self.crashed(gone);
                 self.looked = true;
                 self.known.retain(|_, known| !gone(known));
@@ -6338,6 +6357,7 @@ mod tests {
 
     #[test]
     fn a_terminal_made_after_its_mux_emptied_or_crashed_stays_known_and_running() {
+        type Went = fn(Instant) -> Command;
         let mut next = 0u64;
         let mut fresh = || {
             next += 1;
@@ -6349,11 +6369,11 @@ mod tests {
             id: id.try_into().unwrap(),
             made: OwnMade::from_nanos(5),
         };
-        let went: [(&str, fn(Instant) -> Command); 2] = [
+        let ways: [(&str, Went); 2] = [
             ("emptied", |since| Command::Emptied { since }),
             ("crashed", |since| Command::Crashed { since }),
         ];
-        for (how, went) in went {
+        for (how, went) in ways {
             let (core, _told) = mpsc::sync_channel(8);
             let (follower, woken) = mpsc::sync_channel(1);
             let mut layouts = unkept_layouts(core, follower);
