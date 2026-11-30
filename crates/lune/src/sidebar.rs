@@ -675,8 +675,9 @@ impl Mark {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 enum Look {
+    #[default]
     Seen,
     Plain,
     Working,
@@ -693,22 +694,19 @@ impl Look {
             Some(Mark::Finished | Mark::Passed) => Look::Done,
             Some(Mark::Failed) => Look::Failed,
             Some(Mark::Ran) => Look::News,
-            Some(Mark::Busy) => Look::Working,
-            Some(Mark::Shell | Mark::Other(_) | Mark::Unreported) => Look::Plain,
             Some(Mark::Idle) if unread => Look::Done,
             Some(Mark::Error) if unread => Look::Failed,
-            None if unread => Look::News,
+            Some(Mark::Busy | Mark::Shell | Mark::Other(_) | Mark::Unreported) | None if unread => {
+                Look::News
+            }
+            Some(Mark::Busy) => Look::Working,
+            Some(Mark::Shell | Mark::Other(_) | Mark::Unreported) => Look::Plain,
             Some(Mark::Idle | Mark::Error) | None => Look::Seen,
         }
     }
 
-    fn of_folded(badge: Option<Badge>) -> Self {
-        match badge {
-            Some(Badge::Waiting(_)) => Look::Waiting,
-            Some(Badge::New(loudest)) => loudest,
-            Some(Badge::Busy) => Look::Working,
-            None => Look::Seen,
-        }
+    fn needs_you(self) -> bool {
+        self == Look::Waiting
     }
 
     fn label(self) -> Style {
@@ -811,26 +809,26 @@ impl Marked {
 struct Tally {
     waiting: usize,
     dots: usize,
-    loudest_dotted: Option<Look>,
+    loudest: Look,
     busy: usize,
     shell: usize,
-    flows_waiting: usize,
 }
 
 impl Tally {
     fn of(by_view: &[Shows<'_>], flow: Option<&FlowRow>) -> Tally {
         let marks = || by_view.iter().filter_map(Shows::mark);
+        let flow_waits = flow.is_some_and(|flow| flow.badge_kind.needs_you());
         Tally {
             waiting: marks().filter(|mark| mark.needs_you()).count(),
             dots: by_view.iter().filter(|shows| shows.dotted()).count(),
-            loudest_dotted: by_view
+            loudest: by_view
                 .iter()
-                .filter(|shows| shows.dotted())
                 .map(Shows::look)
-                .max(),
+                .chain(flow_waits.then_some(Look::Waiting))
+                .max()
+                .unwrap_or_default(),
             busy: marks().filter(|mark| **mark == Mark::Busy).count(),
             shell: marks().filter(|mark| **mark == Mark::Shell).count(),
-            flows_waiting: usize::from(flow.is_some_and(|flow| flow.badge_kind.needs_you())),
         }
     }
 
@@ -838,15 +836,10 @@ impl Tally {
         tallies.fold(Tally::default(), |sum, it| Tally {
             waiting: sum.waiting + it.waiting,
             dots: sum.dots + it.dots,
-            loudest_dotted: sum.loudest_dotted.max(it.loudest_dotted),
+            loudest: sum.loudest.max(it.loudest),
             busy: sum.busy + it.busy,
             shell: sum.shell + it.shell,
-            flows_waiting: sum.flows_waiting + it.flows_waiting,
         })
-    }
-
-    fn needs_you(self) -> bool {
-        self.waiting > 0 || self.flows_waiting > 0
     }
 }
 
@@ -952,22 +945,17 @@ fn long_at(doing: &Doing) -> Option<SystemTime> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Badge {
     Waiting(NonZeroUsize),
-    New(Look),
+    New,
     Busy,
 }
 
 impl Badge {
     fn of(tally: Tally, folded: bool) -> Option<Self> {
-        assert_eq!(
-            tally.dots > 0,
-            tally.loudest_dotted.is_some(),
-            "a tally with dots knows the loudest of them"
-        );
         if let Some(waiting) = NonZeroUsize::new(tally.waiting) {
             return Some(Self::Waiting(waiting));
         }
-        if folded && let Some(loudest) = tally.loudest_dotted {
-            return Some(Self::New(loudest));
+        if folded && tally.dots > 0 {
+            return Some(Self::New);
         }
         if folded && tally.busy > 0 {
             return Some(Self::Busy);
@@ -981,7 +969,7 @@ impl Badge {
                 let (dot, style) = Mark::Waiting.glyph(SpinnerFrame::REST);
                 Span::styled(format!("{dot}{waiting}"), style)
             }
-            Self::New(_) => dot(),
+            Self::New => dot(),
             Self::Busy => {
                 let (spinner, style) = Mark::Busy.glyph(spinner_frame);
                 Span::styled(spinner, style)
@@ -1036,7 +1024,7 @@ enum Row {
 enum Heads {
     Nothing,
     Projects {
-        folded: Option<Hidden>,
+        folded: Option<Look>,
         here: bool,
         badge: Option<Badge>,
     },
@@ -1274,14 +1262,14 @@ impl Row {
             Row::Machine {
                 heads: Heads::Projects { folded, .. },
                 ..
-            } => *folded == Some(Hidden::NeedsYou),
+            } => folded.is_some_and(Look::needs_you),
             Row::Machine {
                 heads: Heads::Nothing,
                 ..
             } => false,
-            Row::Project { under, .. } => under.hidden() == Some(Hidden::NeedsYou),
+            Row::Project { under, .. } => under.hidden().is_some_and(Look::needs_you),
             Row::Worktree { under, flow, .. } => {
-                under.hidden() == Some(Hidden::NeedsYou)
+                under.hidden().is_some_and(Look::needs_you)
                     || flow
                         .as_ref()
                         .is_some_and(|flow| flow.badge_kind.needs_you())
@@ -1304,14 +1292,14 @@ impl Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Under {
     Rows,
-    Folded(Hidden),
-    Empty(Hidden),
+    Folded(Look),
+    Empty(Look),
 }
 
 impl Under {
-    fn hidden(self) -> Option<Hidden> {
+    fn hidden(self) -> Option<Look> {
         match self {
-            Under::Folded(hidden) | Under::Empty(hidden) => Some(hidden),
+            Under::Folded(loudest) | Under::Empty(loudest) => Some(loudest),
             Under::Rows => None,
         }
     }
@@ -1319,20 +1307,11 @@ impl Under {
     fn folded(self) -> bool {
         matches!(self, Under::Folded(_))
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hidden {
-    NeedsYou,
-    Quiet,
-}
-
-impl Hidden {
-    fn of(tally: Tally) -> Hidden {
-        if tally.needs_you() {
-            Hidden::NeedsYou
-        } else {
-            Hidden::Quiet
+    fn folded_look(self) -> Option<Look> {
+        match self {
+            Under::Folded(loudest) => Some(loudest),
+            Under::Rows | Under::Empty(_) => None,
         }
     }
 }
@@ -4870,9 +4849,9 @@ impl SidebarState {
                         let under = if !shown.is_empty() {
                             Under::Rows
                         } else if worktree_folded {
-                            Under::Folded(Hidden::of(tally))
+                            Under::Folded(tally.loudest)
                         } else {
-                            Under::Empty(Hidden::of(tally))
+                            Under::Empty(tally.loudest)
                         };
                         let here = on && here_worktree.as_ref() == Some(&worktree.place);
                         project_rows.push(Row::Worktree {
@@ -4907,11 +4886,10 @@ impl SidebarState {
                     weigh(lead.map_or_else(project_spot, |(at, _)| at), named);
                 }
                 let under = if project_rows.is_empty() {
-                    let hidden = Hidden::of(tally);
                     if folded {
-                        Under::Folded(hidden)
+                        Under::Folded(tally.loudest)
                     } else {
-                        Under::Empty(hidden)
+                        Under::Empty(tally.loudest)
                     }
                 } else {
                     Under::Rows
@@ -4933,7 +4911,7 @@ impl SidebarState {
                 continue;
             }
             let heads = Heads::Projects {
-                folded: machine_folded.then_some(Hidden::of(machine_tally)),
+                folded: machine_folded.then_some(machine_tally.loudest),
                 here: machine_here,
                 badge: Badge::of(machine_tally, machine_folded),
             };
@@ -9041,7 +9019,7 @@ fn row_lines(
             let fixed = PROJECT + reserve + 1;
             let room = width.saturating_sub(fixed);
             let coloured = Style::new().fg(*colour);
-            let name_style = if folded && Look::of_folded(*badge) == Look::Seen {
+            let name_style = if under.folded_look() == Some(Look::Seen) {
                 coloured.add_modifier(Modifier::DIM)
             } else {
                 coloured.add_modifier(Modifier::BOLD)
@@ -9103,7 +9081,7 @@ fn row_lines(
             let held = beside.as_ref().map_or(0, Beside::width);
             let status = beside.as_ref().map_or("", |beside| beside.status.as_str());
             let room = line_room.saturating_sub(beside.as_ref().map_or(0, Beside::taken));
-            let look = folded.then(|| Look::of_folded(*badge));
+            let look = under.folded_look();
             let style = match look {
                 Some(look) => Style::new().fg(moonlight::TEXT).patch(look.label()),
                 None => Style::new().fg(moonlight::TEXT),
@@ -9190,6 +9168,11 @@ fn row_lines(
                     let column: usize = spans.iter().map(Span::width).sum();
                     spinner_visible = *mark == Mark::Busy && column < width;
                     let (glyph, style) = mark.glyph(spinner_frame);
+                    let style = if *mark == Mark::Idle {
+                        look.label()
+                    } else {
+                        style
+                    };
                     spans.push(Span::styled(glyph, style));
                 }
                 None => spans.push(Span::raw(" ".repeat(MARK))),
@@ -11923,6 +11906,79 @@ mod tests {
     }
 
     #[test]
+    fn each_mark_read_and_unread_has_one_look() {
+        let looks = [
+            (Mark::Waiting, Look::Waiting, Look::Waiting),
+            (Mark::Idle, Look::Seen, Look::Done),
+            (Mark::Finished, Look::Done, Look::Done),
+            (Mark::Busy, Look::Working, Look::News),
+            (Mark::Error, Look::Seen, Look::Failed),
+            (Mark::Shell, Look::Plain, Look::News),
+            (Mark::Other('C'), Look::Plain, Look::News),
+            (Mark::Unreported, Look::Plain, Look::News),
+            (Mark::Passed, Look::Done, Look::Done),
+            (Mark::Failed, Look::Failed, Look::Failed),
+            (Mark::Ran, Look::News, Look::News),
+        ];
+        for (mark, read, unread) in &looks {
+            assert_eq!(Look::of(Some(mark), false), *read, "{mark:?} read");
+            assert_eq!(Look::of(Some(mark), true), *unread, "{mark:?} unread");
+        }
+        assert_eq!(Look::of(None, false), Look::Seen);
+        assert_eq!(Look::of(None, true), Look::News);
+        let marks = looks.map(|(mark, ..)| Some(mark));
+        for mark in marks.into_iter().chain([None]) {
+            for unread in [false, true] {
+                let marked = mark.clone().map(|mark| Marked { mark, since: None });
+                let look = Look::of(mark.as_ref(), unread);
+                if dotted(unread, marked.as_ref()) {
+                    assert!(look >= Look::News, "{mark:?} dotted is {look:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_folded_project_whose_flow_needs_you_does_not_dim() {
+        let mut sidebar = fresh();
+        let views = vec![view(1, 0, "/w/a", "fish"), view(2, 1, "/w/b", "fish")];
+        let mut flowing = host(vec![own_session("s", 1, views)], Vec::new());
+        merge_waits_in(flowing.projects.as_mut(), 1, 1);
+        sidebar.hear(flowing.clone());
+        fold(&mut sidebar, "s");
+        sidebar.hear(flowing);
+        let (lines, _) = seen_at(&mut sidebar, false, 32, 10, moment(160_000));
+        let y = lines.iter().position(|line| line.contains(" s"));
+        let y = u16::try_from(y.expect("the folded project's row")).unwrap();
+        let buffer = drawn(&mut sidebar, false, 32, 10);
+        let name = painted(&buffer, 3, y);
+        assert_eq!((name.bold, name.dim), (true, false));
+        assert!(sidebar.rows.iter().any(Row::needs_you));
+    }
+
+    #[test]
+    fn a_folded_shell_agent_draws_plain() {
+        let views = vec![view(1, 0, "/w/lune/main", "claude")];
+        let shell = agent("s", 1, Status::Shell, Some("back"));
+        let mut sidebar = fresh();
+        sidebar.hear(host(
+            vec![session("s", 10, views.clone())],
+            vec![shell.clone()],
+        ));
+        sidebar.edit(|state| {
+            let _ = state
+                .folds
+                .set(Fold::Worktree(&Machine::Local, tab_of(10, 0)), true);
+        });
+        sidebar.hear(host(vec![session("s", 10, views)], vec![shell]));
+        let (lines, _) = seen_at(&mut sidebar, false, 32, 10, moment(160_000));
+        let y = lines.iter().position(|line| line.contains("Tab #1"));
+        let y = u16::try_from(y.expect("the folded worktree's row")).unwrap();
+        let buffer = drawn(&mut sidebar, false, 32, 10);
+        assert_eq!(painted(&buffer, 5, y), Painted::plain(moonlight::TEXT));
+    }
+
+    #[test]
     fn a_view_holds_the_agent_started_at_a_prompt() {
         let mut prompt = agent("s", 1, Status::Idle, Some("prompt"));
         prompt.started_at = Some(Timestamp {
@@ -12249,8 +12305,11 @@ mod tests {
         assert_eq!(lit_place(&sidebar), Some(s(1)));
         sidebar.key(&u, moment(162_000));
         assert_eq!(label(&mut sidebar, 6, moment(162_000)), green);
+        let check = painted(&drawn_at(&mut sidebar, false, 32, 8, moment(162_000)), 3, 6);
+        assert_eq!(check, green, "the check says done with its label");
         sidebar.key(&u, moment(162_000));
         assert!(dimmed(&mut sidebar, 7, 6, moment(162_000)));
+        assert!(dimmed(&mut sidebar, 3, 6, moment(162_000)));
 
         sit(&mut sidebar, &s(2));
         lines(&mut sidebar, moment(163_000));
@@ -19740,30 +19799,27 @@ mod tests {
         let busy_and_dot = Tally {
             waiting: 0,
             dots: 1,
-            loudest_dotted: Some(Look::Done),
+            loudest: Look::Done,
             busy: 1,
             shell: 0,
-            flows_waiting: 0,
         };
         assert_eq!(Badge::of(busy_and_dot, false), None);
-        assert_eq!(Badge::of(busy_and_dot, true), Some(Badge::New(Look::Done)));
+        assert_eq!(Badge::of(busy_and_dot, true), Some(Badge::New));
         let busy_only = Tally {
             waiting: 0,
             dots: 0,
-            loudest_dotted: None,
+            loudest: Look::Working,
             busy: 1,
             shell: 0,
-            flows_waiting: 0,
         };
         assert_eq!(Badge::of(busy_only, false), None);
         assert_eq!(Badge::of(busy_only, true), Some(Badge::Busy));
         let waiting_all = Tally {
             waiting: 2,
             dots: 1,
-            loudest_dotted: Some(Look::Waiting),
+            loudest: Look::Waiting,
             busy: 1,
             shell: 0,
-            flows_waiting: 0,
         };
         assert_eq!(
             Badge::of(waiting_all, false),
