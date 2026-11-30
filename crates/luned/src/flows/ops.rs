@@ -307,10 +307,12 @@ fn fetched_checks(failing: &Failing, pr_url: &str) -> FetchedChecks {
         .filter(|check| !matches!(check.log, Log::NeverStarted(_)))
         .map(|check| check.name.as_str())
         .collect();
-    let mut detail = never_started.join("; ");
-    if !ran.is_empty() {
-        detail.push_str(&format!("; also failed: {}", ran.join(", ")));
-    }
+    let detail = never_started.join("; ");
+    let detail = if ran.is_empty() {
+        detail
+    } else {
+        format!("{detail}; also failed: {}", ran.join(", "))
+    };
     FetchedChecks::NeverStarted { detail }
 }
 
