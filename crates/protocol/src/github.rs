@@ -8,9 +8,9 @@ pub const PULL_REQUESTS_MAX: usize = 2048;
 
 const HOST_BYTES_MAX: usize = 253;
 
-const OWNER_BYTES_MAX: usize = 39;
+pub const OWNER_BYTES_MAX: usize = 39;
 
-const REPOSITORY_BYTES_MAX: usize = 100;
+pub const REPOSITORY_BYTES_MAX: usize = 100;
 
 const PULL: &str = "/pull/";
 
@@ -27,6 +27,8 @@ pub const ISSUE_PAGE_BYTES_MAX: usize =
     REPOSITORY_PAGE_BYTES_MAX + ISSUES.len() + NUMBER_DIGITS_MAX;
 
 pub const ISSUES_MAX: usize = PULL_REQUESTS_MAX;
+
+pub const ISSUE_OTHERS_MAX: u32 = 256;
 
 const _: () = assert!(PULL_REQUESTS_MAX > 0);
 
@@ -78,9 +80,39 @@ pub struct PullPage {
 
 const HTTPS: &str = "https://";
 
-fn numbered_page(url: &str, kind: &str, most: usize, of: &str) -> Result<NonZeroU32, String> {
-    if url.len() > most {
-        return Err(format!("{of}'s page is longer than {most} bytes"));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageKind {
+    Pull,
+    Issue,
+}
+
+impl PageKind {
+    const fn segment(self) -> &'static str {
+        match self {
+            PageKind::Pull => "pull",
+            PageKind::Issue => "issues",
+        }
+    }
+
+    const fn bytes_max(self) -> usize {
+        match self {
+            PageKind::Pull => PULL_PAGE_BYTES_MAX,
+            PageKind::Issue => ISSUE_PAGE_BYTES_MAX,
+        }
+    }
+
+    const fn named(self) -> &'static str {
+        match self {
+            PageKind::Pull => "a pull request",
+            PageKind::Issue => "an issue",
+        }
+    }
+}
+
+fn numbered_page(url: &str, kind: PageKind) -> Result<NonZeroU32, String> {
+    let (segment, bytes_max, of) = (kind.segment(), kind.bytes_max(), kind.named());
+    if url.len() > bytes_max {
+        return Err(format!("{of}'s page is longer than {bytes_max} bytes"));
     }
     let path = url
         .strip_prefix(HTTPS)
@@ -90,7 +122,7 @@ fn numbered_page(url: &str, kind: &str, most: usize, of: &str) -> Result<NonZero
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let number = match parts.as_slice() {
         [host, owner, name, page, number]
-            if *page == kind && [host, owner, name].into_iter().all(named) && digits(number) =>
+            if *page == segment && [host, owner, name].into_iter().all(named) && digits(number) =>
         {
             number.parse().ok()
         }
@@ -101,7 +133,7 @@ fn numbered_page(url: &str, kind: &str, most: usize, of: &str) -> Result<NonZero
 
 impl PullPage {
     pub fn parse(url: &str) -> Result<PullPage, String> {
-        let number = numbered_page(url, "pull", PULL_PAGE_BYTES_MAX, "a pull request")?;
+        let number = numbered_page(url, PageKind::Pull)?;
         Ok(PullPage {
             url: url.to_owned(),
             number,
@@ -353,7 +385,7 @@ pub struct IssuePage {
 
 impl IssuePage {
     pub fn parse(url: &str) -> Result<IssuePage, String> {
-        let number = numbered_page(url, "issues", ISSUE_PAGE_BYTES_MAX, "an issue")?;
+        let number = numbered_page(url, PageKind::Issue)?;
         Ok(IssuePage {
             url: url.to_owned(),
             number,
@@ -414,6 +446,7 @@ impl Issue {
 
     #[must_use]
     pub fn to_api(&self, dir: &str) -> v1::Issue {
+        assert!(self.others <= ISSUE_OTHERS_MAX);
         v1::Issue {
             dir: dir.to_owned(),
             url: self.page.url().to_owned(),
@@ -427,7 +460,7 @@ impl Issue {
         Some(Issue {
             page: IssuePage::parse(&issue.url).ok()?,
             state: IssueState::of_api(issue.state)?,
-            others: issue.others,
+            others: Some(issue.others).filter(|others| *others <= ISSUE_OTHERS_MAX)?,
         })
     }
 }
@@ -538,9 +571,9 @@ impl<'a, T: ByDir> Parsed<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Checks, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssuePage, IssueState, Mergeability,
-        PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues, ParsedPullRequests, PullPage,
-        PullRequest, State, Verdict, v1,
+        Checks, ISSUE_OTHERS_MAX, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssuePage, IssueState,
+        Mergeability, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues, ParsedPullRequests,
+        PullPage, PullRequest, State, Verdict, v1,
     };
 
     #[test]
@@ -928,6 +961,20 @@ mod tests {
             None,
             "an issue in a state not known"
         );
+        let most = v1::Issue {
+            state: v1::IssueState::Open.into(),
+            others: ISSUE_OTHERS_MAX,
+            ..unknown
+        };
+        assert_eq!(
+            Issue::of_api(&most).map(|it| it.others),
+            Some(ISSUE_OTHERS_MAX)
+        );
+        let past = v1::Issue {
+            others: ISSUE_OTHERS_MAX + 1,
+            ..most
+        };
+        assert_eq!(Issue::of_api(&past), None, "more others than a PR closes");
     }
 
     #[test]

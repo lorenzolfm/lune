@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
-use lune_protocol::github::IssuePage;
+use lune_protocol::github::{IssuePage, OWNER_BYTES_MAX, REPOSITORY_BYTES_MAX};
 use lune_protocol::said::Said;
 use tokio::time::timeout;
 use tonic::{Code, Status};
@@ -82,8 +82,12 @@ impl Link {
     #[must_use]
     pub(crate) fn from_parts(owner: String, name: String, kind: Kind, number: NonZeroU32) -> Link {
         assert!(
-            named(&owner) && named(&name),
-            "Link::from_parts requires validated GitHub owner/name"
+            owner_named(&owner),
+            "Link::from_parts requires a validated GitHub owner"
+        );
+        assert!(
+            repository_named(&name),
+            "Link::from_parts requires a validated GitHub repository name"
         );
         Link {
             owner,
@@ -102,7 +106,7 @@ impl Link {
         let (page, number) = (parts.next()?, parts.next()?);
         let kind = Kind::ALL.into_iter().find(|kind| kind.path() == page)?;
         let digits = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
-        if !named(owner) || !named(name) || !digits {
+        if !owner_named(owner) || !repository_named(name) || !digits {
             return None;
         }
         let number = number.parse().ok()?;
@@ -459,6 +463,14 @@ impl fmt::Display for Of {
 pub(crate) fn named(part: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     !part.is_empty() && part.chars().all(allowed) && part.chars().any(|c| c != '.')
+}
+
+pub(crate) fn owner_named(owner: &str) -> bool {
+    owner.len() <= OWNER_BYTES_MAX && named(owner)
+}
+
+pub(crate) fn repository_named(name: &str) -> bool {
+    name.len() <= REPOSITORY_BYTES_MAX && named(name)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2169,6 +2181,19 @@ mod tests {
             Link::parse("https://github.com/cashubtc/cdk/issues/0"),
             None
         );
+    }
+
+    #[test]
+    fn a_link_names_only_what_github_could_and_its_issue_s_link_is_an_issue_s_page() {
+        let owner = "o".repeat(OWNER_BYTES_MAX);
+        let name = "r".repeat(REPOSITORY_BYTES_MAX);
+        let longest = format!("https://github.com/{owner}/{name}/issues/{}", u32::MAX);
+        let link = Link::parse(&longest).expect("the longest names GitHub allows");
+        assert!(IssuePage::parse(&link.url()).is_ok());
+        let longer_owner = format!("https://github.com/{owner}o/{name}/issues/1");
+        assert_eq!(Link::parse(&longer_owner), None, "an owner past its bound");
+        let longer_name = format!("https://github.com/{owner}/{name}r/issues/1");
+        assert_eq!(Link::parse(&longer_name), None, "a name past its bound");
     }
 
     #[test]

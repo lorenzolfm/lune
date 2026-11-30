@@ -189,7 +189,9 @@ impl DraftIssue {
 
 impl OnGitHub {
     pub fn parse(spelled: &str) -> Result<OnGitHub, String> {
-        let named = |(owner, name): &(&str, &str)| links::named(owner) && links::named(name);
+        let named = |(owner, name): &(&str, &str)| {
+            links::owner_named(owner) && links::repository_named(name)
+        };
         let (owner, name) = spelled
             .split_once('/')
             .filter(named)

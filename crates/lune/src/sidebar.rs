@@ -9616,8 +9616,10 @@ impl<'a> Beside<'a> {
         widest_first: &[Keeps],
     ) -> Beside<'a> {
         let kept = name.width().min(NAME_KEPT);
+        let (&narrowest, _) = widest_first
+            .split_last()
+            .expect("a row has a narrowest layout to fall back on");
         let fits = |keeps: &&Keeps| Beside::of(checkout, **keeps).taken() + kept <= room;
-        let narrowest = widest_first.last().copied().unwrap_or(Keeps::Nothing);
         let keeps = widest_first.iter().find(fits).copied();
         Beside::of(checkout, keeps.unwrap_or(narrowest))
     }
