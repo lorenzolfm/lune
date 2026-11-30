@@ -72,7 +72,9 @@ pub use client::{
     info_of_any_build, kept, listening, reach, stream, through, unanswered,
 };
 pub use codex::folder as codex_folder;
-pub use daemon::{ALONE, ANSWERING_MAX, Claim, LISTENING, SWEEP, WATCH, parked_watch, serve};
+pub use daemon::{
+    ALONE, ANSWERING_MAX, Claim, DRAIN, LISTENING, SWEEP, WATCH, parked_watch, serve,
+};
 pub use directory::Directory;
 pub use folder::Refusal;
 pub use git::{REPOSITORY_VARS as GIT_REPOSITORY_VARS, local as local_git};

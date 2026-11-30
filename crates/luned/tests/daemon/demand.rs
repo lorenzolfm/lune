@@ -22,7 +22,7 @@ use luned::api::{
     RebaseRequest, RebaseResponse, TranscriptEndsRequest, TranscriptEndsResponse, Version,
     WaitingRequest, WaitingResponse, WatchChangesRequest, WatchLocalChangesRequest, WatchRequest,
 };
-use luned::{ALONE, Claim, SWEEP, folder, release};
+use luned::{ALONE, Claim, DRAIN, SWEEP, folder, release};
 use prost::Message as _;
 use rustix::process::{Pid, Signal};
 use tokio_stream::wrappers::UnixListenerStream;
@@ -309,6 +309,49 @@ fn a_lune_whose_daemon_finds_the_folder_held_waits_for_it() {
         pid: pid(&answer),
     };
     assert_eq!(fs::read_to_string(&spawned).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn a_lune_reaches_a_fresh_daemon_while_the_old_one_drains_a_stream() {
+    let host = Host::new();
+    let mut old = start(host.vars()).unwrap();
+    let folder = folder_in(host.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut showing = runtime.block_on(luned::connect(&folder, PATIENT)).unwrap();
+    let mut asking = showing.clone();
+    let mut unanswered =
+        Box::pin(async move { showing.show(pending::<api::ShowRequest>()).await.err() });
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            refused = &mut unanswered => panic!("a show that says no hello is answered: {refused:?}"),
+            told = asking.info(()) => drop(told.unwrap()),
+        }
+    });
+
+    fs::remove_file(host.runtime.path().join(SOCKET)).unwrap();
+    old.says("the old daemon ends once its socket is gone", |line| {
+        line.contains(": luned ends")
+    });
+    let fresh = pid(&watch(&host, Path::new(LUNE.as_str())));
+    let _fresh = Detached {
+        host: &host,
+        pid: fresh,
+    };
+
+    assert_ne!(fresh, old.pid());
+    let left = format!(
+        "clients still connected after {}s are left",
+        DRAIN.as_secs()
+    );
+    old.says("the old daemon drained the open show", |line| {
+        line.contains(&left)
+    });
+    let ended = old.ended("the old daemon ends after it drains");
+    assert!(ended.success(), "{ended}");
 }
 
 fn stopped_as_it_starts(elsewhere: &tempfile::TempDir) -> PathBuf {

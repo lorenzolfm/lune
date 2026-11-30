@@ -140,7 +140,7 @@ const _: () = assert!(
     "luned is alone over more than one look"
 );
 
-const DRAIN: Duration = client::ANSWER.waits();
+pub const DRAIN: Duration = Duration::from_secs(2);
 
 pub struct Claim {
     folder: PathBuf,
@@ -558,6 +558,7 @@ async fn stand(
             }
         }
         let (clients, daemons) = (watchers.clients.looked(), watchers.daemons.looked());
+        let streams = watchers.streams.looked();
         let (window, far_window) = (watchers.windows.looked(), watchers.far_windows.looked());
         let terminals = owns.load(Ordering::Relaxed);
         let standing = Standing::of(terminals || clients || window, window);
@@ -568,9 +569,12 @@ async fn stand(
         watchers
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
-        if alone.saw(standing == Standing::Idle && !daemons, Instant::now()) >= ALONE {
+        let idle = standing == Standing::Idle && !daemons && !streams;
+        if alone.saw(idle, Instant::now()) >= ALONE {
             let secs = ALONE.as_secs();
-            let none = format!("lune-mux has had no terminal for {secs}s, nor luned a watcher");
+            let none = format!(
+                "lune-mux has had no terminal for {secs}s, nor luned a watcher or an open stream"
+            );
             log::say(&format!("{none}, and so luned ends"));
             let _ = end.send(());
             return;
@@ -586,6 +590,7 @@ struct Watchers {
     windows: Watching,
     far_windows: Watching,
     shown: tokio::sync::watch::Sender<bool>,
+    streams: Watching,
 }
 
 impl Watchers {
@@ -667,21 +672,56 @@ impl Watching {
         let asked = self.asked.swap(false, Ordering::Relaxed);
         asked || self.waiting.load(Ordering::Relaxed) > 0
     }
+
+    fn began(&self) {
+        self.asked.store(true, Ordering::Relaxed);
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn ended(&self) {
+        let before = self.waiting.fetch_sub(1, Ordering::Relaxed);
+        assert!(before > 0, "a wait ends only once it began");
+    }
 }
 
 struct Waits<'a>(&'a Watching);
 
 impl<'a> Waits<'a> {
     fn on(watching: &'a Watching) -> Self {
-        watching.asked.store(true, Ordering::Relaxed);
-        watching.waiting.fetch_add(1, Ordering::Relaxed);
+        watching.began();
         Waits(watching)
     }
 }
 
 impl Drop for Waits<'_> {
     fn drop(&mut self) {
-        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.0.ended();
+    }
+}
+
+struct Open<S> {
+    stream: S,
+    watchers: Arc<Watchers>,
+}
+
+impl<S> Open<S> {
+    fn on(watchers: Arc<Watchers>, stream: S) -> Self {
+        watchers.streams.began();
+        Open { stream, watchers }
+    }
+}
+
+impl<S> Drop for Open<S> {
+    fn drop(&mut self) {
+        self.watchers.streams.ended();
+    }
+}
+
+impl<S: Stream + Unpin> Stream for Open<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        Pin::new(&mut self.stream).poll_next(context)
     }
 }
 
@@ -1020,7 +1060,7 @@ impl Daemon for Host {
         let (on, asked) = Asked::of(request.into_inner()).map_err(Status::invalid_argument)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let steps = daemon.ask(asked.asked(None)).await?.into_inner();
-            return Ok(Response::new(Box::pin(steps)));
+            return Ok(Response::new(self.open(steps)));
         }
         let mode = asked.mode();
         if let Some(session) = asked.resumed() {
@@ -1030,7 +1070,7 @@ impl Daemon for Host {
         }
         let sessions = Arc::clone(&self.ask_sessions);
         let steps = talked(sessions, mode, move |wanted, hear| asked.talk(wanted, hear));
-        Ok(Response::new(Box::pin(steps)))
+        Ok(Response::new(self.open(steps)))
     }
 
     type AskReviewStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
@@ -1043,7 +1083,7 @@ impl Daemon for Host {
             ReviewAsk::of_api(request.into_inner()).map_err(Status::invalid_argument)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let steps = daemon.ask_review(asked.to_api(None)).await?.into_inner();
-            return Ok(Response::new(Box::pin(steps)));
+            return Ok(Response::new(self.open(steps)));
         }
         if let Some(session) = asked.resumed() {
             self.ask_sessions
@@ -1055,7 +1095,7 @@ impl Daemon for Host {
         let steps = talked(sessions, AskMode::Review, move |wanted, hear| {
             asked.talk(wanted, hear)
         });
-        Ok(Response::new(Box::pin(steps)))
+        Ok(Response::new(self.open(steps)))
     }
 
     type PasteStream = Pin<Box<dyn Stream<Item = Result<PasteResponse, Status>> + Send>>;
@@ -1285,7 +1325,7 @@ impl Daemon for Host {
                 stream: answer.into_inner(),
                 _permit: permit,
             };
-            return Ok(Response::new(Box::pin(held)));
+            return Ok(Response::new(self.open(held)));
         }
         let asked_number = crate::AskNumber::of(asked);
         let worktree = layouts::id("worktree", worktree).map(WorktreeId::new);
@@ -1340,7 +1380,7 @@ impl Daemon for Host {
             let left = move || layouts.send(layouts::Command::Left(client));
             let _ = task::spawn_blocking(left).await;
         });
-        Ok(Response::new(Box::pin(ReceiverStream::new(answers))))
+        Ok(Response::new(self.open(ReceiverStream::new(answers))))
     }
 
     type FramesStream = Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>>;
@@ -2099,6 +2139,13 @@ fn unanswered(unanswered: &Unanswered) -> Status {
 }
 
 impl Host {
+    fn open<S>(&self, stream: S) -> Pin<Box<dyn Stream<Item = S::Item> + Send>>
+    where
+        S: Stream + Unpin + Send + 'static,
+    {
+        Box::pin(Open::on(Arc::clone(&self.watchers), stream))
+    }
+
     async fn frames_served(
         &self,
         request: Request<Streaming<FramesRequest>>,
@@ -2154,7 +2201,7 @@ impl Host {
             });
             let answer = daemon.frames(tokio_stream::once(first).chain(rest)).await?;
             let stream = ended_by(answer.into_inner(), refused);
-            return Ok(Response::new(Box::pin(Held {
+            return Ok(Response::new(self.open(Held {
                 stream,
                 _permit: permit,
             })));
@@ -2163,7 +2210,7 @@ impl Host {
             event: Some(from_viewer::Event::Hello(greeting)),
         };
         let answer = viewer::relayed(tokio_stream::once(first).chain(said)).await?;
-        Ok(Response::new(ended_by(answer, refused)))
+        Ok(Response::new(self.open(ended_by(answer, refused))))
     }
 
     async fn runs_in(&self, terminal: &api::TerminalKey) -> Runs {
@@ -2373,7 +2420,7 @@ mod tests {
     use tonic::{Code, Request};
 
     use super::{
-        Alone, ClientWaiter, Host, UNTALKED, Waiter, Watchers, sync_bridged_rebase, talked,
+        Alone, ClientWaiter, Host, Open, UNTALKED, Waiter, Watchers, sync_bridged_rebase, talked,
     };
     use crate::api::daemon_server::Daemon as _;
     use crate::api::watch_local_response::Answer as LocalAnswer;
@@ -2474,6 +2521,28 @@ mod tests {
             (Standing::Kept, false),
             "a client that stays keeps luned as any client does"
         );
+    }
+
+    #[test]
+    fn an_open_stream_keeps_luned_from_being_alone_until_it_closes() {
+        let watchers = Arc::new(Watchers::default());
+        assert!(!watchers.streams.looked());
+
+        let open = Open::on(Arc::clone(&watchers), tokio_stream::pending::<()>());
+        assert!(watchers.streams.looked());
+        assert!(watchers.streams.looked(), "a stream still open keeps it");
+        drop(open);
+        assert!(!watchers.streams.looked());
+
+        drop(Open::on(
+            Arc::clone(&watchers),
+            tokio_stream::pending::<()>(),
+        ));
+        assert!(
+            watchers.streams.looked(),
+            "a stream that closed between looks is seen by the next"
+        );
+        assert!(!watchers.streams.looked());
     }
 
     #[test]
