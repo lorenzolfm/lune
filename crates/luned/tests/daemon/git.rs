@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
+use lune_protocol::github::{Issue, IssueState};
 use lune_protocol::watch::HostVersion;
 use lune_waits::{Began, Gap, Lasted, eventually};
 use luned::api::change_projects_request::{Change, ForgetProject};
@@ -1129,6 +1130,82 @@ fn gh_is_asked_once_for_the_pull_request_of_each_branch() {
     never_says_from(&mut daemon, "gh says something", &[Tool::Gh]);
     assert!(!found().contains_key(&beside));
     assert_eq!(host.gh.asked(), ["main", "main", "fold", "bare"]);
+}
+
+#[test]
+fn a_branch_shows_the_issue_it_was_made_for_or_the_one_its_pull_request_closes() {
+    let host = Host::new();
+    let dirs = scratch();
+    let (tree, twin, other) = (
+        dirs.path().join("tree"),
+        dirs.path().join("twin"),
+        dirs.path().join("other"),
+    );
+    fs::create_dir(&tree).unwrap();
+    assert!(git(&tree, &["init", "-q", "-b", "main"]));
+    commit(&tree, "README", "start\n");
+    for (dir, branch) in [(&twin, "fold"), (&other, "bare")] {
+        let dir = dir.display().to_string();
+        assert!(git(&tree, &["worktree", "add", "-q", "-b", branch, &dir]));
+    }
+    assert!(git(&tree, &["switch", "-q", "-c", "issue-299"]));
+    let issue = |number| format!("https://github.com/owner/repo/issues/{number}");
+    let pull = |number| format!("https://github.com/owner/repo/pull/{number}");
+    let key = "branch.issue-299.lune-issue";
+    assert!(git(&tree, &["config", key, &issue(299)]));
+    let closes = |numbers: &[u32]| {
+        let closes = numbers
+            .iter()
+            .map(|number| json!({ "url": issue(*number) }));
+        closes.collect::<Vec<_>>()
+    };
+    host.gh.open(
+        "issue-299",
+        &json!({
+            "number": 328, "state": "OPEN", "isDraft": false, "url": pull(328),
+            "closingIssuesReferences": closes(&[300, 299]),
+        }),
+    );
+    host.gh.open(
+        "fold",
+        &json!({
+            "number": 8, "state": "MERGED", "isDraft": false, "url": pull(8),
+            "closingIssuesReferences": closes(&[301]),
+        }),
+    );
+    host.gh.issue_stands(&issue(299), "OPEN");
+    host.gh.issue_stands(&issue(301), "CLOSED");
+    let spelled = |dir: &Path| dir.display().to_string();
+    let (top, src, beside) = (spelled(&tree), spelled(&twin), spelled(&other));
+    let _daemon = start(host.vars()).unwrap();
+    for dir in [&top, &src, &beside] {
+        watched(&host, dir);
+    }
+    let found = || -> BTreeMap<String, (u32, IssueState, u32)> {
+        let issues = host.host().issues.into_iter();
+        issues
+            .map(|it| {
+                let read = Issue::of_api(&it).expect("luned tells an issue as it reads");
+                (it.dir, (read.number().get(), read.state, read.others.get()))
+            })
+            .collect()
+    };
+    let all = eventually("the issues of both branches show", || {
+        let found = found();
+        (found.len() == 2).then_some(found)
+    });
+    let wanted = [
+        (top, (299, IssueState::Open, 1)),
+        (src, (301, IssueState::Closed, 0)),
+    ];
+    assert_eq!(all, BTreeMap::from(wanted));
+    assert!(
+        !all.contains_key(&beside),
+        "a branch of no issue shows none"
+    );
+    let mut asked = host.gh.issue_states_asked();
+    asked.sort();
+    assert_eq!(asked, [issue(299), issue(301)]);
 }
 
 #[test]

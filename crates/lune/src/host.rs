@@ -3282,7 +3282,7 @@ impl App {
             Asked::Take => self.give(SplitSide::Sidebar, None, wall),
             Asked::Leave => self.leave(wall),
             Asked::Copy(link) => {
-                let _ = self.events.send(Event::Copy(Clip::Pull(link)));
+                let _ = self.events.send(Event::Copy(Clip::Link(link)));
             }
             Asked::CopyText(excerpt) => {
                 let _ = self.events.send(Event::Copy(Clip::Excerpt(excerpt)));

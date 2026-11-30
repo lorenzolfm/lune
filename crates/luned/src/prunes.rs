@@ -1187,6 +1187,7 @@ mod tests {
             agents: Vec::new(),
             unread: 0,
             pull_requests: Vec::new(),
+            issues: Vec::new(),
             unread_files: Vec::new(),
             sayings: Vec::new(),
             projects: crate::api::projects::Held::Kept(crate::api::projects::Kept::default()),
@@ -1354,6 +1355,7 @@ mod tests {
             }),
             mergeable: lune_domain::flows::Mergeable::Unknown,
             merge_state: lune_domain::flows::MergeStateStatus::Unknown,
+            closes: crate::github::Closes::default(),
         }
     }
 

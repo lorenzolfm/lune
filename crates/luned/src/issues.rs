@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -120,10 +121,7 @@ fn system(harness: Harness) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OnGitHub {
-    owner: String,
-    name: String,
-}
+pub struct OnGitHub(NameWithOwner);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remote {
@@ -189,30 +187,15 @@ impl DraftIssue {
 
 impl OnGitHub {
     pub fn parse(spelled: &str) -> Result<OnGitHub, String> {
-        let named = |(owner, name): &(&str, &str)| links::named(owner) && links::named(name);
-        let (owner, name) = spelled
-            .split_once('/')
-            .filter(named)
-            .ok_or_else(|| format!("{spelled:?} is no repository's owner/name"))?;
-        Ok(OnGitHub {
-            owner: owner.to_owned(),
-            name: name.to_owned(),
-        })
-    }
-
-    #[must_use]
-    pub fn is(&self, other: &OnGitHub) -> bool {
-        self.owner.eq_ignore_ascii_case(&other.owner) && self.name.eq_ignore_ascii_case(&other.name)
+        let unnamed = || format!("{spelled:?} is no repository's owner/name");
+        let (owner, name) = spelled.split_once('/').ok_or_else(unnamed)?;
+        let repository = NameWithOwner::parse(owner, name).map_err(|_| unnamed())?;
+        Ok(OnGitHub(repository))
     }
 
     #[must_use]
     pub fn issue(&self, number: std::num::NonZeroU32) -> Link {
-        Link::from_parts(
-            self.owner.clone(),
-            self.name.clone(),
-            links::Kind::Issue,
-            number,
-        )
+        Link::new(self.0.clone(), links::Kind::Issue, number)
     }
 
     fn repo(&self) -> String {
@@ -222,7 +205,7 @@ impl OnGitHub {
 
 impl fmt::Display for OnGitHub {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.owner, self.name)
+        write!(f, "{}", self.0)
     }
 }
 
@@ -283,14 +266,10 @@ fn on_github(listed: &str, mut ssh_host: impl FnMut(&str) -> Option<String>) -> 
     urls.sort_by_key(|(name, _)| rank(name));
     let mut remotes: Vec<Remote> = Vec::new();
     for (name, url) in urls {
-        let Some((owner, repository)) = links::github_repository_of(url, &mut ssh_host) else {
+        let Some(on) = links::github_repository_of(url, &mut ssh_host).map(OnGitHub) else {
             continue;
         };
-        let on = OnGitHub {
-            owner: owner.to_owned(),
-            name: repository.to_owned(),
-        };
-        if remotes.iter().all(|remote| !remote.on.is(&on))
+        if remotes.iter().all(|remote| remote.on != on)
             && let Some(name) = Said::new(name.to_owned())
         {
             remotes.push(Remote { name, on });
@@ -1292,8 +1271,8 @@ mod tests {
             };
             assert!(Remote::of(answer).is_err(), "{spelled}");
         }
-        assert!(on("CashuBTC/CDK").is(&on("cashubtc/cdk")));
-        assert!(!on("lorenzolfm/cdk").is(&on("cashubtc/cdk")));
+        assert_eq!(on("CashuBTC/CDK"), on("cashubtc/cdk"));
+        assert_ne!(on("lorenzolfm/cdk"), on("cashubtc/cdk"));
     }
 
     #[test]

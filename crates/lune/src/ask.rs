@@ -1289,6 +1289,7 @@ mod tests {
                 branch: branch.clone(),
                 repository: None,
                 pull_request: None,
+                issue: None,
             }),
         };
         let worktree = menu::WorktreeRow {
@@ -1298,6 +1299,7 @@ mod tests {
             branch,
             repository: None,
             pull_request: None,
+            issue: None,
             arranged: None,
             flow: None,
         };
@@ -1604,17 +1606,19 @@ mod tests {
                 branch: branch.clone(),
                 repository: None,
                 pull_request: None,
+                issue: None,
                 arranged: None,
                 flow: None,
             },
             menu::ViewRow {
                 kind: menu::ViewKind::Browser(lune_domain::projects::ViewId::of(30).unwrap()),
-                cwd: menu::Cwd::At(menu::Folder {
+                cwd: menu::Cwd::At(Box::new(menu::Folder {
                     dir,
                     branch,
                     repository: None,
                     pull_request: None,
-                }),
+                    issue: None,
+                })),
             },
             menu::Origin::Sidebar,
         );

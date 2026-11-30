@@ -229,6 +229,12 @@ if [ "$1 $2" = "issue create" ]; then
     echo "https://github.com/o/n/issues/360"
     exit 0
 fi
+if [ "$1 $2 $4 $5" = "issue view --json url,state" ]; then
+    echo "$3" >> "$pulls/issue-states"
+    [ -f "$pulls/state-${3##*/}" ] && exec cat "$pulls/state-${3##*/}"
+    echo "GraphQL: Could not resolve to an issue or pull request with the number of ${3##*/}." >&2
+    exit 1
+fi
 if [ "$1 $2" = "issue view" ]; then
     echo "$*" >> "$pulls/issues"
     [ -f "$pulls/issue-$3" ] && exec cat "$pulls/issue-$3"
@@ -279,7 +285,7 @@ if [ "$1 $2 $3" = "pr list --base" ]; then
     echo '[]'
     exit 0
 fi
-if [ "$*" != "pr view --json state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision" ]; then
+if [ "$*" != "pr view --json state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,closingIssuesReferences" ]; then
     echo "this gh only views a pull request, and was asked: $*" >&2
     exit 2
 fi
@@ -475,6 +481,23 @@ exec cat "$said"
         let writing = path.with_extension("writing");
         fs::write(&writing, with_head(branch, said).to_string()).unwrap();
         fs::rename(writing, path).unwrap();
+    }
+
+    pub fn issue_stands(&self, url: &str, state: &str) {
+        let number = url.rsplit('/').next().unwrap();
+        let path = self.pulls.join(format!("state-{number}"));
+        let writing = path.with_extension("writing");
+        let said = serde_json::json!({ "url": url, "state": state });
+        fs::write(&writing, said.to_string()).unwrap();
+        fs::rename(writing, path).unwrap();
+    }
+
+    pub fn issue_states_asked(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("issue-states")) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
     }
 
     pub fn based_on(&self, branch: &str, number: u32) {

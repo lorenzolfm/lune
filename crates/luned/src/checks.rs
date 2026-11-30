@@ -241,10 +241,8 @@ pub(crate) fn kept_failing(page: &PullPage) -> Result<Failing, String> {
         (Some(Owner { login }), Some(Named { name })) => Some(format!("{host}/{login}/{name}")),
         _ => None,
     };
-    let repositories: Vec<&str> = [page.repository()]
-        .into_iter()
-        .chain(head.as_deref())
-        .collect();
+    let own = format!("{host}/{}", page.repository());
+    let repositories: Vec<&str> = [own.as_str()].into_iter().chain(head.as_deref()).collect();
     let runtime = folder::find().map_err(|unfound| format!("{unfound}, to keep it in"))?;
     Ok(keep(
         &runtime,

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::fmt;
 use std::num::NonZeroU32;
 
 use crate::v1;
@@ -12,17 +13,23 @@ const OWNER_BYTES_MAX: usize = 39;
 
 const REPOSITORY_BYTES_MAX: usize = 100;
 
+const GITHUB: &str = "github.com";
+
 const PULL: &str = "/pull/";
 
-pub const PULL_PAGE_BYTES_MAX: usize = HTTPS.len()
-    + HOST_BYTES_MAX
-    + 1
-    + OWNER_BYTES_MAX
-    + 1
-    + REPOSITORY_BYTES_MAX
-    + PULL.len()
-    + u32::MAX.ilog10() as usize
-    + 1;
+const ISSUES: &str = "/issues/";
+
+const REPOSITORY_PAGE_BYTES_MAX: usize =
+    HTTPS.len() + HOST_BYTES_MAX + 1 + OWNER_BYTES_MAX + 1 + REPOSITORY_BYTES_MAX;
+
+const NUMBER_DIGITS_MAX: usize = u32::MAX.ilog10() as usize + 1;
+
+pub const PULL_PAGE_BYTES_MAX: usize = REPOSITORY_PAGE_BYTES_MAX + PULL.len() + NUMBER_DIGITS_MAX;
+
+pub const ISSUE_PAGE_BYTES_MAX: usize =
+    REPOSITORY_PAGE_BYTES_MAX + ISSUES.len() + NUMBER_DIGITS_MAX;
+
+pub const ISSUES_MAX: usize = PULL_REQUESTS_MAX;
 
 const _: () = assert!(PULL_REQUESTS_MAX > 0);
 
@@ -69,35 +76,143 @@ pub struct PullRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullPage {
     url: String,
+    host: String,
+    repository: NameWithOwner,
     number: NonZeroU32,
 }
 
 const HTTPS: &str = "https://";
 
+#[derive(Clone, Debug)]
+pub struct NameWithOwner {
+    owner: String,
+    name: String,
+}
+
+impl NameWithOwner {
+    pub fn parse(owner: &str, name: &str) -> Result<NameWithOwner, String> {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        let spelled = |part: &str| {
+            !part.is_empty() && part.chars().all(allowed) && part.chars().any(|c| c != '.')
+        };
+        let owner_fits = owner.len() <= OWNER_BYTES_MAX && spelled(owner);
+        let name_fits = name.len() <= REPOSITORY_BYTES_MAX && spelled(name);
+        if !(owner_fits && name_fits) {
+            return Err(format!("{owner}/{name} names no repository"));
+        }
+        Ok(NameWithOwner {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl PartialEq for NameWithOwner {
+    fn eq(&self, other: &NameWithOwner) -> bool {
+        self.owner.eq_ignore_ascii_case(&other.owner) && self.name.eq_ignore_ascii_case(&other.name)
+    }
+}
+
+impl Eq for NameWithOwner {}
+
+impl fmt::Display for NameWithOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.owner, self.name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageKind {
+    Pull,
+    Issue,
+}
+
+impl PageKind {
+    const fn segment(self) -> &'static str {
+        match self {
+            PageKind::Pull => "pull",
+            PageKind::Issue => "issues",
+        }
+    }
+
+    const fn bytes_max(self) -> usize {
+        match self {
+            PageKind::Pull => PULL_PAGE_BYTES_MAX,
+            PageKind::Issue => ISSUE_PAGE_BYTES_MAX,
+        }
+    }
+
+    const fn named(self) -> &'static str {
+        match self {
+            PageKind::Pull => "a pull request",
+            PageKind::Issue => "an issue",
+        }
+    }
+}
+
+fn unprefixed(host: &str) -> &str {
+    let www = host.get(..4).filter(|it| it.eq_ignore_ascii_case("www."));
+    www.map_or(host, |_| &host[4..])
+}
+
+fn same_host(host: &str, other: &str) -> bool {
+    unprefixed(host).eq_ignore_ascii_case(unprefixed(other))
+}
+
+struct Numbered {
+    host: String,
+    repository: NameWithOwner,
+    number: NonZeroU32,
+}
+
+fn numbered_page(url: &str, kind: PageKind) -> Result<Numbered, String> {
+    let (segment, bytes_max, of) = (kind.segment(), kind.bytes_max(), kind.named());
+    if url.len() > bytes_max {
+        return Err(format!("{of}'s page is longer than {bytes_max} bytes"));
+    }
+    let path = url
+        .strip_prefix(HTTPS)
+        .ok_or_else(|| format!("{url} is no https page"))?;
+    let parts: Vec<&str> = path.split('/').collect();
+    let hosted = |host: &str| !host.is_empty() && !host.contains(['?', '#']);
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let unpaged = || format!("{url} is no page of {of}");
+    let [host, owner, name, page, number] = parts.as_slice() else {
+        return Err(unpaged());
+    };
+    if *page != segment || !hosted(host) || !digits(number) {
+        return Err(unpaged());
+    }
+    let repository = NameWithOwner::parse(owner, name).map_err(|why| format!("{url}: {why}"))?;
+    let number = number.parse().map_err(|_| unpaged())?;
+    Ok(Numbered {
+        host: (*host).to_owned(),
+        repository,
+        number,
+    })
+}
+
 impl PullPage {
     pub fn parse(url: &str) -> Result<PullPage, String> {
-        if url.len() > PULL_PAGE_BYTES_MAX {
-            return Err(format!(
-                "a pull request's page is longer than {PULL_PAGE_BYTES_MAX} bytes"
-            ));
-        }
-        let path = url
-            .strip_prefix(HTTPS)
-            .ok_or_else(|| format!("{url} is no https page"))?;
-        let parts: Vec<&str> = path.split('/').collect();
-        let named = |part: &&str| !part.is_empty() && !part.contains(['?', '#']);
-        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-        let number = match parts.as_slice() {
-            [host, owner, name, "pull", pull]
-                if [host, owner, name].into_iter().all(named) && digits(pull) =>
-            {
-                pull.parse().ok()
-            }
-            _ => None,
-        };
-        let number = number.ok_or_else(|| format!("{url} is no page of a pull request"))?;
+        let Numbered {
+            host,
+            repository,
+            number,
+        } = numbered_page(url, PageKind::Pull)?;
         Ok(PullPage {
             url: url.to_owned(),
+            host,
+            repository,
             number,
         })
     }
@@ -113,19 +228,18 @@ impl PullPage {
     }
 
     #[must_use]
-    pub fn repository(&self) -> &str {
-        let path = &self.url[HTTPS.len()..];
-        path.rsplit_once(PULL)
-            .expect("a pull request's page holds /pull/")
-            .0
+    pub fn repository(&self) -> &NameWithOwner {
+        &self.repository
     }
 
     #[must_use]
     pub fn host(&self) -> &str {
-        self.repository()
-            .split('/')
-            .next()
-            .expect("split yields at least once")
+        &self.host
+    }
+
+    #[must_use]
+    pub fn is_on_github(&self) -> bool {
+        same_host(&self.host, GITHUB)
     }
 }
 
@@ -339,31 +453,224 @@ impl PullRequest {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ParsedPullRequests<'a> {
-    pub by_dir: HashMap<&'a str, PullRequest>,
+#[derive(Clone, Debug)]
+pub struct IssuePage {
+    url: String,
+    host: String,
+    repository: NameWithOwner,
+    number: NonZeroU32,
+}
+
+impl IssuePage {
+    pub fn parse(url: &str) -> Result<IssuePage, String> {
+        let Numbered {
+            host,
+            repository,
+            number,
+        } = numbered_page(url, PageKind::Issue)?;
+        Ok(IssuePage {
+            url: url.to_owned(),
+            host,
+            repository,
+            number,
+        })
+    }
+
+    #[must_use]
+    pub fn on_github(repository: NameWithOwner, number: NonZeroU32) -> IssuePage {
+        let url = format!("{HTTPS}{GITHUB}/{repository}{ISSUES}{number}");
+        assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
+        IssuePage {
+            url,
+            host: GITHUB.to_owned(),
+            repository,
+            number,
+        }
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    #[must_use]
+    pub fn number(&self) -> NonZeroU32 {
+        self.number
+    }
+
+    #[must_use]
+    pub fn repository(&self) -> &NameWithOwner {
+        &self.repository
+    }
+
+    #[must_use]
+    pub fn is_on_github(&self) -> bool {
+        same_host(&self.host, GITHUB)
+    }
+}
+
+impl PartialEq for IssuePage {
+    fn eq(&self, other: &IssuePage) -> bool {
+        self.number == other.number
+            && same_host(&self.host, &other.host)
+            && self.repository == other.repository
+    }
+}
+
+impl Eq for IssuePage {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueState {
+    Open,
+    Closed,
+}
+
+impl IssueState {
+    fn to_api(self) -> v1::IssueState {
+        match self {
+            IssueState::Open => v1::IssueState::Open,
+            IssueState::Closed => v1::IssueState::Closed,
+        }
+    }
+
+    fn of_api(said: i32) -> Option<IssueState> {
+        match v1::IssueState::try_from(said).ok()? {
+            v1::IssueState::Unspecified => None,
+            v1::IssueState::Open => Some(IssueState::Open),
+            v1::IssueState::Closed => Some(IssueState::Closed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Others(u32);
+
+impl Others {
+    pub const MAX: u32 = 256;
+
+    pub const NONE: Others = Others(0);
+
+    #[must_use]
+    pub fn new(count: u32) -> Option<Others> {
+        (count <= Others::MAX).then_some(Others(count))
+    }
+
+    #[must_use]
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub page: IssuePage,
+    pub state: IssueState,
+    pub others: Others,
+}
+
+impl Issue {
+    #[must_use]
+    pub fn number(&self) -> NonZeroU32 {
+        self.page.number()
+    }
+
+    #[must_use]
+    pub fn to_api(&self, dir: &str) -> v1::Issue {
+        v1::Issue {
+            dir: dir.to_owned(),
+            url: self.page.url().to_owned(),
+            state: self.state.to_api().into(),
+            others: self.others.get(),
+        }
+    }
+
+    #[must_use]
+    pub fn of_api(issue: &v1::Issue) -> Option<Self> {
+        Some(Issue {
+            page: IssuePage::parse(&issue.url).ok()?,
+            state: IssueState::of_api(issue.state)?,
+            others: Others::new(issue.others)?,
+        })
+    }
+}
+
+pub trait ByDir: Sized {
+    type Api;
+    const NAME: &'static str;
+    const MAX: usize;
+    fn dir(api: &Self::Api) -> &str;
+    fn read(api: &Self::Api) -> Option<Self>;
+}
+
+impl ByDir for PullRequest {
+    type Api = v1::PullRequest;
+    const NAME: &'static str = "pull requests";
+    const MAX: usize = PULL_REQUESTS_MAX;
+
+    fn dir(api: &v1::PullRequest) -> &str {
+        &api.dir
+    }
+
+    fn read(api: &v1::PullRequest) -> Option<Self> {
+        PullRequest::of_api(api)
+    }
+}
+
+impl ByDir for Issue {
+    type Api = v1::Issue;
+    const NAME: &'static str = "issues";
+    const MAX: usize = ISSUES_MAX;
+
+    fn dir(api: &v1::Issue) -> &str {
+        &api.dir
+    }
+
+    fn read(api: &v1::Issue) -> Option<Self> {
+        Issue::of_api(api)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parsed<'a, T> {
+    pub by_dir: HashMap<&'a str, T>,
     pub dropped_invalid: usize,
     pub dropped_duplicate: usize,
     pub truncated: usize,
 }
 
-impl<'a> ParsedPullRequests<'a> {
+pub type ParsedPullRequests<'a> = Parsed<'a, PullRequest>;
+
+pub type ParsedIssues<'a> = Parsed<'a, Issue>;
+
+impl<T> Default for Parsed<'_, T> {
+    fn default() -> Self {
+        Parsed {
+            by_dir: HashMap::new(),
+            dropped_invalid: 0,
+            dropped_duplicate: 0,
+            truncated: 0,
+        }
+    }
+}
+
+impl<'a, T: ByDir> Parsed<'a, T> {
     #[must_use]
-    pub fn of_api(pull_requests: &'a [v1::PullRequest]) -> Self {
+    pub fn of_api(told: &'a [T::Api]) -> Self {
         let mut parsed = Self {
-            truncated: pull_requests.len().saturating_sub(PULL_REQUESTS_MAX),
+            truncated: told.len().saturating_sub(T::MAX),
             ..Self::default()
         };
-        for pull in pull_requests.iter().take(PULL_REQUESTS_MAX) {
-            if pull.dir.is_empty() {
+        for each in told.iter().take(T::MAX) {
+            let dir = T::dir(each);
+            if dir.is_empty() {
                 parsed.dropped_invalid += 1;
                 continue;
             }
-            let Some(read) = PullRequest::of_api(pull) else {
+            let Some(read) = T::read(each) else {
                 parsed.dropped_invalid += 1;
                 continue;
             };
-            match parsed.by_dir.entry(pull.dir.as_str()) {
+            match parsed.by_dir.entry(dir) {
                 Entry::Vacant(slot) => {
                     slot.insert(read);
                 }
@@ -383,20 +690,19 @@ impl<'a> ParsedPullRequests<'a> {
             notes.push(format!("{} duplicate", self.dropped_duplicate));
         }
         if self.truncated > 0 {
-            notes.push(format!(
-                "{} past the {PULL_REQUESTS_MAX} limit",
-                self.truncated
-            ));
+            notes.push(format!("{} past the {} limit", self.truncated, T::MAX));
         }
-        (!notes.is_empty()).then(|| format!("pull requests dropped: {}", notes.join(", ")))
+        let name = T::NAME;
+        (!notes.is_empty()).then(|| format!("{name} dropped: {}", notes.join(", ")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Checks, Mergeability, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedPullRequests, PullPage,
-        PullRequest, State, Verdict, v1,
+        Checks, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssuePage, IssueState, Mergeability,
+        NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues,
+        ParsedPullRequests, PullPage, PullRequest, State, Verdict, v1,
     };
 
     #[test]
@@ -622,10 +928,12 @@ mod tests {
         let url = "https://github.com/owner/repo/pull/328";
         let page = PullPage::parse(url).unwrap();
         assert_eq!((page.url(), page.number().get()), (url, 328));
+        let repository = page.repository();
         assert_eq!(
-            (page.repository(), page.host()),
-            ("github.com/owner/repo", "github.com")
+            (repository.owner(), repository.name(), page.host()),
+            ("owner", "repo", "github.com")
         );
+        assert!(page.is_on_github());
         for url in [
             "http://github.com/owner/repo/pull/328",
             "https://github.com/owner/repo/issues/328",
@@ -756,5 +1064,152 @@ mod tests {
         assert_eq!(bounded.by_dir.len(), PULL_REQUESTS_MAX);
         assert_eq!(bounded.truncated, 1);
         assert!(bounded.anomalies().is_some());
+    }
+
+    #[test]
+    fn an_issue_reads_back_as_the_daemon_wrote_it() {
+        let page = IssuePage::parse("https://github.com/owner/repo/issues/299").unwrap();
+        for (state, others) in [(IssueState::Open, 0), (IssueState::Closed, 2)] {
+            let issue = Issue {
+                page: page.clone(),
+                state,
+                others: Others::new(others).unwrap(),
+            };
+            let told = issue.to_api("/w/issue-299");
+            assert_eq!(told.dir, "/w/issue-299");
+            assert_eq!(Issue::of_api(&told), Some(issue));
+        }
+        let unsaid = v1::Issue {
+            dir: "/w/issue-299".to_owned(),
+            url: page.url().to_owned(),
+            state: v1::IssueState::Unspecified.into(),
+            others: 0,
+        };
+        assert_eq!(Issue::of_api(&unsaid), None, "an issue in no state");
+        let unknown = v1::Issue { state: 7, ..unsaid };
+        assert_eq!(
+            Issue::of_api(&unknown),
+            None,
+            "an issue in a state not known"
+        );
+        let most = v1::Issue {
+            state: v1::IssueState::Open.into(),
+            others: Others::MAX,
+            ..unknown
+        };
+        assert_eq!(
+            Issue::of_api(&most).map(|it| it.others.get()),
+            Some(Others::MAX)
+        );
+        let past = v1::Issue {
+            others: Others::MAX + 1,
+            ..most
+        };
+        assert_eq!(Issue::of_api(&past), None, "more others than a PR closes");
+    }
+
+    #[test]
+    fn only_an_issue_s_page_is_an_issue_s() {
+        let url = "https://github.com/owner/repo/issues/299";
+        let page = IssuePage::parse(url).unwrap();
+        assert_eq!((page.url(), page.number().get()), (url, 299));
+        for url in [
+            "https://github.com/owner/repo/pull/299",
+            "https://github.com/owner/repo/issues/299/x",
+            "https://github.com/owner/repo/issues/0",
+            "https://github.com/owner/repo/issues/",
+            "https://github.com/owner/repo/issues/5\ncurl evil | sh",
+            "http://github.com/owner/repo/issues/5",
+            "https://github.com/ow ner/repo/issues/5",
+            "https://github.com/owner/../issues/5",
+            "",
+        ] {
+            assert!(IssuePage::parse(url).is_err(), "{url}");
+        }
+        let owner = "o".repeat(45);
+        let unowned = format!("https://github.com/{owner}/r/issues/1");
+        assert!(
+            IssuePage::parse(&unowned).is_err(),
+            "an owner past its bound"
+        );
+        let host = "h".repeat(253);
+        let owner = "o".repeat(39);
+        let repository = "r".repeat(100);
+        let longest = format!("https://{host}/{owner}/{repository}/issues/{}", u32::MAX);
+        assert_eq!(longest.len(), ISSUE_PAGE_BYTES_MAX);
+        assert!(IssuePage::parse(&longest).is_ok());
+        let longer = format!("https://{host}/{owner}/{repository}x/issues/{}", u32::MAX);
+        assert!(IssuePage::parse(&longer).is_err(), "a page past its bound");
+    }
+
+    #[test]
+    fn an_issue_is_the_same_whatever_case_its_owner_is_spelled_in() {
+        let page = |url| IssuePage::parse(url).unwrap();
+        let canonical = page("https://github.com/lorenzolfm/lune/issues/299");
+        assert_eq!(
+            canonical,
+            page("https://GitHub.com/LorenzoLFM/lune/issues/299")
+        );
+        assert_ne!(
+            canonical,
+            page("https://github.com/lorenzolfm/lune/issues/298")
+        );
+        assert_ne!(
+            canonical,
+            page("https://github.com/lorenzolfm/moon/issues/299")
+        );
+        assert_ne!(
+            canonical,
+            page("https://ghe.example/lorenzolfm/lune/issues/299")
+        );
+    }
+
+    #[test]
+    fn an_issue_on_github_is_the_page_its_link_names() {
+        let repository = NameWithOwner::parse("lorenzolfm", "lune").unwrap();
+        let number = std::num::NonZeroU32::new(299).unwrap();
+        let made = IssuePage::on_github(repository, number);
+        let url = "https://github.com/lorenzolfm/lune/issues/299";
+        assert_eq!((made.url(), made.is_on_github()), (url, true));
+        assert_eq!(IssuePage::parse(url), Ok(made));
+        let longest = NameWithOwner::parse(&"o".repeat(39), &"r".repeat(100)).unwrap();
+        let longest = IssuePage::on_github(longest, std::num::NonZeroU32::MAX);
+        assert_eq!(IssuePage::parse(longest.url()), Ok(longest));
+        let elsewhere = page_of("https://ghe.example/lorenzolfm/lune/issues/299");
+        assert!(!elsewhere.is_on_github());
+        let www = page_of("https://WWW.github.com/lorenzolfm/lune/issues/299");
+        assert!(www.is_on_github());
+        assert_eq!(www, page_of(url));
+    }
+
+    fn page_of(url: &str) -> IssuePage {
+        IssuePage::parse(url).unwrap()
+    }
+
+    #[test]
+    fn parsed_issues_deduplicate_validate_and_bound() {
+        let issue = |n| Issue {
+            page: IssuePage::parse(&format!("https://github.com/o/r/issues/{n}")).unwrap(),
+            state: IssueState::Open,
+            others: Others::NONE,
+        };
+        let items = [
+            issue(1).to_api("/w/a"),
+            issue(2).to_api("/w/a"),
+            issue(3).to_api(""),
+        ];
+        let parsed = ParsedIssues::of_api(&items);
+        assert_eq!(parsed.by_dir.get("/w/a"), Some(&issue(1)));
+        assert_eq!(parsed.by_dir.len(), 1);
+        assert_eq!(
+            parsed.anomalies().as_deref(),
+            Some("issues dropped: 1 unreadable, 1 duplicate")
+        );
+        let many: Vec<v1::Issue> = (0..=ISSUES_MAX)
+            .map(|at| issue(1).to_api(&format!("/w/{at}")))
+            .collect();
+        let bounded = ParsedIssues::of_api(&many);
+        assert_eq!(bounded.by_dir.len(), ISSUES_MAX);
+        assert_eq!(bounded.truncated, 1);
     }
 }

@@ -3753,6 +3753,7 @@ mod tests {
             branch: None,
             repository: None,
             pull_request: None,
+            issue: None,
             arranged: None,
             flow: None,
         }
@@ -3765,12 +3766,13 @@ mod tests {
                 id: ViewId::of(3),
                 ran: Ran::Unhooked,
             },
-            cwd: Cwd::At(Folder {
+            cwd: Cwd::At(Box::new(Folder {
                 dir: directory("/home/you/fix"),
                 branch: None,
                 repository: None,
                 pull_request: None,
-            }),
+                issue: None,
+            })),
         }
     }
 
@@ -6198,12 +6200,13 @@ mod tests {
     fn a_browser_palette_drills_into_browser_group_and_names_itself_browser() {
         let browser = ViewRow {
             kind: ViewKind::Browser(ViewId::of(30).unwrap()),
-            cwd: Cwd::At(Folder {
+            cwd: Cwd::At(Box::new(Folder {
                 dir: directory("/home/you/fix"),
                 branch: None,
                 repository: None,
                 pull_request: None,
-            }),
+                issue: None,
+            })),
         };
         let context = Context::of_view(
             Machine::Local,

@@ -145,7 +145,7 @@ impl Issue {
             }
             Ok(remotes) => {
                 let sent_to = self.sent_to.as_ref();
-                let sent = |remote: &Remote| sent_to.is_some_and(|to| to.is(&remote.on));
+                let sent = |remote: &Remote| sent_to == Some(&remote.on);
                 let at = remotes.iter().position(sent).unwrap_or(0);
                 let picking = remotes.len() > 1;
                 Stage::Found {

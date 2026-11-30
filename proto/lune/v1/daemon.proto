@@ -320,6 +320,7 @@ message Host {
   repeated Saying sayings = 9;
   Projects projects = 10;
   fixed64 id = 11;
+  repeated Issue issues = 12;
 }
 
 message Say {
@@ -362,6 +363,7 @@ message Remote {
     repeated Saying sayings = 6;
     Projects projects = 7;
     fixed64 id = 8;
+    repeated Issue issues = 9;
   }
 
   message Unreached {
@@ -498,6 +500,19 @@ message PullRequest {
     Checks checks = 2;
     Mergeability mergeability = 3;
   }
+}
+
+message Issue {
+  string dir = 1;
+  string url = 2;
+  IssueState state = 3;
+  uint32 others = 4;
+}
+
+enum IssueState {
+  ISSUE_STATE_UNSPECIFIED = 0;
+  ISSUE_STATE_OPEN = 1;
+  ISSUE_STATE_CLOSED = 2;
 }
 
 message Checks {
