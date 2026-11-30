@@ -302,6 +302,8 @@
             export LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.libiconv ]}''${LIBRARY_PATH:+:$LIBRARY_PATH}"
           '';
 
+          unvendored = "lune-phone-bindgen";
+
           devPackages =
             let
               listed = [
@@ -317,7 +319,6 @@
               crateNames = map (
                 dir: (builtins.fromTOML (builtins.readFile (./crates + "/${dir}/Cargo.toml"))).package.name
               ) crateDirs;
-              unvendored = "lune-phone-bindgen";
               expected = builtins.filter (name: name != unvendored) crateNames;
               sorted = builtins.sort builtins.lessThan;
             in
@@ -493,7 +494,7 @@
           );
 
           clippyRun = "--all-targets --workspace";
-          vendoredClippyRun = "${clippyRun} --exclude lune-phone-bindgen";
+          vendoredClippyRun = "${clippyRun} --exclude ${unvendored}";
 
           clippy = craneLib.cargoClippy (
             checksArgs
