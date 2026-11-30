@@ -38,10 +38,16 @@ const START_SPAWNS_MAX: u8 = 32;
 
 const STOPPER_STARTS: Duration = Duration::from_millis(100);
 
+const REACH_ATTEMPTS_PER_SPAWN: u128 = 4;
+
 const FOLDER_NAMES: FolderNames =
     FolderNames::try_new(SOCKET, LOCK).expect("luned socket and lock names are valid");
 
-const _: () = assert!(REACH_ATTEMPTS_MAX as u128 > START.as_millis() / HOLD_FALLBACK.as_millis());
+const _: () = assert!(
+    REACH_ATTEMPTS_MAX as u128
+        > START.as_millis() / HOLD_FALLBACK.as_millis()
+            + START_SPAWNS_MAX as u128 * REACH_ATTEMPTS_PER_SPAWN
+);
 const _: () = assert!(START_SPAWNS_MAX > 0);
 const _: () = assert!(STOPPER_STARTS.as_millis() < START.as_millis());
 
@@ -281,6 +287,7 @@ async fn reach(path: &Path) -> Result<Current, String> {
     let mut doubted: Option<PeerPid> = None;
     let mut bind_retries = 0_u8;
     let mut spawns = 0_u8;
+    let mut stops = 0_u8;
     let starting = OnceCell::new();
     let mut last_why = format!("{}: no answer yet", socket.display());
     let first = match probe(&folder, &socket, &mut stopped, &mut doubted, &starting).await? {
@@ -308,9 +315,8 @@ async fn reach(path: &Path) -> Result<Current, String> {
         last_why.clone_from(&why);
         let mut held = false;
         let mut try_now = false;
-        if let Starting::Stopped(at) = started
-            && Instant::now() >= at + STOPPER_STARTS
-            && spawns < START_SPAWNS_MAX
+        if let Some(at) = started.restart_at(spawns)
+            && Instant::now() >= at
         {
             started = Starting::NotYet;
         }
@@ -332,6 +338,9 @@ async fn reach(path: &Path) -> Result<Current, String> {
                     try_now = true;
                 }
                 Ok(Some(ended)) if ended.signal() == Some(Signal::TERM.as_raw()) => {
+                    assert!(spawns > 0, "lune started the luned that was stopped");
+                    stops += 1;
+                    assert!(stops <= spawns);
                     started = Starting::Stopped(Instant::now());
                     try_now = true;
                 }
@@ -379,23 +388,28 @@ async fn reach(path: &Path) -> Result<Current, String> {
         } else {
             deadline
         };
-        let until = match started {
-            Starting::Stopped(at) if spawns < START_SPAWNS_MAX => until.min(at + STOPPER_STARTS),
-            _ => until,
-        };
+        let until = started.restart_at(spawns).map_or(until, |at| until.min(at));
         let woke = wait_for_event(&mut started, &mut stopped, mark, until).await;
         if matches!(woke, Woke::Folder) {
             bind_retries = 0;
         }
     }
     let secs = START.as_secs();
+    if matches!(started, Starting::Stopped(_)) {
+        assert!(stops > 0);
+    }
     let why = match &started {
-        Starting::Started(daemon) => format!(
+        Starting::Started(daemon) if stops == 0 => format!(
             "the luned lune started did not answer in {secs}s, and {} may say why: {last_why}",
             daemon.log.display()
         ),
-        Starting::NotYet => format!("no luned answered in {secs}s: {last_why}"),
-        Starting::Stopped(_) => format!(
+        Starting::Started(daemon) => format!(
+            "the luned lune started was stopped, and the one it started in its place did not \
+             answer in {secs}s, and {} may say why: {last_why}",
+            daemon.log.display()
+        ),
+        Starting::NotYet if stops == 0 => format!("no luned answered in {secs}s: {last_why}"),
+        Starting::NotYet | Starting::Stopped(_) => format!(
             "the luned lune started was stopped, and no other answered in {secs}s: {last_why}"
         ),
     };
@@ -506,6 +520,16 @@ enum Starting {
     NotYet,
     Started(Started),
     Stopped(Instant),
+}
+
+impl Starting {
+    fn restart_at(&self, spawns: u8) -> Option<Instant> {
+        assert!(spawns <= START_SPAWNS_MAX);
+        match self {
+            Starting::Stopped(at) if spawns < START_SPAWNS_MAX => Some(*at + STOPPER_STARTS),
+            Starting::NotYet | Starting::Started(_) | Starting::Stopped(_) => None,
+        }
+    }
 }
 
 struct Started {
