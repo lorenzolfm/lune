@@ -241,6 +241,16 @@ impl PullPage {
     pub fn is_on_github(&self) -> bool {
         same_host(&self.host, GITHUB)
     }
+
+    #[must_use]
+    pub fn same_repository(&self, other: &PullPage) -> bool {
+        same_host(&self.host, &other.host) && self.repository == other.repository
+    }
+
+    #[must_use]
+    pub fn repository_key(&self) -> String {
+        format!("{}/{}", unprefixed(&self.host), self.repository).to_ascii_lowercase()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1180,6 +1190,28 @@ mod tests {
         let www = page_of("https://WWW.github.com/lorenzolfm/lune/issues/299");
         assert!(www.is_on_github());
         assert_eq!(www, page_of(url));
+    }
+
+    #[test]
+    fn pull_pages_compare_repositories_without_case_or_www_drift() {
+        let pull = |url| PullPage::parse(url).unwrap();
+        let canonical = pull("https://github.com/lorenzolfm/lune/pull/1");
+        let same_cases = [
+            pull("https://GitHub.com/LorenzoLFM/LUNE/pull/99"),
+            pull("https://WWW.github.com/lorenzolfm/lune/pull/2"),
+        ];
+        for other in &same_cases {
+            assert!(canonical.same_repository(other));
+            assert_eq!(canonical.repository_key(), other.repository_key());
+        }
+        let different = [
+            pull("https://github.com/lorenzolfm/other/pull/1"),
+            pull("https://ghe.example/lorenzolfm/lune/pull/1"),
+        ];
+        for other in &different {
+            assert!(!canonical.same_repository(other));
+            assert_ne!(canonical.repository_key(), other.repository_key());
+        }
     }
 
     fn page_of(url: &str) -> IssuePage {

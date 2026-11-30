@@ -926,6 +926,12 @@ impl LandTurn {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnAccess {
+    Free,
+    Taken,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PauseReason {
     UserPaused,
@@ -1689,12 +1695,26 @@ impl FlowRun {
             | LandTurn::InLine { .. }
             | LandTurn::Held { .. } => LandTurn::Unasked,
         };
+        assert_eq!(
+            self.validate_turn(),
+            Ok(()),
+            "settled turn satisfies its phase invariant"
+        );
     }
 
     fn step_out_of_line(&mut self) {
         if let LandTurn::InLine { since_secs } = self.turn {
+            assert!(
+                self.phase_may_keep_place(),
+                "only a landing flow steps out of line to keep its place"
+            );
+            assert!(
+                self.last_pr_url.is_some(),
+                "an in-line flow knows its pull request"
+            );
             self.turn = LandTurn::Placed { since_secs };
         }
+        assert!(!self.awaits_turn());
     }
 
     #[must_use]
@@ -1702,8 +1722,14 @@ impl FlowRun {
         matches!(self.turn, LandTurn::InLine { .. })
     }
 
-    fn landing_repository(&self) -> Option<String> {
-        self.last_pr_url.as_ref().map(landing_repository)
+    fn same_landing_repository(&self, page: &PullPage) -> bool {
+        self.last_pr_url
+            .as_ref()
+            .is_some_and(|last| last.same_repository(page))
+    }
+
+    fn landing_repository_key(&self) -> Option<String> {
+        self.last_pr_url.as_ref().map(PullPage::repository_key)
     }
 
     #[must_use]
@@ -1712,20 +1738,54 @@ impl FlowRun {
     }
 
     fn take_turn(&mut self, now_secs: u64) {
+        assert!(
+            self.phase_may_hold_turn(),
+            "only a landing flow may take the turn"
+        );
+        assert!(
+            self.last_pr_url.is_some(),
+            "a flow knows its pull request before taking the turn"
+        );
         if self.holds_turn() {
             return;
         }
         let since_secs = self.turn.since_secs().unwrap_or(now_secs);
         self.turn = LandTurn::Held { since_secs };
         self.rebase_attempts = 0;
+        assert!(self.holds_turn());
+    }
+
+    fn keep_place(&mut self, now_secs: u64) {
+        assert!(
+            !self.holds_turn(),
+            "a turn holder keeps the turn rather than a place"
+        );
+        assert!(
+            self.phase_may_keep_place(),
+            "only a landing flow keeps a place in line"
+        );
+        assert!(
+            self.last_pr_url.is_some(),
+            "a flow knows its pull request before keeping a place"
+        );
+        let since_secs = self.turn.since_secs().unwrap_or(now_secs);
+        self.turn = LandTurn::Placed { since_secs };
+        assert!(matches!(self.turn, LandTurn::Placed { .. }));
     }
 
     fn join_line(&mut self, now_secs: u64) {
-        if self.holds_turn() {
-            return;
-        }
+        assert!(!self.holds_turn(), "a turn holder does not join the line");
+        assert!(
+            matches!(self.phase, FlowPhase::Landing(LandState::WaitingPr { .. })),
+            "only a flow waiting on its pull request joins the line"
+        );
+        assert!(
+            self.last_pr_url.is_some(),
+            "a flow knows its pull request before joining the line"
+        );
         let since_secs = self.turn.since_secs().unwrap_or(now_secs);
         self.turn = LandTurn::InLine { since_secs };
+        assert!(self.awaits_turn());
     }
 
     fn validate_phase(&self) -> Result<(), String> {
@@ -2055,10 +2115,10 @@ impl FlowRun {
     }
 
     pub fn handle(&mut self, event: FlowEvent) -> Vec<FlowEffect> {
-        self.handle_in_line(event, true)
+        self.handle_in_line(event, TurnAccess::Free)
     }
 
-    fn handle_in_line(&mut self, event: FlowEvent, turn_free: bool) -> Vec<FlowEffect> {
+    fn handle_in_line(&mut self, event: FlowEvent, turn_access: TurnAccess) -> Vec<FlowEffect> {
         self.assert_invariants();
         let shown = self.shown_step();
         let mut effects = Vec::new();
@@ -2081,7 +2141,7 @@ impl FlowRun {
                 self.on_lease_push_finished(result, now_secs, &mut effects);
             }
             FlowEvent::PrSnapshot { snapshot, now_secs } => {
-                self.on_pr_snapshot(snapshot, now_secs, turn_free, &mut effects);
+                self.on_pr_snapshot(snapshot, now_secs, turn_access, &mut effects);
             }
             FlowEvent::RebaseFinished(outcome) => self.on_rebase_finished(outcome, &mut effects),
             FlowEvent::RebasePostConditionsChecked(result) => {
@@ -2639,6 +2699,14 @@ impl FlowRun {
         snapshot: &PrSnapshot,
         effects: &mut Vec<FlowEffect>,
     ) -> bool {
+        assert!(
+            self.expects_pr_snapshots(),
+            "only a flow awaiting its PR acts on a GitHub snapshot"
+        );
+        assert!(
+            self.last_pr_url.is_some(),
+            "a flow records its pull request before handling a snapshot"
+        );
         match snapshot.state {
             PrState::Merged => {
                 self.phase = FlowPhase::Done(FlowDone::Merged);
@@ -2662,19 +2730,70 @@ impl FlowRun {
         }
     }
 
+    fn start_fix_checks(
+        &mut self,
+        expected_head: GitOid,
+        pr_url: PullPage,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        assert!(
+            matches!(self.phase, FlowPhase::Landing(LandState::WaitingPr { .. })),
+            "only a PR wait starts fixing failing checks"
+        );
+        if self.fix_checks_attempts >= self.policy.fix_checks_attempts_max {
+            let detail = format!(
+                "checks still fail after {} fix attempts",
+                self.policy.fix_checks_attempts_max
+            );
+            self.pause_land_wait(PauseReason::FixChecksAttemptsExhausted, detail, effects);
+            return;
+        }
+        self.fix_checks_attempts += 1;
+        assert!(self.fix_checks_attempts <= self.policy.fix_checks_attempts_max);
+        self.phase = FlowPhase::Landing(LandState::FetchingChecks { expected_head });
+        effects.push(FlowEffect::KeepChecks {
+            worktree: self.worktree,
+            pr_url,
+        });
+    }
+
     fn on_pr_snapshot(
         &mut self,
         snapshot: PrSnapshot,
         now_secs: u64,
-        turn_free: bool,
+        turn_access: TurnAccess,
         effects: &mut Vec<FlowEffect>,
     ) {
-        if self.landing_repository() != Some(landing_repository(&snapshot.url)) {
-            self.turn = LandTurn::Unasked;
+        if !self.expects_pr_snapshots() {
+            return;
         }
-        if matches!(self.phase, FlowPhase::ConfirmingMerge { .. }) {
+        let same_repository = self.same_landing_repository(&snapshot.url);
+        if let FlowPhase::ConfirmingMerge { expected_head, .. } = &self.phase {
+            let expected_head = expected_head.clone();
             self.last_pr_url = Some(snapshot.url.clone());
-            self.on_pr_ended_on_github(&snapshot, effects);
+            if !same_repository {
+                self.turn = LandTurn::Unasked;
+            }
+            if self.on_pr_ended_on_github(&snapshot, effects) {
+                return;
+            }
+            if !same_repository {
+                if turn_access == TurnAccess::Free {
+                    self.take_turn(now_secs);
+                    self.phase = FlowPhase::ConfirmingMerge {
+                        pr_url: snapshot.url,
+                        expected_head,
+                    };
+                } else {
+                    self.phase = FlowPhase::Landing(LandState::WaitingPr {
+                        expected_head,
+                        pushed_at_secs: now_secs,
+                        settle_skipped: true,
+                        unknown_since_secs: None,
+                    });
+                    self.join_line(now_secs);
+                }
+            }
             return;
         }
         let FlowPhase::Landing(LandState::WaitingPr {
@@ -2684,7 +2803,7 @@ impl FlowRun {
             unknown_since_secs,
         }) = &self.phase
         else {
-            return;
+            unreachable!("expects_pr_snapshots is true only for ConfirmingMerge and WaitingPr");
         };
         let (expected_head, pushed_at_secs, settle_skipped, unknown_since_secs) = (
             expected_head.clone(),
@@ -2692,6 +2811,9 @@ impl FlowRun {
             *settle_skipped,
             *unknown_since_secs,
         );
+        if !same_repository {
+            self.turn = LandTurn::Unasked;
+        }
         let waited_secs = now_secs.saturating_sub(pushed_at_secs);
         self.last_pr_url = Some(snapshot.url.clone());
         let url = snapshot.url.url().to_owned();
@@ -2710,6 +2832,7 @@ impl FlowRun {
         }
 
         if snapshot.head_oid != expected_head {
+            self.step_out_of_line();
             if waited_secs >= PR_INDEX_SECS_MAX {
                 let detail = format!(
                     "GitHub still shows head {} after {waited_secs}s, not the local {expected_head}",
@@ -2739,32 +2862,7 @@ impl FlowRun {
         let conflicting = snapshot.mergeable == Mergeable::Conflicting
             || snapshot.merge_state == MergeStateStatus::Dirty;
         let needs_rebase = conflicting || snapshot.merge_state == MergeStateStatus::Behind;
-        let may_take_turn = self.holds_turn() || turn_free;
-        if needs_rebase && may_take_turn {
-            self.take_turn(now_secs);
-            if self.rebase_attempts >= self.policy.rebase_attempts_max {
-                let detail = format!(
-                    "the branch still needs a rebase after {} attempts",
-                    self.policy.rebase_attempts_max
-                );
-                self.pause_land_wait(PauseReason::RebaseAttemptsExhausted, detail, effects);
-                return;
-            }
-            self.rebase_attempts += 1;
-            assert!(self.rebase_attempts <= self.policy.rebase_attempts_max);
-            self.phase = FlowPhase::Landing(LandState::Rebasing);
-            effects.push(FlowEffect::RunRebase {
-                worktree: self.worktree,
-            });
-            return;
-        }
-        if needs_rebase {
-            self.join_line(now_secs);
-            if conflicting {
-                return;
-            }
-        }
-
+        let may_take_turn = self.holds_turn() || turn_access == TurnAccess::Free;
         let checks_empty = snapshot.pending_checks == 0
             && snapshot.failed_checks == 0
             && snapshot.passed_checks == 0;
@@ -2772,11 +2870,44 @@ impl FlowRun {
             !settle_skipped && checks_empty && waited_secs < self.policy.ci_settle_secs;
         let wait_pending = snapshot.pending_checks > 0
             && (self.policy.wait_for_all_checks || snapshot.failed_checks == 0);
+
+        if needs_rebase {
+            if may_take_turn {
+                self.take_turn(now_secs);
+                if self.rebase_attempts >= self.policy.rebase_attempts_max {
+                    let detail = format!(
+                        "the branch still needs a rebase after {} attempts",
+                        self.policy.rebase_attempts_max
+                    );
+                    self.pause_land_wait(PauseReason::RebaseAttemptsExhausted, detail, effects);
+                    return;
+                }
+                self.rebase_attempts += 1;
+                assert!(self.rebase_attempts <= self.policy.rebase_attempts_max);
+                self.phase = FlowPhase::Landing(LandState::Rebasing);
+                effects.push(FlowEffect::RunRebase {
+                    worktree: self.worktree,
+                });
+                return;
+            }
+            if conflicting || in_settle_window || wait_pending {
+                self.join_line(now_secs);
+                return;
+            }
+            if snapshot.failed_checks > 0 {
+                self.keep_place(now_secs);
+                self.start_fix_checks(expected_head, snapshot.url, effects);
+                return;
+            }
+            self.join_line(now_secs);
+            return;
+        }
+
         if in_settle_window {
             return;
         }
         if wait_pending {
-            if waited_secs >= CHECKS_WAIT_SECS_MAX && !needs_rebase {
+            if waited_secs >= CHECKS_WAIT_SECS_MAX {
                 let detail = format!(
                     "{} checks are still pending after {waited_secs}s",
                     snapshot.pending_checks
@@ -2787,29 +2918,7 @@ impl FlowRun {
         }
 
         if snapshot.failed_checks > 0 {
-            if self.fix_checks_attempts >= self.policy.fix_checks_attempts_max {
-                let detail = format!(
-                    "checks still fail after {} fix attempts",
-                    self.policy.fix_checks_attempts_max
-                );
-                self.pause_land_wait(PauseReason::FixChecksAttemptsExhausted, detail, effects);
-                return;
-            }
-            self.fix_checks_attempts += 1;
-            assert!(self.fix_checks_attempts <= self.policy.fix_checks_attempts_max);
-            self.phase = FlowPhase::Landing(LandState::FetchingChecks { expected_head });
-            effects.push(FlowEffect::KeepChecks {
-                worktree: self.worktree,
-                pr_url: snapshot.url,
-            });
-            return;
-        }
-
-        if needs_rebase {
-            assert!(
-                self.awaits_turn(),
-                "a flow that needs a rebase waits its turn"
-            );
+            self.start_fix_checks(expected_head, snapshot.url, effects);
             return;
         }
 
@@ -2838,25 +2947,27 @@ impl FlowRun {
                 self.pause_land_wait(PauseReason::PullRequestUnstable, detail, effects);
             }
             MergeStateStatus::Clean | MergeStateStatus::HasHooks => {
-                if !may_take_turn {
+                if may_take_turn {
+                    self.take_turn(now_secs);
+                    if self.mode == FlowMode::Unattended {
+                        self.confirm_merge(snapshot.url, expected_head, effects);
+                        return;
+                    }
+                    self.phase = FlowPhase::ConfirmingMerge {
+                        pr_url: snapshot.url,
+                        expected_head,
+                    };
+                    effects.push(FlowEffect::Alert {
+                        worktree: self.worktree,
+                        title: "Flow ready to merge".to_owned(),
+                        detail: clamp_reason(&format!(
+                            "{url} is clean; advance the flow to merge it"
+                        )),
+                        urgent: false,
+                    });
+                } else {
                     self.join_line(now_secs);
-                    return;
                 }
-                self.take_turn(now_secs);
-                if self.mode == FlowMode::Unattended {
-                    self.confirm_merge(snapshot.url, expected_head, effects);
-                    return;
-                }
-                self.phase = FlowPhase::ConfirmingMerge {
-                    pr_url: snapshot.url,
-                    expected_head,
-                };
-                effects.push(FlowEffect::Alert {
-                    worktree: self.worktree,
-                    title: "Flow ready to merge".to_owned(),
-                    detail: clamp_reason(&format!("{url} is clean; advance the flow to merge it")),
-                    urgent: false,
-                });
             }
             MergeStateStatus::Draft
             | MergeStateStatus::Unknown
@@ -3338,7 +3449,7 @@ impl FlowRegistry {
             if !run.holds_turn() {
                 continue;
             }
-            let Some(repository) = run.landing_repository() else {
+            let Some(repository) = run.landing_repository_key() else {
                 return Err(format!(
                     "flow {worktree} holds a turn to land with no pull request"
                 ));
@@ -3357,53 +3468,69 @@ impl FlowRegistry {
         assert!(turns.is_ok(), "landing turn invariant broken: {turns:?}");
     }
 
-    fn turn_free_for(&self, worktree: WorktreeId, page: &PullPage, now_secs: u64) -> bool {
-        let repository = landing_repository(page);
+    fn turn_free_for(&self, worktree: WorktreeId, page: &PullPage, now_secs: u64) -> TurnAccess {
+        assert!(self.flows.len() <= FLOWS_MAX);
         let Some(run) = self.flows.get(&worktree) else {
-            return true;
+            return TurnAccess::Free;
         };
-        let ticket = (run.turn.since_secs().unwrap_or(now_secs), worktree);
-        let same_repository =
-            |other: &FlowRun| other.landing_repository().as_deref() == Some(repository.as_str());
-        !self
-            .flows
-            .iter()
-            .filter(|&(&id, other)| id != worktree && same_repository(other))
-            .any(|(&id, other)| {
-                other.holds_turn()
-                    || (other.awaits_turn()
-                        && other
-                            .turn
-                            .since_secs()
-                            .is_some_and(|since| (since, id) < ticket))
-            })
-    }
-
-    fn line_detail(&self, worktree: WorktreeId, run: &FlowRun) -> Option<String> {
-        if !run.awaits_turn() {
-            return None;
-        }
-        let repository = run.landing_repository()?;
-        let ticket = (run.turn.since_secs()?, worktree);
-        let mut holder = None;
-        let mut ahead = 0_usize;
+        let own_since = if run.same_landing_repository(page) {
+            run.turn.since_secs().unwrap_or(now_secs)
+        } else {
+            now_secs
+        };
+        let ticket = (own_since, worktree);
         for (&id, other) in &self.flows {
-            if id == worktree || other.landing_repository().as_deref() != Some(&repository) {
+            if id == worktree || !other.same_landing_repository(page) {
                 continue;
             }
             if other.holds_turn() {
-                let asks = matches!(other.phase, FlowPhase::ConfirmingMerge { .. });
-                holder = other.last_pr_url.as_ref().map(|page| (page.number(), asks));
-            } else if other.awaits_turn()
-                && other
-                    .turn
-                    .since_secs()
-                    .is_some_and(|since| (since, id) < ticket)
+                return TurnAccess::Taken;
+            }
+            if let LandTurn::InLine { since_secs } = other.turn
+                && (since_secs, id) < ticket
             {
-                ahead += 1;
+                return TurnAccess::Taken;
             }
         }
-        assert!(ahead < FLOWS_MAX);
+        TurnAccess::Free
+    }
+
+    fn line_detail(&self, worktree: WorktreeId, run: &FlowRun) -> Option<String> {
+        assert!(self.flows.len() <= FLOWS_MAX);
+        let LandTurn::InLine { since_secs } = run.turn else {
+            return None;
+        };
+        let page = run
+            .last_pr_url
+            .as_ref()
+            .expect("an in-line flow knows its pull request");
+        let ticket = (since_secs, worktree);
+        let mut holder = None;
+        let mut ahead_count = 0_usize;
+        for (&id, other) in &self.flows {
+            if id == worktree || !other.same_landing_repository(page) {
+                continue;
+            }
+            if other.holds_turn() {
+                assert!(
+                    holder.is_none(),
+                    "at most one flow holds a repository's turn"
+                );
+                let asks = matches!(other.phase, FlowPhase::ConfirmingMerge { .. });
+                let holder_page = other
+                    .last_pr_url
+                    .as_ref()
+                    .expect("a turn holder knows its pull request");
+                holder = Some((holder_page.number(), asks));
+            } else if let LandTurn::InLine {
+                since_secs: other_since,
+            } = other.turn
+                && (other_since, id) < ticket
+            {
+                ahead_count += 1;
+            }
+        }
+        assert!(ahead_count < FLOWS_MAX);
         let first = |number, asks| {
             if asks {
                 format!("#{number} lands first, once you merge it")
@@ -3411,29 +3538,34 @@ impl FlowRegistry {
                 format!("#{number} lands first")
             }
         };
-        let waits = match (holder, ahead) {
+        let waits = match (holder, ahead_count) {
             (Some((number, asks)), 0) => {
                 format!("waiting its turn to land: {}", first(number, asks))
             }
             (Some((number, asks)), _) => format!(
-                "waiting its turn to land: {}, then {ahead} more",
+                "waiting its turn to land: {}, then {ahead_count} more",
                 first(number, asks)
             ),
             (None, 0) => "waiting its turn to land: next in line".to_owned(),
             (None, 1) => "waiting its turn to land: 1 flow is ahead".to_owned(),
-            (None, _) => format!("waiting its turn to land: {ahead} flows are ahead"),
+            (None, _) => format!("waiting its turn to land: {ahead_count} flows are ahead"),
         };
         Some(clamp_reason(&waits))
+    }
+
+    fn summary_for(&self, worktree: WorktreeId, run: &FlowRun) -> FlowSummary {
+        assert_eq!(run.worktree, worktree);
+        let mut summary = run.summary();
+        if let Some(detail) = self.line_detail(worktree, run) {
+            summary.detail = Some(detail);
+        }
+        summary
     }
 
     #[must_use]
     pub fn summary(&self, worktree: WorktreeId) -> Option<FlowSummary> {
         let run = self.flows.get(&worktree)?;
-        let mut summary = run.summary();
-        if let Some(detail) = self.line_detail(worktree, run) {
-            summary.detail = Some(detail);
-        }
-        Some(summary)
+        Some(self.summary_for(worktree, run))
     }
 
     pub fn start(
@@ -3478,16 +3610,16 @@ impl FlowRegistry {
     }
 
     pub fn handle(&mut self, worktree: WorktreeId, event: FlowEvent) -> Vec<FlowEffect> {
-        let turn_free = match &event {
+        let turn_access = match &event {
             FlowEvent::PrSnapshot { snapshot, now_secs } => {
                 self.turn_free_for(worktree, &snapshot.url, *now_secs)
             }
-            _ => true,
+            _ => TurnAccess::Free,
         };
         let Some(run) = self.flows.get_mut(&worktree) else {
             return Vec::new();
         };
-        let effects = run.handle_in_line(event, turn_free);
+        let effects = run.handle_in_line(event, turn_access);
         assert!(self.flows.len() <= FLOWS_MAX);
         self.assert_turns();
         effects
@@ -3530,9 +3662,10 @@ impl FlowRegistry {
 
     #[must_use]
     pub fn summaries(&self) -> BTreeMap<WorktreeId, FlowSummary> {
+        assert!(self.flows.len() <= FLOWS_MAX);
         self.flows
-            .keys()
-            .filter_map(|&id| Some((id, self.summary(id)?)))
+            .iter()
+            .map(|(&id, run)| (id, self.summary_for(id, run)))
             .collect()
     }
 
@@ -3545,10 +3678,6 @@ impl FlowRegistry {
     pub fn is_empty(&self) -> bool {
         self.flows.is_empty()
     }
-}
-
-fn landing_repository(page: &PullPage) -> String {
-    format!("{}/{}", page.host(), page.repository()).to_ascii_lowercase()
 }
 
 fn validate_onto(onto: &str) -> Result<(), String> {
@@ -5577,6 +5706,136 @@ mod tests {
         assert_eq!(polled(&mut registry, 1, renamed('a'), 1310), vec![]);
         assert!(registry.get(wt(1)).unwrap().awaits_turn());
         assert!(registry.validate().is_ok());
+    }
+
+    #[test]
+    fn a_stale_snapshot_from_another_repository_does_not_drop_a_rebasing_holders_turn() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        assert_eq!(
+            polled(&mut registry, 1, green('a', MergeStateStatus::Behind), 1100),
+            rebases(1)
+        );
+        assert!(registry.get(wt(1)).unwrap().holds_turn());
+        let mut stale = green('a', MergeStateStatus::Behind);
+        stale.url = PullPage::parse("https://github.com/owner/renamed/pull/42").unwrap();
+        assert_eq!(polled(&mut registry, 1, stale, 1110), vec![]);
+        assert_eq!(
+            registry.get(wt(1)).unwrap().turn,
+            LandTurn::Held { since_secs: 1100 }
+        );
+    }
+
+    #[test]
+    fn an_asking_holder_updates_its_pr_on_rename_or_joins_the_line_when_taken() {
+        let renamed = |head: char, number: u32| {
+            let mut snapshot = green(head, MergeStateStatus::Clean);
+            snapshot.url =
+                PullPage::parse(&format!("https://github.com/owner/renamed/pull/{number}"))
+                    .unwrap();
+            snapshot
+        };
+
+        let mut free_case = FlowRegistry::default();
+        landing_in(&mut free_case, 1, FlowMode::Interactive, 'a');
+        polled(&mut free_case, 1, green('a', MergeStateStatus::Clean), 1100);
+        assert_eq!(polled(&mut free_case, 1, renamed('a', 42), 1200), vec![]);
+        let run = free_case.get(wt(1)).unwrap();
+        assert_eq!(run.turn, LandTurn::Held { since_secs: 1200 });
+        assert_eq!(
+            run.phase,
+            FlowPhase::ConfirmingMerge {
+                pr_url: renamed('a', 42).url,
+                expected_head: oid('a'),
+            }
+        );
+
+        let mut taken_case = FlowRegistry::default();
+        landing_in(&mut taken_case, 1, FlowMode::Interactive, 'a');
+        landing_in(&mut taken_case, 2, FlowMode::Unattended, 'b');
+        polled(
+            &mut taken_case,
+            1,
+            green('a', MergeStateStatus::Clean),
+            1100,
+        );
+        let mut behind_renamed = renamed('b', 43);
+        behind_renamed.merge_state = MergeStateStatus::Behind;
+        assert_eq!(polled(&mut taken_case, 2, behind_renamed, 1150), rebases(2));
+        assert_eq!(polled(&mut taken_case, 1, renamed('a', 42), 1200), vec![]);
+        let run = taken_case.get(wt(1)).unwrap();
+        assert_eq!(run.turn, LandTurn::InLine { since_secs: 1200 });
+        assert!(matches!(
+            run.phase,
+            FlowPhase::Landing(LandState::WaitingPr { .. })
+        ));
+        assert!(taken_case.validate().is_ok());
+    }
+
+    #[test]
+    fn a_flow_from_a_renamed_repository_does_not_jump_ahead_of_flows_already_in_line() {
+        let mut registry = FlowRegistry::default();
+        for (worktree, head) in [(1, 'a'), (2, 'b'), (3, 'c')] {
+            landing_in(&mut registry, worktree, FlowMode::Unattended, head);
+        }
+        let behind = MergeStateStatus::Behind;
+        assert_eq!(
+            polled(&mut registry, 1, green('a', behind), 1100),
+            rebases(1)
+        );
+        registry.handle(wt(1), FlowEvent::RebaseFinished(RebaseOutcome::Already));
+        registry.handle(
+            wt(1),
+            FlowEvent::PushFinished {
+                result: Ok(oid('a')),
+                now_secs: 1150,
+            },
+        );
+        let renamed = |head: char| {
+            let mut snapshot = green(head, behind);
+            snapshot.url = PullPage::parse("https://github.com/owner/renamed/pull/42").unwrap();
+            snapshot
+        };
+        assert_eq!(polled(&mut registry, 3, renamed('c'), 1200), rebases(3));
+        assert_eq!(polled(&mut registry, 2, renamed('b'), 1250), vec![]);
+        assert_eq!(
+            registry.get(wt(2)).unwrap().turn,
+            LandTurn::InLine { since_secs: 1250 }
+        );
+        registry.control(wt(3), FlowControl::Abort).unwrap();
+
+        assert_eq!(polled(&mut registry, 1, renamed('a'), 1300), vec![]);
+        assert_eq!(
+            registry.get(wt(1)).unwrap().turn,
+            LandTurn::InLine { since_secs: 1300 }
+        );
+        assert_eq!(polled(&mut registry, 2, renamed('b'), 1310), rebases(2));
+    }
+
+    #[test]
+    fn an_in_line_flow_whose_head_drifts_steps_out_of_line_so_others_are_not_blocked() {
+        let mut registry = FlowRegistry::default();
+        for (worktree, head) in [(1, 'a'), (2, 'b'), (3, 'c')] {
+            landing_in(&mut registry, worktree, FlowMode::Unattended, head);
+        }
+        let behind = MergeStateStatus::Behind;
+        assert_eq!(
+            polled(&mut registry, 1, green('a', behind), 1100),
+            rebases(1)
+        );
+        assert_eq!(polled(&mut registry, 2, green('b', behind), 1110), vec![]);
+        assert_eq!(polled(&mut registry, 3, green('c', behind), 1120), vec![]);
+        registry.control(wt(1), FlowControl::Abort).unwrap();
+
+        assert_eq!(polled(&mut registry, 2, green('f', behind), 1200), vec![]);
+        assert_eq!(
+            registry.get(wt(2)).unwrap().turn,
+            LandTurn::Placed { since_secs: 1110 }
+        );
+        assert_eq!(
+            polled(&mut registry, 3, green('c', behind), 1210),
+            rebases(3)
+        );
     }
 
     #[test]
