@@ -67,11 +67,22 @@ in
         awk '/^INVARIANTS?$/ { on = 1; next } /^[A-Z_]+/ { on = 0 } on && NF == 1 { print $1 }' "$1"
       }
 
+      listed() {
+        local wanted="$1" item
+        shift
+        for item in "$@"; do
+          if [[ $item == "$wanted" ]]; then
+            return 0
+          fi
+        done
+        return 1
+      }
+
       check() {
         local spec="$1" config="$2" said code=0
         said="$(everystate -json -workers auto -config "$config" "$spec.tla")" || code=$?
         jq -r --arg code "$code" '[.status, (.name // "-"), (.distinct | tostring), $code] | @tsv' <<<"$said" 2>/dev/null ||
-          printf 'unreadable\t\t\t%s\n' "$code"
+          printf 'unreadable\t-\t-\t%s\n' "$code"
       }
 
       specs=(*.tla)
@@ -106,7 +117,8 @@ in
           fail "$config: name it broken/<Spec>.<Guard>.cfg after a spec in $PWD"
           continue
         fi
-        if ! guards "$spec.cfg" | grep -qx -- "$guard"; then
+        mapfile -t guarded < <(guards "$spec.cfg")
+        if ! listed "$guard" "''${guarded[@]}"; then
           fail "$config: $spec.cfg sets no guard $guard = TRUE"
           continue
         fi
@@ -116,8 +128,16 @@ in
         fi
         mapfile -t expected < <(invariants "$config")
         IFS=$'\t' read -r verdict invariant _ code < <(check "$spec" "$config")
-        if [[ $verdict != invariant || $code != 12 ]] || ! printf '%s\n' "''${expected[@]}" | grep -qx -- "$invariant"; then
-          fail "$config: expected ''${expected[*]} to break without $guard, everystate says $verdict $invariant (exit $code)"
+        if [[ $verdict != invariant ]]; then
+          fail "$config: expected ''${expected[*]} to break without $guard, everystate says $verdict (exit $code)"
+          continue
+        fi
+        if [[ $code != 12 ]]; then
+          fail "$config: everystate reports $invariant broken but exits $code, not 12"
+          continue
+        fi
+        if ! listed "$invariant" "''${expected[@]}"; then
+          fail "$config: expected ''${expected[*]} to break without $guard, but $invariant broke"
           continue
         fi
         broken[$spec.$invariant]=1

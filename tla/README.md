@@ -9,7 +9,7 @@ daemon startup and shutdown change.
 |---|---|---|
 | [`FlowLifecycle.tla`](FlowLifecycle.tla) | `flows` ↔ `layouts` ↔ `core` ↔ the flow worker threads | 1,760 |
 | [`MuxReconcile.tla`](MuxReconcile.tla) | `layouts` ↔ `owns` ↔ `lune-mux` | 138 |
-| [`DaemonStartup.tla`](DaemonStartup.tla) | `lune::daemon::reach` ↔ luned's lock, socket and drain | 414 |
+| [`DaemonStartup.tla`](DaemonStartup.tla) | `lune::daemon::reach` ↔ luned's lock, socket and drain | 330 |
 
 The repo bans comments in code, and that includes these specs. What they mean, and where each part lives in the Rust,
 is written down here instead.
@@ -176,8 +176,8 @@ Invariant:
 - `ClientNeverStarvedToTimeout`: `c1` never fails its 5 s deadline because a draining luned still held `luned.lock`, or
   because its own luned was stopped and `reach` stopped trying.
 
-Bounds: luneds 1..3; a clock of 0..6; one drain (luned 1 at t = 0); at most one external SIGTERM (luned 1 or 2); only
-`c1` runs, and `c2` exists only as the SIGTERM's source.
+Bounds: luneds 1..3; a clock of 0..6; one drain (luned 1 at t = 0); at most one external SIGTERM in a run, to luned 1
+or 2; one client, `c1`.
 
 Where the model differs from the code at `34e4026`:
 

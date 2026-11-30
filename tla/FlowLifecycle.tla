@@ -52,14 +52,22 @@ Init ==
 
 TypeOK ==
     /\ layoutsHasW \in BOOLEAN
+    /\ coreProjectsQueue \in Seq(BOOLEAN)
+    /\ Len(coreProjectsQueue) <= 2
     /\ coreHasW \in BOOLEAN
+    /\ flowsWorktreeQueue \in Seq(BOOLEAN)
+    /\ Len(flowsWorktreeQueue) <= 2
     /\ flowState \in {"none", "running_unattended", "running_interactive", "waiting_interactive", "paused"}
     /\ flowView \in 0..MaxViews
-    /\ flowGen \in 0..6
+    /\ flowState = "none" => flowView = 0
+    /\ flowGen \in 0..5
     /\ flowStarted \in BOOLEAN
     /\ flowAborted \in BOOLEAN
     /\ nextViewId \in 1..(MaxViews + 1)
     /\ views \in [ViewIds -> {"unused", "running_step", "running_interactive", "running_takeover", "exited", "closed"}]
+    /\ openWorkers \subseteq [gen : 1..5, kind : {"unattended", "interactive"}, state : {"spawning", "opened"}, view : 0..MaxViews]
+    /\ \A w \in openWorkers : (w.state = "spawning") = (w.view = 0)
+    /\ takeoverWorkers \subseteq [gen : 1..5, stoppedView : 0..MaxViews, state : {"waiting", "ready", "done", "opened_stale"}]
 
 -----------------------------------------------------------------------------
 

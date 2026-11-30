@@ -45,14 +45,19 @@ Init ==
     /\ ownsToLayouts = << >>
 
 TypeOK ==
-    /\ clock \in 0..5
+    /\ clock \in 1..5
     /\ muxGen \in 0..2
     /\ muxLive \in [Views -> 0..2]
+    /\ muxPending \subseteq [view : Views, gen : 1..2, timedOut : BOOLEAN]
     /\ storeViews \subseteq Views
+    /\ known \in [Views -> [present : BOOLEAN, gen : 0..2, heard : {"none", "seen", "made"}, madeAt : 0..5]]
+    /\ \A v \in Views : known[v].present \/ known[v] = Unknown
     /\ ownsWoken \in BOOLEAN
     /\ ownsState \in {"sleeping", "watching"}
     /\ ownsGen \in 0..2
     /\ ownsSince \in 0..5
+    /\ ownsToLayouts \in Seq([kind : {"emptied", "crashed"}, since : 0..5])
+    /\ Len(ownsToLayouts) <= 2
 
 -----------------------------------------------------------------------------
 
