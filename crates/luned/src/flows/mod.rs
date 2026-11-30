@@ -604,8 +604,8 @@ impl Actor {
         self.dispatch(effects, worker_tx);
         self.flush_dirty();
         self.registry
-            .get(worktree)
-            .map(|run| summary_to_api(&run.summary()))
+            .summary(worktree)
+            .map(|summary| summary_to_api(&summary))
             .ok_or_else(|| "flow ended immediately on start".to_owned())
     }
 
@@ -656,8 +656,8 @@ impl Actor {
         }
         Ok(self
             .registry
-            .get(worktree)
-            .map(|run| summary_to_api(&run.summary())))
+            .summary(worktree)
+            .map(|summary| summary_to_api(&summary)))
     }
 
     fn tell_core(&mut self) {
