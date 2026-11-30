@@ -1289,6 +1289,7 @@ mod tests {
                 branch: branch.clone(),
                 repository: None,
                 pull_request: None,
+                issue: None,
             }),
         };
         let worktree = menu::WorktreeRow {
@@ -1298,6 +1299,7 @@ mod tests {
             branch,
             repository: None,
             pull_request: None,
+            issue: None,
             arranged: None,
             flow: None,
         };
@@ -1604,6 +1606,7 @@ mod tests {
                 branch: branch.clone(),
                 repository: None,
                 pull_request: None,
+                issue: None,
                 arranged: None,
                 flow: None,
             },
@@ -1614,6 +1617,7 @@ mod tests {
                     branch,
                     repository: None,
                     pull_request: None,
+                    issue: None,
                 }),
             },
             menu::Origin::Sidebar,

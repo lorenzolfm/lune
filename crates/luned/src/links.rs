@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
+use lune_protocol::github::IssuePage;
 use lune_protocol::said::Said;
 use tokio::time::timeout;
 use tonic::{Code, Status};
@@ -26,7 +27,7 @@ use crate::api::{On, PasteRequest, PasteResponse};
 use crate::git::{self, Common, Git, NamedBranch, Symbolic, directory_gone, one_line};
 use crate::program::{self, Ran};
 use crate::projects::{self, SPOT_LOOK};
-use crate::{Destination, Directory, remote, zoxide};
+use crate::{Destination, Directory, github, log, remote, zoxide};
 
 pub(crate) mod sync;
 
@@ -1022,8 +1023,26 @@ fn ready(
         Kind::Pull | Kind::Issue => worktree(&repository, &link.wt())?,
     };
     let ready = opened_worktree(folder, worked, work)?;
+    remember(&ready, link);
     synced(ready.folder.as_str(), link, wanted, remote)?;
     Ok(ready)
+}
+
+fn remember(ready: &Ready<usize>, link: &Link) {
+    let Some(branch) = link.branch() else {
+        return;
+    };
+    if ready.branch.as_ref().map(Said::as_str) != Some(branch.as_str()) {
+        return;
+    }
+    let dir = ready.folder.as_str();
+    let issue = IssuePage::parse(&link.url()).expect("an issue's link is an issue's page");
+    if let Err(why) = github::remember_issue(dir, &branch, &issue) {
+        log::say(&format!(
+            "{dir} works on {} unremembered: {why}",
+            link.url()
+        ));
+    }
 }
 
 fn synced(dir: &str, link: &Link, wanted: Wanted, remote: Option<&str>) -> Result<(), Unready> {

@@ -8,7 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::Dir;
-use lune_protocol::github::{Mergeability, PullPage, PullRequest, State, Verdict};
+use lune_protocol::github::{
+    Issue, IssuePage, IssueState, Mergeability, PullPage, PullRequest, State, Verdict,
+};
 use serde::Deserialize;
 
 use crate::checks;
@@ -33,13 +35,19 @@ const NONE: [&str; 2] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub branch: String,
-    pub pull_request: PullRequest,
+    pub pull_request: Option<PullRequest>,
+    pub issue: Option<Issue>,
 }
 
 const VIEWED: &str = concat!(
     "state,isDraft,url,baseRefName,headRefName,headRefOid,author,headRepository,",
-    "headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision",
+    "headRepositoryOwner,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,",
+    "closingIssuesReferences",
 );
+
+const STORED_ISSUE: &str = "lune-issue";
+
+const CLOSES_MAX: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +69,13 @@ struct Viewed {
     merge_state_status: Option<GhMergeState>,
     #[serde(default)]
     review_decision: Option<GhReviewDecision>,
+    #[serde(default)]
+    closing_issues_references: Vec<Closes>,
+}
+
+#[derive(Deserialize)]
+struct Closes {
+    url: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -127,6 +142,7 @@ pub struct Pulled {
     pub head_repository: Option<RepositoryName>,
     pub mergeable: lune_domain::flows::Mergeable,
     pub merge_state: lune_domain::flows::MergeStateStatus,
+    pub closes: Vec<IssuePage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,6 +211,12 @@ fn parse(said: &[u8]) -> Result<Pulled, String> {
     };
     let mergeable = flow_mergeable(viewed.mergeable);
     let merge_state = flow_merge_state(viewed.merge_state_status, viewed.review_decision);
+    let closes = viewed
+        .closing_issues_references
+        .iter()
+        .take(CLOSES_MAX)
+        .filter_map(|closes| IssuePage::parse(&closes.url).ok())
+        .collect();
     Ok(Pulled {
         pull_request: PullRequest {
             page,
@@ -211,6 +233,7 @@ fn parse(said: &[u8]) -> Result<Pulled, String> {
         head_repository,
         mergeable,
         merge_state,
+        closes,
     })
 }
 
@@ -504,6 +527,151 @@ pub fn based_on(dir: &str, repository: &RepositoryName, branch: &str) -> Result<
     })
 }
 
+fn stored_issue_key(branch: &str) -> String {
+    format!("branch.{branch}.{STORED_ISSUE}")
+}
+
+pub fn remember_issue(dir: &str, branch: &str, issue: &IssuePage) -> Result<(), String> {
+    let key = stored_issue_key(branch);
+    git::says(dir, "config", &[], &[key.as_str(), issue.url()])?;
+    Ok(())
+}
+
+fn stored_issue(dir: &str, branch: &str) -> Result<Option<IssuePage>, String> {
+    let key = stored_issue_key(branch);
+    let said = git::says(dir, "config", &["--get", "--default", ""], &[key.as_str()])?;
+    if said.is_empty() {
+        return Ok(None);
+    }
+    IssuePage::parse(&said)
+        .map(Some)
+        .map_err(|why| format!("{key} in {dir} names no issue: {why}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Issued {
+    asked: IssuePage,
+    page: IssuePage,
+    state: IssueState,
+    others: u32,
+    at: Instant,
+}
+
+impl Issued {
+    fn issue(&self) -> Issue {
+        Issue {
+            page: self.page.clone(),
+            state: self.state,
+            others: self.others,
+        }
+    }
+}
+
+fn shown(stored: Option<IssuePage>, closes: &[IssuePage]) -> Option<(IssuePage, u32)> {
+    let shown = stored.or_else(|| closes.first().cloned())?;
+    let others = closes.iter().filter(|page| !page.is(&shown)).count();
+    let others = u32::try_from(others).expect("a pull request's closed issues are bounded");
+    Some((shown, others))
+}
+
+fn closes_of(pulled: Option<&Pulled>) -> &[IssuePage] {
+    let closes = |pulled: &Pulled| pulled.pull_request.state != State::Closed;
+    pulled
+        .filter(|pulled| closes(pulled))
+        .map_or(&[], |pulled| &pulled.closes)
+}
+
+fn issued(
+    dir: &str,
+    branch: &str,
+    closes: &[IssuePage],
+    was: Option<&Issued>,
+    (now, fresh_for): (Instant, Duration),
+) -> Result<Option<Issued>, String> {
+    let Some((asked, others)) = shown(stored_issue(dir, branch)?, closes) else {
+        return Ok(None);
+    };
+    let fresh = |was: &&Issued| was.asked.is(&asked) && now.duration_since(was.at) < fresh_for;
+    if let Some(was) = was.filter(fresh) {
+        return Ok(Some(Issued {
+            others,
+            ..was.clone()
+        }));
+    }
+    let (page, state) = issue_state(dir, &asked)?;
+    Ok(Some(Issued {
+        asked,
+        page,
+        state,
+        others,
+        at: now,
+    }))
+}
+
+#[derive(Deserialize)]
+struct IssueViewed {
+    url: String,
+    state: IssueStands,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum IssueStands {
+    Open,
+    Closed,
+}
+
+fn issue_viewed(said: &[u8]) -> Result<(IssuePage, IssueState), String> {
+    let viewed: IssueViewed = serde_json::from_slice(said).map_err(|error| error.to_string())?;
+    let page = IssuePage::parse(&viewed.url)?;
+    let state = match viewed.state {
+        IssueStands::Open => IssueState::Open,
+        IssueStands::Closed => IssueState::Closed,
+    };
+    Ok((page, state))
+}
+
+fn issue_state(dir: &str, issue: &IssuePage) -> Result<(IssuePage, IssueState), String> {
+    let asked = format!("gh issue view {}", issue.url());
+    let mut gh = Command::new("gh");
+    git::local(
+        gh.args(["issue", "view", issue.url(), "--json", "url,state"])
+            .current_dir(dir),
+    );
+    let ran = program::run(&mut gh, LIMIT)
+        .map_err(|error| format!("{asked} could not be run: {error}"))?;
+    let said = ran.answer().map_err(|why| format!("{asked}: {why}"))?;
+    issue_viewed(&said).map_err(|why| format!("{asked} said what does not read: {why}"))
+}
+
+enum IssueSaid {
+    Kept,
+    Now(Option<Issued>),
+    Failed(String),
+}
+
+fn issue_said(
+    dir: &str,
+    branch: &str,
+    said: &Result<Answer, String>,
+    was: Option<&Issued>,
+    fresh_for: Duration,
+) -> IssueSaid {
+    let pulled = match said {
+        Ok(Answer::Stayed(pulled) | Answer::Partly { own: pulled, .. }) => pulled.as_ref(),
+        Ok(Answer::Moved) | Err(_) => return IssueSaid::Kept,
+    };
+    let closes = closes_of(pulled);
+    let asked = panics::contained(|| issued(dir, branch, closes, was, (Instant::now(), fresh_for)));
+    match asked {
+        Ok(Ok(now)) => IssueSaid::Now(now),
+        Ok(Err(why)) => IssueSaid::Failed(why),
+        Err(Panicked) => {
+            IssueSaid::Failed(format!("gh's ask about the issue of {branch} panicked"))
+        }
+    }
+}
+
 pub fn logged_in(host: &str) -> Result<String, String> {
     let mut gh = Command::new("gh");
     git::local(gh.args(["api", "user", "--hostname", host, "--jq", ".login"]));
@@ -588,9 +756,27 @@ struct Asked {
     said: Option<Said>,
     failed: u32,
     trouble: Option<String>,
+    issue: Option<Issued>,
 }
 
 impl Asked {
+    fn issue(&self) -> Option<Issue> {
+        self.issue.as_ref().map(Issued::issue)
+    }
+
+    fn hear_issue(&mut self, said: IssueSaid) {
+        match said {
+            IssueSaid::Kept => {}
+            IssueSaid::Now(issue) => self.issue = issue,
+            IssueSaid::Failed(why) => {
+                self.trouble = Some(match self.trouble.take() {
+                    Some(trouble) => format!("{trouble}; {why}"),
+                    None => why,
+                });
+            }
+        }
+    }
+
     fn found(&self) -> Option<PullRequest> {
         let found = self.said.as_ref()?.found.clone()?;
         Some(PullRequest {
@@ -631,13 +817,14 @@ impl Ask {
 struct Answered {
     branch: Branch,
     said: Result<Answer, String>,
+    issue: IssueSaid,
 }
 
 fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> Asked {
     let now = Instant::now();
-    let (before, failed, rested) = match was {
-        Some(was) => (was.said, was.failed, Some(was.rest)),
-        None => (None, 0, None),
+    let (before, failed, rested, issue) = match was {
+        Some(was) => (was.said, was.failed, Some(was.rest), was.issue),
+        None => (None, 0, None, None),
     };
     let fresh = |found: Option<PullRequest>, trouble| {
         let change = |was| checks_changed(was, found.as_ref(), failed, now);
@@ -680,6 +867,7 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         said,
         failed,
         trouble,
+        issue,
     }
 }
 
@@ -736,9 +924,16 @@ pub fn follow(
                 let Some(branches) = core::ask(&core, core::Command::Branches) else {
                     return;
                 };
-                while let Ok(Answered { branch, said }) = answers.try_recv() {
+                while let Ok(Answered {
+                    branch,
+                    said,
+                    issue,
+                }) = answers.try_recv()
+                {
                     let was = asked.remove(&branch).and_then(Ask::into_asked);
-                    asked.insert(branch, Ask::Resting(answered(was, said, rests)));
+                    let mut now = answered(was, said, rests);
+                    now.hear_issue(issue);
+                    asked.insert(branch, Ask::Resting(now));
                 }
                 let now = Instant::now();
                 let due = |asked: &HashMap<Branch, Ask>, branch: &Branch| {
@@ -766,6 +961,10 @@ pub fn follow(
                     let dir = on[branch][0].as_str().to_owned();
                     let (of, forks) = (branch.clone(), Arc::clone(&forks));
                     let (answer, wake) = (answer.clone(), wake.clone());
+                    let was_issue = asked
+                        .get(branch)
+                        .and_then(Ask::asked)
+                        .and_then(|asked| asked.issue.clone());
                     let asks = thread::Builder::new()
                         .name("gh ask".to_owned())
                         .spawn(move || {
@@ -773,7 +972,14 @@ pub fn follow(
                                 .unwrap_or_else(|Panicked| {
                                     Err(format!("gh's ask about {} panicked", of.1))
                                 });
-                            if answer.send(Answered { branch: of, said }).is_ok() {
+                            let was = was_issue.as_ref();
+                            let issue = issue_said(&dir, &of.1, &said, was, rests.settled());
+                            let told = Answered {
+                                branch: of,
+                                said,
+                                issue,
+                            };
+                            if answer.send(told).is_ok() {
                                 let _ = wake.try_send(());
                             }
                         });
@@ -829,16 +1035,17 @@ fn tell(
 ) -> bool {
     let mut found = BTreeMap::new();
     for (branch, dirs) in on {
-        let Some(pull_request) = asked
-            .get(branch)
-            .and_then(Ask::asked)
-            .and_then(Asked::found)
-        else {
+        let Some(said) = asked.get(branch).and_then(Ask::asked) else {
             continue;
         };
+        let (pull_request, issue) = (said.found(), said.issue());
+        if pull_request.is_none() && issue.is_none() {
+            continue;
+        }
         let of = Found {
             branch: branch.1.clone(),
             pull_request,
+            issue,
         };
         found.extend(dirs.iter().map(|dir| (dir.clone(), of.clone())));
     }
@@ -853,10 +1060,14 @@ mod tests {
 
     use lune_protocol::github::{Checks, Mergeability, PullPage, PullRequest, State};
 
+    use lune_protocol::github::{IssuePage, IssueState};
+
     use super::{
-        Answer, Asked, Lineage, Pulled, RepositoryName, Rests, Said, answered, checks_changed,
-        fork_of, parse, standing, unpoisoned,
+        Answer, Asked, IssueSaid, Issued, Lineage, Pulled, RepositoryName, Rests, Said, answered,
+        checks_changed, closes_of, fork_of, issue_viewed, issued, parse, remember_issue, shown,
+        standing, stored_issue, unpoisoned,
     };
+    use crate::git;
 
     #[test]
     fn rests_refuse_pending_longer_than_settled() {
@@ -914,6 +1125,7 @@ mod tests {
             head_repository: None,
             mergeable: lune_domain::flows::Mergeable::Unknown,
             merge_state: lune_domain::flows::MergeStateStatus::Unknown,
+            closes: Vec::new(),
         }
     }
 
@@ -936,6 +1148,7 @@ mod tests {
             }),
             failed: 1,
             trouble: None,
+            issue: None,
         };
         let partly = |own| {
             Ok(Answer::Partly {
@@ -1328,5 +1541,135 @@ mod tests {
         let secs = Duration::from_secs;
         assert_eq!(rested, [120, 15, 30, 60, 120].map(secs));
         assert!(asked.found().is_some_and(|found| found.has_conflicts()));
+    }
+
+    fn issue(number: u32) -> IssuePage {
+        IssuePage::parse(&format!("https://github.com/owner/repo/issues/{number}")).unwrap()
+    }
+
+    #[test]
+    fn gh_says_which_issues_a_pull_request_closes() {
+        let said = r#"{"isDraft":false,"state":"OPEN","baseRefName":"main","headRefName":"fix",
+            "headRefOid":"abc","url":"https://github.com/owner/repo/pull/328",
+            "closingIssuesReferences":[
+                {"id":"I_1","number":299,"url":"https://github.com/owner/repo/issues/299",
+                 "repository":{"id":"R","name":"repo","owner":{"id":"U","login":"owner"}}},
+                {"number":5,"url":"https://github.com/owner/repo/pull/5"}]}"#;
+        let pulled = parse(said.as_bytes()).unwrap();
+        assert_eq!(
+            pulled.closes,
+            [issue(299)],
+            "a page of no issue is no issue"
+        );
+        let unsaid = said.replace("closingIssuesReferences", "unasked");
+        assert_eq!(parse(unsaid.as_bytes()).unwrap().closes, []);
+    }
+
+    #[test]
+    fn the_issue_shown_is_the_one_kept_else_the_first_closed() {
+        let closes = [issue(300), issue(299), issue(301)];
+        assert_eq!(shown(Some(issue(299)), &closes), Some((issue(299), 2)));
+        assert_eq!(shown(Some(issue(7)), &closes), Some((issue(7), 3)));
+        assert_eq!(shown(None, &closes), Some((issue(300), 2)));
+        assert_eq!(shown(Some(issue(7)), &[]), Some((issue(7), 0)));
+        assert_eq!(shown(None, &[]), None);
+    }
+
+    #[test]
+    fn only_a_pull_request_not_closed_unmerged_says_what_it_closes() {
+        let with = |state| Pulled {
+            closes: vec![issue(299)],
+            ..pulled(pull("owner/repo", 328, state))
+        };
+        let open = with(open_state(None, None));
+        assert_eq!(closes_of(Some(&open)), [issue(299)]);
+        assert_eq!(closes_of(Some(&with(State::Merged))), [issue(299)]);
+        assert_eq!(closes_of(Some(&with(State::Closed))), []);
+        assert_eq!(closes_of(None), []);
+    }
+
+    #[test]
+    fn gh_says_where_an_issue_stands() {
+        let url = "https://github.com/owner/repo/issues/299";
+        let said = |state: &str| format!(r#"{{"state":"{state}","url":"{url}"}}"#);
+        assert_eq!(
+            issue_viewed(said("OPEN").as_bytes()),
+            Ok((issue(299), IssueState::Open))
+        );
+        assert_eq!(
+            issue_viewed(said("CLOSED").as_bytes()),
+            Ok((issue(299), IssueState::Closed))
+        );
+        assert!(issue_viewed(said("MERGED").as_bytes()).is_err());
+        let pull = r#"{"state":"OPEN","url":"https://github.com/owner/repo/pull/5"}"#;
+        assert!(issue_viewed(pull.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_branch_keeps_the_issue_it_was_made_for_in_its_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_str().unwrap();
+        git::scratch(dir, &["init", "--quiet", "-b", "main"]).unwrap();
+        assert_eq!(stored_issue(dir, "issue-299"), Ok(None));
+        remember_issue(dir, "issue-299", &issue(299)).unwrap();
+        assert_eq!(stored_issue(dir, "issue-299"), Ok(Some(issue(299))));
+        assert_eq!(stored_issue(dir, "issue-300"), Ok(None));
+        let key = "branch.issue-300.lune-issue";
+        git::scratch(dir, &["config", key, "not a page"]).unwrap();
+        let read = stored_issue(dir, "issue-300").unwrap_err();
+        assert!(
+            read.starts_with(&format!("{key} in {dir} names no issue")),
+            "{read}"
+        );
+    }
+
+    #[test]
+    fn an_issue_asked_of_lately_is_not_asked_of_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_str().unwrap();
+        git::scratch(dir, &["init", "--quiet", "-b", "main"]).unwrap();
+        let at = Instant::now();
+        let fresh_for = Duration::from_mins(2);
+        let was = Issued {
+            asked: issue(299),
+            page: issue(299),
+            state: IssueState::Closed,
+            others: 0,
+            at,
+        };
+        let soon = (at + Duration::from_secs(1), fresh_for);
+        let closes = [issue(299), issue(300)];
+        let kept = issued(dir, "fix", &closes, Some(&was), soon).unwrap();
+        let wanted = Issued {
+            others: 1,
+            ..was.clone()
+        };
+        assert_eq!(kept, Some(wanted), "the state stands, the count is new");
+        assert_eq!(issued(dir, "fix", &[], Some(&was), soon), Ok(None));
+    }
+
+    #[test]
+    fn an_issue_gh_failed_on_stays_as_it_was_and_says_why() {
+        let rests = Rests::try_new(Duration::from_secs(15), Duration::from_mins(2)).unwrap();
+        let was = Issued {
+            asked: issue(299),
+            page: issue(299),
+            state: IssueState::Open,
+            others: 0,
+            at: Instant::now(),
+        };
+        let stayed = || Ok(Answer::Stayed(None));
+        let mut asked = answered(None, stayed(), rests);
+        asked.hear_issue(IssueSaid::Now(Some(was.clone())));
+        assert_eq!(asked.issue.as_ref(), Some(&was));
+        let mut asked = answered(Some(asked), Err("gh failed".to_owned()), rests);
+        asked.hear_issue(IssueSaid::Kept);
+        assert_eq!(asked.issue.as_ref(), Some(&was), "a failed ask keeps it");
+        asked.hear_issue(IssueSaid::Failed("gh issue view failed".to_owned()));
+        assert_eq!(asked.issue.as_ref(), Some(&was));
+        let trouble = asked.trouble.as_deref();
+        assert_eq!(trouble, Some("gh failed; gh issue view failed"));
+        asked.hear_issue(IssueSaid::Now(None));
+        assert_eq!(asked.issue, None, "an issue no longer shown is let go");
     }
 }

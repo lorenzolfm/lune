@@ -3753,6 +3753,7 @@ mod tests {
             branch: None,
             repository: None,
             pull_request: None,
+            issue: None,
             arranged: None,
             flow: None,
         }
@@ -3770,6 +3771,7 @@ mod tests {
                 branch: None,
                 repository: None,
                 pull_request: None,
+                issue: None,
             }),
         }
     }
@@ -6203,6 +6205,7 @@ mod tests {
                 branch: None,
                 repository: None,
                 pull_request: None,
+                issue: None,
             }),
         };
         let context = Context::of_view(

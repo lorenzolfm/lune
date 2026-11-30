@@ -128,8 +128,11 @@ commands. When they ask you for one, tell them which:
   "Advance" (`s n`), "Auto the rest" (`s u`), "Take over" (`s o`), "Resume"
   (`s r`), "Retry step" (`s t`), "Skip step" (`s s`), "Pause" (`s z`) and
   "Abort" (`s x`) control it.
-- "Issue" (`i`) runs "File…" (`i f`) or "Tackle link…" (`i l`). **Worktree** =>
-  "From link…" (`w l`) opens a worktree from an issue or PR link.
+- "Issue" (`i`) runs "File…" (`i f`) or "Tackle link…" (`i l`), and "Open"
+  (`i o`) or "Yank link" (`i y`) the issue a worktree works on: the one it was
+  made for, else the one its PR closes, shown as `#299` beside the PR's number.
+  **Worktree** => "From link…" (`w l`) opens a worktree from an issue or PR
+  link.
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` for
   /thermo-nuclear-review on a pull request, `s` to ship it, and `w` for its
   worktree. A pull request's link goes straight to its worktree when the

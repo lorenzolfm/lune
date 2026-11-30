@@ -13,7 +13,7 @@ use lune_domain::projects::{
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::git::{GitStatus, Head};
-use lune_protocol::github::PullRequest;
+use lune_protocol::github::{Issue, PullRequest};
 use lune_protocol::machine::MachineId;
 use lune_protocol::program_status::{ChildProgramStatus, ProgramPhase, ProgramStatus, bound_fair};
 use lune_protocol::said::Said;
@@ -296,6 +296,7 @@ pub struct Local {
     pub agents: Vec<api::Agent>,
     pub unread: u32,
     pub pull_requests: Vec<api::PullRequest>,
+    pub issues: Vec<api::Issue>,
     pub unread_files: Vec<api::UnreadFile>,
     pub sayings: Vec<api::Saying>,
     pub projects: api::projects::Held,
@@ -318,6 +319,7 @@ impl Local {
             agents: self.agents.clone(),
             unread: self.unread,
             pull_requests: self.pull_requests.clone(),
+            issues: self.issues.clone(),
             unread_files: self.unread_files.clone(),
             remotes,
             unread_hosts,
@@ -336,6 +338,7 @@ impl Local {
             agents: self.agents.clone(),
             unread: self.unread,
             pull_requests: self.pull_requests.clone(),
+            issues: self.issues.clone(),
             unread_files: self.unread_files.clone(),
             sayings: self.sayings.clone(),
             projects: Some(api::Projects {
@@ -756,6 +759,7 @@ impl Known {
             agents: Vec::new(),
             unread: 0,
             pull_requests: Vec::new(),
+            issues: Vec::new(),
             unread_files: Vec::new(),
             sayings: Vec::new(),
             projects: api::projects::Held::Unkept(initial_projects.to_owned()),
@@ -1077,10 +1081,18 @@ impl Known {
         }
     }
 
-    fn pull_request(&self, dir: &Dir) -> Option<&PullRequest> {
+    fn found(&self, dir: &Dir) -> Option<&Found> {
         let found = self.pull_requests.get(dir)?;
         let on_its_branch = self.branch(dir) == Some(found.branch.as_str());
-        on_its_branch.then_some(&found.pull_request)
+        on_its_branch.then_some(found)
+    }
+
+    fn pull_request(&self, dir: &Dir) -> Option<&PullRequest> {
+        self.found(dir)?.pull_request.as_ref()
+    }
+
+    fn issue(&self, dir: &Dir) -> Option<&Issue> {
+        self.found(dir)?.issue.as_ref()
     }
 
     fn branches(&self) -> BTreeMap<Dir, String> {
@@ -1326,6 +1338,12 @@ impl Known {
             .filter_map(|dir| Some(self.pull_request(dir)?.to_api(dir.as_str())))
             .collect::<Vec<_>>();
         assert!(pull_requests.len() <= lune_protocol::github::PULL_REQUESTS_MAX);
+        let issues = self
+            .pull_requests
+            .keys()
+            .filter_map(|dir| Some(self.issue(dir)?.to_api(dir.as_str())))
+            .collect::<Vec<_>>();
+        assert!(issues.len() <= lune_protocol::github::ISSUES_MAX);
         let git_statuses: Vec<_> = self
             .statuses
             .iter()
@@ -1337,6 +1355,7 @@ impl Known {
             agents,
             unread,
             pull_requests,
+            issues,
             unread_files,
             sayings: self.sayings.fresh(now),
             projects: self.built_projects(),

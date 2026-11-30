@@ -12,7 +12,7 @@ use lune_domain::projects::{
     self, Argv, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId,
 };
 use lune_domain::rows::FlowRow;
-use lune_protocol::github::{PullRequest, State};
+use lune_protocol::github::{Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 use luned::links::Branch;
@@ -929,6 +929,8 @@ impl Chain {
             | Offer::OpenWorktree(_)
             | Offer::OpenPull(_)
             | Offer::YankPull(_)
+            | Offer::OpenIssue(_)
+            | Offer::YankIssue(_)
             | Offer::Shortcut(_)
             | Offer::Brief(_)
             | Offer::Ask
@@ -1067,7 +1069,7 @@ pub enum Focus {
     View {
         project_dir: Directory,
         worktree: WorktreeRow,
-        view: ViewRow,
+        view: Box<ViewRow>,
     },
 }
 
@@ -1173,6 +1175,8 @@ enum Offer<'t> {
     Rebase(Rebases<'t>),
     OpenPull(Option<&'t PullRequest>),
     YankPull(Option<&'t PullRequest>),
+    OpenIssue(Option<&'t Issue>),
+    YankIssue(Option<&'t Issue>),
     FlowStartPr {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -1193,6 +1197,7 @@ pub struct WorktreeRow {
     pub branch: Option<Said>,
     pub repository: Option<String>,
     pub pull_request: Option<PullRequest>,
+    pub issue: Option<Issue>,
     pub arranged: Option<Arranged>,
     pub flow: Option<Box<FlowRow>>,
 }
@@ -1225,6 +1230,7 @@ pub struct Folder {
     pub branch: Option<Said>,
     pub repository: Option<String>,
     pub pull_request: Option<PullRequest>,
+    pub issue: Option<Issue>,
 }
 
 impl Cwd {
@@ -1321,7 +1327,7 @@ impl Context {
             focus: Focus::View {
                 project_dir,
                 worktree,
-                view,
+                view: Box::new(view),
             },
             origin,
         }
@@ -1625,15 +1631,9 @@ impl Context {
             Action::BriefEvery => Offer::Brief(Briefed::Every),
             Action::BriefThis => Offer::Brief(self.brief_session()),
             Action::BriefHighlighted => match &self.focus {
-                Focus::View {
-                    worktree,
-                    view:
-                        ViewRow {
-                            kind: ViewKind::Terminal { key, .. },
-                            ..
-                        },
-                    ..
-                } => {
+                Focus::View { worktree, view, .. }
+                    if let ViewKind::Terminal { key, .. } = &view.kind =>
+                {
                     let session = worktree.place.project.listed().name().session().clone();
                     Offer::Brief(Briefed::Agent(self.machine.clone(), session, *key))
                 }
@@ -1655,6 +1655,14 @@ impl Context {
             Action::YankPull => {
                 self.worktree_row()?;
                 Offer::YankPull(self.pull_request())
+            }
+            Action::OpenIssue => {
+                self.worktree_row()?;
+                Offer::OpenIssue(self.issue())
+            }
+            Action::YankIssue => {
+                self.worktree_row()?;
+                Offer::YankIssue(self.issue())
             }
             Action::FixChecks => match &self.focus {
                 Focus::View { worktree, view, .. } => {
@@ -1750,6 +1758,18 @@ impl Context {
                 .and_then(|folder| folder.pull_request.as_ref())
                 .or(worktree.pull_request.as_ref()),
             Focus::Worktree { worktree, .. } => worktree.pull_request.as_ref(),
+            Focus::Machine | Focus::Project(_) => None,
+        }
+    }
+
+    fn issue(&self) -> Option<&Issue> {
+        match &self.focus {
+            Focus::View { worktree, view, .. } => view
+                .cwd
+                .at()
+                .and_then(|folder| folder.issue.as_ref())
+                .or(worktree.issue.as_ref()),
+            Focus::Worktree { worktree, .. } => worktree.issue.as_ref(),
             Focus::Machine | Focus::Project(_) => None,
         }
     }
@@ -1997,6 +2017,18 @@ fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<Link, String> 
         format!(
             "#{}: luned says no link of it on github.com",
             pull_request.page.number()
+        )
+    })
+}
+
+fn github_issue_link(issue: Option<&Issue>) -> Result<Link, String> {
+    let Some(issue) = issue else {
+        return Err("no issue on this branch".to_owned());
+    };
+    Link::parse(issue.page.url()).ok_or_else(|| {
+        format!(
+            "#{}: luned says no link of it on github.com",
+            issue.number()
         )
     })
 }
@@ -2546,6 +2578,14 @@ impl InteractiveMenu {
                 Ok(link) => Did::Closed(Done::Copy(link)),
                 Err(reason) => wrong(reason),
             },
+            Offer::OpenIssue(issue) => match github_issue_link(issue) {
+                Ok(link) => Did::Closed(Done::Browse(link)),
+                Err(reason) => wrong(reason),
+            },
+            Offer::YankIssue(issue) => match github_issue_link(issue) {
+                Ok(link) => Did::Closed(Done::Copy(link)),
+                Err(reason) => wrong(reason),
+            },
             Offer::Shortcut(shortcut) => Did::Closed(Done::Shortcut(shortcut)),
             Offer::FlowStartPr { worktree, mode } => match FlowHarness::of(keys.agent.harness()) {
                 Ok(harness) => Did::Closed(Done::StartFlow {
@@ -2833,14 +2873,8 @@ impl InteractiveMenu {
     }
 
     pub fn reran(&mut self, ran: Ran) {
-        if let Focus::View {
-            view:
-                ViewRow {
-                    kind: ViewKind::Terminal { ran: current, .. },
-                    ..
-                },
-            ..
-        } = &mut self.context.focus
+        if let Focus::View { view, .. } = &mut self.context.focus
+            && let ViewKind::Terminal { ran: current, .. } = &mut view.kind
         {
             *current = ran;
         }
@@ -4683,6 +4717,7 @@ mod tests {
             branch: Said::new("feat/menu".to_owned()),
             repository: Some("/w/lune".to_owned()),
             pull_request: None,
+            issue: None,
         }
     }
 
@@ -4723,6 +4758,7 @@ mod tests {
             branch: folder.and_then(|f| f.branch.clone()),
             repository: folder.and_then(|f| f.repository.clone()),
             pull_request: folder.and_then(|f| f.pull_request.clone()),
+            issue: folder.and_then(|f| f.issue.clone()),
             arranged,
             flow: None,
         };
@@ -4802,6 +4838,7 @@ mod tests {
             branch: Said::new("feat/menu".to_owned()),
             repository: Some("/w/lune".to_owned()),
             pull_request: None,
+            issue: None,
             arranged: Some(Arranged::Tabs),
             flow: None,
         }
@@ -7531,6 +7568,7 @@ mod tests {
             branch: Said::new("main".to_owned()),
             repository: Some("/w/lune".to_owned()),
             pull_request: None,
+            issue: None,
         };
         let browser_row = ViewRow {
             kind: ViewKind::Browser(ViewId::of(30).unwrap()),
@@ -7569,6 +7607,7 @@ mod tests {
             branch: Said::new("main".to_owned()),
             repository: Some("/w/lune".to_owned()),
             pull_request: None,
+            issue: None,
         };
         let row = ViewRow {
             kind: ViewKind::Browser(ViewId::of(30).unwrap()),

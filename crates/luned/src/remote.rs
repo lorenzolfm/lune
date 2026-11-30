@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use lune_protocol::git::ParsedGitStatuses;
-use lune_protocol::github::ParsedPullRequests;
+use lune_protocol::github::{ParsedIssues, ParsedPullRequests};
 use lune_protocol::watch::{LocalVersion, WatchedLocalAfter};
 use notify::RecursiveMode;
 use tokio::sync::Semaphore;
@@ -908,6 +908,17 @@ fn sanitize_remote_host(
             .collect();
         clean.sort_by(|(a, _), (b, _)| a.cmp(b));
         host.pull_requests = clean.into_iter().map(|(_, pull)| pull).collect();
+    }
+    let parsed = ParsedIssues::of_api(&host.issues);
+    if let Some(why) = parsed.anomalies() {
+        anomalies.say(format!("{destination}: {why}"));
+        let mut clean: Vec<_> = parsed
+            .by_dir
+            .iter()
+            .map(|(dir, issue)| ((*dir).to_owned(), issue.to_api(dir)))
+            .collect();
+        clean.sort_by(|(a, _), (b, _)| a.cmp(b));
+        host.issues = clean.into_iter().map(|(_, issue)| issue).collect();
     }
     let parsed = ParsedGitStatuses::of_api(&host.git_statuses);
     if let Some(why) = parsed.anomalies() {

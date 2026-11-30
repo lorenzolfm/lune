@@ -376,6 +376,20 @@ fn an_issue_starts_in_a_worktree_named_after_it_with_an_agent_on_it() {
         fs::read_to_string(&asked).ok()
     });
     assert_eq!(agent, "--\nTackle https://github.com/o/n/issues/7\n");
+    let kept = |branch: &str| {
+        let key = format!("branch.{branch}.lune-issue");
+        let mut asked = std::process::Command::new("git");
+        asked
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        let said = asked.arg("-C").arg(&bare).args(["config", "--get", &key]);
+        let said = said.output().unwrap();
+        String::from_utf8(said.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    };
+    assert_eq!(kept("issue-7"), "https://github.com/o/n/issues/7");
     let opened = vec![issue.display().to_string()];
     let made = vec![("n".to_owned(), clone.display().to_string(), opened)];
     assert_eq!(folders(host), made, "only the issue's worktree opens");
@@ -418,6 +432,11 @@ fn an_issue_starts_in_a_worktree_named_after_it_with_an_agent_on_it() {
         fs::read_to_string(&asked).ok()
     });
     assert_eq!(agent, "--\nTackle https://github.com/o/n/issues/9\n");
+    assert_eq!(
+        kept("issue-9"),
+        "https://github.com/o/n/issues/9",
+        "a worktree made before keeps the issue it is opened for"
+    );
     let projects = projects(host);
     let mut held = projects.iter().flat_map(|it| it.worktrees().unwrap());
     let nine = nine.display().to_string();

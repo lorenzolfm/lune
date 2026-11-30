@@ -330,6 +330,8 @@ actions! {
     Rebase,
     OpenPull,
     YankPull,
+    OpenIssue,
+    YankIssue,
     FixChecks,
     ReadAloud,
     StopAloud,
@@ -662,6 +664,8 @@ impl Action {
                 "Tackle link…",
                 &["url", "github", "file", "work"],
             ),
+            Action::OpenIssue => sub(Domain::Issue, 'o', "Open", &["browser", "github", "page"]),
+            Action::YankIssue => sub(Domain::Issue, 'y', "Yank link", &["copy", "url", "github"]),
             Action::Agents => sub_chord(
                 Domain::Agent,
                 's',
