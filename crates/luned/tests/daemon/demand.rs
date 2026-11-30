@@ -398,7 +398,6 @@ fn a_lune_reaches_a_fresh_daemon_while_the_old_one_is_left_with_a_hung_rebase() 
 
 struct HungFetch {
     fetching: PathBuf,
-    let_go: PathBuf,
 }
 
 impl HungFetch {
@@ -412,8 +411,8 @@ impl HungFetch {
             r#"for arg; do
     if [ "$arg" = fetch ]; then
         : > "${{0%/*}}/fetching"
-        while [ ! -e "${{0%/*}}/let-go" ]; do sleep 0.05; done
-        break
+        while [ -d "${{0%/*}}" ]; do sleep 0.05; done
+        exit 1
     fi
 done
 exec "{git}" "$@"
@@ -423,14 +422,7 @@ exec "{git}" "$@"
         shared_script(&bin.join("git"), &text);
         HungFetch {
             fetching: bin.join("fetching"),
-            let_go: bin.join("let-go"),
         }
-    }
-}
-
-impl Drop for HungFetch {
-    fn drop(&mut self) {
-        let _ = fs::write(&self.let_go, "");
     }
 }
 
