@@ -17,7 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
-    FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, SessionId, TerminalExit,
+    FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, SessionId, TakeOverOpens,
+    TerminalExit,
 };
 use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
 use lune_protocol::github::PullPage;
@@ -107,14 +108,23 @@ pub enum Command {
 struct WorkerDone {
     worktree: WorktreeId,
     generation: NonZeroU64,
-    kind: WorkerKind,
-    event: Option<FlowEvent>,
+    report: WorkerReport,
 }
 
-enum WorkerKind {
-    PrPoll,
-    Operation,
-    OpenStep { stop: PathBuf, view_name: String },
+enum WorkerReport {
+    PrPoll(Option<FlowEvent>),
+    Operation(FlowEvent),
+    OpenStep {
+        stop: PathBuf,
+        view_name: String,
+        event: FlowEvent,
+    },
+    StepEnded(TakeOverTerminal),
+}
+
+struct TakeOverTerminal {
+    view_name: String,
+    argv: Argv,
 }
 
 struct WorkerSlot {
@@ -626,7 +636,7 @@ impl Actor {
             .registry
             .get(worktree)
             .is_none_or(|run| run.phase != before);
-        if moved {
+        if moved || control == FlowControl::TakeOver {
             self.bump_generation(worktree);
         }
         self.control_failure = None;
@@ -787,81 +797,100 @@ impl Actor {
     }
 
     fn handle_worker_done(&mut self, done: WorkerDone, worker_tx: &SyncSender<WorkerDone>) {
-        let told_to_stop = match &done.kind {
-            WorkerKind::OpenStep { stop, .. } => {
+        let WorkerDone {
+            worktree,
+            generation,
+            report,
+        } = done;
+        let told_to_stop = match &report {
+            WorkerReport::OpenStep { stop, .. } => {
                 let opening = self
                     .step_openings
-                    .remove(&done.worktree)
+                    .remove(&worktree)
                     .expect("an opening step was tracked");
                 assert_eq!(&opening.stop, stop, "a worktree opens one step at a time");
                 opening.told_to_stop
             }
-            WorkerKind::PrPoll | WorkerKind::Operation => false,
+            WorkerReport::PrPoll(_) | WorkerReport::Operation(_) | WorkerReport::StepEnded(_) => {
+                false
+            }
         };
         if told_to_stop {
             assert_ne!(
-                Some(done.generation),
-                self.generation(done.worktree),
+                Some(generation),
+                self.generation(worktree),
                 "a step told to stop belongs to a flow that moved on"
             );
         }
-        if matches!(done.kind, WorkerKind::PrPoll)
-            && self.pr_poll_in_flight.get(&done.worktree) == Some(&done.generation)
+        if matches!(report, WorkerReport::PrPoll(_))
+            && self.pr_poll_in_flight.get(&worktree) == Some(&generation)
         {
-            self.pr_poll_in_flight.remove(&done.worktree);
+            self.pr_poll_in_flight.remove(&worktree);
         }
-        if Some(done.generation) != self.generation(done.worktree) {
-            self.abandoned(done, told_to_stop);
+        if Some(generation) != self.generation(worktree) {
+            self.abandoned(worktree, report, told_to_stop);
             return;
         }
-        let Some(event) = done.event else {
-            return;
+        let event = match report {
+            WorkerReport::StepEnded(terminal) => {
+                if let Err(why) = self.take_over_terminal(worktree, terminal) {
+                    log::say(&format!("flow takeover for {worktree} failed: {why}"));
+                }
+                return;
+            }
+            WorkerReport::PrPoll(None) => return,
+            WorkerReport::PrPoll(Some(event))
+            | WorkerReport::Operation(event)
+            | WorkerReport::OpenStep { event, .. } => event,
         };
         let opened = match &event {
             FlowEvent::ViewOpened { view } => Some(*view),
             _ => None,
         };
-        let effects = self.registry.handle(done.worktree, event);
+        let effects = self.registry.handle(worktree, event);
         self.dirty = true;
-        self.settle_ended(done.worktree);
+        self.settle_ended(worktree);
         self.dispatch(effects, worker_tx);
         if let Some(view) = opened
             && let Some(exit) = self.unclaimed_exits.remove(&view)
-            && self
-                .registry
-                .get(done.worktree)
-                .and_then(FlowRun::active_view)
-                == Some(view)
+            && self.registry.get(worktree).and_then(FlowRun::active_view) == Some(view)
         {
-            self.exited(done.worktree, view, exit, worker_tx);
+            self.exited(worktree, view, exit, worker_tx);
         }
     }
 
-    fn abandoned(&mut self, done: WorkerDone, told_to_stop: bool) {
-        let WorkerKind::OpenStep { stop, view_name } = done.kind else {
-            return;
-        };
-        let Some(FlowEvent::ViewOpened { view }) = done.event else {
-            return;
+    fn abandoned(&mut self, worktree: WorktreeId, report: WorkerReport, told_to_stop: bool) {
+        let (stop, view_name, view) = match report {
+            WorkerReport::StepEnded(_) => {
+                log::say(&format!(
+                    "flow worktree {worktree}: the takeover did not open, as the flow moved on \
+                     while its step stopped"
+                ));
+                return;
+            }
+            WorkerReport::OpenStep {
+                stop,
+                view_name,
+                event: FlowEvent::ViewOpened { view },
+            } => (stop, view_name, view),
+            WorkerReport::OpenStep { .. }
+            | WorkerReport::PrPoll(_)
+            | WorkerReport::Operation(_) => {
+                return;
+            }
         };
         if !told_to_stop && let Err(why) = write_stop(&stop) {
             log::say(&format!(
-                "flow worktree {}: the step in view {view} opened after the flow moved on, and \
-                 could not be told to stop: {why}",
-                done.worktree
+                "flow worktree {worktree}: the step in view {view} opened after the flow moved \
+                 on, and could not be told to stop: {why}"
             ));
         }
-        let effects = self.registry.handle(
-            done.worktree,
-            FlowEvent::AbandonedViewOpened { view, view_name },
-        );
+        let effects = self
+            .registry
+            .handle(worktree, FlowEvent::AbandonedViewOpened { view, view_name });
         log_alerts(effects);
         self.dirty = true;
-        let adopted = self
-            .registry
-            .get(done.worktree)
-            .and_then(FlowRun::active_view)
-            == Some(view);
+        let adopted = self.registry.get(worktree).and_then(FlowRun::active_view) == Some(view);
         if !adopted {
             self.close_step_view(Some(view));
         }
@@ -1009,7 +1038,8 @@ impl Actor {
                 self.spawn_open_terminal(
                     worktree,
                     generation,
-                    WorkerKind::Operation,
+                    WorkerReport::Operation,
+                    None,
                     opening,
                     argv,
                     worker_tx,
@@ -1073,22 +1103,31 @@ impl Actor {
                 self.close_step_view(Some(view));
                 Vec::new()
             }
-            FlowEffect::OpenTakeOver {
-                worktree,
-                view_name,
-                harness,
-                session_id,
-                focus,
-                stopped_view,
-            } => {
-                self.open_take_over(
-                    worktree,
-                    view_name,
-                    harness,
-                    session_id.as_ref(),
-                    focus,
-                    stopped_view,
-                );
+            FlowEffect::OpenTakeOver { worktree, opens } => {
+                match opens {
+                    TakeOverOpens::PausedView(view) => {
+                        if let Err(why) = self.take_over_paused_view(worktree, view) {
+                            self.control_failure = Some(format!(
+                                "the flow paused, but the takeover did not open: {why}"
+                            ));
+                        }
+                    }
+                    TakeOverOpens::Agent {
+                        view_name,
+                        harness,
+                        session_id,
+                        after_stopping,
+                    } => match ops::takeover_argv(harness, session_id.as_ref()) {
+                        Ok(argv) => {
+                            let terminal = TakeOverTerminal { view_name, argv };
+                            self.open_take_over(worktree, terminal, after_stopping, worker_tx);
+                        }
+                        Err(why) => {
+                            self.control_failure =
+                                Some(format!("the takeover could not be made: {why}"));
+                        }
+                    },
+                }
                 Vec::new()
             }
             FlowEffect::StopStep { worktree, view } => {
@@ -1104,7 +1143,7 @@ impl Actor {
                 self.spawn_worker(
                     worktree,
                     generation,
-                    WorkerKind::Operation,
+                    WorkerReport::Operation,
                     worker_tx,
                     move || {
                         let result = match dir {
@@ -1121,7 +1160,7 @@ impl Actor {
                 self.spawn_worker(
                     worktree,
                     generation,
-                    WorkerKind::Operation,
+                    WorkerReport::Operation,
                     worker_tx,
                     move || {
                         let result = dir.and_then(|dir| ops::push_if_ahead(&dir));
@@ -1141,7 +1180,7 @@ impl Actor {
                 self.spawn_worker(
                     worktree,
                     generation,
-                    WorkerKind::Operation,
+                    WorkerReport::Operation,
                     worker_tx,
                     move || {
                         let result =
@@ -1164,7 +1203,7 @@ impl Actor {
                 self.spawn_worker(
                     worktree,
                     generation,
-                    WorkerKind::Operation,
+                    WorkerReport::Operation,
                     worker_tx,
                     move || {
                         let outcome = match dir {
@@ -1181,7 +1220,7 @@ impl Actor {
                 self.spawn_worker(
                     worktree,
                     generation,
-                    WorkerKind::Operation,
+                    WorkerReport::Operation,
                     worker_tx,
                     move || {
                         let result =
@@ -1195,7 +1234,7 @@ impl Actor {
                 self.spawn_worker(
                     worktree,
                     generation,
-                    WorkerKind::Operation,
+                    WorkerReport::Operation,
                     worker_tx,
                     move || FlowEvent::ChecksFetched(ops::fetch_checks_prompt(&pr_url)),
                 )
@@ -1209,7 +1248,7 @@ impl Actor {
                 self.spawn_worker(
                     worktree,
                     generation,
-                    WorkerKind::Operation,
+                    WorkerReport::Operation,
                     worker_tx,
                     move || {
                         let result = match dir {
@@ -1232,7 +1271,7 @@ impl Actor {
                 self.spawn_worker(
                     worktree,
                     generation,
-                    WorkerKind::Operation,
+                    WorkerReport::Operation,
                     worker_tx,
                     move || {
                         let outcome = match dir {
@@ -1285,8 +1324,7 @@ impl Actor {
                     .send(WorkerDone {
                         worktree,
                         generation,
-                        kind: WorkerKind::PrPoll,
-                        event,
+                        report: WorkerReport::PrPoll(event),
                     })
                     .is_err()
                 {
@@ -1364,11 +1402,16 @@ impl Actor {
             };
             ops::unattended_step_argv(&lune_bin, harness, &stage_label, &files, timeout_secs)
         };
-        let kind = WorkerKind::OpenStep {
+        let view_name = opening.view_name.clone();
+        let opens_step = Some(stop.clone());
+        let report = move |event| WorkerReport::OpenStep {
             stop,
-            view_name: opening.view_name.clone(),
+            view_name,
+            event,
         };
-        self.spawn_open_terminal(worktree, generation, kind, opening, argv, worker_tx)
+        self.spawn_open_terminal(
+            worktree, generation, report, opens_step, opening, argv, worker_tx,
+        )
     }
 
     fn close_step_view(&self, view: Option<ViewId>) {
@@ -1402,18 +1445,17 @@ impl Actor {
     fn open_take_over(
         &mut self,
         worktree: WorktreeId,
-        view_name: String,
-        harness: FlowHarness,
-        session_id: Option<&SessionId>,
-        focus: Option<ViewId>,
-        stopped_view: Option<ViewId>,
+        terminal: TakeOverTerminal,
+        after_stopping: Option<ViewId>,
+        worker_tx: &SyncSender<WorkerDone>,
     ) {
-        let argv = match ops::takeover_argv(harness, session_id) {
-            Ok(argv) => argv,
-            Err(why) => {
-                self.control_failure = Some(format!("the takeover could not be made: {why}"));
-                return;
+        let Some(view) = after_stopping else {
+            if let Err(why) = self.take_over_terminal(worktree, terminal) {
+                self.control_failure = Some(format!(
+                    "the flow paused, but the takeover did not open: {why}"
+                ));
             }
+            return;
         };
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
             self.control_failure = Some(format!(
@@ -1422,13 +1464,27 @@ impl Actor {
             return;
         };
         let layouts = self.layouts.clone();
+        let generation = self.current_generation(worktree);
+        let tx = worker_tx.clone();
         let spawned = thread::Builder::new()
             .name("flow-takeover".to_owned())
             .spawn(move || {
                 let _slot = slot;
-                let taken = take_over(&layouts, worktree, view_name, argv, focus, stopped_view);
-                if let Err(why) = taken {
+                let waited = panics::contained(|| wait_for_step_end(&layouts, view))
+                    .unwrap_or(Err("the wait for the step to end panicked".to_owned()));
+                if let Err(why) = waited {
                     log::say(&format!("flow takeover for {worktree} failed: {why}"));
+                    return;
+                }
+                let done = WorkerDone {
+                    worktree,
+                    generation,
+                    report: WorkerReport::StepEnded(terminal),
+                };
+                if tx.send(done).is_err() {
+                    log::say(&format!(
+                        "flow worktree {worktree}: flows actor stopped before the takeover opened"
+                    ));
                 }
             });
         if let Err(error) = spawned {
@@ -1438,52 +1494,113 @@ impl Actor {
         }
     }
 
+    fn still_paused(&self, worktree: WorktreeId) -> Result<(), String> {
+        let paused = self
+            .registry
+            .get(worktree)
+            .is_some_and(|run| matches!(run.phase, FlowPhase::Paused(_)));
+        if paused {
+            Ok(())
+        } else {
+            Err("the flow is no longer paused".to_owned())
+        }
+    }
+
+    fn take_over_paused_view(&self, worktree: WorktreeId, view: ViewId) -> Result<(), String> {
+        self.still_paused(worktree)?;
+        layouts::ask(&self.layouts, |answer| layouts::Command::FocusView {
+            view,
+            answer,
+        })
+        .ok_or_else(|| "layouts stopped".to_owned())?
+    }
+
+    fn take_over_terminal(
+        &self,
+        worktree: WorktreeId,
+        terminal: TakeOverTerminal,
+    ) -> Result<(), String> {
+        self.still_paused(worktree)?;
+        let TakeOverTerminal { view_name, argv } = terminal;
+        layouts::ask(&self.layouts, |answer| {
+            layouts::Command::OpenNamedTerminal {
+                worktree,
+                name: view_name,
+                opens: Opens::Command(argv),
+                replaces: None,
+                answer,
+            }
+        })
+        .ok_or_else(|| "layouts stopped".to_owned())?
+        .map(|_| ())
+    }
+
     fn spawn_open_terminal(
         &mut self,
         worktree: WorktreeId,
         generation: NonZeroU64,
-        kind: WorkerKind,
+        report: impl FnOnce(FlowEvent) -> WorkerReport + Send + 'static,
+        opens_step: Option<PathBuf>,
         opening: Opening,
         argv: impl FnOnce() -> Result<Argv, String> + Send + 'static,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
         let layouts = self.layouts.clone();
-        self.spawn_worker(worktree, generation, kind, worker_tx, move || {
-            let Opening {
-                view_name,
-                replaces,
-            } = opening;
-            let argv = match argv() {
-                Ok(argv) => argv,
-                Err(why) => {
-                    if let Some(view) = replaces {
-                        close_flow_view(&layouts, view);
+        self.spawn_tracked_worker(
+            worktree,
+            generation,
+            report,
+            opens_step,
+            worker_tx,
+            move || {
+                let Opening {
+                    view_name,
+                    replaces,
+                } = opening;
+                let argv = match argv() {
+                    Ok(argv) => argv,
+                    Err(why) => {
+                        if let Some(view) = replaces {
+                            close_flow_view(&layouts, view);
+                        }
+                        return FlowEvent::ViewOpenFailed { why };
                     }
-                    return FlowEvent::ViewOpenFailed { why };
+                };
+                let opened = layouts::ask(&layouts, |answer| layouts::Command::OpenNamedTerminal {
+                    worktree,
+                    name: view_name,
+                    opens: Opens::Command(argv),
+                    replaces,
+                    answer,
+                });
+                match opened {
+                    Some(Ok(view)) => FlowEvent::ViewOpened { view },
+                    Some(Err(why)) => FlowEvent::ViewOpenFailed { why },
+                    None => FlowEvent::ViewOpenFailed {
+                        why: "layouts actor stopped".to_owned(),
+                    },
                 }
-            };
-            let opened = layouts::ask(&layouts, |answer| layouts::Command::OpenNamedTerminal {
-                worktree,
-                name: view_name,
-                opens: Opens::Command(argv),
-                replaces,
-                answer,
-            });
-            match opened {
-                Some(Ok(view)) => FlowEvent::ViewOpened { view },
-                Some(Err(why)) => FlowEvent::ViewOpenFailed { why },
-                None => FlowEvent::ViewOpenFailed {
-                    why: "layouts actor stopped".to_owned(),
-                },
-            }
-        })
+            },
+        )
     }
 
     fn spawn_worker(
         &mut self,
         worktree: WorktreeId,
         generation: NonZeroU64,
-        kind: WorkerKind,
+        report: impl FnOnce(FlowEvent) -> WorkerReport + Send + 'static,
+        tx: &SyncSender<WorkerDone>,
+        work: impl FnOnce() -> FlowEvent + Send + 'static,
+    ) -> Vec<FlowEffect> {
+        self.spawn_tracked_worker(worktree, generation, report, None, tx, work)
+    }
+
+    fn spawn_tracked_worker(
+        &mut self,
+        worktree: WorktreeId,
+        generation: NonZeroU64,
+        report: impl FnOnce(FlowEvent) -> WorkerReport + Send + 'static,
+        opens_step: Option<PathBuf>,
         tx: &SyncSender<WorkerDone>,
         work: impl FnOnce() -> FlowEvent + Send + 'static,
     ) -> Vec<FlowEffect> {
@@ -1497,10 +1614,6 @@ impl Actor {
             );
         };
         let worker_tx = tx.clone();
-        let opening_stop = match &kind {
-            WorkerKind::OpenStep { stop, .. } => Some(stop.clone()),
-            WorkerKind::PrPoll | WorkerKind::Operation => None,
-        };
         let spawned = thread::Builder::new()
             .name("flow-op".to_owned())
             .spawn(move || {
@@ -1515,8 +1628,7 @@ impl Actor {
                     .send(WorkerDone {
                         worktree,
                         generation,
-                        kind,
-                        event: Some(event),
+                        report: report(event),
                     })
                     .is_err()
                 {
@@ -1534,7 +1646,7 @@ impl Actor {
                 },
             );
         }
-        if let Some(stop) = opening_stop {
+        if let Some(stop) = opens_step {
             let opening = StepOpening {
                 stop,
                 told_to_stop: false,
@@ -1547,50 +1659,21 @@ impl Actor {
     }
 }
 
-fn take_over(
-    layouts: &SyncSender<layouts::Command>,
-    worktree: WorktreeId,
-    view_name: String,
-    argv: Argv,
-    focus: Option<ViewId>,
-    stopped_view: Option<ViewId>,
-) -> Result<(), String> {
-    if let Some(view) = stopped_view {
-        let mut ended = false;
-        for _ in 0..TAKEOVER_WAIT_POLLS_MAX {
-            let running = layouts::ask(layouts, |answer| layouts::Command::StepRunning {
-                view,
-                answer,
-            })
-            .ok_or_else(|| "layouts stopped".to_owned())?;
-            if !running {
-                ended = true;
-                break;
-            }
-            thread::sleep(TAKEOVER_WAIT_POLL);
-        }
-        if !ended {
-            return Err(format!(
-                "the step in view {view} did not stop; take over again once it ends"
-            ));
-        }
-    }
-    if let Some(view) = focus {
-        return layouts::ask(layouts, |answer| layouts::Command::FocusView {
+fn wait_for_step_end(layouts: &SyncSender<layouts::Command>, view: ViewId) -> Result<(), String> {
+    for _ in 0..TAKEOVER_WAIT_POLLS_MAX {
+        let running = layouts::ask(layouts, |answer| layouts::Command::StepRunning {
             view,
             answer,
         })
         .ok_or_else(|| "layouts stopped".to_owned())?;
+        if !running {
+            return Ok(());
+        }
+        thread::sleep(TAKEOVER_WAIT_POLL);
     }
-    layouts::ask(layouts, |answer| layouts::Command::OpenNamedTerminal {
-        worktree,
-        name: view_name,
-        opens: Opens::Command(argv),
-        replaces: None,
-        answer,
-    })
-    .ok_or_else(|| "layouts stopped".to_owned())?
-    .map(|_| ())
+    Err(format!(
+        "the step in view {view} did not stop; take over again once it ends"
+    ))
 }
 
 fn unix_now_secs() -> u64 {
@@ -1651,7 +1734,9 @@ mod tests {
         worker_tx: SyncSender<WorkerDone>,
         worker_rx: Receiver<WorkerDone>,
         step_running: Arc<AtomicBool>,
+        refuse_opens: Arc<AtomicBool>,
         closed: Receiver<ViewId>,
+        opened: Receiver<String>,
         folder: tempfile::TempDir,
     }
 
@@ -1665,7 +1750,9 @@ mod tests {
 
     fn fake_layouts(
         step_running: Arc<AtomicBool>,
+        refuse_opens: Arc<AtomicBool>,
         closed: mpsc::Sender<ViewId>,
+        opened: mpsc::Sender<String>,
     ) -> SyncSender<layouts::Command> {
         let (send, commands) = mpsc::sync_channel::<layouts::Command>(16);
         thread::spawn(move || {
@@ -1676,8 +1763,16 @@ mod tests {
                         let _ = answer.send(step_running.load(Ordering::SeqCst));
                     }
                     layouts::Command::OpenNamedTerminal {
-                        answer, replaces, ..
+                        name,
+                        answer,
+                        replaces,
+                        ..
                     } => {
+                        if refuse_opens.load(Ordering::SeqCst) {
+                            let _ = answer.send(Err("no room for the view".to_owned()));
+                            continue;
+                        }
+                        let _ = opened.send(name);
                         next_view += 1;
                         let _ = answer.send(Ok(view(next_view)));
                         if let Some(replaced) = replaces {
@@ -1706,8 +1801,15 @@ mod tests {
         thread::spawn(move || for _ in core_rx {});
         let (wake_github, _) = mpsc::sync_channel(1);
         let step_running = Arc::new(AtomicBool::new(false));
+        let refuse_opens = Arc::new(AtomicBool::new(false));
         let (tell_closed, closed) = mpsc::channel();
-        let layouts = fake_layouts(Arc::clone(&step_running), tell_closed);
+        let (tell_opened, opened) = mpsc::channel();
+        let layouts = fake_layouts(
+            Arc::clone(&step_running),
+            Arc::clone(&refuse_opens),
+            tell_closed,
+            tell_opened,
+        );
         let actor = Actor::new(
             FlowRegistry::default(),
             store,
@@ -1722,7 +1824,9 @@ mod tests {
             worker_tx,
             worker_rx,
             step_running,
+            refuse_opens,
             closed,
+            opened,
             folder,
         }
     }
@@ -1740,8 +1844,7 @@ mod tests {
         WorkerDone {
             worktree: wt(1),
             generation: h.actor.generation(wt(1)).unwrap(),
-            kind: WorkerKind::Operation,
-            event: Some(event),
+            report: WorkerReport::Operation(event),
         }
     }
 
@@ -1821,15 +1924,73 @@ mod tests {
 
         fn next_worker_event(&self) -> FlowEvent {
             let done = self.next_worker_done();
-            done.event.expect("an operation worker carries an event")
+            match done.report {
+                WorkerReport::Operation(event) | WorkerReport::OpenStep { event, .. } => event,
+                WorkerReport::PrPoll(_) | WorkerReport::StepEnded(_) => {
+                    panic!("an operation worker reports back")
+                }
+            }
+        }
+
+        fn capture_a_session(&mut self, step_view: ViewId) {
+            let captured = worker_done(
+                self,
+                FlowEvent::SessionCaptured {
+                    view: step_view,
+                    session_id: "s1".to_owned(),
+                },
+            );
+            self.actor.handle_worker_done(captured, &self.worker_tx);
+        }
+
+        fn take_over_and_wait(&mut self) -> WorkerDone {
+            self.actor
+                .control_flow(wt(1), FlowControl::TakeOver, &self.worker_tx)
+                .unwrap();
+            let waited = lune_waits::heard("the takeover sees its step end", &self.worker_rx);
+            assert!(matches!(waited.report, WorkerReport::StepEnded(_)));
+            waited
+        }
+
+        fn take_over_the_running_step(&mut self) -> (ViewId, WorkerDone) {
+            let step_view = self.open_the_step();
+            (step_view, self.take_over_and_wait())
+        }
+
+        fn pause_with_a_session(&mut self) {
+            let step_view = self.open_the_step();
+            self.capture_a_session(step_view);
+            self.actor.handle_command(
+                Command::TerminalExited {
+                    view: step_view,
+                    exit: TerminalExit::Code(1),
+                },
+                &self.worker_tx,
+            );
+            assert!(matches!(self.phase(), FlowPhase::Paused(_)));
+        }
+
+        fn takeovers_opened(&self) -> usize {
+            self.opened
+                .try_iter()
+                .filter(|name| name.ends_with("(takeover)"))
+                .count()
         }
 
         fn next_view_opened(&self) -> (ViewId, WorkerDone) {
             let done = self.next_worker_done();
-            let Some(FlowEvent::ViewOpened { view }) = &done.event else {
-                panic!("the step's view opens: {:?}", done.event);
+            let view = match &done.report {
+                WorkerReport::Operation(FlowEvent::ViewOpened { view })
+                | WorkerReport::OpenStep {
+                    event: FlowEvent::ViewOpened { view },
+                    ..
+                } => *view,
+                WorkerReport::Operation(_)
+                | WorkerReport::OpenStep { .. }
+                | WorkerReport::PrPoll(_)
+                | WorkerReport::StepEnded(_) => panic!("the step's view opens"),
             };
-            (*view, done)
+            (view, done)
         }
 
         fn open_the_step(&mut self) -> ViewId {
@@ -1924,6 +2085,119 @@ mod tests {
             .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
             .unwrap();
         assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+    }
+
+    #[test]
+    fn a_takeover_opens_once_its_stopped_step_ends() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let (_, waited) = h.take_over_the_running_step();
+        h.actor.handle_worker_done(waited, &h.worker_tx);
+        assert_eq!(h.takeovers_opened(), 1);
+    }
+
+    #[test]
+    fn a_takeover_of_a_paused_step_opens_at_once() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        h.pause_with_a_session();
+        h.actor
+            .control_flow(wt(1), FlowControl::TakeOver, &h.worker_tx)
+            .unwrap();
+        assert_eq!(h.takeovers_opened(), 1);
+        assert!(h.worker_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_takeover_that_does_not_open_fails_the_take_over() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        h.pause_with_a_session();
+        h.refuse_opens.store(true, Ordering::SeqCst);
+        let refused = h
+            .actor
+            .control_flow(wt(1), FlowControl::TakeOver, &h.worker_tx);
+        assert!(
+            refused
+                .unwrap_err()
+                .contains("the takeover did not open: no room for the view")
+        );
+        assert!(matches!(h.phase(), FlowPhase::Paused(_)));
+    }
+
+    #[test]
+    fn a_second_take_over_while_the_first_waits_opens_one_takeover() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let step_view = h.open_the_step();
+        h.capture_a_session(step_view);
+        let waited = h.take_over_and_wait();
+        h.actor
+            .control_flow(wt(1), FlowControl::TakeOver, &h.worker_tx)
+            .unwrap();
+        assert_eq!(h.takeovers_opened(), 1);
+        h.actor.handle_worker_done(waited, &h.worker_tx);
+        assert_eq!(h.takeovers_opened(), 0);
+    }
+
+    #[test]
+    fn a_takeover_never_opens_in_a_flow_started_after_its_worktree_came_back() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let (_, waited) = h.take_over_the_running_step();
+        h.known(BTreeMap::new(), revision(1));
+        assert!(h.actor.registry.get(wt(1)).is_none());
+        h.known(BTreeMap::from([(wt(1), h.dir())]), revision(2));
+        h.start_at(&spec, FlowMode::Unattended, revision(2))
+            .unwrap();
+        h.open_the_step();
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        assert!(matches!(h.phase(), FlowPhase::Paused(_)));
+        h.actor.handle_worker_done(waited, &h.worker_tx);
+        assert_eq!(h.takeovers_opened(), 0);
+    }
+
+    #[test]
+    fn a_takeover_whose_flow_is_aborted_while_it_waits_never_opens() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let (_, waited) = h.take_over_the_running_step();
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        h.actor.handle_worker_done(waited, &h.worker_tx);
+        assert_eq!(h.takeovers_opened(), 0);
+    }
+
+    #[test]
+    fn a_takeover_whose_flow_is_resumed_while_it_waits_never_opens() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let (step_view, waited) = h.take_over_the_running_step();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(1),
+            },
+            &h.worker_tx,
+        );
+        h.actor
+            .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
+        h.actor.handle_worker_done(waited, &h.worker_tx);
+        assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+        let reopened = h.next_worker_event();
+        assert!(matches!(reopened, FlowEvent::ViewOpened { .. }));
+        assert_eq!(h.takeovers_opened(), 0);
     }
 
     #[test]
