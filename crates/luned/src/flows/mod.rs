@@ -6,6 +6,7 @@ mod worktrees;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,8 +60,8 @@ const TAKEOVER_WAIT_POLLS_MAX: u32 = 50;
 const STEP_OPENING_REFUSAL: &str =
     "a step is still opening in this worktree; wait for its view to show, or abort the flow";
 
-const ABORTED_STEP_OPENING_REFUSAL: &str =
-    "the aborted flow's step is still opening in this worktree; wait for its view to close";
+const EARLIER_STEP_OPENING_REFUSAL: &str =
+    "an earlier flow's step is still opening in this worktree; wait for its view to close";
 
 const _: () = assert!(COMMANDS_MAX > 0);
 const _: () = assert!(WORKERS_MAX >= FLOWS_MAX);
@@ -105,7 +106,7 @@ pub enum Command {
 
 struct WorkerDone {
     worktree: WorktreeId,
-    generation: u64,
+    generation: NonZeroU64,
     kind: WorkerKind,
     event: Option<FlowEvent>,
 }
@@ -264,6 +265,7 @@ impl Actor {
             wake_github,
             worktrees: Worktrees::default(),
             generations: BTreeMap::new(),
+            next_generation: NonZeroU64::MIN,
             steps_opened_count: 0,
             session_files: BTreeMap::new(),
             delivered_sessions: BTreeMap::new(),
@@ -325,15 +327,16 @@ struct Actor {
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
     worktrees: Worktrees,
-    generations: BTreeMap<WorktreeId, u64>,
+    generations: BTreeMap<WorktreeId, NonZeroU64>,
+    next_generation: NonZeroU64,
     steps_opened_count: u64,
     session_files: BTreeMap<WorktreeId, PathBuf>,
     delivered_sessions: BTreeMap<WorktreeId, SessionId>,
     step_files: BTreeMap<WorktreeId, Vec<PathBuf>>,
     stop_files: BTreeMap<WorktreeId, PathBuf>,
-    step_openings: BTreeMap<PathBuf, StepOpening>,
+    step_openings: BTreeMap<WorktreeId, StepOpening>,
     unclaimed_exits: BTreeMap<ViewId, TerminalExit>,
-    pr_poll_in_flight: BTreeMap<WorktreeId, u64>,
+    pr_poll_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
     told_summaries: Option<BTreeMap<WorktreeId, api::FlowSummary>>,
     workers_active: Arc<AtomicUsize>,
@@ -345,7 +348,7 @@ struct Actor {
 }
 
 struct StepOpening {
-    worktree: WorktreeId,
+    stop: PathBuf,
     told_to_stop: bool,
 }
 
@@ -417,15 +420,29 @@ fn drain_workers(
 }
 
 impl Actor {
-    fn generation(&self, worktree: WorktreeId) -> u64 {
-        self.generations.get(&worktree).copied().unwrap_or(0)
+    fn generation(&self, worktree: WorktreeId) -> Option<NonZeroU64> {
+        self.generations.get(&worktree).copied()
     }
 
-    fn bump_generation(&mut self, worktree: WorktreeId) -> u64 {
-        let entry = self.generations.entry(worktree).or_insert(0);
-        *entry = entry.wrapping_add(1);
+    fn current_generation(&mut self, worktree: WorktreeId) -> NonZeroU64 {
+        match self.generation(worktree) {
+            Some(generation) => generation,
+            None => self.bump_generation(worktree),
+        }
+    }
+
+    fn bump_generation(&mut self, worktree: WorktreeId) -> NonZeroU64 {
+        let minted = self.next_generation;
+        self.next_generation = minted
+            .checked_add(1)
+            .expect("a u64 of generations is never used up");
+        let earlier = self.generations.insert(worktree, minted);
+        assert!(
+            earlier.is_none_or(|earlier| earlier < minted),
+            "a worktree's generations only move forward"
+        );
         self.pr_poll_in_flight.remove(&worktree);
-        *entry
+        minted
     }
 
     fn persist(&mut self) {
@@ -507,46 +524,29 @@ impl Actor {
     }
 
     fn opens_a_step(&self, worktree: WorktreeId) -> bool {
-        self.step_openings
-            .values()
-            .any(|opening| opening.worktree == worktree)
+        self.step_openings.contains_key(&worktree)
     }
 
-    fn stop_step_openings(&mut self, worktree: WorktreeId) {
+    fn stop_step_opening(&mut self, worktree: WorktreeId) {
         assert!(
             self.registry
                 .get(worktree)
                 .is_none_or(|run| matches!(run.phase, FlowPhase::Paused(_))),
             "only a flow that let go of its step stops the step still opening"
         );
-        let mut failures = Vec::new();
-        let unstopped = self
-            .step_openings
-            .iter_mut()
-            .filter(|(_, opening)| opening.worktree == worktree)
-            .filter(|(_, opening)| !opening.told_to_stop);
-        for (stop, opening) in unstopped {
-            match write_stop(stop) {
-                Ok(()) => opening.told_to_stop = true,
-                Err(error) => failures.push(error),
-            }
-        }
-        assert!(failures.len() <= WORKERS_MAX);
-        if failures.is_empty() {
-            assert!(
-                self.step_openings
-                    .values()
-                    .filter(|opening| opening.worktree == worktree)
-                    .all(|opening| opening.told_to_stop)
-            );
+        let Some(opening) = self.step_openings.get_mut(&worktree) else {
+            return;
+        };
+        if opening.told_to_stop {
             return;
         }
-        let why = format!(
-            "the step still opening could not be told to stop ({})",
-            failures.join("; ")
-        );
-        log::say(&format!("flow worktree {worktree}: {why}"));
-        self.control_failure = Some(why);
+        if let Err(error) = write_stop(&opening.stop) {
+            let why = format!("the step still opening could not be told to stop ({error})");
+            log::say(&format!("flow worktree {worktree}: {why}"));
+            self.control_failure = Some(why);
+            return;
+        }
+        opening.told_to_stop = true;
     }
 
     fn remember_unclaimed_exit(&mut self, view: ViewId, exit: TerminalExit) {
@@ -576,7 +576,7 @@ impl Actor {
             return Err("worktree already has an active flow".to_owned());
         }
         if self.opens_a_step(worktree) {
-            return Err(ABORTED_STEP_OPENING_REFUSAL.to_owned());
+            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
         }
         let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
         let Some(spec) = self.config.get(name).cloned() else {
@@ -631,7 +631,7 @@ impl Actor {
         }
         self.control_failure = None;
         if stops_the_step {
-            self.stop_step_openings(worktree);
+            self.stop_step_opening(worktree);
         }
         self.dispatch(effects, worker_tx);
         self.settle_ended(worktree);
@@ -791,16 +791,16 @@ impl Actor {
             WorkerKind::OpenStep { stop, .. } => {
                 let opening = self
                     .step_openings
-                    .remove(stop)
+                    .remove(&done.worktree)
                     .expect("an opening step was tracked");
-                assert_eq!(opening.worktree, done.worktree);
+                assert_eq!(&opening.stop, stop, "a worktree opens one step at a time");
                 opening.told_to_stop
             }
             WorkerKind::PrPoll | WorkerKind::Operation => false,
         };
         if told_to_stop {
             assert_ne!(
-                done.generation,
+                Some(done.generation),
                 self.generation(done.worktree),
                 "a step told to stop belongs to a flow that moved on"
             );
@@ -810,7 +810,7 @@ impl Actor {
         {
             self.pr_poll_in_flight.remove(&done.worktree);
         }
-        if done.generation != self.generation(done.worktree) {
+        if Some(done.generation) != self.generation(done.worktree) {
             self.abandoned(done, told_to_stop);
             return;
         }
@@ -999,7 +999,7 @@ impl Actor {
                             .handle(worktree, FlowEvent::ViewOpenFailed { why });
                     }
                 };
-                let generation = self.generation(worktree);
+                let generation = self.current_generation(worktree);
                 let argv =
                     move || ops::interactive_stage_argv(&dir, harness, &stage, pr_url.as_ref());
                 let opening = Opening {
@@ -1099,7 +1099,7 @@ impl Actor {
                 worktree,
                 require_open_pr,
             } => {
-                let generation = self.generation(worktree);
+                let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
                 self.spawn_worker(
                     worktree,
@@ -1116,7 +1116,7 @@ impl Actor {
                 )
             }
             FlowEffect::PushIfAhead { worktree } => {
-                let generation = self.generation(worktree);
+                let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
                 self.spawn_worker(
                     worktree,
@@ -1136,7 +1136,7 @@ impl Actor {
                 worktree,
                 expected_head,
             } => {
-                let generation = self.generation(worktree);
+                let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
                 self.spawn_worker(
                     worktree,
@@ -1159,7 +1159,7 @@ impl Actor {
                 Vec::new()
             }
             FlowEffect::RunRebase { worktree } => {
-                let generation = self.generation(worktree);
+                let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
                 self.spawn_worker(
                     worktree,
@@ -1176,7 +1176,7 @@ impl Actor {
                 )
             }
             FlowEffect::CheckRebasePostConditions { worktree, onto } => {
-                let generation = self.generation(worktree);
+                let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
                 self.spawn_worker(
                     worktree,
@@ -1191,7 +1191,7 @@ impl Actor {
                 )
             }
             FlowEffect::KeepChecks { worktree, pr_url } => {
-                let generation = self.generation(worktree);
+                let generation = self.current_generation(worktree);
                 self.spawn_worker(
                     worktree,
                     generation,
@@ -1204,7 +1204,7 @@ impl Actor {
                 worktree,
                 previous_head,
             } => {
-                let generation = self.generation(worktree);
+                let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
                 self.spawn_worker(
                     worktree,
@@ -1226,7 +1226,7 @@ impl Actor {
                 merge_method,
                 expected_head,
             } => {
-                let generation = self.generation(worktree);
+                let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
                 let wake_github = self.wake_github.clone();
                 self.spawn_worker(
@@ -1260,7 +1260,7 @@ impl Actor {
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
             return;
         };
-        let generation = self.generation(worktree);
+        let generation = self.current_generation(worktree);
         self.pr_poll_in_flight.insert(worktree, generation);
         self.last_pr_poll.insert(worktree, Instant::now());
         let tx = worker_tx.clone();
@@ -1342,7 +1342,7 @@ impl Actor {
             .insert(worktree, files.session_out.clone());
         self.stop_files.insert(worktree, files.stop.clone());
         let lune_bin = ops::lune_binary();
-        let generation = self.generation(worktree);
+        let generation = self.current_generation(worktree);
         let stage_label = opening.view_name.clone();
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
@@ -1441,7 +1441,7 @@ impl Actor {
     fn spawn_open_terminal(
         &mut self,
         worktree: WorktreeId,
-        generation: u64,
+        generation: NonZeroU64,
         kind: WorkerKind,
         opening: Opening,
         argv: impl FnOnce() -> Result<Argv, String> + Send + 'static,
@@ -1482,7 +1482,7 @@ impl Actor {
     fn spawn_worker(
         &mut self,
         worktree: WorktreeId,
-        generation: u64,
+        generation: NonZeroU64,
         kind: WorkerKind,
         tx: &SyncSender<WorkerDone>,
         work: impl FnOnce() -> FlowEvent + Send + 'static,
@@ -1536,11 +1536,11 @@ impl Actor {
         }
         if let Some(stop) = opening_stop {
             let opening = StepOpening {
-                worktree,
+                stop,
                 told_to_stop: false,
             };
-            let earlier = self.step_openings.insert(stop, opening);
-            assert!(earlier.is_none(), "each step has its own stop file");
+            let earlier = self.step_openings.insert(worktree, opening);
+            assert!(earlier.is_none(), "a worktree opens one step at a time");
             assert!(self.step_openings.len() <= WORKERS_MAX);
         }
         Vec::new()
@@ -1739,7 +1739,7 @@ mod tests {
     fn worker_done(h: &Harnessed, event: FlowEvent) -> WorkerDone {
         WorkerDone {
             worktree: wt(1),
-            generation: h.actor.generation(wt(1)),
+            generation: h.actor.generation(wt(1)).unwrap(),
             kind: WorkerKind::Operation,
             event: Some(event),
         }
@@ -2186,15 +2186,8 @@ mod tests {
             .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
             .unwrap();
         assert!(stop.exists(), "abort stops the step while it opens");
-        let again = h.actor.start_flow(
-            wt(1),
-            Some(&spec.name),
-            FlowMode::Unattended,
-            FlowHarness::ClaudeCode,
-            FlowEntry::PullRequest,
-            &h.worker_tx,
-        );
-        assert_eq!(again.unwrap_err(), ABORTED_STEP_OPENING_REFUSAL);
+        let again = h.start_at(&spec, FlowMode::Unattended, Revision::default());
+        assert_eq!(again.unwrap_err(), EARLIER_STEP_OPENING_REFUSAL);
         assert!(h.actor.registry.get(wt(1)).is_none());
 
         let (step_view, done) = h.next_view_opened();
@@ -2205,6 +2198,31 @@ mod tests {
         );
         h.start(&spec, FlowMode::Unattended);
         assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+    }
+
+    #[test]
+    fn a_flow_started_after_its_worktree_was_forgotten_ignores_the_earlier_flows_workers() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Interactive);
+        let (_, earlier) = h.next_view_opened();
+        h.known(BTreeMap::new(), revision(1));
+        assert!(h.actor.registry.get(wt(1)).is_none());
+        h.known(BTreeMap::from([(wt(1), h.dir())]), revision(2));
+        h.start_at(&spec, FlowMode::Interactive, revision(2))
+            .unwrap();
+
+        h.actor.handle_worker_done(earlier, &h.worker_tx);
+        assert!(
+            matches!(h.phase(), FlowPhase::RunningStage(_)),
+            "the earlier flow's view is not the new flow's: {:?}",
+            h.phase()
+        );
+        let shown = h.open_the_step();
+        let FlowPhase::WaitingInteractive { view, .. } = h.phase() else {
+            panic!("the new flow waits on its own view: {:?}", h.phase());
+        };
+        assert_eq!(view, shown);
     }
 
     #[test]
