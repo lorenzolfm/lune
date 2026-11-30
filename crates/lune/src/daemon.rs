@@ -36,11 +36,20 @@ const REACH_ATTEMPTS_MAX: usize = 512;
 
 const START_SPAWNS_MAX: u8 = 32;
 
+const STOPPER_STARTS: Duration = Duration::from_millis(100);
+
+const REACH_ATTEMPTS_PER_SPAWN: u128 = 4;
+
 const FOLDER_NAMES: FolderNames =
     FolderNames::try_new(SOCKET, LOCK).expect("luned socket and lock names are valid");
 
-const _: () = assert!(REACH_ATTEMPTS_MAX as u128 > START.as_millis() / HOLD_FALLBACK.as_millis());
+const _: () = assert!(
+    REACH_ATTEMPTS_MAX as u128
+        > START.as_millis() / HOLD_FALLBACK.as_millis()
+            + START_SPAWNS_MAX as u128 * REACH_ATTEMPTS_PER_SPAWN
+);
 const _: () = assert!(START_SPAWNS_MAX > 0);
+const _: () = assert!(STOPPER_STARTS.as_millis() < START.as_millis());
 
 const _: () = assert!(
     luned::DRAIN.as_millis() + luned::LISTENS_WITHIN.as_millis() <= START.as_millis(),
@@ -278,6 +287,7 @@ async fn reach(path: &Path) -> Result<Current, String> {
     let mut doubted: Option<PeerPid> = None;
     let mut bind_retries = 0_u8;
     let mut spawns = 0_u8;
+    let mut stops = 0_u8;
     let starting = OnceCell::new();
     let mut last_why = format!("{}: no answer yet", socket.display());
     let first = match probe(&folder, &socket, &mut stopped, &mut doubted, &starting).await? {
@@ -305,6 +315,11 @@ async fn reach(path: &Path) -> Result<Current, String> {
         last_why.clone_from(&why);
         let mut held = false;
         let mut try_now = false;
+        if let Some(at) = started.restart_at()
+            && Instant::now() >= at
+        {
+            started = Starting::NotYet;
+        }
         match &mut started {
             Starting::NotYet => {
                 held = folder::held(&folder).map_err(|refusal| refusal.to_string())?;
@@ -323,13 +338,20 @@ async fn reach(path: &Path) -> Result<Current, String> {
                     try_now = true;
                 }
                 Ok(Some(ended)) if ended.signal() == Some(Signal::TERM.as_raw()) => {
-                    started = Starting::Stopped;
+                    assert!(spawns > 0, "lune started the luned that was stopped");
+                    stops += 1;
+                    assert!(stops <= spawns);
+                    started = if spawns < START_SPAWNS_MAX {
+                        Starting::Replacing(Instant::now() + STOPPER_STARTS)
+                    } else {
+                        Starting::Stopped
+                    };
                     try_now = true;
                 }
                 Ok(Some(ended)) => return Err(daemon.failed(ended)),
                 Err(error) => return Err(format!("{LUNED}: {error}")),
             },
-            Starting::Stopped => {}
+            Starting::Replacing(_) | Starting::Stopped => {}
         }
         if Instant::now() >= deadline {
             break;
@@ -370,19 +392,28 @@ async fn reach(path: &Path) -> Result<Current, String> {
         } else {
             deadline
         };
+        let until = started.restart_at().map_or(until, |at| until.min(at));
         let woke = wait_for_event(&mut started, &mut stopped, mark, until).await;
         if matches!(woke, Woke::Folder) {
             bind_retries = 0;
         }
     }
     let secs = START.as_secs();
+    if matches!(started, Starting::Replacing(_) | Starting::Stopped) {
+        assert!(stops > 0);
+    }
     let why = match &started {
-        Starting::Started(daemon) => format!(
+        Starting::Started(daemon) if stops == 0 => format!(
             "the luned lune started did not answer in {secs}s, and {} may say why: {last_why}",
             daemon.log.display()
         ),
-        Starting::NotYet => format!("no luned answered in {secs}s: {last_why}"),
-        Starting::Stopped => format!(
+        Starting::Started(daemon) => format!(
+            "the luned lune started was stopped, and the one it started in its place did not \
+             answer in {secs}s, and {} may say why: {last_why}",
+            daemon.log.display()
+        ),
+        Starting::NotYet if stops == 0 => format!("no luned answered in {secs}s: {last_why}"),
+        Starting::NotYet | Starting::Replacing(_) | Starting::Stopped => format!(
             "the luned lune started was stopped, and no other answered in {secs}s: {last_why}"
         ),
     };
@@ -492,7 +523,17 @@ fn reap(started: Starting) {
 enum Starting {
     NotYet,
     Started(Started),
+    Replacing(Instant),
     Stopped,
+}
+
+impl Starting {
+    fn restart_at(&self) -> Option<Instant> {
+        match self {
+            Starting::Replacing(at) => Some(*at),
+            Starting::NotYet | Starting::Started(_) | Starting::Stopped => None,
+        }
+    }
 }
 
 struct Started {

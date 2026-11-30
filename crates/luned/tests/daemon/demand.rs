@@ -437,7 +437,7 @@ fn stopped_as_it_starts(elsewhere: &tempfile::TempDir) -> PathBuf {
 }
 
 #[test]
-fn a_lune_whose_luned_is_stopped_as_it_starts_waits_for_the_next() {
+fn a_lune_whose_luned_is_stopped_as_it_starts_reaches_the_one_started_in_its_place() {
     let host = Host::new();
     let elsewhere = moved();
     let spawned = stopped_as_it_starts(&elsewhere);
@@ -458,7 +458,31 @@ fn a_lune_whose_luned_is_stopped_as_it_starts_waits_for_the_next() {
         let next = start(host.vars()).unwrap();
         assert_eq!(pid(&asking.join().unwrap()), next.pid());
     });
-    assert_eq!(fs::read_to_string(&spawned).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn a_lune_whose_luned_is_stopped_with_none_in_its_place_starts_another() {
+    let host = Host::new();
+    let elsewhere = moved();
+    let spawned = elsewhere.path().join("spawned");
+    let stand_in = format!(
+        "echo $$ >> '{0}'\n\
+         [ $(wc -l < '{0}') -gt 1 ] && exec '{LUNED}' \"$@\"\n\
+         echo 'luned: listening on it' >&2\nkill -TERM $$\n",
+        spawned.display()
+    );
+    script(&elsewhere.path().join("luned"), &stand_in);
+    let lune = elsewhere.path().join("lune");
+
+    let answer = pid(&watch(&host, &lune));
+    let _daemon = Detached {
+        host: &host,
+        pid: answer,
+    };
+    let pids = fs::read_to_string(&spawned).unwrap();
+    let pids: Vec<u32> = pids.lines().map(|it| it.parse().unwrap()).collect();
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    assert_eq!(answer, pids[1]);
 }
 
 #[test]
@@ -480,7 +504,10 @@ fn a_lune_whose_luned_is_stopped_as_it_starts_says_it_was_stopped() {
         "{said}"
     );
     assert!(!said.contains("did not start"), "{said}");
-    assert_eq!(fs::read_to_string(&spawned).unwrap().lines().count(), 1);
+    assert!(
+        fs::read_to_string(&spawned).unwrap().lines().count() > 1,
+        "{said}"
+    );
 }
 
 #[test]
