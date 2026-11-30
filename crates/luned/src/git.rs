@@ -11,7 +11,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -221,6 +221,10 @@ impl Named {
 
     pub fn run_alone(mut self, limit: Duration) -> io::Result<Ran> {
         program::run_alone(&mut self.0, limit)
+    }
+
+    pub fn run_reading(mut self, limit: Duration, stdin: Stdio) -> io::Result<Ran> {
+        program::run_reading(read_by_luned(&mut self.0), limit, stdin)
     }
 }
 
