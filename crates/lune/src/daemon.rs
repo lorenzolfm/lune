@@ -315,7 +315,7 @@ async fn reach(path: &Path) -> Result<Current, String> {
         last_why.clone_from(&why);
         let mut held = false;
         let mut try_now = false;
-        if let Some(at) = started.restart_at(spawns)
+        if let Some(at) = started.restart_at()
             && Instant::now() >= at
         {
             started = Starting::NotYet;
@@ -341,13 +341,17 @@ async fn reach(path: &Path) -> Result<Current, String> {
                     assert!(spawns > 0, "lune started the luned that was stopped");
                     stops += 1;
                     assert!(stops <= spawns);
-                    started = Starting::Stopped(Instant::now());
+                    started = if spawns < START_SPAWNS_MAX {
+                        Starting::Replacing(Instant::now() + STOPPER_STARTS)
+                    } else {
+                        Starting::Stopped
+                    };
                     try_now = true;
                 }
                 Ok(Some(ended)) => return Err(daemon.failed(ended)),
                 Err(error) => return Err(format!("{LUNED}: {error}")),
             },
-            Starting::Stopped(_) => {}
+            Starting::Replacing(_) | Starting::Stopped => {}
         }
         if Instant::now() >= deadline {
             break;
@@ -388,14 +392,14 @@ async fn reach(path: &Path) -> Result<Current, String> {
         } else {
             deadline
         };
-        let until = started.restart_at(spawns).map_or(until, |at| until.min(at));
+        let until = started.restart_at().map_or(until, |at| until.min(at));
         let woke = wait_for_event(&mut started, &mut stopped, mark, until).await;
         if matches!(woke, Woke::Folder) {
             bind_retries = 0;
         }
     }
     let secs = START.as_secs();
-    if matches!(started, Starting::Stopped(_)) {
+    if matches!(started, Starting::Replacing(_) | Starting::Stopped) {
         assert!(stops > 0);
     }
     let why = match &started {
@@ -409,7 +413,7 @@ async fn reach(path: &Path) -> Result<Current, String> {
             daemon.log.display()
         ),
         Starting::NotYet if stops == 0 => format!("no luned answered in {secs}s: {last_why}"),
-        Starting::NotYet | Starting::Stopped(_) => format!(
+        Starting::NotYet | Starting::Replacing(_) | Starting::Stopped => format!(
             "the luned lune started was stopped, and no other answered in {secs}s: {last_why}"
         ),
     };
@@ -519,15 +523,15 @@ fn reap(started: Starting) {
 enum Starting {
     NotYet,
     Started(Started),
-    Stopped(Instant),
+    Replacing(Instant),
+    Stopped,
 }
 
 impl Starting {
-    fn restart_at(&self, spawns: u8) -> Option<Instant> {
-        assert!(spawns <= START_SPAWNS_MAX);
+    fn restart_at(&self) -> Option<Instant> {
         match self {
-            Starting::Stopped(at) if spawns < START_SPAWNS_MAX => Some(*at + STOPPER_STARTS),
-            Starting::NotYet | Starting::Started(_) | Starting::Stopped(_) => None,
+            Starting::Replacing(at) => Some(*at),
+            Starting::NotYet | Starting::Started(_) | Starting::Stopped => None,
         }
     }
 }
