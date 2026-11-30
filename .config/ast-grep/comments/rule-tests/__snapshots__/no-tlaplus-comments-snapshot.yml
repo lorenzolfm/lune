@@ -1,0 +1,33 @@
+id: no-tlaplus-comments
+snapshots:
+  "---- MODULE A ----\n(* a *)\nX == 1\n====":
+    labels:
+    - source: (* a *)
+      style: primary
+      start: 19
+      end: 26
+  "---- MODULE A ----\nX == 1 \\* a\n====":
+    labels:
+    - source: \* a
+      style: primary
+      start: 26
+      end: 30
+  "---- MODULE A ----\n\\* a\nX == 1\n====":
+    labels:
+    - source: \* a
+      style: primary
+      start: 19
+      end: 23
+  "SPECIFICATION Spec\n\\* a\nINVARIANTS\n    TypeOK":
+    labels:
+    - source: \* a
+      style: primary
+      start: 19
+      end: 23
+  "a\n---- MODULE A ----\nX == 1\n====":
+    labels:
+    - source: |
+        a
+      style: primary
+      start: 0
+      end: 2

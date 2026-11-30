@@ -332,6 +332,8 @@
 
           nextest = import ./nix/nextest.nix { inherit pkgs devPackages; };
 
+          tla = import ./nix/tla.nix { inherit pkgs; };
+
           daemonPackages = "-p lune -p luned -p lune-mux";
 
           testTools = [
@@ -749,6 +751,10 @@
                 find . -type f -print0 | ${pkgs.lib.getExe comments}
                 touch "$out"
               '';
+            tla = markerCheck "lune-tla" { } ''
+              ${pkgs.lib.getExe tla.check} ${./tla}
+              touch "$out"
+            '';
             typescript =
               let
                 typescript = import ./nix/typescript.nix { inherit pkgs; };
@@ -896,6 +902,7 @@
               nextest
               pkgs.cargo-nextest
               pkgs.nodejs
+              tla.everystate
             ];
             buildInputs = speechLibs ++ [ libghosttyVt.dev ];
             TRANSCRIBE_CMAKE_ARGS = ggmlCpu;

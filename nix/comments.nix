@@ -10,6 +10,10 @@ let
   extensions = {
     fish = [ "fish" ];
     proto = [ "proto" ];
+    tlaplus = [
+      "tla"
+      "cfg"
+    ];
     toml = [ "toml" ];
     vhs = [ "tape" ];
   };

@@ -198,7 +198,7 @@ jobs:
         if: ${{ !cancelled() && (success() || steps.dev.outcome == 'failure') }}
         run: nix run .#dev.commands.fmt -- --check
 
-      - name: Lints, bans, licenses, sources, and clippy for Linux and the Mac
+      - name: Lints, bans, licenses, sources, clippy for Linux and the Mac, and the TLA+ models
         if: ${{ !cancelled() && (success() || steps.dev.outcome == 'failure') }}
         run: nix build -L --keep-going --out-link checks .#checks.x86_64-linux.lints
 
