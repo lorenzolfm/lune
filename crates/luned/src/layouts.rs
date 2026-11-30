@@ -128,7 +128,9 @@ pub enum Command {
     Emptied {
         since: Instant,
     },
-    Crashed,
+    Crashed {
+        since: Instant,
+    },
     Unreached {
         since: Instant,
     },
@@ -969,13 +971,8 @@ impl Layouts {
                     since,
                 };
                 self.heard_listed(none);
-                self.known.clear();
-                self.listed.clear();
-            }
-            Command::Crashed => {
-                self.crashed(|_| true);
-                self.looked = true;
-                self.known.clear();
+                self.known
+                    .retain(|_, known| matches!(known.heard, Heard::Made(made) if made >= since));
                 self.listed.clear();
             }
             Command::Worktrees { root, listed, seen } => {
@@ -1059,7 +1056,7 @@ impl Layouts {
                     self.homes.mark(terminal);
                 }
             }
-            Command::Unreached { since } => {
+            Command::Crashed { since } | Command::Unreached { since } => {
                 let gone = |known: &Known| match known.heard {
                     Heard::Made(made) => made < since,
                     Heard::Seen => true,
@@ -2728,7 +2725,6 @@ impl Layouts {
         sized: Option<Size>,
         remade: Option<Remade>,
     ) {
-        let heard_none = !self.known.values().any(|known| known.heard == Heard::Seen);
         let heard = Heard::Made(Instant::now());
         let known = Known {
             key,
@@ -2740,13 +2736,11 @@ impl Layouts {
             self.known.insert(terminal, known).is_none(),
             "terminal {terminal} is made once"
         );
-        if heard_none {
-            match self.follower.try_send(()) {
-                Ok(()) | Err(TrySendError::Full(())) => {}
-                Err(TrySendError::Disconnected(())) => {
-                    self.troubles
-                        .say("the mux's terminals are followed no more".to_owned());
-                }
+        match self.follower.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => {}
+            Err(TrySendError::Disconnected(())) => {
+                self.troubles
+                    .say("the mux's terminals are followed no more".to_owned());
             }
         }
     }
@@ -6306,5 +6300,95 @@ mod tests {
             }),
             "a grace synthesized agent is kept when the terminal is not back at shell"
         );
+    }
+
+    fn unkept_layouts(core: SyncSender<Core>, follower: SyncSender<()>) -> Layouts {
+        let store = Store::open(Err("unkept in a test".to_owned()), core.clone()).unwrap();
+        let resume_config = ConfigState::Incomplete {
+            path: None,
+            error: "unread in a test".to_owned(),
+            warnings: Vec::new(),
+        };
+        Layouts {
+            store,
+            core,
+            follower,
+            mux: Terminals,
+            errands: Errands::start(),
+            homes: Homes::start(FOLDER_LOOK).unwrap(),
+            clients: BTreeMap::new(),
+            arrivals: 0,
+            known: BTreeMap::new(),
+            listed: BTreeMap::new(),
+            looked: false,
+            restore_round: BTreeSet::new(),
+            restore_last_at: None,
+            restore_attempts: Attempts::default(),
+            told: None,
+            troubles: Troubles::default(),
+            shell: shells::your_shell(),
+            resume_config,
+            resume_store: ResumeStore::open(false).0,
+            resume_synth: Synthesizer::default(),
+            flows: None,
+            pending_flow_exits: BTreeMap::new(),
+            closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+        }
+    }
+
+    #[test]
+    fn a_terminal_made_after_its_mux_emptied_or_crashed_stays_known_and_running() {
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let projects = Projects::default();
+        let [seen, stale, made] = [(); 3].map(|()| projects.fresh_terminal(&mut fresh).unwrap());
+        let key = |id: u32| TerminalKey {
+            id: id.try_into().unwrap(),
+            made: OwnMade::from_nanos(5),
+        };
+        let went: [(&str, fn(Instant) -> Command); 2] = [
+            ("emptied", |since| Command::Emptied { since }),
+            ("crashed", |since| Command::Crashed { since }),
+        ];
+        for (how, went) in went {
+            let (core, _told) = mpsc::sync_channel(8);
+            let (follower, woken) = mpsc::sync_channel(1);
+            let mut layouts = unkept_layouts(core, follower);
+            let known = |key, heard| Known {
+                key,
+                heard,
+                settled: None,
+                remade: None,
+            };
+            layouts.known.insert(seen, known(key(1), Heard::Seen));
+
+            layouts.made(made, key(3), None, None);
+            assert_eq!(
+                woken.try_recv(),
+                Ok(()),
+                "{how}: a terminal made while another is seen wakes the follower"
+            );
+            let Heard::Made(since) = layouts.known[&made].heard else {
+                panic!("{how}: a made terminal is heard as made");
+            };
+            let before = since.checked_sub(Duration::from_nanos(1)).unwrap();
+            layouts
+                .known
+                .insert(stale, known(key(2), Heard::Made(before)));
+
+            layouts.heard(went(since));
+            assert_eq!(
+                layouts.known.keys().copied().collect::<Vec<_>>(),
+                vec![made],
+                "{how}: only the terminal made since the mux was followed stays known"
+            );
+            assert!(
+                layouts.step_running(made.view()),
+                "{how}: a step in the terminal made since runs on"
+            );
+        }
     }
 }

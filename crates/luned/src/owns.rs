@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lune_domain::mux::TerminalKey;
 use notify::RecursiveMode;
@@ -51,6 +51,7 @@ pub fn follow(
                     watcher = watch::watching(folder, mode, is_socket, &wake, &mut watching);
                     watching.done();
                 }
+                let since = Instant::now();
                 let followed = server::followed(|unread, terminals| {
                     let held = !terminals.terminals.is_empty();
                     running.store(held || !unread.is_empty(), Ordering::Relaxed);
@@ -72,7 +73,7 @@ pub fn follow(
                     Ok(Followed::Unreached { at }) => {
                         Some(layouts::Command::Unreached { since: at })
                     }
-                    Ok(Followed::Unmatched) => Some(layouts::Command::Crashed),
+                    Ok(Followed::Unmatched) => Some(layouts::Command::Crashed { since }),
                     Ok(Followed::Newer(why)) => {
                         troubles.say(why);
                         troubles.done();
@@ -84,13 +85,13 @@ pub fn follow(
                             "terminals are not followed, as lune-mux ended: {why}"
                         ));
                         troubles.done();
-                        Some(layouts::Command::Crashed)
+                        Some(layouts::Command::Crashed { since })
                     }
                     Ok(Followed::LetGo) => return,
                     Err(failure) => {
                         troubles.say(format!("terminals are not followed: {failure}"));
                         troubles.done();
-                        Some(layouts::Command::Crashed)
+                        Some(layouts::Command::Crashed { since })
                     }
                 };
                 if !unreached_now {
