@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
 
@@ -11,9 +12,14 @@ const GAP: &str = "  ";
 
 pub const ICON_PIXELS: u32 = 36;
 
+const ICON_BYTES: usize = ICON_PIXELS as usize * ICON_PIXELS as usize * 4;
+
 const SAMPLES: u32 = 4;
 
-const _: () = assert!(ICON_PIXELS > 0 && SAMPLES > 0);
+const _: () = assert!(ICON_PIXELS > 0);
+const _: () = assert!(SAMPLES > 0);
+
+const UNPOISONED: &str = "the tray aborts on a panic, so no lock is left poisoned";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
@@ -138,18 +144,18 @@ impl Shown {
 }
 
 fn submenu(worktree: &Worktree) -> Entry {
-    let mut entries = vec![Entry::Pick(
+    let mut entries = vec![SubEntry::Pick(
         format!("Go to {}", worktree.name),
         worktree.going(None),
     )];
     if !worktree.views.is_empty() {
-        entries.push(Entry::Gap);
+        entries.push(SubEntry::Gap);
     }
     entries.extend(
         worktree
             .views
             .iter()
-            .map(|view| Entry::Pick(view.title(), worktree.going(Some(view.id)))),
+            .map(|view| SubEntry::Pick(view.title(), worktree.going(Some(view.id)))),
     );
     Entry::Sub(worktree.title(), entries)
 }
@@ -158,7 +164,13 @@ fn submenu(worktree: &Worktree) -> Entry {
 pub enum Entry {
     Line(String),
     Pick(String, Pick),
-    Sub(String, Vec<Entry>),
+    Sub(String, Vec<SubEntry>),
+    Gap,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubEntry {
+    Pick(String, Pick),
     Gap,
 }
 
@@ -172,32 +184,48 @@ impl Pick {
     #[must_use]
     pub fn key(&self) -> String {
         match self {
-            Pick::Go { going, .. } => {
-                let view = going
-                    .view
-                    .map_or_else(|| "-".to_owned(), |view| view.to_string());
-                let on = match &going.on {
-                    Machine::Local => String::new(),
-                    Machine::Remote(destination) => format!(" {destination}"),
-                };
-                format!("go {} {} {view}{on}", going.project, going.worktree)
-            }
+            Pick::Go { going, .. } => going.said().trim_end().to_owned(),
             Pick::Quit => "quit".to_owned(),
         }
     }
 }
 
+pub struct Latest<T> {
+    waiting: Mutex<Option<T>>,
+}
+
+impl<T> Latest<T> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Latest {
+            waiting: Mutex::new(None),
+        }
+    }
+
+    #[must_use]
+    pub fn put(&self, value: T) -> bool {
+        let replaced = self.waiting.lock().expect(UNPOISONED).replace(value);
+        replaced.is_none()
+    }
+
+    #[must_use]
+    pub fn take(&self) -> T {
+        let taken = self.waiting.lock().expect(UNPOISONED).take();
+        taken.expect("a take follows each put that found nothing waiting")
+    }
+}
+
 #[must_use]
-pub fn moon(pixels: u32) -> Vec<u8> {
-    let side = f64::from(pixels);
+pub fn moon() -> Vec<u8> {
+    let side = f64::from(ICON_PIXELS);
     let (radius, centre) = (side * 0.42, side * 0.5);
     let bite = (radius * 0.82, centre + radius * 0.5, centre - radius * 0.32);
     let inside =
         |x: f64, y: f64, (r, cx, cy): (f64, f64, f64)| (x - cx).powi(2) + (y - cy).powi(2) <= r * r;
     let per = f64::from(SAMPLES);
-    let mut rgba = Vec::with_capacity((pixels * pixels * 4) as usize);
-    for row in 0..pixels {
-        for column in 0..pixels {
+    let mut rgba = Vec::with_capacity(ICON_BYTES);
+    for row in 0..ICON_PIXELS {
+        for column in 0..ICON_PIXELS {
             let mut lit = 0_u32;
             for sy in 0..SAMPLES {
                 for sx in 0..SAMPLES {
@@ -207,15 +235,12 @@ pub fn moon(pixels: u32) -> Vec<u8> {
                     lit += u32::from(lit_here);
                 }
             }
-            let alpha = lit * 255 / (SAMPLES * SAMPLES);
-            rgba.extend([0, 0, 0, alpha as u8]);
+            let alpha = u8::try_from(lit * 255 / (SAMPLES * SAMPLES))
+                .expect("a pixel lit by every sample has an alpha of 255");
+            rgba.extend([0, 0, 0, alpha]);
         }
     }
-    assert_eq!(
-        rgba.len(),
-        (pixels * pixels * 4) as usize,
-        "four bytes a pixel"
-    );
+    assert_eq!(rgba.len(), ICON_BYTES, "four bytes a pixel");
     rgba
 }
 
@@ -226,14 +251,17 @@ pub use mac::run;
 mod mac {
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, Stdio};
+    use std::sync::Mutex;
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread;
     use std::time::{Duration, SystemTime};
 
     use dispatch2::DispatchQueue;
     use luned::LocalWatch;
+    use luned::log::{self, Process};
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
     use ratatui::layout::Rect;
@@ -242,7 +270,7 @@ mod mac {
     };
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-    use super::{Entry, ICON_PIXELS, Pick, Reach, Shown};
+    use super::{Entry, ICON_PIXELS, Latest, Pick, Reach, Shown, SubEntry, UNPOISONED};
     use crate::agents::Kept;
     use crate::clock::Moment;
     use crate::desktop::TERMINAL;
@@ -262,11 +290,14 @@ mod mac {
 
     const AGES: Duration = Duration::from_secs(30);
 
-    const OPENING: Duration = Duration::from_secs(15);
+    const OPENS_WITHIN: Duration = Duration::from_secs(15);
 
     const AGAIN: Duration = Duration::from_millis(250);
 
-    const _: () = assert!(AGAIN.as_millis() > 0 && AGAIN.as_millis() < OPENING.as_millis());
+    const TRIES: u128 = OPENS_WITHIN.as_millis() / AGAIN.as_millis();
+
+    const _: () = assert!(AGAIN.as_millis() > 0);
+    const _: () = assert!(TRIES > 0);
 
     struct Bar {
         tray: TrayIcon,
@@ -278,32 +309,43 @@ mod mac {
         static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
     }
 
+    static SHOWN: Latest<Shown> = Latest::new();
+
+    static OPENING: Mutex<Option<Goes>> = Mutex::new(None);
+
     pub fn run(folder: &Path) -> ExitCode {
         let Some(main) = MainThreadMarker::new() else {
             eprintln!("lune: the tray runs on the main thread");
             return ExitCode::FAILURE;
         };
+        if let Err(why) = log::start(Process::Lune) {
+            eprintln!("lune: the tray keeps no log: {why}");
+        }
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            log::panicked(panic);
+            report(panic);
+            std::process::abort();
+        }));
         let app = NSApplication::sharedApplication(main);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         let at = folder.to_owned();
         DispatchQueue::main().exec_async(move || {
             if let Err(why) = put(at) {
                 eprintln!("lune: the tray: {why}");
-                quit();
+                std::process::exit(1);
             }
         });
         MenuEvent::set_event_handler(Some(|event: MenuEvent| {
             DispatchQueue::main().exec_async(move || picked(&event.id));
         }));
-        watch(folder.to_owned(), |shown| {
-            DispatchQueue::main().exec_async(move || show(&shown));
-        });
+        watch(folder.to_owned());
         app.run();
         ExitCode::SUCCESS
     }
 
     fn put(folder: PathBuf) -> Result<(), String> {
-        let icon = Icon::from_rgba(super::moon(ICON_PIXELS), ICON_PIXELS, ICON_PIXELS)
+        let icon = Icon::from_rgba(super::moon(), ICON_PIXELS, ICON_PIXELS)
             .map_err(|error| error.to_string())?;
         let (menu, picks) = menu_of(&Shown::reaching().entries())?;
         let tray = TrayIconBuilder::new()
@@ -313,6 +355,7 @@ mod mac {
             .build()
             .map_err(|error| error.to_string())?;
         BAR.with_borrow_mut(|bar| {
+            assert!(bar.is_none(), "the bar is put once");
             *bar = Some(Bar {
                 tray,
                 picks,
@@ -322,46 +365,55 @@ mod mac {
         Ok(())
     }
 
-    fn show(shown: &Shown) {
+    fn tell(shown: Shown) {
+        if SHOWN.put(shown) {
+            DispatchQueue::main().exec_async(show);
+        }
+    }
+
+    fn show() {
+        let shown = SHOWN.take();
         BAR.with_borrow_mut(|bar| {
-            let Some(bar) = bar else {
-                return;
-            };
+            let bar = bar.as_mut().expect("the bar is put before the first show");
             match menu_of(&shown.entries()) {
                 Ok((menu, picks)) => {
                     bar.tray.set_menu(Some(Box::new(menu)));
                     bar.picks = picks;
                 }
-                Err(why) => luned::log::say(&format!("the tray's menu: {why}")),
+                Err(why) => log::say(&format!("the tray's menu: {why}")),
             }
             bar.tray.set_title(shown.title());
         });
     }
 
     fn picked(id: &MenuId) {
-        let pick = BAR.with_borrow(|bar| {
-            let bar = bar.as_ref()?;
-            Some((bar.picks.get(id)?.clone(), bar.folder.clone()))
+        let (pick, folder) = BAR.with_borrow(|bar| {
+            let bar = bar
+                .as_ref()
+                .expect("the bar is put before its menu is clicked");
+            (bar.picks.get(id).cloned(), bar.folder.clone())
         });
         match pick {
-            Some((Pick::Go { going, opens }, folder)) => go(folder, going, opens),
-            Some((Pick::Quit, _)) => quit(),
-            None => {}
+            Some(Pick::Go { going, opens }) => go(folder, going, opens),
+            Some(Pick::Quit) => quit(),
+            None => log::say(&format!("the tray's menu holds no {:?}", id.as_ref())),
         }
     }
 
     fn quit() {
-        if let Some(main) = MainThreadMarker::new() {
-            NSApplication::sharedApplication(main).terminate(None);
-        }
+        let main = MainThreadMarker::new().expect("the tray quits from the main thread");
+        NSApplication::sharedApplication(main).terminate(None);
     }
 
-    fn watch(folder: PathBuf, tell: impl Fn(Shown) + Send + 'static) {
+    fn watch(folder: PathBuf) {
         thread::spawn(move || {
             let (events, heard) = mpsc::channel();
             crate::watch::start(folder.clone(), events.clone(), LocalWatch::Client);
             let news = News::within(&folder);
-            let _news_watched = news::watch(&news, events);
+            let news_watched = news::watch(&news, events);
+            if let Err(why) = &news_watched {
+                log::say(&format!("the tray watches no news: {why}"));
+            }
             let this = machines::local_name();
             let mut sidebar = Sidebar::new(Folds::default(), news, Kept::default(), this, FRAMED);
             let mut reach = Reach::Reaching;
@@ -388,7 +440,9 @@ mod mac {
                     Err(RecvTimeoutError::Timeout) => {
                         let _ = sidebar.ticked(Moment::now(), false);
                     }
-                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        unreachable!("the watch of luned holds a sender for as long as it runs")
+                    }
                 }
                 let shown = Shown {
                     reach: reach.clone(),
@@ -405,68 +459,112 @@ mod mac {
 
     fn go(folder: PathBuf, going: Goes, opens: Option<PathBuf>) {
         thread::spawn(move || {
-            if peers::go(&folder, &going).is_ok() {
-                activate();
-                return;
-            }
-            if let Err(why) = open(opens.as_deref()) {
-                luned::log::say(&format!("the tray opens no lune: {why}"));
-                return;
-            }
-            let tries = OPENING.as_millis() / AGAIN.as_millis();
-            for _ in 0..tries {
-                thread::sleep(AGAIN);
-                if peers::go(&folder, &going).is_ok() {
+            match peers::go(&folder, &going) {
+                Ok(()) => {
+                    activate();
+                    return;
+                }
+                Err(error) if nobody_listens(&error) => {}
+                Err(error) => {
+                    log::say(&format!("the tray tells no lune where to go: {error}"));
                     return;
                 }
             }
-            luned::log::say("the tray opened a lune that never listened for where to go");
+            let opening = OPENING.lock().expect(UNPOISONED).replace(going);
+            if opening.is_some() {
+                return;
+            }
+            if let Err(why) = opened(&folder, opens.as_deref()) {
+                log::say(&format!("the tray opens no lune: {why}"));
+            }
         });
+    }
+
+    fn opened(folder: &Path, opens: Option<&Path>) -> Result<(), String> {
+        if let Err(why) = open(opens) {
+            let left = OPENING.lock().expect(UNPOISONED).take();
+            assert!(
+                left.is_some(),
+                "only the lune's opener empties where it goes"
+            );
+            return Err(why);
+        }
+        for _ in 0..TRIES {
+            thread::sleep(AGAIN);
+            let mut opening = OPENING.lock().expect(UNPOISONED);
+            let going = opening
+                .take()
+                .expect("only the lune's opener empties where it goes");
+            match peers::go(folder, &going) {
+                Ok(()) => return Ok(()),
+                Err(error) if nobody_listens(&error) => *opening = Some(going),
+                Err(error) => return Err(format!("the opened lune is not told: {error}")),
+            }
+        }
+        let left = OPENING.lock().expect(UNPOISONED).take();
+        assert!(
+            left.is_some(),
+            "only the lune's opener empties where it goes"
+        );
+        Err(format!(
+            "the opened lune did not listen within {}s",
+            OPENS_WITHIN.as_secs()
+        ))
+    }
+
+    fn nobody_listens(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
     }
 
     fn menu_of(entries: &[Entry]) -> Result<(Menu, HashMap<MenuId, Pick>), String> {
         let menu = Menu::new();
         let mut picks = HashMap::new();
         for entry in entries {
-            let item = item_of(entry, &mut picks)?;
+            let item: Box<dyn IsMenuItem> = match entry {
+                Entry::Line(text) => Box::new(MenuItem::new(text, false, None)),
+                Entry::Pick(text, pick) => Box::new(pick_item(text, pick, &mut picks)),
+                Entry::Sub(text, inside) => Box::new(submenu_of(text, inside, &mut picks)?),
+                Entry::Gap => Box::new(PredefinedMenuItem::separator()),
+            };
             menu.append(item.as_ref())
                 .map_err(|error| error.to_string())?;
         }
         Ok((menu, picks))
     }
 
-    fn item_of(
-        entry: &Entry,
+    fn submenu_of(
+        text: &str,
+        entries: &[SubEntry],
         picks: &mut HashMap<MenuId, Pick>,
-    ) -> Result<Box<dyn IsMenuItem>, String> {
-        Ok(match entry {
-            Entry::Line(text) => Box::new(MenuItem::new(text, false, None)),
-            Entry::Pick(text, pick) => {
-                let item = MenuItem::with_id(pick.key(), text, true, None);
-                picks.insert(item.id().clone(), pick.clone());
-                Box::new(item)
-            }
-            Entry::Sub(text, entries) => {
-                let submenu = Submenu::new(text, true);
-                for entry in entries {
-                    let item = item_of(entry, picks)?;
-                    submenu
-                        .append(item.as_ref())
-                        .map_err(|error| error.to_string())?;
-                }
-                Box::new(submenu)
-            }
-            Entry::Gap => Box::new(PredefinedMenuItem::separator()),
-        })
+    ) -> Result<Submenu, String> {
+        let submenu = Submenu::new(text, true);
+        for entry in entries {
+            let appended = match entry {
+                SubEntry::Pick(text, pick) => submenu.append(&pick_item(text, pick, picks)),
+                SubEntry::Gap => submenu.append(&PredefinedMenuItem::separator()),
+            };
+            appended.map_err(|error| error.to_string())?;
+        }
+        Ok(submenu)
+    }
+
+    fn pick_item(text: &str, pick: &Pick, picks: &mut HashMap<MenuId, Pick>) -> MenuItem {
+        let item = MenuItem::with_id(pick.key(), text, true, None);
+        let replaced = picks.insert(item.id().clone(), pick.clone());
+        assert!(
+            replaced.is_none(),
+            "each pick in a menu has a key of its own"
+        );
+        item
     }
 
     fn activate() {
-        let _ = Command::new("open")
-            .args(["-b", TERMINAL])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Err(why) = ran(Command::new("open").args(["-b", TERMINAL])) {
+            log::say(&format!("the tray brings no terminal forward: {why}"));
+        }
     }
 
     fn open(folder: Option<&Path>) -> Result<(), String> {
@@ -479,7 +577,11 @@ mod mac {
             open.arg(format!("--working-directory={}", folder.display()));
         }
         open.arg("-e").arg(shell).args(["-l", "-c", &quoted]);
-        let status = open
+        ran(&mut open)
+    }
+
+    fn ran(command: &mut Command) -> Result<(), String> {
+        let status = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -531,19 +633,29 @@ mod tests {
             .collect()
     }
 
+    fn sub_titles(entries: &[SubEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                SubEntry::Pick(text, _) => text.clone(),
+                SubEntry::Gap => "─".to_owned(),
+            })
+            .collect()
+    }
+
     #[test]
     fn the_worktrees_that_need_you_come_first_apart_from_the_rest() {
         let shown = Shown {
             reach: Reach::Reached,
             waiting: 1,
             worktrees: vec![
+                worktree(3, "lune/main", false, Vec::new()),
                 worktree(
                     2,
                     "lune/issue-129",
                     true,
                     vec![view(5, "●", "fix the tray")],
                 ),
-                worktree(3, "lune/main", false, Vec::new()),
             ],
         };
         assert_eq!(
@@ -554,24 +666,31 @@ mod tests {
             panic!("a worktree is a submenu");
         };
         assert_eq!(
-            titles(inside),
+            sub_titles(inside),
             ["Go to lune/issue-129", "─", "● fix the tray"]
         );
-        let Entry::Pick(_, Pick::Go { going, .. }) = &inside[2] else {
+        let SubEntry::Pick(_, Pick::Go { going, .. }) = &inside[2] else {
             panic!("a view's row goes to it");
         };
         assert_eq!(going.view, ViewId::of(5));
         assert_eq!(going.worktree, WorktreeId::of(2).expect("a worktree id"));
     }
 
-    fn keys(entries: &[Entry], into: &mut Vec<String>) {
+    fn keys(entries: &[Entry]) -> Vec<String> {
+        let mut keys = Vec::new();
         for entry in entries {
             match entry {
-                Entry::Pick(_, pick) => into.push(pick.key()),
-                Entry::Sub(_, inside) => keys(inside, into),
+                Entry::Pick(_, pick) => keys.push(pick.key()),
+                Entry::Sub(_, inside) => {
+                    keys.extend(inside.iter().filter_map(|entry| match entry {
+                        SubEntry::Pick(_, pick) => Some(pick.key()),
+                        SubEntry::Gap => None,
+                    }));
+                }
                 Entry::Line(_) | Entry::Gap => {}
             }
         }
+        keys
     }
 
     #[test]
@@ -585,11 +704,8 @@ mod tests {
                 worktree(3, "lune/main", false, vec![fish(5)]),
             ],
         };
-        let mut said = Vec::new();
-        keys(&shown.entries(), &mut said);
-        let mut again = Vec::new();
-        keys(&shown.entries(), &mut again);
-        assert_eq!(said, again);
+        let said = keys(&shown.entries());
+        assert_eq!(said, keys(&shown.entries()));
         let distinct: std::collections::HashSet<_> = said.iter().collect();
         assert_eq!(distinct.len(), said.len(), "{said:?}");
         assert_eq!(said.len(), 6);
@@ -628,8 +744,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_newest_menu_waits_to_be_shown() {
+        let latest = Latest::new();
+        assert!(latest.put(1), "the first put asks for a show");
+        assert!(!latest.put(2), "a show is already asked for");
+        assert_eq!(latest.take(), 2);
+        assert!(latest.put(3), "after a show, the next put asks again");
+        assert_eq!(latest.take(), 3);
+    }
+
+    #[test]
     fn the_moon_is_a_crescent() {
-        let rgba = moon(ICON_PIXELS);
+        let rgba = moon();
         let alpha = |x: u32, y: u32| rgba[((y * ICON_PIXELS + x) * 4 + 3) as usize];
         let middle = ICON_PIXELS / 2;
         assert_eq!(alpha(0, 0), 0, "a corner is clear");

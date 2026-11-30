@@ -97,7 +97,7 @@ impl Goes {
         })
     }
 
-    fn said(&self) -> String {
+    pub fn said(&self) -> String {
         let view = self
             .view
             .map_or_else(|| WHOLE.to_owned(), |view| view.to_string());
