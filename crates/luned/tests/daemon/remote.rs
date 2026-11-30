@@ -2297,7 +2297,7 @@ fn a_link_whose_clone_no_project_holds_and_none_can_be_named_for_makes_nothing()
 }
 
 #[test]
-fn an_issue_that_is_a_pull_request_makes_no_branch_once_the_remote_has_answered() {
+fn an_issue_that_is_a_pull_request_makes_no_branch_whether_or_not_the_remote_answered_first() {
     let host = Host::new();
     let scratch = tempfile::tempdir().unwrap();
     let scratch = scratch.path().canonicalize().unwrap();
@@ -2311,11 +2311,6 @@ fn an_issue_that_is_a_pull_request_makes_no_branch_once_the_remote_has_answered(
     let paste = "it is a pull request on GitHub: paste https://github.com/o/n/pull/8";
     assert_eq!(refused.message(), paste, "{refused:?}");
     let bare = clone.join(".bare");
-    assert_eq!(
-        git_said(&bare, &["symbolic-ref", "refs/remotes/upstream/HEAD"]),
-        "refs/remotes/upstream/main",
-        "the remote answered before the paste was refused"
-    );
     assert_eq!(
         git_said(&bare, &["for-each-ref", "refs/heads/issue-8"]),
         "",
