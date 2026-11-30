@@ -96,7 +96,7 @@ Invariants:
 - `StartedFlowSurvivesCoreSync`: a started flow on a worktree that `layouts` still holds, and that nobody aborted, is not
   dropped from `flows`' registry.
 
-Bounds: `MaxViews = 3` terminals in total; at most 2 messages in each queue; `flowGen < 5`; fewer than 2 take-over
+Bounds: `MaxViews = 3` terminals in total; at most 2 messages in each queue; `flowGen < 5`; at most 2 take-over
 workers; a single `Start` (`flowRun = "unstarted"`), so no restart after an abort or a wipe. Workers are sets of records, so
 identical workers merge into one. Safety only: no fairness, and `CHECK_DEADLOCK FALSE`.
 
@@ -112,6 +112,12 @@ Where the model differs from the code at `34e4026`:
 - `ControlResume` always restarts an unattended step. The code restarts in the flow's own mode, so an interactive flow
   goes back through `OpenInteractiveStage`. The model closes the old view at Resume; the code closes it when the new
   terminal opens.
+- Nothing removes `w`, so every `WorktreesKnown` without it is stale, and `IgnoreStaleWorktrees` ignores every one.
+  #927's fix compares revisions, which the model has none of. The passing config can't tell that fix from one that
+  never drops a flow, nor catch a fix that keeps a flow whose worktree really went.
+- A take-over terminal is `running_takeover`, which `ActiveStepViews` doesn't count, so without
+  `BindTakeOverToGeneration` only `AtMostOneActiveAgent`'s `opened_stale` clause breaks. That trace shows a superseded
+  take-over can open, not that it then runs beside a step.
 - Not modelled: Pause from `WaitingInteractive`, the take-over poll's 10 s give-up, its `FocusView` branch, the `taken_over`
   view that Abort keeps, step success and stage advance, `ViewOpenFailed`, and daemon restarts.
 
@@ -155,6 +161,9 @@ Where the model differs from the code at `34e4026`:
   `step_running` says false), not the permanent loss the model shows.
 - `ownsWoken` is a latch that nothing consumes. The socket-folder watcher also feeds `wake_owns` when M2 binds
   `mux.sock`, so the missed wake hurts only when that watcher is absent or has failed.
+- With `since = 0`, every `Heard::Made` entry is made at or after `since`, so `KeepMadeOnEnd` keeps all of them and
+  never compares. No invariant asks that a kept entry is still live, so a `v2` made in M1 that died with it stays
+  known, and the passing config says nothing about what #931's fix does with such an entry.
 - `Mux1Empties` can fire while `v2` is live in M1, which the code can't reach. It's harmless to the invariants.
 - `OwnsHearsEmptied` can follow `Mux1Crashes`, as both leave the same state and the model doesn't record how M1 ended.
   `lune-mux` sends `Ending::Emptied` only from `Model::end_if_empty`, so the code can't reach that order. It only adds

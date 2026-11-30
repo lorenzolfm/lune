@@ -92,7 +92,7 @@ in
       check() {
         local spec="$1" config="$2" said code=0
         said="$(everystate -json -workers auto -config "$config" "$spec.tla")" || code=$?
-        jq -r --arg code "$code" '[.status, (.name // "-"), (.distinct | tostring), $code] | @tsv' <<<"$said" 2>/dev/null ||
+        jq -rn --arg code "$code" 'input | [(.status // "-"), (.name // "-"), (.distinct // "-" | tostring), $code] | @tsv' <<<"$said" 2>/dev/null ||
           printf 'unreadable\t-\t-\t%s\n' "$code"
       }
 
