@@ -741,6 +741,17 @@ pub enum FlowEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeOverOpens {
+    PausedView(ViewId),
+    Agent {
+        view_name: String,
+        harness: FlowHarness,
+        session_id: Option<SessionId>,
+        after_stopping: Option<ViewId>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowEffect {
     OpenInteractiveStage {
         worktree: WorktreeId,
@@ -771,11 +782,7 @@ pub enum FlowEffect {
     },
     OpenTakeOver {
         worktree: WorktreeId,
-        view_name: String,
-        harness: FlowHarness,
-        session_id: Option<SessionId>,
-        focus: Option<ViewId>,
-        stopped_view: Option<ViewId>,
+        opens: TakeOverOpens,
     },
     CheckStagePostConditions {
         worktree: WorktreeId,
@@ -2904,7 +2911,7 @@ impl FlowRun {
         let session_id = self.resume_session().cloned();
         let view_name = format!("{} (takeover)", self.current_stage().label);
         let stopped_view = self.running_headless_view();
-        let focus = match (&session_id, stopped_view) {
+        let paused_view = match (&session_id, stopped_view) {
             (None, None) => self.active_view(),
             _ => None,
         };
@@ -2928,24 +2935,29 @@ impl FlowRun {
             self.stop_running_step(effects);
             self.phase = FlowPhase::Paused(paused);
         }
-        if let Some(view) = focus {
-            let FlowPhase::Paused(paused) = &mut self.phase else {
-                unreachable!("a take-over focuses a step's view only from a pause");
-            };
-            assert_eq!(
-                paused.step.as_ref().and_then(|step| step.view),
-                Some(view),
-                "a take-over focuses the view its pause holds"
-            );
-            paused.taken_over = true;
-        }
+        let opens = match paused_view {
+            Some(view) => {
+                let FlowPhase::Paused(paused) = &mut self.phase else {
+                    unreachable!("a take-over focuses a step's view only from a pause");
+                };
+                assert_eq!(
+                    paused.step.as_ref().and_then(|step| step.view),
+                    Some(view),
+                    "a take-over focuses the view its pause holds"
+                );
+                paused.taken_over = true;
+                TakeOverOpens::PausedView(view)
+            }
+            None => TakeOverOpens::Agent {
+                view_name,
+                harness: self.harness,
+                session_id,
+                after_stopping: stopped_view,
+            },
+        };
         effects.push(FlowEffect::OpenTakeOver {
             worktree: self.worktree,
-            view_name,
-            harness: self.harness,
-            session_id,
-            focus,
-            stopped_view,
+            opens,
         });
     }
 
@@ -3673,11 +3685,7 @@ mod tests {
             effects,
             vec![FlowEffect::OpenTakeOver {
                 worktree: wt(1),
-                view_name: "tigerstyle (takeover)".to_owned(),
-                harness: FlowHarness::Antigravity,
-                session_id: None,
-                focus: Some(view(20)),
-                stopped_view: None,
+                opens: TakeOverOpens::PausedView(view(20)),
             }],
             "with no session to resume, the take-over is the step's own view"
         );
@@ -3801,11 +3809,12 @@ mod tests {
             effects,
             vec![FlowEffect::OpenTakeOver {
                 worktree: wt(2),
-                view_name: "implement (takeover)".to_owned(),
-                harness: FlowHarness::Antigravity,
-                session_id: Some(session("agy-conv-1")),
-                focus: None,
-                stopped_view: None,
+                opens: TakeOverOpens::Agent {
+                    view_name: "implement (takeover)".to_owned(),
+                    harness: FlowHarness::Antigravity,
+                    session_id: Some(session("agy-conv-1")),
+                    after_stopping: None,
+                },
             }]
         );
 
@@ -4815,11 +4824,12 @@ mod tests {
                 stop,
                 FlowEffect::OpenTakeOver {
                     worktree: wt(9),
-                    view_name: "land (takeover)".to_owned(),
-                    harness: FlowHarness::ClaudeCode,
-                    session_id: None,
-                    focus: None,
-                    stopped_view: Some(view(90)),
+                    opens: TakeOverOpens::Agent {
+                        view_name: "land (takeover)".to_owned(),
+                        harness: FlowHarness::ClaudeCode,
+                        session_id: None,
+                        after_stopping: Some(view(90)),
+                    },
                 },
             ]
         );
