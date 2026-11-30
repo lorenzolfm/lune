@@ -2,7 +2,7 @@
   pkgs,
   buildTools,
   compileEnv,
-  testRun,
+  devPackages,
   ...
 }:
 {
@@ -20,7 +20,15 @@
   text = ''
     ${compileEnv}
     dir="$(cd "''${1:-$DEV_HERE}" && pwd -P)"
-    LUNE_SKILLS_DIR="$dir" cargo test --locked ${testRun} --lib \
-      skills::tests::the_finder_finds_what_claude_code_runs -- --ignored --exact
+    test=skills::tests::the_finder_finds_what_claude_code_runs
+    passed="$(
+      LUNE_SKILLS_DIR="$dir" cargo test --locked ${devPackages} --lib "$test" -- --ignored --exact |
+        tee /dev/stderr |
+        awk '$1 == "test" && $2 == "result:" { sum += $4 } END { print sum + 0 }'
+    )"
+    if [ "$passed" != 1 ]; then
+      echo "dev skills: $passed tests passed, not just luned's $test; was it renamed?" >&2
+      exit 1
+    fi
   '';
 }

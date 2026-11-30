@@ -2,7 +2,7 @@
   pkgs,
   buildTools,
   compileEnv,
-  testRun,
+  devPackages,
   ...
 }:
 let
@@ -20,7 +20,7 @@ in
 
     ${compileEnv}
     stamp="$(date +%s)"
-    LUNE_BUILT="$stamp" cargo build --locked ${testRun}
+    LUNE_BUILT="$stamp" cargo build --locked ${devPackages}
     target="$(cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)/debug"
 
     mkdir -p "$bin" "$builds"

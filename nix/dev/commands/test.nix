@@ -1,6 +1,6 @@
 {
   compileEnv,
-  testRun,
+  devPackages,
   nextest,
   testKit,
   ...
@@ -35,6 +35,6 @@ in
       dumb) export NEXTEST_SHOW_PROGRESS="''${NEXTEST_SHOW_PROGRESS:-counter}" ;;
     esac
     lune-nextest "$@"
-    cargo test --doc --locked ${testRun}
+    cargo test --doc --locked ${devPackages}
   '';
 }
