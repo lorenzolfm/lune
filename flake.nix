@@ -302,9 +302,35 @@
             export LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.libiconv ]}''${LIBRARY_PATH:+:$LIBRARY_PATH}"
           '';
 
-          testRun = "-p lune -p luned -p lune-diff -p lune-domain -p lune-protocol -p lune-mux -p lune-phone -p lune-waits";
+          unvendored = "lune-phone-bindgen";
 
-          nextest = import ./nix/nextest.nix { inherit pkgs testRun; };
+          devPackages =
+            let
+              listed = [
+                "lune"
+                "luned"
+                "lune-diff"
+                "lune-domain"
+                "lune-protocol"
+                "lune-mux"
+                "lune-phone"
+                "lune-waits"
+              ];
+              crateNames = map (
+                dir: (builtins.fromTOML (builtins.readFile (./crates + "/${dir}/Cargo.toml"))).package.name
+              ) crateDirs;
+              expected = builtins.filter (name: name != unvendored) crateNames;
+              sorted = builtins.sort builtins.lessThan;
+            in
+            pkgs.lib.throwIfNot (builtins.elem unvendored crateNames)
+              "flake.nix: devPackages leaves out ${unvendored}, which crates/ no longer has"
+              (
+                pkgs.lib.throwIfNot (sorted listed == sorted expected)
+                  "flake.nix: devPackages lists ${builtins.toJSON (sorted listed)}, but crates/ has ${builtins.toJSON (sorted expected)} besides ${unvendored}; a crate left out builds its dependencies with other features, so dev install, the tests and clippy stop sharing them"
+                  (pkgs.lib.concatMapStringsSep " " (name: "-p ${name}") listed)
+              );
+
+          nextest = import ./nix/nextest.nix { inherit pkgs devPackages; };
 
           daemonPackages = "-p lune -p luned -p lune-mux";
 
@@ -368,7 +394,7 @@
             checksArgs
             // {
               pname = "luned-checks";
-              cargoExtraArgs = "--locked ${daemonPackages}";
+              cargoExtraArgs = "--locked ${devPackages}";
               doCheck = true;
               disallowedRequisites = [
                 toolchain
@@ -462,13 +488,13 @@
                 export PATH="${localToolchain}/bin:${pkgs.lib.makeBinPath testTools}:$PATH"
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
                   --test-threads "$test_threads"
-                cargoWithProfile test --doc --locked ${testRun}
+                cargoWithProfile test --doc --locked ${devPackages}
               '';
             }
           );
 
           clippyRun = "--all-targets --workspace";
-          vendoredClippyRun = "${clippyRun} --exclude lune-phone-bindgen";
+          vendoredClippyRun = "${clippyRun} --exclude ${unvendored}";
 
           clippy = craneLib.cargoClippy (
             checksArgs
@@ -478,7 +504,7 @@
               cargoExtraArgs = "--locked";
               cargoClippyExtraArgs = "${vendoredClippyRun} -- -D warnings";
               postBuild = ''
-                cargoWithProfile clippy --locked ${daemonPackages} -- -D warnings
+                cargoWithProfile clippy --locked ${devPackages} -- -D warnings
               '';
               doCheck = false;
               doInstallCargoArtifacts = false;
@@ -547,7 +573,7 @@
               cargoArtifacts = clippyCrossDeps;
               cargoClippyExtraArgs = "${vendoredClippyRun} -- -D warnings";
               postBuild = ''
-                cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} ${daemonPackages} -- -D warnings
+                cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} ${devPackages} -- -D warnings
               '';
               doInstallCargoArtifacts = false;
               allowedReferences = [ ];
@@ -840,7 +866,7 @@
               cross
               clippyRun
               daemonPackages
-              testRun
+              devPackages
               nextest
               testTools
               atticPush
@@ -873,7 +899,7 @@
             ];
             buildInputs = speechLibs ++ [ libghosttyVt.dev ];
             TRANSCRIBE_CMAKE_ARGS = ggmlCpu;
-            LUNE_TEST_RUN = testRun;
+            LUNE_TEST_RUN = devPackages;
 
             shellHook = ''
               echo "lune — rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set"

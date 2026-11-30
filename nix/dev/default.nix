@@ -8,7 +8,7 @@
   cross,
   clippyRun,
   daemonPackages,
-  testRun,
+  devPackages,
   nextest,
   testTools,
   atticPush,
@@ -36,7 +36,7 @@ let
       cross
       clippyRun
       daemonPackages
-      testRun
+      devPackages
       nextest
       testKit
       ;

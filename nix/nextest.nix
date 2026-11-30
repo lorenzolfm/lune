@@ -1,4 +1,4 @@
-{ pkgs, testRun }:
+{ pkgs, devPackages }:
 let
   inherit (pkgs) lib;
   awk = lib.getExe pkgs.gawk;
@@ -237,7 +237,7 @@ pkgs.writeShellApplication {
     tested=0
     ${inMemory}
     unset NEXTEST_RETRIES NEXTEST_CONFIG_FILE
-    cargo nextest run --locked ${testRun} "$@" || tested=$?
+    cargo nextest run --locked ${devPackages} "$@" || tested=$?
     left="$(muxes "$before")"
     for _ in $(${seq} 100); do
       [ -z "$left" ] && break
