@@ -346,11 +346,15 @@ mod tests {
         unlisted
     }
 
+    const STARTED_AT_LOGIN_NOT_BY_AGENTS: &[&str] = &["tray"];
+
     fn unnamed(skill: &str) -> Vec<String> {
         let named = commands_named(skill);
         let cli = cli();
         let mut unnamed = Vec::new();
-        for command in listed(&cli) {
+        let taught = listed(&cli)
+            .filter(|command| !STARTED_AT_LOGIN_NOT_BY_AGENTS.contains(&command.get_name()));
+        for command in taught {
             let verb = command.get_name();
             let with = named.iter().filter(|said| verb_of(said) == Some(verb));
             let with: Vec<&String> = with.collect();
