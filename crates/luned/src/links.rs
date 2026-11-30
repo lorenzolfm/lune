@@ -1759,15 +1759,16 @@ fn default_branch(said: &str) -> Option<&str> {
 }
 
 fn fetch_all_or_none(dir: &str, args: &[&str], limit: Duration) -> Result<(), String> {
-    let mut git = Git::at(dir, "fetch");
-    git.args(["--atomic", "--quiet", "--refmap="]);
-    let ran = git
-        .named(args)
-        .run_alone(limit)
-        .map_err(|error| format!("git fetch could not be run: {error}"))?;
-    ran.answer()
-        .map(drop)
-        .map_err(|why| format!("git fetch: {why}"))
+    let until = Instant::now() + limit;
+    sync::raced(until, || {
+        let left = until.saturating_duration_since(Instant::now());
+        let mut git = Git::at(dir, "fetch");
+        git.saying_in_english()
+            .args(["--atomic", "--quiet", "--refmap="]);
+        git.named(args)
+            .run_alone(left)
+            .map_err(|error| format!("git fetch could not be run: {error}"))
+    })
 }
 
 const MOVED_OFF: &str = "moved off: ";
