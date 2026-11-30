@@ -42,6 +42,12 @@ const FOLDER_NAMES: FolderNames =
 const _: () = assert!(REACH_ATTEMPTS_MAX as u128 > START.as_millis() / HOLD_FALLBACK.as_millis());
 const _: () = assert!(START_SPAWNS_MAX > 0);
 
+const _: () = assert!(
+    luned::DRAIN.as_millis() + luned::LISTENS_WITHIN.as_millis() <= START.as_millis(),
+    "a luned that unbinds its socket as it ends lets go of its folder while a lune still has \
+     time to start the next"
+);
+
 const LOG_MAX: u64 = 1024 * 1024;
 
 const SAID_MAX: u64 = 4096;
