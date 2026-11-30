@@ -869,6 +869,8 @@ pub enum LandState {
         expected_head: GitOid,
         pushed_at_secs: u64,
         settle_skipped: bool,
+        #[serde(default)]
+        unknown_since_secs: Option<u64>,
     },
     Rebasing,
     ResolvingRebase {
@@ -2384,6 +2386,7 @@ impl FlowRun {
             expected_head,
             pushed_at_secs: now_secs,
             settle_skipped: false,
+            unknown_since_secs: None,
         });
         effects.push(FlowEffect::PollPr {
             worktree: self.worktree,
@@ -2451,6 +2454,16 @@ impl FlowRun {
         );
     }
 
+    fn mark_unknown_since(&mut self, since_secs: Option<u64>) {
+        let FlowPhase::Landing(LandState::WaitingPr {
+            unknown_since_secs, ..
+        }) = &mut self.phase
+        else {
+            unreachable!("only a PR wait hears whether GitHub knows the merge state");
+        };
+        *unknown_since_secs = since_secs;
+    }
+
     fn on_pr_snapshot(
         &mut self,
         snapshot: PrSnapshot,
@@ -2461,12 +2474,17 @@ impl FlowRun {
             expected_head,
             pushed_at_secs,
             settle_skipped,
+            unknown_since_secs,
         }) = &self.phase
         else {
             return;
         };
-        let (expected_head, pushed_at_secs, settle_skipped) =
-            (expected_head.clone(), *pushed_at_secs, *settle_skipped);
+        let (expected_head, pushed_at_secs, settle_skipped, unknown_since_secs) = (
+            expected_head.clone(),
+            *pushed_at_secs,
+            *settle_skipped,
+            *unknown_since_secs,
+        );
         let waited_secs = now_secs.saturating_sub(pushed_at_secs);
         self.last_pr_url = Some(snapshot.url.clone());
         let url = snapshot.url.url().to_owned();
@@ -2511,12 +2529,15 @@ impl FlowRun {
             return;
         }
 
-        if snapshot.mergeable == Mergeable::Unknown
-            || snapshot.merge_state == MergeStateStatus::Unknown
-        {
-            if waited_secs >= PR_INDEX_SECS_MAX {
+        let unknown = snapshot.mergeable == Mergeable::Unknown
+            || snapshot.merge_state == MergeStateStatus::Unknown;
+        let unknown_since_secs = unknown.then(|| unknown_since_secs.unwrap_or(now_secs));
+        self.mark_unknown_since(unknown_since_secs);
+        if let Some(since_secs) = unknown_since_secs {
+            let unknown_secs = now_secs.saturating_sub(since_secs);
+            if unknown_secs >= PR_INDEX_SECS_MAX {
                 let detail = format!(
-                    "GitHub has not said whether the pull request can merge after {waited_secs}s"
+                    "GitHub has not said whether the pull request can merge for {unknown_secs}s"
                 );
                 self.pause_land_wait(PauseReason::PullRequestStateUnknown, detail, effects);
             }
@@ -2801,6 +2822,7 @@ impl FlowRun {
                     expected_head,
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
+                    unknown_since_secs: None,
                 });
                 effects.push(FlowEffect::PollPr {
                     worktree: self.worktree,
@@ -3760,6 +3782,24 @@ mod tests {
         .unwrap();
         let mut saved = serde_json::to_value(&run).unwrap();
         saved.as_object_mut().unwrap().remove("past_steps");
+        let loaded: FlowRun = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, run);
+    }
+
+    #[test]
+    fn a_flow_saved_waiting_on_its_pull_request_before_unknown_was_timed_still_loads() {
+        let mut run = land_only(FlowMode::Unattended);
+        run.handle(FlowEvent::PushFinished {
+            result: Ok(oid('c')),
+            now_secs: 1000,
+        });
+        let mut saved = serde_json::to_value(&run).unwrap();
+        let waiting = &mut saved["phase"]["Landing"]["WaitingPr"];
+        assert_eq!(waiting["unknown_since_secs"], serde_json::Value::Null);
+        waiting
+            .as_object_mut()
+            .unwrap()
+            .remove("unknown_since_secs");
         let loaded: FlowRun = serde_json::from_value(saved).unwrap();
         assert_eq!(loaded, run);
     }
@@ -5004,10 +5044,26 @@ mod tests {
             Some(PauseReason::PullRequestHeadMismatch)
         );
 
+        let unknown_state = open('c', Mergeable::Unknown, MergeStateStatus::Unknown, 0);
+        let known_state = open('c', Mergeable::Mergeable, MergeStateStatus::Clean, 1);
         let mut unknown = run.clone();
+        for (snapshot, now_secs) in [
+            (unknown_state.clone(), early),
+            (known_state, early + 1),
+            (unknown_state.clone(), late),
+            (unknown_state.clone(), late + PR_INDEX_SECS_MAX - 1),
+        ] {
+            let effects = unknown.handle(FlowEvent::PrSnapshot { snapshot, now_secs });
+            assert_eq!(
+                effects,
+                Vec::new(),
+                "unknown for under the limit at {now_secs}"
+            );
+            assert_eq!(unknown.summary().pause_reason, None);
+        }
         unknown.handle(FlowEvent::PrSnapshot {
-            snapshot: open('c', Mergeable::Unknown, MergeStateStatus::Unknown, 0),
-            now_secs: late,
+            snapshot: unknown_state,
+            now_secs: late + PR_INDEX_SECS_MAX,
         });
         assert_eq!(
             unknown.summary().pause_reason,
