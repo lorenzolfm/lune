@@ -190,12 +190,72 @@ let
     ++ checkDrv "releaseDeps" "release"
     ++ checkDrv "luned" "release";
   devFailures =
-    if devProfile ? opt-level then
+    (
+      if devProfile ? opt-level then
+        [
+          "Cargo.toml: [profile.dev] must not override opt-level so checks inherit unoptimized dev builds"
+        ]
+      else
+        [ ]
+    )
+    ++ (
+      if (devProfile.debug or null) == "line-tables-only" then
+        [ ]
+      else
+        [
+          "Cargo.toml: [profile.dev] must set debug = \"line-tables-only\", so panics name their file and line without full debuginfo filling target/ (got ${
+            builtins.toJSON (devProfile.debug or null)
+          })"
+        ]
+    )
+    ++ (
+      if devProfile ? strip then
+        [
+          "Cargo.toml: [profile.dev] must not set strip; checks and debugger inherit it, and any strip drops the line tables that name a panic's file and line"
+        ]
+      else
+        [ ]
+    );
+  debuggerProfile = profile.debugger or null;
+  debuggerFailures =
+    if debuggerProfile == null then
       [
-        "Cargo.toml: [profile.dev] must not override opt-level so checks inherit unoptimized dev builds"
+        "Cargo.toml: [profile.debugger] is missing; the README builds with it for a debugger"
       ]
     else
-      [ ];
+      (
+        if (debuggerProfile.inherits or null) == "dev" then
+          [ ]
+        else
+          [
+            "Cargo.toml: [profile.debugger] must set inherits = \"dev\" so a debugger runs the build the tests run, with debug_assert!, overflow-checks and dev's opt-level 3 crate overrides"
+          ]
+      )
+      ++ (
+        if (debuggerProfile.debug or null) == "full" then
+          [ ]
+        else
+          [
+            "Cargo.toml: [profile.debugger] must set debug = \"full\" so a debugger sees local variables (got ${
+              builtins.toJSON (debuggerProfile.debug or null)
+            })"
+          ]
+      )
+      ++
+        map
+          (
+            key:
+            "Cargo.toml: [profile.debugger] must not set ${key}; it is dev with full debuginfo and nothing else, so it takes every other setting from [profile.dev]"
+          )
+          (
+            builtins.filter (
+              key:
+              !builtins.elem key [
+                "inherits"
+                "debug"
+              ]
+            ) (builtins.attrNames debuggerProfile)
+          );
   releaseFailures =
     if !(profile ? release) then
       [
@@ -314,6 +374,22 @@ let
           ]
       )
       ++ (
+        if effective "debug" null == "line-tables-only" then
+          [ ]
+        else
+          [
+            "Cargo.toml: effective debug for [profile.${checksProfile}] is ${builtins.toJSON (effective "debug" null)}; CI builds with debug = \"line-tables-only\", so its panics name their file and line without full debuginfo filling the cache"
+          ]
+      )
+      ++ (
+        if checks ? strip then
+          [
+            "Cargo.toml: [profile.${checksProfile}] must not set strip; any strip drops the line tables that name a panic's file and line in CI"
+          ]
+        else
+          [ ]
+      )
+      ++ (
         if !(profile ? test) then
           [ ]
         else
@@ -331,6 +407,7 @@ in
     ]
 )
 ++ devFailures
+++ debuggerFailures
 ++ checksFailures
 ++ releaseFailures
 ++ derivationFailures
