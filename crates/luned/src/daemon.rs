@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
@@ -85,8 +85,10 @@ use crate::{
 };
 
 mod over_tailnet;
+mod watching;
 
 use over_tailnet::OverTailnet;
+use watching::{Counted, Waits, Watching};
 
 pub const LISTENING: lune_protocol::ReadyPrefix =
     lune_protocol::ReadyPrefix::try_new("luned: listening on ")
@@ -142,6 +144,13 @@ const _: () = assert!(
 
 pub const DRAIN: Duration = Duration::from_secs(2);
 
+pub const LISTENS_WITHIN: Duration = Duration::from_secs(3);
+
+const _: () = assert!(
+    crate::projects::HELD_WAIT_MAX.as_millis() < LISTENS_WITHIN.as_millis(),
+    "a fresh luned waits out the last one's projects lock within the time it has to listen"
+);
+
 pub struct Claim {
     folder: PathBuf,
     socket: PathBuf,
@@ -195,7 +204,7 @@ impl Claim {
 
 pub async fn serve(
     _hooked: Hooked,
-    claim: Claim,
+    claim: &Claim,
     projects: Result<Lock, String>,
     unkept: Option<String>,
     detached: bool,
@@ -661,74 +670,6 @@ impl Waiter {
     }
 }
 
-#[derive(Default)]
-struct Watching {
-    waiting: AtomicUsize,
-    asked: AtomicBool,
-}
-
-impl Watching {
-    fn looked(&self) -> bool {
-        let asked = self.asked.swap(false, Ordering::Relaxed);
-        asked || self.waiting.load(Ordering::Relaxed) > 0
-    }
-
-    fn began(&self) {
-        self.asked.store(true, Ordering::Relaxed);
-        self.waiting.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn ended(&self) {
-        let lessened = self
-            .waiting
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
-                waiting.checked_sub(1)
-            });
-        assert!(lessened.is_ok(), "a wait ends only once it began");
-    }
-}
-
-struct Waits<'a>(&'a Watching);
-
-impl<'a> Waits<'a> {
-    fn on(watching: &'a Watching) -> Self {
-        watching.began();
-        Waits(watching)
-    }
-}
-
-impl Drop for Waits<'_> {
-    fn drop(&mut self) {
-        self.0.ended();
-    }
-}
-
-struct Open<S> {
-    stream: S,
-    watchers: Arc<Watchers>,
-}
-
-impl<S> Open<S> {
-    fn on(watchers: Arc<Watchers>, stream: S) -> Self {
-        watchers.streams.began();
-        Open { stream, watchers }
-    }
-}
-
-impl<S> Drop for Open<S> {
-    fn drop(&mut self) {
-        self.watchers.streams.ended();
-    }
-}
-
-impl<S: Stream + Unpin> Stream for Open<S> {
-    type Item = S::Item;
-
-    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
-        Pin::new(&mut self.stream).poll_next(context)
-    }
-}
-
 struct Host {
     started: SystemTime,
     machine: Option<MachineId>,
@@ -878,7 +819,7 @@ impl Daemon for Host {
         }))
     }
 
-    type KeepChecksStream = Pin<Box<dyn Stream<Item = Result<KeepChecksResponse, Status>> + Send>>;
+    type KeepChecksStream = Counted<Result<KeepChecksResponse, Status>>;
 
     async fn keep_checks(
         &self,
@@ -1058,7 +999,7 @@ impl Daemon for Host {
         }))
     }
 
-    type AskStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
+    type AskStream = Counted<Result<AskResponse, Status>>;
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
         let (on, asked) = Asked::of(request.into_inner()).map_err(Status::invalid_argument)?;
@@ -1077,7 +1018,7 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(steps)))
     }
 
-    type AskReviewStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
+    type AskReviewStream = Counted<Result<AskResponse, Status>>;
 
     async fn ask_review(
         &self,
@@ -1102,7 +1043,7 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(steps)))
     }
 
-    type PasteStream = Pin<Box<dyn Stream<Item = Result<PasteResponse, Status>> + Send>>;
+    type PasteStream = Counted<Result<PasteResponse, Status>>;
 
     async fn say(&self, request: Request<SayRequest>) -> Result<Response<()>, Status> {
         let say = request.into_inner().say.and_then(|say| say.does);
@@ -1128,7 +1069,7 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(answer)))
     }
 
-    type PrunesStream = Pin<Box<dyn Stream<Item = Result<PrunesResponse, Status>> + Send>>;
+    type PrunesStream = Counted<Result<PrunesResponse, Status>>;
 
     async fn prunes(
         &self,
@@ -1149,7 +1090,7 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(answer)))
     }
 
-    type PruneStream = Pin<Box<dyn Stream<Item = Result<PruneResponse, Status>> + Send>>;
+    type PruneStream = Counted<Result<PruneResponse, Status>>;
 
     async fn prune(
         &self,
@@ -1182,7 +1123,7 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(answer)))
     }
 
-    type RebaseStream = Pin<Box<dyn Stream<Item = Result<RebaseResponse, Status>> + Send>>;
+    type RebaseStream = Counted<Result<RebaseResponse, Status>>;
 
     async fn rebase(
         &self,
@@ -1248,7 +1189,7 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(answer)))
     }
 
-    type FileIssueStream = Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
+    type FileIssueStream = Counted<Result<FileIssueResponse, Status>>;
 
     async fn file_issue(
         &self,
@@ -1284,9 +1225,9 @@ impl Daemon for Host {
         Ok(Response::new(IssueRepositoriesResponse { repositories }))
     }
 
-    type KeepImageStream = Pin<Box<dyn Stream<Item = Result<KeepImageResponse, Status>> + Send>>;
+    type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
 
-    type ShowStream = Pin<Box<dyn Stream<Item = Result<ShowResponse, Status>> + Send>>;
+    type ShowStream = Counted<Result<ShowResponse, Status>>;
 
     async fn show(
         &self,
@@ -1387,7 +1328,7 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(ReceiverStream::new(answers))))
     }
 
-    type FramesStream = Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>>;
+    type FramesStream = Counted<Result<ToViewer, Status>>;
 
     async fn frames(
         &self,
@@ -1415,8 +1356,7 @@ impl Daemon for Host {
         ))
     }
 
-    type MakeWorktreeStream =
-        Pin<Box<dyn Stream<Item = Result<MakeWorktreeResponse, Status>> + Send>>;
+    type MakeWorktreeStream = Counted<Result<MakeWorktreeResponse, Status>>;
 
     async fn make_worktree(
         &self,
@@ -1487,7 +1427,7 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(answer)))
     }
 
-    type ListWorkStream = Pin<Box<dyn Stream<Item = Result<ListWorkResponse, Status>> + Send>>;
+    type ListWorkStream = Counted<Result<ListWorkResponse, Status>>;
 
     async fn list_work(
         &self,
@@ -1515,7 +1455,7 @@ impl Daemon for Host {
         Ok(Response::new(self.counted(answer)))
     }
 
-    type ReadDiffStream = Pin<Box<dyn Stream<Item = Result<ReadDiffResponse, Status>> + Send>>;
+    type ReadDiffStream = Counted<Result<ReadDiffResponse, Status>>;
 
     async fn read_diff(
         &self,
@@ -2143,11 +2083,11 @@ fn unanswered(unanswered: &Unanswered) -> Status {
 }
 
 impl Host {
-    fn counted<S>(&self, stream: S) -> Pin<Box<dyn Stream<Item = S::Item> + Send>>
+    fn counted<S>(&self, stream: S) -> Counted<S::Item>
     where
-        S: Stream + Unpin + Send + 'static,
+        S: Stream + Send + 'static,
     {
-        Box::pin(Open::on(Arc::clone(&self.watchers), stream))
+        Counted::on(Arc::clone(&self.watchers), stream)
     }
 
     async fn frames_served(
@@ -2424,7 +2364,7 @@ mod tests {
     use tonic::{Code, Request};
 
     use super::{
-        Alone, ClientWaiter, Host, Open, UNTALKED, Waiter, Watchers, sync_bridged_rebase, talked,
+        Alone, ClientWaiter, Counted, Host, UNTALKED, Waiter, Watchers, sync_bridged_rebase, talked,
     };
     use crate::api::daemon_server::Daemon as _;
     use crate::api::watch_local_response::Answer as LocalAnswer;
@@ -2532,13 +2472,13 @@ mod tests {
         let watchers = Arc::new(Watchers::default());
         assert!(!watchers.streams.looked());
 
-        let open = Open::on(Arc::clone(&watchers), tokio_stream::pending::<()>());
+        let open = Counted::on(Arc::clone(&watchers), tokio_stream::pending::<()>());
         assert!(watchers.streams.looked());
         assert!(watchers.streams.looked(), "a stream still open keeps it");
         drop(open);
         assert!(!watchers.streams.looked());
 
-        drop(Open::on(
+        drop(Counted::on(
             Arc::clone(&watchers),
             tokio_stream::pending::<()>(),
         ));
@@ -2746,7 +2686,6 @@ mod tests {
     fn bridged_rebase_stream_cancels_upstream_on_drop_and_syncs_status_refresh() {
         use std::num::NonZeroU32;
         use std::pin::Pin;
-        use std::sync::atomic::Ordering;
         use std::task::Poll;
 
         use lune_protocol::watch::LocalVersion as ProtocolLocalVersion;
@@ -2804,7 +2743,7 @@ mod tests {
                 std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut synced).poll_next(cx))).await;
             assert!(first.is_pending());
             assert_eq!(*watchers.standing.borrow(), Standing::Kept);
-            assert_eq!(watchers.clients.waiting.load(Ordering::Relaxed), 1);
+            assert_eq!(watchers.clients.waiting(), 1);
             assert!(!tx.is_closed());
             drop(synced);
             assert!(
@@ -2812,7 +2751,7 @@ mod tests {
                 "dropping bridged rebase while waiting for cache drops the upstream stream"
             );
             assert_eq!(
-                watchers.clients.waiting.load(Ordering::Relaxed),
+                watchers.clients.waiting(),
                 0,
                 "dropping bridged rebase releases the client watcher guard"
             );
@@ -2860,14 +2799,14 @@ mod tests {
             let pending =
                 std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut synced).poll_next(cx))).await;
             assert!(pending.is_pending());
-            assert_eq!(watchers.clients.waiting.load(Ordering::Relaxed), 1);
+            assert_eq!(watchers.clients.waiting(), 1);
             bridge.synced(Some(target));
             let delivered = synced.next().await.unwrap().unwrap();
             assert_eq!(
                 delivered.status_refresh,
                 Some(RefreshTold::RefreshedAt(target.to_api()))
             );
-            assert_eq!(watchers.clients.waiting.load(Ordering::Relaxed), 0);
+            assert_eq!(watchers.clients.waiting(), 0);
             drop(tx);
             assert!(synced.next().await.is_none());
 
@@ -2886,11 +2825,11 @@ mod tests {
             let pending =
                 std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut synced).poll_next(cx))).await;
             assert!(pending.is_pending());
-            assert_eq!(watchers.clients.waiting.load(Ordering::Relaxed), 1);
+            assert_eq!(watchers.clients.waiting(), 1);
             drop(bridge);
             let stale = synced.next().await.unwrap().unwrap();
             assert_eq!(stale.status_refresh, Some(RefreshTold::Stale(())));
-            assert_eq!(watchers.clients.waiting.load(Ordering::Relaxed), 0);
+            assert_eq!(watchers.clients.waiting(), 0);
         });
     }
 }

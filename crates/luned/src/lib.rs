@@ -73,7 +73,8 @@ pub use client::{
 };
 pub use codex::folder as codex_folder;
 pub use daemon::{
-    ALONE, ANSWERING_MAX, Claim, DRAIN, LISTENING, SWEEP, WATCH, parked_watch, serve,
+    ALONE, ANSWERING_MAX, Claim, DRAIN, LISTENING, LISTENS_WITHIN, SWEEP, WATCH, parked_watch,
+    serve,
 };
 pub use directory::Directory;
 pub use folder::Refusal;

@@ -31,8 +31,9 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::host::{
     Host, LUNE, LUNED, PATIENT, Running, SOCKET, Slot, Vars, Waits, answered, folder_in, info,
-    install, script, side_by_side, start, start_as,
+    install, script, shared_script, side_by_side, start, start_as,
 };
+use crate::rebase::Repository;
 use crate::terminate::gone;
 
 const OLDER: &str = "0.0.1";
@@ -352,6 +353,85 @@ fn a_lune_reaches_a_fresh_daemon_while_the_old_one_drains_a_stream() {
     });
     let ended = old.ended("the old daemon ends after it drains");
     assert!(ended.success(), "{ended}");
+}
+
+#[test]
+fn a_lune_reaches_a_fresh_daemon_while_the_old_one_is_left_with_a_hung_rebase() {
+    let host = Host::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let repository = Repository::new(&scratch);
+    let hung = HungFetch::new(host.bin());
+    let mut old = start(host.vars()).unwrap();
+    let folder = folder_in(host.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let request = RebaseRequest {
+        on: None,
+        dir: repository.fix.display().to_string(),
+        branch: None,
+    };
+    let _rebasing = runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        daemon.rebase(request).await.unwrap().into_inner()
+    });
+    eventually("the old daemon's rebase fetches", || {
+        hung.fetching.exists().then_some(())
+    });
+
+    fs::remove_file(host.runtime.path().join(SOCKET)).unwrap();
+    old.says("the old daemon ends once its socket is gone", |line| {
+        line.contains(": luned ends")
+    });
+    let fresh = pid(&watch(&host, Path::new(LUNE.as_str())));
+    let _fresh = Detached {
+        host: &host,
+        pid: fresh,
+    };
+
+    assert_ne!(fresh, old.pid());
+    let ended = old.ended("the old daemon ends while its rebase still fetches");
+    assert!(ended.success(), "{ended}");
+}
+
+struct HungFetch {
+    fetching: PathBuf,
+    let_go: PathBuf,
+}
+
+impl HungFetch {
+    fn new(bin: &Path) -> Self {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let git = env::split_paths(&path)
+            .map(|dir| dir.join("git"))
+            .find(|it| it.is_file())
+            .expect("git is on the PATH");
+        let text = format!(
+            r#"for arg; do
+    if [ "$arg" = fetch ]; then
+        : > "${{0%/*}}/fetching"
+        while [ ! -e "${{0%/*}}/let-go" ]; do sleep 0.05; done
+        break
+    fi
+done
+exec "{git}" "$@"
+"#,
+            git = git.display()
+        );
+        shared_script(&bin.join("git"), &text);
+        HungFetch {
+            fetching: bin.join("fetching"),
+            let_go: bin.join("let-go"),
+        }
+    }
+}
+
+impl Drop for HungFetch {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.let_go, "");
+    }
 }
 
 fn stopped_as_it_starts(elsewhere: &tempfile::TempDir) -> PathBuf {
