@@ -86,9 +86,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let socket = claim.socket().to_owned();
-    if let Err(error) = runtime.block_on(luned::serve(hooked, claim, kept, unkept, args.detached)) {
-        log::say(&format!("{}: {error}", socket.display()));
+    let served = runtime.block_on(luned::serve(hooked, &claim, kept, unkept, args.detached));
+    runtime.shutdown_background();
+    if let Err(error) = served {
+        log::say(&format!("{}: {error}", claim.socket().display()));
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

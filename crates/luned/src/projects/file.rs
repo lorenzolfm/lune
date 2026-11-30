@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lune_domain::projects::{
     Change, Closing, Dir, Made, MoveTo, Parsed, Projects, ReviveWorktree, parse, written,
@@ -24,9 +24,11 @@ pub const FILE: &str = "projects";
 
 const LOCK: &str = "projects.lock";
 
-const HELD_TRIES: u32 = 40;
-
 const HELD_PAUSE: Duration = Duration::from_millis(50);
+
+pub(crate) const HELD_WAIT_MAX: Duration = Duration::from_secs(2);
+
+const _: () = assert!(HELD_PAUSE.as_millis() < HELD_WAIT_MAX.as_millis());
 
 const SAID_TRIES: u32 = 20;
 
@@ -491,14 +493,19 @@ fn locked(file: &Path, listens_in: &Path) -> Result<File, Unheld> {
 }
 
 fn held(lock: &File) -> io::Result<bool> {
-    for _ in 0..HELD_TRIES {
+    let deadline = Instant::now() + HELD_WAIT_MAX;
+    loop {
         match lock.try_lock() {
             Ok(()) => return Ok(true),
-            Err(TryLockError::WouldBlock) => thread::sleep(HELD_PAUSE),
+            Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(error),
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        thread::sleep(HELD_PAUSE.min(left));
     }
-    Ok(false)
 }
 
 pub fn kept() -> Result<Projects, String> {
