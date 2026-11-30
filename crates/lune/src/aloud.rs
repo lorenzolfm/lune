@@ -78,6 +78,7 @@ const SHOWN_CHARS: usize = 200;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Whose {
     Selection,
+    Brief,
     Said { on: Machine },
 }
 
@@ -137,6 +138,7 @@ impl Shown {
             Shown::Reading { whose, text, .. } => {
                 let who = match whose {
                     Whose::Selection => "selection".to_owned(),
+                    Whose::Brief => "brief".to_owned(),
                     Whose::Said { on: Machine::Local } => machines::local_name(),
                     Whose::Said {
                         on: Machine::Remote(on),
@@ -333,23 +335,79 @@ fn drawn(c: char) -> bool {
         | 0xE000..=0xF8FF | 0xF0000..=0xF_FFFD)
 }
 
+const SENTENCE_ENDS: [char; 6] = ['.', '!', '?', ':', ';', ','];
+
+fn say_words<'a>(said: &mut String, words: impl Iterator<Item = &'a str>) {
+    for word in words {
+        if !said.is_empty() {
+            said.push(' ');
+        }
+        said.push_str(word);
+    }
+}
+
+fn end_sentence(said: &mut String) {
+    assert!(!said.is_empty(), "only something said ends a sentence");
+    if !said.ends_with(SENTENCE_ENDS) {
+        said.push('.');
+    }
+}
+
 fn plain(selected: &str) -> String {
     let mut plain = String::new();
     for line in selected.lines() {
         let said: String = line.chars().filter(|c| !drawn(*c)).collect();
-        for word in said.split_whitespace() {
-            if !plain.is_empty() {
-                plain.push(' ');
-            }
-            plain.push_str(word);
-        }
+        say_words(&mut plain, said.split_whitespace());
         let boxed = line.contains(|c| matches!(u32::from(c), 0x2500..=0x259F));
         let ends = said.trim().is_empty() || boxed;
-        if ends && !plain.is_empty() && !plain.ends_with(['.', '!', '?', ':', ';', ',']) {
-            plain.push('.');
+        if ends && !plain.is_empty() {
+            end_sentence(&mut plain);
         }
     }
     plain
+}
+
+const LIST_MARKS: [&str; 4] = ["- ", "* ", "+ ", "• "];
+
+fn sentences(written: &str) -> String {
+    let mut sentences = String::new();
+    for line in written.lines() {
+        let said: String = line
+            .replace("**", "")
+            .chars()
+            .filter(|c| !drawn(*c) && *c != '`')
+            .collect();
+        let said = said.trim_start();
+        let said = match said.trim_start_matches('#') {
+            unheaded if unheaded.is_empty() || unheaded.starts_with(' ') => unheaded,
+            _ => said,
+        };
+        let said = LIST_MARKS
+            .iter()
+            .find_map(|mark| said.strip_prefix(mark))
+            .unwrap_or(said);
+        let mut words = said.split_whitespace().peekable();
+        if words.peek().is_some() {
+            say_words(&mut sentences, words);
+            end_sentence(&mut sentences);
+        }
+    }
+    assert!(
+        !sentences.contains(['\n', '`']),
+        "{sentences:?} is one line without code marks"
+    );
+    assert_eq!(
+        sentences.trim(),
+        sentences,
+        "no space leads or trails what is said"
+    );
+    if !sentences.is_empty() {
+        assert!(
+            sentences.ends_with(SENTENCE_ENDS),
+            "{sentences:?} ends a sentence"
+        );
+    }
+    sentences
 }
 
 pub struct Aloud {
@@ -399,6 +457,22 @@ impl Aloud {
         let came = Some(Instant::now());
         self.queue.after(Waiting {
             whose: Whose::Selection,
+            text,
+            came,
+        });
+        self.go_on();
+        Ok(())
+    }
+
+    pub fn brief(&mut self, written: &str) -> Result<(), NothingToRead> {
+        let text = sentences(written);
+        if text.is_empty() {
+            return Err(NothingToRead);
+        }
+        self.queue.unpause();
+        let came = Some(Instant::now());
+        self.queue.after(Waiting {
+            whose: Whose::Brief,
             text,
             came,
         });
@@ -1121,6 +1195,58 @@ mod tests {
     }
 
     #[test]
+    fn a_brief_is_read_a_sentence_a_line_without_its_marks() {
+        let brief = "You have 3 sessions open:\n\
+                     - cipher: an agent is waiting for CI to finish\n\
+                     * **lune**: the `sidebar` folds; it waits for your review\n\n\
+                     ## Next\n\
+                     • dotfiles on nixos: no agents\n";
+        assert_eq!(
+            sentences(brief),
+            "You have 3 sessions open: cipher: an agent is waiting for CI to finish. lune: the \
+             sidebar folds; it waits for your review. Next. dotfiles on nixos: no agents."
+        );
+        assert_eq!(sentences("──────\n\n- \n"), "");
+        assert_eq!(
+            sentences("#255 is merged\n- the glob `*.rs` stays\n"),
+            "#255 is merged. the glob *.rs stays."
+        );
+    }
+
+    #[test]
+    fn a_brief_waits_its_turn_behind_what_plays_and_pauses_nothing() {
+        let (mut aloud, quiet) = aloud_reading();
+        assert_eq!(aloud.brief("- lune: done"), Ok(()));
+        assert!(!quiet.held.load(Ordering::Relaxed));
+        assert!(!quiet.cut.load(Ordering::Relaxed));
+        assert!(!aloud.queue.paused);
+        let next = aloud.queue.next(Instant::now()).expect("the brief waits");
+        assert_eq!(next.whose, Whose::Brief);
+        assert_eq!(next.spoken, "lune: done.");
+        assert_eq!(aloud.brief("──"), Err(NothingToRead));
+        assert!(
+            !aloud.queue.waits(),
+            "a brief with nothing to say waits for nothing"
+        );
+    }
+
+    #[test]
+    fn a_brief_asked_while_reading_is_paused_goes_on_and_plays_after_it() {
+        let (mut aloud, quiet) = aloud_reading();
+        aloud.press(Button::Pause);
+        assert!(quiet.held.load(Ordering::Relaxed));
+        assert_eq!(aloud.brief("- lune: done"), Ok(()));
+        assert!(!aloud.queue.paused, "the brief isn't left behind a pause");
+        assert!(!quiet.held.load(Ordering::Relaxed));
+        assert!(
+            !quiet.cut.load(Ordering::Relaxed),
+            "what was paused goes on"
+        );
+        let next = aloud.queue.next(Instant::now()).expect("the brief waits");
+        assert_eq!(next.whose, Whose::Brief);
+    }
+
+    #[test]
     fn what_is_being_read_has_a_line_of_whose_it_is_and_what_it_says() {
         let line = |whose| {
             let text = "the tests pass".to_owned();
@@ -1143,5 +1269,6 @@ mod tests {
             line(Whose::Said { on: far() }),
             format!("{MARK} far · the tests pass")
         );
+        assert_eq!(line(Whose::Brief), format!("{MARK} brief · the tests pass"));
     }
 }

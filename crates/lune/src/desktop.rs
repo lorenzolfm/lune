@@ -214,6 +214,13 @@ impl Desktop {
         }
     }
 
+    pub fn reads(&self) -> bool {
+        match self.reader() {
+            Reader::This | Reader::Another(_) => true,
+            Reader::Nobody(_) => false,
+        }
+    }
+
     pub fn dictating(&mut self, dictating: bool) {
         if let Role::Peer(reaching) = &mut self.role {
             reaching.dictating(dictating);
@@ -858,6 +865,8 @@ mod tests {
             peers: Peers::default(),
         });
         assert!(matches!(holder.reader(), Reader::This));
+        assert!(holder.reads());
+        assert!(!desktop(Role::Undecided).reads());
         let socket = folder.path().join("nobody-hears.sock");
         let reaching = Reaching::to(socket, false, events.clone());
         assert!(matches!(
