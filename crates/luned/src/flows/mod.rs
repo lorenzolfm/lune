@@ -1,6 +1,7 @@
 pub mod config;
 pub mod ops;
 pub mod store;
+mod worktrees;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -17,7 +18,7 @@ use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
     FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, SessionId, TerminalExit,
 };
-use lune_domain::projects::{Argv, Opens, ViewId, WorktreeId};
+use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
 use lune_protocol::github::PullPage;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -31,6 +32,7 @@ use crate::projects::Revision;
 
 use self::config::LoadedFlows;
 use self::store::FlowStore;
+use self::worktrees::{Seen, Snapshot, Worktrees};
 
 const COMMANDS_MAX: usize = 64;
 
@@ -65,13 +67,6 @@ const _: () = assert!(ASK_PATIENCE.as_secs() > 0);
 const _: () = assert!(UNCLAIMED_EXITS_MAX > 0);
 const _: () = assert!(TAKEOVER_WAIT_POLLS_MAX > 0);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[must_use]
-enum Seen {
-    Known,
-    Gone,
-}
-
 pub enum Command {
     Start {
         worktree: WorktreeId,
@@ -96,7 +91,7 @@ pub enum Command {
         exit: TerminalExit,
     },
     WorktreesKnown {
-        dirs: BTreeMap<WorktreeId, String>,
+        dirs: BTreeMap<WorktreeId, Dir>,
         revision: Revision,
     },
     AgentSessions(BTreeMap<ViewId, String>),
@@ -261,9 +256,7 @@ impl Actor {
             core,
             layouts,
             wake_github,
-            worktree_dirs: BTreeMap::new(),
-            known_revision: None,
-            seen_after_known: BTreeMap::new(),
+            worktrees: Worktrees::default(),
             generations: BTreeMap::new(),
             steps_opened_count: 0,
             session_files: BTreeMap::new(),
@@ -324,9 +317,7 @@ struct Actor {
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
-    worktree_dirs: BTreeMap<WorktreeId, String>,
-    known_revision: Option<Revision>,
-    seen_after_known: BTreeMap<WorktreeId, Revision>,
+    worktrees: Worktrees,
     generations: BTreeMap<WorktreeId, u64>,
     steps_opened_count: u64,
     session_files: BTreeMap<WorktreeId, PathBuf>,
@@ -483,58 +474,14 @@ impl Actor {
     }
 
     fn saw(&mut self, worktree: WorktreeId, folder: Rooted) -> Seen {
-        let Rooted { dir, revision } = folder;
-        let fresh = self.known_revision.is_none_or(|known| known < revision);
-        if fresh {
-            self.worktree_dirs.insert(worktree, dir.as_str().to_owned());
-            let seen = self.seen_after_known.entry(worktree).or_insert(revision);
-            *seen = (*seen).max(revision);
-        }
-        self.assert_seen_after_known();
-        if self.worktree_dirs.contains_key(&worktree) {
-            Seen::Known
-        } else {
-            assert!(!fresh, "a fresh folder is kept");
+        let seen = self.worktrees.saw(worktree, folder);
+        if seen == Seen::Gone {
             assert!(
                 self.registry.get(worktree).is_none(),
                 "a flow's worktree outlives the snapshots that keep it"
             );
-            Seen::Gone
         }
-    }
-
-    fn assert_seen_after_known(&self) {
-        assert!(self.seen_after_known.len() <= self.worktree_dirs.len());
-        for (worktree, seen) in &self.seen_after_known {
-            assert!(
-                self.worktree_dirs.contains_key(worktree),
-                "a worktree seen after the snapshot has its folder"
-            );
-            assert!(
-                self.known_revision.is_none_or(|known| known < *seen),
-                "a worktree is seen after the snapshot only at a later revision"
-            );
-        }
-    }
-
-    fn known_at(
-        &mut self,
-        mut dirs: BTreeMap<WorktreeId, String>,
-        revision: Revision,
-    ) -> BTreeMap<WorktreeId, String> {
-        assert!(self.known_revision.is_none_or(|known| known <= revision));
-        self.assert_seen_after_known();
-        self.known_revision = Some(revision);
-        self.seen_after_known.retain(|_, seen| revision < *seen);
-        self.assert_seen_after_known();
-        for worktree in self.seen_after_known.keys() {
-            let dir = self
-                .worktree_dirs
-                .get(worktree)
-                .expect("a worktree seen after the snapshot has its folder");
-            dirs.insert(*worktree, dir.clone());
-        }
-        dirs
+        seen
     }
 
     fn step_running(&self, view: ViewId) -> bool {
@@ -716,36 +663,30 @@ impl Actor {
                 self.exited(worktree, view, exit, worker_tx);
             }
             Command::WorktreesKnown { dirs, revision } => {
-                if self.known_revision.is_some_and(|known| revision < known) {
+                if self.worktrees.known_at(dirs, revision) == Snapshot::Older {
                     return;
                 }
                 let before = self.registry.len();
-                self.worktree_dirs = self.known_at(dirs, revision);
                 let mut removed_files: Vec<WorktreeId> = self
                     .step_files
                     .keys()
                     .copied()
                     .chain(self.registry.iter().map(|(id, _)| id))
-                    .filter(|id| !self.worktree_dirs.contains_key(id))
+                    .filter(|id| !self.worktrees.holds(*id))
                     .collect();
                 removed_files.sort_unstable();
                 removed_files.dedup();
                 for worktree in removed_files {
                     self.forget_flow_files(worktree);
                 }
-                let known_dirs = &self.worktree_dirs;
-                self.stop_files.retain(|id, _| known_dirs.contains_key(id));
-                self.delivered_sessions
-                    .retain(|id, _| known_dirs.contains_key(id));
-                self.registry
-                    .retain_worktrees(|id| known_dirs.contains_key(&id));
-                self.generations.retain(|id, _| known_dirs.contains_key(id));
-                self.session_files
-                    .retain(|id, _| known_dirs.contains_key(id));
-                self.last_pr_poll
-                    .retain(|id, _| known_dirs.contains_key(id));
-                self.pr_poll_in_flight
-                    .retain(|id, _| known_dirs.contains_key(id));
+                let worktrees = &self.worktrees;
+                self.stop_files.retain(|id, _| worktrees.holds(*id));
+                self.delivered_sessions.retain(|id, _| worktrees.holds(*id));
+                self.registry.retain_worktrees(|id| worktrees.holds(id));
+                self.generations.retain(|id, _| worktrees.holds(*id));
+                self.session_files.retain(|id, _| worktrees.holds(*id));
+                self.last_pr_poll.retain(|id, _| worktrees.holds(*id));
+                self.pr_poll_in_flight.retain(|id, _| worktrees.holds(*id));
                 if self.registry.len() != before {
                     self.dirty = true;
                 }
@@ -918,9 +859,9 @@ impl Actor {
     }
 
     fn worktree_dir(&self, worktree: WorktreeId) -> Result<String, String> {
-        self.worktree_dirs
-            .get(&worktree)
-            .cloned()
+        self.worktrees
+            .folder(worktree)
+            .map(|dir| dir.as_str().to_owned())
             .ok_or_else(|| unknown_worktree(worktree))
     }
 
@@ -1606,7 +1547,6 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use lune_domain::flows::{FlowSpec, GitOid, LandState, StageKind, StageSpec};
-    use lune_domain::projects::Dir;
 
     use super::*;
 
@@ -1748,6 +1688,10 @@ mod tests {
         }
 
         fn known(&mut self, dirs: BTreeMap<WorktreeId, String>, revision: Revision) {
+            let dirs = dirs
+                .into_iter()
+                .map(|(worktree, dir)| (worktree, Dir::parse(&dir).unwrap()))
+                .collect();
             self.actor
                 .handle_command(Command::WorktreesKnown { dirs, revision }, &self.worker_tx);
         }

@@ -747,7 +747,7 @@ struct Known {
     sayings: Sayings,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
-    told_worktrees: Option<BTreeMap<WorktreeId, String>>,
+    told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
 }
 
@@ -795,7 +795,7 @@ impl Known {
             sayings: Sayings::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
-            told_worktrees: None,
+            told_revision: None,
             told_sessions: BTreeMap::new(),
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
@@ -1016,7 +1016,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::Flows(now) => known.flows = now,
             Command::AttachFlows(sink) => {
                 known.flows_sink = Some(sink);
-                known.told_worktrees = None;
+                known.told_revision = None;
                 known.told_sessions.clear();
                 known.notify_flows();
                 continue;
@@ -1655,18 +1655,17 @@ impl Known {
         self.publish_local(local);
     }
 
-    fn worktree_dirs(&self) -> Option<BTreeMap<WorktreeId, String>> {
+    fn worktree_dirs(&self) -> Option<BTreeMap<WorktreeId, Dir>> {
         let projects = self.projects.as_ref().ok()?;
         let mut dirs = BTreeMap::new();
         for project in projects.all() {
             match project.holds() {
                 Holds::Folder(own) => {
-                    dirs.insert(own.id(), project.dir().as_str().to_owned());
+                    dirs.insert(own.id(), project.dir().clone());
                 }
                 Holds::Clone(rows) => {
                     for (subfolder, worktree) in rows {
-                        let folder = project.dir().at(subfolder);
-                        dirs.insert(worktree.id(), folder.as_str().to_owned());
+                        dirs.insert(worktree.id(), project.dir().at(subfolder));
                     }
                 }
             }
@@ -1696,16 +1695,16 @@ impl Known {
         let Some(sink) = &self.flows_sink else {
             return;
         };
-        if let Some(dirs) = self.worktree_dirs()
-            && self.told_worktrees.as_ref() != Some(&dirs)
+        if self.told_revision != Some(self.revision)
+            && let Some(dirs) = self.worktree_dirs()
             && sink
                 .try_send(crate::flows::Command::WorktreesKnown {
-                    dirs: dirs.clone(),
+                    dirs,
                     revision: self.revision,
                 })
                 .is_ok()
         {
-            self.told_worktrees = Some(dirs);
+            self.told_revision = Some(self.revision);
         }
         let sessions = self.view_sessions();
         if sessions != self.told_sessions
@@ -2905,6 +2904,57 @@ mod tests {
         let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         assert_eq!(host.git_statuses.len(), 1);
         assert_eq!(host.git_statuses[0].dir, expected.as_str());
+    }
+
+    #[test]
+    fn flows_hear_each_revision_of_the_projects_even_with_the_same_worktrees() {
+        let wake = || mpsc::sync_channel(1).0;
+        let core = start(Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let (flows, heard) = mpsc::sync_channel(16);
+        core.send(Command::AttachFlows(flows)).unwrap();
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let root = Dir::parse("/w/lune").unwrap();
+        let (projects, _) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_folder(root.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let first = Revision::default().next();
+        let second = first.next();
+        for revision in [first, second] {
+            core.send(Command::Projects {
+                projects: Ok(projects.clone()),
+                revision,
+            })
+            .unwrap();
+        }
+        ask(&core, Command::HostAll).unwrap();
+
+        let told: Vec<(Revision, Vec<Dir>)> = heard
+            .try_iter()
+            .filter_map(|command| match command {
+                crate::flows::Command::WorktreesKnown { dirs, revision } => {
+                    Some((revision, dirs.into_values().collect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let held = vec![root];
+        assert_eq!(told, vec![(first, held.clone()), (second, held)]);
     }
 
     #[test]
