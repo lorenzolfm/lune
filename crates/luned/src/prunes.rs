@@ -1355,8 +1355,7 @@ mod tests {
             }),
             mergeable: lune_domain::flows::Mergeable::Unknown,
             merge_state: lune_domain::flows::MergeStateStatus::Unknown,
-            closes: Vec::new(),
-            closes_unread: 0,
+            closes: crate::github::Closes::default(),
         }
     }
 

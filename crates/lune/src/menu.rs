@@ -1221,7 +1221,7 @@ pub struct ViewRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cwd {
     Unsaid,
-    At(Folder),
+    At(Box<Folder>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1241,13 +1241,13 @@ impl Cwd {
         };
         let folder = found(dir.clone());
         assert_eq!(folder.dir, dir, "a view's folder is the one its cwd says");
-        Cwd::At(folder)
+        Cwd::At(Box::new(folder))
     }
 
     #[must_use]
     pub fn at(&self) -> Option<&Folder> {
         match self {
-            Cwd::At(folder) => Some(folder),
+            Cwd::At(folder) => Some(&**folder),
             Cwd::Unsaid => None,
         }
     }
@@ -2013,7 +2013,7 @@ fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<Link, String> 
     else {
         return Err("no pull request on this branch".to_owned());
     };
-    Link::parse(pull_request.page.url()).ok_or_else(|| {
+    Link::of_pull(&pull_request.page).ok_or_else(|| {
         format!(
             "#{}: luned says no link of it on github.com",
             pull_request.page.number()
@@ -2025,7 +2025,7 @@ fn github_issue_link(issue: Option<&Issue>) -> Result<Link, String> {
     let Some(issue) = issue else {
         return Err("no issue on this branch".to_owned());
     };
-    Link::parse(issue.page.url()).ok_or_else(|| {
+    Link::of_issue(&issue.page).ok_or_else(|| {
         format!(
             "#{}: luned says no link of it on github.com",
             issue.number()
@@ -2045,7 +2045,7 @@ impl ViewRow {
     fn folder(&self) -> Result<&Folder, String> {
         let view = view_named(self.view());
         match &self.cwd {
-            Cwd::At(folder) => Ok(folder),
+            Cwd::At(folder) => Ok(&**folder),
             Cwd::Unsaid => Err(format!(
                 "menu: lune does not know yet where {view} works; try again in a moment"
             )),
@@ -4728,7 +4728,7 @@ mod tests {
                 id: None,
                 ran: Ran::Unhooked,
             },
-            cwd: Cwd::At(folder),
+            cwd: Cwd::At(Box::new(folder)),
         }
     }
 
@@ -7572,7 +7572,7 @@ mod tests {
         };
         let browser_row = ViewRow {
             kind: ViewKind::Browser(ViewId::of(30).unwrap()),
-            cwd: Cwd::At(folder),
+            cwd: Cwd::At(Box::new(folder)),
         };
         let context = view_context_at(Machine::Local, worktree, browser_row, Some(Arranged::Tabs));
         let (menu, _) = stays(opened(context, Some('o')));
@@ -7611,7 +7611,7 @@ mod tests {
         };
         let row = ViewRow {
             kind: ViewKind::Browser(ViewId::of(30).unwrap()),
-            cwd: Cwd::At(folder),
+            cwd: Cwd::At(Box::new(folder)),
         };
         let unsaid = ViewRow {
             cwd: Cwd::Unsaid,

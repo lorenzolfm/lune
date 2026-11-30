@@ -1612,13 +1612,13 @@ mod tests {
             },
             menu::ViewRow {
                 kind: menu::ViewKind::Browser(lune_domain::projects::ViewId::of(30).unwrap()),
-                cwd: menu::Cwd::At(menu::Folder {
+                cwd: menu::Cwd::At(Box::new(menu::Folder {
                     dir,
                     branch,
                     repository: None,
                     pull_request: None,
                     issue: None,
-                }),
+                })),
             },
             menu::Origin::Sidebar,
         );

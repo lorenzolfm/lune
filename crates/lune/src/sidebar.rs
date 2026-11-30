@@ -19,7 +19,8 @@ use lune_domain::rows::{self, FlowRow, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{
-    Issue, IssueState, Mergeability, ParsedIssues, ParsedPullRequests, PullRequest, State, Verdict,
+    self, Issue, IssueState, Mergeability, ParsedIssues, ParsedPullRequests, PullRequest, State,
+    Verdict,
 };
 use lune_protocol::project_colour;
 use lune_protocol::said::Said;
@@ -1182,12 +1183,11 @@ enum Number {
 struct IssueNumbered {
     number: Number,
     state: IssueState,
-    others: u32,
+    others: github::Others,
 }
 
 impl Number {
-    fn of(number: NonZeroU32, url: &str) -> Number {
-        let link = Link::parse(url);
+    fn of(number: NonZeroU32, link: Option<Link>) -> Number {
         link.map_or(Number::Unlinked(number), |link| {
             Number::Linked(Box::new(link))
         })
@@ -1211,7 +1211,7 @@ impl Number {
 impl IssueNumbered {
     fn of(issue: &Issue) -> IssueNumbered {
         IssueNumbered {
-            number: Number::of(issue.number(), issue.page.url()),
+            number: Number::of(issue.number(), Link::of_issue(&issue.page)),
             state: issue.state,
             others: issue.others,
         }
@@ -1226,8 +1226,8 @@ impl IssueNumbered {
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
         let shown = Span::styled(self.number.shown(), Style::new().fg(self.colour()));
-        let others = (self.others > 0).then(|| {
-            let others = format!("+{}", self.others);
+        let others = (self.others != github::Others::NONE).then(|| {
+            let others = format!("+{}", self.others.get());
             Span::styled(others, Style::new().fg(moonlight::MUTE))
         });
         (shown, others)
@@ -8436,7 +8436,7 @@ fn anomaly_note(machine: &Machine, why: &str) -> String {
 }
 
 fn pull_request_link(pulls: &HashMap<&str, PullRequest>, dir: &str) -> Option<Link> {
-    Link::parse(pulls.get(dir)?.page.url())
+    Link::of_pull(&pulls.get(dir)?.page)
 }
 
 fn moved<T: Clone>(items: &[T], taken: Range<usize>, to: usize) -> Vec<T> {
@@ -8932,7 +8932,7 @@ fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
         State::Merged => NumberedState::Merged,
         State::Closed => return None,
     };
-    let number = Number::of(pull_request.number(), pull_request.page.url());
+    let number = Number::of(pull_request.number(), Link::of_pull(&pull_request.page));
     Some(Numbered { number, state })
 }
 
@@ -13326,7 +13326,7 @@ mod tests {
         Issue {
             page,
             state,
-            others,
+            others: github::Others::new(others).expect("a count a row shows"),
         }
     }
 
@@ -16562,13 +16562,13 @@ mod tests {
                     id: Some(view_id_in(1, 1)),
                     ran: Ran::Unhooked,
                 },
-                cwd: Cwd::At(Folder {
+                cwd: Cwd::At(Box::new(Folder {
                     dir: directory("/w/lune/main"),
                     branch: Said::new("feat/menu".to_owned()),
                     repository: None,
                     pull_request: None,
                     issue: None,
-                }),
+                })),
             })
         );
 
@@ -18740,13 +18740,13 @@ mod tests {
         type_in(&mut sidebar, "mt");
         let on = Machine::Remote(nixos());
         let dir = directory("/w/b");
-        let cwd = Cwd::At(Folder {
+        let cwd = Cwd::At(Box::new(Folder {
             dir,
             branch: None,
             repository: None,
             pull_request: None,
             issue: None,
-        });
+        }));
         let row = ViewRow {
             kind: ViewKind::Terminal {
                 key: terminal_key(20, 1),

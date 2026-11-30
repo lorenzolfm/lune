@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
-use lune_protocol::github::{IssuePage, OWNER_BYTES_MAX, REPOSITORY_BYTES_MAX};
+use lune_protocol::github::{IssuePage, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
 use tokio::time::timeout;
 use tonic::{Code, Status};
@@ -55,8 +55,7 @@ pub const WHY: &str = "luned: ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
-    owner: String,
-    name: String,
+    repository: NameWithOwner,
     kind: Kind,
     number: NonZeroU32,
 }
@@ -80,20 +79,31 @@ impl Kind {
 
 impl Link {
     #[must_use]
-    pub(crate) fn from_parts(owner: String, name: String, kind: Kind, number: NonZeroU32) -> Link {
-        assert!(
-            owner_named(&owner),
-            "Link::from_parts requires a validated GitHub owner"
-        );
-        assert!(
-            repository_named(&name),
-            "Link::from_parts requires a validated GitHub repository name"
-        );
+    pub(crate) fn new(repository: NameWithOwner, kind: Kind, number: NonZeroU32) -> Link {
         Link {
-            owner,
-            name,
+            repository,
             kind,
             number,
+        }
+    }
+
+    #[must_use]
+    pub fn of_issue(page: &IssuePage) -> Option<Link> {
+        let on_github = page.is_on_github();
+        on_github.then(|| Link::new(page.repository().clone(), Kind::Issue, page.number()))
+    }
+
+    #[must_use]
+    pub fn of_pull(page: &PullPage) -> Option<Link> {
+        let on_github = page.is_on_github();
+        on_github.then(|| Link::new(page.repository().clone(), Kind::Pull, page.number()))
+    }
+
+    #[must_use]
+    pub fn issue_page(&self) -> Option<IssuePage> {
+        match self.kind {
+            Kind::Pull => None,
+            Kind::Issue => Some(IssuePage::on_github(self.repository.clone(), self.number)),
         }
     }
 
@@ -106,27 +116,21 @@ impl Link {
         let (page, number) = (parts.next()?, parts.next()?);
         let kind = Kind::ALL.into_iter().find(|kind| kind.path() == page)?;
         let digits = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
-        if !owner_named(owner) || !repository_named(name) || !digits {
+        if !digits {
             return None;
         }
-        let number = number.parse().ok()?;
-        Some(Link {
-            owner: owner.to_owned(),
-            name: name.to_owned(),
-            kind,
-            number,
-        })
+        let repository = NameWithOwner::parse(owner, name).ok()?;
+        Some(Link::new(repository, kind, number.parse().ok()?))
     }
 
     #[must_use]
     pub fn url(&self) -> String {
         let Link {
-            owner,
-            name,
+            repository,
             kind,
             number,
         } = self;
-        format!("https://{GITHUB}/{owner}/{name}/{}/{number}", kind.path())
+        format!("https://{GITHUB}/{repository}/{}/{number}", kind.path())
     }
 
     #[must_use]
@@ -160,18 +164,17 @@ impl Link {
 
     #[must_use]
     pub fn repository(&self) -> String {
-        format!("{}/{}", self.owner, self.name)
+        self.repository.to_string()
     }
 
     #[must_use]
     pub fn is(&self, other: &Link) -> bool {
-        self.number == other.number
-            && self.owner.eq_ignore_ascii_case(&other.owner)
-            && self.name.eq_ignore_ascii_case(&other.name)
+        self.number == other.number && self.repository == other.repository
     }
 
     fn of(&self, url: &str, ssh_host: impl FnOnce(&str) -> Option<String>) -> bool {
-        url_is_of(url, (GITHUB, &self.owner, &self.name), ssh_host)
+        let (owner, name) = (self.repository.owner(), self.repository.name());
+        url_is_of(url, (GITHUB, owner, name), ssh_host)
     }
 }
 
@@ -182,7 +185,7 @@ pub(crate) fn remote_is_of(url: &str, repository: (&str, &str, &str)) -> bool {
 pub(crate) fn github_repository_of(
     url: &str,
     ssh_host: impl FnOnce(&str) -> Option<String>,
-) -> Option<(&str, &str)> {
+) -> Option<NameWithOwner> {
     let Spelled {
         host,
         ssh,
@@ -191,7 +194,7 @@ pub(crate) fn github_repository_of(
     } = spelled(url)?;
     let github = |host: &str| host.eq_ignore_ascii_case(GITHUB);
     let there = github(host) || (ssh && ssh_host(host).is_some_and(|host| github(&host)));
-    there.then_some((owner, name))
+    there.then(|| NameWithOwner::parse(owner, name).ok())?
 }
 
 fn url_is_of(
@@ -460,19 +463,6 @@ impl fmt::Display for Of {
     }
 }
 
-pub(crate) fn named(part: &str) -> bool {
-    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    !part.is_empty() && part.chars().all(allowed) && part.chars().any(|c| c != '.')
-}
-
-pub(crate) fn owner_named(owner: &str) -> bool {
-    owner.len() <= OWNER_BYTES_MAX && named(owner)
-}
-
-pub(crate) fn repository_named(name: &str) -> bool {
-    name.len() <= REPOSITORY_BYTES_MAX && named(name)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct Spelled<'a> {
     host: &'a str,
@@ -500,7 +490,8 @@ fn spelled(url: &str) -> Option<Spelled<'_>> {
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, name) = path.split_once('/')?;
-    (named(owner) && named(name)).then_some(Spelled {
+    NameWithOwner::parse(owner, name).ok()?;
+    Some(Spelled {
         host,
         ssh,
         owner,
@@ -1041,14 +1032,13 @@ fn ready(
 }
 
 fn remember(ready: &Ready<usize>, link: &Link) {
-    let Some(branch) = link.branch() else {
+    let (Some(branch), Some(issue)) = (link.branch(), link.issue_page()) else {
         return;
     };
     if ready.branch.as_ref().map(Said::as_str) != Some(branch.as_str()) {
         return;
     }
     let dir = ready.folder.as_str();
-    let issue = IssuePage::parse(&link.url()).expect("an issue's link is an issue's page");
     if let Err(why) = github::remember_issue(dir, &branch, &issue) {
         log::say(&format!(
             "{dir} works on {} unremembered: {why}",
@@ -2185,15 +2175,28 @@ mod tests {
 
     #[test]
     fn a_link_names_only_what_github_could_and_its_issue_s_link_is_an_issue_s_page() {
-        let owner = "o".repeat(OWNER_BYTES_MAX);
-        let name = "r".repeat(REPOSITORY_BYTES_MAX);
+        let owner = "o".repeat(39);
+        let name = "r".repeat(100);
         let longest = format!("https://github.com/{owner}/{name}/issues/{}", u32::MAX);
         let link = Link::parse(&longest).expect("the longest names GitHub allows");
-        assert!(IssuePage::parse(&link.url()).is_ok());
+        let page = link.issue_page().expect("an issue's link names its page");
+        assert_eq!(page, IssuePage::parse(&longest).unwrap());
+        assert_eq!(Link::of_issue(&page), Some(link));
+        assert_eq!(self::link().issue_page(), None, "a pull request's link");
         let longer_owner = format!("https://github.com/{owner}o/{name}/issues/1");
         assert_eq!(Link::parse(&longer_owner), None, "an owner past its bound");
         let longer_name = format!("https://github.com/{owner}/{name}r/issues/1");
         assert_eq!(Link::parse(&longer_name), None, "a name past its bound");
+    }
+
+    #[test]
+    fn a_page_off_github_has_no_link() {
+        let issue = IssuePage::parse("https://ghe.example/owner/repo/issues/5").unwrap();
+        assert_eq!(Link::of_issue(&issue), None);
+        let pull = PullPage::parse("https://ghe.example/owner/repo/pull/5").unwrap();
+        assert_eq!(Link::of_pull(&pull), None);
+        let pull = PullPage::parse("https://github.com/cashubtc/cdk/pull/2736").unwrap();
+        assert_eq!(Link::of_pull(&pull), Some(link()));
     }
 
     #[test]
@@ -2274,18 +2277,16 @@ mod tests {
 
     #[test]
     fn a_remote_names_a_repository_on_github_by_its_host() {
-        let of = |url| github_repository_of(url, ssh_host);
-        assert_eq!(
-            of("git@github.com:cashubtc/cdk.git"),
-            Some(("cashubtc", "cdk"))
-        );
+        let of = |url| github_repository_of(url, ssh_host).map(|it| it.to_string());
+        let named = |it: &str| Some(it.to_owned());
+        assert_eq!(of("git@github.com:cashubtc/cdk.git"), named("cashubtc/cdk"));
         assert_eq!(
             of("https://GitHub.com/lorenzolfm/cdk/"),
-            Some(("lorenzolfm", "cdk"))
+            named("lorenzolfm/cdk")
         );
         assert_eq!(
             of("git@github-work:cashubtc/cdk.git"),
-            Some(("cashubtc", "cdk"))
+            named("cashubtc/cdk")
         );
         for url in [
             "git@gitlab.com:cashubtc/cdk.git",

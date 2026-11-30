@@ -1186,7 +1186,7 @@ fn a_branch_shows_the_issue_it_was_made_for_or_the_one_its_pull_request_closes()
         issues
             .map(|it| {
                 let read = Issue::of_api(&it).expect("luned tells an issue as it reads");
-                (it.dir, (read.number().get(), read.state, read.others))
+                (it.dir, (read.number().get(), read.state, read.others.get()))
             })
             .collect()
     };

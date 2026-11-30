@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use lune_domain::projects::Dir;
 use lune_protocol::github::{
-    ISSUE_OTHERS_MAX, Issue, IssuePage, IssueState, Mergeability, PullPage, PullRequest, State,
-    Verdict,
+    Issue, IssuePage, IssueState, Mergeability, NameWithOwner, Others, PullPage, PullRequest,
+    State, Verdict,
 };
 use serde::Deserialize;
 
@@ -81,7 +81,7 @@ const VIEWED: &str = concat!(
 
 const STORED_ISSUE: &str = "lune-issue";
 
-const CLOSES_MAX: usize = ISSUE_OTHERS_MAX as usize;
+const CLOSES_MAX: usize = Others::MAX as usize;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -176,8 +176,7 @@ pub struct Pulled {
     pub head_repository: Option<RepositoryName>,
     pub mergeable: lune_domain::flows::Mergeable,
     pub merge_state: lune_domain::flows::MergeStateStatus,
-    pub closes: Vec<IssuePage>,
-    pub closes_unread: usize,
+    pub closes: Closes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,16 +189,11 @@ pub struct RepositoryName {
 impl RepositoryName {
     #[must_use]
     pub fn of_page(page: &PullPage) -> RepositoryName {
-        let mut parts = page.repository().split('/').map(str::to_owned);
-        let mut part = || {
-            parts
-                .next()
-                .expect("a pull request's page is of host/owner/name")
-        };
+        let repository = page.repository();
         RepositoryName {
-            host: part(),
-            owner: part(),
-            name: part(),
+            host: page.host().to_owned(),
+            owner: repository.owner().to_owned(),
+            name: repository.name().to_owned(),
         }
     }
 
@@ -246,14 +240,12 @@ fn parse(said: &[u8]) -> Result<Pulled, String> {
     };
     let mergeable = flow_mergeable(viewed.mergeable);
     let merge_state = flow_merge_state(viewed.merge_state_status, viewed.review_decision);
-    let closes: Vec<IssuePage> = viewed
+    let closing: Vec<&str> = viewed
         .closing_issues_references
         .iter()
-        .take(CLOSES_MAX)
-        .filter_map(|closing| IssuePage::parse(&closing.url).ok())
+        .map(|closing| closing.url.as_str())
         .collect();
-    assert!(closes.len() <= CLOSES_MAX);
-    let closes_unread = viewed.closing_issues_references.len() - closes.len();
+    let closes = Closes::read(&closing);
     Ok(Pulled {
         pull_request: PullRequest {
             page,
@@ -271,7 +263,6 @@ fn parse(said: &[u8]) -> Result<Pulled, String> {
         mergeable,
         merge_state,
         closes,
-        closes_unread,
     })
 }
 
@@ -355,9 +346,7 @@ fn fork_of(said: &[u8]) -> Result<Option<Fork>, String> {
     else {
         return Ok(None);
     };
-    if !links::named(&login) || !links::named(&name) {
-        return Err(format!("{login}/{name} names no repository"));
-    }
+    NameWithOwner::parse(&login, &name)?;
     let host = host_of(&repository.url).ok_or_else(|| format!("{} is no page", repository.url))?;
     Ok(Some(Fork {
         parent: RepositoryName {
@@ -571,7 +560,12 @@ fn stored_issue_key(branch: &str) -> String {
 
 pub fn remember_issue(dir: &str, branch: &str, issue: &IssuePage) -> Result<(), String> {
     let key = stored_issue_key(branch);
-    git::says(dir, "config", &[], &[key.as_str(), issue.url()])?;
+    git::says(
+        dir,
+        "config",
+        &["--replace-all"],
+        &[key.as_str(), issue.url()],
+    )?;
     Ok(())
 }
 
@@ -591,7 +585,7 @@ struct Issued {
     asked: IssuePage,
     page: IssuePage,
     state: IssueState,
-    others: u32,
+    others: Others,
     at: Instant,
 }
 
@@ -605,19 +599,52 @@ impl Issued {
     }
 }
 
-fn shown(stored: Option<IssuePage>, closes: &[IssuePage]) -> Option<(IssuePage, u32)> {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Closes {
+    pages: Vec<IssuePage>,
+    unread: usize,
+}
+
+static CLOSES_NOTHING: Closes = Closes {
+    pages: Vec::new(),
+    unread: 0,
+};
+
+impl Closes {
+    fn read(urls: &[&str]) -> Closes {
+        let pages: Vec<IssuePage> = urls
+            .iter()
+            .take(CLOSES_MAX)
+            .filter_map(|url| IssuePage::parse(url).ok())
+            .collect();
+        let unread = urls.len() - pages.len();
+        Closes { pages, unread }
+    }
+
+    fn first(&self) -> Option<&IssuePage> {
+        self.pages.first()
+    }
+
+    fn others_than(&self, shown: &IssuePage) -> Others {
+        let others = self.pages.iter().filter(|page| *page != shown).count();
+        u32::try_from(others)
+            .ok()
+            .and_then(Others::new)
+            .expect("a pull request's closed issues are at most Others::MAX")
+    }
+}
+
+fn shown(stored: Option<IssuePage>, closes: &Closes) -> Option<(IssuePage, Others)> {
     let shown = stored.or_else(|| closes.first().cloned())?;
-    let others = closes.iter().filter(|page| !page.is(&shown)).count();
-    let others = u32::try_from(others).expect("a pull request's closed issues are bounded");
-    assert!(others <= ISSUE_OTHERS_MAX);
+    let others = closes.others_than(&shown);
     Some((shown, others))
 }
 
-fn closes_of(pulled: Option<&Pulled>) -> &[IssuePage] {
+fn closes_of(pulled: Option<&Pulled>) -> &Closes {
     let closes = |pulled: &Pulled| pulled.pull_request.state != State::Closed;
     pulled
         .filter(|pulled| closes(pulled))
-        .map_or(&[], |pulled| &pulled.closes)
+        .map_or(&CLOSES_NOTHING, |pulled| &pulled.closes)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -635,7 +662,7 @@ impl IssueFailed {
 fn issued(
     dir: &str,
     branch: &str,
-    closes: &[IssuePage],
+    closes: &Closes,
     was: Option<&Issued>,
     (now, fresh_for): (Instant, Duration),
 ) -> Result<Option<Issued>, IssueFailed> {
@@ -643,7 +670,7 @@ fn issued(
     let Some((asked, others)) = shown(stored, closes) else {
         return Ok(None);
     };
-    let fresh = |was: &&Issued| was.asked.is(&asked) && now.duration_since(was.at) < fresh_for;
+    let fresh = |was: &&Issued| was.asked == asked && now.duration_since(was.at) < fresh_for;
     if let Some(was) = was.filter(fresh) {
         return Ok(Some(Issued {
             others,
@@ -824,7 +851,7 @@ impl Asked {
             IssueSaid::Kept => {}
             IssueSaid::Now(issue) => self.issue = issue,
             IssueSaid::Failed(IssueFailed { asked, why }) => {
-                let still = |was: &Issued| asked.as_ref().is_some_and(|asked| was.asked.is(asked));
+                let still = |was: &Issued| asked.as_ref() == Some(&was.asked);
                 self.issue = self.issue.take().filter(still);
                 self.trouble = Some(troubled(self.trouble.take(), why));
             }
@@ -886,7 +913,7 @@ fn closes_unread(said: &Result<Answer, String>) -> Option<String> {
         Ok(Answer::Stayed(pulled) | Answer::Partly { own: pulled, .. }) => pulled.as_ref()?,
         Ok(Answer::Moved) | Err(_) => return None,
     };
-    let (unread, url) = (pulled.closes_unread, pulled.pull_request.page.url());
+    let (unread, url) = (pulled.closes.unread, pulled.pull_request.page.url());
     (unread > 0).then(|| format!("{unread} of the issues {url} closes went unread"))
 }
 
@@ -1132,9 +1159,9 @@ mod tests {
     use lune_protocol::github::{IssuePage, IssueState};
 
     use super::{
-        Answer, Asked, IssueFailed, IssueSaid, Issued, Lineage, Pulled, RepositoryName, Rests,
-        Said, answered, checks_changed, closes_of, fork_of, issue_viewed, issued, parse,
-        remember_issue, shown, standing, stored_issue, unpoisoned,
+        Answer, Asked, CLOSES_MAX, Closes, IssueFailed, IssueSaid, Issued, Lineage, Others, Pulled,
+        RepositoryName, Rests, Said, answered, checks_changed, closes_of, fork_of, issue_viewed,
+        issued, parse, remember_issue, shown, standing, stored_issue, unpoisoned,
     };
     use crate::git;
 
@@ -1194,8 +1221,7 @@ mod tests {
             head_repository: None,
             mergeable: lune_domain::flows::Mergeable::Unknown,
             merge_state: lune_domain::flows::MergeStateStatus::Unknown,
-            closes: Vec::new(),
-            closes_unread: 0,
+            closes: Closes::default(),
         }
     }
 
@@ -1617,6 +1643,15 @@ mod tests {
         IssuePage::parse(&format!("https://github.com/owner/repo/issues/{number}")).unwrap()
     }
 
+    fn closes(numbers: &[u32]) -> Closes {
+        let urls: Vec<String> = numbers.iter().map(|n| issue(*n).url().to_owned()).collect();
+        Closes::read(&urls.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    fn others(count: u32) -> Others {
+        Others::new(count).unwrap()
+    }
+
     #[test]
     fn gh_says_which_issues_a_pull_request_closes() {
         let said = r#"{"isDraft":false,"state":"OPEN","baseRefName":"main","headRefName":"fix",
@@ -1627,31 +1662,53 @@ mod tests {
                 {"number":5,"url":"https://github.com/owner/repo/pull/5"}]}"#;
         let pulled = parse(said.as_bytes()).unwrap();
         assert_eq!(
-            pulled.closes,
+            pulled.closes.pages,
             [issue(299)],
             "a page of no issue is no issue"
         );
-        assert_eq!(pulled.closes_unread, 1, "and is counted as unread");
+        assert_eq!(pulled.closes.unread, 1, "and is counted as unread");
         let unsaid = said.replace("closingIssuesReferences", "unasked");
         let unsaid = parse(unsaid.as_bytes()).unwrap();
-        assert_eq!((unsaid.closes, unsaid.closes_unread), (Vec::new(), 0));
+        assert_eq!(unsaid.closes, Closes::default());
+    }
+
+    #[test]
+    fn a_pull_request_closes_at_most_as_many_issues_as_a_row_counts() {
+        let urls: Vec<String> = (1..=Others::MAX + 2)
+            .map(|number| issue(number).url().to_owned())
+            .collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let most = Closes::read(&urls);
+        assert_eq!((most.pages.len(), most.unread), (CLOSES_MAX, 2));
+        assert_eq!(most.others_than(&issue(1)), others(Others::MAX - 1));
+        assert_eq!(most.others_than(&issue(7_000)), others(Others::MAX));
     }
 
     #[test]
     fn the_issue_shown_is_the_one_kept_else_the_first_closed() {
-        let closes = [issue(300), issue(299), issue(301)];
-        assert_eq!(shown(Some(issue(299)), &closes), Some((issue(299), 2)));
-        assert_eq!(shown(Some(issue(7)), &closes), Some((issue(7), 3)));
-        assert_eq!(shown(None, &closes), Some((issue(300), 2)));
-        assert_eq!(shown(Some(issue(7)), &[]), Some((issue(7), 0)));
-        assert_eq!(shown(None, &[]), None);
+        let closes = closes(&[300, 299, 301]);
+        let none = Closes::default();
+        assert_eq!(
+            shown(Some(issue(299)), &closes),
+            Some((issue(299), others(2)))
+        );
+        assert_eq!(shown(Some(issue(7)), &closes), Some((issue(7), others(3))));
+        assert_eq!(shown(None, &closes), Some((issue(300), others(2))));
+        assert_eq!(shown(Some(issue(7)), &none), Some((issue(7), Others::NONE)));
+        assert_eq!(shown(None, &none), None);
+        let shouted = IssuePage::parse("https://github.com/OWNER/Repo/issues/299").unwrap();
+        assert_eq!(
+            shown(Some(shouted.clone()), &closes),
+            Some((shouted, others(2))),
+            "an issue kept in another case is the one closed"
+        );
     }
 
     #[test]
     fn issues_a_pull_request_closes_that_went_unread_are_a_trouble() {
         let rests = Rests::try_new(Duration::from_secs(15), Duration::from_mins(2)).unwrap();
         let unread = Pulled {
-            closes_unread: 2,
+            closes: Closes::read(&["https://github.com/owner/repo/pull/5", "not a page"]),
             ..pulled(pull("owner/repo", 328, State::Merged))
         };
         let asked = answered(None, Ok(Answer::Stayed(Some(unread))), rests);
@@ -1667,14 +1724,14 @@ mod tests {
     #[test]
     fn only_a_pull_request_not_closed_unmerged_says_what_it_closes() {
         let with = |state| Pulled {
-            closes: vec![issue(299)],
+            closes: closes(&[299]),
             ..pulled(pull("owner/repo", 328, state))
         };
         let open = with(open_state(None, None));
-        assert_eq!(closes_of(Some(&open)), [issue(299)]);
-        assert_eq!(closes_of(Some(&with(State::Merged))), [issue(299)]);
-        assert_eq!(closes_of(Some(&with(State::Closed))), []);
-        assert_eq!(closes_of(None), []);
+        assert_eq!(closes_of(Some(&open)), &closes(&[299]));
+        assert_eq!(closes_of(Some(&with(State::Merged))), &closes(&[299]));
+        assert_eq!(closes_of(Some(&with(State::Closed))), &Closes::default());
+        assert_eq!(closes_of(None), &Closes::default());
     }
 
     #[test]
@@ -1710,6 +1767,15 @@ mod tests {
             read.starts_with(&format!("{key} in {dir} names no issue")),
             "{read}"
         );
+        git::scratch(dir, &["config", "--add", key, issue(7).url()]).unwrap();
+        remember_issue(dir, "issue-300", &issue(300)).unwrap();
+        let kept = git::scratch(dir, &["config", "--get-all", key]).unwrap();
+        let kept = String::from_utf8(kept).unwrap();
+        assert_eq!(
+            kept.trim(),
+            issue(300).url(),
+            "one issue, whatever was kept"
+        );
     }
 
     #[test]
@@ -1723,18 +1789,18 @@ mod tests {
             asked: issue(299),
             page: issue(299),
             state: IssueState::Closed,
-            others: 0,
+            others: Others::NONE,
             at,
         };
         let soon = (at + Duration::from_secs(1), fresh_for);
-        let closes = [issue(299), issue(300)];
-        let kept = issued(dir, "fix", &closes, Some(&was), soon).unwrap();
+        let kept = issued(dir, "fix", &closes(&[299, 300]), Some(&was), soon).unwrap();
         let wanted = Issued {
-            others: 1,
+            others: others(1),
             ..was.clone()
         };
         assert_eq!(kept, Some(wanted), "the state stands, the count is new");
-        assert_eq!(issued(dir, "fix", &[], Some(&was), soon), Ok(None));
+        let none = Closes::default();
+        assert_eq!(issued(dir, "fix", &none, Some(&was), soon), Ok(None));
     }
 
     #[test]
@@ -1744,7 +1810,7 @@ mod tests {
             asked: issue(299),
             page: issue(299),
             state: IssueState::Open,
-            others: 0,
+            others: Others::NONE,
             at: Instant::now(),
         };
         let stayed = || Ok(Answer::Stayed(None));
