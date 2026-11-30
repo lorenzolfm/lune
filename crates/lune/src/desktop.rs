@@ -261,6 +261,13 @@ impl Desktop {
         }
     }
 
+    pub fn hand_goes(&mut self, going: &peers::Goes) -> bool {
+        match &mut self.role {
+            Role::Holder { peers, .. } => peers.hand_goes(going),
+            Role::Peer(_) | Role::Undecided | Role::Elsewhere => false,
+        }
+    }
+
     pub fn nothing_to_read(&mut self, number: u64) {
         match &mut self.role {
             Role::Holder { peers, .. } => peers.nothing_to_read(number),
@@ -557,6 +564,9 @@ mod freedesktop {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub const TERMINAL: &str = "com.mitchellh.ghostty";
+
 pub fn raise(title: Option<&str>) {
     if cfg!(target_os = "macos") || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
         return;
@@ -608,7 +618,7 @@ mod notifier {
     #[cfg(target_os = "macos")]
     use crate::peers::group;
 
-    const TERMINAL: &str = "com.mitchellh.ghostty";
+    use super::TERMINAL;
 
     pub fn posting(alert: &Alert, group: &str, clicked: Option<&str>) -> Vec<String> {
         let mut args = vec![

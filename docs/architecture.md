@@ -25,6 +25,8 @@ the root of the repository.
   ratatui. With a subcommand (`lune start`, `lune prune`, `lune agents`, ...)
   it asks luned one thing and exits instead. It links `luned` as a library, for
   the client, the folders and some of the work it does in its own process.
+  `lune tray`, on macOS, stays up as a menu bar item: it watches luned as the
+  sidebar does, through a `Sidebar` it never draws (`lune/src/tray.rs`).
 - **`luned`** (`luned/`) is the daemon, one per user on each machine. It keeps
   the projects and their views, follows the terminals of lune-mux and the
   agents in them, polls git and GitHub, watches other machines, and serves all
@@ -64,7 +66,7 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 | `luned.sock` | luned | `lune.v1.Daemon` (`proto/lune/v1/daemon.proto`) | lune, `lune <verb>`, the luned of another machine through `lune bridge` |
 | `<tailnet address>:7473` | luned | `lune.v1.Daemon`, narrowed (`luned/src/daemon/over_tailnet.rs`) | the phone |
 | `mux.sock` | lune-mux | `lune.mux.v1.Mux` (`proto/lune/mux/v1/mux.proto`) | luned; lune, for the frames of a terminal on this machine |
-| `alerts.sock` | the lune holding `alerts.lock` | none: lines of text | the other lunes open on this machine (`lune/src/peers.rs`) |
+| `alerts.sock` | the lune holding `alerts.lock` | none: lines of text | the other lunes open on this machine, and `lune tray`, to say where to go (`lune/src/peers.rs`) |
 
 ## The crates
 

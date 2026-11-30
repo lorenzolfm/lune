@@ -259,6 +259,7 @@ enum ClientWaiter {
   CLIENT_WAITER_UNSPECIFIED = 0;
   CLIENT_WAITER_CLIENT = 1;
   CLIENT_WAITER_WINDOW = 2;
+  CLIENT_WAITER_STAYS = 3;
 }
 
 message WatchChangesRequest {

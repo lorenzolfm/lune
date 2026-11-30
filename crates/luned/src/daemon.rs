@@ -594,7 +594,9 @@ impl Watchers {
             Waiter::Daemon(Standing::Idle) => return None,
             Waiter::Daemon(Standing::Kept) => (&self.daemons, None, None),
             Waiter::Daemon(Standing::Window) => (&self.daemons, Some(&self.far_windows), None),
-            Waiter::Client(ClientWaiter::Client) => (&self.clients, None, Some(Standing::Kept)),
+            Waiter::Client(ClientWaiter::Client | ClientWaiter::Stays) => {
+                (&self.clients, None, Some(Standing::Kept))
+            }
             Waiter::Client(ClientWaiter::Window) => {
                 (&self.clients, Some(&self.windows), Some(Standing::Window))
             }
@@ -617,6 +619,7 @@ impl Watchers {
 enum ClientWaiter {
     Client,
     Window,
+    Stays,
 }
 
 impl ClientWaiter {
@@ -624,6 +627,7 @@ impl ClientWaiter {
         match api::ClientWaiter::try_from(said) {
             Ok(api::ClientWaiter::Client) => Ok(ClientWaiter::Client),
             Ok(api::ClientWaiter::Window) => Ok(ClientWaiter::Window),
+            Ok(api::ClientWaiter::Stays) => Ok(ClientWaiter::Stays),
             Ok(api::ClientWaiter::Unspecified) | Err(_) => {
                 Err(Status::invalid_argument("waiter: unknown watch waiter"))
             }
@@ -2423,6 +2427,10 @@ mod tests {
             ClientWaiter::Window
         );
         assert_eq!(
+            ClientWaiter::parse(api::ClientWaiter::Stays.into()).unwrap(),
+            ClientWaiter::Stays
+        );
+        assert_eq!(
             ClientWaiter::parse(api::ClientWaiter::Unspecified.into())
                 .unwrap_err()
                 .code(),
@@ -2456,6 +2464,16 @@ mod tests {
         assert_eq!((standing(), shown()), (Standing::Window, true));
         let _another = watchers.waits(Waiter::Client(ClientWaiter::Client));
         assert_eq!(standing(), Standing::Window);
+
+        let watchers = Watchers::default();
+        let standing = || *watchers.standing.borrow();
+        let shown = || *watchers.shown.borrow();
+        let _stays = watchers.waits(Waiter::Client(ClientWaiter::Stays));
+        assert_eq!(
+            (standing(), shown()),
+            (Standing::Kept, false),
+            "a client that stays keeps luned as any client does"
+        );
     }
 
     #[test]

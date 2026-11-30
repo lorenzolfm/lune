@@ -11,6 +11,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
 
+use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+
 use crate::alerts::Key;
 use crate::aloud::NothingToRead;
 use crate::host::Event;
@@ -18,7 +20,7 @@ use crate::machines::Machine;
 
 const LOCK: &str = "alerts.lock";
 
-const SOCKET: &str = "alerts.sock";
+pub const SOCKET: &str = "alerts.sock";
 
 const GROUPS: &str = "lune-";
 
@@ -60,6 +62,7 @@ enum ToHolder {
     Unfocused,
     Looks(Vec<Key>),
     Clicked(Key),
+    Goes(Goes),
     Selected(String),
     Brief(String),
     Stopped,
@@ -67,8 +70,51 @@ enum ToHolder {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Goes {
+    pub on: Machine,
+    pub project: ProjectId,
+    pub worktree: WorktreeId,
+    pub view: Option<ViewId>,
+}
+
+impl Goes {
+    fn parse<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<Goes> {
+        let project = words.next()?.parse().ok()?;
+        let worktree = words.next()?.parse().ok()?;
+        let view = match words.next()? {
+            WHOLE => None,
+            view => Some(view.parse().ok()?),
+        };
+        let on = match words.next() {
+            None => Machine::Local,
+            Some(destination) => Machine::Remote(destination.parse().ok()?),
+        };
+        words.next().is_none().then_some(Goes {
+            on,
+            project,
+            worktree,
+            view,
+        })
+    }
+
+    pub fn said(&self) -> String {
+        let view = self
+            .view
+            .map_or_else(|| WHOLE.to_owned(), |view| view.to_string());
+        let on = match &self.on {
+            Machine::Local => String::new(),
+            Machine::Remote(destination) => format!(" {destination}"),
+        };
+        format!("goes {} {} {view}{on}\n", self.project, self.worktree)
+    }
+}
+
+const WHOLE: &str = "-";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum FromHolder {
     Clicked(Key),
+    Goes(Goes),
     NothingToRead,
 }
 
@@ -83,6 +129,7 @@ impl ToHolder {
             "unfocused" => ToHolder::Unfocused,
             "looks" => ToHolder::Looks(words.by_ref().map(key_of).collect::<Option<_>>()?),
             "clicked" => ToHolder::Clicked(key_of(words.next()?)?),
+            "goes" => return Goes::parse(words).map(ToHolder::Goes),
             "selected" => {
                 let selected = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
                 ToHolder::Selected(String::from_utf8(selected).ok()?)
@@ -110,6 +157,7 @@ impl ToHolder {
                     + "\n"
             }
             ToHolder::Clicked(key) => clicked(key),
+            ToHolder::Goes(going) => going.said(),
             ToHolder::Selected(selected) => format!("selected {}\n", SELECTION.encode(selected)),
             ToHolder::Brief(brief) => format!("brief {}\n", SELECTION.encode(brief)),
             ToHolder::Stopped => "stopped\n".to_owned(),
@@ -124,6 +172,7 @@ impl FromHolder {
         let mut words = text.split_whitespace();
         let line = match words.next()? {
             "clicked" => FromHolder::Clicked(key_of(words.next()?)?),
+            "goes" => return Goes::parse(words).map(FromHolder::Goes),
             "nothing-to-read" => FromHolder::NothingToRead,
             _ => return None,
         };
@@ -133,6 +182,7 @@ impl FromHolder {
     fn said(&self) -> String {
         match self {
             FromHolder::Clicked(key) => clicked(key),
+            FromHolder::Goes(going) => going.said(),
             FromHolder::NothingToRead => "nothing-to-read\n".to_owned(),
         }
     }
@@ -227,6 +277,7 @@ fn hear(number: u64, stream: UnixStream, events: &Sender<Event>) {
     for line in lines(stream, ToHolder::parse) {
         let event = match line {
             ToHolder::Clicked(key) => Event::Clicked(key),
+            ToHolder::Goes(going) => Event::Goes(going),
             ToHolder::Selected(selected) => Event::ReadAloud {
                 from: number,
                 selected,
@@ -269,6 +320,12 @@ fn lines<L>(stream: UnixStream, parse: fn(&str) -> Option<L>) -> impl Iterator<I
 pub fn tell(socket: &Path, group: &str) -> io::Result<()> {
     let key = key_of(group).ok_or_else(|| io::Error::other(format!("{group:?} names no agent")))?;
     UnixStream::connect(socket)?.write_all(ToHolder::Clicked(key).said().as_bytes())
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn go(folder: &Path, going: &Goes) -> io::Result<()> {
+    UnixStream::connect(folder.join(SOCKET))?
+        .write_all(ToHolder::Goes(going.clone()).said().as_bytes())
 }
 
 #[derive(Default)]
@@ -370,10 +427,18 @@ impl Peers {
     }
 
     pub fn hand(&mut self, key: &Key) -> bool {
+        self.hand_on(&FromHolder::Clicked(key.clone()))
+    }
+
+    pub fn hand_goes(&mut self, going: &Goes) -> bool {
+        self.hand_on(&FromHolder::Goes(going.clone()))
+    }
+
+    fn hand_on(&mut self, line: &FromHolder) -> bool {
         let Some(Last { number, .. }) = self.last else {
             return false;
         };
-        self.tell(number, &FromHolder::Clicked(key.clone()))
+        self.tell(number, line)
     }
 
     pub fn nothing_to_read(&mut self, number: u64) {
@@ -496,6 +561,7 @@ fn talk(
             for line in lines(reads, FromHolder::parse) {
                 let event = match line {
                     FromHolder::Clicked(key) => Event::Clicked(key),
+                    FromHolder::Goes(going) => Event::Goes(going),
                     FromHolder::NothingToRead => Event::Notice(NothingToRead.to_string()),
                 };
                 if events.send(event).is_err() {
@@ -584,6 +650,29 @@ mod tests {
         }
     }
 
+    fn going(view: Option<u64>, on: Option<&str>) -> Goes {
+        Goes {
+            on: on.map_or(Machine::Local, |destination| {
+                Machine::Remote(destination.parse().expect("a destination"))
+            }),
+            project: ProjectId::of(1).expect("a project id"),
+            worktree: WorktreeId::of(2).expect("a worktree id"),
+            view: view.map(|view| ViewId::of(view).expect("a view id")),
+        }
+    }
+
+    #[test]
+    fn a_tray_s_line_names_a_worktree_or_one_of_its_views() {
+        assert_eq!(
+            going(None, None).said(),
+            "goes 0000000000000001 0000000000000002 -\n"
+        );
+        assert_eq!(
+            going(Some(9), Some("me@my-vps")).said(),
+            "goes 0000000000000001 0000000000000002 0000000000000009 me@my-vps\n"
+        );
+    }
+
     #[test]
     fn a_line_reads_back_as_what_it_said() {
         let lines = [
@@ -600,6 +689,8 @@ mod tests {
             ToHolder::Dictating(true),
             ToHolder::Dictating(false),
             ToHolder::Clicked(far(7)),
+            ToHolder::Goes(going(None, None)),
+            ToHolder::Goes(going(Some(9), Some("me@my-vps"))),
         ];
         for line in lines {
             assert_eq!(
@@ -617,11 +708,21 @@ mod tests {
             "clicked",
             "clicked lune-1 lune-2",
             "brief !!",
+            "goes",
+            "goes 1 2",
+            "goes 0000000000000000 0000000000000002 -",
+            "goes 0000000000000001 0000000000000002 x",
+            "goes 0000000000000001 0000000000000002 - me@my-vps more",
         ];
         for text in unsaid.into_iter().chain(["focused x"]) {
             assert_eq!(ToHolder::parse(text), None, "{text:?}");
         }
-        for line in [FromHolder::Clicked(far(7)), FromHolder::NothingToRead] {
+        let back = [
+            FromHolder::Clicked(far(7)),
+            FromHolder::Goes(going(Some(9), Some("me@my-vps"))),
+            FromHolder::NothingToRead,
+        ];
+        for line in back {
             assert_eq!(
                 FromHolder::parse(&line.said()),
                 Some(line.clone()),
@@ -632,6 +733,10 @@ mod tests {
         assert_eq!(
             FromHolder::Clicked(key(41)).said(),
             ToHolder::Clicked(key(41)).said()
+        );
+        assert_eq!(
+            FromHolder::Goes(going(None, None)).said(),
+            ToHolder::Goes(going(None, None)).said()
         );
         assert_eq!(ToHolder::parse(&FromHolder::NothingToRead.said()), None);
         for text in [
@@ -701,11 +806,26 @@ mod tests {
         assert_eq!(peers.looks(), [key(41)]);
         assert!(peers.hand(&far(7)));
         assert_eq!(clicked(&heard_clicks), far(7));
+        let far_going = going(Some(9), Some("me@my-vps"));
+        assert!(peers.hand_goes(&far_going));
+        let gone =
+            Patience::begun().heard_first("where to go", &heard_clicks, |event| match event {
+                Event::Goes(going) => Some(going),
+                _ => None,
+            });
+        assert_eq!(
+            gone, far_going,
+            "the tray's click goes to the window seen last"
+        );
 
         peers.here();
         assert!(
             !peers.hand(&key(41)),
             "this lune's window had the focus last"
+        );
+        assert!(
+            !peers.hand_goes(&far_going),
+            "this lune goes where the tray says itself"
         );
         reaching.looks(&[]);
         let (number, peered) = next(&heard);
@@ -990,6 +1110,21 @@ mod tests {
         listen(&socket, events).expect("another listens");
         let mut second = Peers::default();
         hear_until(&heard, &mut second, Peers::dictating);
+    }
+
+    #[test]
+    fn the_tray_tells_the_holder_where_to_go() {
+        let folder = tempfile::tempdir().expect("a folder");
+        assert!(go(folder.path(), &going(None, None)).is_err());
+        let (events, heard) = mpsc::channel();
+        listen(&folder.path().join(SOCKET), events).expect("it listens");
+        let far = going(Some(9), Some("me@my-vps"));
+        go(folder.path(), &far).expect("it is told");
+        let gone = Patience::begun().heard_first("where to go", &heard, |event| match event {
+            Event::Goes(going) => Some(going),
+            _ => None,
+        });
+        assert_eq!(gone, far);
     }
 
     #[test]
