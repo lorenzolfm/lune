@@ -56,8 +56,11 @@ const TAKEOVER_WAIT_POLL: Duration = Duration::from_millis(200);
 
 const TAKEOVER_WAIT_POLLS_MAX: u32 = 50;
 
-const STEP_OPENING: &str =
+const STEP_OPENING_REFUSAL: &str =
     "a step is still opening in this worktree; wait for its view to show, or abort the flow";
+
+const ABORTED_STEP_OPENING_REFUSAL: &str =
+    "the aborted flow's step is still opening in this worktree; wait for its view to close";
 
 const _: () = assert!(COMMANDS_MAX > 0);
 const _: () = assert!(WORKERS_MAX >= FLOWS_MAX);
@@ -266,7 +269,7 @@ impl Actor {
             delivered_sessions: BTreeMap::new(),
             step_files: BTreeMap::new(),
             stop_files: BTreeMap::new(),
-            steps_opening: BTreeMap::new(),
+            step_openings: BTreeMap::new(),
             unclaimed_exits: BTreeMap::new(),
             pr_poll_in_flight: BTreeMap::new(),
             last_pr_poll: BTreeMap::new(),
@@ -328,7 +331,7 @@ struct Actor {
     delivered_sessions: BTreeMap<WorktreeId, SessionId>,
     step_files: BTreeMap<WorktreeId, Vec<PathBuf>>,
     stop_files: BTreeMap<WorktreeId, PathBuf>,
-    steps_opening: BTreeMap<PathBuf, StepOpening>,
+    step_openings: BTreeMap<PathBuf, StepOpening>,
     unclaimed_exits: BTreeMap<ViewId, TerminalExit>,
     pr_poll_in_flight: BTreeMap<WorktreeId, u64>,
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
@@ -378,7 +381,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
     loop {
         assert!(actor.registry.len() <= FLOWS_MAX);
         assert!(actor.pr_poll_in_flight.len() <= FLOWS_MAX);
-        assert!(actor.steps_opening.len() <= WORKERS_MAX);
+        assert!(actor.step_openings.len() <= WORKERS_MAX);
         drain_workers(&mut actor, &worker_rx, &worker_tx);
         let wait = FLOW_SWEEP.saturating_sub(last_sweep.elapsed());
         match commands.recv_timeout(wait) {
@@ -503,30 +506,47 @@ impl Actor {
         .unwrap_or(true)
     }
 
-    fn step_opening(&self, worktree: WorktreeId) -> bool {
-        self.steps_opening
+    fn opens_a_step(&self, worktree: WorktreeId) -> bool {
+        self.step_openings
             .values()
             .any(|opening| opening.worktree == worktree)
     }
 
-    fn stop_steps_opening(&mut self, worktree: WorktreeId) {
-        let mut failure = None;
-        for (stop, opening) in &mut self.steps_opening {
-            if opening.worktree != worktree || opening.told_to_stop {
-                continue;
-            }
+    fn stop_step_openings(&mut self, worktree: WorktreeId) {
+        assert!(
+            self.registry
+                .get(worktree)
+                .is_none_or(|run| matches!(run.phase, FlowPhase::Paused(_))),
+            "only a flow that let go of its step stops the step still opening"
+        );
+        let mut failures = Vec::new();
+        let unstopped = self
+            .step_openings
+            .iter_mut()
+            .filter(|(_, opening)| opening.worktree == worktree)
+            .filter(|(_, opening)| !opening.told_to_stop);
+        for (stop, opening) in unstopped {
             match write_stop(stop) {
                 Ok(()) => opening.told_to_stop = true,
-                Err(error) => {
-                    let why = format!("the step still opening could not be told to stop ({error})");
-                    log::say(&format!("flow worktree {worktree}: {why}"));
-                    failure = Some(why);
-                }
+                Err(error) => failures.push(error),
             }
         }
-        if failure.is_some() {
-            self.control_failure = failure;
+        assert!(failures.len() <= WORKERS_MAX);
+        if failures.is_empty() {
+            assert!(
+                self.step_openings
+                    .values()
+                    .filter(|opening| opening.worktree == worktree)
+                    .all(|opening| opening.told_to_stop)
+            );
+            return;
         }
+        let why = format!(
+            "the step still opening could not be told to stop ({})",
+            failures.join("; ")
+        );
+        log::say(&format!("flow worktree {worktree}: {why}"));
+        self.control_failure = Some(why);
     }
 
     fn remember_unclaimed_exit(&mut self, view: ViewId, exit: TerminalExit) {
@@ -555,8 +575,8 @@ impl Actor {
         if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
             return Err("worktree already has an active flow".to_owned());
         }
-        if self.step_opening(worktree) {
-            return Err(STEP_OPENING.to_owned());
+        if self.opens_a_step(worktree) {
+            return Err(ABORTED_STEP_OPENING_REFUSAL.to_owned());
         }
         let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
         let Some(spec) = self.config.get(name).cloned() else {
@@ -584,16 +604,13 @@ impl Actor {
         let Some(run) = self.registry.get(worktree) else {
             return Err("worktree has no active flow".to_owned());
         };
+        let stops_the_step = matches!(control, FlowControl::Pause | FlowControl::Abort);
         let held_view = match &run.phase {
-            FlowPhase::Paused(_) if !matches!(control, FlowControl::Pause | FlowControl::Abort) => {
-                run.active_view()
-            }
+            FlowPhase::Paused(_) if !stops_the_step => run.active_view(),
             _ => None,
         };
-        if !matches!(control, FlowControl::Pause | FlowControl::Abort)
-            && self.step_opening(worktree)
-        {
-            return Err(STEP_OPENING.to_owned());
+        if !stops_the_step && self.opens_a_step(worktree) {
+            return Err(STEP_OPENING_REFUSAL.to_owned());
         }
         if let Some(view) = held_view
             && self.step_running(view)
@@ -613,8 +630,8 @@ impl Actor {
             self.bump_generation(worktree);
         }
         self.control_failure = None;
-        if matches!(control, FlowControl::Pause | FlowControl::Abort) {
-            self.stop_steps_opening(worktree);
+        if stops_the_step {
+            self.stop_step_openings(worktree);
         }
         self.dispatch(effects, worker_tx);
         self.settle_ended(worktree);
@@ -773,7 +790,7 @@ impl Actor {
         let told_to_stop = match &done.kind {
             WorkerKind::OpenStep { stop, .. } => {
                 let opening = self
-                    .steps_opening
+                    .step_openings
                     .remove(stop)
                     .expect("an opening step was tracked");
                 assert_eq!(opening.worktree, done.worktree);
@@ -781,6 +798,13 @@ impl Actor {
             }
             WorkerKind::PrPoll | WorkerKind::Operation => false,
         };
+        if told_to_stop {
+            assert_ne!(
+                done.generation,
+                self.generation(done.worktree),
+                "a step told to stop belongs to a flow that moved on"
+            );
+        }
         if matches!(done.kind, WorkerKind::PrPoll)
             && self.pr_poll_in_flight.get(&done.worktree) == Some(&done.generation)
         {
@@ -1515,9 +1539,9 @@ impl Actor {
                 worktree,
                 told_to_stop: false,
             };
-            let earlier = self.steps_opening.insert(stop, opening);
+            let earlier = self.step_openings.insert(stop, opening);
             assert!(earlier.is_none(), "each step has its own stop file");
-            assert!(self.steps_opening.len() <= WORKERS_MAX);
+            assert!(self.step_openings.len() <= WORKERS_MAX);
         }
         Vec::new()
     }
@@ -2093,7 +2117,7 @@ mod tests {
             FlowControl::SkipStep,
         ] {
             let refused = h.actor.control_flow(wt(1), control, &h.worker_tx);
-            assert_eq!(refused.unwrap_err(), STEP_OPENING, "{control:?}");
+            assert_eq!(refused.unwrap_err(), STEP_OPENING_REFUSAL, "{control:?}");
         }
         assert!(matches!(h.phase(), FlowPhase::Paused(_)));
         fs::remove_file(&stop).unwrap();
@@ -2134,7 +2158,7 @@ mod tests {
         let refused = h
             .actor
             .control_flow(wt(1), FlowControl::TakeOver, &h.worker_tx);
-        assert_eq!(refused.unwrap_err(), STEP_OPENING);
+        assert_eq!(refused.unwrap_err(), STEP_OPENING_REFUSAL);
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the flow stays paused: {:?}", h.phase());
         };
@@ -2170,7 +2194,7 @@ mod tests {
             FlowEntry::PullRequest,
             &h.worker_tx,
         );
-        assert_eq!(again.unwrap_err(), STEP_OPENING);
+        assert_eq!(again.unwrap_err(), ABORTED_STEP_OPENING_REFUSAL);
         assert!(h.actor.registry.get(wt(1)).is_none());
 
         let (step_view, done) = h.next_view_opened();
@@ -2181,6 +2205,34 @@ mod tests {
         );
         h.start(&spec, FlowMode::Unattended);
         assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+    }
+
+    #[test]
+    fn a_pause_that_cannot_stop_a_step_still_opening_says_so_and_stops_it_once_it_opens() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let stop = h.actor.stop_files.get(&wt(1)).cloned().unwrap();
+        fs::create_dir(&stop).unwrap();
+        let refused = h
+            .actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap_err();
+        assert!(
+            refused.starts_with("the step still opening could not be told to stop"),
+            "{refused}"
+        );
+        assert!(matches!(h.phase(), FlowPhase::Paused(_)));
+        assert!(stop.is_dir());
+
+        fs::remove_dir(&stop).unwrap();
+        let (step_view, done) = h.next_view_opened();
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert!(stop.is_file(), "the step is told to stop once it opens");
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("the flow stays paused: {:?}", h.phase());
+        };
+        assert_eq!(paused.step.and_then(|step| step.view), Some(step_view));
     }
 
     #[test]
