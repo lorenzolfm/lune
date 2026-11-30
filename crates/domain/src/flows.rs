@@ -914,6 +914,18 @@ pub enum FixChecksGateFailure {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchedChecks {
+    Fixable { prompt: String },
+    NeverStarted { detail: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FixedChecks {
+    Committed { new_head: GitOid },
+    OnGitHub,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RebaseOutcome {
     Already,
     Clean { new_head: GitOid },
@@ -967,8 +979,8 @@ pub enum FlowEvent {
     },
     RebaseFinished(RebaseOutcome),
     RebasePostConditionsChecked(Result<GitOid, String>),
-    ChecksFetched(Result<String, String>),
-    FixChecksPostConditionsChecked(Result<GitOid, FixChecksGateFailure>),
+    ChecksFetched(Result<FetchedChecks, String>),
+    FixChecksPostConditionsChecked(Result<FixedChecks, FixChecksGateFailure>),
     MergeFinished {
         outcome: MergeOutcome,
         now_secs: u64,
@@ -1364,6 +1376,7 @@ pub enum PauseReason {
     RebasePostConditionFailed,
     RebaseAttemptsExhausted,
     ChecksFetchFailed,
+    ChecksNeverStarted,
     ChecksUnchangedHead,
     FixChecksAttemptsExhausted,
     PushFailed,
@@ -1371,7 +1384,7 @@ pub enum PauseReason {
 }
 
 impl PauseReason {
-    pub const ALL: [PauseReason; 20] = [
+    pub const ALL: [PauseReason; 21] = [
         PauseReason::UserPaused,
         PauseReason::DaemonRestarted,
         PauseReason::StepFailed,
@@ -1388,6 +1401,7 @@ impl PauseReason {
         PauseReason::RebasePostConditionFailed,
         PauseReason::RebaseAttemptsExhausted,
         PauseReason::ChecksFetchFailed,
+        PauseReason::ChecksNeverStarted,
         PauseReason::ChecksUnchangedHead,
         PauseReason::FixChecksAttemptsExhausted,
         PauseReason::PushFailed,
@@ -1413,6 +1427,7 @@ impl PauseReason {
             PauseReason::RebasePostConditionFailed => "rebase incomplete",
             PauseReason::RebaseAttemptsExhausted => "rebase limit reached",
             PauseReason::ChecksFetchFailed => "checks unreadable",
+            PauseReason::ChecksNeverStarted => "check never started",
             PauseReason::ChecksUnchangedHead => "CI fix made no commit",
             PauseReason::FixChecksAttemptsExhausted => "CI fix limit reached",
             PauseReason::PushFailed => "push failed",
@@ -1458,6 +1473,10 @@ impl PauseReason {
                 (Remedy::Resume, "resume to allow more attempts")
             }
             PauseReason::ChecksFetchFailed => (Remedy::Resume, "resume to fetch them again"),
+            PauseReason::ChecksNeverStarted => (
+                Remedy::Resume,
+                "rerun it on GitHub once it can start, then resume",
+            ),
             PauseReason::ChecksUnchangedHead => {
                 (Remedy::TakeOver, "take over to see why, or retry")
             }
@@ -1490,6 +1509,7 @@ impl PauseReason {
             }
             PauseReason::RebaseAttemptsExhausted => api::FlowPauseReason::RebaseAttemptsExhausted,
             PauseReason::ChecksFetchFailed => api::FlowPauseReason::ChecksFetchFailed,
+            PauseReason::ChecksNeverStarted => api::FlowPauseReason::ChecksNeverStarted,
             PauseReason::ChecksUnchangedHead => api::FlowPauseReason::ChecksUnchangedHead,
             PauseReason::FixChecksAttemptsExhausted => {
                 api::FlowPauseReason::FixChecksAttemptsExhausted
@@ -3902,7 +3922,11 @@ impl FlowRun {
         });
     }
 
-    fn on_checks_fetched(&mut self, result: Result<String, String>, effects: &mut Vec<FlowEffect>) {
+    fn on_checks_fetched(
+        &mut self,
+        result: Result<FetchedChecks, String>,
+        effects: &mut Vec<FlowEffect>,
+    ) {
         let FlowPhase::Landing(LandState::FetchingChecks {
             expected_head,
             place,
@@ -3914,7 +3938,13 @@ impl FlowRun {
         assert!(self.fix_checks_attempts <= self.policy.fix_checks_attempts_max);
         let (expected_head, place) = (expected_head.clone(), place.clone());
         match result {
-            Ok(prompt) => {
+            Ok(FetchedChecks::NeverStarted { detail }) => {
+                self.fix_checks_attempts -= 1;
+                let paused =
+                    PauseState::bare(PauseReason::ChecksNeverStarted, detail, Resumes::Restart);
+                self.pause(paused, effects, true);
+            }
+            Ok(FetchedChecks::Fixable { prompt }) => {
                 let view_name = fix_checks_view_name(self.fix_checks_attempts);
                 self.phase = FlowPhase::Landing(LandState::FixingChecks {
                     expected_head,
@@ -3940,7 +3970,7 @@ impl FlowRun {
 
     fn on_fix_checks_post_conditions(
         &mut self,
-        result: Result<GitOid, FixChecksGateFailure>,
+        result: Result<FixedChecks, FixChecksGateFailure>,
         effects: &mut Vec<FlowEffect>,
     ) {
         let FlowPhase::Landing(LandState::CheckingFixChecks {
@@ -3953,8 +3983,10 @@ impl FlowRun {
         };
         let (step, previous_head, place) = (step.clone(), expected_head.clone(), place.clone());
         let (reason, detail) = match result {
-            Ok(new_head) => {
-                assert_ne!(new_head, previous_head, "a checked CI fix moved the head");
+            Ok(fixed) => {
+                if let FixedChecks::Committed { new_head } = fixed {
+                    assert_ne!(new_head, previous_head, "a committed CI fix moved the head");
+                }
                 self.merge_race_repolls = 0;
                 self.phase = FlowPhase::Landing(LandState::Pushing {
                     turn: PushTurn::from_place(place),
@@ -5756,7 +5788,9 @@ mod tests {
                 pr_url: page(),
             }]
         );
-        let effects = run.handle(FlowEvent::ChecksFetched(Ok("Fix test_foo".to_owned())));
+        let effects = run.handle(FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
+            prompt: "Fix test_foo".to_owned(),
+        })));
         assert!(matches!(
             effects.as_slice(),
             [FlowEffect::OpenUnattendedHelper { view_name, .. }] if view_name == "fix-checks 1"
@@ -5774,7 +5808,9 @@ mod tests {
                 previous_head: oid('2'),
             }]
         );
-        let effects = run.handle(FlowEvent::FixChecksPostConditionsChecked(Ok(oid('3'))));
+        let effects = run.handle(FlowEvent::FixChecksPostConditionsChecked(Ok(
+            FixedChecks::Committed { new_head: oid('3') },
+        )));
         assert_eq!(
             effects,
             vec![
@@ -6713,7 +6749,9 @@ mod tests {
             "a holder that fixes its CI keeps its place at the front"
         );
         assert!(!registry.get(wt(1)).unwrap().holds_turn());
-        registry.handle(wt(1), FlowEvent::ChecksFetched(Ok("fix it".to_owned())));
+        registry.handle(wt(1), FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
+            prompt: "fix it".to_owned(),
+        })));
         registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) });
         registry.handle(
             wt(1),
@@ -6725,7 +6763,9 @@ mod tests {
         );
         registry.handle(
             wt(1),
-            FlowEvent::FixChecksPostConditionsChecked(Ok(oid('b'))),
+            FlowEvent::FixChecksPostConditionsChecked(Ok(FixedChecks::Committed {
+                new_head: oid('b'),
+            })),
         );
         registry.handle(
             wt(1),
@@ -6789,7 +6829,9 @@ mod tests {
             0,
             2,
         );
-        registry.handle(wt(3), FlowEvent::ChecksFetched(Ok("fix it".to_owned())));
+        registry.handle(wt(3), FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
+            prompt: "fix it".to_owned(),
+        })));
         registry.handle(wt(3), FlowEvent::ViewOpened { view: view(30) });
         registry.handle(
             wt(3),
@@ -6801,7 +6843,9 @@ mod tests {
         );
         registry.handle(
             wt(3),
-            FlowEvent::FixChecksPostConditionsChecked(Ok(oid('e'))),
+            FlowEvent::FixChecksPostConditionsChecked(Ok(FixedChecks::Committed {
+                new_head: oid('e'),
+            })),
         );
         registry.handle(
             wt(3),
@@ -7356,6 +7400,93 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn fixing_failed_checks() -> FlowRun {
+        let mut run = land_only(FlowMode::Unattended);
+        run.handle(FlowEvent::PushFinished {
+            result: Ok(oid('c')),
+            now_secs: 1000,
+        });
+        let failed = pr(
+            'c',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Unstable,
+            0,
+            1,
+            2,
+        );
+        let effects = run.handle(FlowEvent::PrSnapshot {
+            snapshot: failed,
+            now_secs: 1100,
+        });
+        assert_eq!(
+            effects,
+            vec![FlowEffect::KeepChecks {
+                worktree: wt(9),
+                pr_url: page(),
+            }]
+        );
+        assert_eq!(run.fix_checks_attempts, 1);
+        run
+    }
+
+    #[test]
+    fn a_check_that_never_started_pauses_with_no_fix_attempt_spent() {
+        let mut run = fixing_failed_checks();
+        let detail = "clippy never started: recent account payments have failed".to_owned();
+        let effects = run.handle(FlowEvent::ChecksFetched(Ok(FetchedChecks::NeverStarted {
+            detail: detail.clone(),
+        })));
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::Alert { urgent: true, .. }]),
+            "no CI fix opens for a check no commit can start: {effects:?}"
+        );
+        let summary = run.summary();
+        assert_eq!(summary.pause_reason, Some(PauseReason::ChecksNeverStarted));
+        assert_eq!(run.fix_checks_attempts, 0);
+        assert!(summary.detail.unwrap().starts_with(&detail));
+
+        let effects = run.control(FlowControl::Resume).unwrap();
+        assert_eq!(effects, vec![FlowEffect::PushIfAhead { worktree: wt(9) }]);
+    }
+
+    #[test]
+    fn a_ci_fix_made_on_github_with_no_commit_waits_for_the_checks_again() {
+        let mut run = fixing_failed_checks();
+        let effects = run.handle(FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
+            prompt: "Fix the pr-title check".to_owned(),
+        })));
+        assert!(matches!(
+            effects.as_slice(),
+            [FlowEffect::OpenUnattendedHelper { .. }]
+        ));
+        run.handle(FlowEvent::ViewOpened { view: view(90) });
+        run.handle(FlowEvent::TerminalExited {
+            view: view(90),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        });
+        let effects = run.handle(FlowEvent::FixChecksPostConditionsChecked(Ok(
+            FixedChecks::OnGitHub,
+        )));
+        assert_eq!(
+            effects,
+            vec![
+                FlowEffect::PushIfAhead { worktree: wt(9) },
+                FlowEffect::CloseStepView {
+                    worktree: wt(9),
+                    view: view(90),
+                },
+            ]
+        );
+        run.handle(FlowEvent::PushFinished {
+            result: Ok(oid('c')),
+            now_secs: 1300,
+        });
+        assert!(run.expects_pr_snapshots());
+        assert_eq!(run.summary().pause_reason, None);
     }
 
     fn conflicting(head: char) -> PrSnapshot {

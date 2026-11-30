@@ -1475,7 +1475,7 @@ impl Actor {
                     generation,
                     WorkerReport::Operation,
                     worker_tx,
-                    move || FlowEvent::ChecksFetched(ops::fetch_checks_prompt(&pr_url)),
+                    move || FlowEvent::ChecksFetched(ops::fetch_checks(&pr_url)),
                 )
             }
             FlowEffect::CheckFixChecksPostConditions {

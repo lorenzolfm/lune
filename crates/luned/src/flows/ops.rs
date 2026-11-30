@@ -1,12 +1,13 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 use std::time::Duration;
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, FixChecksGateFailure, FlowEntry, GitOid, MergeMethod, MergeOutcome, PrSnapshot,
-    PrState, RebaseOutcome, SessionId, StageGateFailure, StepLimits,
+    AgentStage, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, MergeMethod,
+    MergeOutcome, PrSnapshot, PrState, RebaseOutcome, SessionId, StageGateFailure, StepLimits,
 };
 use lune_domain::projects::Argv;
 use lune_protocol::github::{PullPage, State};
@@ -25,7 +26,13 @@ pub const STEP_FILES_TRANSIENT_MAX: usize = 5;
 
 const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+const FIXED_ON_GITHUB_LOOKS: u32 = 12;
+
+const FIXED_ON_GITHUB_PAUSE: Duration = Duration::from_secs(5);
+
 const _: () = assert!(MERGE_LIMIT.as_secs() > 0);
+const _: () = assert!(FIXED_ON_GITHUB_LOOKS > 1);
+const _: () = assert!(FIXED_ON_GITHUB_PAUSE.as_secs() * FIXED_ON_GITHUB_LOOKS as u64 <= 120);
 const _: () = assert!(DEFAULT_BRANCH_TIMEOUT.as_secs() > 0);
 
 const REVIEW_FOLLOWUP: &str = "Act on the recommended findings from your audit above. Make the \
@@ -144,17 +151,38 @@ pub fn check_rebase_post_conditions(dir: &str, onto_ref: &str) -> Result<GitOid,
 pub fn check_fix_checks_post_conditions(
     dir: &str,
     previous_head: &GitOid,
-) -> Result<GitOid, FixChecksGateFailure> {
+) -> Result<FixedChecks, FixChecksGateFailure> {
     assert!(!dir.is_empty(), "worktree directory is non-empty");
     let clean = git::is_clean(dir).map_err(FixChecksGateFailure::Failed)?;
     if !clean {
         return Err(FixChecksGateFailure::DirtyTree);
     }
     let head = git::head_oid(dir).map_err(FixChecksGateFailure::Failed)?;
-    if head == *previous_head {
-        return Err(FixChecksGateFailure::HeadUnchanged);
+    if head != *previous_head {
+        return Ok(FixedChecks::Committed { new_head: head });
     }
-    Ok(head)
+    if fixed_on_github(dir, previous_head) {
+        return Ok(FixedChecks::OnGitHub);
+    }
+    Err(FixChecksGateFailure::HeadUnchanged)
+}
+
+fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
+    for look in 0..FIXED_ON_GITHUB_LOOKS {
+        if look > 0 {
+            thread::sleep(FIXED_ON_GITHUB_PAUSE);
+        }
+        match poll_pr(dir) {
+            Ok(Some(pr)) if pr.head_oid != *head || pr.state != PrState::Open => return false,
+            Ok(Some(pr)) if pr.failed_checks == 0 => return true,
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(why) => log::say(&format!(
+                "flows {dir}: no telling whether a CI fix made on GitHub took: {why}"
+            )),
+        }
+    }
+    false
 }
 
 pub fn poll_pr(dir: &str) -> Result<Option<PrSnapshot>, String> {
@@ -234,12 +262,32 @@ pub fn run_rebase(dir: &str) -> RebaseOutcome {
     }
 }
 
-pub fn fetch_checks_prompt(page: &PullPage) -> Result<String, String> {
+pub fn fetch_checks(page: &PullPage) -> Result<FetchedChecks, String> {
     let failing = checks::kept_failing(page)?;
     if failing.failed.is_empty() {
         return Err("no failing checks were found when fetching logs".to_owned());
     }
-    Ok(format_checks_prompt(&failing, page.url()))
+    Ok(fetched_checks(&failing, page.url()))
+}
+
+fn fetched_checks(failing: &Failing, pr_url: &str) -> FetchedChecks {
+    let never_started: Vec<String> = failing
+        .failed
+        .iter()
+        .filter_map(|check| match &check.log {
+            Log::NeverStarted(why) => Some(format!("{} never started: {why}", check.name)),
+            Log::Kept(_) | Log::Unkept(_) => None,
+        })
+        .collect();
+    if never_started.is_empty() {
+        FetchedChecks::Fixable {
+            prompt: format_checks_prompt(failing, pr_url),
+        }
+    } else {
+        FetchedChecks::NeverStarted {
+            detail: never_started.join("; "),
+        }
+    }
 }
 
 fn format_checks_prompt(failing: &Failing, pr_url: &str) -> String {
@@ -258,6 +306,7 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> String {
         let log_note = match &check.log {
             Log::Kept(kept) => format!("log saved at {}", kept.file),
             Log::Unkept(why) => format!("log unavailable: {why}"),
+            Log::NeverStarted(why) => format!("it never started: {why}"),
         };
         match check.link.as_deref() {
             Some(link) if !link.is_empty() => {
@@ -272,6 +321,12 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> String {
     lines.push(
         "Inspect the failing check logs, fix the root causes, verify locally with tests and \
          linters, commit your changes cleanly, and push to the branch."
+            .to_owned(),
+    );
+    lines.push(
+        "A check about the pull request itself rather than its code, such as its title or \
+         description, is fixed with `gh pr edit`, not a commit; GitHub runs such a check again \
+         once the pull request is edited."
             .to_owned(),
     );
     lines.join("\n")
@@ -513,6 +568,50 @@ mod tests {
             .words(),
             ["pi", "--session", "/tmp/s.jsonl"]
         );
+    }
+
+    #[test]
+    fn checks_that_never_started_go_to_no_agent_and_the_rest_do() {
+        let failed = |name: &str, log: Log| checks::Failed {
+            name: name.to_owned(),
+            link: None,
+            log,
+        };
+        let failing = |failed: Vec<checks::Failed>| Failing {
+            head: "abc".to_owned(),
+            failed,
+            pending: 0,
+            passed: 1,
+        };
+        let url = "https://github.com/owner/repo/pull/42";
+        let mixed = failing(vec![
+            failed(
+                "ci / clippy",
+                Log::NeverStarted("payments failed".to_owned()),
+            ),
+            failed("pr-title", Log::Unkept("gh: HTTP 500".to_owned())),
+            failed("ci / test", Log::NeverStarted("payments failed".to_owned())),
+        ]);
+        assert_eq!(
+            fetched_checks(&mixed, url),
+            FetchedChecks::NeverStarted {
+                detail: "ci / clippy never started: payments failed; ci / test never started: \
+                         payments failed"
+                    .to_owned()
+            }
+        );
+        let titled = failing(vec![failed(
+            "pr-title",
+            Log::Unkept("gh: HTTP 500".to_owned()),
+        )]);
+        let FetchedChecks::Fixable { prompt } = fetched_checks(&titled, url) else {
+            panic!("a check that ran goes to an agent");
+        };
+        assert!(
+            prompt.contains("- pr-title: log unavailable: gh: HTTP 500"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("`gh pr edit`"), "{prompt}");
     }
 
     #[test]
