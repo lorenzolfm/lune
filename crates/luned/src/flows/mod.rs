@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
-    FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, SessionId, TakeOverOpens,
+    FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, SessionId, TakeOverOpens,
     TerminalExit,
 };
 use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
@@ -115,11 +115,16 @@ enum WorkerReport {
     PrPoll(Option<FlowEvent>),
     Operation(FlowEvent),
     OpenStep {
-        stop: PathBuf,
         view_name: String,
+        agent: StepAgent,
         event: FlowEvent,
     },
     StepEnded(TakeOverTerminal),
+}
+
+enum StepAgent {
+    Interactive,
+    Unattended { stop: PathBuf },
 }
 
 struct TakeOverTerminal {
@@ -803,7 +808,10 @@ impl Actor {
             report,
         } = done;
         let told_to_stop = match &report {
-            WorkerReport::OpenStep { stop, .. } => {
+            WorkerReport::OpenStep {
+                agent: StepAgent::Unattended { stop },
+                ..
+            } => {
                 let opening = self
                     .step_openings
                     .remove(&worktree)
@@ -811,9 +819,13 @@ impl Actor {
                 assert_eq!(&opening.stop, stop, "a worktree opens one step at a time");
                 opening.told_to_stop
             }
-            WorkerReport::PrPoll(_) | WorkerReport::Operation(_) | WorkerReport::StepEnded(_) => {
-                false
+            WorkerReport::OpenStep {
+                agent: StepAgent::Interactive,
+                ..
             }
+            | WorkerReport::PrPoll(_)
+            | WorkerReport::Operation(_)
+            | WorkerReport::StepEnded(_) => false,
         };
         if told_to_stop {
             assert_ne!(
@@ -860,7 +872,7 @@ impl Actor {
     }
 
     fn abandoned(&mut self, worktree: WorktreeId, report: WorkerReport, told_to_stop: bool) {
-        let (stop, view_name, view) = match report {
+        let (agent, view_name, view) = match report {
             WorkerReport::StepEnded(_) => {
                 log::say(&format!(
                     "flow worktree {worktree}: the takeover did not open, as the flow moved on \
@@ -869,30 +881,28 @@ impl Actor {
                 return;
             }
             WorkerReport::OpenStep {
-                stop,
                 view_name,
+                agent,
                 event: FlowEvent::ViewOpened { view },
-            } => (stop, view_name, view),
+            } => (agent, view_name, view),
             WorkerReport::OpenStep { .. }
             | WorkerReport::PrPoll(_)
             | WorkerReport::Operation(_) => {
                 return;
             }
         };
-        if !told_to_stop && let Err(why) = write_stop(&stop) {
+        if let StepAgent::Unattended { stop } = agent
+            && !told_to_stop
+            && let Err(why) = write_stop(&stop)
+        {
             log::say(&format!(
                 "flow worktree {worktree}: the step in view {view} opened after the flow moved \
                  on, and could not be told to stop: {why}"
             ));
         }
-        let effects = self
-            .registry
-            .handle(worktree, FlowEvent::AbandonedViewOpened { view, view_name });
-        log_alerts(effects);
-        self.dirty = true;
-        let adopted = self.registry.get(worktree).and_then(FlowRun::active_view) == Some(view);
-        if !adopted {
-            self.close_step_view(Some(view));
+        match self.registry.late_view_opened(worktree, view, &view_name) {
+            LateView::HeldByPause => self.dirty = true,
+            LateView::Unheld => self.close_step_view(Some(view)),
         }
     }
 
@@ -1031,18 +1041,18 @@ impl Actor {
                 let generation = self.current_generation(worktree);
                 let argv =
                     move || ops::interactive_stage_argv(&dir, harness, &stage, pr_url.as_ref());
+                let reported_name = view_name.clone();
+                let report = move |event| WorkerReport::OpenStep {
+                    view_name: reported_name,
+                    agent: StepAgent::Interactive,
+                    event,
+                };
                 let opening = Opening {
                     view_name,
                     replaces,
                 };
                 self.spawn_open_terminal(
-                    worktree,
-                    generation,
-                    WorkerReport::Operation,
-                    None,
-                    opening,
-                    argv,
-                    worker_tx,
+                    worktree, generation, report, None, opening, argv, worker_tx,
                 )
             }
             FlowEffect::OpenUnattendedStage {
@@ -1405,8 +1415,8 @@ impl Actor {
         let view_name = opening.view_name.clone();
         let opens_step = Some(stop.clone());
         let report = move |event| WorkerReport::OpenStep {
-            stop,
             view_name,
+            agent: StepAgent::Unattended { stop },
             event,
         };
         self.spawn_open_terminal(
@@ -2525,6 +2535,70 @@ mod tests {
             panic!("the flow stays paused: {:?}", h.phase());
         };
         assert_eq!(paused.step.and_then(|step| step.view), Some(step_view));
+    }
+
+    #[test]
+    fn an_interactive_view_that_opens_after_abort_is_closed() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Interactive);
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        let (opened, done) = h.next_view_opened();
+        assert_eq!(opened, view(501));
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert_eq!(
+            lune_waits::heard("the late view closes", &h.closed),
+            view(501)
+        );
+    }
+
+    #[test]
+    fn an_interactive_view_that_opens_after_pause_is_held_and_resume_replaces_it() {
+        let mut h = paused_with_a_late_interactive_view();
+        h.actor
+            .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
+        assert_eq!(
+            h.next_worker_event(),
+            FlowEvent::ViewOpened { view: view(502) }
+        );
+        assert_eq!(
+            lune_waits::heard("the held view gives way", &h.closed),
+            view(501)
+        );
+        assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
+    }
+
+    #[test]
+    fn an_interactive_view_held_by_a_pause_closes_on_abort() {
+        let mut h = paused_with_a_late_interactive_view();
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        assert!(h.actor.registry.get(wt(1)).is_none());
+        assert_eq!(
+            lune_waits::heard("the held view closes", &h.closed),
+            view(501)
+        );
+    }
+
+    fn paused_with_a_late_interactive_view() -> Harnessed {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Interactive);
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        let (opened, done) = h.next_view_opened();
+        assert_eq!(opened, view(501));
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("the flow stays paused: {:?}", h.phase());
+        };
+        assert_eq!(paused.step.and_then(|step| step.view), Some(view(501)));
+        h
     }
 
     #[test]

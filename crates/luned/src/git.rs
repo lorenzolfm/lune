@@ -5810,8 +5810,18 @@ mod tests {
                 false,
             )
             .unwrap();
-        while woken.try_recv().is_ok() {}
-        let _ = watches.take_heard();
+        let settled = inner.join("settled");
+        fs::create_dir(settled.as_path()).unwrap();
+        wait_dir_tree(
+            "the watchers hear every folder made before the move",
+            &watches,
+            &woken,
+            &inner_tree,
+            &settled,
+        );
+        clear_heard(&watches, &woken);
+        let _ = watches.take_dirs(&outer_tree);
+        let _ = watches.take_dirs(&inner_tree);
 
         let moved = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
             .add_path(sub.as_path().to_path_buf());

@@ -692,14 +692,17 @@ pub enum MergeOutcome {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum LateView {
+    HeldByPause,
+    Unheld,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowEvent {
     ViewOpened {
         view: ViewId,
-    },
-    AbandonedViewOpened {
-        view: ViewId,
-        view_name: String,
     },
     ViewOpenFailed {
         why: String,
@@ -1891,9 +1894,6 @@ impl FlowRun {
         let mut effects = Vec::new();
         match event {
             FlowEvent::ViewOpened { view } => self.on_view_opened(view),
-            FlowEvent::AbandonedViewOpened { view, view_name } => {
-                self.on_abandoned_view_opened(view, &view_name);
-            }
             FlowEvent::ViewOpenFailed { why } => self.on_view_open_failed(&why, &mut effects),
             FlowEvent::SessionCaptured { view, session_id } => {
                 self.on_session_captured(view, &session_id, &mut effects);
@@ -2158,15 +2158,20 @@ impl FlowRun {
         }
     }
 
-    fn on_abandoned_view_opened(&mut self, view: ViewId, view_name: &str) {
-        if let FlowPhase::Paused(PauseState {
+    pub fn late_view_opened(&mut self, view: ViewId, view_name: &str) -> LateView {
+        self.assert_invariants();
+        let FlowPhase::Paused(PauseState {
             step: Some(step), ..
         }) = &mut self.phase
-            && step.view.is_none()
-            && step.view_name == view_name
-        {
-            step.view = Some(view);
+        else {
+            return LateView::Unheld;
+        };
+        if step.view.is_some() || step.view_name != view_name {
+            return LateView::Unheld;
         }
+        step.view = Some(view);
+        self.assert_invariants();
+        LateView::HeldByPause
     }
 
     fn on_view_open_failed(&mut self, why: &str, effects: &mut Vec<FlowEffect>) {
@@ -3121,6 +3126,18 @@ impl FlowRegistry {
 
     pub fn remove(&mut self, worktree: WorktreeId) -> Option<FlowRun> {
         self.flows.remove(&worktree)
+    }
+
+    pub fn late_view_opened(
+        &mut self,
+        worktree: WorktreeId,
+        view: ViewId,
+        view_name: &str,
+    ) -> LateView {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return LateView::Unheld;
+        };
+        run.late_view_opened(view, view_name)
     }
 
     pub fn handle(&mut self, worktree: WorktreeId, event: FlowEvent) -> Vec<FlowEffect> {
@@ -5130,32 +5147,20 @@ mod tests {
         };
         let name = paused.step.as_ref().unwrap().view_name.clone();
         assert_eq!(paused.step.as_ref().unwrap().view, None);
-        run.handle(FlowEvent::AbandonedViewOpened {
-            view: view(6),
-            view_name: "fix-checks 1".to_owned(),
-        });
         assert_eq!(
-            run.active_view(),
-            None,
+            run.late_view_opened(view(6), "fix-checks 1"),
+            LateView::Unheld,
             "a pause takes no view another step opened"
         );
-        assert_eq!(
-            run.handle(FlowEvent::AbandonedViewOpened {
-                view: view(7),
-                view_name: name.clone(),
-            }),
-            Vec::new()
-        );
+        assert_eq!(run.active_view(), None);
+        assert_eq!(run.late_view_opened(view(7), &name), LateView::HeldByPause);
         assert_eq!(run.active_view(), Some(view(7)));
-        run.handle(FlowEvent::AbandonedViewOpened {
-            view: view(8),
-            view_name: name,
-        });
         assert_eq!(
-            run.active_view(),
-            Some(view(7)),
+            run.late_view_opened(view(8), &name),
+            LateView::Unheld,
             "a pause keeps its first view"
         );
+        assert_eq!(run.active_view(), Some(view(7)));
     }
 
     fn paused_after_retrying_a_rebase_whose_view_was_opening() -> FlowRun {
@@ -5184,15 +5189,12 @@ mod tests {
             result: Err("offline".to_owned()),
             now_secs: 102,
         });
-        run.handle(FlowEvent::AbandonedViewOpened {
-            view: view(90),
-            view_name: "rebase 1".to_owned(),
-        });
         assert_eq!(
-            run.active_view(),
-            None,
+            run.late_view_opened(view(90), "rebase 1"),
+            LateView::Unheld,
             "a failed push's pause holds no step"
         );
+        assert_eq!(run.active_view(), None);
         let mut registry = FlowRegistry::default();
         registry.flows.insert(wt(9), run);
         registry.on_daemon_restarted();
@@ -5210,15 +5212,12 @@ mod tests {
         run.handle(FlowEvent::WorkerFailed {
             why: "the rebase worker died".to_owned(),
         });
-        run.handle(FlowEvent::AbandonedViewOpened {
-            view: view(90),
-            view_name: "rebase 1".to_owned(),
-        });
         assert_eq!(
-            run.active_view(),
-            None,
+            run.late_view_opened(view(90), "rebase 1"),
+            LateView::Unheld,
             "a pause before a rebase runs holds no step"
         );
+        assert_eq!(run.active_view(), None);
         run.control(FlowControl::Resume).unwrap();
     }
 
