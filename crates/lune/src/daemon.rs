@@ -36,11 +36,14 @@ const REACH_ATTEMPTS_MAX: usize = 512;
 
 const START_SPAWNS_MAX: u8 = 32;
 
+const STOPPER_STARTS: Duration = Duration::from_millis(100);
+
 const FOLDER_NAMES: FolderNames =
     FolderNames::try_new(SOCKET, LOCK).expect("luned socket and lock names are valid");
 
 const _: () = assert!(REACH_ATTEMPTS_MAX as u128 > START.as_millis() / HOLD_FALLBACK.as_millis());
 const _: () = assert!(START_SPAWNS_MAX > 0);
+const _: () = assert!(STOPPER_STARTS.as_millis() < START.as_millis());
 
 const _: () = assert!(
     luned::DRAIN.as_millis() + luned::LISTENS_WITHIN.as_millis() <= START.as_millis(),
@@ -305,6 +308,12 @@ async fn reach(path: &Path) -> Result<Current, String> {
         last_why.clone_from(&why);
         let mut held = false;
         let mut try_now = false;
+        if let Starting::Stopped(at) = started
+            && Instant::now() >= at + STOPPER_STARTS
+            && spawns < START_SPAWNS_MAX
+        {
+            started = Starting::NotYet;
+        }
         match &mut started {
             Starting::NotYet => {
                 held = folder::held(&folder).map_err(|refusal| refusal.to_string())?;
@@ -323,13 +332,13 @@ async fn reach(path: &Path) -> Result<Current, String> {
                     try_now = true;
                 }
                 Ok(Some(ended)) if ended.signal() == Some(Signal::TERM.as_raw()) => {
-                    started = Starting::Stopped;
+                    started = Starting::Stopped(Instant::now());
                     try_now = true;
                 }
                 Ok(Some(ended)) => return Err(daemon.failed(ended)),
                 Err(error) => return Err(format!("{LUNED}: {error}")),
             },
-            Starting::Stopped => {}
+            Starting::Stopped(_) => {}
         }
         if Instant::now() >= deadline {
             break;
@@ -370,6 +379,10 @@ async fn reach(path: &Path) -> Result<Current, String> {
         } else {
             deadline
         };
+        let until = match started {
+            Starting::Stopped(at) if spawns < START_SPAWNS_MAX => until.min(at + STOPPER_STARTS),
+            _ => until,
+        };
         let woke = wait_for_event(&mut started, &mut stopped, mark, until).await;
         if matches!(woke, Woke::Folder) {
             bind_retries = 0;
@@ -382,7 +395,7 @@ async fn reach(path: &Path) -> Result<Current, String> {
             daemon.log.display()
         ),
         Starting::NotYet => format!("no luned answered in {secs}s: {last_why}"),
-        Starting::Stopped => format!(
+        Starting::Stopped(_) => format!(
             "the luned lune started was stopped, and no other answered in {secs}s: {last_why}"
         ),
     };
@@ -492,7 +505,7 @@ fn reap(started: Starting) {
 enum Starting {
     NotYet,
     Started(Started),
-    Stopped,
+    Stopped(Instant),
 }
 
 struct Started {
