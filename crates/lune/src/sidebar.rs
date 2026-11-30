@@ -2985,12 +2985,6 @@ impl Sidebar {
         self.state().tray(wall)
     }
 
-    #[cfg(target_os = "macos")]
-    #[must_use]
-    pub fn waiting(&self) -> usize {
-        self.state().counts.waiting
-    }
-
     #[must_use]
     pub fn place_of(&self, going: &Goes) -> Option<Place> {
         self.state().place_of(going)
@@ -3932,7 +3926,6 @@ impl SidebarState {
             "the tray reads every row, so nothing is searched for"
         );
         let mut worktrees: Vec<tray::Worktree> = Vec::new();
-        let mut waiting = 0;
         for row in &self.rows {
             match row {
                 Row::Machine { .. } | Row::Project { .. } => {}
@@ -3944,7 +3937,6 @@ impl SidebarState {
                     flow,
                     ..
                 } => {
-                    waiting += tally.waiting;
                     worktrees.push(tray::Worktree {
                         on: machine.clone(),
                         project: place.project.id(),
@@ -3955,6 +3947,7 @@ impl SidebarState {
                             let (glyph, _) = flow_glyph(flow.badge_kind);
                             format!("{glyph}{}", flow.badge)
                         }),
+                        waiting: tally.waiting,
                         needs_you: tally.needs_you(),
                         folder: self.folder_of(machine, place),
                         views: Vec::new(),
@@ -3998,6 +3991,7 @@ impl SidebarState {
                 }
             }
         }
+        let waiting: usize = worktrees.iter().map(|worktree| worktree.waiting).sum();
         assert_eq!(
             waiting, self.counts.waiting,
             "the tray's worktrees hold every view that waits on you"
@@ -12523,6 +12517,12 @@ mod tests {
             ]
         );
         assert_eq!(tray[1].views[0].mark.as_deref(), Some("●"));
+        assert_eq!(
+            tray.iter()
+                .map(|worktree| worktree.waiting)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
         assert_eq!(tray[1].folder, Some(std::path::PathBuf::from("/w/b")));
         let going = |worktree: &tray::Worktree, view: Option<ViewId>| Goes {
             on: worktree.on.clone(),

@@ -1,10 +1,11 @@
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
 
 use crate::machines::Machine;
-use crate::peers::Goes;
+use crate::peers::{self, Goes};
 
 const UNREACHED: &str = "⊘";
 
@@ -29,6 +30,7 @@ pub struct Worktree {
     pub name: String,
     pub badge: Option<String>,
     pub flow: Option<String>,
+    pub waiting: usize,
     pub needs_you: bool,
     pub folder: Option<PathBuf>,
     pub views: Vec<View>,
@@ -91,7 +93,6 @@ pub enum Reach {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
     pub reach: Reach,
-    pub waiting: usize,
     pub worktrees: Vec<Worktree>,
 }
 
@@ -100,14 +101,18 @@ impl Shown {
     pub fn reaching() -> Shown {
         Shown {
             reach: Reach::Reaching,
-            waiting: 0,
             worktrees: Vec::new(),
         }
     }
 
     #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.worktrees.iter().map(|worktree| worktree.waiting).sum()
+    }
+
+    #[must_use]
     pub fn title(&self) -> Option<String> {
-        match (&self.reach, self.waiting) {
+        match (&self.reach, self.waiting()) {
             (Reach::Lost(_), _) => Some(UNREACHED.to_owned()),
             (Reach::Reaching | Reach::Reached, 0) => None,
             (Reach::Reaching | Reach::Reached, waiting) => Some(waiting.to_string()),
@@ -194,6 +199,9 @@ pub struct Latest<T> {
     waiting: Mutex<Option<T>>,
 }
 
+#[must_use]
+pub struct Due(());
+
 impl<T> Latest<T> {
     #[must_use]
     pub const fn new() -> Self {
@@ -202,17 +210,91 @@ impl<T> Latest<T> {
         }
     }
 
-    #[must_use]
-    pub fn put(&self, value: T) -> bool {
+    pub fn put(&self, value: T) -> Option<Due> {
         let replaced = self.waiting.lock().expect(UNPOISONED).replace(value);
-        replaced.is_none()
+        replaced.is_none().then_some(Due(()))
     }
 
     #[must_use]
-    pub fn take(&self) -> T {
+    pub fn take(&self, Due(()): Due) -> T {
         let taken = self.waiting.lock().expect(UNPOISONED).take();
-        taken.expect("a take follows each put that found nothing waiting")
+        taken.expect("only a put that found nothing waiting makes a Due")
     }
+}
+
+pub struct Opening {
+    going: Mutex<Option<Goes>>,
+}
+
+pub enum Told<'a> {
+    Went,
+    Redirected,
+    Opens(Opener<'a>),
+}
+
+#[must_use]
+pub struct Opener<'a> {
+    opening: &'a Opening,
+}
+
+pub enum Polled<'a> {
+    Told,
+    Waiting(Opener<'a>),
+}
+
+impl Opening {
+    #[must_use]
+    pub const fn new() -> Self {
+        Opening {
+            going: Mutex::new(None),
+        }
+    }
+
+    pub fn tell(&self, folder: &Path, going: Goes) -> io::Result<Told<'_>> {
+        let mut slot = self.going.lock().expect(UNPOISONED);
+        if slot.is_some() {
+            *slot = Some(going);
+            return Ok(Told::Redirected);
+        }
+        match peers::go(folder, &going) {
+            Err(error) if nobody_listens(&error) => {
+                *slot = Some(going);
+                Ok(Told::Opens(Opener { opening: self }))
+            }
+            told => told.map(|()| Told::Went),
+        }
+    }
+}
+
+impl<'a> Opener<'a> {
+    pub fn poll(self, folder: &Path) -> io::Result<Polled<'a>> {
+        let opening = self.opening;
+        let mut slot = opening.going.lock().expect(UNPOISONED);
+        let going = slot
+            .as_ref()
+            .expect("an opener's slot holds where its lune goes until it ends");
+        let told = match peers::go(folder, going) {
+            Err(error) if nobody_listens(&error) => return Ok(Polled::Waiting(self)),
+            told => told,
+        };
+        slot.take();
+        drop(slot);
+        std::mem::forget(self);
+        told.map(|()| Polled::Told)
+    }
+}
+
+impl Drop for Opener<'_> {
+    fn drop(&mut self) {
+        self.opening.going.lock().expect(UNPOISONED).take();
+    }
+}
+
+fn nobody_listens(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
 }
 
 #[must_use]
@@ -251,10 +333,8 @@ pub use mac::run;
 mod mac {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, Stdio};
-    use std::sync::Mutex;
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread;
     use std::time::{Duration, SystemTime};
@@ -270,7 +350,10 @@ mod mac {
     };
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-    use super::{Entry, ICON_PIXELS, Latest, Pick, Reach, Shown, SubEntry, UNPOISONED};
+    use super::{
+        Due, Entry, ICON_PIXELS, Latest, Opener, Opening, Pick, Polled, Reach, Shown, SubEntry,
+        Told,
+    };
     use crate::agents::Kept;
     use crate::clock::Moment;
     use crate::desktop::TERMINAL;
@@ -278,7 +361,7 @@ mod mac {
     use crate::host::Event;
     use crate::machines;
     use crate::news::{self, News};
-    use crate::peers::{self, Goes};
+    use crate::peers::Goes;
     use crate::sidebar::Sidebar;
 
     const FRAMED: Rect = Rect {
@@ -311,7 +394,7 @@ mod mac {
 
     static SHOWN: Latest<Shown> = Latest::new();
 
-    static OPENING: Mutex<Option<Goes>> = Mutex::new(None);
+    static OPENING: Opening = Opening::new();
 
     pub fn run(folder: &Path) -> ExitCode {
         let Some(main) = MainThreadMarker::new() else {
@@ -366,13 +449,13 @@ mod mac {
     }
 
     fn tell(shown: Shown) {
-        if SHOWN.put(shown) {
-            DispatchQueue::main().exec_async(show);
+        if let Some(due) = SHOWN.put(shown) {
+            DispatchQueue::main().exec_async(move || show(due));
         }
     }
 
-    fn show() {
-        let shown = SHOWN.take();
+    fn show(due: Due) {
+        let shown = SHOWN.take(due);
         BAR.with_borrow_mut(|bar| {
             let bar = bar.as_mut().expect("the bar is put before the first show");
             match menu_of(&shown.entries()) {
@@ -446,7 +529,6 @@ mod mac {
                 }
                 let shown = Shown {
                     reach: reach.clone(),
-                    waiting: sidebar.waiting(),
                     worktrees: sidebar.tray(SystemTime::now()),
                 };
                 if told.as_ref() != Some(&shown) {
@@ -458,65 +540,38 @@ mod mac {
     }
 
     fn go(folder: PathBuf, going: Goes, opens: Option<PathBuf>) {
-        thread::spawn(move || {
-            match peers::go(&folder, &going) {
-                Ok(()) => {
-                    activate();
-                    return;
-                }
-                Err(error) if nobody_listens(&error) => {}
-                Err(error) => {
-                    log::say(&format!("the tray tells no lune where to go: {error}"));
-                    return;
+        thread::spawn(move || match OPENING.tell(&folder, going) {
+            Ok(Told::Went) => activate(),
+            Ok(Told::Redirected) => {}
+            Ok(Told::Opens(opener)) => {
+                if let Err(why) = opened(&folder, opens.as_deref(), opener) {
+                    log::say(&format!("the tray opens no lune: {why}"));
                 }
             }
-            let opening = OPENING.lock().expect(UNPOISONED).replace(going);
-            if opening.is_some() {
-                return;
-            }
-            if let Err(why) = opened(&folder, opens.as_deref()) {
-                log::say(&format!("the tray opens no lune: {why}"));
-            }
+            Err(error) => log::say(&format!("the tray tells no lune where to go: {error}")),
         });
     }
 
-    fn opened(folder: &Path, opens: Option<&Path>) -> Result<(), String> {
-        if let Err(why) = open(opens) {
-            let left = OPENING.lock().expect(UNPOISONED).take();
-            assert!(
-                left.is_some(),
-                "only the lune's opener empties where it goes"
-            );
-            return Err(why);
-        }
+    fn opened(
+        folder: &Path,
+        opens: Option<&Path>,
+        mut opener: Opener<'static>,
+    ) -> Result<(), String> {
+        open(opens)?;
         for _ in 0..TRIES {
             thread::sleep(AGAIN);
-            let mut opening = OPENING.lock().expect(UNPOISONED);
-            let going = opening
-                .take()
-                .expect("only the lune's opener empties where it goes");
-            match peers::go(folder, &going) {
-                Ok(()) => return Ok(()),
-                Err(error) if nobody_listens(&error) => *opening = Some(going),
-                Err(error) => return Err(format!("the opened lune is not told: {error}")),
+            let polled = opener
+                .poll(folder)
+                .map_err(|error| format!("the opened lune is not told: {error}"))?;
+            match polled {
+                Polled::Told => return Ok(()),
+                Polled::Waiting(waiting) => opener = waiting,
             }
         }
-        let left = OPENING.lock().expect(UNPOISONED).take();
-        assert!(
-            left.is_some(),
-            "only the lune's opener empties where it goes"
-        );
         Err(format!(
             "the opened lune did not listen within {}s",
             OPENS_WITHIN.as_secs()
         ))
-    }
-
-    fn nobody_listens(error: &io::Error) -> bool {
-        matches!(
-            error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-        )
     }
 
     fn menu_of(entries: &[Entry]) -> Result<(Menu, HashMap<MenuId, Pick>), String> {
@@ -617,6 +672,7 @@ mod tests {
             name: name.to_owned(),
             badge: needs_you.then(|| "●1".to_owned()),
             flow: None,
+            waiting: usize::from(needs_you),
             needs_you,
             folder: None,
             views,
@@ -647,7 +703,6 @@ mod tests {
     fn the_worktrees_that_need_you_come_first_apart_from_the_rest() {
         let shown = Shown {
             reach: Reach::Reached,
-            waiting: 1,
             worktrees: vec![
                 worktree(3, "lune/main", false, Vec::new()),
                 worktree(
@@ -698,7 +753,6 @@ mod tests {
         let fish = |id| view(id, "$", "fish");
         let shown = Shown {
             reach: Reach::Reached,
-            waiting: 0,
             worktrees: vec![
                 worktree(2, "lune/issue-129", false, vec![fish(5), fish(6)]),
                 worktree(3, "lune/main", false, vec![fish(5)]),
@@ -721,7 +775,13 @@ mod tests {
             titles(&shown.entries()),
             ["No worktree is open", "─", "Quit the tray"]
         );
-        shown.waiting = 3;
+        let mut waits = |id, waiting| {
+            let mut waits = worktree(id, "lune/main", true, Vec::new());
+            waits.waiting = waiting;
+            shown.worktrees.push(waits);
+        };
+        waits(2, 1);
+        waits(3, 2);
         assert_eq!(shown.title().as_deref(), Some("3"));
         shown.reach = Reach::Lost("no socket".to_owned());
         assert_eq!(shown.title().as_deref(), Some(UNREACHED));
@@ -746,11 +806,67 @@ mod tests {
     #[test]
     fn only_the_newest_menu_waits_to_be_shown() {
         let latest = Latest::new();
-        assert!(latest.put(1), "the first put asks for a show");
-        assert!(!latest.put(2), "a show is already asked for");
-        assert_eq!(latest.take(), 2);
-        assert!(latest.put(3), "after a show, the next put asks again");
-        assert_eq!(latest.take(), 3);
+        let due = latest.put(1).expect("the first put asks for a show");
+        assert!(latest.put(2).is_none(), "a show is already asked for");
+        assert_eq!(latest.take(due), 2);
+        let due = latest
+            .put(3)
+            .expect("after a show, the next put asks again");
+        assert_eq!(latest.take(due), 3);
+    }
+
+    fn goes(view: u64) -> Goes {
+        Goes {
+            on: Machine::Local,
+            project: ProjectId::of(1).expect("a project id"),
+            worktree: WorktreeId::of(2).expect("a worktree id"),
+            view: ViewId::of(view),
+        }
+    }
+
+    #[test]
+    fn a_click_while_a_lune_opens_changes_where_its_opener_takes_it() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let opening = Opening::new();
+        let Ok(Told::Opens(opener)) = opening.tell(folder.path(), goes(5)) else {
+            panic!("with no lune listening, a click opens one");
+        };
+        let (events, heard) = std::sync::mpsc::channel();
+        peers::listening(&folder.path().join(peers::SOCKET), &events).expect("it listens");
+        assert!(
+            matches!(opening.tell(folder.path(), goes(6)), Ok(Told::Redirected)),
+            "a lune that opens is told by its opener alone"
+        );
+        let Ok(Polled::Told) = opener.poll(folder.path()) else {
+            panic!("the opener tells the lune that listens");
+        };
+        let gone =
+            lune_waits::Patience::begun().heard_first("where to go", &heard, |event| match event {
+                crate::host::Event::Goes(going) => Some(going),
+                _ => None,
+            });
+        assert_eq!(gone, goes(6), "the last click decides");
+        assert!(
+            matches!(opening.tell(folder.path(), goes(7)), Ok(Told::Went)),
+            "once its opener ends, the lune is told directly"
+        );
+    }
+
+    #[test]
+    fn an_opener_that_gives_up_leaves_the_next_click_to_open() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let opening = Opening::new();
+        let Ok(Told::Opens(opener)) = opening.tell(folder.path(), goes(5)) else {
+            panic!("with no lune listening, a click opens one");
+        };
+        let Ok(Polled::Waiting(opener)) = opener.poll(folder.path()) else {
+            panic!("no lune listens yet");
+        };
+        drop(opener);
+        assert!(
+            matches!(opening.tell(folder.path(), goes(6)), Ok(Told::Opens(_))),
+            "nothing opens any more, so this click opens a lune"
+        );
     }
 
     #[test]

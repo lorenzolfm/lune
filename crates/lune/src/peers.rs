@@ -20,7 +20,7 @@ use crate::machines::Machine;
 
 const LOCK: &str = "alerts.lock";
 
-const SOCKET: &str = "alerts.sock";
+pub const SOCKET: &str = "alerts.sock";
 
 const GROUPS: &str = "lune-";
 
