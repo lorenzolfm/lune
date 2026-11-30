@@ -437,7 +437,7 @@ fn stopped_as_it_starts(elsewhere: &tempfile::TempDir) -> PathBuf {
 }
 
 #[test]
-fn a_lune_whose_luned_is_stopped_as_it_starts_waits_for_the_next() {
+fn a_lune_whose_luned_is_stopped_as_it_starts_reaches_the_one_started_in_its_place() {
     let host = Host::new();
     let elsewhere = moved();
     let spawned = stopped_as_it_starts(&elsewhere);
