@@ -78,13 +78,13 @@ impl Ending {
 }
 
 #[must_use]
-pub struct Reserved {
+struct Reserved {
     mux: Arc<Mux>,
     key: TerminalKey,
 }
 
 impl Reserved {
-    pub fn start(self, opens: &Opens, tag: Tag, size: Size) -> Result<TerminalKey, Status> {
+    fn start(self, opens: &Opens, tag: Tag, size: Size) -> Result<TerminalKey, Status> {
         let started = spawned(&self.mux, self.key, tag, opens, size);
         self.place(started)
     }
@@ -92,11 +92,40 @@ impl Reserved {
     fn place(self, started: Result<(Terminal, Placing), Status>) -> Result<TerminalKey, Status> {
         self.mux.change(|model| model.place(self.key, started))
     }
+
+    fn asker(&self) -> Asker {
+        Asker {
+            mux: Arc::clone(&self.mux),
+            key: self.key,
+            waits: true,
+        }
+    }
 }
 
 impl Drop for Reserved {
     fn drop(&mut self) {
         self.mux.change(|model| model.unreserve(self.key.id));
+    }
+}
+
+#[must_use]
+struct Asker {
+    mux: Arc<Mux>,
+    key: TerminalKey,
+    waits: bool,
+}
+
+impl Asker {
+    fn answered(mut self) {
+        self.waits = false;
+    }
+}
+
+impl Drop for Asker {
+    fn drop(&mut self) {
+        if self.waits {
+            self.mux.change(|model| model.abandon(self.key));
+        }
     }
 }
 
@@ -176,7 +205,23 @@ impl Mux {
         });
     }
 
-    pub fn reserve_terminal(self: &Arc<Mux>) -> Result<Reserved, Status> {
+    pub async fn new_terminal(
+        self: &Arc<Mux>,
+        opens: Opens,
+        tag: Tag,
+        size: Size,
+    ) -> Result<TerminalKey, Status> {
+        let reserved = self.reserve_terminal()?;
+        let asker = reserved.asker();
+        let started = tokio::task::spawn_blocking(move || reserved.start(&opens, tag, size));
+        let key = started.await.map_err(|error| {
+            Status::internal(format!("the terminal's start was not waited for: {error}"))
+        })??;
+        asker.answered();
+        Ok(key)
+    }
+
+    fn reserve_terminal(self: &Arc<Mux>) -> Result<Reserved, Status> {
         let key = self.change(Model::reserve)?;
         Ok(Reserved {
             mux: Arc::clone(self),
@@ -360,6 +405,7 @@ mod model {
 
     enum Slot {
         Starting,
+        Abandoned,
         Placed(Box<Terminal>),
     }
 
@@ -628,6 +674,11 @@ mod model {
                 .slots
                 .get_mut(&key.id)
                 .expect("a reserved terminal has its slot");
+            if matches!(slot, Slot::Abandoned) {
+                let id = key.id;
+                let went = format!("terminal {id}'s asker went before it was placed");
+                return Err(Status::cancelled(went));
+            }
             assert!(
                 matches!(slot, Slot::Starting),
                 "terminal {} is placed once",
@@ -639,9 +690,33 @@ mod model {
             Ok(key)
         }
 
+        pub(super) fn abandon(&mut self, key: TerminalKey) {
+            let Model::Holds(holding) = self else {
+                return;
+            };
+            let Some(slot) = holding.terminals.slots.get_mut(&key.id) else {
+                return;
+            };
+            match slot {
+                Slot::Starting | Slot::Abandoned => {
+                    assert!(
+                        matches!(slot, Slot::Starting),
+                        "terminal {} is abandoned once",
+                        key.id
+                    );
+                    *slot = Slot::Abandoned;
+                }
+                Slot::Placed(placed) => {
+                    assert_eq!(placed.key, key, "terminal {} keeps its key", key.id);
+                    self.close(key.id);
+                }
+            }
+        }
+
         pub(super) fn unreserve(&mut self, terminal: TerminalId) {
             if let Model::Holds(holding) = self
-                && let Some(Slot::Starting) = holding.terminals.slots.get(&terminal)
+                && let Some(Slot::Starting | Slot::Abandoned) =
+                    holding.terminals.slots.get(&terminal)
             {
                 holding.terminals.slots.remove(&terminal);
                 self.end_if_empty();
@@ -758,21 +833,21 @@ mod model {
         fn placed(&self) -> impl Iterator<Item = &Terminal> {
             self.slots.values().filter_map(|slot| match slot {
                 Slot::Placed(terminal) => Some(terminal.as_ref()),
-                Slot::Starting => None,
+                Slot::Starting | Slot::Abandoned => None,
             })
         }
 
         fn placed_mut(&mut self, terminal: TerminalId) -> Option<&mut Terminal> {
             match self.slots.get_mut(&terminal)? {
                 Slot::Placed(terminal) => Some(terminal.as_mut()),
-                Slot::Starting => None,
+                Slot::Starting | Slot::Abandoned => None,
             }
         }
 
         fn terminal(&self, key: TerminalKey) -> Result<&Terminal, Status> {
             match self.slots.get(&key.id) {
                 Some(Slot::Placed(terminal)) if terminal.key == key => Ok(terminal),
-                Some(Slot::Placed(_) | Slot::Starting) | None => Err(unmade(key)),
+                Some(Slot::Placed(_) | Slot::Starting | Slot::Abandoned) | None => Err(unmade(key)),
             }
         }
 
@@ -1105,13 +1180,18 @@ fn spawned(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
+    use std::future::poll_fn;
     use std::num::NonZeroU16;
+    use std::pin::pin;
+    use std::sync::mpsc as std_mpsc;
+    use std::task::Poll;
 
     use lune_protocol::socket::{self, Found, Unreached};
-    use lune_waits::eventually;
+    use lune_waits::{Patience, eventually};
     use prost::Message as _;
     use rustix::io::Errno;
     use rustix::process::{self, Pid};
+    use tokio::runtime::{self, Runtime};
     use tonic::Code;
 
     use super::model::bound_listing_resumes;
@@ -1176,6 +1256,19 @@ pub(crate) mod tests {
     fn listed(mux: &Mux) -> Vec<u32> {
         let listing = mux.listing().terminals.into_iter();
         listing.map(|terminal| terminal.key.unwrap().id).collect()
+    }
+
+    fn timed(blocking_threads: usize) -> Runtime {
+        runtime::Builder::new_current_thread()
+            .max_blocking_threads(blocking_threads)
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    fn all_reaped(runtime: &Runtime, mux: &Mux) {
+        let reaped = mux.leaders().all_reaped();
+        runtime.block_on(Patience::begun().awaited("every program is reaped", reaped));
     }
 
     fn unreached() -> Unreached {
@@ -1279,6 +1372,39 @@ pub(crate) mod tests {
             "the program ends, though it ignores hangups and terms",
             || (process::test_kill_process(pid) == Err(Errno::SRCH)).then_some(()),
         );
+    }
+
+    #[test]
+    fn a_new_terminal_whose_asker_goes_while_it_starts_is_not_placed() {
+        let runtime = timed(1);
+        let (free, freed) = std_mpsc::channel::<()>();
+        let busy = runtime.spawn_blocking(move || freed.recv());
+        let mux = Mux::new();
+        let waited = runtime.block_on(async {
+            let mut asked = pin!(mux.new_terminal(opens(), tag(), size()));
+            poll_fn(|context| Poll::Ready(asked.as_mut().poll(context).is_pending())).await
+        });
+        assert!(waited, "the start waits behind the busy blocking thread");
+        free.send(()).unwrap();
+        runtime.block_on(busy).unwrap().unwrap();
+        mux.end_if_unused();
+        eventually("the abandoned terminal gives its place back", || {
+            (*mux.watched().borrow() == Listed::Ended(Ending::Emptied)).then_some(())
+        });
+        all_reaped(&runtime, &mux);
+    }
+
+    #[test]
+    fn a_terminal_whose_asker_goes_once_it_is_placed_is_closed() {
+        let runtime = timed(1);
+        let mux = Mux::new();
+        let reserved = mux.reserve_terminal().unwrap();
+        let asker = reserved.asker();
+        let key = reserved.start(&opens(), tag(), size()).unwrap();
+        assert_eq!(listed(&mux), [key.id.said()]);
+        drop(asker);
+        assert_eq!(*mux.watched().borrow(), Listed::Ended(Ending::Emptied));
+        all_reaped(&runtime, &mux);
     }
 
     #[test]
