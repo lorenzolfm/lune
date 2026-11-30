@@ -28,6 +28,8 @@ const HELD_TRIES: u32 = 40;
 
 const HELD_PAUSE: Duration = Duration::from_millis(50);
 
+pub const HELD_WAIT_MAX: Duration = HELD_PAUSE.saturating_mul(HELD_TRIES);
+
 const SAID_TRIES: u32 = 20;
 
 const SAID_PAUSE: Duration = Duration::from_millis(10);

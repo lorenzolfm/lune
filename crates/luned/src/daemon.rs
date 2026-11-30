@@ -569,8 +569,8 @@ async fn stand(
         watchers
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
-        let idle = standing == Standing::Idle && !daemons && !streams;
-        if alone.saw(idle, Instant::now()) >= ALONE {
+        let kept = standing != Standing::Idle || daemons || streams;
+        if alone.saw(!kept, Instant::now()) >= ALONE {
             let secs = ALONE.as_secs();
             let none = format!(
                 "lune-mux has had no terminal for {secs}s, nor luned a watcher or an open stream"
@@ -679,8 +679,12 @@ impl Watching {
     }
 
     fn ended(&self) {
-        let before = self.waiting.fetch_sub(1, Ordering::Relaxed);
-        assert!(before > 0, "a wait ends only once it began");
+        let lessened = self
+            .waiting
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
+                waiting.checked_sub(1)
+            });
+        assert!(lessened.is_ok(), "a wait ends only once it began");
     }
 }
 
@@ -887,13 +891,13 @@ impl Daemon for Host {
             let answer = daemon
                 .keep_checks(KeepChecksRequest { on: None, url })
                 .await?;
-            return Ok(Response::new(Box::pin(answer.into_inner())));
+            return Ok(Response::new(self.counted(answer.into_inner())));
         }
         let answer = late(move || {
             let kept = checks::kept_failing(&page).map_err(Status::failed_precondition)?;
             Ok(kept_checks(kept))
         });
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     async fn keep_printed(
@@ -1060,7 +1064,7 @@ impl Daemon for Host {
         let (on, asked) = Asked::of(request.into_inner()).map_err(Status::invalid_argument)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let steps = daemon.ask(asked.asked(None)).await?.into_inner();
-            return Ok(Response::new(self.open(steps)));
+            return Ok(Response::new(self.counted(steps)));
         }
         let mode = asked.mode();
         if let Some(session) = asked.resumed() {
@@ -1070,7 +1074,7 @@ impl Daemon for Host {
         }
         let sessions = Arc::clone(&self.ask_sessions);
         let steps = talked(sessions, mode, move |wanted, hear| asked.talk(wanted, hear));
-        Ok(Response::new(self.open(steps)))
+        Ok(Response::new(self.counted(steps)))
     }
 
     type AskReviewStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
@@ -1083,7 +1087,7 @@ impl Daemon for Host {
             ReviewAsk::of_api(request.into_inner()).map_err(Status::invalid_argument)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let steps = daemon.ask_review(asked.to_api(None)).await?.into_inner();
-            return Ok(Response::new(self.open(steps)));
+            return Ok(Response::new(self.counted(steps)));
         }
         if let Some(session) = asked.resumed() {
             self.ask_sessions
@@ -1095,7 +1099,7 @@ impl Daemon for Host {
         let steps = talked(sessions, AskMode::Review, move |wanted, hear| {
             asked.talk(wanted, hear)
         });
-        Ok(Response::new(self.open(steps)))
+        Ok(Response::new(self.counted(steps)))
     }
 
     type PasteStream = Pin<Box<dyn Stream<Item = Result<PasteResponse, Status>> + Send>>;
@@ -1117,11 +1121,11 @@ impl Daemon for Host {
         let unasked = |why: Status| Status::failed_precondition(why.message());
         if let Some(mut daemon) = self.bridged(on).await.map_err(unasked)? {
             let answer = daemon.paste(pasted.asked(None)).await?.into_inner();
-            return Ok(Response::new(Box::pin(answer)));
+            return Ok(Response::new(self.counted(answer)));
         }
         let holders = holders(&self.host_local().await?.into_local().projects)?;
         let answer = late(move || pasted.answer(&holders).map_err(unready));
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     type PrunesStream = Pin<Box<dyn Stream<Item = Result<PrunesResponse, Status>> + Send>>;
@@ -1134,7 +1138,7 @@ impl Daemon for Host {
         let dir = directory("dir", dir)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let answer = daemon.prunes(prunes::asked(None, &dir)).await?.into_inner();
-            return Ok(Response::new(Box::pin(answer)));
+            return Ok(Response::new(self.counted(answer)));
         }
         let local = self.host_local().await?.into_local();
         let answer = late(move || {
@@ -1142,7 +1146,7 @@ impl Daemon for Host {
             let planned = prunes::plan(&dir, occupied).map_err(Status::failed_precondition)?;
             Ok(PrunesResponse::from(planned.plan()))
         });
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     type PruneStream = Pin<Box<dyn Stream<Item = Result<PruneResponse, Status>> + Send>>;
@@ -1160,7 +1164,7 @@ impl Daemon for Host {
                 agreed,
             };
             let answer = daemon.prune(told).await?.into_inner();
-            return Ok(Response::new(Box::pin(answer)));
+            return Ok(Response::new(self.counted(answer)));
         }
         let agreed: BTreeSet<prunes::Deleting> = agreed.into_iter().map(Into::into).collect();
         let core = self.core.clone();
@@ -1175,7 +1179,7 @@ impl Daemon for Host {
                 .map_err(Status::failed_precondition)?;
             Ok(PruneResponse::from(&pruned))
         });
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     type RebaseStream = Pin<Box<dyn Stream<Item = Result<RebaseResponse, Status>> + Send>>;
@@ -1201,7 +1205,7 @@ impl Daemon for Host {
                 answer,
                 git::REFRESH_WAIT_MAX,
             );
-            return Ok(Response::new(Box::pin(synced)));
+            return Ok(Response::new(self.counted(synced)));
         }
         let git_refresher = self.git_refresher.clone();
         let answer = late(move || {
@@ -1241,7 +1245,7 @@ impl Daemon for Host {
             let rebased = attempt.outcome.map_err(rebases::Unrebased::status)?;
             Ok(rebased.to_api_with(refresh))
         });
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     type FileIssueStream = Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
@@ -1254,10 +1258,10 @@ impl Daemon for Host {
         let unreached = |status: Status| Unfiled::Refused(status.message().to_owned()).status();
         if let Some(mut daemon) = self.bridged(on).await.map_err(unreached)? {
             let answer = daemon.file_issue(filing.asked(None)).await?.into_inner();
-            return Ok(Response::new(Box::pin(answer)));
+            return Ok(Response::new(self.counted(answer)));
         }
         let answer = late(move || Ok(filing.file().map_err(Unfiled::status)?.answer()));
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     async fn issue_repositories(
@@ -1325,7 +1329,7 @@ impl Daemon for Host {
                 stream: answer.into_inner(),
                 _permit: permit,
             };
-            return Ok(Response::new(self.open(held)));
+            return Ok(Response::new(self.counted(held)));
         }
         let asked_number = crate::AskNumber::of(asked);
         let worktree = layouts::id("worktree", worktree).map(WorktreeId::new);
@@ -1380,7 +1384,7 @@ impl Daemon for Host {
             let left = move || layouts.send(layouts::Command::Left(client));
             let _ = task::spawn_blocking(left).await;
         });
-        Ok(Response::new(self.open(ReceiverStream::new(answers))))
+        Ok(Response::new(self.counted(ReceiverStream::new(answers))))
     }
 
     type FramesStream = Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>>;
@@ -1436,7 +1440,7 @@ impl Daemon for Host {
                 opens,
             };
             let answer = daemon.make_worktree(asked).await?.into_inner();
-            return Ok(Response::new(Box::pin(answer)));
+            return Ok(Response::new(self.counted(answer)));
         }
         let unopenable = |why: String| Status::invalid_argument(format!("opens: {why}"));
         let opens = match opens {
@@ -1480,7 +1484,7 @@ impl Daemon for Host {
                 landed: Some(landed),
             })
         });
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     type ListWorkStream = Pin<Box<dyn Stream<Item = Result<ListWorkResponse, Status>> + Send>>;
@@ -1498,7 +1502,7 @@ impl Daemon for Host {
                 project: project.get(),
             };
             let answer = daemon.list_work(asked).await?.into_inner();
-            return Ok(Response::new(Box::pin(answer)));
+            return Ok(Response::new(self.counted(answer)));
         }
         let (layouts, listings) = (self.layouts.clone(), Arc::clone(&self.listings));
         let answer = late(move || {
@@ -1508,7 +1512,7 @@ impl Daemon for Host {
                 .map_err(Status::failed_precondition)?;
             Ok(listed.answer())
         });
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     type ReadDiffStream = Pin<Box<dyn Stream<Item = Result<ReadDiffResponse, Status>> + Send>>;
@@ -1526,7 +1530,7 @@ impl Daemon for Host {
                 worktree: worktree.get(),
             };
             let answer = daemon.read_diff(asked).await?.into_inner();
-            return Ok(Response::new(Box::pin(answer)));
+            return Ok(Response::new(self.counted(answer)));
         }
         let layouts = self.layouts.clone();
         let answer = late(move || {
@@ -1534,7 +1538,7 @@ impl Daemon for Host {
             let out = git::patch(&dir).map_err(Status::failed_precondition)?;
             Ok(out.into_api())
         });
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     async fn keep_image(
@@ -1563,7 +1567,7 @@ impl Daemon for Host {
             let answer = daemon
                 .keep_image(tokio_stream::once(image).chain(rest))
                 .await?;
-            return Ok(Response::new(Box::pin(answer.into_inner())));
+            return Ok(Response::new(self.counted(answer.into_inner())));
         }
         let handle = Handle::current();
         let answer = late(move || {
@@ -1571,7 +1575,7 @@ impl Daemon for Host {
             kept.map(|path| KeepImageResponse { path })
                 .map_err(Status::failed_precondition)
         });
-        Ok(Response::new(Box::pin(answer)))
+        Ok(Response::new(self.counted(answer)))
     }
 
     async fn list_resume(
@@ -2139,7 +2143,7 @@ fn unanswered(unanswered: &Unanswered) -> Status {
 }
 
 impl Host {
-    fn open<S>(&self, stream: S) -> Pin<Box<dyn Stream<Item = S::Item> + Send>>
+    fn counted<S>(&self, stream: S) -> Pin<Box<dyn Stream<Item = S::Item> + Send>>
     where
         S: Stream + Unpin + Send + 'static,
     {
@@ -2201,7 +2205,7 @@ impl Host {
             });
             let answer = daemon.frames(tokio_stream::once(first).chain(rest)).await?;
             let stream = ended_by(answer.into_inner(), refused);
-            return Ok(Response::new(self.open(Held {
+            return Ok(Response::new(self.counted(Held {
                 stream,
                 _permit: permit,
             })));
@@ -2210,7 +2214,7 @@ impl Host {
             event: Some(from_viewer::Event::Hello(greeting)),
         };
         let answer = viewer::relayed(tokio_stream::once(first).chain(said)).await?;
-        Ok(Response::new(self.open(ended_by(answer, refused))))
+        Ok(Response::new(self.counted(ended_by(answer, refused))))
     }
 
     async fn runs_in(&self, terminal: &api::TerminalKey) -> Runs {

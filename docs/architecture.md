@@ -52,9 +52,9 @@ the root of the repository.
   lune-mux terminal, no watcher and no open stream (`luned/src/daemon.rs`). It
   then waits at most 2s for its clients before it lets go of its lock, so that
   a `lune` that comes meanwhile still starts the next one within its 5s.
-  lune-mux ends when
-  its last terminal closes (`mux/src/mux.rs`), when its socket is no longer the
-  one it bound, or after 30s if it never made a terminal (`mux/src/serve.rs`).
+  lune-mux ends when its last terminal closes (`mux/src/mux.rs`), when its
+  socket is no longer the one it bound, or after 30s if it never made a
+  terminal (`mux/src/serve.rs`).
   Closing `lune` ends neither, so the shells and agents in its views run on.
 - A lock beside each socket keeps it to one luned and one lune-mux per runtime
   folder. `projects.lock` in the state folder refuses a second luned that runs

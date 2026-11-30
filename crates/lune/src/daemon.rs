@@ -46,7 +46,13 @@ const LISTENS_WITHIN: Duration = Duration::from_secs(3);
 
 const _: () = assert!(
     luned::DRAIN.as_millis() + LISTENS_WITHIN.as_millis() <= START.as_millis(),
-    "a luned that drains lets go of its folder while a lune still has time to start the next"
+    "a luned that unbinds its socket as it ends lets go of its folder while a lune still has \
+     time to start the next"
+);
+
+const _: () = assert!(
+    luned::projects::HELD_WAIT_MAX.as_millis() < LISTENS_WITHIN.as_millis(),
+    "a fresh luned waits out the last one's projects lock within the time it has to listen"
 );
 
 const LOG_MAX: u64 = 1024 * 1024;
