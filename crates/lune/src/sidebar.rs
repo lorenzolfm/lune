@@ -4003,7 +4003,7 @@ impl SidebarState {
                             format!("{glyph}{}", flow.badge)
                         }),
                         waiting: tally.waiting,
-                        needs_you: tally.needs_you(),
+                        needs_you: tally.loudest.needs_you(),
                         folder: self.folder_of(machine, place),
                         views: Vec::new(),
                     });
