@@ -556,7 +556,7 @@ fn ends_of(answer: TranscriptEndsResponse, reading: &Reading) -> (Ends, UnreadEn
     for (id, why) in unread {
         match asked_for(&id) {
             Ok(id) if read.contains_key(&id) => {
-                notes.push(format!("{}: it was sent both read and unread", id.as_str()))
+                notes.push(format!("{}: it was sent both read and unread", id.as_str()));
             }
             Ok(id) => {
                 read.insert(id, Err(one_line(&why, UNREAD_WHY_CHARS)));

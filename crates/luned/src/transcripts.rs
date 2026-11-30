@@ -410,7 +410,7 @@ impl Reading {
     }
 
     #[must_use]
-    pub(crate) fn ends(&self, folders: &Folders) -> Ends {
+    pub(crate) fn ends(&self, folders: &Folders, runs_in: &RunsIn) -> Ends {
         assert!(self.ids.len() <= IDS_MAX, "reading stays within IDS_MAX");
         let mut ends: Ends = HashMap::new();
         for harness in TranscriptHarness::ALL {
@@ -419,12 +419,15 @@ impl Reading {
             };
             let mut wanted: Vec<SessionId> = Vec::new();
             for id in &self.ids {
-                if !matches!(ends.get(id), Some(Ok(_))) && !wanted.contains(id) {
+                if !matches!(ends.get(id), Some(Ok(_)))
+                    && runs_in.may_hold(harness, id)
+                    && !wanted.contains(id)
+                {
                     wanted.push(id.clone());
                 }
             }
             if wanted.is_empty() {
-                break;
+                continue;
             }
             let looked = lookup(harness, root, &wanted);
             for id in wanted {
@@ -452,6 +455,38 @@ impl Reading {
             "at most one transcript end per requested id"
         );
         ends
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct RunsIn {
+    known: HashMap<SessionId, [bool; TranscriptHarness::ALL.len()]>,
+}
+
+impl RunsIn {
+    #[must_use]
+    pub fn of(agents: &[api::Agent]) -> Self {
+        let mut known: HashMap<SessionId, [bool; TranscriptHarness::ALL.len()]> = HashMap::new();
+        for agent in agents {
+            let Some(reader) = Harness::said(agent.harness)
+                .ok()
+                .and_then(TranscriptHarness::of)
+            else {
+                continue;
+            };
+            let Some(id) = agent.session_id.as_deref().and_then(SessionId::parse) else {
+                continue;
+            };
+            known.entry(id).or_default()[reader.index()] = true;
+        }
+        assert!(known.len() <= agents.len(), "at most one entry per agent");
+        RunsIn { known }
+    }
+
+    fn may_hold(&self, harness: TranscriptHarness, id: &SessionId) -> bool {
+        self.known
+            .get(id)
+            .is_none_or(|runs_in| runs_in[harness.index()])
     }
 }
 
@@ -2040,7 +2075,7 @@ mod tests {
             agy: Some(agy),
             pi: None,
         };
-        let ends = reading.ends(&folders);
+        let ends = reading.ends(&folders, &RunsIn::default());
         let expected = TranscriptEnd::Antigravity(TailLines::new(line.to_string()).unwrap());
         assert_eq!(ends.get(&id), Some(&Ok(expected)));
     }
@@ -2272,7 +2307,7 @@ mod tests {
             Lookup::Whole(HashMap::from([(id.clone(), path)]))
         );
         let reading = Reading::new(vec![id.clone(), other], 4096).unwrap();
-        let ends = reading.ends(&folders);
+        let ends = reading.ends(&folders, &RunsIn::default());
         let expected = TranscriptEnd::Pi(TailLines::new(line.to_string()).unwrap());
         assert_eq!(ends, HashMap::from([(id, Ok(expected.clone()))]));
         assert_eq!(TranscriptEnd::of_api(expected.to_api()), Ok(expected));
@@ -2307,12 +2342,39 @@ mod tests {
         assert!(unread.to_string().contains("--w-a--"), "{unread}");
         let ends = Reading::new(vec![id.clone(), other.clone()], 4096)
             .unwrap()
-            .ends(&folders);
+            .ends(&folders, &RunsIn::default());
         let expected = TranscriptEnd::Pi(TailLines::new(line.to_string()).unwrap());
-        assert_eq!(ends.get(&id), Some(&Ok(expected)));
+        assert_eq!(ends.get(&id), Some(&Ok(expected.clone())));
         let why = ends[&other].as_ref().unwrap_err();
         assert!(why.starts_with("it was not found, and "), "{why}");
         assert!(why.contains("--w-a--"), "{why}");
+
+        let claude = SessionId::parse("0b7c5e1a-2f3d-4c6b-9a8e-1d2c3b4a5f60").unwrap();
+        let claude_dir = scratch.path().join("claude");
+        fs::create_dir_all(claude_dir.join("projects")).unwrap();
+        let folders = Folders {
+            claude: Some(claude_dir),
+            ..folders
+        };
+        let agent = |id: &SessionId, harness: api::Harness| api::Agent {
+            session_id: Some(id.as_str().to_owned()),
+            harness: Some(harness.into()),
+            ..api::Agent::default()
+        };
+        let runs_in = RunsIn::of(&[
+            agent(&claude, api::Harness::ClaudeCode),
+            agent(&other, api::Harness::Pi),
+        ]);
+        let ends = Reading::new(vec![id.clone(), other.clone(), claude], 4096)
+            .unwrap()
+            .ends(&folders, &runs_in);
+        assert_eq!(ends.len(), 2, "{ends:?}");
+        assert_eq!(ends.get(&id), Some(&Ok(expected)));
+        assert!(ends[&other].as_ref().unwrap_err().contains("--w-a--"));
+        let pi_alone = Reading::new(vec![other.clone()], 4096)
+            .unwrap()
+            .ends(&folders, &runs_in);
+        assert!(pi_alone[&other].as_ref().unwrap_err().contains("--w-a--"));
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
     }
 

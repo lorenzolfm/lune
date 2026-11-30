@@ -984,7 +984,9 @@ impl Daemon for Host {
         if !folders.any() {
             return Ok(Response::new(TranscriptEndsResponse::default()));
         }
-        let read = task::spawn_blocking(move || reading.ends(&folders)).await;
+        let ListAgentsResponse { agents, .. } = self.ask(Command::List).await?;
+        let runs_in = transcripts::RunsIn::of(&agents);
+        let read = task::spawn_blocking(move || reading.ends(&folders, &runs_in)).await;
         let read = read.map_err(|error| unfinished(&error))?;
         let mut ends = HashMap::with_capacity(read.len());
         let mut typed_ends = HashMap::with_capacity(read.len());
