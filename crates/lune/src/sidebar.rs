@@ -8177,15 +8177,17 @@ fn moved<T: Clone>(items: &[T], taken: Range<usize>, to: usize) -> Vec<T> {
 }
 
 fn transcript(agent: &Agent) -> Transcript {
-    if agents::of(agent).is_some_and(|harness| harness.topics().has_transcript()) {
-        agent
-            .session_id
-            .as_deref()
-            .and_then(SessionId::parse)
-            .map_or(Transcript::Unnamed, Transcript::Named)
-    } else {
-        Transcript::NotRead
+    let Some(harness) = agents::of(agent) else {
+        return Transcript::NotRead("it runs in a harness this lune does not know");
+    };
+    if let Some(why) = harness.topics().unread_why() {
+        return Transcript::NotRead(why);
     }
+    agent
+        .session_id
+        .as_deref()
+        .and_then(SessionId::parse)
+        .map_or(Transcript::Unnamed, Transcript::Named)
 }
 
 fn remote_machine_name(machine: &Machine) -> Option<String> {
@@ -16263,8 +16265,7 @@ mod tests {
         ];
         sidebar.hear(host(sessions, vec![codex, claude, alone]));
         sidebar.focus(Keys::Sidebar, test_wall());
-        let note =
-            "brief: lune reads only Claude Code's, Antigravity's and pi's transcripts so far";
+        let note = "brief: Codex's rollouts are not read by luned yet";
 
         for (place, key) in [
             (view_of("both", 10, 1), 'h'),
@@ -16294,7 +16295,12 @@ mod tests {
             transcript,
         };
         let notes = vec![
-            told(1, "codex", "/w/a", Transcript::NotRead),
+            told(
+                1,
+                "codex",
+                "/w/a",
+                Transcript::NotRead("Codex's rollouts are not read by luned yet"),
+            ),
             told(
                 2,
                 "claude",

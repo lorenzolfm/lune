@@ -112,13 +112,11 @@ impl Folders {
         let Some(root) = self.folder(harness) else {
             return Ok(None);
         };
-        let found = match harness {
-            TranscriptHarness::Claude => find(&root.join("projects"), id),
-            TranscriptHarness::Antigravity => agy_file(root, id),
-            TranscriptHarness::Pi => {
-                pi_sessions(root, std::slice::from_ref(id), PI_ENTRIES_MAX)?.remove(id)
-            }
-        };
+        let looked = lookup(harness, root, std::slice::from_ref(id));
+        let found = looked
+            .path(id)
+            .map_err(|why| io::Error::other(why.to_owned()))?
+            .cloned();
         if let Some(path) = &found {
             assert!(
                 !path.as_os_str().is_empty(),
@@ -253,6 +251,8 @@ impl TailLines {
     }
 }
 
+pub type Ends = HashMap<SessionId, Result<TranscriptEnd, String>>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranscriptEnd {
     Claude(TailLines),
@@ -293,17 +293,22 @@ impl TranscriptEnd {
 
     pub fn of_api(said: api::transcript_ends_response::TranscriptEnd) -> Result<Self, String> {
         let lines = TailLines::new(said.lines)?;
-        match api::Harness::try_from(said.harness) {
-            Ok(api::Harness::ClaudeCode) => Ok(TranscriptEnd::Claude(lines)),
-            Ok(api::Harness::Antigravity) => Ok(TranscriptEnd::Antigravity(lines)),
-            Ok(api::Harness::Pi) => Ok(TranscriptEnd::Pi(lines)),
-            Ok(api::Harness::Codex) => Err("Codex keeps no transcript this lune reads".to_owned()),
-            Ok(api::Harness::Unspecified) => Err("it names no harness".to_owned()),
-            Err(_) => Err(format!(
-                "harness {} is one this lune does not know",
-                said.harness
-            )),
+        let harness = match api::Harness::try_from(said.harness) {
+            Ok(api::Harness::Unspecified) => return Err("it names no harness".to_owned()),
+            Ok(_) => Harness::said(Some(said.harness))?,
+            Err(_) => {
+                return Err(format!(
+                    "harness {} is one this lune does not know",
+                    said.harness
+                ));
+            }
+        };
+        if let Some(why) = harness.topics().unread_why() {
+            return Err(why.to_owned());
         }
+        let reader =
+            TranscriptHarness::of(harness).expect("a harness with transcript topics has a reader");
+        Ok(TranscriptEnd::of(reader, lines))
     }
 }
 
@@ -405,43 +410,39 @@ impl Reading {
     }
 
     #[must_use]
-    pub(crate) fn ends(&self, folders: &Folders) -> HashMap<SessionId, TranscriptEnd> {
+    pub(crate) fn ends(&self, folders: &Folders) -> Ends {
         assert!(self.ids.len() <= IDS_MAX, "reading stays within IDS_MAX");
-        let claude_dirs = folders
-            .folder(TranscriptHarness::Claude)
-            .map(|claude| project_dirs(&claude.join("projects")));
-        let mut pi_paths: Option<HashMap<SessionId, PathBuf>> = None;
-        let mut ends = HashMap::new();
-        for id in &self.ids {
-            for harness in TranscriptHarness::ALL {
-                let path = match harness {
-                    TranscriptHarness::Claude => {
-                        claude_dirs.as_deref().and_then(|dirs| found_in(dirs, id))
-                    }
-                    TranscriptHarness::Antigravity => folders
-                        .folder(TranscriptHarness::Antigravity)
-                        .and_then(|agy| agy_file(agy, id)),
-                    TranscriptHarness::Pi => folders.folder(TranscriptHarness::Pi).and_then(|pi| {
-                        let paths = pi_paths.get_or_insert_with(|| {
-                            pi_sessions(pi, &self.ids, PI_ENTRIES_MAX).unwrap_or_else(|error| {
-                                crate::log::say(&format!("{}: {error}", pi.display()));
-                                HashMap::new()
-                            })
-                        });
-                        paths.get(id).cloned()
-                    }),
+        let mut ends: Ends = HashMap::new();
+        for harness in TranscriptHarness::ALL {
+            let Some(root) = folders.folder(harness) else {
+                continue;
+            };
+            let mut wanted: Vec<SessionId> = Vec::new();
+            for id in &self.ids {
+                if !matches!(ends.get(id), Some(Ok(_))) && !wanted.contains(id) {
+                    wanted.push(id.clone());
+                }
+            }
+            if wanted.is_empty() {
+                break;
+            }
+            let looked = lookup(harness, root, &wanted);
+            for id in wanted {
+                let read = match looked.path(&id) {
+                    Ok(None) => continue,
+                    Ok(Some(path)) => match end(path, self.share, harness.kinds()) {
+                        Ok(tail) => Ok(TranscriptEnd::of(harness, tail)),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => Err(format!("{}: {error}", path.display())),
+                    },
+                    Err(why) => Err(format!("it was not found, and {why}")),
                 };
-                let Some(path) = path else {
-                    continue;
-                };
-                match end(&path, self.share, harness.kinds()) {
-                    Ok(tail) => {
-                        ends.insert(id.clone(), TranscriptEnd::of(harness, tail));
-                        break;
+                match read {
+                    Ok(end) => {
+                        ends.insert(id, Ok(end));
                     }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        crate::log::say(&format!("{}: {error}", path.display()));
+                    Err(why) => {
+                        ends.entry(id).or_insert(Err(why));
                     }
                 }
             }
@@ -464,18 +465,80 @@ fn agy_file(agy: &Path, id: &SessionId) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn pi_sessions(
-    pi: &Path,
-    ids: &[SessionId],
-    entries_max: usize,
-) -> io::Result<HashMap<SessionId, PathBuf>> {
+#[derive(Debug, PartialEq, Eq)]
+enum Lookup {
+    Whole(HashMap<SessionId, PathBuf>),
+    Partial {
+        found: HashMap<SessionId, PathBuf>,
+        why: String,
+    },
+}
+
+impl Lookup {
+    fn of(found: HashMap<SessionId, PathBuf>, unread: Option<String>, ids: &[SessionId]) -> Self {
+        match unread {
+            Some(why) if found.len() < ids.len() => Lookup::Partial { found, why },
+            _ => Lookup::Whole(found),
+        }
+    }
+
+    fn each(ids: &[SessionId], path: impl Fn(&SessionId) -> Option<PathBuf>) -> Self {
+        Lookup::Whole(
+            ids.iter()
+                .filter_map(|id| Some((id.clone(), path(id)?)))
+                .collect(),
+        )
+    }
+
+    fn path(&self, id: &SessionId) -> Result<Option<&PathBuf>, &str> {
+        match self {
+            Lookup::Whole(found) => Ok(found.get(id)),
+            Lookup::Partial { found, why } => found.get(id).map(Some).ok_or(why.as_str()),
+        }
+    }
+}
+
+fn lookup(harness: TranscriptHarness, root: &Path, ids: &[SessionId]) -> Lookup {
+    match harness {
+        TranscriptHarness::Claude => {
+            let dirs = project_dirs(&root.join("projects"));
+            Lookup::each(ids, |id| found_in(&dirs, id))
+        }
+        TranscriptHarness::Antigravity => Lookup::each(ids, |id| agy_file(root, id)),
+        TranscriptHarness::Pi => pi_sessions(root, ids, PI_ENTRIES_MAX),
+    }
+}
+
+enum Unlisted {
+    Over(String),
+    Unread(String),
+}
+
+fn pi_sessions(pi: &Path, ids: &[SessionId], entries_max: usize) -> Lookup {
     assert!(ids.len() <= IDS_MAX, "a pi lookup stays within IDS_MAX");
     assert!(entries_max > 0, "a pi lookup reads some entries");
     let mut entries_read = 0;
     let mut found: HashMap<SessionId, PathBuf> = HashMap::new();
-    let folders = pi_listed(&pi.join("sessions"), &mut entries_read, entries_max)?;
+    let mut unread = None;
+    let folders = match pi_listed(&pi.join("sessions"), &mut entries_read, entries_max) {
+        Ok(folders) => folders,
+        Err(Unlisted::Over(why) | Unlisted::Unread(why)) => {
+            return Lookup::of(found, Some(why), ids);
+        }
+    };
     for folder in folders.iter().filter(|folder| folder.is_dir()) {
-        for path in pi_listed(folder, &mut entries_read, entries_max)? {
+        let paths = match pi_listed(folder, &mut entries_read, entries_max) {
+            Ok(paths) => paths,
+            Err(Unlisted::Over(why)) => {
+                unread = Some(why);
+                break;
+            }
+            Err(Unlisted::Unread(why)) => {
+                unread.get_or_insert(why);
+                continue;
+            }
+        };
+        for path in paths {
             let Some(id) = pi_session_id(&path) else {
                 continue;
             };
@@ -495,30 +558,31 @@ fn pi_sessions(
     for (id, path) in &found {
         assert_eq!(pi_session_id(path), Some(id.as_str()));
     }
-    Ok(found)
+    Lookup::of(found, unread, ids)
 }
 
 fn pi_listed(
     folder: &Path,
     entries_read: &mut usize,
     entries_max: usize,
-) -> io::Result<Vec<PathBuf>> {
+) -> Result<Vec<PathBuf>, Unlisted> {
+    let unread = |error: io::Error| Unlisted::Unread(format!("{}: {error}", folder.display()));
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+        Err(error) => return Err(unread(error)),
     };
     let mut paths = Vec::new();
     for entry in entries {
         if *entries_read < entries_max {
             *entries_read += 1;
         } else {
-            return Err(io::Error::other(format!(
+            return Err(Unlisted::Over(format!(
                 "{}: pi's sessions are over {entries_max} entries, so lune reads no further",
                 folder.display()
             )));
         }
-        paths.push(entry?.path());
+        paths.push(entry.map_err(unread)?.path());
     }
     paths.sort();
     assert!(*entries_read <= entries_max);
@@ -1363,12 +1427,12 @@ struct Call {
 }
 
 impl Call {
-    fn of(block: &Value, arguments_field: &str) -> Option<Self> {
+    fn of(block: &Value, input: &Value) -> Option<Self> {
         let (id, name) = (block["id"].as_str()?, block["name"].as_str()?);
         Some(Call {
             id: id.to_owned(),
             name: name.to_owned(),
-            input: block[arguments_field].clone(),
+            input: input.clone(),
         })
     }
 }
@@ -1409,7 +1473,7 @@ fn turn_of_claude(end: &str) -> Turn {
                                 .filter(|t| !t.is_empty());
                             said = text.map(str::to_owned).or(said);
                         }
-                        Some("tool_use") => calls.extend(Call::of(block, "input")),
+                        Some("tool_use") => calls.extend(Call::of(block, &block["input"])),
                         _ => {}
                     }
                 }
@@ -1450,7 +1514,7 @@ fn turn_of_pi(end: &str) -> Turn {
                                 .filter(|text| !text.is_empty());
                             said = text.map(str::to_owned).or(said);
                         }
-                        Some("toolCall") => calls.extend(Call::of(block, "arguments")),
+                        Some("toolCall") => calls.extend(Call::of(block, &block["arguments"])),
                         _ => {}
                     }
                 }
@@ -1978,7 +2042,7 @@ mod tests {
         };
         let ends = reading.ends(&folders);
         let expected = TranscriptEnd::Antigravity(TailLines::new(line.to_string()).unwrap());
-        assert_eq!(ends.get(&id), Some(&expected));
+        assert_eq!(ends.get(&id), Some(&Ok(expected)));
     }
 
     #[test]
@@ -2193,23 +2257,63 @@ mod tests {
         };
         assert_eq!(
             folders.find(TranscriptHarness::Pi, &id).unwrap(),
-            Some(path)
+            Some(path.clone())
         );
         assert_eq!(folders.find(TranscriptHarness::Pi, &other).unwrap(), None);
         let asked = [id.clone()];
-        let over = pi_sessions(folders.pi.as_deref().unwrap(), &asked, 5).unwrap_err();
-        assert!(over.to_string().contains("over 5 entries"), "{over}");
+        let Lookup::Partial { found, why } = pi_sessions(folders.pi.as_deref().unwrap(), &asked, 5)
+        else {
+            panic!("a lookup over its bound is partial");
+        };
+        assert!(found.is_empty());
+        assert!(why.contains("over 5 entries"), "{why}");
         assert_eq!(
-            pi_sessions(folders.pi.as_deref().unwrap(), &asked, 6)
-                .unwrap()
-                .len(),
-            1
+            pi_sessions(folders.pi.as_deref().unwrap(), &asked, 6),
+            Lookup::Whole(HashMap::from([(id.clone(), path)]))
         );
         let reading = Reading::new(vec![id.clone(), other], 4096).unwrap();
         let ends = reading.ends(&folders);
         let expected = TranscriptEnd::Pi(TailLines::new(line.to_string()).unwrap());
-        assert_eq!(ends, HashMap::from([(id, expected.clone())]));
+        assert_eq!(ends, HashMap::from([(id, Ok(expected.clone()))]));
         assert_eq!(TranscriptEnd::of_api(expected.to_api()), Ok(expected));
+    }
+
+    #[test]
+    fn a_pi_folder_luned_cannot_read_is_said_and_loses_no_other_session() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().unwrap();
+        let pi = scratch.path().join("pi");
+        let id = SessionId::parse("01a2215a-a12d-70e9-af3a-ec1a4e09cb88").unwrap();
+        let other = SessionId::parse("01a2215a-a12d-70e9-af3a-ec1a4e09cb89").unwrap();
+        let sessions = pi.join("sessions");
+        let (shut, open) = (sessions.join("--w-a--"), sessions.join("--w-b--"));
+        fs::create_dir_all(&shut).unwrap();
+        fs::create_dir_all(&open).unwrap();
+        let line = pi_message("a1", None, &json!({"role": "user", "content": "hi"}));
+        let path = open.join(format!("2026-11-29T10-00-00-000Z_{}.jsonl", id.as_str()));
+        fs::write(&path, format!("{line}\n")).unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let folders = Folders {
+            claude: None,
+            agy: None,
+            pi: Some(pi),
+        };
+        assert_eq!(
+            folders.find(TranscriptHarness::Pi, &id).unwrap(),
+            Some(path)
+        );
+        let unread = folders.find(TranscriptHarness::Pi, &other).unwrap_err();
+        assert!(unread.to_string().contains("--w-a--"), "{unread}");
+        let ends = Reading::new(vec![id.clone(), other.clone()], 4096)
+            .unwrap()
+            .ends(&folders);
+        let expected = TranscriptEnd::Pi(TailLines::new(line.to_string()).unwrap());
+        assert_eq!(ends.get(&id), Some(&Ok(expected)));
+        let why = ends[&other].as_ref().unwrap_err();
+        assert!(why.starts_with("it was not found, and "), "{why}");
+        assert!(why.contains("--w-a--"), "{why}");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     const TEST_LIMITS: TailLimits =

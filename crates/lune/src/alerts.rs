@@ -722,12 +722,16 @@ pub fn read(due: Due, events: &Sender<Event>) {
     thread::spawn(move || {
         let end = due.transcript.clone().and_then(|id| {
             let reading = Reading::new(vec![id], SHARE_BYTES).expect("one share fits the tails");
+            let unread = |why: String| {
+                log::say(&format!("an alert's transcript was not read: {why}"));
+                None
+            };
             match brief::read(&due.key.on, &reading) {
-                Ok(ends) => ends.into_values().next(),
-                Err(why) => {
-                    log::say(&format!("an alert's transcript was not read: {why}"));
-                    None
-                }
+                Ok(ends) => match ends.into_values().next()? {
+                    Ok(end) => Some(end),
+                    Err(why) => unread(why),
+                },
+                Err(why) => unread(why),
             }
         });
         let alert = Alert::of(&due, end.as_ref());

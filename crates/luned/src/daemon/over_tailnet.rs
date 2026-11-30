@@ -509,9 +509,7 @@ mod tests {
             let host = Host {
                 started: SystemTime::now(),
                 machine: None,
-                claude_folder: None,
-                agy_folder: None,
-                pi_folder: None,
+                folders: crate::transcripts::Folders::default(),
                 core,
                 watchers: Arc::default(),
                 bridges: Arc::default(),

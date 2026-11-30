@@ -25,7 +25,9 @@ use luned::prunes::{self, Deleting, Plan, Pruned};
 use luned::rebases::{self, Rebased, Unrebased};
 use luned::repositories::{Found, REPOSITORIES_MAX, Repository};
 use luned::skills::{Name, Runs, Skill};
-use luned::transcripts::{IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd};
+use luned::transcripts::{
+    Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
+};
 use luned::{Answer, Destination, Directory, Held, Shared, Unasked, log, said_by, told_by};
 use tokio::runtime::Handle;
 use tokio::time::timeout;
@@ -181,7 +183,7 @@ impl Luned {
         })
     }
 
-    pub fn ends(&mut self, reading: &Reading) -> Result<HashMap<SessionId, TranscriptEnd>, String> {
+    pub fn ends(&mut self, reading: &Reading) -> Result<Ends, String> {
         let request = reading.asked(self.asked_on());
         let answer =
             self.ask(
@@ -504,19 +506,25 @@ impl UnreadEnds {
     }
 }
 
-fn ends_of(
-    answer: TranscriptEndsResponse,
-    reading: &Reading,
-) -> (HashMap<SessionId, TranscriptEnd>, UnreadEnds) {
-    let TranscriptEndsResponse { ends, typed_ends } = answer;
+fn ends_of(answer: TranscriptEndsResponse, reading: &Reading) -> (Ends, UnreadEnds) {
+    let TranscriptEndsResponse {
+        ends,
+        typed_ends,
+        unread,
+    } = answer;
     let asked = reading.ids();
     let share = reading.share();
+    let asked_for = |id: &str| {
+        let id = session(id)?;
+        if asked.contains(&id) {
+            Ok(id)
+        } else {
+            Err(format!("{}: was not asked for", id.as_str()))
+        }
+    };
     let read = |id: &str, end: Result<TranscriptEnd, String>| {
         let end = end.map_err(|why| format!("{id}: {why}"))?;
-        let id = session(id)?;
-        if !asked.contains(&id) {
-            return Err(format!("{}: was not asked for", id.as_str()));
-        }
+        let id = asked_for(id)?;
         if end.lines().len() > share {
             return Err(format!(
                 "{}: transcript end: {} bytes, of {share} asked for at the most",
@@ -536,11 +544,22 @@ fn ends_of(
             .map(|(id, end)| read(&id, TranscriptEnd::of_api(end)))
             .collect()
     };
-    let (mut read, mut notes) = (HashMap::new(), Vec::new());
+    let (mut read, mut notes): (Ends, Vec<String>) = (HashMap::new(), Vec::new());
     for said in said {
         match said {
             Ok((id, end)) => {
-                read.insert(id, end);
+                read.insert(id, Ok(end));
+            }
+            Err(why) => notes.push(why),
+        }
+    }
+    for (id, why) in unread {
+        match asked_for(&id) {
+            Ok(id) if read.contains_key(&id) => {
+                notes.push(format!("{}: it was sent both read and unread", id.as_str()))
+            }
+            Ok(id) => {
+                read.insert(id, Err(one_line(&why, UNREAD_WHY_CHARS)));
             }
             Err(why) => notes.push(why),
         }
@@ -553,7 +572,11 @@ fn ends_of(
         "read transcript ends stop at the most"
     );
     assert!(
-        read.values().map(|end| end.lines().len()).sum::<usize>() <= TAILS_BYTES,
+        read.values()
+            .filter_map(|end| end.as_ref().ok())
+            .map(|end| end.lines().len())
+            .sum::<usize>()
+            <= TAILS_BYTES,
         "read transcript ends fit within the tail share"
     );
     assert!(
@@ -572,6 +595,8 @@ fn session(id: &str) -> Result<SessionId, String> {
 }
 
 const UNREAD_MAX: usize = 8;
+
+const UNREAD_WHY_CHARS: usize = 300;
 
 fn repositories_of(answer: ListRepositoriesResponse) -> Found {
     let ListRepositoriesResponse {
@@ -794,16 +819,37 @@ mod tests {
             ),
         ]);
         let ends = HashMap::from([(claude.to_owned(), "l".to_owned())]);
-        let (read, unread) = ends_of(TranscriptEndsResponse { ends, typed_ends }, &reading);
+        let why_unread = HashMap::from([
+            (codex.to_owned(), "x".repeat(UNREAD_WHY_CHARS * 2)),
+            (claude.to_owned(), "it was not found".to_owned()),
+            (unasked.to_owned(), "it was not found".to_owned()),
+        ]);
+        let (read, unread) = ends_of(
+            TranscriptEndsResponse {
+                ends,
+                typed_ends,
+                unread: why_unread,
+            },
+            &reading,
+        );
         let one = TranscriptEnd::Claude(TailLines::new("l".to_owned()).unwrap());
-        assert_eq!(read, HashMap::from([(id(claude), one.clone())]));
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[&id(claude)], Ok(one.clone()));
+        let cut = read[&id(codex)].as_ref().unwrap_err();
+        assert_eq!(
+            cut,
+            &one_line(&"x".repeat(UNREAD_WHY_CHARS * 2), UNREAD_WHY_CHARS)
+        );
+        assert!(cut.chars().count() <= UNREAD_WHY_CHARS, "{cut}");
         let unread_said = vec![
             "\"../x\" names no session".to_owned(),
+            format!("{claude}: it was sent both read and unread"),
             format!(
                 "{}: harness 99 is one this lune does not know",
                 claude.replace('0', "1")
             ),
-            format!("{codex}: Codex keeps no transcript this lune reads"),
+            format!("{codex}: Codex's rollouts are not read by luned yet"),
+            format!("{unasked}: was not asked for"),
             format!("{unasked}: was not asked for"),
         ];
         assert_eq!(unread.notes, unread_said);
@@ -816,9 +862,13 @@ mod tests {
             (codex.to_owned(), "x".repeat(over_share)),
         ];
         let (ends, typed_ends) = (HashMap::from(ends), HashMap::new());
-        let older = TranscriptEndsResponse { ends, typed_ends };
+        let older = TranscriptEndsResponse {
+            ends,
+            typed_ends,
+            unread: HashMap::new(),
+        };
         let (read, unread) = ends_of(older, &reading);
-        assert_eq!(read, HashMap::from([(id(claude), one.clone())]));
+        assert_eq!(read, HashMap::from([(id(claude), Ok(one.clone()))]));
         assert_eq!(
             unread.notes,
             vec![
@@ -840,10 +890,11 @@ mod tests {
             TranscriptEndsResponse {
                 ends,
                 typed_ends: HashMap::new(),
+                unread: HashMap::new(),
             },
             &over_tails,
         );
-        assert_eq!(read, HashMap::from([(id(claude), one)]));
+        assert_eq!(read, HashMap::from([(id(claude), Ok(one))]));
         assert_eq!(
             unread.notes,
             vec![format!(
@@ -860,6 +911,7 @@ mod tests {
             TranscriptEndsResponse {
                 ends: many_bad,
                 typed_ends: HashMap::new(),
+                unread: HashMap::new(),
             },
             &reading,
         );
@@ -878,6 +930,7 @@ mod tests {
             TranscriptEndsResponse {
                 ends: HashMap::from([(claude.to_owned(), "l".to_owned())]),
                 typed_ends: HashMap::new(),
+                unread: HashMap::new(),
             },
             &reading,
         );

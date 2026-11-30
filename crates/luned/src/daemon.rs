@@ -281,16 +281,16 @@ pub async fn serve(
     let folder = claim.folder.clone();
     let standing = watchers.standing.subscribe();
     remote::follow(core.clone(), standing, SWEEP, folder, Arc::clone(&bridges))?;
-    let transcript_folders = transcripts::Folders {
-        claude: claude_folder.clone(),
-        agy: agy_folder.clone(),
-        pi: pi_folder.clone(),
+    let folders = transcripts::Folders {
+        claude: claude_folder,
+        agy: agy_folder,
+        pi: pi_folder,
     };
-    if transcript_folders.any() {
+    if folders.any() {
         topics::follow(
             core.clone(),
             watchers.shown.subscribe(),
-            transcript_folders,
+            folders.clone(),
             started,
             SWEEP,
         )?;
@@ -305,9 +305,7 @@ pub async fn serve(
     let host = Arc::new(Host {
         started,
         machine,
-        claude_folder,
-        agy_folder,
-        pi_folder,
+        folders,
         core,
         watchers,
         bridges,
@@ -686,9 +684,7 @@ impl Drop for Waits<'_> {
 struct Host {
     started: SystemTime,
     machine: Option<MachineId>,
-    claude_folder: Option<PathBuf>,
-    agy_folder: Option<PathBuf>,
-    pi_folder: Option<PathBuf>,
+    folders: transcripts::Folders,
     core: SyncSender<Command>,
     watchers: Arc<Watchers>,
     bridges: Arc<Bridges>,
@@ -707,12 +703,14 @@ impl Daemon for Host {
             pid: std::process::id(),
             started_at: Some(self.started.into()),
             claude_folder: self
-                .claude_folder
+                .folders
+                .claude
                 .as_ref()
                 .map(|it| it.as_os_str().as_bytes().to_vec()),
             built: release::BUILT,
             agy_folder: self
-                .agy_folder
+                .folders
+                .agy
                 .as_ref()
                 .map(|it| it.as_os_str().as_bytes().to_vec()),
         }))
@@ -982,11 +980,7 @@ impl Daemon for Host {
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon.transcript_ends(reading.asked(None)).await;
         }
-        let folders = transcripts::Folders {
-            claude: self.claude_folder.clone(),
-            agy: self.agy_folder.clone(),
-            pi: self.pi_folder.clone(),
-        };
+        let folders = self.folders.clone();
         if !folders.any() {
             return Ok(Response::new(TranscriptEndsResponse::default()));
         }
@@ -994,12 +988,24 @@ impl Daemon for Host {
         let read = read.map_err(|error| unfinished(&error))?;
         let mut ends = HashMap::with_capacity(read.len());
         let mut typed_ends = HashMap::with_capacity(read.len());
+        let mut unread = HashMap::new();
         for (id, end) in read {
             let key = id.as_str().to_owned();
-            typed_ends.insert(key.clone(), end.to_api());
-            ends.insert(key, end.lines().to_owned());
+            match end {
+                Ok(end) => {
+                    typed_ends.insert(key.clone(), end.to_api());
+                    ends.insert(key, end.lines().to_owned());
+                }
+                Err(why) => {
+                    unread.insert(key, why);
+                }
+            }
         }
-        Ok(Response::new(TranscriptEndsResponse { ends, typed_ends }))
+        Ok(Response::new(TranscriptEndsResponse {
+            ends,
+            typed_ends,
+            unread,
+        }))
     }
 
     type AskStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
@@ -2189,7 +2195,8 @@ impl Host {
             }
         }
         let projects = self
-            .claude_folder
+            .folders
+            .claude
             .as_ref()
             .map(|folder| folder.join("projects"));
         let session = agent.session_id.as_deref().and_then(SessionId::parse);
@@ -2498,9 +2505,7 @@ mod tests {
             Host {
                 started: SystemTime::now(),
                 machine: None,
-                claude_folder: None,
-                agy_folder: None,
-                pi_folder: None,
+                folders: crate::transcripts::Folders::default(),
                 core,
                 watchers: Arc::default(),
                 bridges: Arc::default(),

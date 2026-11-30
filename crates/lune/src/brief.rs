@@ -10,9 +10,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use luned::headless::{self, Harness};
 use luned::program::{self, Cancel, Ran, Wanted};
-use luned::transcripts::{
-    Digest, IDS_MAX, Reading, SessionId, StepsMax, TranscriptEnd, digest_end,
-};
+use luned::transcripts::{Digest, Ends, IDS_MAX, Reading, SessionId, StepsMax, digest_end};
 use luned::{AnswerWith, Destination, NonEmpty, OneAnswer, one_answer};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -36,9 +34,6 @@ const WRITING: Duration = Duration::from_mins(2);
 const CLOCK: Duration = Duration::from_secs(1);
 
 const GIVING_UP: Duration = Duration::from_millis(100);
-
-const UNREAD_HARNESS: &str =
-    "lune reads only Claude Code's, Antigravity's and pi's transcripts so far";
 
 const MAX_NOTES: usize = 32;
 const _: () = assert!(MAX_NOTES <= IDS_MAX);
@@ -168,14 +163,14 @@ pub struct Note {
 pub enum Transcript {
     Named(SessionId),
     Unnamed,
-    NotRead,
+    NotRead(&'static str),
 }
 
 impl Transcript {
     pub fn named(self) -> Option<SessionId> {
         match self {
             Transcript::Named(id) => Some(id),
-            Transcript::Unnamed | Transcript::NotRead => None,
+            Transcript::Unnamed | Transcript::NotRead(_) => None,
         }
     }
 }
@@ -226,11 +221,18 @@ impl Brief {
                 Over::Agent(..) => "brief: no agent in this view".to_owned(),
             });
         };
-        if notes
-            .iter()
-            .all(|note| note.transcript == Transcript::NotRead)
-        {
-            return Err(format!("brief: {UNREAD_HARNESS}"));
+        let mut unread: Vec<&str> = Vec::new();
+        for note in &notes {
+            let Transcript::NotRead(why) = note.transcript else {
+                unread.clear();
+                break;
+            };
+            if !unread.contains(&why) {
+                unread.push(why);
+            }
+        }
+        if !unread.is_empty() {
+            return Err(format!("brief: {}", unread.join("; ")));
         }
         let title = match &over {
             Over::Sessions { .. } => "Brief of every session".to_owned(),
@@ -256,9 +258,7 @@ impl Brief {
                     machines.entry(&note.on).or_default().push((at, id.clone()));
                 }
                 Transcript::Unnamed => told.push((at, Told::NoId)),
-                Transcript::NotRead => {
-                    told.push((at, Told::Unread(UNREAD_HARNESS.to_owned())));
-                }
+                Transcript::NotRead(why) => told.push((at, Told::Unread((*why).to_owned()))),
             }
         }
         let groups = machines.into_iter().map(|(machine, placed)| {
@@ -279,7 +279,8 @@ impl Brief {
                 let read = reading.join().unwrap_or_else(lost);
                 told.extend(placed.into_iter().map(|(at, id)| match &read {
                     Ok(ends) => match ends.get(&id) {
-                        Some(end) => (at, Told::Read(digest_end(end, steps))),
+                        Some(Ok(end)) => (at, Told::Read(digest_end(end, steps))),
+                        Some(Err(why)) => (at, Told::Unread(why.clone())),
                         None => (at, Told::NotFound),
                     },
                     Err(why) => (at, Told::Unread(why.clone())),
@@ -358,10 +359,9 @@ impl Brief {
     }
 }
 
-type Reads<'a> =
-    dyn Fn(&Machine, &Reading) -> Result<HashMap<SessionId, TranscriptEnd>, String> + Sync + 'a;
+type Reads<'a> = dyn Fn(&Machine, &Reading) -> Result<Ends, String> + Sync + 'a;
 
-pub fn read(on: &Machine, reading: &Reading) -> Result<HashMap<SessionId, TranscriptEnd>, String> {
+pub fn read(on: &Machine, reading: &Reading) -> Result<Ends, String> {
     Luned::on(on, reach::ANSWER)?.ends(reading)
 }
 
@@ -824,7 +824,7 @@ mod tests {
     use std::sync::Mutex;
 
     use luned::api::TranscriptEndsRequest;
-    use luned::transcripts::{TAILS_BYTES, TailLines};
+    use luned::transcripts::{TAILS_BYTES, TailLines, TranscriptEnd};
     use serde_json::{Value, json};
 
     use super::*;
@@ -872,13 +872,12 @@ mod tests {
 
     fn read_here(
         ends: HashMap<SessionId, TranscriptEnd>,
-    ) -> impl Fn(&Machine, &Reading) -> Result<HashMap<SessionId, TranscriptEnd>, String> + Sync
-    {
+    ) -> impl Fn(&Machine, &Reading) -> Result<Ends, String> + Sync {
         move |_, reading| {
             let TranscriptEndsRequest { ids, .. } = reading.asked(None);
             let asked =
                 |(id, _): &(&SessionId, &TranscriptEnd)| ids.iter().any(|it| it == id.as_str());
-            let read = |(id, end): (&SessionId, &TranscriptEnd)| (id.clone(), end.clone());
+            let read = |(id, end): (&SessionId, &TranscriptEnd)| (id.clone(), Ok(end.clone()));
             Ok(ends.iter().filter(asked).map(read).collect())
         }
     }
@@ -888,7 +887,7 @@ mod tests {
     }
 
     #[expect(clippy::unnecessary_wraps, reason = "it is a `Reads`")]
-    fn none_read(_: &Machine, _: &Reading) -> Result<HashMap<SessionId, TranscriptEnd>, String> {
+    fn none_read(_: &Machine, _: &Reading) -> Result<Ends, String> {
         Ok(HashMap::new())
     }
 
@@ -1070,7 +1069,7 @@ Its transcript is unknown: Claude Code names none for it.
             let ends: HashMap<_, _> = ids.iter().map(end).collect();
             *kept.lock().expect("no panic") +=
                 ends.values().map(|end| end.lines().len()).sum::<usize>();
-            Ok(ends)
+            Ok(ends.into_iter().map(|(id, end)| (id, Ok(end))).collect())
         });
 
         let kept = kept.into_inner().expect("no panic");
@@ -1203,7 +1202,7 @@ Its transcript is unknown: Claude Code names none for it.
             };
             Ok(HashMap::from([(
                 SessionId::parse(id).expect("a UUID"),
-                end,
+                Ok(end),
             )]))
         };
         let prompt = brief.prompt(&reads, now, NOTES_BYTES);
@@ -1299,6 +1298,7 @@ Its transcript was not read: me@vps: luned did not answer in 6s
 
     #[test]
     fn a_brief_tells_of_an_agent_of_another_harness_without_its_transcript() {
+        const PI: &str = "01a2215a-a12d-70e9-af3a-ec1a4e09cb88";
         let of = |view: u32, name: &str, transcript: Transcript| Note {
             on: Machine::Local,
             session: named("a"),
@@ -1311,12 +1311,21 @@ Its transcript was not read: me@vps: luned did not answer in 6s
             transcript,
         };
         let notes = vec![
-            of(1, "fold", Transcript::NotRead),
+            of(
+                1,
+                "fold",
+                Transcript::NotRead("Codex's rollouts are not read by luned yet"),
+            ),
             of(2, "tree", Transcript::Unnamed),
+            of(3, "pi", Transcript::Named(id(PI))),
         ];
         let brief = Brief::new(every(&["a"]), notes).expect("a brief");
+        let unread = |_: &Machine, _: &Reading| {
+            let why = "it was not found, and /p/sessions/--w--: Permission denied".to_owned();
+            Ok(HashMap::from([(id(PI), Err(why))]))
+        };
         let prompt = brief
-            .prompt(&none_read, SystemTime::now, NOTES_BYTES)
+            .prompt(&unread, SystemTime::now, NOTES_BYTES)
             .expect("a reading");
         let notes = prompt.split_once("The notes:\n").expect("the notes").1;
         assert_eq!(
@@ -1327,12 +1336,17 @@ Sessions, in order: a
 Agent \"fold\" in session a
 Status: idle
 Works in /w/a
-Its transcript was not read: lune reads only Claude Code's, Antigravity's and pi's transcripts so far
+Its transcript was not read: Codex's rollouts are not read by luned yet
 
 Agent \"tree\" in session a
 Status: idle
 Works in /w/a
 Its transcript is unknown: Claude Code names none for it.
+
+Agent \"pi\" in session a
+Status: idle
+Works in /w/a
+Its transcript was not read: it was not found, and /p/sessions/--w--: Permission denied
 "
         );
     }
