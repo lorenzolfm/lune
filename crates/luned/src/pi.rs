@@ -360,8 +360,14 @@ impl AgentFiles {
                     processes.insert(id, found);
                     agents.push(built);
                 }
-                Found::Stale => {
-                    let why = format!("{}: no process of its pid wrote it", path.display());
+                Found::Stale(unread) => {
+                    let why = match unread {
+                        None => format!("{}: no process of its pid wrote it", path.display()),
+                        Some(error) => format!(
+                            "{}: no process of its pid wrote it, and it does not read: {error}",
+                            path.display()
+                        ),
+                    };
                     self.troubles.say(why);
                 }
                 Found::Gone => {
@@ -425,7 +431,7 @@ fn install(pi: &Path, lune: &Path) -> io::Result<()> {
 )]
 enum Found {
     Read(File, Proof),
-    Stale,
+    Stale(Option<io::Error>),
     Gone,
     Unread(io::Error),
 }
@@ -434,7 +440,13 @@ fn read(path: &Path, start: &process::Start, started: SystemTime) -> Found {
     let handle = match fs::File::open(path) {
         Ok(handle) => handle,
         Err(error) if error.kind() == ErrorKind::NotFound => return Found::Gone,
-        Err(error) => return Found::Unread(error),
+        Err(error) => {
+            return match fs::metadata(path).and_then(|metadata| metadata.modified()) {
+                Err(gone) if gone.kind() == ErrorKind::NotFound => Found::Gone,
+                Ok(modified) if !dated_since(modified, started) => Found::Stale(Some(error)),
+                Ok(_) | Err(_) => Found::Unread(error),
+            };
+        }
     };
     let modified = match handle.metadata().and_then(|metadata| metadata.modified()) {
         Ok(modified) => modified,
@@ -442,14 +454,14 @@ fn read(path: &Path, start: &process::Start, started: SystemTime) -> Found {
     };
     let file = match parsed(handle) {
         Ok(file) => file,
-        Err(_) if !dated_since(modified, started) => return Found::Stale,
+        Err(error) if !dated_since(modified, started) => return Found::Stale(Some(error)),
         Err(error) => return Found::Unread(error),
     };
     let proof = match &file.proc_start {
         Some(recorded) => (recorded == start).then_some(Proof::Started { written: modified }),
         None => dated_since(modified, started).then_some(Proof::Dated),
     };
-    proof.map_or(Found::Stale, |proof| Found::Read(file, proof))
+    proof.map_or(Found::Stale(None), |proof| Found::Read(file, proof))
 }
 
 fn parsed(handle: fs::File) -> io::Result<File> {

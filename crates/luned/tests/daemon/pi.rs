@@ -648,6 +648,15 @@ fn a_file_stands_only_for_the_process_that_wrote_it() {
     fs::write(file(reused_malformed.pid()), "{").unwrap();
     backdate(&file(reused_malformed.pid()));
 
+    let reused_unopenable = process(None);
+    fs::write(
+        file(reused_unopenable.pid()),
+        says("unopenable").to_string(),
+    )
+    .unwrap();
+    backdate(&file(reused_unopenable.pid()));
+    fs::set_permissions(file(reused_unopenable.pid()), Permissions::from_mode(0o000)).unwrap();
+
     let contained = process(None);
     let mut of_another = says("contained");
     of_another["procStart"] = json!("1");
