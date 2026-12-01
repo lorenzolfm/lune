@@ -42,7 +42,7 @@ pub struct Asking {
 
 pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
     let due = Due::new(events, move |found| Event::Pulled { menu, found });
-    let telling = events.clone();
+    let telling = events.to_loop();
     let asked = move |on: &Machine, pasted: &Pasted| {
         let told = |told: Progress| {
             let told = match on {
