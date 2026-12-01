@@ -105,9 +105,11 @@ const PULL_REQUEST_SWEEP: Duration = Duration::from_mins(2);
 
 const PENDING_CHECKS_SWEEP: Duration = Duration::from_secs(15);
 
+const STREAMED_SWEEP: Duration = Duration::from_mins(10);
+
 const PULL_REQUEST_RESTS: github::Rests =
-    github::Rests::try_new(PENDING_CHECKS_SWEEP, PULL_REQUEST_SWEEP)
-        .expect("pending rest cannot exceed settled rest");
+    github::Rests::try_new(PENDING_CHECKS_SWEEP, PULL_REQUEST_SWEEP, STREAMED_SWEEP)
+        .expect("pending rest cannot exceed settled rest, nor settled the streamed one");
 
 const KEEPS_SWEEP: Duration = Duration::from_hours(1);
 
@@ -280,7 +282,7 @@ pub async fn serve(
     let git_refresher = git::follow(core.clone(), wake_git, git_woken, GIT_STATUS_SWEEP)?;
     fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
-    github::follow(core.clone(), wake_github, github_woken, PULL_REQUEST_RESTS)?;
+    let listeners = github::follow(core.clone(), wake_github, github_woken, PULL_REQUEST_RESTS)?;
     let flows = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
     core.send(Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("core stopped before attaching flows"))?;
@@ -339,6 +341,7 @@ pub async fn serve(
         if ending.await.is_err() {
             log::say("luned no longer follows what keeps it, and so it ends");
         }
+        listeners.end();
         if let Err(error) = bound.unbind() {
             log::say(&format!("{}: {error}", bound.socket().display()));
         }

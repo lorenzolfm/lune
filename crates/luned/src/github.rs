@@ -24,6 +24,12 @@ use crate::panics::{self, Panicked};
 use crate::program;
 use crate::watch::Troubles;
 
+mod streams;
+
+pub use streams::Listeners;
+
+use streams::Streams;
+
 const LIMIT: Duration = Duration::from_secs(30);
 
 const ASKS_AT_ONCE: usize = 4;
@@ -177,6 +183,7 @@ pub struct Pulled {
     pub mergeable: lune_domain::flows::Mergeable,
     pub merge_state: lune_domain::flows::MergeStateStatus,
     pub closes: Closes,
+    pub statuses_pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +226,7 @@ fn host_of(url: &str) -> Option<&str> {
 
 fn parse(said: &[u8]) -> Result<Pulled, String> {
     let viewed: Viewed = serde_json::from_slice(said).map_err(|error| error.to_string())?;
+    let statuses_pending = checks::statuses_pending(viewed.status_check_rollup.as_ref());
     let state = match viewed.state {
         Stands::Open => State::Open {
             draft: viewed.is_draft,
@@ -263,6 +271,7 @@ fn parse(said: &[u8]) -> Result<Pulled, String> {
         mergeable,
         merge_state,
         closes,
+        statuses_pending,
     })
 }
 
@@ -898,18 +907,25 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Rests {
     pending: Duration,
     settled: Duration,
+    streamed: Duration,
+}
+
+const fn longer(one: Duration, other: Duration) -> bool {
+    one.as_secs() > other.as_secs()
+        || (one.as_secs() == other.as_secs() && one.subsec_nanos() > other.subsec_nanos())
 }
 
 impl Rests {
     #[must_use]
-    pub const fn try_new(pending: Duration, settled: Duration) -> Option<Self> {
-        if pending.as_secs() > settled.as_secs()
-            || (pending.as_secs() == settled.as_secs()
-                && pending.subsec_nanos() > settled.subsec_nanos())
-        {
+    pub const fn try_new(pending: Duration, settled: Duration, streamed: Duration) -> Option<Self> {
+        if longer(pending, settled) || longer(settled, streamed) {
             return None;
         }
-        Some(Self { pending, settled })
+        Some(Self {
+            pending,
+            settled,
+            streamed,
+        })
     }
 
     #[must_use]
@@ -921,14 +937,21 @@ impl Rests {
     pub const fn settled(self) -> Duration {
         self.settled
     }
+
+    #[must_use]
+    pub const fn streamed(self) -> Duration {
+        self.streamed
+    }
 }
 
 struct Said {
     at: Instant,
     found: Option<PullRequest>,
+    statuses_pending: bool,
 }
 
 struct Asked {
+    at: Instant,
     next: Instant,
     rest: Duration,
     said: Option<Said>,
@@ -944,6 +967,31 @@ impl Asked {
             ..found
         })
     }
+
+    fn page(&self) -> Option<&PullPage> {
+        let found = self.said.as_ref()?.found.as_ref()?;
+        Some(&found.page)
+    }
+
+    fn told_by_events(&self) -> bool {
+        let Some(said) = self.said.as_ref().filter(|_| self.failed == 0) else {
+            return false;
+        };
+        let known = |found: &PullRequest| found.mergeability() != Some(Mergeability::Unknown);
+        !said.statuses_pending && said.found.as_ref().is_some_and(known)
+    }
+
+    fn next(&self, listening: bool, rests: Rests) -> Instant {
+        if listening && self.told_by_events() {
+            return self.at + rests.streamed();
+        }
+        self.next
+    }
+}
+
+fn next_of(asked: &Asked, listening: bool, nudged: Option<Instant>, rests: Rests) -> Instant {
+    let polled = asked.next(listening, rests);
+    nudged.map_or(polled, |nudged| polled.min(nudged))
 }
 
 enum Ask {
@@ -965,13 +1013,6 @@ impl Ask {
             Ask::Asking(was) => was,
         }
     }
-
-    fn next(&self) -> Option<Instant> {
-        match self {
-            Ask::Resting(asked) => Some(asked.next),
-            Ask::Asking(_) => None,
-        }
-    }
 }
 
 enum Answered {
@@ -982,6 +1023,10 @@ enum Answered {
     Issue {
         branch: Branch,
         heard: IssueHeard,
+    },
+    Stream {
+        id: streams::Id,
+        heard: streams::Heard,
     },
 }
 
@@ -1009,21 +1054,30 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         Some(was) => (was.said, was.failed, Some(was.rest)),
         None => (None, 0, None),
     };
-    let fresh = |found: Option<PullRequest>, trouble| {
+    let fresh = |pulled: Option<Pulled>, trouble| {
+        let statuses_pending = pulled
+            .as_ref()
+            .is_some_and(|pulled| pulled.statuses_pending);
+        let found = pulled.map(|pulled| pulled.pull_request);
         let change = |was| checks_changed(was, found.as_ref(), failed, now);
         if let Some(change) = before.as_ref().and_then(change) {
             log::say(&change);
         }
         let new = before.as_ref().is_none_or(|was| was.found != found);
-        (Some(Said { at: now, found }), trouble, 0, new)
+        let said = Said {
+            at: now,
+            found,
+            statuses_pending,
+        };
+        (Some(said), trouble, 0, new)
     };
     let (said, trouble, failed, new) = match said {
-        Ok(Answer::Stayed(found)) => fresh(found.map(|found| found.pull_request), None),
+        Ok(Answer::Stayed(found)) => fresh(found, None),
         Ok(Answer::Moved) => (before, None, failed, false),
         Ok(Answer::Partly { own, why }) => {
-            let own = own.map(|found| found.pull_request);
             let was = before.as_ref().and_then(|was| was.found.clone());
-            if standing(was, own.clone()) == own {
+            let own_request = own.as_ref().map(|found| found.pull_request.clone());
+            if standing(was, own_request.clone()) == own_request {
                 fresh(own, Some(why))
             } else {
                 (before, Some(why), failed.saturating_add(1), false)
@@ -1050,6 +1104,7 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         None => trouble,
     };
     Asked {
+        at: now,
         next: now + rest,
         rest,
         said,
@@ -1097,14 +1152,17 @@ pub fn follow(
     wake: SyncSender<()>,
     woken: Receiver<()>,
     rests: Rests,
-) -> io::Result<()> {
+) -> io::Result<Listeners> {
+    let (answer, answers) = mpsc::channel();
+    let mut streams = Streams::new(answer.clone(), wake.clone());
+    let listeners = streams.listeners();
     thread::Builder::new()
         .name("gh".to_owned())
         .spawn(move || {
             let mut asked: HashMap<Branch, Ask> = HashMap::new();
             let mut issues: HashMap<Branch, IssueAsk> = HashMap::new();
+            let mut nudged: HashMap<Branch, Instant> = HashMap::new();
             let forks = Arc::new(Forks::default());
-            let (answer, answers) = mpsc::channel();
             let mut troubles = Troubles::default();
             let mut seen = None;
             let mut on = BTreeMap::new();
@@ -1125,33 +1183,49 @@ pub fn follow(
                             let ask = issues.entry(branch).or_default();
                             (ask.heard, ask.asking) = (heard, false);
                         }
+                        Answered::Stream { id, heard } => {
+                            let now = Instant::now();
+                            if let Some(page) = streams.heard(id, heard, now) {
+                                nudge(&mut nudged, &on, &asked, &page, now + streams::GATHER);
+                            }
+                        }
                     }
                 }
                 let now = Instant::now();
-                let due = |asked: &HashMap<Branch, Ask>, branch: &Branch| {
+                let due = |asked: &HashMap<Branch, Ask>, branch: &Branch, plan: &Plan<'_>| {
                     asked
                         .get(branch)
-                        .is_none_or(|ask| ask.next().is_some_and(|next| next <= now))
+                        .is_none_or(|ask| plan.next(branch, ask).is_some_and(|next| next <= now))
                 };
-                if seen.as_ref() != Some(&branches) || on.keys().any(|branch| due(&asked, branch)) {
+                let plan = Plan::of(&streams, &nudged, rests);
+                if seen.as_ref() != Some(&branches)
+                    || on.keys().any(|branch| due(&asked, branch, &plan))
+                {
                     on = located(&branches);
                     seen = Some(branches);
                 }
                 let asking = |ask: &Ask| matches!(ask, Ask::Asking(_));
                 asked.retain(|branch, ask| on.contains_key(branch) || asking(ask));
                 issues.retain(|branch, ask| on.contains_key(branch) || ask.asking);
+                nudged.retain(|branch, _| on.contains_key(branch));
                 forks.retain(|repository| on.keys().any(|(of, _)| of == repository));
+                streams.want(&streamed(&on, &asked), now);
                 if !tell(&core, &on, &asked, &issues) {
                     return;
                 }
-                let mut due: Vec<&Branch> =
-                    on.keys().filter(|branch| due(&asked, branch)).collect();
-                due.sort_by_key(|branch| asked.get(*branch).and_then(Ask::next));
+                let plan = Plan::of(&streams, &nudged, rests);
+                let mut due: Vec<&Branch> = on
+                    .keys()
+                    .filter(|branch| due(&asked, branch, &plan))
+                    .collect();
+                due.sort_by_key(|branch| asked.get(*branch).and_then(|ask| plan.next(branch, ask)));
                 let free = |asked: &HashMap<Branch, Ask>| {
                     ASKS_AT_ONCE.saturating_sub(asked.values().filter(|ask| asking(ask)).count())
                 };
-                for branch in due.into_iter().take(free(&asked)) {
-                    let dir = on[branch][0].as_str().to_owned();
+                let due: Vec<Branch> = due.into_iter().take(free(&asked)).cloned().collect();
+                for branch in due {
+                    nudged.remove(&branch);
+                    let dir = on[&branch][0].as_str().to_owned();
                     let (of, forks) = (branch.clone(), Arc::clone(&forks));
                     let (answer, wake) = (answer.clone(), wake.clone());
                     let asks = thread::Builder::new()
@@ -1166,7 +1240,7 @@ pub fn follow(
                                 let _ = wake.try_send(());
                             }
                         });
-                    let was = asked.remove(branch).and_then(Ask::into_asked);
+                    let was = asked.remove(&branch).and_then(Ask::into_asked);
                     let ask = match asks {
                         Ok(_) => Ask::Asking(was),
                         Err(error) => {
@@ -1174,23 +1248,32 @@ pub fn follow(
                             Ask::Resting(answered(was, Err(why), rests))
                         }
                     };
-                    asked.insert(branch.clone(), ask);
+                    asked.insert(branch, ask);
                 }
                 ask_issues(&mut issues, &on, (&answer, &wake), rests);
                 let pulls = asked
                     .values()
                     .filter_map(|ask| ask.asked()?.trouble.clone());
                 let of_issues = issues.values().filter_map(|ask| ask.heard.trouble());
-                for trouble in pulls.chain(of_issues.map(str::to_owned)) {
+                let of_streams = streams.troubles();
+                let said = of_issues.chain(of_streams).map(str::to_owned);
+                for trouble in pulls.chain(said).collect::<Vec<_>>() {
                     troubles.say(trouble);
                 }
                 troubles.done();
                 let now = Instant::now();
+                let plan = Plan::of(&streams, &nudged, rests);
                 let next = if free(&asked) > 0 {
-                    let next = asked.values().filter_map(Ask::next);
-                    next.map(|next| next.saturating_duration_since(now)).min()
+                    let next = asked
+                        .iter()
+                        .filter_map(|(branch, ask)| plan.next(branch, ask));
+                    next.chain(streams.next(now))
+                        .map(|next| next.saturating_duration_since(now))
+                        .min()
                 } else {
-                    None
+                    streams
+                        .next(now)
+                        .map(|next| next.saturating_duration_since(now))
                 };
                 match woken.recv_timeout(next.unwrap_or(rests.settled())) {
                     Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -1198,7 +1281,72 @@ pub fn follow(
                 }
             }
         })?;
-    Ok(())
+    Ok(listeners)
+}
+
+struct Plan<'a> {
+    streams: &'a Streams,
+    nudged: &'a HashMap<Branch, Instant>,
+    rests: Rests,
+}
+
+impl<'a> Plan<'a> {
+    fn of(streams: &'a Streams, nudged: &'a HashMap<Branch, Instant>, rests: Rests) -> Self {
+        Plan {
+            streams,
+            nudged,
+            rests,
+        }
+    }
+
+    fn next(&self, branch: &Branch, ask: &Ask) -> Option<Instant> {
+        let Ask::Resting(rested) = ask else {
+            return None;
+        };
+        let listening = rested
+            .page()
+            .is_some_and(|page| self.streams.listening(page));
+        let nudged = self.nudged.get(branch).copied();
+        Some(next_of(rested, listening, nudged, self.rests))
+    }
+}
+
+fn nudge(
+    nudged: &mut HashMap<Branch, Instant>,
+    on: &BTreeMap<Branch, Vec<Dir>>,
+    asked: &HashMap<Branch, Ask>,
+    page: &PullPage,
+    at: Instant,
+) {
+    let of_page = |branch: &&Branch| {
+        let asked = asked.get(*branch).and_then(Ask::asked);
+        asked
+            .and_then(Asked::page)
+            .is_some_and(|asked| asked.url() == page.url())
+    };
+    for branch in on.keys().filter(of_page) {
+        nudged.entry(branch.clone()).or_insert(at);
+    }
+}
+
+fn streamed(
+    on: &BTreeMap<Branch, Vec<Dir>>,
+    asked: &HashMap<Branch, Ask>,
+) -> Vec<(PullPage, bool)> {
+    let found = |branch| {
+        asked
+            .get(branch)
+            .and_then(Ask::asked)
+            .and_then(Asked::found)
+    };
+    on.keys()
+        .filter_map(found)
+        .filter(PullRequest::is_open)
+        .map(|found| {
+            let pending = found.is_pending();
+            (found.page, pending)
+        })
+        .collect()
 }
 
 fn ask_issues(
@@ -1299,18 +1447,26 @@ mod tests {
     use super::{
         Answer, Asked, CLOSES_MAX, Closes, IssueAsking, IssueHeard, IssueStep, Issued, Lineage,
         Others, Pulled, RepositoryName, Rests, Said, answered, checks_changed, closes_of,
-        closes_wanted, fork_of, issue_step, issue_viewed, parse, remember_issue, shown, standing,
-        stored_issue, unpoisoned,
+        closes_wanted, fork_of, issue_step, issue_viewed, next_of, parse, remember_issue, shown,
+        standing, stored_issue, unpoisoned,
     };
     use crate::git;
 
     #[test]
     fn rests_refuse_pending_longer_than_settled() {
         let secs = Duration::from_secs;
-        assert!(Rests::try_new(secs(15), secs(120)).is_some());
-        assert!(Rests::try_new(secs(15), secs(15)).is_some());
-        assert_eq!(Rests::try_new(secs(16), secs(15)), None);
-        assert_eq!(Rests::try_new(Duration::from_millis(1001), secs(1)), None);
+        assert!(Rests::try_new(secs(15), secs(120), secs(600)).is_some());
+        assert!(Rests::try_new(secs(15), secs(15), secs(15)).is_some());
+        assert_eq!(Rests::try_new(secs(16), secs(15), secs(600)), None);
+        assert_eq!(
+            Rests::try_new(Duration::from_millis(1001), secs(1), secs(600)),
+            None
+        );
+        assert_eq!(Rests::try_new(secs(15), secs(120), secs(119)), None);
+        assert_eq!(
+            Rests::try_new(secs(15), secs(1), Duration::from_millis(999)),
+            None
+        );
     }
 
     #[test]
@@ -1361,12 +1517,18 @@ mod tests {
             mergeable: lune_domain::flows::Mergeable::Unknown,
             merge_state: lune_domain::flows::MergeStateStatus::Unknown,
             closes: Closes::default(),
+            statuses_pending: false,
         }
     }
 
     #[test]
     fn what_gh_failed_to_say_again_stands_as_stale() {
-        let rests = Rests::try_new(Duration::from_secs(1), Duration::from_hours(1)).unwrap();
+        let rests = Rests::try_new(
+            Duration::from_secs(1),
+            Duration::from_hours(1),
+            Duration::from_hours(1),
+        )
+        .unwrap();
         let pending = Some(Checks {
             pending: 1,
             failed: 0,
@@ -1375,11 +1537,13 @@ mod tests {
         let parent_s = pull("upstream/repo", 5, open_state(pending, None));
         let at = Instant::now();
         let was = |found: &PullRequest| Asked {
+            at,
             next: at,
             rest: rests.pending(),
             said: Some(Said {
                 at,
                 found: Some(found.clone()),
+                statuses_pending: false,
             }),
             failed: 1,
             trouble: None,
@@ -1441,7 +1605,12 @@ mod tests {
 
     #[test]
     fn checks_that_stay_pending_are_asked_about_less_and_less_often() {
-        let rests = Rests::try_new(Duration::from_secs(15), Duration::from_mins(2)).unwrap();
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap();
         let checks = |pending, passed| {
             Some(Checks {
                 pending,
@@ -1475,6 +1644,59 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_events_tell_of_is_polled_seldom_while_its_stream_listens() {
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap();
+        let checks = Some(Checks {
+            pending: 1,
+            failed: 0,
+            passed: 0,
+        });
+        let stayed = |mergeability, statuses_pending| {
+            let pull_request = pull("owner/repo", 7, open_state(checks, mergeability));
+            let pulled = Pulled {
+                statuses_pending,
+                ..pulled(pull_request)
+            };
+            Ok(Answer::Stayed(Some(pulled)))
+        };
+        let known = Some(Mergeability::Mergeable);
+        let asked = answered(None, stayed(known, false), rests);
+        assert_eq!(asked.rest, rests.pending());
+        let after = |asked: &Asked, listening, nudged| {
+            next_of(asked, listening, nudged, rests).duration_since(asked.at)
+        };
+        assert_eq!(after(&asked, false, None), rests.pending());
+        assert_eq!(after(&asked, true, None), rests.streamed());
+        let nudged = asked.at + Duration::from_secs(1);
+        assert_eq!(after(&asked, true, Some(nudged)), Duration::from_secs(1));
+        assert_eq!(after(&asked, false, Some(nudged)), Duration::from_secs(1));
+
+        let statuses = answered(None, stayed(known, true), rests);
+        assert_eq!(
+            after(&statuses, true, None),
+            rests.pending(),
+            "no event tells of a commit status"
+        );
+        let unknown = answered(None, stayed(Some(Mergeability::Unknown), false), rests);
+        assert_eq!(
+            after(&unknown, true, None),
+            rests.pending(),
+            "no event tells when GitHub knows whether it merges"
+        );
+        let failed = answered(Some(asked), Err("gh failed".to_owned()), rests);
+        assert_eq!(
+            after(&failed, true, None),
+            failed.rest,
+            "what gh failed to say is asked again as before"
+        );
+    }
+
+    #[test]
     fn a_change_in_the_checks_says_how_long_gh_took_to_see_it() {
         let checks = |pending, failed, passed| {
             Some(Checks {
@@ -1488,6 +1710,7 @@ mod tests {
         let said = |found: Option<PullRequest>| Said {
             at: at.checked_sub(Duration::from_secs(62)).unwrap(),
             found,
+            statuses_pending: false,
         };
         let changed = |was: &PullRequest, now: &PullRequest, failed| {
             checks_changed(&said(Some(was.clone())), Some(now), failed, at)
@@ -1765,7 +1988,12 @@ mod tests {
 
     #[test]
     fn unknown_mergeability_is_asked_about_again_soon_and_backs_off() {
-        let rests = Rests::try_new(Duration::from_secs(15), Duration::from_mins(2)).unwrap();
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap();
         let passing = Some(Checks {
             pending: 0,
             failed: 0,
@@ -1858,7 +2086,12 @@ mod tests {
 
     #[test]
     fn issues_a_pull_request_closes_that_went_unread_are_a_trouble() {
-        let rests = Rests::try_new(Duration::from_secs(15), Duration::from_mins(2)).unwrap();
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap();
         let unread = Pulled {
             closes: Closes::read(&["https://github.com/owner/repo/pull/5", "not a page"]),
             ..pulled(pull("owner/repo", 328, State::Merged))
@@ -1931,7 +2164,12 @@ mod tests {
     }
 
     fn issue_rests() -> Rests {
-        Rests::try_new(Duration::from_secs(15), Duration::from_mins(2)).unwrap()
+        Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap()
     }
 
     fn issued_at(number: u32, state: IssueState, at: Instant) -> Issued {

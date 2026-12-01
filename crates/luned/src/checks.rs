@@ -121,6 +121,21 @@ fn checks_of(rollup: Option<serde_json::Value>) -> Option<Vec<Check>> {
     Some(rolled.into_iter().filter_map(Rolled::check).collect())
 }
 
+pub(crate) fn statuses_pending(rollup: Option<&serde_json::Value>) -> bool {
+    let rolled = match rollup {
+        None | Some(serde_json::Value::Null) => return false,
+        Some(rollup) => Vec::<Rolled>::deserialize(rollup),
+    };
+    let Ok(rolled) = rolled else {
+        return true;
+    };
+    let pending = |check: &Check| check.stands == Stands::Pending;
+    rolled.into_iter().any(|rolled| {
+        matches!(rolled, Rolled::StatusContext { .. })
+            && rolled.check().is_some_and(|it| pending(&it))
+    })
+}
+
 fn counted(checks: &[Check]) -> Checks {
     let count = |stands| checks.iter().filter(|check| check.stands == stands).count();
     let count = |stands| u32::try_from(count(stands)).unwrap_or(u32::MAX);
@@ -486,6 +501,30 @@ mod tests {
         assert_eq!(rolled_up(Some(rollup(&[]))), Some(Checks::default()));
         let unread = serde_json::json!([{"__typename": "CheckRun", "name": 1}]);
         assert_eq!(rolled_up(Some(unread)), None);
+    }
+
+    #[test]
+    fn only_a_pending_commit_status_is_what_no_event_tells_of() {
+        let ran = |status, conclusion| rollup(&[run("test", status, conclusion, 1)]);
+        let stated = |state| rollup(&[status("ci", state), run("test", "COMPLETED", "SUCCESS", 1)]);
+        assert!(!statuses_pending(Some(&ran("IN_PROGRESS", ""))));
+        assert!(!statuses_pending(Some(&ran("COMPLETED", "FAILURE"))));
+        for state in ["PENDING", "EXPECTED"] {
+            assert!(statuses_pending(Some(&stated(state))), "{state} is pending");
+        }
+        for state in ["SUCCESS", "FAILURE", "ERROR"] {
+            assert!(
+                !statuses_pending(Some(&stated(state))),
+                "{state} is no longer pending"
+            );
+        }
+        assert!(!statuses_pending(None));
+        assert!(!statuses_pending(Some(&serde_json::Value::Null)));
+        let unread = serde_json::json!([{"__typename": "CheckRun", "name": 1}]);
+        assert!(
+            statuses_pending(Some(&unread)),
+            "what does not read is polled"
+        );
     }
 
     #[test]
