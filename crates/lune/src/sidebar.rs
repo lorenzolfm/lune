@@ -6519,7 +6519,8 @@ impl SidebarState {
             .makes()
             .expect("a worktree is made of what a pull makes");
         let remade = self.making.contains_key(&number);
-        if !remade && self.making.len() >= MAKINGS_MAX {
+        let room = remade || self.making.len() < MAKINGS_MAX;
+        if !room {
             self.notify(
                 Level::Warn,
                 format!("menu: {MAKINGS_MAX} worktrees are being made; paste {of} again once one is"),
@@ -6572,6 +6573,9 @@ impl SidebarState {
     }
 
     fn making_did(&mut self, menu: MenuId, taken: Taken, did: Did) -> Asked {
+        if let Did::Stays(stays, _) = &did {
+            assert_eq!(stays.number(), menu, "a making's menu stays its own");
+        }
         if !self.making.contains_key(&menu) {
             return self.menu_did_after(taken, did);
         }
@@ -6626,7 +6630,7 @@ impl SidebarState {
                         .making
                         .get_mut(&menu)
                         .expect("the making was looked up");
-                    making.doing(opening);
+                    making.begin(opening);
                 }
                 self.menu_did_after(taken, Did::Stays(Menu::Waiting(waiting), wants))
             }
@@ -6672,10 +6676,6 @@ impl SidebarState {
         if self.making_here == Some(menu) {
             self.making_here = None;
         }
-        assert!(
-            !self.making.contains_key(&menu),
-            "a forgotten making is gone"
-        );
     }
 
     fn unmade(&mut self, menu: MenuId, why: String) {
@@ -6704,10 +6704,6 @@ impl SidebarState {
         {
             let _ = self.making.remove(&was);
         }
-        assert_eq!(
-            self.making_here, shown,
-            "the making shown is the one lune shows"
-        );
         true
     }
 

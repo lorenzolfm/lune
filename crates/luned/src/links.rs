@@ -32,7 +32,7 @@ use crate::{Destination, Directory, github, log, remote, zoxide};
 mod doing;
 pub(crate) mod sync;
 
-pub use doing::{DOINGS_MAX, Doing, Doings};
+pub use doing::{DOINGS_MAX, Doing, Doings, STEP_BYTES_MAX};
 
 const GITHUB: &str = "github.com";
 
@@ -56,7 +56,7 @@ const ORIGIN: &str = "origin";
 
 const MAKING_WORKTREE: &str = "making the worktree";
 
-const TELLS_MAX: u32 = 64;
+pub(crate) const TELLS_MAX: u32 = 64;
 
 pub const WHY: &str = "luned: ";
 
@@ -915,10 +915,17 @@ impl Pasted {
             .await
             .map_err(|unasked| Unready::of_asked(on, &unasked))?;
         let until = tokio::time::Instant::now() + PATIENCE + patience.waits();
+        let mut tells: u32 = 0;
         for _ in 0..=TELLS_MAX {
             match timeout_at(until, answer.message()).await {
                 Ok(Ok(Some(response))) => match heard(response) {
-                    Ok(Heard::Doing(now)) => told(now),
+                    Ok(Heard::Doing(now)) => {
+                        if tells == TELLS_MAX {
+                            break;
+                        }
+                        tells += 1;
+                        told(now);
+                    }
                     Ok(Heard::Answered(answer)) => return self.answered(answer).or_else(in_doubt),
                     Err(why) => return in_doubt(why),
                 },
@@ -931,6 +938,7 @@ impl Pasted {
                 }
             }
         }
+        assert_eq!(tells, TELLS_MAX, "only telling too much ends the reading");
         in_doubt(format!(
             "luned told what it does more than {TELLS_MAX} times without answering"
         ))
@@ -1068,6 +1076,12 @@ fn heard_steps(steps: Vec<String>, how: &str) -> Result<Vec<Said>, String> {
     if count > DOINGS_MAX {
         return Err(format!(
             "luned told of {count} things {how}, more than {DOINGS_MAX}"
+        ));
+    }
+    if let Some(long) = steps.iter().find(|it| it.len() > STEP_BYTES_MAX) {
+        let bytes = long.len();
+        return Err(format!(
+            "luned told of a thing {how} in {bytes} bytes, more than {STEP_BYTES_MAX}"
         ));
     }
     let said = |text: String| {
@@ -2216,14 +2230,13 @@ mod tests {
 
     use super::*;
 
-    static QUIET: Doings = Doings::quiet();
-
     fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
         base_by(dir, remote, branch, Instant::now() + BASING_MOST)
     }
 
     fn base_by(dir: &str, remote: &str, branch: &str, until: Instant) -> Result<(), String> {
-        asked(dir, remote, branch, until, &Refusal::default(), &QUIET)?.map_or(Ok(()), branched)
+        let quiet = Doings::quiet();
+        asked(dir, remote, branch, until, &Refusal::default(), &quiet)?.map_or(Ok(()), branched)
     }
 
     fn link() -> Link {
@@ -2298,6 +2311,11 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert!(heard(telling(&many)).is_err());
         assert!(heard(telling_stopped(&[], &many)).is_err());
+        let long = "x".repeat(STEP_BYTES_MAX + 1);
+        assert!(heard(telling(&[long.as_str()])).is_err());
+        assert!(heard(telling_stopped(&[], &[long.as_str()])).is_err());
+        let longest = "x".repeat(STEP_BYTES_MAX);
+        assert!(heard(telling(&[longest.as_str()])).is_ok());
     }
 
     fn worked(dir: &str, pull: Option<&str>, here: bool) -> Worked {
@@ -2957,6 +2975,7 @@ mod tests {
 
     #[test]
     fn a_branch_two_pastes_ask_for_before_either_makes_it_is_made_once() {
+        let quiet = Doings::quiet();
         let scratch = tempfile::tempdir().unwrap();
         let (up, clone) = moved_clone(scratch.path());
         let until = || Instant::now() + BASING_MOST;
@@ -2968,7 +2987,7 @@ mod tests {
             "issue-1",
             until(),
             &Refusal::default(),
-            &QUIET,
+            &quiet,
         )
         .unwrap()
         .unwrap();
@@ -2978,7 +2997,7 @@ mod tests {
             "issue-1",
             until(),
             &Refusal::default(),
-            &QUIET,
+            &quiet,
         )
         .unwrap()
         .unwrap();
@@ -2995,7 +3014,7 @@ mod tests {
                 "issue-1",
                 until(),
                 &Refusal::default(),
-                &QUIET
+                &quiet
             )
             .unwrap()
             .is_none()
@@ -3004,6 +3023,7 @@ mod tests {
 
     #[test]
     fn a_paste_asked_before_the_remote_renamed_its_default_does_not_point_its_head_back() {
+        let quiet = Doings::quiet();
         let scratch = tempfile::tempdir().unwrap();
         let (up, clone) = moved_clone(scratch.path());
         let until = || Instant::now() + BASING_MOST;
@@ -3013,7 +3033,7 @@ mod tests {
             "issue-1",
             until(),
             &Refusal::default(),
-            &QUIET,
+            &quiet,
         )
         .unwrap()
         .unwrap();
@@ -3024,7 +3044,7 @@ mod tests {
             "issue-2",
             until(),
             &Refusal::default(),
-            &QUIET,
+            &quiet,
         )
         .unwrap()
         .unwrap();
@@ -3037,6 +3057,7 @@ mod tests {
 
     #[test]
     fn a_branch_whose_tracking_ref_moved_after_the_ask_is_made_where_it_agrees_with_it() {
+        let quiet = Doings::quiet();
         let scratch = tempfile::tempdir().unwrap();
         let (up, clone) = moved_clone(scratch.path());
         let until = Instant::now() + BASING_MOST;
@@ -3046,7 +3067,7 @@ mod tests {
             "issue-1",
             until,
             &Refusal::default(),
-            &QUIET,
+            &quiet,
         )
         .unwrap()
         .unwrap();
@@ -3062,6 +3083,7 @@ mod tests {
 
     #[test]
     fn a_paste_refused_while_it_waits_behind_another_stops_waiting() {
+        let quiet = Doings::quiet();
         let scratch = tempfile::tempdir().unwrap();
         let (_, clone) = moved_clone(scratch.path());
         let held = BASING.taken(Instant::now() + BASING_MOST).unwrap();
@@ -3069,7 +3091,7 @@ mod tests {
         let until = Instant::now() + BASING_MOST;
         let refused = thread::scope(|scope| {
             let waiting =
-                scope.spawn(|| asked(&clone, ORIGIN, "issue-1", until, &refusal, &QUIET).err());
+                scope.spawn(|| asked(&clone, ORIGIN, "issue-1", until, &refusal, &quiet).err());
             BASING.refuse(&refusal);
             joined(waiting)
         });

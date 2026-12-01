@@ -1075,7 +1075,7 @@ impl Daemon for Host {
             let answer = late(move || pasted.answer(&holders, &Doings::quiet()).map_err(unready));
             return Ok(Response::new(self.counted(answer)));
         }
-        let answer = late_telling(DOINGS_HELD, move |tell| {
+        let answer = late_telling(move |tell| {
             let doings = Doings::telling(move |doing| {
                 tell(PasteResponse {
                     doing: Some(doing),
@@ -1932,26 +1932,36 @@ where
 
 fn late<T, J>(job: J) -> ReceiverStream<Result<T, Status>>
 where
-    T: Send + 'static,
+    T: Clone + Send + Sync + 'static,
     J: FnOnce() -> Result<T, Status> + Send + 'static,
 {
-    late_telling(1, |_untold| job())
+    late_telling(|_untold| job())
 }
 
-const DOINGS_HELD: usize = 16;
-
-fn late_telling<T, J>(held: usize, job: J) -> ReceiverStream<Result<T, Status>>
+fn late_telling<T, J>(job: J) -> ReceiverStream<Result<T, Status>>
 where
-    T: Send + 'static,
+    T: Clone + Send + Sync + 'static,
     J: FnOnce(Box<dyn Fn(T) + Send + Sync>) -> Result<T, Status> + Send + 'static,
 {
-    let (answer, answered) = tokio::sync::mpsc::channel(held);
-    let telling = answer.clone();
-    let tell = Box::new(move |told: T| {
-        let _full_or_gone = telling.try_send(Ok(told));
+    let (answer, answered) = tokio::sync::mpsc::channel(1);
+    let (telling, mut told) = tokio::sync::watch::channel(None);
+    let tell = Box::new(move |latest: T| {
+        let _older = telling.send_replace(Some(latest));
     });
     task::spawn(async move {
-        let done = match task::spawn_blocking(move || job(tell)).await {
+        let job = task::spawn_blocking(move || job(tell));
+        for _ in 0..links::TELLS_MAX {
+            if told.changed().await.is_err() {
+                break;
+            }
+            let latest = told.borrow_and_update().clone();
+            let latest = latest.expect("a change tells what is done now");
+            if answer.send(Ok(latest)).await.is_err() {
+                break;
+            }
+        }
+        drop(told);
+        let done = match job.await {
             Ok(done) => done,
             Err(error) => Err(unfinished(&error)),
         };

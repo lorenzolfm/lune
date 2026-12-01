@@ -4,13 +4,19 @@ use crate::api::paste_response;
 
 pub const DOINGS_MAX: usize = 8;
 
+pub const STEP_BYTES_MAX: usize = 1024;
+
+const UNTOLD: &str = "doing a step whose name is too long to tell";
+
+const _: () = assert!(UNTOLD.len() <= STEP_BYTES_MAX);
+
 pub struct Doings {
-    now: Mutex<Now>,
+    steps: Mutex<Steps>,
     tell: Option<Box<dyn Fn(paste_response::Doing) + Send + Sync>>,
 }
 
 #[derive(Default)]
-struct Now {
+struct Steps {
     doing: Vec<String>,
     stopped: Vec<String>,
 }
@@ -26,7 +32,7 @@ impl Doings {
     #[must_use]
     pub const fn quiet() -> Doings {
         Doings {
-            now: Mutex::new(Now {
+            steps: Mutex::new(Steps {
                 doing: Vec::new(),
                 stopped: Vec::new(),
             }),
@@ -37,7 +43,7 @@ impl Doings {
     #[must_use]
     pub fn telling(tell: impl Fn(paste_response::Doing) + Send + Sync + 'static) -> Doings {
         Doings {
-            now: Mutex::new(Now::default()),
+            steps: Mutex::new(Steps::default()),
             tell: Some(Box::new(tell)),
         }
     }
@@ -45,15 +51,20 @@ impl Doings {
     pub fn doing(&self, what: impl Into<String>) -> Doing<'_> {
         let what = what.into();
         assert!(!what.trim().is_empty(), "what luned does is said in words");
-        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        let what = if what.len() <= STEP_BYTES_MAX {
+            what
+        } else {
+            UNTOLD.to_owned()
+        };
+        let mut steps = self.steps.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(
-            now.doing.len() < DOINGS_MAX,
+            steps.doing.len() < DOINGS_MAX,
             "a paste does a bounded number of things at once: {:?}",
-            now.doing
+            steps.doing
         );
-        now.stopped.retain(|it| *it != what);
-        now.doing.push(what.clone());
-        self.tell(&now);
+        steps.stopped.retain(|it| *it != what);
+        steps.doing.push(what.clone());
+        self.tell(&steps);
         Doing {
             doings: self,
             what,
@@ -61,19 +72,24 @@ impl Doings {
         }
     }
 
-    fn tell(&self, now: &Now) {
-        assert!(now.doing.len() <= DOINGS_MAX);
-        assert!(now.stopped.len() <= DOINGS_MAX);
+    fn tell(&self, steps: &Steps) {
+        assert!(steps.doing.len() <= DOINGS_MAX);
+        assert!(steps.stopped.len() <= DOINGS_MAX);
+        let long = |it: &String| it.len() > STEP_BYTES_MAX;
         assert!(
-            now.stopped.iter().all(|it| !now.doing.contains(it)),
+            !steps.doing.iter().chain(&steps.stopped).any(long),
+            "a step is told in at most {STEP_BYTES_MAX} bytes"
+        );
+        assert!(
+            steps.stopped.iter().all(|it| !steps.doing.contains(it)),
             "a step that goes on again is not told as stopped: {:?} {:?}",
-            now.doing,
-            now.stopped
+            steps.doing,
+            steps.stopped
         );
         if let Some(tell) = &self.tell {
             tell(paste_response::Doing {
-                now: now.doing.clone(),
-                stopped: now.stopped.clone(),
+                now: steps.doing.clone(),
+                stopped: steps.stopped.clone(),
             });
         }
     }
@@ -99,24 +115,28 @@ impl Drop for Doing<'_> {
             what,
             finished,
         } = self;
-        let mut now = doings.now.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = now.doing.iter().position(|it| it == what);
+        let mut steps = doings.steps.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = steps.doing.iter().position(|it| it == what);
         let at = at.expect("a Doing is in the list until it drops");
-        let _ = now.doing.remove(at);
+        let _ = steps.doing.remove(at);
         if std::thread::panicking() {
             return;
         }
-        let going_again = now.doing.contains(what);
-        let told_stopped = now.stopped.contains(what);
-        if !*finished && !going_again && !told_stopped {
+        assert!(
+            !steps.stopped.contains(what),
+            "a step going on is not told as stopped: {what}"
+        );
+        let going_again = steps.doing.contains(what);
+        let stopped_now = !(*finished || going_again);
+        if stopped_now {
             assert!(
-                now.stopped.len() < DOINGS_MAX,
+                steps.stopped.len() < DOINGS_MAX,
                 "a paste stops a bounded number of things: {:?}",
-                now.stopped
+                steps.stopped
             );
-            now.stopped.push(what.clone());
+            steps.stopped.push(what.clone());
         }
-        doings.tell(&now);
+        doings.tell(&steps);
     }
 }
 
@@ -166,6 +186,17 @@ mod tests {
                 (nothing(), nothing()),
             ]
         );
+    }
+
+    #[test]
+    fn a_step_too_long_to_tell_is_told_without_its_name() {
+        let (told, doings) = told_by();
+        let long = "x".repeat(STEP_BYTES_MAX + 1);
+        doings.doing(long.as_str()).finished();
+        doings.doing("x".repeat(STEP_BYTES_MAX)).finished();
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told[0], (texts(&[UNTOLD]), Vec::new()));
+        assert_eq!(told[2].0[0].len(), STEP_BYTES_MAX);
     }
 
     #[test]

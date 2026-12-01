@@ -233,7 +233,7 @@ pub enum Event {
         menu: MenuId,
         found: Result<Found, String>,
     },
-    Doing {
+    Progress {
         menu: MenuId,
         told: pull::Progress,
     },
@@ -1972,7 +1972,7 @@ impl App {
                 self.follow(asked, now);
                 true
             }
-            Event::Doing { menu, told } => {
+            Event::Progress { menu, told } => {
                 let told = self.sidebar.told_doing(menu, told);
                 told && self.pane.right().and_then(Right::making) == Some(menu)
             }
@@ -3059,7 +3059,7 @@ impl App {
 
     fn finish_dropped(&mut self, old: Pane) {
         let shown = self.pane.right().and_then(Right::making);
-        let _ = self.sidebar.shown_making(shown);
+        let _redrawn_with_the_pane = self.sidebar.shown_making(shown);
         assert_eq!(
             self.sidebar.making_here(),
             shown,
@@ -6881,7 +6881,7 @@ mod tests {
         let fetching = lune_protocol::said::Said::new("fetching origin/main".to_owned()).unwrap();
         let now = next();
         app.handle_at(
-            Event::Doing {
+            Event::Progress {
                 menu,
                 told: pull::Progress::doing(fetching),
             },

@@ -49,7 +49,7 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
                 Machine::Local => told,
                 Machine::Remote(destination) => told.on(destination),
             };
-            let _app_gone = telling.send(Event::Doing { menu, told });
+            let _app_gone = telling.send(Event::Progress { menu, told });
         };
         asked(on, pasted, told)
     };

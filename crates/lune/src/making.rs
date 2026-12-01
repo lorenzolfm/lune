@@ -1,5 +1,5 @@
 use lune_protocol::said::Said;
-use luned::links::Progress;
+use luned::links::{DOINGS_MAX, Progress};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -21,8 +21,10 @@ const ASKING: &str = "asking luned";
 
 const STEPS_MAX: usize = 32;
 
+const _: () = assert!(STEPS_MAX > 2 * DOINGS_MAX);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Now {
+enum Stage {
     Doing,
     Done,
     Stopped,
@@ -31,7 +33,7 @@ enum Now {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Step {
     said: Said,
-    now: Now,
+    stage: Stage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +56,7 @@ impl Making {
         assert!(!of.trim().is_empty(), "a making names what it makes");
         let asking = Step {
             said: Said::new(ASKING.to_owned()).expect("asking luned is said in words"),
-            now: Now::Doing,
+            stage: Stage::Doing,
         };
         Making {
             on,
@@ -84,6 +86,11 @@ impl Making {
 
     pub fn told(&mut self, told: Progress) -> bool {
         let (mut doing, mut stopped) = told.parts();
+        assert!(
+            doing.len() <= DOINGS_MAX,
+            "luned does a bounded number at once"
+        );
+        assert!(stopped.len() <= DOINGS_MAX, "luned stops a bounded number");
         if self.failed().is_some() {
             return false;
         }
@@ -91,25 +98,29 @@ impl Making {
         for step in &mut self.steps {
             let told_stopped = stopped.iter().position(|it| *it == step.said);
             let told_stopped = told_stopped.map(|at| stopped.remove(at)).is_some();
-            step.now = if let Some(at) = doing.iter().position(|it| *it == step.said) {
+            step.stage = if let Some(at) = doing.iter().position(|it| *it == step.said) {
                 let _ = doing.remove(at);
-                Now::Doing
-            } else if told_stopped || step.now == Now::Stopped {
-                Now::Stopped
+                Stage::Doing
+            } else if told_stopped || step.stage == Stage::Stopped {
+                Stage::Stopped
             } else {
-                Now::Done
+                Stage::Done
             };
         }
         let doing = doing.into_iter().map(|said| Step {
             said,
-            now: Now::Doing,
+            stage: Stage::Doing,
         });
         let stopped = stopped.into_iter().map(|said| Step {
             said,
-            now: Now::Stopped,
+            stage: Stage::Stopped,
         });
-        let room = STEPS_MAX.saturating_sub(self.steps.len());
-        self.steps.extend(stopped.chain(doing).take(room));
+        for step in stopped.chain(doing) {
+            if self.steps.len() == STEPS_MAX {
+                self.forget_oldest_ended();
+            }
+            self.steps.push(step);
+        }
         assert!(
             self.steps.len() <= STEPS_MAX,
             "a making lists a bounded number of steps"
@@ -121,9 +132,21 @@ impl Making {
         self.steps != was
     }
 
-    pub fn doing(&mut self, said: &str) {
+    fn forget_oldest_ended(&mut self) {
+        let doing = self.steps.iter().filter(|it| it.stage == Stage::Doing);
+        assert!(
+            doing.count() <= DOINGS_MAX,
+            "a making does no more at once than luned tells"
+        );
+        let ended = |stage: Stage| self.steps.iter().position(|it| it.stage == stage);
+        let oldest = ended(Stage::Done).or_else(|| ended(Stage::Stopped));
+        let oldest = oldest.expect("a full making holds a step that ended");
+        let _forgotten = self.steps.remove(oldest);
+    }
+
+    pub fn begin(&mut self, said: &str) {
         let said = Said::new(said.to_owned()).expect("what lune does is said in words");
-        let _ = self.told(Progress::doing(said));
+        let _changed = self.told(Progress::doing(said));
     }
 
     pub fn fail(&mut self, why: String) {
@@ -177,14 +200,14 @@ impl Making {
         }
         let going = self.failed().is_none();
         for step in &self.steps {
-            let (glyph, style, said) = match (step.now, going) {
-                (Now::Doing, true) => (
+            let (glyph, style, said) = match (step.stage, going) {
+                (Stage::Doing, true) => (
                     frame.glyph(),
                     Style::new().fg(ACCENT),
                     Style::new().fg(moonlight::TEXT),
                 ),
-                (Now::Doing, false) | (Now::Stopped, _) => (STOPPED, dim, dim),
-                (Now::Done, _) => (DONE, Style::new().fg(moonlight::GREEN), dim),
+                (Stage::Doing, false) | (Stage::Stopped, _) => (STOPPED, dim, dim),
+                (Stage::Done, _) => (DONE, Style::new().fg(moonlight::GREEN), dim),
             };
             lines.push(Line::from(vec![
                 Span::styled(glyph, style),
@@ -198,8 +221,6 @@ impl Making {
 
 #[cfg(test)]
 mod tests {
-    use luned::links::DOINGS_MAX;
-
     use super::*;
 
     fn texts(said: &[&str]) -> Vec<String> {
@@ -238,7 +259,7 @@ mod tests {
             &["asking GitHub what #921 is", "fetching origin/main"]
         ));
         assert!(told(&mut making, &["fetching origin/main"]));
-        making.doing("opening the worktree");
+        making.begin("opening the worktree");
         assert_eq!(
             shown(&making)[..7],
             [
@@ -311,7 +332,7 @@ mod tests {
         ));
         assert!(told(&mut making, &["far: looking for a clone of o/n"]));
         assert!(told(&mut making, &[]));
-        making.doing("opening the worktree");
+        making.begin("opening the worktree");
         making.fail("luned: the worktree did not open".to_owned());
         assert_eq!(
             shown(&making)[5..9],
@@ -335,5 +356,16 @@ mod tests {
             let _ = told(&mut making, &many);
         }
         assert_eq!(making.steps.len(), STEPS_MAX);
+        let last = STEPS_MAX - 1;
+        let going: Vec<&str> = making.steps[STEPS_MAX - DOINGS_MAX..]
+            .iter()
+            .map(|step| step.said.as_str())
+            .collect();
+        let told_last: Vec<String> = (0..DOINGS_MAX)
+            .map(|at| format!("step {last}.{at}"))
+            .collect();
+        assert_eq!(going, told_last, "what luned does now is listed");
+        let doing = making.steps.iter().filter(|it| it.stage == Stage::Doing);
+        assert_eq!(doing.count(), DOINGS_MAX);
     }
 }
