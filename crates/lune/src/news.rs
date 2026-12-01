@@ -145,13 +145,20 @@ impl News {
         Dwell { rows: true, lost }
     }
 
-    pub fn relists(&self, at: Instant) -> bool {
+    pub fn list(&mut self, live_moved: bool, live: Option<&Lists>, at: Instant) -> bool {
+        if !live_moved && !self.relists(at) {
+            return false;
+        }
+        self.listed(live, at)
+    }
+
+    fn relists(&self, at: Instant) -> bool {
         let due = [self.projects_missing.due(), self.views_missing.due()];
         self.listed_revisions != Some(self.revisions())
             || due.into_iter().flatten().any(|due| due <= at)
     }
 
-    pub fn listed(&mut self, live: Option<&Lists>, at: Instant) -> bool {
+    fn listed(&mut self, live: Option<&Lists>, at: Instant) -> bool {
         let mut lost = false;
         let kept: BTreeSet<Session> = self.stayed.kept().collect();
         let gone = self.projects_missing.gone(&kept, live, at);
@@ -393,6 +400,26 @@ mod tests {
         assert!(!news.is_unread(view(2)));
         assert!(news.is_unread(view(1)));
         assert!(!news.relists(start + GONE * 3));
+    }
+
+    #[test]
+    fn the_news_lists_live_lists_that_moved_though_its_marks_stay() {
+        let mut news = News::default();
+        let start = steady(at(200));
+        news.mark_unread(view(1), at(201));
+        let live = listing(session(10), &[1]);
+        assert!(!news.list(false, Some(&live), start));
+        let closed = listing(session(10), &[]);
+        let _ = news.list(false, Some(&closed), start);
+        let _ = news.list(false, Some(&closed), start + GONE);
+        assert!(
+            news.is_unread(view(1)),
+            "lists that stayed are not listed again"
+        );
+
+        let _ = news.list(true, Some(&closed), start + GONE);
+        let _ = news.list(false, Some(&closed), start + GONE * 2);
+        assert!(!news.is_unread(view(1)), "lists that moved are listed");
     }
 
     #[test]

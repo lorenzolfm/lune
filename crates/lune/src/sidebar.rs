@@ -2450,9 +2450,41 @@ mod sealed {
 
 pub use sealed::Sidebar;
 
+#[derive(PartialEq)]
 enum Live {
-    Unlisted,
-    Listed(Option<Lists>),
+    Unreached,
+    Reached(Lists),
+}
+
+impl Live {
+    fn lists(&self) -> Option<&Lists> {
+        match self {
+            Live::Reached(lists) => Some(lists),
+            Live::Unreached => None,
+        }
+    }
+}
+
+fn live(host: Option<&Host>, away: bool, shelves: &[Shelf]) -> Live {
+    let Some(host) = host.filter(|_| !away) else {
+        return Live::Unreached;
+    };
+    let mut live = Lists::default();
+    for (machine, seen) in machines(host, shelves).each() {
+        let Ok(seen) = seen else {
+            live.unreached(&machine);
+            continue;
+        };
+        let whole = shelves
+            .iter()
+            .any(|it| it.machine == machine && it.kept().is_some());
+        let listed = seen
+            .projects
+            .iter()
+            .map(|known| (known.listed().kept, known.view_ids()));
+        live.lists(&machine, listed, whole);
+    }
+    Live::Reached(live)
 }
 
 pub struct SidebarState {
@@ -2463,7 +2495,7 @@ pub struct SidebarState {
     seat_name: Option<String>,
     folds: Folds,
     news: News,
-    live_lists: Live,
+    live_lists: Option<Live>,
     agent: Kept,
     shelves: Vec<Shelf>,
     unheard: Vec<Unheard>,
@@ -3356,7 +3388,7 @@ impl SidebarState {
             seat_name: None,
             folds,
             news,
-            live_lists: Live::Unlisted,
+            live_lists: None,
             agent,
             shelves: Vec::new(),
             unheard: Vec::new(),
@@ -3462,7 +3494,7 @@ impl SidebarState {
     }
 
     fn shelve(&mut self, host: &Host) {
-        self.live_lists = Live::Unlisted;
+        self.live_lists = None;
         self.shelves = shelves(host);
         let shelves = &mut self.shelves;
         self.unheard.retain(|unheard| {
@@ -3579,20 +3611,15 @@ impl SidebarState {
             changed = true;
         }
         changed |= lost;
-        let unlisted = matches!(self.live_lists, Live::Unlisted);
-        if unlisted {
-            self.live_lists = Live::Listed(self.live());
-        }
-        let Live::Listed(live) = &self.live_lists else {
-            unreachable!("the live lists are listed above");
-        };
+        let unlisted = self.live_lists.is_none();
+        let listed = self
+            .live_lists
+            .get_or_insert_with(|| live(self.host.as_ref(), self.away.is_some(), &self.shelves));
         debug_assert!(
-            *live == self.live(),
+            *listed == live(self.host.as_ref(), self.away.is_some(), &self.shelves),
             "the live lists are listed again whenever the host, its shelves or luned's reach change"
         );
-        if unlisted || self.news.relists(now.steady) {
-            changed |= self.news.listed(live.as_ref(), now.steady);
-        }
+        changed |= self.news.list(unlisted, listed.lists(), now.steady);
         changed
     }
 
@@ -3628,37 +3655,13 @@ impl SidebarState {
         changed
     }
 
-    fn live(&self) -> Option<Lists> {
-        let host = self.host.as_ref()?;
-        if self.away.is_some() {
-            return None;
-        }
-        let mut live = Lists::default();
-        for (machine, seen) in machines(host, &self.shelves).each() {
-            let Ok(seen) = seen else {
-                live.unreached(&machine);
-                continue;
-            };
-            let whole = self
-                .shelves
-                .iter()
-                .any(|it| it.machine == machine && it.kept().is_some());
-            let listed = seen
-                .projects
-                .iter()
-                .map(|known| (known.listed().kept, known.view_ids()));
-            live.lists(&machine, listed, whole);
-        }
-        Some(live)
-    }
-
     fn lost(&mut self, why: String) -> bool {
         if self.away.as_ref() == Some(&why) {
             return false;
         }
         log::say(&format!("luned: {why}"));
         self.away = Some(why);
-        self.live_lists = Live::Unlisted;
+        self.live_lists = None;
         true
     }
 
