@@ -18,7 +18,8 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
     FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, PR_INDEX_SECS_MAX,
-    PR_UNKNOWN_SNAPSHOTS_MIN, SessionId, StepFailure, StepLimits, TakeOverOpens, TerminalExit,
+    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, SessionId, StepFailure, StepLimits,
+    TakeOverOpens, TerminalExit,
 };
 use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
 use lune_protocol::github::PullPage;
@@ -73,6 +74,7 @@ const _: () = assert!(FLOW_SWEEP.as_secs() > 0);
 const _: () = assert!(LAND_POLL_INTERVAL.as_secs() >= FLOW_SWEEP.as_secs());
 const _: () =
     assert!(LAND_POLL_INTERVAL.as_secs() * PR_UNKNOWN_SNAPSHOTS_MIN as u64 <= PR_INDEX_SECS_MAX);
+const _: () = assert!(LAND_POLL_INTERVAL.as_secs() * 3 <= PR_UNKNOWN_GAP_SECS_MAX);
 const _: () = assert!(ASK_PATIENCE.as_secs() > 0);
 const _: () = assert!(UNCLAIMED_EXITS_MAX > 0);
 const _: () = assert!(TAKEOVER_WAIT_POLLS_MAX > 0);

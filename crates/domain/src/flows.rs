@@ -44,6 +44,8 @@ pub const PR_INDEX_SECS_MAX: u64 = 600;
 
 pub const PR_UNKNOWN_SNAPSHOTS_MIN: u32 = 6;
 
+pub const PR_UNKNOWN_GAP_SECS_MAX: u64 = PR_INDEX_SECS_MAX / PR_UNKNOWN_SNAPSHOTS_MIN as u64;
+
 pub const CHECKS_WAIT_SECS_MAX: u64 = STEP_TIMEOUT_SECS_MAX;
 
 pub const NAME_BYTES_MAX: usize = 64;
@@ -86,6 +88,8 @@ const _: () = assert!(MERGE_RACE_REPOLL_MAX > 0);
 const _: () = assert!(CI_SETTLE_SECS_MAX < PR_INDEX_SECS_MAX);
 const _: () = assert!(PR_INDEX_SECS_MAX < CHECKS_WAIT_SECS_MAX);
 const _: () = assert!(PR_UNKNOWN_SNAPSHOTS_MIN > 1);
+const _: () = assert!(PR_UNKNOWN_GAP_SECS_MAX > 0);
+const _: () = assert!(PR_UNKNOWN_GAP_SECS_MAX < PR_INDEX_SECS_MAX);
 const _: () = assert!(NAME_BYTES_MAX > 0);
 const _: () = assert!(PROMPT_BYTES_MAX > 0);
 const _: () = assert!(REASON_BYTES_MAX > 0);
@@ -1268,12 +1272,14 @@ enum TurnAccess {
 #[serde(try_from = "UnknownStreakOnDisk")]
 pub struct UnknownStreak {
     since_secs: u64,
+    heard_secs: u64,
     snapshots: u32,
 }
 
 #[derive(Deserialize)]
 struct UnknownStreakOnDisk {
     since_secs: u64,
+    heard_secs: u64,
     snapshots: u32,
 }
 
@@ -1290,8 +1296,20 @@ impl TryFrom<UnknownStreakOnDisk> for UnknownStreak {
                 said.snapshots
             ));
         }
+        if said.heard_secs < said.since_secs {
+            return Err(format!(
+                "an unknown merge state streak was last heard at {}s, before it began at {}s",
+                said.heard_secs, said.since_secs
+            ));
+        }
+        if said.snapshots == 1 && said.heard_secs != said.since_secs {
+            return Err(
+                "an unknown merge state streak of one snapshot was heard after it began".to_owned(),
+            );
+        }
         Ok(UnknownStreak {
             since_secs: said.since_secs,
+            heard_secs: said.heard_secs,
             snapshots: said.snapshots,
         })
     }
@@ -1300,20 +1318,27 @@ impl TryFrom<UnknownStreakOnDisk> for UnknownStreak {
 impl UnknownStreak {
     fn heard(stored: Option<UnknownStreak>, now_secs: u64) -> (UnknownStreak, Option<u64>) {
         let streak = match stored {
-            Some(streak) if streak.since_secs <= now_secs => {
+            Some(streak)
+                if streak.heard_secs <= now_secs
+                    && now_secs - streak.heard_secs <= PR_UNKNOWN_GAP_SECS_MAX =>
+            {
                 assert!(streak.snapshots > 0);
                 assert!(streak.snapshots <= PR_UNKNOWN_SNAPSHOTS_MIN);
+                assert!(streak.since_secs <= streak.heard_secs);
                 UnknownStreak {
                     since_secs: streak.since_secs,
+                    heard_secs: now_secs,
                     snapshots: (streak.snapshots + 1).min(PR_UNKNOWN_SNAPSHOTS_MIN),
                 }
             }
             Some(_) | None => UnknownStreak {
                 since_secs: now_secs,
+                heard_secs: now_secs,
                 snapshots: 1,
             },
         };
-        assert!(streak.since_secs <= now_secs);
+        assert!(streak.since_secs <= streak.heard_secs);
+        assert_eq!(streak.heard_secs, now_secs);
         let unknown_secs = now_secs - streak.since_secs;
         let timed_out =
             streak.snapshots == PR_UNKNOWN_SNAPSHOTS_MIN && unknown_secs >= PR_INDEX_SECS_MAX;
@@ -6268,7 +6293,7 @@ mod tests {
                 } }
             });
         });
-        let streak_of = |snapshots: u32| {
+        let streak_of = |since_secs: u64, heard_secs: u64, snapshots: u32| {
             move |run: &mut serde_json::Value| {
                 run["stages"] = serde_json::json!([{ "label": "land", "kind": "Land" }]);
                 run["phase"] = serde_json::json!({
@@ -6276,20 +6301,26 @@ mod tests {
                         "expected_head": "1".repeat(40),
                         "pushed_at_secs": 1,
                         "settle_skipped": false,
-                        "unknown_streak": { "since_secs": 1, "snapshots": snapshots }
+                        "unknown_streak": {
+                            "since_secs": since_secs,
+                            "heard_secs": heard_secs,
+                            "snapshots": snapshots
+                        }
                     } }
                 });
             }
         };
-        for snapshots in [1, PR_UNKNOWN_SNAPSHOTS_MIN] {
+        for (since_secs, heard_secs, snapshots) in [(1, 1, 1), (1, 500, PR_UNKNOWN_SNAPSHOTS_MIN)] {
             let mut raw = saved.clone();
-            streak_of(snapshots)(&mut raw["flows"][0]);
+            streak_of(since_secs, heard_secs, snapshots)(&mut raw["flows"][0]);
             let loaded = serde_json::from_value::<FlowRegistry>(raw).map_err(|why| why.to_string());
             assert!(loaded.is_ok(), "a streak of {snapshots} loads: {loaded:?}");
         }
         for snapshots in [0, PR_UNKNOWN_SNAPSHOTS_MIN + 1] {
-            rejects(&streak_of(snapshots));
+            rejects(&streak_of(1, 500, snapshots));
         }
+        rejects(&streak_of(500, 1, PR_UNKNOWN_SNAPSHOTS_MIN));
+        rejects(&streak_of(1, 2, 1));
         rejects(&|run| {
             run["stages"][0] = serde_json::json!({
                 "label": "implement",
@@ -7582,23 +7613,71 @@ mod tests {
         run.summary().pause_reason
     }
 
+    const POLL_SECS: u64 = 10;
+
+    fn hear_unknown_steadily(
+        run: &mut FlowRun,
+        unknown: &PrSnapshot,
+        from_secs: u64,
+        until_secs: u64,
+    ) {
+        assert!(from_secs < until_secs);
+        let mut now_secs = from_secs;
+        while now_secs < until_secs {
+            assert_eq!(
+                hear_unknown(run, unknown, now_secs),
+                None,
+                "unknown for under the limit at {now_secs}"
+            );
+            now_secs += POLL_SECS;
+        }
+    }
+
     #[test]
-    fn unknown_merge_state_seen_once_after_a_gap_does_not_pause() {
+    fn unknown_merge_state_starts_over_after_a_gap_nobody_watched() {
         let (mut run, unknown) = waiting_on_unknown_merge_state();
         let before_gap = 2000;
+        let full_streak_secs = u64::from(PR_UNKNOWN_SNAPSHOTS_MIN) * POLL_SECS;
+        hear_unknown_steadily(
+            &mut run,
+            &unknown,
+            before_gap,
+            before_gap + full_streak_secs,
+        );
         let after_gap = before_gap + 3600;
-        assert_eq!(hear_unknown(&mut run, &unknown, before_gap), None);
-        for offset_secs in 0..u64::from(PR_UNKNOWN_SNAPSHOTS_MIN) - 2 {
-            assert_eq!(
-                hear_unknown(&mut run, &unknown, after_gap + offset_secs),
-                None,
-                "too few snapshots since the gap at {offset_secs}s"
-            );
-        }
+        hear_unknown_steadily(&mut run, &unknown, after_gap, after_gap + PR_INDEX_SECS_MAX);
         assert_eq!(
-            hear_unknown(&mut run, &unknown, after_gap + 60),
+            hear_unknown(&mut run, &unknown, after_gap + PR_INDEX_SECS_MAX - 1),
+            None
+        );
+        assert_eq!(
+            hear_unknown(&mut run, &unknown, after_gap + PR_INDEX_SECS_MAX),
             Some(PauseReason::PullRequestStateUnknown)
         );
+    }
+
+    #[test]
+    fn unknown_merge_state_keeps_its_streak_across_the_longest_gap_it_allows() {
+        let (waiting, unknown) = waiting_on_unknown_merge_state();
+        let since = 2000;
+        let gaps = PR_INDEX_SECS_MAX / PR_UNKNOWN_GAP_SECS_MAX;
+        assert!(gaps >= u64::from(PR_UNKNOWN_SNAPSHOTS_MIN));
+
+        let mut kept = waiting.clone();
+        for gap in 0..gaps {
+            let now_secs = since + gap * PR_UNKNOWN_GAP_SECS_MAX;
+            assert_eq!(hear_unknown(&mut kept, &unknown, now_secs), None);
+        }
+        assert_eq!(
+            hear_unknown(&mut kept, &unknown, since + gaps * PR_UNKNOWN_GAP_SECS_MAX),
+            Some(PauseReason::PullRequestStateUnknown)
+        );
+
+        let mut restarted = waiting;
+        for gap in 0..=gaps {
+            let now_secs = since + gap * (PR_UNKNOWN_GAP_SECS_MAX + 1);
+            assert_eq!(hear_unknown(&mut restarted, &unknown, now_secs), None);
+        }
     }
 
     #[test]
@@ -7607,9 +7686,7 @@ mod tests {
         let ahead = 5000;
         let behind = 2000;
         assert_eq!(hear_unknown(&mut run, &unknown, ahead), None);
-        for offset_secs in 0..u64::from(PR_UNKNOWN_SNAPSHOTS_MIN) - 2 {
-            assert_eq!(hear_unknown(&mut run, &unknown, behind + offset_secs), None);
-        }
+        hear_unknown_steadily(&mut run, &unknown, behind, behind + PR_INDEX_SECS_MAX);
         assert_eq!(
             hear_unknown(&mut run, &unknown, behind + PR_INDEX_SECS_MAX - 1),
             None
@@ -7653,8 +7730,10 @@ mod tests {
         let known_state = open('c', Mergeable::Mergeable, MergeStateStatus::Clean, 1);
         let mut unknown = run.clone();
         let mut heard = vec![(unknown_state.clone(), early), (known_state, early + 1)];
-        for offset_secs in 0..u64::from(PR_UNKNOWN_SNAPSHOTS_MIN) - 2 {
-            heard.push((unknown_state.clone(), late + offset_secs));
+        let mut polled_secs = late;
+        while polled_secs < late + PR_INDEX_SECS_MAX {
+            heard.push((unknown_state.clone(), polled_secs));
+            polled_secs += POLL_SECS;
         }
         heard.push((unknown_state.clone(), late + PR_INDEX_SECS_MAX - 1));
         for (snapshot, now_secs) in heard {
