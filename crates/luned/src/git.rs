@@ -62,6 +62,10 @@ const RECURSIVE_ADD_RETRIES: usize = 4;
 
 const REFRESHES_MAX: usize = 16;
 
+const STATUS_WORKERS: usize = 3;
+
+const WANTED_REFS_MAX: usize = 4 + DEFAULT_REMOTES.len() * 3 + 2 + 1;
+
 pub(crate) const REFRESH_WAIT_MAX: Duration = Duration::from_secs(5);
 
 const _: () = assert!(program::SAID_MAX <= u32::MAX as u64);
@@ -78,6 +82,8 @@ const _: () = assert!(WATCHES_MAX <= u32::MAX as usize);
 const _: () = assert!(PATH_ANCESTORS_MAX > 0);
 const _: () = assert!(RECURSIVE_ADD_RETRIES > 0);
 const _: () = assert!(REFRESHES_MAX > 0);
+const _: () = assert!(STATUS_WORKERS >= 2 && STATUS_WORKERS <= 4);
+const _: () = assert!(STATUS_WORKERS <= FOLLOW_DIRS_MAX);
 const _: () = assert!(!REFRESH_WAIT_MAX.is_zero());
 const _: () = assert!(REFRESH_WAIT_MAX.as_nanos() <= LIMIT.as_nanos());
 
@@ -269,7 +275,18 @@ fn config_count(inherited: Option<&OsStr>) -> Option<usize> {
     }
 }
 
-fn status(dir: &Dir, placed: &Placed, common: Option<&AbsPath>) -> Stood {
+struct Read {
+    said: Stood,
+    refs: WantedRefs,
+}
+
+fn status(dir: &Dir, kind: PlacedKind, common: Option<&AbsPath>) -> Read {
+    let mut refs = WantedRefs::All;
+    let said = stood(dir, kind, common, &mut refs);
+    Read { said, refs }
+}
+
+fn stood(dir: &Dir, kind: PlacedKind, common: Option<&AbsPath>, refs: &mut WantedRefs) -> Stood {
     let dir = dir.as_str();
     let mut git = Git::at(dir, "status");
     git.args(git::STATUS);
@@ -288,34 +305,42 @@ fn status(dir: &Dir, placed: &Placed, common: Option<&AbsPath>) -> Stood {
     let Some(repository) = repository else {
         return Ok((GitStatus::Outside, None));
     };
-    match (said, placed) {
-        (Ok(stdout), _) => GitStatus::parse(&String::from_utf8_lossy(&stdout), repository)
-            .map(|mut status| {
-                let GitStatus::Checkout { head, .. } = &mut status else {
-                    return (status, None);
-                };
-                let uncounted = match head {
-                    Head::Branch { name, changed, .. } | Head::Rebasing { name, changed } => {
-                        counted(dir, name.as_str(), changed)
-                    }
-                    Head::Detached => match rebasing(dir) {
-                        Ok(None) => None,
-                        Ok(Some(name)) => {
-                            let mut changed = None;
-                            let uncounted = counted(dir, name.as_str(), &mut changed);
-                            *head = Head::Rebasing { name, changed };
-                            uncounted
+    match (said, kind) {
+        (Ok(stdout), _) => {
+            let stdout = String::from_utf8_lossy(&stdout);
+            GitStatus::parse(&stdout, repository)
+                .map(|mut status| {
+                    let GitStatus::Checkout { head, .. } = &mut status else {
+                        return (status, None);
+                    };
+                    let uncounted = match head {
+                        Head::Branch { name, changed, .. } | Head::Rebasing { name, changed } => {
+                            let upstream = upstream_named(&stdout);
+                            counted(dir, name.as_str(), upstream, changed, refs)
                         }
-                        Err(why) => Some(format!(
-                            "git in {dir} did not say which branch is being rebased: {why}"
-                        )),
-                    },
-                };
-                (status, uncounted)
-            })
-            .map_err(|why| format!("git status in {dir} said {why}")),
-        (Err(_), Placed::Outside(_)) => Ok((GitStatus::NoCheckout { repository }, None)),
-        (Err(why), Placed::In(_) | Placed::Unsaid) => {
+                        Head::Detached => match rebasing(dir) {
+                            Ok(None) => {
+                                *refs = WantedRefs::Only(BTreeSet::from([STASH_REF.to_owned()]));
+                                None
+                            }
+                            Ok(Some(name)) => {
+                                let mut changed = None;
+                                let uncounted =
+                                    counted(dir, name.as_str(), None, &mut changed, refs);
+                                *head = Head::Rebasing { name, changed };
+                                uncounted
+                            }
+                            Err(why) => Some(format!(
+                                "git in {dir} did not say which branch is being rebased: {why}"
+                            )),
+                        },
+                    };
+                    (status, uncounted)
+                })
+                .map_err(|why| format!("git status in {dir} said {why}"))
+        }
+        (Err(_), PlacedKind::Outside) => Ok((GitStatus::NoCheckout { repository }, None)),
+        (Err(why), PlacedKind::In | PlacedKind::Unsaid) => {
             Err(format!("git status in {dir} said {why}"))
         }
     }
@@ -363,18 +388,42 @@ pub(crate) fn rebasing(dir: &str) -> Result<Option<Said>, String> {
     Ok(None)
 }
 
-fn counted(dir: &str, branch: &str, count: &mut Option<Changed>) -> Option<String> {
-    let (changed, why) = match head_changed(dir, branch) {
-        Ok(changed) => (changed, None),
-        Err(why) => (
-            None,
+const STASH_REF: &str = "refs/stash";
+
+fn upstream_named(status: &str) -> Option<&str> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("# branch.upstream "))
+        .filter(|upstream| !upstream.is_empty())
+}
+
+fn counted(
+    dir: &str,
+    branch: &str,
+    upstream: Option<&str>,
+    count: &mut Option<Changed>,
+    refs: &mut WantedRefs,
+) -> Option<String> {
+    match head_changed(dir, branch) {
+        Ok(Counted { lines, bases }) => {
+            *count = lines;
+            let mut wanted = BTreeSet::from([format!("refs/heads/{branch}"), STASH_REF.to_owned()]);
+            if let Some(upstream) = upstream {
+                wanted.insert(format!("refs/remotes/{upstream}"));
+                wanted.insert(format!("refs/heads/{upstream}"));
+            }
+            wanted.extend(bases);
+            assert!(wanted.len() <= WANTED_REFS_MAX);
+            *refs = WantedRefs::Only(wanted);
+            None
+        }
+        Err(why) => {
+            *count = None;
             Some(format!(
                 "git in {dir} did not count {branch}'s lines: {why}"
-            )),
-        ),
-    };
-    *count = changed;
-    why
+            ))
+        }
+    }
 }
 
 fn holder_of(dir: &str) -> Result<Option<Said>, String> {
@@ -572,7 +621,13 @@ pub fn pointed(
     Ok(pointed.map(str::to_owned))
 }
 
-pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Option<Changed>, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Counted {
+    pub(crate) lines: Option<Changed>,
+    bases: Vec<String>,
+}
+
+pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Counted, String> {
     let git = |command: &'static str, args: &[&'static str], names: &[&str]| {
         let mut git = Git::at(dir, command);
         git.args(args.iter().copied()).fetching_nothing_lazily();
@@ -590,17 +645,19 @@ pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Option<Changed>, S
         .map_err(|why| format!("git for-each-ref said {why}"))?;
     let listed = String::from_utf8_lossy(&listed);
     let listed = refs(&listed);
+    let consulted = consulted(&bases, &listed);
+    let none = |bases| Ok(Counted { lines: None, bases });
     if !listed.contains_key(tip.as_str()) {
-        return Ok(None);
+        return none(consulted);
     }
     let Some((base, target)) = first_default(&bases, &listed) else {
-        return Ok(None);
+        return none(consulted);
     };
     if DefaultBranch::of(target).is_some_and(|default| default.branch() == branch) {
-        return Ok(None);
+        return none(consulted);
     }
     let fork = match git("merge-base", &[], &["HEAD", base])? {
-        Ran::Ended { status, .. } if status.code() == Some(1) => return Ok(None),
+        Ran::Ended { status, .. } if status.code() == Some(1) => return none(consulted),
         ran => ran
             .answer()
             .map_err(|why| format!("git merge-base said {why}"))?,
@@ -626,7 +683,10 @@ pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Option<Changed>, S
         added = added.checked_add(more).ok_or(room)?;
         deleted = deleted.checked_add(fewer).ok_or(room)?;
     }
-    Ok(Changed::new(added, deleted))
+    Ok(Counted {
+        lines: Changed::new(added, deleted),
+        bases: consulted,
+    })
 }
 
 pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
@@ -874,6 +934,21 @@ fn refs(listed: &str) -> HashMap<&str, (&str, &str)> {
             ))
         })
         .collect()
+}
+
+fn consulted(named: &[String], listed: &HashMap<&str, (&str, &str)>) -> Vec<String> {
+    let mut consulted = Vec::with_capacity(named.len() + 1);
+    for name in named {
+        consulted.push(name.clone());
+        if let Some(&(_, symref)) = listed.get(name.as_str()) {
+            if !symref.is_empty() {
+                consulted.push(symref.to_owned());
+            }
+            break;
+        }
+    }
+    assert!(consulted.len() <= named.len() + 1);
+    consulted
 }
 
 fn first_default<'a>(
@@ -1525,10 +1600,8 @@ impl WatchAliases {
 fn git_folders(place: &Place) -> BTreeMap<AbsPath, RecursiveMode> {
     use RecursiveMode::{NonRecursive, Recursive};
     let folders = [&place.own, &place.common].map(|folder| (folder.clone(), NonRecursive));
-    let refs = place.common.join("refs");
-    let refs_real = AbsPath::canonical(refs.as_path()).unwrap_or(refs);
     let refs = [
-        (refs_real, Recursive),
+        (refs_folder(place), Recursive),
         (place.common.join("reftable"), NonRecursive),
         (place.own.join("reftable"), NonRecursive),
     ];
@@ -1539,6 +1612,94 @@ fn git_folders(place: &Place) -> BTreeMap<AbsPath, RecursiveMode> {
         .collect();
     assert!(paths.len() <= GIT_FOLDERS_MAX);
     paths
+}
+
+fn refs_folder(place: &Place) -> AbsPath {
+    let refs = place.common.join("refs");
+    AbsPath::canonical(refs.as_path()).unwrap_or(refs)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WantedRefs {
+    All,
+    Only(BTreeSet<String>),
+}
+
+impl WantedRefs {
+    fn has(&self, under_refs: &Path) -> bool {
+        let WantedRefs::Only(wanted) = self else {
+            return true;
+        };
+        assert!(wanted.len() <= WANTED_REFS_MAX);
+        let Some(under_refs) = under_refs.to_str().filter(|under| !under.is_empty()) else {
+            return true;
+        };
+        if under_refs.ends_with(LOCK) {
+            return false;
+        }
+        let name = format!("refs/{under_refs}");
+        wanted.iter().any(|wanted| {
+            wanted
+                .strip_prefix(name.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
+}
+
+const OTHER_WORKTREES_UNREAD: [&str; 12] = [
+    "HEAD",
+    "index",
+    "COMMIT_EDITMSG",
+    "MERGE_MSG",
+    "MERGE_MODE",
+    "SQUASH_MSG",
+    "AUTO_MERGE",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "logs",
+    "objects",
+];
+
+const LOCK: &str = ".lock";
+
+fn unread_in_common(name: &OsStr, linked: bool) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let unread_by_linked = OTHER_WORKTREES_UNREAD.contains(&name) || name.ends_with("_HEAD");
+    name.ends_with(LOCK) || (linked && unread_by_linked)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RefFilter {
+    refs: AbsPath,
+    common: AbsPath,
+    linked: bool,
+    wanted: WantedRefs,
+}
+
+impl RefFilter {
+    fn of(place: &Place, wanted: WantedRefs) -> RefFilter {
+        RefFilter {
+            refs: refs_folder(place),
+            common: place.common.clone(),
+            linked: place.own != place.common,
+            wanted,
+        }
+    }
+
+    fn hears(&self, path: &Path) -> bool {
+        if let Ok(under_refs) = path.strip_prefix(self.refs.as_path()) {
+            return self.wanted.has(under_refs);
+        }
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) if parent == self.common.as_path() => {
+                !unread_in_common(name, self.linked)
+            }
+            _ => true,
+        }
+    }
 }
 
 fn watched_with(
@@ -1818,6 +1979,7 @@ impl PathIndex {
 struct TreeTarget {
     heard: bool,
     dirs: Dirs,
+    refs: Option<RefFilter>,
 }
 
 struct OutsideTarget {
@@ -2183,11 +2345,18 @@ fn handle_event(event: notify::Result<Event>, routing: &Mutex<Routing>, wake: &S
                         let target = trees
                             .get_mut(&id)
                             .expect("indexed tree id must have a target");
-                        target.heard = true;
                         let exact = direct.contains(path.as_path(), key)
                             || recursive.contains(path.as_path(), key);
                         let record_dir =
                             folder_event || renamed_dir || ((rename || removal) && exact);
+                        let unread = target
+                            .refs
+                            .as_ref()
+                            .is_some_and(|refs| !refs.hears(path.as_path()));
+                        if unread && !record_dir {
+                            continue;
+                        }
+                        target.heard = true;
                         if record_dir {
                             target.dirs.record(&path);
                         }
@@ -2496,6 +2665,15 @@ impl Watches {
         target.dirs.take()
     }
 
+    fn filter_refs(&self, watch: &TreeWatch, refs: RefFilter) {
+        let mut routing = locked(&self.routing);
+        let target = routing
+            .trees
+            .get_mut(&watch.id())
+            .expect("tree watch id must have a target");
+        target.refs = Some(refs);
+    }
+
     fn went(&self, watch: &OutsideWatch) -> bool {
         let routing = locked(&self.routing);
         routing
@@ -2518,6 +2696,7 @@ impl Watches {
                 TreeTarget {
                     heard: false,
                     dirs: Dirs::None,
+                    refs: None,
                 },
             );
             assert!(replaced.is_none());
@@ -3732,6 +3911,21 @@ impl Placed {
             Placed::Outside(_) | Placed::Unsaid => None,
         }
     }
+
+    fn kind(&self) -> PlacedKind {
+        match self {
+            Placed::In(_) => PlacedKind::In,
+            Placed::Outside(_) => PlacedKind::Outside,
+            Placed::Unsaid => PlacedKind::Unsaid,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacedKind {
+    In,
+    Outside,
+    Unsaid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3751,36 +3945,73 @@ impl Why {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next {
-    Heard,
     Swept,
+    Heard,
     Moved(Option<Why>),
+    Forced,
 }
 
-impl Next {
-    fn why(self) -> Option<Why> {
-        match self {
-            Next::Heard => Some(Why::Heard),
-            Next::Swept => Some(Why::Swept),
-            Next::Moved(why) => why,
-        }
-    }
-}
-
-struct Asked {
+struct Last {
     ended: Instant,
     took: Duration,
-    next: Next,
-    placed: Placed,
     trouble: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FlightId(u64);
+
+struct Asked {
+    placed: Placed,
+    next: Next,
+    fresh_since: Option<Instant>,
+    last: Option<Last>,
+    flight: Option<FlightId>,
+}
+
 impl Asked {
-    fn due(&self, sweep: Duration) -> Instant {
+    fn new() -> Asked {
+        Asked {
+            placed: Placed::Unsaid,
+            next: Next::Forced,
+            fresh_since: Some(Instant::now()),
+            last: None,
+            flight: None,
+        }
+    }
+
+    fn rerun(&mut self, next: Next, since: Instant) {
+        assert_ne!(next, Next::Swept);
+        if self.next == Next::Swept || next == Next::Forced {
+            self.next = next;
+        }
+        self.fresh_since = Some(self.fresh_since.map_or(since, |was| was.max(since)));
+    }
+
+    fn fly(&mut self, flight: FlightId) {
+        assert!(self.flight.is_none());
+        self.flight = Some(flight);
+        self.next = Next::Swept;
+        self.fresh_since = None;
+    }
+
+    fn due(&self, sweep: Duration) -> Option<Instant> {
+        let last = self.last.as_ref()?;
         let wait = match self.next {
-            Next::Heard | Next::Moved(_) => self.took,
-            Next::Swept => self.took.max(sweep),
+            Next::Forced => return None,
+            Next::Heard | Next::Moved(_) => last.took,
+            Next::Swept => last.took.max(sweep),
         };
-        self.ended + wait
+        Some(last.ended + wait)
+    }
+
+    fn why(&self) -> Option<Why> {
+        self.last.as_ref()?;
+        match self.next {
+            Next::Swept => Some(Why::Swept),
+            Next::Heard => Some(Why::Heard),
+            Next::Moved(why) => why,
+            Next::Forced => None,
+        }
     }
 }
 
@@ -3852,27 +4083,28 @@ fn assert_watches_consistent(
     assert_eq!(watches.outside_count(), live_outside);
 }
 
-fn ask(
+fn locate(
     dir: &Dir,
-    before: Option<Placed>,
+    before: Placed,
     asked: &BTreeMap<Dir, Asked>,
     trees: &mut HashMap<AbsPath, Tree>,
     watches: &mut Watches,
     troubles: &mut Troubles,
-) -> (Placed, Stood, bool) {
+) -> (Placed, bool, Option<AbsPath>) {
+    assert!(!asked.contains_key(dir));
     let (placed, anew, common) = match place(dir.as_str()) {
         PlaceOutcome::In(place) => {
             match before {
-                Some(Placed::Outside(outside)) => {
+                Placed::Outside(outside) => {
                     if let Some(id) = outside.watching.into_id() {
                         let RemovedOutside { synced, .. } = watches.remove_outside(id);
                         note_watch_trouble(watches, troubles, synced);
                     }
                 }
-                Some(Placed::In(old_top)) if old_top != place.top => {
+                Placed::In(old_top) if old_top != place.top => {
                     prune_tree_if_unused(&old_top, asked, trees, watches, troubles);
                 }
-                Some(Placed::In(_) | Placed::Unsaid) | None => {}
+                Placed::In(_) | Placed::Unsaid => {}
             }
             let (top, common) = (place.top.clone(), place.common.clone());
             let (tree, anew) = Tree::watch(trees.remove(&top), place, watches, troubles);
@@ -3881,27 +4113,26 @@ fn ask(
         }
         PlaceOutcome::Outside => {
             let before = match before {
-                Some(Placed::Outside(outside)) => Some(outside),
-                Some(Placed::In(old_top)) => {
+                Placed::Outside(outside) => Some(outside),
+                Placed::In(old_top) => {
                     prune_tree_if_unused(&old_top, asked, trees, watches, troubles);
                     None
                 }
-                Some(Placed::Unsaid) | None => None,
+                Placed::Unsaid => None,
             };
             let (outside, anew) = Outside::watch(dir, before, watches, troubles);
             (Placed::Outside(outside), anew, None)
         }
-        PlaceOutcome::Unanswered => (before.unwrap_or(Placed::Unsaid), false, None),
+        PlaceOutcome::Unanswered => (before, false, None),
     };
     assert!(trees.len() <= WATCHES_MAX);
-    let said = status(dir, &placed, common.as_ref());
     let moved = anew
         && match place(dir.as_str()) {
             PlaceOutcome::In(now) => placed.top() != Some(&now.top),
             PlaceOutcome::Outside => placed.top().is_some(),
             PlaceOutcome::Unanswered => false,
         };
-    (placed, said, moved)
+    (placed, moved, common)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3976,10 +4207,11 @@ impl Refresher {
     }
 }
 
-fn drain_refreshes(refreshes: &Receiver<Refresh>, pending: &mut Vec<Refresh>) {
+fn drain_refreshes(refreshes: &Receiver<Refresh>, pending: &mut Vec<Refresh>, room: usize) {
     assert!(pending.capacity() >= REFRESHES_MAX);
     assert!(pending.len() <= REFRESHES_MAX);
-    while pending.len() < REFRESHES_MAX {
+    assert!(room <= REFRESHES_MAX);
+    while pending.len() < room {
         match refreshes.try_recv() {
             Ok(request) => pending.push(request),
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
@@ -3992,6 +4224,7 @@ fn settle_without_refreshes(
     woken: &Receiver<()>,
     refreshes: &Receiver<Refresh>,
     pending: &mut Vec<Refresh>,
+    room: usize,
 ) {
     assert!(pending.capacity() >= REFRESHES_MAX);
     assert!(pending.is_empty());
@@ -4004,16 +4237,10 @@ fn settle_without_refreshes(
             return;
         }
         match woken.recv_timeout(left.min(watch::SETTLE)) {
-            Ok(()) => drain_refreshes(refreshes, pending),
+            Ok(()) => drain_refreshes(refreshes, pending, room),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QueryKind {
-    Forced,
-    Scheduled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4127,86 +4354,459 @@ fn refresh_reply(plan: &RefreshPlan, results: &BTreeMap<Dir, QueryResult>) -> Re
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Tree(AbsPath),
+    Dir(Dir),
+}
+
+impl Target {
+    fn of(dir: &Dir, placed: &Placed) -> Target {
+        match placed.top() {
+            Some(top) => Target::Tree(top.clone()),
+            None => Target::Dir(dir.clone()),
+        }
+    }
+}
+
+struct Member {
+    why: Option<Why>,
+    moved: bool,
+}
+
+struct Flight {
+    id: FlightId,
+    started: Instant,
+    members: BTreeMap<Dir, Member>,
+}
+
+impl Flight {
+    fn joinable(&self, fresh_since: Option<Instant>) -> bool {
+        fresh_since.is_none_or(|since| self.started >= since)
+    }
+}
+
+struct Asking {
+    target: Target,
+    id: FlightId,
+    dir: Dir,
+    kind: PlacedKind,
+    common: Option<AbsPath>,
+}
+
+struct Answered {
+    target: Target,
+    id: FlightId,
+    read: Read,
+    ended: Instant,
+    took: Duration,
+}
+
+struct Pool {
+    asks: SyncSender<Asking>,
+    answers: Receiver<Answered>,
+}
+
+impl Pool {
+    fn start(wake: &SyncSender<()>) -> io::Result<Pool> {
+        let (asks, asked) = mpsc::sync_channel::<Asking>(STATUS_WORKERS);
+        let (answer, answers) = mpsc::sync_channel(STATUS_WORKERS);
+        let asked = Arc::new(Mutex::new(asked));
+        for _ in 0..STATUS_WORKERS {
+            let (asked, answer, wake) = (Arc::clone(&asked), answer.clone(), wake.clone());
+            thread::Builder::new()
+                .name("git status".to_owned())
+                .spawn(move || {
+                    loop {
+                        let asking = asked
+                            .lock()
+                            .expect("git status queue mutex poisoned")
+                            .recv();
+                        let Ok(asking) = asking else {
+                            return;
+                        };
+                        let started = Instant::now();
+                        let read = status(&asking.dir, asking.kind, asking.common.as_ref());
+                        let answered = Answered {
+                            target: asking.target,
+                            id: asking.id,
+                            read,
+                            ended: Instant::now(),
+                            took: started.elapsed(),
+                        };
+                        if answer.send(answered).is_err() {
+                            return;
+                        }
+                        wake_up(&wake);
+                    }
+                })?;
+        }
+        Ok(Pool { asks, answers })
+    }
+}
+
+struct Waiting {
+    request: Refresh,
+    plan: RefreshPlan,
+    begun: Instant,
+    results: BTreeMap<Dir, QueryResult>,
+}
+
+impl Waiting {
+    fn wants(&self, dir: &Dir) -> bool {
+        match &self.plan {
+            RefreshPlan::Failed => false,
+            RefreshPlan::Matched(dirs) => dirs.contains(dir),
+        }
+    }
+
+    fn answered(&self) -> bool {
+        match &self.plan {
+            RefreshPlan::Failed => true,
+            RefreshPlan::Matched(dirs) => dirs.iter().all(|dir| self.results.contains_key(dir)),
+        }
+    }
+}
+
+fn publish(
+    core: &SyncSender<core::Command>,
+    dir: Dir,
+    status: GitStatus,
+    why: Option<Why>,
+) -> QueryResult {
+    let stored = |answer| core::Command::GitStatus {
+        dir,
+        status,
+        why,
+        answer,
+    };
+    match core::ask(core, stored) {
+        Some(GitStatusStored::Published { version, log }) => {
+            if let Some(line) = log {
+                log::say(&line);
+            }
+            QueryResult::Published(version)
+        }
+        Some(GitStatusStored::Untracked) => QueryResult::Untracked,
+        None => QueryResult::CoreStopped,
+    }
+}
+
 struct Follow {
     asked: BTreeMap<Dir, Asked>,
     trees: HashMap<AbsPath, Tree>,
     watches: Watches,
     troubles: Troubles,
+    pool: Pool,
+    flights: BTreeMap<Target, Flight>,
+    waiting: Vec<Waiting>,
+    flown: u64,
 }
 
 impl Follow {
-    fn new(wake: SyncSender<()>) -> Self {
-        Follow {
+    fn new(wake: SyncSender<()>) -> io::Result<Self> {
+        Ok(Follow {
             asked: BTreeMap::new(),
             trees: HashMap::new(),
+            pool: Pool::start(&wake)?,
             watches: Watches::new(wake),
             troubles: Troubles::default(),
-        }
+            flights: BTreeMap::new(),
+            waiting: Vec::with_capacity(REFRESHES_MAX),
+            flown: 0,
+        })
     }
 
-    fn query(
-        &mut self,
-        core: &SyncSender<core::Command>,
-        dir: Dir,
-        kind: QueryKind,
-    ) -> QueryResult {
-        assert!(self.asked.len() <= FOLLOW_DIRS_MAX);
-        let started = Instant::now();
-        let was = self.asked.remove(&dir);
-        let why = match kind {
-            QueryKind::Forced => None,
-            QueryKind::Scheduled => was.as_ref().and_then(|was| was.next.why()),
-        };
-        let before = was.map(|was| was.placed);
-        let (placed, said, moved) = ask(
-            &dir,
-            before,
+    fn forget_stale(&mut self, dirs: &FollowDirs) {
+        assert!(dirs.len() <= FOLLOW_DIRS_MAX);
+        let stale: Vec<Dir> = self
+            .asked
+            .keys()
+            .filter(|dir| !dirs.contains(dir))
+            .cloned()
+            .collect();
+        for dir in stale {
+            if let Some(was) = self.asked.remove(&dir)
+                && let Placed::Outside(outside) = was.placed
+                && let Some(id) = outside.watching.into_id()
+            {
+                let RemovedOutside { synced, .. } = self.watches.remove_outside(id);
+                note_watch_trouble(&self.watches, &mut self.troubles, synced);
+            }
+            for waiting in &mut self.waiting {
+                if waiting.wants(&dir) {
+                    waiting
+                        .results
+                        .entry(dir.clone())
+                        .or_insert(QueryResult::Untracked);
+                }
+            }
+        }
+        prune_trees(
             &self.asked,
             &mut self.trees,
             &mut self.watches,
             &mut self.troubles,
         );
-        let (took, ended) = (started.elapsed(), Instant::now());
-        let trouble = match &said {
-            Ok((_, uncounted)) => uncounted.clone(),
-            Err(why) => Some(why.clone()),
-        };
-        if let Some(trouble) = &trouble {
-            self.troubles.say(trouble.clone());
+        for dir in dirs.iter() {
+            self.asked.entry(dir.clone()).or_insert_with(Asked::new);
         }
-        let next = if moved { Next::Moved(why) } else { Next::Swept };
-        self.asked.insert(
-            dir.clone(),
-            Asked {
-                ended,
-                took,
-                next,
-                placed,
-                trouble,
-            },
-        );
-        assert!(self.asked.contains_key(&dir));
-        assert!(self.asked.len() <= FOLLOW_DIRS_MAX);
+        assert_eq!(self.asked.len(), dirs.len());
         assert_watches_consistent(&self.asked, &self.trees, &self.watches);
-        let Ok((status, _)) = said else {
-            return QueryResult::Failed;
-        };
-        let stored = |answer| core::Command::GitStatus {
-            dir,
-            status,
-            why,
-            answer,
-        };
-        match core::ask(core, stored) {
-            Some(GitStatusStored::Published { version, log }) => {
-                if let Some(line) = log {
-                    log::say(&line);
-                }
-                QueryResult::Published(version)
-            }
-            Some(GitStatusStored::Untracked) => QueryResult::Untracked,
-            None => QueryResult::CoreStopped,
+    }
+
+    fn hear(&mut self) {
+        let heard = self.watches.take_heard();
+        if heard.is_empty() {
+            return;
         }
+        let now = Instant::now();
+        for was in self.asked.values_mut() {
+            let notified = match &was.placed {
+                Placed::In(top) => {
+                    let tree = self
+                        .trees
+                        .get(top)
+                        .expect("placed worktree must exist in trees");
+                    tree.watching.id().is_some_and(|id| heard.contains_tree(id))
+                }
+                Placed::Outside(outside) => outside
+                    .watching
+                    .id()
+                    .is_some_and(|id| heard.contains_outside(id)),
+                Placed::Unsaid => false,
+            };
+            if notified {
+                was.rerun(Next::Heard, now);
+            }
+        }
+    }
+
+    #[must_use]
+    fn land(&mut self, core: &SyncSender<core::Command>) -> bool {
+        assert!(self.flights.len() <= STATUS_WORKERS);
+        while let Ok(answered) = self.pool.answers.try_recv() {
+            let flight = self
+                .flights
+                .remove(&answered.target)
+                .expect("each answer lands a flight");
+            assert_eq!(flight.id, answered.id);
+            let Read { said, refs } = answered.read;
+            let trouble = match &said {
+                Ok((_, uncounted)) => uncounted.clone(),
+                Err(why) => Some(why.clone()),
+            };
+            if let Some(trouble) = &trouble {
+                self.troubles.say(trouble.clone());
+            }
+            if let Target::Tree(top) = &answered.target
+                && let Some(tree) = self.trees.get(top)
+                && let Some(watch) = tree.watching.id()
+            {
+                self.watches
+                    .filter_refs(watch, RefFilter::of(&tree.place, refs));
+            }
+            for (dir, member) in flight.members {
+                let Some(was) = self.asked.get_mut(&dir) else {
+                    continue;
+                };
+                if was.flight != Some(flight.id) {
+                    continue;
+                }
+                was.flight = None;
+                was.last = Some(Last {
+                    ended: answered.ended,
+                    took: answered.took,
+                    trouble: trouble.clone(),
+                });
+                if member.moved {
+                    was.rerun(Next::Moved(member.why), answered.ended);
+                }
+                let result = match &said {
+                    Ok((status, _)) => publish(core, dir.clone(), status.clone(), member.why),
+                    Err(_) => QueryResult::Failed,
+                };
+                if result == QueryResult::CoreStopped {
+                    return false;
+                }
+                for waiting in &mut self.waiting {
+                    if waiting.begun <= flight.started && waiting.wants(&dir) {
+                        waiting.results.entry(dir.clone()).or_insert(result);
+                    }
+                }
+            }
+        }
+        assert!(self.flights.len() <= STATUS_WORKERS);
+        true
+    }
+
+    fn wait_for(&mut self, dirs: &FollowDirs, pending: &mut Vec<Refresh>) {
+        assert!(pending.len() + self.waiting.len() <= REFRESHES_MAX);
+        if pending.is_empty() {
+            return;
+        }
+        let begun = Instant::now();
+        let (plans, forced) = self.plan_refreshes(dirs, pending);
+        assert_eq!(plans.len(), pending.len());
+        for dir in &forced {
+            let was = self.asked.get_mut(dir).expect("each followed dir is asked");
+            was.rerun(Next::Forced, begun);
+        }
+        for (request, plan) in pending.drain(..).zip(plans) {
+            self.waiting.push(Waiting {
+                request,
+                plan,
+                begun,
+                results: BTreeMap::new(),
+            });
+        }
+        assert!(pending.is_empty());
+        assert!(self.waiting.len() <= REFRESHES_MAX);
+    }
+
+    fn answer_waiting(&mut self) {
+        let now = Instant::now();
+        let (done, left): (Vec<Waiting>, Vec<Waiting>) = mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|waiting| {
+                waiting.answered() || now.duration_since(waiting.begun) >= REFRESH_WAIT_MAX
+            });
+        self.waiting = left;
+        for waiting in done {
+            let reply = if waiting.answered() {
+                refresh_reply(&waiting.plan, &waiting.results)
+            } else {
+                RefreshReply::Failed
+            };
+            assert!(
+                matches!(
+                    waiting.request.done.try_send(reply),
+                    Ok(()) | Err(TrySendError::Disconnected(_))
+                ),
+                "each refresh acknowledges its waiter once"
+            );
+        }
+    }
+
+    fn next_flight(&mut self) -> FlightId {
+        let id = FlightId(self.flown);
+        self.flown = self.flown.checked_add(1).expect("flight ids fit u64");
+        id
+    }
+
+    fn dispatch(&mut self, woken: &Receiver<()>, sweep: Duration) -> Option<BTreeSet<Dir>> {
+        let now = Instant::now();
+        let mut due: Vec<(Option<Instant>, Dir)> = self
+            .asked
+            .iter()
+            .filter(|(_, was)| was.flight.is_none())
+            .filter_map(|(dir, was)| {
+                let due = was.due(sweep);
+                due.is_none_or(|at| at <= now).then(|| (due, dir.clone()))
+            })
+            .collect();
+        due.sort();
+        let mut blocked = BTreeSet::new();
+        for (_, dir) in due {
+            let mut was = self.asked.remove(&dir).expect("a due dir is asked");
+            let fresh_since = was.fresh_since;
+            let before = Target::of(&dir, &was.placed);
+            let room = self.flights.len() < STATUS_WORKERS;
+            let open = match self.flights.get(&before) {
+                Some(flight) => flight.joinable(fresh_since),
+                None => room,
+            };
+            if !open {
+                self.asked.insert(dir.clone(), was);
+                blocked.insert(dir);
+                continue;
+            }
+            let why = was.why();
+            let (placed, moved, common) = locate(
+                &dir,
+                was.placed,
+                &self.asked,
+                &mut self.trees,
+                &mut self.watches,
+                &mut self.troubles,
+            );
+            was.placed = placed;
+            let target = Target::of(&dir, &was.placed);
+            let member = Member { why, moved };
+            if let Some(flight) = self.flights.get_mut(&target) {
+                if flight.joinable(fresh_since) {
+                    flight.members.insert(dir.clone(), member);
+                    was.fly(flight.id);
+                } else {
+                    blocked.insert(dir.clone());
+                }
+            } else if self.flights.len() < STATUS_WORKERS {
+                let (id, started) = (self.next_flight(), Instant::now());
+                let asking = Asking {
+                    target: target.clone(),
+                    id,
+                    dir: dir.clone(),
+                    kind: was.placed.kind(),
+                    common,
+                };
+                assert!(
+                    self.pool.asks.try_send(asking).is_ok(),
+                    "a free worker takes each flight"
+                );
+                let flight = Flight {
+                    id,
+                    started,
+                    members: BTreeMap::from([(dir.clone(), member)]),
+                };
+                assert!(self.flights.insert(target, flight).is_none());
+                was.fly(id);
+            } else {
+                blocked.insert(dir.clone());
+            }
+            if moved && was.flight.is_none() {
+                was.rerun(Next::Moved(why), Instant::now());
+            }
+            self.asked.insert(dir, was);
+            assert!(self.flights.len() <= STATUS_WORKERS);
+            if woken.try_recv().is_ok() {
+                assert_watches_consistent(&self.asked, &self.trees, &self.watches);
+                return None;
+            }
+        }
+        assert_watches_consistent(&self.asked, &self.trees, &self.watches);
+        Some(blocked)
+    }
+
+    fn say_troubles(&mut self) {
+        let asking = self
+            .asked
+            .values()
+            .filter_map(|was| was.last.as_ref().and_then(|last| last.trouble.clone()));
+        let outside = self.asked.values().filter_map(|was| match &was.placed {
+            Placed::Outside(outside) => outside.watching.trouble().cloned(),
+            Placed::In(_) | Placed::Unsaid => None,
+        });
+        let watching = self
+            .trees
+            .values()
+            .filter_map(|tree| tree.watching.trouble(&tree.place.top));
+        for trouble in asking.chain(outside).chain(watching) {
+            self.troubles.say(trouble);
+        }
+        self.troubles.done();
+    }
+
+    fn rest(&self, sweep: Duration, blocked: &BTreeSet<Dir>) -> Duration {
+        let now = Instant::now();
+        self.asked
+            .iter()
+            .filter(|(dir, was)| was.flight.is_none() && !blocked.contains(*dir))
+            .map(|(_, was)| {
+                was.due(sweep)
+                    .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+            })
+            .min()
+            .unwrap_or(sweep)
     }
 
     fn plan_refreshes(
@@ -4306,122 +4906,29 @@ impl Follow {
     ) {
         let mut pending = Vec::with_capacity(REFRESHES_MAX);
         'sweep: loop {
-            assert!(pending.len() <= REFRESHES_MAX);
-            drain_refreshes(refreshes, &mut pending);
+            assert!(pending.len() + self.waiting.len() <= REFRESHES_MAX);
+            drain_refreshes(refreshes, &mut pending, REFRESHES_MAX - self.waiting.len());
             let Some(dirs) = core::ask(core, core::Command::Dirs) else {
                 return;
             };
             assert!(dirs.len() <= FOLLOW_DIRS_MAX);
-            let stale: Vec<Dir> = self
-                .asked
-                .keys()
-                .filter(|dir| !dirs.contains(dir))
-                .cloned()
-                .collect();
-            for dir in stale {
-                if let Some(was) = self.asked.remove(&dir)
-                    && let Placed::Outside(outside) = was.placed
-                    && let Some(id) = outside.watching.into_id()
-                {
-                    let RemovedOutside { synced, .. } = self.watches.remove_outside(id);
-                    note_watch_trouble(&self.watches, &mut self.troubles, synced);
-                }
+            self.forget_stale(&dirs);
+            self.hear();
+            if !self.land(core) {
+                return;
             }
-            prune_trees(
-                &self.asked,
-                &mut self.trees,
-                &mut self.watches,
-                &mut self.troubles,
-            );
-            assert_watches_consistent(&self.asked, &self.trees, &self.watches);
-            let heard = self.watches.take_heard();
-            if !heard.is_empty() {
-                for was in self.asked.values_mut() {
-                    let notified = match &was.placed {
-                        Placed::In(top) => {
-                            let tree = self
-                                .trees
-                                .get(top)
-                                .expect("placed worktree must exist in trees");
-                            tree.watching.id().is_some_and(|id| heard.contains_tree(id))
-                        }
-                        Placed::Outside(outside) => outside
-                            .watching
-                            .id()
-                            .is_some_and(|id| heard.contains_outside(id)),
-                        Placed::Unsaid => false,
-                    };
-                    if notified {
-                        was.next = Next::Heard;
-                    }
-                }
-            }
-            if !pending.is_empty() {
-                let (plans, forced) = self.plan_refreshes(&dirs, &pending);
-                assert_eq!(plans.len(), pending.len());
-                assert!(forced.len() <= FOLLOW_DIRS_MAX);
-                let mut results = BTreeMap::new();
-                for dir in forced {
-                    let result = self.query(core, dir.clone(), QueryKind::Forced);
-                    if matches!(result, QueryResult::CoreStopped) {
-                        return;
-                    }
-                    results.insert(dir, result);
-                }
-                for (request, plan) in pending.drain(..).zip(plans) {
-                    let reply = refresh_reply(&plan, &results);
-                    assert!(
-                        matches!(
-                            request.done.try_send(reply),
-                            Ok(()) | Err(TrySendError::Disconnected(_))
-                        ),
-                        "each refresh acknowledges its waiter once"
-                    );
-                }
-                assert!(pending.is_empty());
-                if woken.try_recv().is_ok() {
-                    continue 'sweep;
-                }
-            }
-            let now = Instant::now();
-            let due = |dir: &&Dir| self.asked.get(*dir).is_none_or(|was| was.due(sweep) <= now);
-            let mut due: Vec<Dir> = dirs.iter().filter(due).cloned().collect();
-            due.sort_by_key(|dir| self.asked.get(dir).map(|was| was.due(sweep)));
-            for dir in due {
-                if matches!(
-                    self.query(core, dir, QueryKind::Scheduled),
-                    QueryResult::CoreStopped
-                ) {
-                    return;
-                }
-                if woken.try_recv().is_ok() {
-                    continue 'sweep;
-                }
-            }
-            assert_watches_consistent(&self.asked, &self.trees, &self.watches);
-            let asking = self.asked.values().filter_map(|was| was.trouble.clone());
-            let outside = self.asked.values().filter_map(|was| match &was.placed {
-                Placed::Outside(outside) => outside.watching.trouble().cloned(),
-                Placed::In(_) | Placed::Unsaid => None,
-            });
-            let watching = self
-                .trees
-                .values()
-                .filter_map(|tree| tree.watching.trouble(&tree.place.top));
-            for trouble in asking.chain(outside).chain(watching) {
-                self.troubles.say(trouble);
-            }
-            self.troubles.done();
-            let now = Instant::now();
-            let next = self
-                .asked
-                .values()
-                .map(|was| was.due(sweep).saturating_duration_since(now));
-            match woken.recv_timeout(next.min().unwrap_or(sweep)) {
+            self.wait_for(&dirs, &mut pending);
+            self.answer_waiting();
+            let Some(blocked) = self.dispatch(woken, sweep) else {
+                continue 'sweep;
+            };
+            self.say_troubles();
+            match woken.recv_timeout(self.rest(sweep, &blocked)) {
                 Ok(()) => {
-                    drain_refreshes(refreshes, &mut pending);
+                    let room = REFRESHES_MAX - self.waiting.len();
+                    drain_refreshes(refreshes, &mut pending, room);
                     if pending.is_empty() {
-                        settle_without_refreshes(woken, refreshes, &mut pending);
+                        settle_without_refreshes(woken, refreshes, &mut pending, room);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -4456,10 +4963,10 @@ pub(crate) fn follow(
     sweep: Duration,
 ) -> io::Result<Refresher> {
     let (refresher, requests) = Refresher::pair(wake.clone());
+    let mut state = Follow::new(wake)?;
     thread::Builder::new()
         .name("git".to_owned())
         .spawn(move || {
-            let mut state = Follow::new(wake);
             state.run(&core, &woken, &requests, sweep);
         })?;
     Ok(refresher)
@@ -4482,16 +4989,20 @@ mod tests {
     use super::{
         AbsPath, AddOutcome, BARE_UNREAD, Changed, Common, DIR_EVENTS_MAX, DefaultBranch,
         DirEvents, Directory, Dirs, EVENT_PATHS_MAX, FoldersOnly, Git, Ground, LIMIT,
-        NonEmptyPathBuf, ParsedEvent, Placed, RECURSIVE_ADD_RETRIES, REPOSITORY_VARS, Symbolic,
-        TrackedDirs, Tree, TreeWatch, Troubles, WatchEngine, Watches, Watching, add_one, ask,
+        NonEmptyPathBuf, ParsedEvent, Placed, PlacedKind, RECURSIVE_ADD_RETRIES, REPOSITORY_VARS,
+        Symbolic, TrackedDirs, Tree, TreeWatch, Troubles, WatchEngine, Watches, Watching, add_one,
         assert_watches_consistent, branch, config_count, handle_event, head_changed, head_oid,
-        is_ancestor, is_clean, locked, place, pointed, push_force_with_lease, push_if_ahead,
-        rebase_in_progress, rebasing, reconcile, reconcile_with, scratch, stamp, status,
-        upstream_oid, watched, watched_with,
+        is_ancestor, is_clean, locate, locked, place, pointed, push_force_with_lease,
+        push_if_ahead, rebase_in_progress, rebasing, reconcile, reconcile_with, scratch, stamp,
+        status, upstream_oid, watched, watched_with,
     };
 
     fn git(dir: &Path, args: &[&str]) -> bool {
         scratch(dir, args).is_ok()
+    }
+
+    fn lines(dir: &str, branch: &str) -> Result<Option<Changed>, String> {
+        head_changed(dir, branch).map(|counted| counted.lines)
     }
 
     fn clear_heard(watches: &Watches, woken: &mpsc::Receiver<()>) {
@@ -4687,13 +5198,26 @@ mod tests {
         same.set_modified(later).unwrap();
         let index = dir.path().join(".git").join("index");
         let before = stamp(&index);
-        assert_eq!(head_changed(at, "issue-299"), Ok(Changed::new(3, 2)));
+        assert_eq!(lines(at, "issue-299"), Ok(Changed::new(3, 2)));
         assert_eq!(stamp(&index), before);
 
         assert!(git(&["switch", "-q", "main"]));
-        assert_eq!(head_changed(at, "main"), Ok(None));
+        assert_eq!(lines(at, "main"), Ok(None));
+        let before_main = [
+            "refs/remotes/upstream/HEAD",
+            "refs/remotes/github/HEAD",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/upstream/main",
+            "refs/remotes/github/main",
+            "refs/remotes/origin/main",
+            "refs/heads/main",
+        ];
+        assert_eq!(
+            head_changed(at, "main").map(|counted| counted.bases),
+            Ok(before_main.map(str::to_owned).to_vec()),
+        );
         assert!(git(&["switch", "-q", "-c", "fresh"]));
-        assert_eq!(head_changed(at, "fresh"), Ok(Changed::new(1, 0)));
+        assert_eq!(lines(at, "fresh"), Ok(Changed::new(1, 0)));
         assert!(git(&["switch", "-q", "main"]));
 
         assert!(git(&["rm", "-q", "-f", "new"]));
@@ -4707,8 +5231,18 @@ mod tests {
         ]));
         assert!(git(&["switch", "-q", "-c", "fold"]));
         commit("fold", "f\n");
-        assert_eq!(head_changed(at, "fold"), Ok(Changed::new(1, 0)));
-        assert_eq!(head_changed(at, "trunk"), Ok(None));
+        assert_eq!(lines(at, "fold"), Ok(Changed::new(1, 0)));
+        assert_eq!(
+            head_changed(at, "fold").map(|counted| counted.bases),
+            Ok(vec![
+                "refs/remotes/upstream/HEAD".to_owned(),
+                "refs/remotes/github/HEAD".to_owned(),
+                "refs/remotes/origin/HEAD".to_owned(),
+                "refs/remotes/origin/trunk".to_owned(),
+            ]),
+            "the count reads the defaults up to the one it found, and where that one points"
+        );
+        assert_eq!(lines(at, "trunk"), Ok(None));
         assert!(git(&["update-ref", "refs/remotes/upstream/next", "HEAD"]));
         assert!(git(&[
             "symbolic-ref",
@@ -4716,17 +5250,17 @@ mod tests {
             "refs/remotes/upstream/next"
         ]));
         assert!(git(&["switch", "-q", "-c", "next"]));
-        assert_eq!(head_changed(at, "next"), Ok(None));
+        assert_eq!(lines(at, "next"), Ok(None));
         commit("next", "n\n");
-        assert_eq!(head_changed(at, "next"), Ok(None));
+        assert_eq!(lines(at, "next"), Ok(None));
         assert!(git(&["switch", "-q", "-c", "onto-next"]));
         commit("onto-next", "o\n");
-        assert_eq!(head_changed(at, "onto-next"), Ok(Changed::new(2, 0)));
+        assert_eq!(lines(at, "onto-next"), Ok(Changed::new(2, 0)));
 
         assert!(git(&["switch", "-q", "--orphan", "lone"]));
         commit("lone", "l\n");
-        assert_eq!(head_changed(at, "lone"), Ok(None));
-        assert_eq!(head_changed(at, "unborn"), Ok(None));
+        assert_eq!(lines(at, "lone"), Ok(None));
+        assert_eq!(lines(at, "unborn"), Ok(None));
     }
 
     #[test]
@@ -4743,7 +5277,7 @@ mod tests {
         };
         let at = dir.path().to_str().unwrap();
         let folder = Dir::parse(at).unwrap();
-        let head = || match status(&folder, &Placed::Unsaid, None) {
+        let head = || match status(&folder, PlacedKind::Unsaid, None).said {
             Ok((GitStatus::Checkout { head, .. }, None)) => head,
             said => panic!("a checkout, counted: {said:?}"),
         };
@@ -4771,7 +5305,7 @@ mod tests {
         for backend in ["--merge", "--apply"] {
             assert!(!git(&["rebase", backend, "main"]), "{backend} stops");
             assert_eq!(rebasing(at), Ok(Some(fix())), "{backend}");
-            assert_eq!(head_changed(at, "fix"), Ok(Changed::new(5, 0)), "{backend}");
+            assert_eq!(lines(at, "fix"), Ok(Changed::new(5, 0)), "{backend}");
             let rebasing = Head::Rebasing {
                 name: fix(),
                 changed: Changed::new(5, 0),
@@ -5569,9 +6103,9 @@ mod tests {
         let mut watches = Watches::new(wake);
         let mut troubles = Troubles::default();
 
-        let (placed, _, _) = ask(
+        let (placed, _, _) = locate(
             &followed,
-            None,
+            Placed::Unsaid,
             &asked,
             &mut trees,
             &mut watches,
@@ -5583,9 +6117,9 @@ mod tests {
         assert_eq!(watches.outside_count(), 0);
 
         fs::remove_dir_all(root.join(".git").as_path()).unwrap();
-        let (placed, _, _) = ask(
+        let (placed, _, _) = locate(
             &followed,
-            Some(placed),
+            placed,
             &asked,
             &mut trees,
             &mut watches,
@@ -5596,15 +6130,11 @@ mod tests {
         assert_eq!(watches.tree_count(), 0);
         assert_eq!(watches.outside_count(), 1);
 
-        let now = std::time::Instant::now();
         asked.insert(
             followed.clone(),
             super::Asked {
-                ended: now,
-                took: Duration::ZERO,
-                next: super::Next::Swept,
                 placed,
-                trouble: None,
+                ..super::Asked::new()
             },
         );
         assert_watches_consistent(&asked, &trees, &watches);
@@ -6554,7 +7084,7 @@ mod tests {
         let dir = Directory::parse("/tmp/lune-settle-test".to_owned()).unwrap();
         let handle = std::thread::spawn(move || {
             let mut pending = Vec::with_capacity(super::REFRESHES_MAX);
-            super::settle_without_refreshes(&woken, &requests, &mut pending);
+            super::settle_without_refreshes(&woken, &requests, &mut pending, super::REFRESHES_MAX);
             pending.len()
         });
         let (done, _waited) = mpsc::sync_channel(1);
@@ -6708,7 +7238,7 @@ mod tests {
             projects: mpsc::sync_channel(1).0,
         })
         .unwrap();
-        let mut follow = super::Follow::new(wake);
+        let mut follow = super::Follow::new(wake).unwrap();
         let repo_dir = Dir::parse(repo.to_str().unwrap()).unwrap();
         let sub_dir = Dir::parse(sub.to_str().unwrap()).unwrap();
         let git_dir = Dir::parse(repo.join(".git").to_str().unwrap()).unwrap();
@@ -6751,5 +7281,330 @@ mod tests {
             matched.iter().cloned().collect::<BTreeSet<_>>(),
             BTreeSet::from([repo_dir, sub_dir])
         );
+    }
+
+    fn core_following(followed: &[&AbsPath]) -> mpsc::SyncSender<crate::core::Command> {
+        use lune_domain::mux::{OwnMade, TerminalKey};
+        use lune_domain::projects::ViewId;
+
+        let core = crate::core::start(crate::core::Wakes {
+            git: mpsc::sync_channel(1).0,
+            github: mpsc::sync_channel(1).0,
+            projects: mpsc::sync_channel(1).0,
+        })
+        .unwrap();
+        let terminals = (1u32..).zip(followed).map(|(id, dir)| {
+            let terminal = crate::core::Located::Shown(crate::core::Shown::Listed {
+                key: TerminalKey {
+                    id: NonZeroU32::new(id).unwrap(),
+                    made: OwnMade::from_nanos(u64::from(id) * 10),
+                },
+                cwd: Some(Dir::parse(dir.to_str().unwrap()).unwrap()),
+                titled: None,
+                program: crate::core::Program::Ended,
+            });
+            (ViewId::of(u64::from(id)).unwrap(), terminal)
+        });
+        core.send(crate::core::Command::Terminals(terminals.collect()))
+            .unwrap();
+        core
+    }
+
+    fn branch_in(core: &mpsc::SyncSender<crate::core::Command>, dir: &AbsPath) -> Option<String> {
+        let host = crate::core::ask(core, crate::core::Command::HostAll)?.to_api(None);
+        let status = host
+            .git_statuses
+            .iter()
+            .find(|status| status.dir == dir.to_str().unwrap())?;
+        match lune_protocol::git::GitStatus::of_api(status)? {
+            lune_protocol::git::GitStatus::Checkout {
+                head: lune_protocol::git::Head::Branch { name, .. },
+                ..
+            } => Some(name.as_str().to_owned()),
+            _ => None,
+        }
+    }
+
+    fn members(follow: &super::Follow, top: &AbsPath) -> BTreeSet<Dir> {
+        follow.flights[&super::Target::Tree(top.clone())]
+            .members
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn land_all(follow: &mut super::Follow, core: &mpsc::SyncSender<crate::core::Command>) {
+        lune_waits::eventually("every git status in flight lands", || {
+            assert!(follow.land(core));
+            follow.flights.is_empty().then_some(())
+        });
+    }
+
+    #[test]
+    fn one_git_status_reads_a_worktree_for_every_folder_followed_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let (repo, other) = (root.join("repo"), root.join("other"));
+        let (a, b) = (repo.join("a"), repo.join("b"));
+        for path in [&a, &b, &other] {
+            fs::create_dir_all(path.as_path()).unwrap();
+        }
+        for (at, branch) in [(&repo, "main"), (&other, "trunk")] {
+            assert!(git(at.as_path(), &["init", "-q", "-b", branch]));
+            assert!(git(
+                at.as_path(),
+                &["commit", "-q", "--allow-empty", "-m", "init"]
+            ));
+        }
+        let core = core_following(&[&repo, &a, &b, &other]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        let in_repo: BTreeSet<Dir> = [&repo, &a, &b]
+            .map(|dir| Dir::parse(dir.to_str().unwrap()).unwrap())
+            .into();
+
+        follow.forget_stale(&dirs);
+        let blocked = follow.dispatch(&quiet, Duration::from_hours(1)).unwrap();
+        assert!(blocked.is_empty());
+        assert_eq!(follow.flights.len(), 2, "one status for each worktree");
+        assert_eq!(members(&follow, &repo), in_repo);
+        land_all(&mut follow, &core);
+        for (at, branch) in [
+            (&repo, "main"),
+            (&a, "main"),
+            (&b, "main"),
+            (&other, "trunk"),
+        ] {
+            assert_eq!(
+                branch_in(&core, at).as_deref(),
+                Some(branch),
+                "{}",
+                at.display()
+            );
+        }
+
+        assert!(git(repo.as_path(), &["switch", "-q", "-c", "next"]));
+        for was in follow.asked.values_mut() {
+            was.last.as_mut().unwrap().took = Duration::ZERO;
+        }
+        let blocked = follow.dispatch(&quiet, Duration::ZERO).unwrap();
+        assert!(blocked.is_empty());
+        assert_eq!(
+            follow.flights.len(),
+            2,
+            "the next sweep reads each worktree once"
+        );
+        assert_eq!(members(&follow, &repo), in_repo);
+        land_all(&mut follow, &core);
+        for at in [&repo, &a, &b] {
+            assert_eq!(
+                branch_in(&core, at).as_deref(),
+                Some("next"),
+                "{}",
+                at.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_slow_worktree_holds_back_no_other_worktree_s_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let (slow, fast) = (root.join("slow"), root.join("fast"));
+        let released = root.join("released");
+        for (at, branch) in [(&slow, "main"), (&fast, "main")] {
+            fs::create_dir_all(at.as_path()).unwrap();
+            assert!(git(at.as_path(), &["init", "-q", "-b", branch]));
+        }
+        fs::write(slow.join(".gitattributes").as_path(), "file filter=held\n").unwrap();
+        fs::write(slow.join("file").as_path(), "held\n").unwrap();
+        assert!(git(slow.as_path(), &["add", "."]));
+        assert!(git(slow.as_path(), &["commit", "-q", "-m", "init"]));
+        assert!(git(
+            fast.as_path(),
+            &["commit", "-q", "--allow-empty", "-m", "init"]
+        ));
+        let held = format!(
+            "i=0; while [ ! -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; cat",
+            released.display()
+        );
+        assert!(git(slow.as_path(), &["config", "filter.held.clean", &held]));
+        let later = SystemTime::now() + Duration::from_mins(1);
+        File::options()
+            .write(true)
+            .open(slow.join("file").as_path())
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let core = core_following(&[&slow, &fast]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        let slow_flight = super::Target::Tree(slow.clone());
+        let fast_flight = super::Target::Tree(fast.clone());
+
+        follow.forget_stale(&dirs);
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(follow.flights.len(), 2);
+        lune_waits::eventually("the fast worktree's status lands", || {
+            assert!(follow.land(&core));
+            (!follow.flights.contains_key(&fast_flight)).then_some(())
+        });
+        assert_eq!(branch_in(&core, &fast).as_deref(), Some("main"));
+        assert!(git(fast.as_path(), &["switch", "-q", "-c", "next"]));
+        let fast_dir = Dir::parse(fast.to_str().unwrap()).unwrap();
+        follow
+            .asked
+            .get_mut(&fast_dir)
+            .unwrap()
+            .last
+            .as_mut()
+            .unwrap()
+            .took = Duration::ZERO;
+        assert!(follow.dispatch(&quiet, Duration::ZERO).unwrap().is_empty());
+        assert!(follow.flights.contains_key(&fast_flight));
+        lune_waits::eventually("the fast worktree is read again", || {
+            assert!(follow.land(&core));
+            (!follow.flights.contains_key(&fast_flight)).then_some(())
+        });
+        assert_eq!(branch_in(&core, &fast).as_deref(), Some("next"));
+        assert!(
+            follow.flights.contains_key(&slow_flight),
+            "the slow worktree's status is still held"
+        );
+        assert_eq!(branch_in(&core, &slow), None);
+
+        fs::write(released.as_path(), "").unwrap();
+        land_all(&mut follow, &core);
+        assert_eq!(branch_in(&core, &slow).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_commit_in_one_worktree_leaves_the_others_of_its_repository_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let (repo, linked) = (root.join("repo"), root.join("linked"));
+        fs::create_dir_all(repo.as_path()).unwrap();
+        assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
+        assert!(git(
+            repo.as_path(),
+            &["commit", "-q", "--allow-empty", "-m", "init"]
+        ));
+        let linked_at = linked.to_str().unwrap();
+        assert!(git(
+            repo.as_path(),
+            &["worktree", "add", "-q", "-b", "feature", linked_at]
+        ));
+        let core = core_following(&[&repo, &linked]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        follow.forget_stale(&dirs);
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        land_all(&mut follow, &core);
+        assert_eq!(branch_in(&core, &linked).as_deref(), Some("feature"));
+        let linked_own = follow.trees[&linked].place.own.clone();
+        clear_heard(&follow.watches, &woken);
+
+        let heard_linked = |follow: &super::Follow, what: &str| {
+            let (main, linked) = (&follow.trees[&repo], &follow.trees[&linked]);
+            let (main, linked) = (main.watching.id().unwrap(), linked.watching.id().unwrap());
+            let mut main_heard = false;
+            lune_waits::eventually(what, || {
+                let heard = follow.watches.take_heard();
+                main_heard |= heard.contains_tree(main);
+                heard.contains_tree(linked).then_some(())
+            });
+            main_heard
+        };
+        assert!(git(
+            linked.as_path(),
+            &["commit", "-q", "--allow-empty", "-m", "linked"]
+        ));
+        let mut main_heard = heard_linked(&follow, "the linked worktree hears its own commit");
+        fs::write(linked_own.join("lune-heard").as_path(), "").unwrap();
+        main_heard |= heard_linked(&follow, "the linked worktree hears all that came before");
+        assert!(
+            !main_heard,
+            "the main worktree's branch, upstream and bases did not move"
+        );
+
+        assert!(git(
+            repo.as_path(),
+            &["commit", "-q", "--allow-empty", "-m", "main"]
+        ));
+        heard_linked(&follow, "the linked worktree hears its base move");
+    }
+
+    #[test]
+    fn a_worktree_hears_the_refs_its_status_reads_and_its_own_files() {
+        let place = super::Place {
+            top: AbsPath::from_absolute(PathBuf::from("/r/linked")).unwrap(),
+            own: AbsPath::from_absolute(PathBuf::from("/r/repo/.git/worktrees/linked")).unwrap(),
+            common: AbsPath::from_absolute(PathBuf::from("/r/repo/.git")).unwrap(),
+        };
+        let wanted = super::WantedRefs::Only(BTreeSet::from([
+            "refs/heads/feature".to_owned(),
+            "refs/remotes/origin/feature/x".to_owned(),
+        ]));
+        let linked = super::RefFilter::of(&place, wanted.clone());
+        let main = super::RefFilter::of(
+            &super::Place {
+                top: AbsPath::from_absolute(PathBuf::from("/r/repo")).unwrap(),
+                own: place.common.clone(),
+                common: place.common.clone(),
+            },
+            wanted,
+        );
+        let hears = |filter: &super::RefFilter, path: &str| filter.hears(Path::new(path));
+        for heard in [
+            "/r/repo/.git/refs",
+            "/r/repo/.git/refs/heads/feature",
+            "/r/repo/.git/refs/remotes/origin",
+            "/r/repo/.git/refs/remotes/origin/feature",
+            "/r/repo/.git/refs/remotes/origin/feature/x",
+            "/r/repo/.git/packed-refs",
+            "/r/repo/.git/config",
+            "/r/repo/.git/worktrees/linked/HEAD",
+            "/r/repo/.git/worktrees/linked/index.lock",
+            "/r/linked/src",
+        ] {
+            assert!(hears(&linked, heard), "{heard}");
+        }
+        for unheard in [
+            "/r/repo/.git/refs/heads/main",
+            "/r/repo/.git/refs/heads/feature.lock",
+            "/r/repo/.git/refs/heads/feature-2",
+            "/r/repo/.git/refs/remotes/origin/feat",
+            "/r/repo/.git/refs/stash",
+            "/r/repo/.git/HEAD",
+            "/r/repo/.git/index.lock",
+            "/r/repo/.git/packed-refs.lock",
+            "/r/repo/.git/config.lock",
+            "/r/repo/.git/ORIG_HEAD",
+            "/r/repo/.git/COMMIT_EDITMSG",
+        ] {
+            assert!(!hears(&linked, unheard), "{unheard}");
+        }
+        assert!(hears(&main, "/r/repo/.git/index"));
+        assert!(hears(&main, "/r/repo/.git/HEAD"));
+        assert!(!hears(&main, "/r/repo/.git/packed-refs.lock"));
+        assert!(!hears(&main, "/r/repo/.git/refs/heads/main"));
+        let all = super::RefFilter::of(&place, super::WantedRefs::All);
+        assert!(hears(&all, "/r/repo/.git/refs/heads/main"));
     }
 }
