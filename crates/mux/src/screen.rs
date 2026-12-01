@@ -4,7 +4,6 @@ mod input;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-use std::mem;
 use std::rc::Rc;
 use std::time::SystemTime;
 
@@ -180,6 +179,13 @@ struct Kept {
     changed_draws: Vec<Draw>,
     draw_whole: Draw,
     draw: Draw,
+    reread: Reread,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reread {
+    DirtyRows,
+    EveryRow,
 }
 
 pub struct Drawn<'s> {
@@ -265,7 +271,6 @@ pub struct Screen {
     render: RenderState<'static>,
     kept: Option<Kept>,
     draw_last: Draw,
-    looked_back: bool,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
     input: input::Encoders,
@@ -296,7 +301,6 @@ impl Screen {
             render: RenderState::new()?,
             kept: None,
             draw_last: Draw(0),
-            looked_back: false,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
             input: input::Encoders::new()?,
@@ -307,6 +311,7 @@ impl Screen {
         let (columns, rows) = self.size.get();
         let scanner = &mut self.marks;
         let statuses = &self.statuses;
+        let mut resized_back = false;
         let (wrote, answers) = self.answering.drive(|terminal| {
             let end = ScrollbackEnd::of(terminal);
             let mut marks = Vec::new();
@@ -323,6 +328,7 @@ impl Screen {
                 },
             )?;
             if (terminal.cols()?, terminal.rows()?) != (columns, rows) {
+                resized_back = true;
                 terminal.resize(columns, rows, 0, 0)?;
             }
             assert_eq!((terminal.cols()?, terminal.rows()?), (columns, rows));
@@ -331,6 +337,9 @@ impl Screen {
                 .unwrap_or(Pushed::Lost);
             Ok((marks, resume_reports, pushed))
         });
+        if resized_back {
+            self.kept = None;
+        }
         let (marks, resume_reports, pushed) = wrote?;
         Ok(Written {
             answers,
@@ -451,7 +460,6 @@ impl Screen {
         let mut iteration = self.rows.update(&snapshot)?;
         let draw = self.draw_last.next();
         self.draw_last = draw;
-        let looked_back = mem::take(&mut self.looked_back);
         let kept = match self.kept.take() {
             Some(mut kept) => {
                 assert_eq!(kept.view.size, self.size);
@@ -460,10 +468,11 @@ impl Screen {
                 kept.view.cursor = cursor;
                 let mut y_min = 0;
                 loop {
-                    let next = if looked_back {
-                        iteration.next().map(|row| (y_min, row))
-                    } else {
-                        iteration.next_dirty().map(|(y, row)| (usize::from(y), row))
+                    let next = match kept.reread {
+                        Reread::EveryRow => iteration.next().map(|row| (y_min, row)),
+                        Reread::DirtyRows => {
+                            iteration.next_dirty().map(|(y, row)| (usize::from(y), row))
+                        }
                     };
                     let Some((y, row)) = next else {
                         break;
@@ -479,9 +488,10 @@ impl Screen {
                         changed = true;
                     }
                 }
-                if looked_back {
+                if kept.reread == Reread::EveryRow {
                     assert_eq!(y_min, row_count, "a look back reads every row");
                 }
+                kept.reread = Reread::DirtyRows;
                 if changed {
                     kept.draw = draw;
                 }
@@ -496,6 +506,7 @@ impl Screen {
                 changed_draws: vec![draw; row_count],
                 draw_whole: draw,
                 draw,
+                reread: Reread::DirtyRows,
             },
         };
         snapshot.clean()?;
@@ -514,7 +525,9 @@ impl Screen {
         self.scroll(ScrollViewport::Delta(-delta));
         let view = self.whole();
         self.scroll(ScrollViewport::Bottom);
-        self.looked_back = true;
+        if let Some(kept) = &mut self.kept {
+            kept.reread = Reread::EveryRow;
+        }
         view
     }
 
@@ -945,6 +958,7 @@ mod tests {
     enum Step {
         Write(&'static str),
         Resize(u16, u16),
+        ProgramResize(&'static str),
         LookBack(usize),
     }
 
@@ -967,6 +981,9 @@ mod tests {
         &[Step::Write("\x1b[?1049halt\r\nscreen")],
         &[Step::Write("\x1b[?1049l")],
         &[Step::Write("\x1b[5;1H\x1b[41m\x1b[K\x1b[0m")],
+        &[Step::ProgramResize("\x1b[?40h\x1b[?3hwide")],
+        &[Step::Write("\x1b[2;1Hafter")],
+        &[Step::ProgramResize("\x1b[?3l")],
         &[Step::Resize(8, 4)],
         &[Step::Write("\x1b[4;1Hnarrow")],
         &[Step::Resize(12, 6)],
@@ -978,7 +995,9 @@ mod tests {
 
     fn stepped(screen: &mut Screen, step: Step) {
         match step {
-            Step::Write(bytes) => assert_eq!(answered(screen, bytes.as_bytes()), b""),
+            Step::Write(bytes) | Step::ProgramResize(bytes) => {
+                assert_eq!(answered(screen, bytes.as_bytes()), b"");
+            }
             Step::Resize(columns, rows) => {
                 assert_eq!(screen.resize(size(columns, rows)).unwrap().bytes(), b"");
             }
@@ -1008,7 +1027,9 @@ mod tests {
             let drawn = screen.drawn().unwrap();
             let whole = read_whole(&FRAMES[..=index]);
             assert_eq!(*drawn.view(), whole, "after {frame:?}");
-            let resized = frame.iter().any(|step| matches!(step, Step::Resize(..)));
+            let resized = frame
+                .iter()
+                .any(|step| matches!(step, Step::Resize(..) | Step::ProgramResize(_)));
             let since = if resized {
                 Since::Whole
             } else {
