@@ -2210,6 +2210,52 @@ fn a_link_pasted_on_another_machine_s_row_is_found_and_made_there() {
 }
 
 #[test]
+fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let clone = clone_with_issue_7(&far, &scratch);
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut told: Vec<Vec<String>> = Vec::new();
+    let ready = runtime.block_on(async {
+        let luned::Reached::Matched(daemon) = luned::reach(&folder).await.unwrap() else {
+            panic!("the own build did not match");
+        };
+        let issue = Link::parse("https://github.com/o/n/issues/7").unwrap();
+        let pasted = Pasted::new(Work::Link(issue), Vec::new());
+        let far = Some(&"far".parse().unwrap());
+        pasted
+            .ready_through(&daemon, far, PATIENT, |now| told.push(now))
+            .await
+    });
+    let ready = ready.unwrap();
+    assert_eq!(ready.at, At::Unopened);
+    assert!(clone.join("issue-7").join(".git").is_file());
+    let begun = |said: &str| told.iter().position(|now| now.iter().any(|it| it == said));
+    let looking = begun("looking for a clone of o/n").expect("it looked for the clone");
+    let asking = begun("asking GitHub what #7 is").expect("it asked GitHub");
+    let making = begun("making the worktree").expect("it made the worktree");
+    assert!(looking < asking && asking < making, "{told:?}");
+    let branched = told
+        .iter()
+        .flatten()
+        .any(|said| said.starts_with("making the branch issue-7 from "));
+    assert!(branched, "{told:?}");
+    assert_eq!(told.last(), Some(&Vec::new()), "nothing is left being done");
+}
+
+#[test]
 fn a_link_whose_clone_a_folder_s_project_holds_makes_nothing() {
     let here = Host::new();
     let far = Host::new();
@@ -3171,6 +3217,7 @@ fn a_machine_whose_answer_stalls_may_have_made_the_worktree() {
                 &daemon,
                 Some(&"far".parse().unwrap()),
                 luned::Answer::of(GIVES_UP),
+                drop,
             )
             .await
     });

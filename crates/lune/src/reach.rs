@@ -244,10 +244,14 @@ impl Luned {
         })
     }
 
-    pub fn paste(&mut self, pasted: &Pasted) -> Result<Ready<usize>, Unready> {
+    pub fn paste(
+        &mut self,
+        pasted: &Pasted,
+        told: impl FnMut(Vec<String>),
+    ) -> Result<Ready<usize>, Unready> {
         let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
         self.tasks
-            .block_on(pasted.ready_through(&daemon, on, patience))
+            .block_on(pasted.ready_through(&daemon, on, patience, told))
     }
 
     pub fn issue_remotes(&mut self, dir: &Directory) -> Result<Vec<Remote>, String> {

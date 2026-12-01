@@ -233,6 +233,10 @@ pub enum Event {
         menu: MenuId,
         found: Result<Found, String>,
     },
+    Doing {
+        menu: MenuId,
+        now: Vec<String>,
+    },
     IssueResolved {
         menu: MenuId,
         resolved: Result<pull::Link, String>,
@@ -731,6 +735,12 @@ impl Inbox {
 enum Right {
     Worktree(Viewed),
     Home(home::Key),
+    Making(MakingShown),
+}
+
+struct MakingShown {
+    menu: MenuId,
+    on: Machine,
 }
 
 impl Right {
@@ -738,6 +748,14 @@ impl Right {
         match self {
             Right::Worktree(right) => right.machine(),
             Right::Home(shown) => &shown.on,
+            Right::Making(shown) => &shown.on,
+        }
+    }
+
+    fn making(&self) -> Option<MenuId> {
+        match self {
+            Right::Making(shown) => Some(shown.menu),
+            Right::Worktree(_) | Right::Home(_) => None,
         }
     }
 }
@@ -1954,6 +1972,10 @@ impl App {
                 self.follow(asked, now);
                 true
             }
+            Event::Doing { menu, now: doing } => {
+                let told = self.sidebar.told_doing(menu, doing);
+                told && self.pane.right().and_then(Right::making) == Some(menu)
+            }
             Event::IssueResolved { menu, resolved } => {
                 let asked = self.sidebar.issue_resolved(menu, resolved);
                 self.follow(asked, now);
@@ -2143,6 +2165,7 @@ impl App {
         if relists {
             self.relist();
         }
+        dirty |= self.leave_gone_making(now.system);
         dirty |= self.settle();
         dirty |= !self.pending_graphics.is_empty()
             || self.viewed().is_some_and(Viewed::has_pending_graphics);
@@ -2154,7 +2177,7 @@ impl App {
 
     fn right_target(&self) -> RightTarget {
         match self.pane.right() {
-            None => RightTarget::None,
+            None | Some(Right::Making(_)) => RightTarget::None,
             Some(Right::Home(shown)) => RightTarget::Home {
                 on: shown.on.clone(),
                 project: shown.project,
@@ -2443,7 +2466,7 @@ impl App {
                 }
             }
             Some(Right::Home(_)) => self.ask_work(now),
-            None => {}
+            Some(Right::Making(_)) | None => {}
         }
         self.ask_hardware(now);
         lost
@@ -2802,6 +2825,9 @@ impl App {
                     self.sidebar.worktree_context()
                 }
                 Some(Right::Worktree(_)) => self.sidebar.view_context(),
+                Some(Right::Making(shown)) => {
+                    menu::Context::of_machine(shown.on.clone(), Origin::Views)
+                }
                 None => menu::Context::of_machine(Machine::Local, Origin::Views),
             },
         }
@@ -2826,6 +2852,18 @@ impl App {
                     .shown_mut(shown)
                     .key(key, &mut self.asks, picked, &self.events);
                 (Heeded::Quiet, ReviewAction::None, true)
+            }
+            Some(Right::Making(shown)) => {
+                let failed = self
+                    .sidebar
+                    .making(shown.menu)
+                    .is_some_and(|making| making.failed().is_some());
+                let leaves = matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'));
+                if failed && leaves {
+                    self.leave_view(now);
+                    return true;
+                }
+                (Heeded::Quiet, ReviewAction::None, false)
             }
             None => (Heeded::Quiet, ReviewAction::None, false),
         };
@@ -2853,7 +2891,7 @@ impl App {
                 self.homes.shown_mut(shown).paste(text);
                 true
             }
-            None => false,
+            Some(Right::Making(_)) | None => false,
         }
     }
 
@@ -2866,21 +2904,21 @@ impl App {
     fn viewed(&self) -> Option<&Viewed> {
         match self.pane.right() {
             Some(Right::Worktree(right)) => Some(right),
-            Some(Right::Home(_)) | None => None,
+            Some(Right::Home(_) | Right::Making(_)) | None => None,
         }
     }
 
     fn viewed_mut(&mut self) -> Option<&mut Viewed> {
         match self.pane.right_mut() {
             Some(Right::Worktree(right)) => Some(right),
-            Some(Right::Home(_)) | None => None,
+            Some(Right::Home(_) | Right::Making(_)) | None => None,
         }
     }
 
     fn home(&self) -> Option<&Home> {
         match self.pane.right() {
             Some(Right::Home(shown)) => Some(self.homes.shown(shown)),
-            Some(Right::Worktree(_)) | None => None,
+            Some(Right::Worktree(_) | Right::Making(_)) | None => None,
         }
     }
 
@@ -2953,6 +2991,41 @@ impl App {
         self.finish_dropped(old);
     }
 
+    fn leave_gone_making(&mut self, wall: SystemTime) -> bool {
+        let shown = self.pane.right().and_then(Right::making);
+        if shown.is_none_or(|menu| self.sidebar.making(menu).is_some()) {
+            return false;
+        }
+        self.leave_view(wall);
+        true
+    }
+
+    fn show_making(&mut self, menu: MenuId, wall: SystemTime) {
+        let Some(making) = self.sidebar.making(menu) else {
+            return;
+        };
+        let on = making.on().clone();
+        if self.pane.right().and_then(Right::making) != Some(menu) {
+            self.unshow_right();
+            self.replace_right(Right::Making(MakingShown { menu, on }));
+        }
+        self.seat(wall);
+        match self.holder() {
+            Holder::Terminal | Holder::Sidebar(Holding::Nothing) | Holder::Log(_) => {
+                self.give(self.pane.side().session(), None, wall);
+            }
+            Holder::Sidebar(
+                Holding::Chord
+                | Holding::Search
+                | Holding::Reorder
+                | Holding::Menu
+                | Holding::Afloat
+                | Holding::Press,
+            )
+            | Holder::Box(_) => {}
+        }
+    }
+
     fn unshow_right(&mut self) {
         if let Some(Right::Home(shown)) = self.pane.right() {
             self.homes.shown_mut(shown).unshown();
@@ -2963,6 +3036,8 @@ impl App {
     }
 
     fn finish_dropped(&mut self, old: Pane) {
+        let shown = self.pane.right().and_then(Right::making);
+        let _ = self.sidebar.shown_making(shown);
         if let Pane::Split {
             right: Right::Worktree(mut right),
             ..
@@ -3327,6 +3402,12 @@ impl App {
                     }
                     return;
                 }
+                Some(Right::Making(_)) => {
+                    if down {
+                        self.leave(now.system);
+                    }
+                    return;
+                }
                 Some(Right::Worktree(_)) => {
                     if self.select_worktree(mouse, now.system) {
                         return;
@@ -3423,7 +3504,7 @@ impl App {
         match self.pane.right() {
             Some(Right::Worktree(_)) => self.select_worktree(mouse, now),
             Some(Right::Home(_)) => self.select_home(mouse, now),
-            None => false,
+            Some(Right::Making(_)) | None => false,
         }
     }
 
@@ -3777,6 +3858,11 @@ impl App {
                 printed::read(menu, on, terminal, ended, &self.events);
             }
             Asked::Checks { menu, on, page } => checks::fetch(menu, &on, page, &self.events),
+            Asked::Making { menu, then } => {
+                self.show_making(menu, wall);
+                self.follow(*then, now);
+            }
+            Asked::ShowMaking(menu) => self.show_making(menu, wall),
             Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
             Asked::Brief(brief) => {
                 self.briefs += 1;
@@ -4812,6 +4898,7 @@ impl App {
         let (on, left) = match self.pane.right() {
             Some(Right::Worktree(right)) => (right.machine().clone(), Some(right.worktree())),
             Some(Right::Home(shown)) => (shown.on.clone(), None),
+            Some(Right::Making(shown)) => (shown.on.clone(), None),
             None => return,
         };
         self.go_other_than(&on, left, now);
@@ -4842,6 +4929,10 @@ impl App {
     fn seat(&mut self, now: SystemTime) {
         let right = match self.pane.right() {
             None => return,
+            Some(Right::Making(_)) => {
+                self.sidebar.unseat(now);
+                return;
+            }
             Some(Right::Home(shown)) => {
                 let (on, project) = (shown.on.clone(), shown.project);
                 if self.projected.project(&on, project).is_some() {
@@ -4969,9 +5060,15 @@ impl App {
         if self.naming == Naming::Idle {
             return false;
         }
-        self.sidebar.notify(Level::Info, said(NAMING));
-        if let Some(menu) = menu {
-            self.sidebar.drop_menu(menu);
+        match menu {
+            Some(menu) if self.sidebar.making(menu).is_some() => {
+                self.sidebar.unmade(menu, said(NAMING));
+            }
+            Some(menu) => {
+                self.sidebar.notify(Level::Info, said(NAMING));
+                self.sidebar.drop_menu(menu);
+            }
+            None => self.sidebar.notify(Level::Info, said(NAMING)),
         }
         true
     }
@@ -5025,9 +5122,26 @@ impl App {
             .map_or(Opener::LetGo, Opener::of);
         let made = match made {
             Ok(made) => made,
-            Err(why) => return self.sidebar.notify(Level::Error, format!("menu: {why}")),
+            Err(why) => return self.sidebar.unmade(menu, format!("menu: {why}")),
         };
+        let watched = self.pane.right().and_then(Right::making) == Some(menu);
+        let of = self
+            .sidebar
+            .making(menu)
+            .map(|making| making.of().to_owned());
+        self.sidebar.forget_making(menu);
         let Pulled { on, pulled } = made;
+        if let (Some(of), false) = (of, watched) {
+            let (level, why) = match &pulled {
+                worktrees::Pulled::Unopened { why, .. } => (Level::Error, format!(": {why}")),
+                worktrees::Pulled::Went(_) | worktrees::Pulled::Opened { .. } => {
+                    (Level::Info, String::new())
+                }
+            };
+            return self
+                .sidebar
+                .notify(level, format!("menu: {of}'s worktree is made{why}"));
+        }
         let (worktree, focus, unrun) = match pulled {
             worktrees::Pulled::Went(worktree) => (worktree, None, None),
             worktrees::Pulled::Opened { worktree, view } => (worktree, Some(view), None),
@@ -5487,6 +5601,17 @@ impl App {
                 let (buffer, right) = right_clean.into_buffer();
                 let home = self.homes.shown_mut(shown);
                 cadence.merge(home.draw(buffer, right, now.system));
+                (None, Vec::new())
+            }
+            Some(Right::Making(shown)) => {
+                let (buffer, right) = right_clean.into_buffer();
+                match self.sidebar.making(shown.menu) {
+                    Some(making) => {
+                        let frame = SpinnerFrame::at(now.system);
+                        cadence.merge(making.draw(buffer, right, frame));
+                    }
+                    None => draw_unshown(buffer, right),
+                }
                 (None, Vec::new())
             }
             None => {
@@ -6095,6 +6220,26 @@ mod tests {
         }
     }
 
+    fn swept_host() -> Host {
+        use lune_protocol::git::{Changes, GitStatus, Head};
+        use lune_protocol::said::Said;
+        let mut host = busy_host(2, "work");
+        let name = Said::new("main".to_owned()).expect("a branch's name");
+        let head = Head::Branch {
+            name,
+            upstream: None,
+            changed: None,
+        };
+        let status = GitStatus::Checkout {
+            repository: Said::new("/w/lune".to_owned()),
+            head,
+            changes: Changes::default(),
+            stashes: 0,
+        };
+        host.git_statuses.push(status.to_api("/w/lune"));
+        host
+    }
+
     fn drew(app: &mut App, terminal: &mut TestTerminal, written: &Written, now: Moment) -> bool {
         let before = written.borrow().len();
         app.draw_due(terminal, now).unwrap();
@@ -6562,12 +6707,42 @@ mod tests {
         assert_eq!(app.wait(retry), sidebar::SPIN);
     }
 
-    fn start_test_pull(app: &mut App, url: &str, pull: menu::Pull, origin: Origin) {
+    fn start_test_pull(
+        app: &mut App,
+        url: &str,
+        pull: menu::Pull,
+        origin: Origin,
+        now: Moment,
+    ) -> MenuId {
         let context = app.sidebar.row_context().with_origin(origin);
         let work = luned::links::Work::parse(url, None).expect("valid GitHub link");
         let pulls = menu::Pulls::of(pull, app.sidebar.kept_harness()).expect("supported harness");
-        let asked = app.sidebar.pull_in_menu(context, work, pulls);
-        assert!(matches!(asked, Asked::Pull { .. }), "{asked:?}");
+        let Asked::Making { menu, then } = app.sidebar.pull_in_menu(context, work, pulls) else {
+            panic!("a pull makes a worktree");
+        };
+        assert!(
+            matches!(*then, Asked::Pull { menu: of, .. } if of == menu),
+            "{then:?}"
+        );
+        let unasked = Box::new(Asked::Nothing);
+        app.follow(
+            Asked::Making {
+                menu,
+                then: unasked,
+            },
+            now,
+        );
+        menu
+    }
+
+    fn float_sweep(app: &mut App, context: &menu::Context) {
+        use crate::actions::Action;
+        let agent = app.sidebar.agent_for(context);
+        let asked = app
+            .sidebar
+            .act_in_menu(context, Action::DeleteMerged, agent);
+        assert!(matches!(asked, Asked::Prunes { .. }), "{asked:?}");
+        assert!(app.sidebar.floating_waits());
     }
 
     fn press_key(
@@ -6598,210 +6773,73 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn keyboard_and_paste_stay_responsive_while_tackle_and_worktree_load() {
-        use crate::actions::PALETTE;
-        use crate::menu::Pull;
+    fn right_text(app: &mut App, now: Moment) -> String {
+        let buffer = painted_buffer(app, 80, 24, now);
+        let (_, right, _) = app.areas();
+        let lines = (right.top()..right.bottom()).map(|y| {
+            let line: String = (right.left()..right.right())
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            line.trim_end().to_owned()
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    }
 
-        let (mut terminal, written) = test_terminal(80, 24);
-        let (mut app, _inbox, _state) = test_app(80, 24);
-        let start = Instant::now();
-        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
-        let mut tick = 0u64;
-        let mut next = || {
-            tick += 1;
-            let offset = Duration::from_secs(tick);
-            Moment {
-                steady: start + offset,
-                system: system + offset,
-            }
+    fn sidebar_text(app: &mut App, now: Moment) -> String {
+        let buffer = painted_buffer(app, 80, 24, now);
+        let (sidebar, _, _) = app.areas();
+        let lines = (sidebar.top()..sidebar.bottom()).map(|y| {
+            let line: String = (sidebar.left()..sidebar.right())
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            line.trim_end().to_owned()
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    }
+
+    fn making_shown(app: &App) -> Option<MenuId> {
+        app.pane.right().and_then(Right::making)
+    }
+
+    fn opening(app: &mut App, menu: MenuId, url: &str) {
+        let link = pull::Link::parse(url).unwrap();
+        let ready = pull::Ready {
+            at: pull::At::Unopened,
+            folder: luned::Directory::parse("/w/lune/feat".to_owned()).unwrap(),
+            branch: None,
+            moved_off: false,
+            work: pull::Readied::Link(link),
         };
+        let found = Ok(pull::Found {
+            on: Machine::Local,
+            ready,
+        });
+        let asked = app.sidebar.pulled(menu, found);
+        assert!(
+            matches!(asked, Asked::Make { menu: of, .. } if of == menu),
+            "{asked:?}"
+        );
+    }
 
-        let now = next();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+    fn made(app: &mut App, terminal: &mut TestTerminal, menu: MenuId, now: Moment) {
+        app.naming = Naming::Busy;
+        let pulled = worktrees::Pulled::Opened {
+            worktree: WorktreeId::of(100).unwrap(),
+            view: ViewId::of(2).unwrap(),
+        };
+        let made = Ok(Pulled {
+            on: Machine::Local,
+            pulled,
+        });
+        app.handle_at(Event::Named(Made::Pulled { menu, made }), terminal, now)
             .unwrap();
-        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
-        app.give(SplitSide::Session, None, now.system);
-        let now = next();
-        assert!(drew(&mut app, &mut terminal, &written, now));
-
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/issues/1",
-            Pull::Agent,
-            Origin::Views,
-        );
-        assert!(app.sidebar.floating_waits());
-        app.pacing.mark_dirty();
-        let now = next();
-        assert!(drew(&mut app, &mut terminal, &written, now));
-        written.borrow_mut().clear();
-
-        let now = next();
-        press_key(&mut app, &mut terminal, SWAP.0, SWAP.1, now);
-        assert_eq!(
-            app.pane.side(),
-            SplitSide::Sidebar,
-            "Ctrl+a switches to sidebar while tackle loads"
-        );
-        assert!(app.sidebar.floating().is_none());
-        assert!(
-            app.sidebar.turning(),
-            "tackle keeps running in the background"
-        );
-        assert!(
-            drew(&mut app, &mut terminal, &written, now),
-            "dismissing the box redraws"
-        );
-
-        let before_step = app.sidebar.row_context();
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/issues/2",
-            Pull::Agent,
-            Origin::Sidebar,
-        );
-        assert_eq!(app.sidebar.holding(), Holding::Menu);
-        let now = next();
-        press_key(
-            &mut app,
-            &mut terminal,
-            KeyCode::Char('j'),
-            KeyModifiers::NONE,
-            now,
-        );
-        assert_ne!(
-            app.sidebar.row_context(),
-            before_step,
-            "j moves sidebar while tackle loads"
-        );
-        assert_eq!(app.sidebar.holding(), Holding::Nothing);
-
-        app.give(SplitSide::Session, None, now.system);
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/pull/3",
-            Pull::Worktree,
-            Origin::Views,
-        );
-        let now = next();
-        press_key(&mut app, &mut terminal, PALETTE.0, PALETTE.1, now);
-        assert!(matches!(app.over, Some(Over::Picker(_))));
-        assert!(app.sidebar.floating().is_none());
-        let now = next();
-        press_key(
-            &mut app,
-            &mut terminal,
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-            now,
-        );
-        assert!(app.over.is_none());
-
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/pull/4",
-            Pull::Worktree,
-            Origin::Views,
-        );
-        let now = next();
-        press_key(&mut app, &mut terminal, COLLAPSE.0, COLLAPSE.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Collapsed);
-        assert!(app.sidebar.floating().is_none());
-
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/issues/5",
-            Pull::Agent,
-            Origin::Views,
-        );
-        let now = next();
-        press_key(&mut app, &mut terminal, MENU.0, MENU.1, now);
-        assert!(app.sidebar.floating().is_some());
-        assert!(!app.sidebar.floating_waits());
-        let now = next();
-        press_key(
-            &mut app,
-            &mut terminal,
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-            now,
-        );
-
-        app.give(SplitSide::Session, None, now.system);
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/issues/6",
-            Pull::Agent,
-            Origin::Views,
-        );
-        let now = next();
-        press_key(&mut app, &mut terminal, LEFT.0, LEFT.1, now);
-        assert_eq!(app.pane.side(), SplitSide::Sidebar);
-
-        app.give(SplitSide::Session, None, now.system);
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/issues/7",
-            Pull::Agent,
-            Origin::Views,
-        );
-        let now = next();
-        press_key(
-            &mut app,
-            &mut terminal,
-            KeyCode::Char('a'),
-            KeyModifiers::NONE,
-            now,
-        );
-        assert!(app.sidebar.floating().is_none());
-        let now = next();
-        app.handle_at(
-            Event::Input(Input::Paste("bc".to_owned())),
-            &mut terminal,
-            now,
-        )
-        .unwrap();
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/pull/8",
-            Pull::Worktree,
-            Origin::Views,
-        );
-        let now = next();
-        app.handle_at(
-            Event::Input(Input::Paste("d".to_owned())),
-            &mut terminal,
-            now,
-        )
-        .unwrap();
-        assert!(app.sidebar.floating().is_none());
-        assert!(home_prompt_text(&mut app, system).contains("abcd"));
-
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/pull/9",
-            Pull::Worktree,
-            Origin::Views,
-        );
-        let now = next();
-        press_key(
-            &mut app,
-            &mut terminal,
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-            now,
-        );
-        assert!(app.sidebar.floating().is_none());
-        assert_eq!(app.pane.side(), SplitSide::Session);
-        assert!(home_prompt_text(&mut app, system).contains("abcd"));
     }
 
     #[test]
-    fn mouse_clicks_and_scrolls_pass_through_while_tackle_or_worktree_loads() {
+    fn a_pasted_link_puts_focus_on_its_making_view_at_once_which_turns_into_its_terminal() {
         use crate::menu::Pull;
 
-        let (mut terminal, written) = test_terminal(80, 24);
+        let (mut terminal, _written) = test_terminal(80, 24);
         let (mut app, _inbox, _state) = test_app(80, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
@@ -6820,112 +6858,225 @@ mod tests {
             .unwrap();
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
-        let now = next();
-        assert!(drew(&mut app, &mut terminal, &written, now));
 
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/issues/10",
-            Pull::Agent,
-            Origin::Views,
+        let url = "https://github.com/lorenzolfm/lune/issues/921";
+        let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, next());
+        assert_eq!(making_shown(&app), Some(menu));
+        assert!(
+            matches!(app.holder(), Holder::Terminal),
+            "the view holds the keys"
         );
-        app.pacing.mark_dirty();
+        assert!(
+            app.sidebar.floating().is_none(),
+            "no box waits over the view"
+        );
         let now = next();
-        assert!(drew(&mut app, &mut terminal, &written, now));
-        let boxed = app.drawn.boxed().expect("floating waiting box is drawn");
+        let shown = right_text(&mut app, now);
+        assert!(shown.contains("Making a worktree of #921"), "{shown}");
+        assert!(shown.contains("asking luned"), "{shown}");
+        let listed = sidebar_text(&mut app, now);
+        let row = listed.lines().find(|line| line.contains("#921"));
+        let row = row.unwrap_or_else(|| panic!("no row of #921: {listed}"));
+        assert!(row.contains("· being made"), "{row}");
+        assert!(row.contains("▌"), "the row is where lune is: {row}");
 
-        let send_mouse = |app: &mut App,
-                          terminal: &mut TestTerminal,
-                          kind: MouseEventKind,
-                          column: u16,
-                          row: u16,
-                          now: Moment| {
-            let mouse = MouseEvent {
-                kind,
-                column,
-                row,
-                modifiers: KeyModifiers::NONE,
-            };
-            app.handle_at(Event::Input(Input::Mouse(mouse)), terminal, now)
-                .unwrap();
+        let fetching = vec!["fetching origin/main".to_owned()];
+        let now = next();
+        app.handle_at(
+            Event::Doing {
+                menu,
+                now: fetching,
+            },
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        let shown = right_text(&mut app, now);
+        assert!(shown.contains("✓ asking luned"), "{shown}");
+        assert!(shown.contains("fetching origin/main"), "{shown}");
+
+        let now = next();
+        press_key(&mut app, &mut terminal, SWAP.0, SWAP.1, now);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar);
+        assert_eq!(
+            making_shown(&app),
+            Some(menu),
+            "the sidebar's keys leave the view be"
+        );
+
+        opening(&mut app, menu, url);
+        let now = next();
+        let shown = right_text(&mut app, now);
+        assert!(shown.contains("✓ fetching origin/main"), "{shown}");
+        assert!(shown.contains("⠋ opening the worktree"), "{shown}");
+
+        let now = next();
+        made(&mut app, &mut terminal, menu, now);
+        let Some(Right::Worktree(viewed)) = app.pane.right() else {
+            panic!("the made worktree is shown");
+        };
+        assert_eq!(viewed.worktree(), WorktreeId::of(100).unwrap());
+        assert!(
+            matches!(app.holder(), Holder::Terminal),
+            "its terminal holds the keys"
+        );
+        assert!(app.sidebar.making(menu).is_none());
+        let listed = sidebar_text(&mut app, now);
+        assert!(!listed.contains("#921"), "{listed}");
+    }
+
+    #[test]
+    fn a_link_whose_worktree_is_open_already_takes_its_making_view_there() {
+        use crate::menu::Pull;
+
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let now = Moment {
+            steady: start,
+            system,
+        };
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+
+        let url = "https://github.com/lorenzolfm/lune/pull/5";
+        let menu = start_test_pull(&mut app, url, Pull::Worktree, Origin::Views, now);
+        let ready = pull::Ready {
+            at: pull::At::There(sidebar::TerminalPlace::new_in("lune", 1, 100, 2)),
+            folder: luned::Directory::parse("/w/lune".to_owned()).unwrap(),
+            branch: None,
+            moved_off: false,
+            work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
+        };
+        let found = Ok(pull::Found {
+            on: Machine::Local,
+            ready,
+        });
+        app.handle_at(Event::Pulled { menu, found }, &mut terminal, now)
+            .unwrap();
+        let Some(Right::Worktree(viewed)) = app.pane.right() else {
+            panic!("the worktree that has it is shown");
+        };
+        assert_eq!(viewed.worktree(), WorktreeId::of(100).unwrap());
+        assert!(app.sidebar.making(menu).is_none());
+        assert!(
+            matches!(app.holder(), Holder::Terminal),
+            "its view holds the keys"
+        );
+    }
+
+    #[test]
+    fn a_making_that_fails_says_why_until_left_and_one_left_is_made_behind_the_view() {
+        use crate::menu::Pull;
+
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let mut tick = 0u64;
+        let mut next = || {
+            tick += 1;
+            let offset = Duration::from_secs(tick);
+            Moment {
+                steady: start + offset,
+                system: system + offset,
+            }
         };
 
         let now = next();
-        send_mouse(&mut app, &mut terminal, MouseEventKind::Moved, 1, 1, now);
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+
+        let url = "https://github.com/lorenzolfm/lune/issues/7";
+        let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, next());
+        let failed = Err("gh: no issue".to_owned());
+        let now = next();
+        app.handle_at(
+            Event::Pulled {
+                menu,
+                found: failed,
+            },
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        assert_eq!(making_shown(&app), Some(menu), "the view stays to say why");
+        let shown = right_text(&mut app, now);
+        assert!(shown.contains("No worktree of #7 was made"), "{shown}");
         assert!(
-            app.sidebar.floating_waits(),
-            "hovering does not dismiss the waiting box"
+            shown.contains("✗ lorenzolfm/lune#7: gh: no issue"),
+            "{shown}"
         );
+        let listed = sidebar_text(&mut app, now);
+        assert!(listed.contains("#7 · not made"), "{listed}");
 
         let now = next();
-        send_mouse(
+        press_key(
             &mut app,
             &mut terminal,
-            MouseEventKind::Down(MouseButton::Left),
-            boxed.x,
-            boxed.y,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
             now,
         );
+        assert_eq!(making_shown(&app), None);
         assert!(
-            app.sidebar.floating_waits(),
-            "clicking the waiting box frame stays put"
+            app.sidebar.making(menu).is_none(),
+            "a failure left is forgotten"
         );
+        let listed = sidebar_text(&mut app, now);
+        assert!(!listed.contains("#7"), "{listed}");
 
+        let url = "https://github.com/lorenzolfm/lune/issues/8";
+        let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, next());
         let now = next();
-        send_mouse(
-            &mut app,
-            &mut terminal,
-            MouseEventKind::ScrollDown,
-            1,
-            1,
-            now,
-        );
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        let listed = sidebar_text(&mut app, now);
+        assert!(listed.contains("#8 · being made"), "{listed}");
+        opening(&mut app, menu, url);
+        made(&mut app, &mut terminal, menu, now);
         assert!(
-            app.sidebar.floating().is_none(),
-            "scrolling dismisses the waiting box"
+            matches!(app.pane.right(), Some(Right::Home(_))),
+            "a worktree made behind another view takes no focus"
         );
+        let listed = sidebar_text(&mut app, now);
+        assert!(listed.contains("#8's worktree is made"), "{listed}");
 
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/pull/11",
-            Pull::Worktree,
-            Origin::Views,
-        );
-        app.pacing.mark_dirty();
+        let url = "https://github.com/lorenzolfm/lune/issues/9";
+        let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, next());
         let now = next();
-        assert!(drew(&mut app, &mut terminal, &written, now));
-        let now = next();
-        send_mouse(
-            &mut app,
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        let failed = Err("it hung up".to_owned());
+        app.handle_at(
+            Event::Pulled {
+                menu,
+                found: failed,
+            },
             &mut terminal,
-            MouseEventKind::Down(MouseButton::Left),
-            1,
-            2,
             now,
-        );
-        let now = next();
-        send_mouse(
-            &mut app,
-            &mut terminal,
-            MouseEventKind::Up(MouseButton::Left),
-            1,
-            2,
-            now,
-        );
+        )
+        .unwrap();
         assert!(
-            app.sidebar.floating().is_none(),
-            "clicking outside dismisses the waiting box"
+            app.sidebar.making(menu).is_none(),
+            "a failure not watched is said"
         );
-        assert_eq!(
-            app.pane.side(),
-            SplitSide::Sidebar,
-            "clicking the sidebar focuses it on first click"
+        let toasts: Vec<&str> = app.sidebar.notices().toasts().map(Notice::text).collect();
+        assert!(
+            toasts
+                .iter()
+                .any(|toast| toast.contains("lorenzolfm/lune#9: it hung up")),
+            "{toasts:?}"
         );
+        let listed = sidebar_text(&mut app, now);
+        assert!(!listed.contains("#9 · not made"), "{listed}");
     }
 
     #[test]
     fn waiting_floating_menus_keep_modifiers_protect_interactive_paste_and_allow_dictation() {
-        use crate::menu::Pull;
         use crossterm::event::ModifierKeyCode;
 
         let (mut terminal, written) = test_terminal(80, 24);
@@ -6943,19 +7094,22 @@ mod tests {
         };
 
         let now = next();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+        app.handle_at(Event::Daemon(Ok(swept_host())), &mut terminal, now)
             .unwrap();
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.give(SplitSide::Session, None, now.system);
+        let swept = app.context();
+        assert!(
+            swept.fits(crate::actions::Action::DeleteMerged),
+            "the worktree's clone can be swept: {swept:?}"
+        );
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
         let now = next();
         assert!(drew(&mut app, &mut terminal, &written, now));
 
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/issues/20",
-            Pull::Agent,
-            Origin::Views,
-        );
+        float_sweep(&mut app, &swept);
         app.pacing.mark_dirty();
         let now = next();
         assert!(drew(&mut app, &mut terminal, &written, now));
@@ -7000,12 +7154,7 @@ mod tests {
         assert!(app.sidebar.turning());
 
         app.give(SplitSide::Collapsed, None, now.system);
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/issues/21",
-            Pull::Agent,
-            Origin::Views,
-        );
+        float_sweep(&mut app, &swept);
         assert!(
             matches!(app.take_dictation_target(), Some(Where::Session(_))),
             "dictation starts on Collapsed while a waiting menu floats"
@@ -7013,12 +7162,7 @@ mod tests {
         assert!(app.sidebar.floating().is_none());
 
         app.give(SplitSide::Sidebar, None, now.system);
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/issues/22",
-            Pull::Agent,
-            Origin::Views,
-        );
+        float_sweep(&mut app, &swept);
         app.sidebar.notify(Level::Error, "keep me".to_owned());
         assert!(
             app.take_dictation_target().is_none(),
@@ -7084,12 +7228,7 @@ mod tests {
             "the toast survives the pass-through sidebar key"
         );
 
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/pull/24",
-            Pull::Worktree,
-            Origin::Views,
-        );
+        float_sweep(&mut app, &swept);
         assert!(app.sidebar.floating_waits());
         let now = next();
         press_key(&mut app, &mut terminal, SWAP.0, SWAP.1, now);
@@ -7108,12 +7247,7 @@ mod tests {
         assert!(drew(&mut app, &mut terminal, &written, now));
         written.borrow_mut().clear();
 
-        start_test_pull(
-            &mut app,
-            "https://github.com/lorenzolfm/lune/pull/23",
-            Pull::Worktree,
-            Origin::Views,
-        );
+        float_sweep(&mut app, &swept);
         app.pacing.mark_dirty();
         let now = next();
         assert!(drew(&mut app, &mut terminal, &written, now));

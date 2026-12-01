@@ -41,6 +41,14 @@ pub struct Asking {
 
 pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
     let due = Due::new(events, move |found| Event::Pulled { menu, found });
+    let telling = events.clone();
+    let asked = move |on: &Machine, pasted: &Pasted| {
+        let told = |now: Vec<String>| {
+            let now = now.into_iter().map(|doing| said_on(on, doing)).collect();
+            let _app_gone = telling.send(Event::Doing { menu, now });
+        };
+        asked(on, pasted, told)
+    };
     let Asking {
         on,
         work,
@@ -74,10 +82,21 @@ fn issue_link(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link,
     Ok(remote.on.issue(number))
 }
 
-fn asked(on: &Machine, pasted: &Pasted) -> Result<links::Ready<usize>, Unready> {
+fn asked(
+    on: &Machine,
+    pasted: &Pasted,
+    told: impl FnMut(Vec<String>),
+) -> Result<links::Ready<usize>, Unready> {
     Luned::on(on, reach::ANSWER)
         .map_err(Unready::Failed)?
-        .paste(pasted)
+        .paste(pasted, told)
+}
+
+fn said_on(on: &Machine, doing: String) -> String {
+    match on {
+        Machine::Local => doing,
+        Machine::Remote(destination) => format!("{destination}: {doing}"),
+    }
 }
 
 fn first_found(

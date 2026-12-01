@@ -2439,6 +2439,18 @@ impl InteractiveMenu {
         }
     }
 
+    #[must_use]
+    pub fn wrong(&self) -> Option<&str> {
+        match &self.stage {
+            InteractiveStage::PullChoosing { wrong, .. } => wrong.as_deref(),
+            InteractiveStage::Choosing(_)
+            | InteractiveStage::Planning { .. }
+            | InteractiveStage::Asking { .. }
+            | InteractiveStage::Swept { .. }
+            | InteractiveStage::Typing { .. } => None,
+        }
+    }
+
     pub fn paste(&mut self, text: &str) -> bool {
         let InteractiveStage::Typing { chain, .. } = &mut self.stage else {
             return false;
@@ -3217,6 +3229,21 @@ impl WaitingMenu {
             | WaitingStage::Rebasing { .. }
             | WaitingStage::ResolvingIssue { .. }
             | WaitingStage::OpeningPulled { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn makes(&self) -> Option<String> {
+        match &self.stage {
+            WaitingStage::Pulling { work, .. } | WaitingStage::OpeningPulled { work } => {
+                Some(work.tab())
+            }
+            WaitingStage::ResolvingIssue { number, .. } => Some(format!("#{number}")),
+            WaitingStage::Sweeping { .. }
+            | WaitingStage::Pruning { .. }
+            | WaitingStage::Reading { .. }
+            | WaitingStage::Fetching { .. }
+            | WaitingStage::Rebasing { .. } => None,
         }
     }
 

@@ -42,6 +42,7 @@ use crate::api::keep_image_request::{Image, Part};
 use crate::api::list_repositories_response::Repository;
 use crate::api::list_skills_response::Skill;
 use crate::api::make_worktree_response::Landed;
+use crate::api::paste_response;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, ControlFlowRequest, FileIssueRequest, FileIssueResponse,
@@ -66,7 +67,7 @@ use crate::hardware;
 use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Filing, Remote, Unfiled};
 use crate::layouts::{self, Root, Rooted, Unrooted};
-use crate::links::{self, Branch, Of, Pasted, Unready};
+use crate::links::{self, Branch, Doings, Of, Pasted, Unready};
 use crate::mux::Failure;
 use crate::mux::own::api::{FromViewer, ToViewer};
 use crate::mux::own::viewer;
@@ -1071,7 +1072,18 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer)));
         }
         let holders = holders(&self.host_local().await?.into_local().projects)?;
-        let answer = late(move || pasted.answer(&holders).map_err(unready));
+        if !pasted.tells_doing() {
+            let answer = late(move || pasted.answer(&holders, &Doings::quiet()).map_err(unready));
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let answer = late_telling(DOINGS_HELD, move |tell| {
+            let doing = |now| PasteResponse {
+                doing: Some(paste_response::Doing { now }),
+                ..PasteResponse::default()
+            };
+            let doings = Doings::telling(move |now| tell(doing(now)));
+            pasted.answer(&holders, &doings).map_err(unready)
+        });
         Ok(Response::new(self.counted(answer)))
     }
 
@@ -1926,6 +1938,28 @@ where
     let (answer, answered) = tokio::sync::mpsc::channel(1);
     task::spawn(async move {
         let done = match task::spawn_blocking(job).await {
+            Ok(done) => done,
+            Err(error) => Err(unfinished(&error)),
+        };
+        let _ = answer.send(done).await;
+    });
+    ReceiverStream::new(answered)
+}
+
+const DOINGS_HELD: usize = 16;
+
+fn late_telling<T, J>(held: usize, job: J) -> ReceiverStream<Result<T, Status>>
+where
+    T: Send + 'static,
+    J: FnOnce(Box<dyn Fn(T) + Send + Sync>) -> Result<T, Status> + Send + 'static,
+{
+    let (answer, answered) = tokio::sync::mpsc::channel(held);
+    let telling = answer.clone();
+    let tell = Box::new(move |told: T| {
+        let _gone = telling.blocking_send(Ok(told));
+    });
+    task::spawn(async move {
+        let done = match task::spawn_blocking(move || job(tell)).await {
             Ok(done) => done,
             Err(error) => Err(unfinished(&error)),
         };
