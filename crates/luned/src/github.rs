@@ -226,11 +226,12 @@ fn host_of(url: &str) -> Option<&str> {
 
 fn parse(said: &[u8]) -> Result<Pulled, String> {
     let viewed: Viewed = serde_json::from_slice(said).map_err(|error| error.to_string())?;
-    let statuses_pending = checks::statuses_pending(viewed.status_check_rollup.as_ref());
+    let rollup = checks::rolled_up(viewed.status_check_rollup);
+    let statuses_pending = rollup.is_none_or(|rollup| rollup.statuses_pending);
     let state = match viewed.state {
         Stands::Open => State::Open {
             draft: viewed.is_draft,
-            checks: checks::rolled_up(viewed.status_check_rollup),
+            checks: rollup.map(|rollup| rollup.checks),
             mergeability: viewed.mergeable.map(GhMergeability::into_protocol),
         },
         Stands::Merged => State::Merged,
@@ -1859,6 +1860,8 @@ mod tests {
         assert_eq!(rolled(&format!("[{status}]")), Ok(true));
         assert_eq!(rolled(&format!("[{run}]")), Ok(false));
         assert_eq!(rolled("null"), Ok(false));
+        let unread = r#"[{"__typename":"CheckRun","name":1}]"#;
+        assert_eq!(rolled(unread), Ok(true), "what does not read is polled");
     }
 
     #[test]
