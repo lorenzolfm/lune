@@ -157,6 +157,14 @@ impl Making {
             Ending::Failed(_) => format!("No worktree of {}{at} was made", self.of),
         };
         let mut lines = vec![Line::from(Span::styled(title, bold)), Line::default()];
+        if let Ending::Failed(why) = &self.ending {
+            lines.push(Line::from(vec![
+                Span::styled(FAILED, Style::new().fg(ERROR)),
+                Span::raw(" "),
+                Span::styled(why.clone(), Style::new().fg(ERROR)),
+            ]));
+            lines.push(Line::default());
+        }
         let going = self.failed().is_none();
         for step in &self.steps {
             let (glyph, style, said) = match (step.now, going) {
@@ -172,14 +180,6 @@ impl Making {
                 Span::styled(glyph, style),
                 Span::raw(" "),
                 Span::styled(step.said.clone(), said),
-            ]));
-        }
-        if let Ending::Failed(why) = &self.ending {
-            lines.push(Line::default());
-            lines.push(Line::from(vec![
-                Span::styled(FAILED, Style::new().fg(ERROR)),
-                Span::raw(" "),
-                Span::styled(why.clone(), Style::new().fg(ERROR)),
             ]));
         }
         lines
@@ -249,10 +249,10 @@ mod tests {
                 "",
                 "  No worktree of #7 on far was made",
                 "",
+                "  ✗ git fetch: it failed",
+                "",
                 "  ✓ asking luned",
                 "  · fetching origin/main",
-                "",
-                "  ✗ git fetch: it failed",
             ]
         );
     }

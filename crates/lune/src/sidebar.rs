@@ -73,7 +73,7 @@ use crate::making::Making;
 use crate::menu::{
     self, AllKeys, Begun, Briefed, Choice, Context, Cwd, Did, Done, Focus, Folder, Hint,
     InteractiveMenu, Label, Menu, MenuId, Origin, ProjectTarget, PullTarget, PullWants, Pulls, Ran,
-    Rename, Top, ViewKind, ViewRow, WaitingMenu, Wants, WorktreeRow,
+    Rename, Top, ViewKind, ViewRow, WaitingMenu, Wants, Watched, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
@@ -7150,7 +7150,12 @@ impl SidebarState {
         if let Some(off_branch) = waiting.off_branch(&found) {
             self.notify(Level::Warn, off_branch);
         }
-        let did = waiting.pulled(found);
+        let watched = if self.making_here == Some(menu) {
+            Watched::Shown
+        } else {
+            Watched::Behind
+        };
+        let did = waiting.pulled(found, watched);
         self.making_did(menu, taken, did)
     }
 
@@ -9869,7 +9874,11 @@ fn row_lines(
             let room = width.saturating_sub(WORKTREE + 1);
             let named = cells(of).min(room);
             let shown = cut(of, room);
-            let worded = cut(word, room.saturating_sub(named));
+            let worded = if named + cells(word) <= room {
+                word
+            } else {
+                ""
+            };
             let cuts = cut_at(0, WORKTREE, of, room).into_iter().collect();
             let spans = vec![
                 margin(*here),

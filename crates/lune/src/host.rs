@@ -5171,7 +5171,7 @@ impl App {
             };
             return self
                 .sidebar
-                .notify(level, format!("menu: {of}'s worktree is made{why}"));
+                .notify(level, format!("menu: {of}'s worktree is ready{why}"));
         }
         let (worktree, focus, unrun) = match pulled {
             worktrees::Pulled::Went(worktree) => (worktree, None, None),
@@ -6967,6 +6967,55 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_for_a_worktree_open_behind_another_view_starts_there_without_taking_focus() {
+        use crate::menu::Pull;
+
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(160),
+        };
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+
+        let url = "https://github.com/lorenzolfm/lune/issues/5";
+        let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, now);
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        let ready = pull::Ready {
+            at: pull::At::There(sidebar::TerminalPlace::new_in("lune", 1, 100, 2)),
+            folder: luned::Directory::parse("/w/lune".to_owned()).unwrap(),
+            branch: None,
+            moved_off: false,
+            work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
+        };
+        let found = Ok(pull::Found {
+            on: Machine::Local,
+            ready,
+        });
+        let asked = app.sidebar.pulled(menu, found);
+        assert!(
+            matches!(&asked, Asked::Make { menu: of, agent: Some(_), .. } if *of == menu),
+            "{asked:?}"
+        );
+        assert!(
+            matches!(app.pane.right(), Some(Right::Home(_))),
+            "the view the user went to keeps the keys"
+        );
+        made(&mut app, &mut terminal, menu, now);
+        assert!(matches!(app.pane.right(), Some(Right::Home(_))));
+        let toasts: Vec<&str> = app.sidebar.notices().toasts().map(Notice::text).collect();
+        assert!(
+            toasts
+                .iter()
+                .any(|toast| toast.contains("#5's worktree is ready")),
+            "{toasts:?}"
+        );
+    }
+
+    #[test]
     fn a_making_that_fails_says_why_until_left_and_one_left_is_made_behind_the_view() {
         use crate::menu::Pull;
 
@@ -7041,8 +7090,13 @@ mod tests {
             matches!(app.pane.right(), Some(Right::Home(_))),
             "a worktree made behind another view takes no focus"
         );
-        let listed = sidebar_text(&mut app, now);
-        assert!(listed.contains("#8's worktree is made"), "{listed}");
+        let toasts: Vec<&str> = app.sidebar.notices().toasts().map(Notice::text).collect();
+        assert!(
+            toasts
+                .iter()
+                .any(|toast| toast.contains("#8's worktree is ready")),
+            "{toasts:?}"
+        );
 
         let url = "https://github.com/lorenzolfm/lune/issues/9";
         let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, next());

@@ -2088,6 +2088,12 @@ pub enum Did {
     Closed(Done),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watched {
+    Shown,
+    Behind,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PullWants {
     Pull(Work, Wanted),
@@ -3403,7 +3409,7 @@ impl WaitingMenu {
         )
     }
 
-    pub fn pulled(self, found: Result<Found, String>) -> Did {
+    pub fn pulled(self, found: Result<Found, String>, watched: Watched) -> Did {
         let WaitingMenu {
             number,
             context,
@@ -3448,6 +3454,10 @@ impl WaitingMenu {
                 Wants::Nothing,
             );
         }
+        let at = match (at, watched, pulls) {
+            (At::There(_), Watched::Behind, Pulls::Agent(_) | Pulls::Ship(_)) => At::Unopened,
+            (at, Watched::Shown | Watched::Behind, _) => at,
+        };
         let origin = context.origin;
         if let Pulls::Ship(harness) = pulls {
             let prompt = match &readied {
@@ -7039,7 +7049,7 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         for (key, agent) in [('w', None), ('r', Some(argv(review.clone())))] {
-            let (menu, wants) = waits(pulling(key).pulled(ready(At::Unopened)));
+            let (menu, wants) = waits(pulling(key).pulled(ready(At::Unopened), Watched::Shown));
             let (cwd, name) = (directory(&folder), "#2736".to_owned());
             assert_eq!(wants, Wants::Make { cwd, name, agent });
             assert_eq!(
@@ -7057,10 +7067,10 @@ mod tests {
         let there = || At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
         let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
         assert_eq!(
-            closed(pulling('w').pulled(ready(there()))),
+            closed(pulling('w').pulled(ready(there()), Watched::Shown)),
             Done::Go(Machine::Local, place)
         );
-        let done = closed(pulling('r').pulled(ready(there())));
+        let done = closed(pulling('r').pulled(ready(there()), Watched::Shown));
         let opens = agent(review);
         let view = ViewKey::terminal(9);
         assert_eq!(
@@ -7102,7 +7112,7 @@ mod tests {
             moved_off: false,
             work,
         };
-        let (_, wants) = waits(menu.pulled(Ok(here(ready))));
+        let (_, wants) = waits(menu.pulled(Ok(here(ready)), Watched::Shown));
         let review = [
             "pi",
             "/skill:thermo-nuclear-review https://github.com/cashubtc/cdk/pull/2736",
@@ -7140,7 +7150,7 @@ mod tests {
             moved_off: false,
             work: Readied::Link(link),
         };
-        let (_, wants) = waits(menu.pulled(Ok(here(ready))));
+        let (_, wants) = waits(menu.pulled(Ok(here(ready)), Watched::Shown));
         let tackle = [
             "claude",
             "--",
@@ -7164,7 +7174,7 @@ mod tests {
             moved_off: true,
             work: Readied::Link(link),
         };
-        let (menu, wants) = stays(menu.pulled(Ok(here(ready))));
+        let (menu, wants) = stays(menu.pulled(Ok(here(ready)), Watched::Shown));
         assert_eq!(wants, Wants::Nothing);
         let refused = [
             "─ #2736 ──────── cashubtc/cdk ─",
@@ -7203,7 +7213,7 @@ mod tests {
             moved_off: true,
             work: Readied::Link(pull_request()),
         };
-        let (menu, wants) = stays(pulling('r').pulled(Ok(here(ready.clone()))));
+        let (menu, wants) = stays(pulling('r').pulled(Ok(here(ready.clone())), Watched::Shown));
         assert_eq!(wants, Wants::Nothing);
         assert_eq!(
             text(&menu.lines(31, 12, SpinnerFrame::REST).0),
@@ -7226,7 +7236,7 @@ mod tests {
         let found = Ok(here(ready));
         let note = "#2736's worktree is on stacked, not the pull request's head branch";
         assert_eq!(menu.off_branch(&found).as_deref(), Some(note));
-        let (_, wants) = waits(menu.pulled(found));
+        let (_, wants) = waits(menu.pulled(found, Watched::Shown));
         let (cwd, name) = (directory("/w/cdk/feat"), "#2736".to_owned());
         assert_eq!(
             wants,
@@ -7251,7 +7261,7 @@ mod tests {
         let shipping = |agent| InteractiveMenu::pull(id(), view_row(), link(), agent);
         let (menu, wants) = waits(shipping(Harness::Pi).key(&char('s')));
         assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
-        let (_, wants) = waits(menu.pulled(Ok(here(ready(At::Unopened)))));
+        let (_, wants) = waits(menu.pulled(Ok(here(ready(At::Unopened))), Watched::Shown));
         assert_eq!(
             wants,
             Wants::MakeAndShip {
@@ -7263,12 +7273,19 @@ mod tests {
         );
         let (menu, _) = waits(shipping(Harness::Pi).key(&char('s')));
         let there = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
-        let done = closed(menu.pulled(Ok(here(ready(there)))));
+        let done = closed(menu.pulled(Ok(here(ready(there))), Watched::Shown));
         let Done::StartFlow { harness, go, .. } = done else {
             panic!("a worktree that is open ships where it is: {done:?}");
         };
         assert_eq!(harness, FlowHarness::Pi);
         assert_eq!(go, Some(Place::View(ViewPlace::new_in("cdk", 2, 1, 9))));
+        let (menu, _) = waits(shipping(Harness::Pi).key(&char('s')));
+        let there = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
+        let (_, wants) = waits(menu.pulled(Ok(here(ready(there))), Watched::Behind));
+        assert!(
+            matches!(wants, Wants::MakeAndShip { .. }),
+            "a worktree open behind another view ships through luned: {wants:?}"
+        );
 
         let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
         assert_eq!(
@@ -7321,7 +7338,7 @@ mod tests {
                 real: real.to_owned(),
             },
         };
-        let (_, wants) = waits(menu.pulled(Ok(here(ready()))));
+        let (_, wants) = waits(menu.pulled(Ok(here(ready())), Watched::Shown));
         let command = [
             "claude",
             "--allowedTools",
@@ -7340,11 +7357,11 @@ mod tests {
         let pressed = |key: char| {
             waits(InteractiveMenu::pull(id(), view_row(), file(), CLAUDE).key(&char(key))).0
         };
-        let (_, wants) = waits(pressed('w').pulled(Ok(here(ready()))));
+        let (_, wants) = waits(pressed('w').pulled(Ok(here(ready())), Watched::Shown));
         assert_eq!(wants, made(None));
 
         assert_eq!(
-            closed(pressed('w').pulled(Err("no such file".to_owned()))),
+            closed(pressed('w').pulled(Err("no such file".to_owned()), Watched::Shown)),
             Done::Wrong("menu: docs/plans/sync-rework.md: no such file".to_owned())
         );
 
@@ -7356,7 +7373,7 @@ mod tests {
             ..ready()
         };
         assert_eq!(
-            closed(pressed('t').pulled(Ok(here(bell)))),
+            closed(pressed('t').pulled(Ok(here(bell)), Watched::Shown)),
             Done::Wrong(
                 "menu: docs/plans/sync-rework.md: a command line holds a control character"
                     .to_owned()
@@ -7383,11 +7400,12 @@ mod tests {
         let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
         let there = ready(At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9)));
         assert_eq!(
-            closed(pulling_on(row(), 'w').pulled(there)),
+            closed(pulling_on(row(), 'w').pulled(there, Watched::Shown)),
             Done::Go(vps(), place)
         );
         for asked in [row(), Context::of_machine(vps(), Origin::Sidebar)] {
-            let (menu, wants) = waits(pulling_on(asked, 'w').pulled(ready(At::Unopened)));
+            let (menu, wants) =
+                waits(pulling_on(asked, 'w').pulled(ready(At::Unopened), Watched::Shown));
             assert!(matches!(wants, Wants::Make { .. }), "{wants:?}");
             assert_eq!(
                 menu.context(),
@@ -7415,7 +7433,7 @@ mod tests {
         let rows = [session_row(), view_row(), local_header()];
         for row in rows {
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
-            let done = closed(pulling_on(row.clone(), 'r').pulled(found(at)));
+            let done = closed(pulling_on(row.clone(), 'r').pulled(found(at), Watched::Shown));
             assert!(matches!(
                 done,
                 Done::Open { on, view, .. } if on == vps() && view == ViewKey::terminal(9)
@@ -7423,10 +7441,22 @@ mod tests {
 
             let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
-            let goes = pulling_on(row.clone(), 'w').pulled(found(at));
+            let goes = pulling_on(row.clone(), 'w').pulled(found(at), Watched::Shown);
+            assert_eq!(closed(goes), Done::Go(vps(), place.clone()));
+
+            let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
+            let behind = pulling_on(row.clone(), 'r').pulled(found(at), Watched::Behind);
+            let (_, wants) = waits(behind);
+            assert!(
+                matches!(wants, Wants::Make { agent: Some(_), .. }),
+                "an agent behind another view starts through luned: {wants:?}"
+            );
+            let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
+            let goes = pulling_on(row.clone(), 'w').pulled(found(at), Watched::Behind);
             assert_eq!(closed(goes), Done::Go(vps(), place));
 
-            let (menu, wants) = waits(pulling_on(row, 'r').pulled(found(At::Unopened)));
+            let (menu, wants) =
+                waits(pulling_on(row, 'r').pulled(found(At::Unopened), Watched::Shown));
             assert!(matches!(wants, Wants::Make { .. }), "{wants:?}");
             assert_eq!(menu.context(), &Context::of_machine(vps(), Origin::Sidebar));
         }
