@@ -482,7 +482,7 @@ impl Asker {
         match view(dir, &asked, &self.forks)? {
             Answer::Stayed(found) => Ok(found),
             Answer::Partly { why, .. } => Err(why),
-            Answer::Moved => Err(format!("{dir} moved off {branch} as gh answered")),
+            Answer::Moved => Err(format!("{dir} is not on {branch}")),
         }
     }
 

@@ -294,28 +294,22 @@ fn status(dir: &Dir, placed: &Placed, common: Option<&AbsPath>) -> Stood {
                 let GitStatus::Checkout { head, .. } = &mut status else {
                     return (status, None);
                 };
-                if matches!(head, Head::Detached) {
-                    match rebasing(dir) {
-                        Ok(Some(name)) => {
-                            *head = Head::Rebasing {
-                                name,
-                                changed: None,
-                            };
-                        }
-                        Ok(None) => return (status, None),
-                        Err(why) => {
-                            let why = format!(
-                                "git in {dir} did not say which branch is being rebased: {why}"
-                            );
-                            return (status, Some(why));
-                        }
-                    }
-                }
                 let uncounted = match head {
                     Head::Branch { name, changed, .. } | Head::Rebasing { name, changed } => {
                         counted(dir, name.as_str(), changed)
                     }
-                    Head::Detached => unreachable!("a detached head became Rebasing or returned"),
+                    Head::Detached => match rebasing(dir) {
+                        Ok(None) => None,
+                        Ok(Some(name)) => {
+                            let mut changed = None;
+                            let uncounted = counted(dir, name.as_str(), &mut changed);
+                            *head = Head::Rebasing { name, changed };
+                            uncounted
+                        }
+                        Err(why) => Some(format!(
+                            "git in {dir} did not say which branch is being rebased: {why}"
+                        )),
+                    },
                 };
                 (status, uncounted)
             })
@@ -645,20 +639,16 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
             .map_err(|error| format!("git could not be run: {error}"))
     };
     let head_branch = match branch(dir)? {
-        Some(branch) => Some(branch),
-        None => match rebasing(dir) {
-            Ok(rebased) => rebased.map(|branch| branch.as_str().to_owned()),
-            Err(why) => {
-                log::say(&format!(
-                    "git in {dir} did not say which branch is being rebased, so the view compares with HEAD: {why}"
-                ));
-                None
-            }
-        },
+        Some(branch) => Said::new(branch),
+        None => rebasing(dir).unwrap_or_else(|why| {
+            log::say(&format!(
+                "git in {dir} did not say which branch is being rebased, so the view compares with HEAD: {why}"
+            ));
+            None
+        }),
     };
     let head = head_branch
         .clone()
-        .and_then(Said::new)
         .unwrap_or_else(|| Said::new("HEAD".to_owned()).expect("HEAD is non-empty"));
     let (fork, base) = patch_base(dir, head_branch.as_deref(), &git)?;
     let patch_limit = u64::try_from(PATCH_BYTES_MAX).expect("PATCH_BYTES_MAX fits u64");
