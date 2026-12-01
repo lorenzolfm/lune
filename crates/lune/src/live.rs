@@ -68,6 +68,10 @@ impl<R> Default for Missing<R> {
 }
 
 impl<R: Runs> Missing<R> {
+    pub fn due(&self) -> Option<Instant> {
+        self.since.values().min().map(|since| *since + GONE)
+    }
+
     pub fn gone(&mut self, kept: &BTreeSet<R>, live: Option<&Lists>, at: Instant) -> BTreeSet<R> {
         self.since.retain(|mark, _| kept.contains(mark));
         self.ran_on.retain(|mark, _| kept.contains(mark));

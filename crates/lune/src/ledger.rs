@@ -120,6 +120,7 @@ pub struct Ledger<M> {
     leftovers: BTreeSet<M>,
     shared: Shared,
     unfinished: String,
+    revision: u64,
 }
 
 impl<M> Default for Ledger<M> {
@@ -129,6 +130,7 @@ impl<M> Default for Ledger<M> {
             leftovers: BTreeSet::new(),
             shared: Shared::Alone,
             unfinished: state::unfinished(),
+            revision: 0,
         }
     }
 }
@@ -179,6 +181,17 @@ impl<M: Mark> Ledger<M> {
         self.moments.keys().chain(&self.leftovers).copied()
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn moved(&mut self) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("a ledger's revision does not run out");
+    }
+
     pub fn set(&mut self, mark: M, moment: Option<SystemTime>) -> bool {
         let mut lost = false;
         if let Shared::Through(dir) = &self.shared
@@ -187,10 +200,13 @@ impl<M: Mark> Ledger<M> {
             self.shared = Shared::Lost(why);
             lost = true;
         }
-        match moment {
-            Some(moment) => self.moments.insert(mark, moment),
-            None => self.moments.remove(&mark),
+        let moved = match moment {
+            Some(moment) => self.moments.insert(mark, moment).is_none(),
+            None => self.moments.remove(&mark).is_some(),
         };
+        if moved {
+            self.moved();
+        }
         lost
     }
 
@@ -223,6 +239,9 @@ impl<M: Mark> Ledger<M> {
                 None => leftovers.extend(of_file::<M>(name)),
             }
         }
+        if leftovers != self.leftovers || !moments.keys().eq(self.moments.keys()) {
+            self.moved();
+        }
         self.leftovers = leftovers;
         if moments == self.moments {
             return false;
@@ -241,7 +260,11 @@ impl<M: Mark> Ledger<M> {
                 lost |= self.set(*mark, None);
             }
         }
+        let leftovers = self.leftovers.len();
         self.leftovers.retain(|mark| !gone.contains(mark));
+        if self.leftovers.len() < leftovers {
+            self.moved();
+        }
         assert!(
             self.kept().all(|mark| !gone.contains(&mark)),
             "a ledger keeps no mark it forgot"

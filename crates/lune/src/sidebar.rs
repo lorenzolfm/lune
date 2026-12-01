@@ -2450,6 +2450,11 @@ mod sealed {
 
 pub use sealed::Sidebar;
 
+enum Live {
+    Unlisted,
+    Listed(Option<Lists>),
+}
+
 pub struct SidebarState {
     host: Option<Host>,
     this: String,
@@ -2458,6 +2463,7 @@ pub struct SidebarState {
     seat_name: Option<String>,
     folds: Folds,
     news: News,
+    live: Live,
     agent: Kept,
     shelves: Vec<Shelf>,
     unheard: Vec<Unheard>,
@@ -3350,6 +3356,7 @@ impl SidebarState {
             seat_name: None,
             folds,
             news,
+            live: Live::Unlisted,
             agent,
             shelves: Vec::new(),
             unheard: Vec::new(),
@@ -3455,6 +3462,7 @@ impl SidebarState {
     }
 
     fn shelve(&mut self, host: &Host) {
+        self.live = Live::Unlisted;
         self.shelves = shelves(host);
         let shelves = &mut self.shelves;
         self.unheard.retain(|unheard| {
@@ -3571,8 +3579,16 @@ impl SidebarState {
             changed = true;
         }
         changed |= lost;
-        let live = self.live();
-        changed |= self.news.listed(live.as_ref(), now.steady);
+        let heard = matches!(self.live, Live::Unlisted);
+        if heard {
+            self.live = Live::Listed(self.live());
+        }
+        if heard || self.news.relists(now.steady) {
+            let Live::Listed(live) = &self.live else {
+                unreachable!("the live lists are listed above");
+            };
+            changed |= self.news.listed(live.as_ref(), now.steady);
+        }
         changed
     }
 
@@ -3638,6 +3654,7 @@ impl SidebarState {
         }
         log::say(&format!("luned: {why}"));
         self.away = Some(why);
+        self.live = Live::Unlisted;
         true
     }
 
@@ -7698,10 +7715,17 @@ impl SidebarState {
             count,
             "the sidebar's laid-out row count matches its state before drawing"
         );
-        let mut drawn: Vec<Line<'static>> = Vec::new();
+        let inside = inside(area);
+        assert_eq!(
+            laid.room, room,
+            "the sidebar's laid-out room matches its state before drawing"
+        );
+        let shown = top..top + room;
+        let mut drawn: Vec<Line<'static>> = Vec::with_capacity(room);
         let mut numbers = Vec::new();
         let mut cuts = Vec::new();
         let mut marks = Vec::with_capacity(count);
+        let mut line = 0;
         for index in 0..count {
             let at = landed.as_ref().map_or(index, |order| order[index]);
             let row = &self.rows[at];
@@ -7715,6 +7739,11 @@ impl SidebarState {
                 row.height(),
                 "each rendered row matches its laid-out height"
             );
+            let first = line + row.gap();
+            line = first + row.own();
+            if line <= shown.start || first >= shown.end {
+                continue;
+            }
             let lights = |(rows, home, _): &&(Range<usize>, Option<usize>, Color)| {
                 rows.contains(&at) || *home == Some(at)
             };
@@ -7727,14 +7756,12 @@ impl SidebarState {
                 spinner_visible,
             } = row_lines(row, width, spinner_frame, wall);
             assert_eq!(row_drawn.len(), row.own(), "a row draws the lines it takes");
-            drawn.resize(drawn.len() + row.gap(), Line::default());
             if !lifted {
                 numbers.extend(row_numbers.into_iter().map(|number| NumberAt {
-                    line: drawn.len() + number.line,
+                    line: first + number.line,
                     ..number
                 }));
             }
-            let first = drawn.len();
             let since = row.since();
             if spinner_visible || since.is_some() {
                 marks.push(RowMark {
@@ -7747,22 +7774,28 @@ impl SidebarState {
                 line: first + cut.line,
                 ..cut
             }));
-            for mut line in row_drawn {
+            let from = first.max(shown.start);
+            assert!(
+                drawn.len() <= from - shown.start,
+                "rows are drawn top to bottom"
+            );
+            drawn.resize(from - shown.start, Line::default());
+            let on_screen = row_drawn
+                .into_iter()
+                .skip(from - first)
+                .take(shown.end - from);
+            for mut drawn_line in on_screen {
                 if let Some(background) = background {
-                    line = line.patch_style(Style::new().bg(background));
+                    drawn_line = drawn_line.patch_style(Style::new().bg(background));
                 }
-                drawn.push(line);
+                drawn.push(drawn_line);
             }
+            assert!(drawn.len() <= room, "only the lines in room are drawn");
         }
         assert_eq!(
             top,
-            top.min(drawn.len().saturating_sub(1)),
+            top.min(line.saturating_sub(1)),
             "the scroll offset is clamped before drawing"
-        );
-        let inside = inside(area);
-        assert_eq!(
-            laid.room, room,
-            "the sidebar's laid-out room matches its state before drawing"
         );
         assert_eq!(
             laid.notes_y, geometry.notes_y,
@@ -7783,7 +7816,6 @@ impl SidebarState {
             "a stale sweep is cleared before drawing"
         );
         let notes_visible = height - geometry.notes_from;
-        let shown = top..top + room;
         let cadence = if width == 0 {
             Cadence::default()
         } else {
@@ -7820,7 +7852,7 @@ impl SidebarState {
                 Style::new().add_modifier(Modifier::DIM),
             ));
         }
-        lines.extend(drawn.into_iter().skip(top).take(room));
+        lines.extend(drawn);
         lines.resize(geometry.notes_from, Line::default());
         let joins = note_goes_on
             .iter()
@@ -9929,6 +9961,7 @@ mod tests {
     use ratatui::buffer::Cell;
 
     use super::*;
+    use crate::live::GONE;
     use crate::pull::{At, Readied, Ready};
     use crate::spots::Hit;
     use luned::rebases;
@@ -14862,6 +14895,41 @@ mod tests {
             assert_eq!(number_spot(&drawn, 21), columns(21, "#12"));
             let on = drawn.at(Position::new(columns(6, "#246")[0], 6));
             assert_eq!(on, Some(Hit::Number(link())));
+        }
+    }
+
+    #[test]
+    fn a_scrolled_sidebar_draws_the_lines_a_tall_one_draws_below_its_top() {
+        for mut sidebar in [two_sessions(), pulls()] {
+            sidebar.focus(Keys::Terminal, test_wall());
+            let tall = Rect::new(0, 0, 32, 64);
+            let mut whole = Buffer::empty(tall);
+            sidebar.place_rows(tall);
+            let _ = sidebar.draw_rows(&mut whole, tall, test_wall());
+            let Viewport::Expanded { laid, .. } = &sidebar.viewport else {
+                panic!("a placed sidebar is expanded");
+            };
+            let lines: usize = laid.rows.iter().map(|(_, height)| height).sum();
+            assert!(HEADER + lines <= laid.room);
+            let short = Rect::new(0, 0, 32, 7);
+            for top in 0..lines {
+                sidebar.place_rows(short);
+                sidebar.set_top(top);
+                let Viewport::Expanded { laid, .. } = &sidebar.viewport else {
+                    panic!("a placed sidebar is expanded");
+                };
+                assert!(lines > laid.room, "the short sidebar scrolls");
+                assert_eq!(laid.top, top, "nothing lit moves the rows");
+                let (rows, below) = (HEADER + laid.room, laid.top);
+                let mut buffer = Buffer::empty(short);
+                let _ = sidebar.draw_rows(&mut buffer, short, test_wall());
+                for y in u16::try_from(HEADER).unwrap()..u16::try_from(rows).unwrap() {
+                    let from = y + u16::try_from(below).unwrap();
+                    for x in 0..short.width - 1 {
+                        assert_eq!(buffer[(x, y)], whole[(x, from)], "top {below}, ({x}, {y})");
+                    }
+                }
+            }
         }
     }
 
@@ -21153,6 +21221,40 @@ mod tests {
 
         let mut buffer = Buffer::empty(framed);
         let _ = sidebar.draw(&mut buffer, framed, wall);
+    }
+
+    #[test]
+    fn a_closed_view_s_mark_goes_once_it_stays_gone_with_no_new_host() {
+        let mut sidebar = own_two_sessions();
+        let older = |view| own_view_of("older", 1, view);
+        sit(&mut sidebar, &older(2));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let lit = sidebar.lit_spot().cloned();
+        let key = sidebar.rows.iter().find_map(|row| match row {
+            Row::View { place, view_id, .. } if Some(row.spot()) == lit => {
+                Some(place.listed().key(*view_id))
+            }
+            _ => None,
+        });
+        let key = key.expect("nvim's row is lit");
+        let _ = sidebar.ticked(moment(160_000), true);
+        sidebar.key(&char('u'), moment(161_000));
+        sit(&mut sidebar, &older(1));
+        assert!(sidebar.news.is_unread(key));
+
+        sidebar.hear(host(
+            vec![
+                own_session("young", 2, vec![view(1, 0, "/w/b", "fish")]),
+                own_session("older", 1, vec![view(1, 0, "/w/lune/main", "claude")]),
+            ],
+            Vec::new(),
+        ));
+        let closed = moment(170_000);
+        let _ = sidebar.ticked(closed, true);
+        let _ = sidebar.ticked(closed + GONE - Duration::from_millis(1), true);
+        assert!(sidebar.news.is_unread(key));
+        let _ = sidebar.ticked(closed + GONE, true);
+        assert!(!sidebar.news.is_unread(key));
     }
 
     #[test]
