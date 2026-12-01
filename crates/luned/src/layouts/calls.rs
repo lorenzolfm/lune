@@ -1,13 +1,14 @@
 use std::io;
+use std::slice;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::Instant;
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Size, VIEWS_MAX, ViewId};
+use lune_domain::projects::{Size, TerminalViewId, VIEWS_MAX, ViewId};
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
 
-use super::{Command, tagged};
+use super::{Command, tag, tagged};
 use crate::Directory;
 use crate::mux::Runs;
 use crate::mux::own::server::Terminals;
@@ -20,14 +21,31 @@ pub const UNCALLED: &str = "lune-mux has yet to answer what luned asked of it be
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CallId(u64);
 
-pub enum Call {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MakeCall(CallId);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CloseCall(CallId);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ShutCall(CallId);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReapCall(CallId);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TagsCall(CallId);
+
+enum Call {
     Make {
+        terminal: TerminalViewId,
         cwd: Directory,
         runs: RunsOwned,
-        tag: Vec<u8>,
         size: Size,
     },
-    Close(Vec<Shut>),
+    Close(Shut),
+    Shut(Vec<Shut>),
+    Reap(TerminalKey),
     Tags,
 }
 
@@ -66,11 +84,20 @@ pub enum Shut {
 
 pub enum Answer {
     Made {
+        call: MakeCall,
+        terminal: TerminalViewId,
         key: Result<TerminalKey, String>,
         at: Instant,
     },
-    Closed(Closed),
-    Tags(Result<Vec<(Vec<u8>, TerminalKey)>, String>),
+    Closed(CloseCall, Result<bool, Unclosed>),
+    Shut(ShutCall, Closed),
+    Reaped(ReapCall, Result<(), String>),
+    Tags(TagsCall, Result<Vec<(Vec<u8>, TerminalKey)>, String>),
+}
+
+pub enum Unclosed {
+    Unlooked(String),
+    Unshut(String),
 }
 
 pub enum Closed {
@@ -114,7 +141,43 @@ impl Calls {
         self.out() < CALLS_MAX
     }
 
-    pub fn call(&mut self, call: Call) -> Option<CallId> {
+    pub fn make(
+        &mut self,
+        terminal: TerminalViewId,
+        cwd: Directory,
+        runs: RunsOwned,
+        size: Size,
+    ) -> Option<MakeCall> {
+        let call = Call::Make {
+            terminal,
+            cwd,
+            runs,
+            size,
+        };
+        self.call(call).map(MakeCall)
+    }
+
+    pub fn close(&mut self, shut: Shut) -> Option<CloseCall> {
+        self.call(Call::Close(shut)).map(CloseCall)
+    }
+
+    pub fn shut(&mut self, shuts: Vec<Shut>) -> Option<ShutCall> {
+        assert!(
+            shuts.len() <= VIEWS_MAX,
+            "at most {VIEWS_MAX} views are kept"
+        );
+        self.call(Call::Shut(shuts)).map(ShutCall)
+    }
+
+    pub fn reap(&mut self, key: TerminalKey) -> Option<ReapCall> {
+        self.call(Call::Reap(key)).map(ReapCall)
+    }
+
+    pub fn tags(&mut self) -> Option<TagsCall> {
+        self.call(Call::Tags).map(TagsCall)
+    }
+
+    fn call(&mut self, call: Call) -> Option<CallId> {
         if !self.room() {
             return None;
         }
@@ -133,7 +196,7 @@ impl Calls {
         Some(id)
     }
 
-    pub fn answered(&mut self) -> Option<(CallId, Answer)> {
+    pub fn answered(&mut self) -> Option<Answer> {
         let answered = self.answers.try_recv();
         assert!(
             !matches!(answered, Err(TryRecvError::Disconnected)),
@@ -147,7 +210,7 @@ impl Calls {
             "lune-mux answers each call once, in the order asked"
         );
         self.answered = id.0;
-        Some((id, answer))
+        Some(answer)
     }
 }
 
@@ -157,7 +220,7 @@ fn run(
     wake: &SyncSender<Command>,
 ) {
     for (id, call) in calls {
-        if answered.send((id, answer(call))).is_err() {
+        if answered.send((id, answer(id, call))).is_err() {
             return;
         }
         match wake.try_send(Command::Answered) {
@@ -166,48 +229,75 @@ fn run(
     }
 }
 
-fn answer(call: Call) -> Answer {
+fn answer(id: CallId, call: Call) -> Answer {
     match call {
         Call::Make {
+            terminal,
             cwd,
             runs,
-            tag,
             size,
         } => {
-            let key = Terminals.made(&cwd, runs.runs(), tag, size);
+            let key = Terminals.made(&cwd, runs.runs(), tag(terminal.view()), size);
             Answer::Made {
+                call: MakeCall(id),
+                terminal,
                 key: key.map_err(|failure| failure.to_string()),
                 at: Instant::now(),
             }
         }
-        Call::Close(shuts) => Answer::Closed(closed(&shuts)),
-        Call::Tags => Answer::Tags(Terminals.tags().map_err(|failure| failure.to_string())),
+        Call::Close(shut) => Answer::Closed(CloseCall(id), closed(shut)),
+        Call::Shut(shuts) => Answer::Shut(ShutCall(id), shut(&shuts)),
+        Call::Reap(key) => {
+            let reaped = Terminals.closed(key).map_err(|failure| failure.to_string());
+            Answer::Reaped(ReapCall(id), reaped)
+        }
+        Call::Tags => {
+            let tags = Terminals.tags().map_err(|failure| failure.to_string());
+            Answer::Tags(TagsCall(id), tags)
+        }
     }
 }
 
-fn closed(shuts: &[Shut]) -> Closed {
+fn looked(shuts: &[Shut]) -> Result<Vec<(Vec<u8>, TerminalKey)>, String> {
+    if shuts.iter().any(|shut| matches!(shut, Shut::Tagged(_))) {
+        Terminals.tags().map_err(|failure| failure.to_string())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn key_of(shut: Shut, tags: &[(Vec<u8>, TerminalKey)]) -> Option<TerminalKey> {
+    match shut {
+        Shut::Key(key) => Some(key),
+        Shut::Tagged(view) => tags
+            .iter()
+            .find(|(tag, _)| tagged(tag) == Some(view))
+            .map(|(_, key)| *key),
+    }
+}
+
+fn closed(shut: Shut) -> Result<bool, Unclosed> {
+    let tags = looked(slice::from_ref(&shut)).map_err(Unclosed::Unlooked)?;
+    let Some(key) = key_of(shut, &tags) else {
+        return Ok(false);
+    };
+    let closed = Terminals.closed(key);
+    closed.map_err(|failure| Unclosed::Unshut(failure.to_string()))?;
+    Ok(true)
+}
+
+fn shut(shuts: &[Shut]) -> Closed {
     assert!(
         shuts.len() <= VIEWS_MAX,
         "at most {VIEWS_MAX} views are kept"
     );
-    let looks = shuts.iter().any(|shut| matches!(shut, Shut::Tagged(_)));
-    let tags = if looks {
-        match Terminals.tags() {
-            Ok(tags) => tags,
-            Err(failure) => return Closed::Unlooked(failure.to_string()),
-        }
-    } else {
-        Vec::new()
+    let tags = match looked(shuts) {
+        Ok(tags) => tags,
+        Err(why) => return Closed::Unlooked(why),
     };
     let mut found = Vec::with_capacity(shuts.len());
-    for shut in shuts {
-        let key = match shut {
-            Shut::Key(key) => Some(*key),
-            Shut::Tagged(view) => tags
-                .iter()
-                .find(|(tag, _)| tagged(tag) == Some(*view))
-                .map(|(_, key)| *key),
-        };
+    for &shut in shuts {
+        let key = key_of(shut, &tags);
         if let Some(key) = key
             && let Err(failure) = Terminals.closed(key)
         {

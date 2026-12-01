@@ -50,7 +50,10 @@ use crate::terminal_socket::{self, PaneInfo, PaneRef, SocketCommand, SplitAction
 use crate::watch::Troubles;
 use crate::{Directory, log, shells};
 
-use calls::{Answer, Call, CallId, Calls, Closed, RunsOwned, Shut};
+use calls::{
+    Answer, Calls, CloseCall, Closed, MakeCall, ReapCall, RunsOwned, Shut, ShutCall, TagsCall,
+    Unclosed,
+};
 use errands::{Errands, Unrun};
 use homes::{Homes, LookTimeout, Spotted};
 
@@ -467,7 +470,7 @@ pub fn start(
         core,
         follower,
         calls,
-        awaiting: BTreeMap::new(),
+        awaiting: Awaiting::default(),
         errands,
         homes,
         clients: BTreeMap::new(),
@@ -498,7 +501,7 @@ struct Layouts {
     core: SyncSender<Core>,
     follower: SyncSender<()>,
     calls: Calls,
-    awaiting: BTreeMap<CallId, Then>,
+    awaiting: Awaiting,
     errands: Errands,
     homes: Homes,
     clients: BTreeMap<ClientId, Client>,
@@ -657,7 +660,7 @@ struct RevivedView {
 enum Revived {
     Now(RevivedView),
     Later {
-        restoring: Pending<Restoring>,
+        restoring: Pending<MakeCall, Restoring>,
         worktree: RevivedWorktree,
         staged: bool,
     },
@@ -677,52 +680,90 @@ struct TerminalSnapshot {
 type Answering = oneshot::Sender<Result<Changed, Failed>>;
 
 #[must_use]
-struct Pending<T> {
-    call: CallId,
+struct Pending<C, T> {
+    call: C,
     then: T,
 }
 
-enum Then {
+enum OnMade {
     Open(Opening, Opener),
     Restore(Restoring, Remaker),
-    CloseView(ViewClosing, Asker),
-    CloseWorktree(WorktreeClosing, Answering),
-    CloseProject(ProjectClosing, Answering),
-    Adopt(BTreeMap<ViewId, TerminalViewId>),
-    Reap(TerminalKey),
 }
 
-impl Then {
-    fn makes(&self, terminal: TerminalViewId) -> bool {
+impl OnMade {
+    fn terminal(&self) -> TerminalViewId {
         match self {
-            Then::Open(opening, _) => opening.terminal == terminal,
-            Then::Restore(restoring, _) => restoring.terminal == terminal,
-            Then::CloseView(..)
-            | Then::CloseWorktree(..)
-            | Then::CloseProject(..)
-            | Then::Adopt(_)
-            | Then::Reap(_) => false,
+            OnMade::Open(opening, _) => opening.terminal,
+            OnMade::Restore(restoring, _) => restoring.terminal,
         }
     }
 
-    fn unshown(&self) -> &[TerminalViewId] {
+    fn shown(&self) -> bool {
         match self {
-            Then::Open(opening, _) => slice::from_ref(&opening.terminal),
-            Then::Restore(restoring, Remaker::Revive(..)) => slice::from_ref(&restoring.terminal),
-            Then::CloseView(closing, _) => slice::from_ref(&closing.terminal),
-            Then::CloseWorktree(closing, _) => &closing.terminals,
-            Then::CloseProject(closing, _) => &closing.terminals,
-            Then::Restore(_, Remaker::Round) | Then::Adopt(_) | Then::Reap(_) => &[],
+            OnMade::Open(..) | OnMade::Restore(_, Remaker::Revive(..)) => false,
+            OnMade::Restore(_, Remaker::Round) => true,
         }
+    }
+}
+
+struct Making {
+    call: MakeCall,
+    then: OnMade,
+}
+
+enum Shutting {
+    Worktree(WorktreeClosing, Answering),
+    Project(ProjectClosing, Answering),
+}
+
+impl Shutting {
+    fn terminals(&self) -> &[TerminalViewId] {
+        match self {
+            Shutting::Worktree(closing, _) => &closing.terminals,
+            Shutting::Project(closing, _) => &closing.terminals,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Awaiting {
+    making: BTreeMap<TerminalViewId, Making>,
+    closing: BTreeMap<CloseCall, (ViewClosing, Asker)>,
+    shutting: BTreeMap<ShutCall, Shutting>,
+    reaping: BTreeMap<ReapCall, TerminalKey>,
+    looking: Option<(TagsCall, BTreeMap<ViewId, TerminalViewId>)>,
+}
+
+impl Awaiting {
+    fn len(&self) -> usize {
+        let looking = usize::from(self.looking.is_some());
+        self.making.len() + self.closing.len() + self.shutting.len() + self.reaping.len() + looking
+    }
+
+    fn makes(&self, terminal: TerminalViewId) -> bool {
+        self.making.contains_key(&terminal)
     }
 
     fn closes(&self, terminal: TerminalViewId) -> bool {
-        match self {
-            Then::CloseView(closing, _) => closing.terminal == terminal,
-            Then::CloseWorktree(closing, _) => closing.terminals.contains(&terminal),
-            Then::CloseProject(closing, _) => closing.terminals.contains(&terminal),
-            Then::Open(..) | Then::Restore(..) | Then::Adopt(_) | Then::Reap(_) => false,
-        }
+        let closes_view = self.closing.values();
+        let closes_view = closes_view.map(|(closing, _)| slice::from_ref(&closing.terminal));
+        let shuts = self.shutting.values().map(Shutting::terminals);
+        closes_view
+            .chain(shuts)
+            .any(|terminals| terminals.contains(&terminal))
+    }
+
+    fn unshown(&self) -> impl Iterator<Item = TerminalViewId> + '_ {
+        let made = self.making.iter();
+        let made = made.filter(|(_, making)| !making.then.shown());
+        let made = made.map(|(terminal, _)| *terminal);
+        let closed = self.closing.values().map(|(closing, _)| closing.terminal);
+        let shut = self
+            .shutting
+            .values()
+            .flat_map(Shutting::terminals)
+            .copied();
+        made.chain(closed).chain(shut)
     }
 }
 
@@ -830,16 +871,16 @@ struct ProjectClosing {
 
 enum Closes {
     Now,
-    Later(Pending<ViewClosing>),
+    Later(Pending<CloseCall, ViewClosing>),
 }
 
 enum Changing {
     Done(Option<Made>, Option<projects::Opened>),
-    Opening(Pending<Opening>, ChangeOpens),
-    Reviving(Pending<Restoring>, Box<Revival>),
-    ClosingView(Pending<ViewClosing>),
-    ClosingWorktree(Pending<WorktreeClosing>),
-    ClosingProject(Pending<ProjectClosing>),
+    Opening(Pending<MakeCall, Opening>, ChangeOpens),
+    Reviving(Pending<MakeCall, Restoring>, Box<Revival>),
+    ClosingView(Pending<CloseCall, ViewClosing>),
+    ClosingWorktree(Pending<ShutCall, WorktreeClosing>),
+    ClosingProject(Pending<ShutCall, ProjectClosing>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1215,7 +1256,7 @@ impl Layouts {
             } => match self.open_named_terminal(worktree, &name, &opens, replaces) {
                 Ok(opening) => {
                     let opener = Opener::Flow { replaces, answer };
-                    self.awaits(opening.call, Then::Open(opening.then, opener));
+                    self.awaits_made(opening.call, OnMade::Open(opening.then, opener));
                 }
                 Err(why) => self.replace(replaces, Err(why), answer),
             },
@@ -1263,98 +1304,134 @@ impl Layouts {
         }
     }
 
-    fn awaits(&mut self, call: CallId, then: Then) {
-        assert!(
-            self.awaiting.insert(call, then).is_none(),
-            "each call to lune-mux is awaited once"
-        );
+    fn awaited(&self) {
         assert!(
             self.awaiting.len() <= self.calls.out(),
             "no more calls are awaited than are out"
         );
     }
 
+    fn awaits_made(&mut self, call: MakeCall, then: OnMade) {
+        let terminal = then.terminal();
+        let making = Making { call, then };
+        assert!(
+            self.awaiting.making.insert(terminal, making).is_none(),
+            "terminal {terminal} is made once at a time"
+        );
+        self.awaited();
+    }
+
+    fn awaits_closed(&mut self, call: CloseCall, closing: ViewClosing, asker: Asker) {
+        assert!(
+            self.awaiting
+                .closing
+                .insert(call, (closing, asker))
+                .is_none(),
+            "each close of a view is awaited once"
+        );
+        self.awaited();
+    }
+
+    fn awaits_shut(&mut self, call: ShutCall, shutting: Shutting) {
+        assert!(
+            self.awaiting.shutting.insert(call, shutting).is_none(),
+            "each close of a worktree or project is awaited once"
+        );
+        self.awaited();
+    }
+
     fn answered(&mut self) {
         for _ in 0..calls::CALLS_MAX {
-            let Some((call, answer)) = self.calls.answered() else {
+            let Some(answer) = self.calls.answered() else {
                 return;
             };
-            let then = self
-                .awaiting
-                .remove(&call)
-                .expect("lune-mux answers a call that is awaited");
-            self.heard_answer(then, answer);
+            self.heard_answer(answer);
         }
     }
 
-    fn heard_answer(&mut self, then: Then, answer: Answer) {
-        match (then, answer) {
-            (Then::Open(opening, opener), Answer::Made { key, at }) => {
-                self.opened(opening, opener, key, at);
+    fn heard_answer(&mut self, answer: Answer) {
+        match answer {
+            Answer::Made {
+                call,
+                terminal,
+                key,
+                at,
+            } => {
+                let making = self.awaiting.making.remove(&terminal);
+                let making = making.expect("lune-mux makes a terminal that is being made");
+                assert_eq!(
+                    making.call, call,
+                    "terminal {terminal} is made by the call that asked for it"
+                );
+                match making.then {
+                    OnMade::Open(opening, opener) => self.opened(opening, opener, key, at),
+                    OnMade::Restore(restoring, remaker) => {
+                        self.restored(restoring, remaker, key, at);
+                    }
+                }
             }
-            (Then::Restore(restoring, remaker), Answer::Made { key, at }) => {
-                self.restored(restoring, remaker, key, at);
-            }
-            (Then::CloseView(closing, asker), Answer::Closed(closed)) => {
+            Answer::Closed(call, closed) => {
+                let closing = self.awaiting.closing.remove(&call);
+                let (closing, asker) = closing.expect("lune-mux closes a view being closed");
                 let view = closing.view;
                 let result = self.closed_view(closing, closed);
                 self.told_closed(asker, view, result);
             }
-            (Then::CloseWorktree(closing, answer), Answer::Closed(closed)) => {
-                let closed = self.closed_worktree(closing, Some(closed));
-                self.answer_change(answer, closed.map(|()| (None, None)));
+            Answer::Shut(call, closed) => {
+                let shutting = self.awaiting.shutting.remove(&call);
+                match shutting.expect("lune-mux closes a worktree or project being closed") {
+                    Shutting::Worktree(closing, answer) => {
+                        let closed = self.closed_worktree(closing, closed);
+                        self.answer_change(answer, closed.map(|()| (None, None)));
+                    }
+                    Shutting::Project(closing, answer) => {
+                        let closed = self.closed_project(closing, closed);
+                        self.answer_change(answer, closed.map(|()| (None, None)));
+                    }
+                }
             }
-            (Then::CloseProject(closing, answer), Answer::Closed(closed)) => {
-                let closed = self.closed_project(closing, Some(closed));
-                self.answer_change(answer, closed.map(|()| (None, None)));
-            }
-            (Then::Adopt(lost), Answer::Tags(tags)) => self.adopt(lost, tags),
-            (Then::Reap(key), Answer::Closed(closed)) => {
-                if let Closed::Unlooked(why) | Closed::Unshut { why, .. } = closed {
+            Answer::Reaped(call, reaped) => {
+                let key = self.awaiting.reaping.remove(&call);
+                let key = key.expect("lune-mux reaps a terminal being reaped");
+                if let Err(why) = reaped {
                     let id = key.id;
                     let stays = format!("terminal {id}, which no layout holds, stays in lune-mux");
                     self.troubles.say(format!("{stays}: {why}"));
                 }
             }
-            (
-                Then::Open(..)
-                | Then::Restore(..)
-                | Then::CloseView(..)
-                | Then::CloseWorktree(..)
-                | Then::CloseProject(..)
-                | Then::Adopt(_)
-                | Then::Reap(_),
-                Answer::Made { .. } | Answer::Closed(_) | Answer::Tags(_),
-            ) => unreachable!("lune-mux answers the call it was asked"),
+            Answer::Tags(call, tags) => {
+                let looking = self.awaiting.looking.take();
+                let (looked, lost) = looking.expect("lune-mux lists the tags a round looks for");
+                assert_eq!(looked, call, "a round hears the tags it asked for");
+                self.adopt(lost, tags);
+            }
         }
     }
 
     fn changing(&mut self, changing: Result<Changing, Failed>, answer: Answering) {
-        let (call, then) = match changing {
-            Err(failed) => return self.answer_change(answer, Err(failed)),
-            Ok(Changing::Done(made, opened)) => {
-                return self.answer_change(answer, Ok((made, opened)));
+        match changing {
+            Err(failed) => self.answer_change(answer, Err(failed)),
+            Ok(Changing::Done(made, opened)) => self.answer_change(answer, Ok((made, opened))),
+            Ok(Changing::Opening(opening, opens)) => {
+                let then = OnMade::Open(opening.then, Opener::Change(opens, answer));
+                self.awaits_made(opening.call, then);
             }
-            Ok(Changing::Opening(opening, opens)) => (
-                opening.call,
-                Then::Open(opening.then, Opener::Change(opens, answer)),
-            ),
-            Ok(Changing::Reviving(restoring, revival)) => (
-                restoring.call,
-                Then::Restore(restoring.then, Remaker::Revive(revival, answer)),
-            ),
-            Ok(Changing::ClosingView(closing)) => (
-                closing.call,
-                Then::CloseView(closing.then, Asker::Change(answer)),
-            ),
+            Ok(Changing::Reviving(restoring, revival)) => {
+                let then = OnMade::Restore(restoring.then, Remaker::Revive(revival, answer));
+                self.awaits_made(restoring.call, then);
+            }
+            Ok(Changing::ClosingView(closing)) => {
+                self.awaits_closed(closing.call, closing.then, Asker::Change(answer));
+            }
             Ok(Changing::ClosingWorktree(closing)) => {
-                (closing.call, Then::CloseWorktree(closing.then, answer))
+                let shutting = Shutting::Worktree(closing.then, answer);
+                self.awaits_shut(closing.call, shutting);
             }
             Ok(Changing::ClosingProject(closing)) => {
-                (closing.call, Then::CloseProject(closing.then, answer))
+                let shutting = Shutting::Project(closing.then, answer);
+                self.awaits_shut(closing.call, shutting);
             }
-        };
-        self.awaits(call, then);
+        }
     }
 
     fn answer_change(
@@ -1391,7 +1468,7 @@ impl Layouts {
         remade: Option<Remade>,
     ) -> Result<(), String> {
         assert!(
-            !self.awaiting.values().any(|then| then.makes(terminal)),
+            !self.awaiting.makes(terminal),
             "terminal {terminal} is made by the one call just answered"
         );
         let key = key?;
@@ -1438,9 +1515,12 @@ impl Layouts {
 
     fn reap(&mut self, key: TerminalKey) {
         assert!(self.calls.room(), "an answer frees the room its reap takes");
-        let call = self.calls.call(Call::Close(vec![Shut::Key(key)]));
-        let call = call.expect("a reap has room for its call");
-        self.awaits(call, Then::Reap(key));
+        let call = self.calls.reap(key).expect("a reap has room for its call");
+        assert!(
+            self.awaiting.reaping.insert(call, key).is_none(),
+            "each reap is awaited once"
+        );
+        self.awaited();
     }
 
     fn opened(
@@ -1640,10 +1720,8 @@ impl Layouts {
                 answer,
             } => match self.socket_split(from, direction, action) {
                 Ok(Some(opening)) => {
-                    self.awaits(
-                        opening.call,
-                        Then::Open(opening.then, Opener::Socket(answer)),
-                    );
+                    let then = OnMade::Open(opening.then, Opener::Socket(answer));
+                    self.awaits_made(opening.call, then);
                 }
                 Ok(None) => {
                     let _ = answer.send(Ok(()));
@@ -1833,7 +1911,7 @@ impl Layouts {
         from: ViewId,
         direction: Option<Direction>,
         action: SplitAction,
-    ) -> Result<Option<Pending<Opening>>, String> {
+    ) -> Result<Option<Pending<MakeCall, Opening>>, String> {
         let projects = self.kept()?;
         let Some((worktree_ref, _)) = projects.holding_view(from) else {
             return Err(format!("no layout holds view {from}"));
@@ -2095,7 +2173,7 @@ impl Layouts {
         &mut self,
         worktree: WorktreeId,
         agent: Argv,
-    ) -> Result<Pending<Opening>, String> {
+    ) -> Result<Pending<MakeCall, Opening>, String> {
         let opens = Opens::Command(agent);
         let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
         let projects = self.kept()?;
@@ -2135,7 +2213,7 @@ impl Layouts {
         worktree: WorktreeId,
         opens: &Opens,
         held: &BTreeSet<ProjectId>,
-    ) -> Result<(Pending<Opening>, ChangeOpens), String> {
+    ) -> Result<(Pending<MakeCall, Opening>, ChangeOpens), String> {
         let (project, terminal, folder, inner) = {
             let projects = self.kept()?;
             let (project, made) = projects
@@ -2213,7 +2291,7 @@ impl Layouts {
         cwd: &Directory,
         opens: &Opens,
         inner: Size,
-    ) -> Result<Pending<Opening>, String> {
+    ) -> Result<Pending<MakeCall, Opening>, String> {
         let runs = match opens.argv() {
             None => RunsOwned::Shell(self.shell.clone()),
             Some(argv) => RunsOwned::Command {
@@ -2237,22 +2315,16 @@ impl Layouts {
         cwd: Directory,
         runs: RunsOwned,
         size: Size,
-    ) -> Option<CallId> {
+    ) -> Option<MakeCall> {
         assert!(
             !self.known.contains_key(&terminal),
             "terminal {terminal} is made once it is known no more"
         );
         assert!(
-            !self.awaiting.values().any(|then| then.makes(terminal)),
+            !self.awaiting.makes(terminal),
             "terminal {terminal} is made once at a time"
         );
-        let tag = tag(terminal.view());
-        self.calls.call(Call::Make {
-            cwd,
-            runs,
-            tag,
-            size,
-        })
+        self.calls.make(terminal, cwd, runs, size)
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
@@ -2310,7 +2382,10 @@ impl Layouts {
     ) -> Result<Changing, Failed> {
         let closing = self.seen_project(project, seen_worktrees, seen, seen_browsers)?;
         if closing.terminals.is_empty() {
-            self.closed_project(closing, None)?;
+            if let Some(why) = self.store.closed(Closing::Project(project))? {
+                self.unwritten(&why);
+            }
+            self.left_project(closing);
             return Ok(Changing::Done(None, None));
         }
         let call = self.shut(&closing.terminals)?;
@@ -2373,43 +2448,47 @@ impl Layouts {
         })
     }
 
-    fn closed_project(
-        &mut self,
-        closing: ProjectClosing,
-        closed: Option<Closed>,
-    ) -> Result<(), Failed> {
+    fn closed_project(&mut self, closing: ProjectClosing, closed: Closed) -> Result<(), Failed> {
         let ProjectClosing {
             project,
             worktrees,
             terminals,
             browsers,
-        } = closing;
+        } = &closing;
+        let project = *project;
         let what = format!("project {project}'s terminals");
-        if let Some(closed) = closed {
-            let mux_closed = self.closed_terminals(&terminals, CloseRollback::Ended, closed)?;
-            let seen_worktrees = worktrees.iter().copied().collect();
-            let seen = terminals.iter().map(|it| it.view()).collect();
-            let seen = self.seen_project(project, &seen_worktrees, &seen, Some(&browsers));
-            if let Err(failed) = seen {
-                self.unclose(&terminals, CloseRollback::Ended);
-                return Err(if mux_closed {
-                    half_closed(what)(failed)
-                } else {
-                    failed
-                });
-            }
-            let kept = self.store.closed(Closing::Project(project));
-            let kept = if mux_closed {
-                kept.map_err(half_closed(what))
+        let mux_closed = self.closed_terminals(terminals, CloseRollback::Ended, closed)?;
+        let seen_worktrees = worktrees.iter().copied().collect();
+        let seen = terminals.iter().map(|it| it.view()).collect();
+        let seen = self.seen_project(project, &seen_worktrees, &seen, Some(browsers));
+        if let Err(failed) = seen {
+            self.unclose(&closing.terminals, CloseRollback::Ended);
+            return Err(if mux_closed {
+                half_closed(what)(failed)
             } else {
-                kept
-            };
-            if let Some(why) = kept? {
-                self.unwritten(&why);
-            }
-        } else if let Some(why) = self.store.closed(Closing::Project(project))? {
+                failed
+            });
+        }
+        let kept = self.store.closed(Closing::Project(project));
+        let kept = if mux_closed {
+            kept.map_err(half_closed(what))
+        } else {
+            kept
+        };
+        if let Some(why) = kept? {
             self.unwritten(&why);
         }
+        self.left_project(closing);
+        Ok(())
+    }
+
+    fn left_project(&mut self, closing: ProjectClosing) {
+        let ProjectClosing {
+            project,
+            worktrees,
+            terminals,
+            ..
+        } = closing;
         let projects = self
             .store
             .projects()
@@ -2426,7 +2505,6 @@ impl Layouts {
         }
         self.forget_closed_project(project);
         self.forget_closed(&terminals);
-        Ok(())
     }
 
     fn close_worktree(
@@ -2453,7 +2531,10 @@ impl Layouts {
             snapshots,
         };
         if closing.terminals.is_empty() {
-            self.closed_worktree(closing, None)?;
+            if let Some(why) = self.store.closed(Closing::Worktree(worktree))? {
+                self.unwritten(&why);
+            }
+            self.left_worktree(closing);
             return Ok(Changing::Done(None, None));
         }
         let call = self.shut(&closing.terminals)?;
@@ -2503,42 +2584,40 @@ impl Layouts {
         Ok((terminals, browsers))
     }
 
-    fn closed_worktree(
-        &mut self,
-        closing: WorktreeClosing,
-        closed: Option<Closed>,
-    ) -> Result<(), Failed> {
+    fn closed_worktree(&mut self, closing: WorktreeClosing, closed: Closed) -> Result<(), Failed> {
+        let worktree = closing.worktree;
+        let what = format!("worktree {worktree}'s terminals");
+        let terminals = &closing.terminals;
+        let mux_closed = self.closed_terminals(terminals, CloseRollback::LiveIfKnown, closed)?;
+        let seen = terminals.iter().map(|it| it.view()).collect();
+        if let Err(failed) = self.seen_worktree(worktree, &seen, Some(&closing.browsers)) {
+            self.unclose(&closing.terminals, CloseRollback::LiveIfKnown);
+            return Err(if mux_closed {
+                half_closed(what)(failed)
+            } else {
+                failed
+            });
+        }
+        let kept = self.store.closed(Closing::Worktree(worktree));
+        let kept = if mux_closed {
+            kept.map_err(half_closed(what))
+        } else {
+            kept
+        };
+        if let Some(why) = kept? {
+            self.unwritten(&why);
+        }
+        self.left_worktree(closing);
+        Ok(())
+    }
+
+    fn left_worktree(&mut self, closing: WorktreeClosing) {
         let WorktreeClosing {
             worktree,
             terminals,
-            browsers,
             snapshots,
+            ..
         } = closing;
-        let what = format!("worktree {worktree}'s terminals");
-        if let Some(closed) = closed {
-            let mux_closed =
-                self.closed_terminals(&terminals, CloseRollback::LiveIfKnown, closed)?;
-            let seen = terminals.iter().map(|it| it.view()).collect();
-            if let Err(failed) = self.seen_worktree(worktree, &seen, Some(&browsers)) {
-                self.unclose(&terminals, CloseRollback::LiveIfKnown);
-                return Err(if mux_closed {
-                    half_closed(what)(failed)
-                } else {
-                    failed
-                });
-            }
-            let kept = self.store.closed(Closing::Worktree(worktree));
-            let kept = if mux_closed {
-                kept.map_err(half_closed(what))
-            } else {
-                kept
-            };
-            if let Some(why) = kept? {
-                self.unwritten(&why);
-            }
-        } else if let Some(why) = self.store.closed(Closing::Worktree(worktree))? {
-            self.unwritten(&why);
-        }
         for snapshot in snapshots {
             self.push_closed(snapshot);
         }
@@ -2554,7 +2633,6 @@ impl Layouts {
             }
         }
         self.forget_closed(&terminals);
-        Ok(())
     }
 
     fn close_view(&mut self, target: CloseTarget) -> Result<Changing, Failed> {
@@ -2567,10 +2645,8 @@ impl Layouts {
                         "no view holds terminal {id} made then"
                     )));
                 };
-                match self.close(terminal.view())? {
-                    Closes::Later(closing) => Ok(Changing::ClosingView(closing)),
-                    Closes::Now => unreachable!("a terminal closes once lune-mux answers"),
-                }
+                let closing = self.close_terminal(terminal, Recall::Kept)?;
+                Ok(Changing::ClosingView(closing))
             }
             CloseTarget::Browser(view) => {
                 let projects = self.kept().map_err(Failed::NotKept)?;
@@ -2578,9 +2654,7 @@ impl Layouts {
                     return Err(Failed::Gone(format!("no layout holds browser view {view}")));
                 }
                 let known_count = self.known.len();
-                let Closes::Now = self.close(view)? else {
-                    unreachable!("a browser closes with no call to lune-mux");
-                };
+                self.close_now(view, Recall::Kept)?;
                 let projects = self
                     .store
                     .projects()
@@ -2599,19 +2673,20 @@ impl Layouts {
         }
     }
 
-    fn shut(&mut self, terminals: &[TerminalViewId]) -> Result<CallId, Failed> {
+    fn shut_of(&self, terminal: TerminalViewId) -> Shut {
+        match self.known.get(&terminal) {
+            Some(known) => Shut::Key(known.key),
+            None => Shut::Tagged(terminal.view()),
+        }
+    }
+
+    fn shut(&mut self, terminals: &[TerminalViewId]) -> Result<ShutCall, Failed> {
         assert!(
             terminals.len() <= VIEWS_MAX,
             "at most {VIEWS_MAX} views are kept"
         );
-        let shuts = terminals
-            .iter()
-            .map(|terminal| match self.known.get(terminal) {
-                Some(known) => Shut::Key(known.key),
-                None => Shut::Tagged(terminal.view()),
-            })
-            .collect();
-        let call = self.calls.call(Call::Close(shuts));
+        let shuts = terminals.iter().map(|it| self.shut_of(*it)).collect();
+        let call = self.calls.shut(shuts);
         call.ok_or_else(|| Failed::Unclosed(calls::UNCALLED.to_owned()))
     }
 
@@ -2755,7 +2830,7 @@ impl Layouts {
         };
         match closes {
             Ok(Closes::Later(closing)) => {
-                self.awaits(closing.call, Then::CloseView(closing.then, asker));
+                self.awaits_closed(closing.call, closing.then, asker);
             }
             Ok(Closes::Now) => {
                 let held = |projects: &Projects| projects.holding_view(view).is_some();
@@ -2789,7 +2864,7 @@ impl Layouts {
         name: &str,
         opens: &Opens,
         replaces: Option<ViewId>,
-    ) -> Result<Pending<Opening>, String> {
+    ) -> Result<Pending<MakeCall, Opening>, String> {
         let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
         let projects = self.kept()?;
         let (project, found) = projects
@@ -2968,10 +3043,8 @@ impl Layouts {
             }
             Asked::Open { beside, opens } => {
                 if let Some(opening) = self.open(client, beside, &opens)? {
-                    self.awaits(
-                        opening.call,
-                        Then::Open(opening.then, Opener::Client(client)),
-                    );
+                    let then = OnMade::Open(opening.then, Opener::Client(client));
+                    self.awaits_made(opening.call, then);
                 }
             }
             Asked::Welcome => self.welcome(client)?,
@@ -3016,10 +3089,7 @@ impl Layouts {
                     return Ok(Done::Quiet);
                 }
                 if let Closes::Later(closing) = self.close(view).map_err(Failed::said)? {
-                    self.awaits(
-                        closing.call,
-                        Then::CloseView(closing.then, Asker::Client(client)),
-                    );
+                    self.awaits_closed(closing.call, closing.then, Asker::Client(client));
                 }
             }
             Asked::Focus(Focus::View(view)) => {
@@ -3152,7 +3222,7 @@ impl Layouts {
         client: ClientId,
         beside: Beside,
         opens: &Opens,
-    ) -> Result<Option<Pending<Opening>>, String> {
+    ) -> Result<Option<Pending<MakeCall, Opening>>, String> {
         let (worktree, focus) = self.clients[&client]
             .showing()
             .expect("a showing client opens");
@@ -3526,11 +3596,7 @@ impl Layouts {
         if !self.looked {
             return;
         }
-        let adopting = self
-            .awaiting
-            .values()
-            .any(|then| matches!(then, Then::Adopt(_)));
-        if adopting {
+        if self.awaiting.looking.is_some() {
             return;
         }
         if self.restore_round.is_empty() {
@@ -3573,9 +3639,8 @@ impl Layouts {
         let wanted = |terminal: &TerminalViewId| {
             !known.contains_key(terminal)
                 && attempts.wanted(terminal.view())
-                && !awaiting
-                    .values()
-                    .any(|then| then.makes(*terminal) || then.closes(*terminal))
+                && !awaiting.makes(*terminal)
+                && !awaiting.closes(*terminal)
         };
         let ids = || projects.terminals().map(|(_, terminal)| terminal.id());
         if !ids().any(|terminal| wanted(&terminal)) {
@@ -3586,11 +3651,15 @@ impl Layouts {
             .map(|terminal| (terminal.view(), terminal))
             .collect();
         assert!(!lost.is_empty(), "a round begins with a terminal lost");
-        let Some(call) = self.calls.call(Call::Tags) else {
+        let Some(call) = self.calls.tags() else {
             return;
         };
         self.restore_last_at = Some(Instant::now());
-        self.awaits(call, Then::Adopt(lost));
+        assert!(
+            self.awaiting.looking.replace((call, lost)).is_none(),
+            "a round looks for its terminals once"
+        );
+        self.awaited();
     }
 
     fn adopt(
@@ -3619,7 +3688,7 @@ impl Layouts {
             };
             if self.known.contains_key(&terminal)
                 || self.known.values().any(|known| known.key == key)
-                || self.awaiting.values().any(|then| then.closes(terminal))
+                || self.awaiting.closes(terminal)
                 || !adopted.insert(terminal)
             {
                 continue;
@@ -3646,8 +3715,7 @@ impl Layouts {
             if self.known.contains_key(&terminal) {
                 continue;
             }
-            let awaited = |then: &Then| then.makes(terminal) || then.closes(terminal);
-            if self.awaiting.values().any(awaited) {
+            if self.awaiting.makes(terminal) || self.awaiting.closes(terminal) {
                 continue;
             }
             let held = |it: &Projects| it.holding_terminal(terminal.view()).is_some();
@@ -3661,10 +3729,10 @@ impl Layouts {
             }
             remade += 1;
             match self.remade(terminal) {
-                Ok(restoring) => self.awaits(
-                    restoring.call,
-                    Then::Restore(restoring.then, Remaker::Round),
-                ),
+                Ok(restoring) => {
+                    let then = OnMade::Restore(restoring.then, Remaker::Round);
+                    self.awaits_made(restoring.call, then);
+                }
                 Err(why) => {
                     let said = self.restore_attempts.failed(terminal.view(), &why);
                     self.troubles.say(said);
@@ -3677,7 +3745,7 @@ impl Layouts {
         );
     }
 
-    fn remade(&mut self, terminal: TerminalViewId) -> Result<Pending<Restoring>, String> {
+    fn remade(&mut self, terminal: TerminalViewId) -> Result<Pending<MakeCall, Restoring>, String> {
         let projects = self.kept()?;
         let held = projects.holding_terminal(terminal.view());
         let (held_in, held) = held.ok_or("no layout holds it")?;
@@ -3724,7 +3792,7 @@ impl Layouts {
         runs: &Runs,
         inner: Size,
         stored: Option<&StoredResume>,
-    ) -> Result<Pending<Restoring>, String> {
+    ) -> Result<Pending<MakeCall, Restoring>, String> {
         assert!(
             !self.known.contains_key(&terminal),
             "restored terminal {terminal} is not already known"
@@ -3830,7 +3898,7 @@ impl Layouts {
         runs: &Runs,
         inner: Size,
         stored: &StoredResume,
-    ) -> Result<Pending<Restoring>, String> {
+    ) -> Result<Pending<MakeCall, Restoring>, String> {
         let decision = decide_saved_resume(stored, &self.resume_config, &self.shell, folder);
         let (spawn_folder, opened, restore, clear_store) = match decision {
             SavedChoice::Resume {
@@ -4007,48 +4075,64 @@ impl Layouts {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (_, held) = projects.holding_view(view).ok_or_else(unheld)?;
-        let View::Terminal(terminal) = held else {
-            let recalled = self.recalled(view, recall)?;
-            self.closed_as(view, recalled)?;
-            return Ok(Closes::Now);
-        };
-        let terminal = terminal.id();
-        let live = self.known.contains_key(&terminal);
-        if live {
+        match held.terminal().map(Terminal::id) {
+            Some(terminal) => self.close_terminal(terminal, recall).map(Closes::Later),
+            None => self.close_now(view, recall).map(|()| Closes::Now),
+        }
+    }
+
+    fn close_now(&mut self, view: ViewId, recall: Recall) -> Result<(), Failed> {
+        let recalled = self.recalled(view, recall)?;
+        self.closed_as(view, recalled)
+    }
+
+    fn close_terminal(
+        &mut self,
+        terminal: TerminalViewId,
+        recall: Recall,
+    ) -> Result<Pending<CloseCall, ViewClosing>, Failed> {
+        let view = terminal.view();
+        match self.holding(terminal) {
+            Holding::Held => {}
+            Holding::Unheld => {
+                return Err(Failed::Refused(format!("no layout holds the view {view}")));
+            }
+            Holding::Unkept(why) => return Err(Failed::NotKept(why)),
+        }
+        if self.known.contains_key(&terminal) {
             self.read_runs();
         }
         let recalled = self.recalled(view, recall)?;
-        let call = self.shut(&[terminal])?;
+        let call = self.calls.close(self.shut_of(terminal));
+        let call = call.ok_or_else(|| Failed::Unclosed(calls::UNCALLED.to_owned()))?;
         let closing = ViewClosing {
             view,
             terminal,
             recalled,
         };
-        Ok(Closes::Later(Pending {
+        Ok(Pending {
             call,
             then: closing,
-        }))
+        })
     }
 
-    fn closed_view(&mut self, closing: ViewClosing, closed: Closed) -> Result<(), Failed> {
+    fn closed_view(
+        &mut self,
+        closing: ViewClosing,
+        closed: Result<bool, Unclosed>,
+    ) -> Result<(), Failed> {
         let ViewClosing {
             view,
             terminal,
             recalled,
         } = closing;
         let found = match closed {
-            Closed::All(found) => found,
-            Closed::Unlooked(why) => {
+            Ok(found) => found,
+            Err(Unclosed::Unlooked(why)) => {
                 let unlooked = format!("terminal {view} is not looked for");
                 return Err(Failed::Unclosed(format!("{unlooked}: {why}")));
             }
-            Closed::Unshut { found, why } => {
-                assert!(found.is_empty(), "the one terminal asked is unshut");
-                return Err(Failed::Unclosed(why));
-            }
-        };
-        let [found] = found[..] else {
-            unreachable!("one terminal is closed for one view");
+            Err(Unclosed::Unshut(why)) => return Err(Failed::Unclosed(why)),
         };
         let closed = match self.holding(terminal) {
             Holding::Held => self.closed_as(view, recalled),
@@ -4815,8 +4899,7 @@ impl Layouts {
             found.insert(terminal, (key, listed.size));
         }
         let awaiting = &self.awaiting;
-        let closing =
-            |terminal: TerminalViewId| awaiting.values().any(|then| then.closes(terminal));
+        let closing = |terminal: TerminalViewId| awaiting.closes(terminal);
         let ended: Vec<TerminalViewId> = if whole {
             let gone = |(terminal, known): &(&TerminalViewId, &Known)| {
                 !found.contains_key(*terminal) && known.heard == Heard::Seen && !closing(**terminal)
@@ -4878,7 +4961,7 @@ impl Layouts {
                     let Is::Ended(exit) = self.listed.get(&known.key)?.is else {
                         return None;
                     };
-                    if self.awaiting.values().any(|then| then.closes(terminal)) {
+                    if self.awaiting.closes(terminal) {
                         return None;
                     }
                     let was_running = before
@@ -5384,7 +5467,7 @@ impl Layouts {
             awaiting,
             ..
         } = self;
-        let making = |terminal: TerminalViewId| awaiting.values().any(|then| then.makes(terminal));
+        let making = |terminal: TerminalViewId| awaiting.makes(terminal);
         let Some(projects) = store.projects() else {
             let why = store.unkept().unwrap_or("no projects are kept").to_owned();
             for client in std::mem::take(clients).into_values() {
@@ -5479,8 +5562,7 @@ impl Layouts {
             "a settle asks at most one size of each view"
         );
         let unshown: BTreeSet<WorktreeId> = awaiting
-            .values()
-            .flat_map(Then::unshown)
+            .unshown()
             .filter_map(|terminal| projects.holding_terminal(terminal.view()))
             .map(|(held_in, _)| held_in.id())
             .collect();
@@ -7181,7 +7263,7 @@ mod tests {
             core,
             follower,
             calls: Calls::start(mpsc::sync_channel(COMMANDS_MAX).0).unwrap(),
-            awaiting: BTreeMap::new(),
+            awaiting: Awaiting::default(),
             errands: Errands::start(),
             homes: Homes::start(FOLDER_LOOK).unwrap(),
             clients: BTreeMap::new(),
@@ -7315,9 +7397,7 @@ mod tests {
             terminal,
             recalled,
         };
-        layouts
-            .closed_view(closing, Closed::All(vec![true]))
-            .unwrap();
+        layouts.closed_view(closing, Ok(true)).unwrap();
 
         assert!(
             layouts.layout(worktree).unwrap().is_empty(),

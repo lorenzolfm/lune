@@ -139,14 +139,14 @@ Two `lune-mux` instances, M1 (generation 1) and M2 (generation 2), and two views
 | `Mux1Crashes` | process death, or `mux/src/mux.rs` `Model::end_unreached` |
 | `OwnsHearsEmptied` | `luned/src/owns.rs` `follow` hears `Ending::Emptied`, sends `layouts::Command::Emptied { since }`, sleeps on `woken` |
 | `OwnsHearsCrashed` | `luned/src/owns.rs` `follow` hears Lost/Unmatched/an error, sends `layouts::Command::Crashed`, sleeps |
-| `LayoutsAskV2` | `luned/src/layouts.rs` `Change::Open` into the store, then `Layouts::spawned` hands `Call::Make` to the `layouts mux` thread (`luned/src/layouts/calls.rs`) and awaits `Then::Open` |
+| `LayoutsAskV2` | `luned/src/layouts.rs` `Change::Open` into the store, then `Layouts::spawned` hands `Call::Make` to the `layouts mux` thread (`luned/src/layouts/calls.rs`) and awaits `OnMade::Open` in `Awaiting::making` |
 | `MuxMakesV2` | the `layouts mux` thread runs `luned/src/mux/own/server.rs` `Terminals::made` (`on_started`) and sends `Answer::Made` with the time it was answered |
 | `MuxTimesOutV2` | `luned/src/mux/own/server.rs` `matched` wraps the call in `Within(ANSWER)`; `mux/src/serve.rs` `new_terminal`'s `spawn_blocking` keeps running |
 | `MuxFinishPendingSpawn(p)` | `mux/src/mux.rs` `Reserved::start` → `Model::place` |
 | `LayoutsHearsMadeV2` | `luned/src/layouts.rs` `Layouts::answered` → `heard_made` → `Layouts::made`, or `reap` when the store holds the view no more |
 | `LayoutsHearsUnmadeV2` | `Layouts::opened` rolls back with `Layouts::unopened` (`Change::Unopen`) |
-| `LayoutsDropsV2` | any change that takes the view out of the store while its make is out, such as the projects file read again; a close asked of `layouts` instead queues `Call::Close` behind the make |
-| `MuxReapsV2` | the `layouts mux` thread runs `Terminals::closed` for `Then::Reap` |
+| `LayoutsDropsV2` | any change that takes the view out of the store while its make is out, such as the projects file read again; a close asked of `layouts` instead queues `Call::Close` (or `Call::Shut` for a worktree or project) behind the make |
+| `MuxReapsV2` | the `layouts mux` thread runs `Terminals::closed` for `Call::Reap` |
 | `LayoutsHandleOwnsMsg` | `luned/src/layouts.rs` `Command::Emptied` (`heard_listed` with nothing listed) and `Command::Crashed` (`crashed`) |
 
 Invariants:
@@ -180,9 +180,9 @@ Where the model differs from the code at `34e4026`:
 - The model's store is always kept. In the code the store can go unkept for good, when another writer changed the
   projects file; `heard_made` then reaps the terminal it hears made (`Holding::Unkept`), as it does when the view left
   the store, so the `ELSE` branch of `LayoutsHearsMadeV2` stands for both.
-- The `layouts mux` thread runs its calls one at a time, in order. The model has no `Call::Close` of a view being made,
-  so it doesn't show that such a close finds the terminal the make before it left, nor that `heard_listed` leaves alone
-  a terminal whose close is out.
+- The `layouts mux` thread runs its calls one at a time, in order. The model has no `Call::Close` or `Call::Shut` of a
+  view being made, so it doesn't show that such a close finds the terminal the make before it left, nor that
+  `heard_listed` leaves alone a terminal whose close is out.
 - `OwnsHearsEmptied` can follow `Mux1Crashes`, as both leave the same state and the model doesn't record how M1 ended.
   `lune-mux` sends `Ending::Emptied` only from `Model::end_if_empty`, so the code can't reach that order. It only adds
   behaviours, so the passing config still proves what it says, and the `KeepMadeOnEnd` trace takes the real order
