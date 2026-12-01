@@ -65,6 +65,7 @@ pub enum Domain {
     Git,
     Voice,
     Layout,
+    Log,
     Quit,
 }
 
@@ -89,7 +90,7 @@ pub struct DirectLeaf {
 }
 
 impl Domain {
-    pub const ALL: [Domain; 15] = [
+    pub const ALL: [Domain; 16] = [
         Domain::Terminal,
         Domain::Worktree,
         Domain::Project,
@@ -104,6 +105,7 @@ impl Domain {
         Domain::Git,
         Domain::Voice,
         Domain::Layout,
+        Domain::Log,
         Domain::Quit,
     ];
 
@@ -124,6 +126,7 @@ impl Domain {
             Domain::Git => 'g',
             Domain::Voice => 'v',
             Domain::Layout => 'l',
+            Domain::Log => 'n',
             Domain::Quit => QUIT,
         }
     }
@@ -145,6 +148,7 @@ impl Domain {
             Domain::Git => "Git",
             Domain::Voice => "Voice",
             Domain::Layout => "Layout",
+            Domain::Log => "Log",
             Domain::Quit => "Quit",
         }
     }
@@ -176,7 +180,8 @@ impl Domain {
             | Domain::Machine
             | Domain::Git
             | Domain::Voice
-            | Domain::Layout => DomainKind::Group,
+            | Domain::Layout
+            | Domain::Log => DomainKind::Group,
         }
     }
 
@@ -254,6 +259,7 @@ pub enum Placement {
         domain: Domain,
         key: char,
         chord: Option<Chord>,
+        sidebar: Option<char>,
     },
     Sidebar(char),
     Pasted(char),
@@ -347,6 +353,9 @@ actions! {
     Unread,
     NeedsYou,
     Reorder,
+    LogOpen,
+    LogClose,
+    LogYank,
     Dismiss,
     PastedWorktree,
     PastedReview,
@@ -444,6 +453,26 @@ const fn sub(
             domain,
             key,
             chord: None,
+            sidebar: None,
+        },
+    )
+}
+
+const fn sub_sidebar(
+    domain: Domain,
+    key: char,
+    sidebar: char,
+    name: &'static str,
+    keywords: &'static [&'static str],
+) -> Spec {
+    spec(
+        name,
+        keywords,
+        Placement::Sub {
+            domain,
+            key,
+            chord: None,
+            sidebar: Some(sidebar),
         },
     )
 }
@@ -462,6 +491,7 @@ const fn sub_chord(
             domain,
             key,
             chord: Some(chord),
+            sidebar: None,
         },
     )
 }
@@ -800,10 +830,25 @@ impl Action {
                 Placement::Sidebar('n'),
             ),
             Action::Reorder => spec("Reorder", &["move", "select"], Placement::Sidebar('v')),
-            Action::Dismiss => spec(
+            Action::Dismiss => sub_sidebar(
+                Domain::Log,
+                DISMISS,
+                DISMISS,
                 "Dismiss notice",
-                &["warning", "error", "clear", "next"],
-                Placement::Sidebar(DISMISS),
+                &["warning", "error", "clear", "next", "toast"],
+            ),
+            Action::LogOpen => sub(
+                Domain::Log,
+                'o',
+                "Open",
+                &["notices", "history", "errors", "warnings"],
+            ),
+            Action::LogClose => sub(Domain::Log, 'c', "Close", &["notices", "history"]),
+            Action::LogYank => sub(
+                Domain::Log,
+                'y',
+                "Yank",
+                &["copy", "notices", "history", "errors"],
             ),
             Action::PastedWorktree => spec(
                 "Worktree",
@@ -939,9 +984,12 @@ impl Action {
             Placement::Sidebar(key)
             | Placement::Leaf {
                 sidebar: Some(key), ..
+            }
+            | Placement::Sub {
+                sidebar: Some(key), ..
             } => Some(key),
             Placement::Leaf { sidebar: None, .. }
-            | Placement::Sub { .. }
+            | Placement::Sub { sidebar: None, .. }
             | Placement::Pasted(_)
             | Placement::Global(_) => None,
         }
@@ -1181,12 +1229,12 @@ mod tests {
     }
 
     #[test]
-    fn fifteen_domain_commands_have_exact_root_keys() {
+    fn sixteen_domain_commands_have_exact_root_keys() {
         let keys: Vec<char> = Domain::ALL.into_iter().map(Domain::key).collect();
         assert_eq!(
             keys,
             [
-                't', 'w', 'p', 's', 'r', 'a', 'i', 'c', 'o', 'b', 'm', 'g', 'v', 'l', 'q'
+                't', 'w', 'p', 's', 'r', 'a', 'i', 'c', 'o', 'b', 'm', 'g', 'v', 'l', 'n', 'q'
             ]
         );
     }

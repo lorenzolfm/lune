@@ -34,6 +34,7 @@ use crate::checks::{self, Failing, PullPage};
 use crate::close::{Act, Plan, Scope};
 use crate::icons;
 use crate::issue::Repository;
+use crate::log_window::LogCommand;
 use crate::machines::Machine;
 use crate::moonlight;
 use crate::printed::{self, Printed};
@@ -938,6 +939,7 @@ impl Chain {
             | Offer::Brief(_)
             | Offer::Ask
             | Offer::FileIssue(_)
+            | Offer::Log(_)
             | Offer::Quit => None,
         }
     }
@@ -1202,6 +1204,7 @@ enum Offer<'t> {
     Shortcut(Shortcut),
     Ask,
     FileIssue(Repository),
+    Log(LogCommand),
     Quit,
 }
 
@@ -1710,11 +1713,14 @@ impl Context {
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
             Action::Quit => Offer::Quit,
+            Action::Dismiss => Offer::Log(LogCommand::Dismiss),
+            Action::LogOpen => Offer::Log(LogCommand::Open),
+            Action::LogClose => Offer::Log(LogCommand::Close),
+            Action::LogYank => Offer::Log(LogCommand::Yank),
             Action::Search
             | Action::Unread
             | Action::NeedsYou
             | Action::Reorder
-            | Action::Dismiss
             | Action::PastedWorktree
             | Action::PastedReview
             | Action::PastedTackle
@@ -1879,6 +1885,9 @@ pub fn spelled(action: Action, origin: Origin) -> String {
     match (action.placement(), origin) {
         (
             Placement::Leaf {
+                sidebar: Some(key), ..
+            }
+            | Placement::Sub {
                 sidebar: Some(key), ..
             },
             Origin::Sidebar,
@@ -2201,6 +2210,7 @@ pub enum Done {
     },
     Said(String),
     Rename(Machine, Rename),
+    Log(LogCommand),
     Quit,
 }
 
@@ -2672,6 +2682,7 @@ impl InteractiveMenu {
             Offer::Brief(briefed) => Did::Closed(Done::Brief(briefed)),
             Offer::Ask => Did::Closed(Done::Ask(Box::new(context.clone()))),
             Offer::FileIssue(repository) => Did::Closed(Done::Issue(repository)),
+            Offer::Log(command) => Did::Closed(Done::Log(command)),
             Offer::Quit => Did::Closed(Done::Quit),
         }
     }
@@ -3903,18 +3914,6 @@ fn float(
     Some((area, spots.placed(inside), spinner.is_some()))
 }
 
-pub fn draw_note(buffer: &mut Buffer, over: Rect, note: &str) {
-    float(buffer, over, false, |width, _| Shown {
-        title: TITLE.to_owned(),
-        right: String::new(),
-        body: wrap(note, width, Style::new().fg(sidebar::ERROR)),
-        spinner: None,
-        spots: Spots::default(),
-        footer: keys_line(width, &[(Hint::AnyKey, "Close")]),
-        keys: Spots::default(),
-    });
-}
-
 pub fn boxed(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[Line<'_>]) {
     let lines: Vec<&Line<'_>> = lines.iter().collect();
     boxed_lines(buffer, area, rule, &lines);
@@ -5078,7 +5077,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_group_has_all_fifteen_domains_and_backspace_goes_back_to_it() {
+    fn the_first_group_has_all_sixteen_domains_and_backspace_goes_back_to_it() {
         let (menu, _) = stays(opened(own_view(), None));
         assert_eq!(
             text(&menu.lines(31, 18, SpinnerFrame::REST).0),
@@ -5098,6 +5097,7 @@ mod tests {
                 " g  Git ▸",
                 " v  Voice ▸",
                 " l  Layout ▸",
+                " n  Log ▸",
                 " q  Quit",
                 " <ESC> - Close",
             ]
@@ -6770,7 +6770,7 @@ mod tests {
         let menu = InteractiveMenu::new(id(), view_row(), PICKED);
         let boxed = |inner: &str| format!("{}│{inner:<24}│", "z".repeat(24));
         assert_eq!(
-            floated(drawing(&menu), 50, 19),
+            floated(drawing(&menu), 50, 20),
             [
                 "z".repeat(50),
                 format!("{}┌─ lune ───── lune/main ─┐", "z".repeat(24)),
@@ -6788,6 +6788,7 @@ mod tests {
                 boxed(" g  Git ▸"),
                 boxed(" v  Voice ▸"),
                 boxed(" l  Layout ▸"),
+                boxed(" n  Log ▸"),
                 boxed(" q  Quit"),
                 boxed(" <ESC> - Close"),
                 format!("{}└{}┘", "z".repeat(24), "─".repeat(24)),
@@ -6882,25 +6883,6 @@ mod tests {
         let (menu, _) = stays(menu.planned(Ok(plan(busy))));
         assert_eq!(clicked(&menu, "<y>"), Some(pressed(KeyCode::Char('y'))));
         assert_eq!(clicked(&menu, "Close the view?"), None);
-    }
-
-    #[test]
-    fn a_note_floats_where_the_menu_does() {
-        let note = "menu: lune does not know yet which view lune is on; try again in a moment";
-        let right = "z".repeat(2);
-        let boxed = |inner: &str| format!("{right}│{inner:<46}│");
-        assert_eq!(
-            floated(|buffer, over| draw_note(buffer, over, note), 50, 7),
-            [
-                "z".repeat(50),
-                "z".repeat(50),
-                format!("{right}┌─ lune {}┐", "─".repeat(39)),
-                boxed(" menu: lune does not know yet which view lune"),
-                boxed(" is on; try again in a moment"),
-                boxed(" <any key> - Close"),
-                format!("{right}└{}┘", "─".repeat(46)),
-            ]
-        );
     }
 
     fn pull_request() -> Link {

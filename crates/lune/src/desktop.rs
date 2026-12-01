@@ -9,6 +9,7 @@ use luned::links::Link;
 
 use crate::alerts::{Alert, Key, Sound};
 use crate::host::{Event, Events, ToLoop};
+use crate::notices::Level;
 use crate::peers::{
     self, Heard, NO_READER, Peers, Reaching, VoiceHeard, VoicePeers, VoiceReaching,
 };
@@ -390,7 +391,10 @@ impl Drop for Desktop {
 fn say(events: &ToLoop, said: &mut bool, why: &str) {
     if !*said {
         *said = true;
-        let _ = events.send(Event::Notice(format!("no notifications: {why}")));
+        let _ = events.send(Event::Notice(
+            Level::Warn,
+            format!("no notifications: {why}"),
+        ));
     }
 }
 

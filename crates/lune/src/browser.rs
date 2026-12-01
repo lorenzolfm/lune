@@ -7,6 +7,7 @@ use lune_domain::projects::BrowserUrl;
 
 use crate::desktop;
 use crate::host::{Event, Events};
+use crate::notices::Level;
 use crate::pull::Link;
 
 const OPENER: &str = if cfg!(target_os = "macos") {
@@ -83,7 +84,7 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
             Ok(status) => format!("{program} did not open the link: {status}"),
             Err(error) => format!("{program}: {error}"),
         };
-        let _ = events.send(Event::Notice(why));
+        let _ = events.send(Event::Notice(Level::Error, why));
     });
     Ok(())
 }
@@ -100,7 +101,7 @@ mod tests {
         let started = open_by(opener, &Link::parse(URL).expect("a link").url(), &events);
         drop(events);
         let notice = |event| match event {
-            Event::Notice(notice) => notice,
+            Event::Notice(_, notice) => notice,
             _ => panic!("an event other than a notice"),
         };
         (started, heard.into_iter().map(notice).collect())

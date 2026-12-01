@@ -198,7 +198,8 @@ fn said(what: &str) -> String {
     said
 }
 
-fn utc(at: SystemTime) -> String {
+#[must_use]
+pub fn utc(at: SystemTime) -> String {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let seconds = since.as_secs();
     let (year, month, day) = date(seconds / 86_400);

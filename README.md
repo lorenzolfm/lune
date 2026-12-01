@@ -61,9 +61,15 @@ lune --help          # every command
 terminal. `Alt a` (or `m` in the sidebar) opens the which-key command menu, and
 `Super k` opens the two-step command palette — both share the same domain-first
 commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,
-`Agent`, `Browser`, `Brief`, `Machine`, `Git`, `Voice`, `Layout`, `Quit`).
+`Agent`, `Browser`, `Brief`, `Machine`, `Git`, `Voice`, `Layout`, `Log`, `Quit`).
 `Super j`, `Super o`, and `Ctrl b` jump directly to worktrees, projects, and
 agents.
+
+Notices pop up as toasts in the top-right corner of the views. Info fades after
+a few seconds, while warnings and errors stay until `x` in the sidebar (or
+`Log` › `Dismiss notice`) dismisses them. `Log` › `Open` shows every notice of
+this lune, newest first, and `Log` › `Yank` copies the one under the cursor, or
+the whole log when the window is closed.
 
 ### The menu bar
 

@@ -1,178 +1,370 @@
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
-pub(crate) const NOTICES_MAX: usize = 8;
+use luned::log;
+use ratatui::style::Color;
+
+use crate::clock::Moment;
+use crate::moonlight;
+
+pub const TOASTS_MAX: usize = 16;
+
+pub const LOG_MAX: usize = 256;
+
+pub const INFO_SHOWS: Duration = Duration::from_secs(3);
+
+const _: () = assert!(TOASTS_MAX <= LOG_MAX, "every toast is still in the log");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Error,
+    Warn,
+    Info,
+}
+
+impl Level {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Level::Error => "error",
+            Level::Warn => "warn",
+            Level::Info => "info",
+        }
+    }
+
+    #[must_use]
+    pub const fn colour(self) -> Color {
+        match self {
+            Level::Error => moonlight::RED,
+            Level::Warn => moonlight::YELLOW,
+            Level::Info => moonlight::BLUE,
+        }
+    }
+
+    #[must_use]
+    pub const fn fades(self) -> bool {
+        match self {
+            Level::Info => true,
+            Level::Error | Level::Warn => false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark(u64);
 
-#[derive(Debug)]
-struct Held {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
     said: Mark,
-    notice: String,
+    level: Level,
+    text: String,
+    at: Moment,
 }
 
-#[derive(Debug, Default)]
+impl Notice {
+    #[must_use]
+    pub fn mark(&self) -> Mark {
+        self.said
+    }
+
+    #[must_use]
+    pub fn level(&self) -> Level {
+        self.level
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn at(&self) -> Moment {
+        self.at
+    }
+
+    #[must_use]
+    pub fn line(&self) -> String {
+        let (at, level) = (log::utc(self.at.system), self.level.name());
+        format!("{at} {level} {}", self.text)
+    }
+
+    fn fades_at(&self) -> Option<Instant> {
+        if !self.level.fades() {
+            return None;
+        }
+        self.at.steady.checked_add(INFO_SHOWS)
+    }
+}
+
+#[derive(Debug)]
 pub struct Notices {
-    held: VecDeque<Held>,
+    toasts: VecDeque<Notice>,
+    log: VecDeque<Notice>,
     said: u64,
+    now: Moment,
 }
 
 impl Notices {
-    pub fn push(&mut self, notice: String) {
-        assert!(!notice.is_empty(), "a notice says something");
-        self.held.retain(|held| held.notice != notice);
-        if self.held.len() == NOTICES_MAX {
-            let oldest = self.held.pop_front();
-            assert!(oldest.is_some(), "a full queue has an oldest notice");
+    #[must_use]
+    pub fn new(now: Moment) -> Notices {
+        Notices {
+            toasts: VecDeque::new(),
+            log: VecDeque::new(),
+            said: 0,
+            now,
         }
+    }
+
+    pub fn clock(&mut self, now: Moment) {
+        self.now = now;
+    }
+
+    pub fn push(&mut self, level: Level, text: String) {
+        assert!(!text.is_empty(), "a notice says something");
         self.said += 1;
-        let said = Mark(self.said);
-        self.held.push_back(Held { said, notice });
+        let notice = Notice {
+            said: Mark(self.said),
+            level,
+            text,
+            at: self.now,
+        };
+        if self.log.len() == LOG_MAX {
+            let oldest = self.log.pop_front();
+            assert!(oldest.is_some(), "a full log has an oldest notice");
+        }
+        self.log.push_back(notice.clone());
+        self.toasts.retain(|toast| toast.text != notice.text);
+        if self.toasts.len() == TOASTS_MAX {
+            let oldest = self.toasts.pop_front();
+            assert!(oldest.is_some(), "full toasts have an oldest one");
+        }
+        self.toasts.push_back(notice);
+        assert!(self.log.len() <= LOG_MAX, "the log stays within its bound");
         assert!(
-            self.held.len() <= NOTICES_MAX,
-            "notices stay within their bound"
+            self.toasts.len() <= TOASTS_MAX,
+            "toasts stay within their bound"
         );
-        let newest = self.held.back().expect("a notice was just pushed");
+        let newest = self.toasts.back().expect("a toast was just pushed");
         assert_eq!(
-            self.held
+            self.toasts
                 .iter()
-                .filter(|held| held.notice == newest.notice)
+                .filter(|toast| toast.text == newest.text)
                 .count(),
             1,
-            "a notice is held once"
+            "a notice is toasted once"
         );
         assert!(
-            self.held
+            self.toasts
                 .iter()
-                .zip(self.held.iter().skip(1))
+                .zip(self.toasts.iter().skip(1))
                 .all(|(older, newer)| older.said < newer.said),
-            "notices are held in the order they were said"
+            "toasts are held in the order they were said"
+        );
+        debug_assert!(
+            self.toasts
+                .iter()
+                .all(|toast| self.log.iter().any(|logged| logged.said == toast.said)),
+            "every toast is in the log"
         );
     }
 
     #[must_use]
-    pub fn said(&self) -> Mark {
-        Mark(self.said)
+    pub fn fade(&mut self) -> bool {
+        let now = self.now.steady;
+        let before = self.toasts.len();
+        self.toasts
+            .retain(|toast| toast.fades_at().is_none_or(|fades| now < fades));
+        assert!(
+            self.toasts
+                .iter()
+                .filter_map(Notice::fades_at)
+                .all(|fades| now < fades),
+            "no faded toast is left"
+        );
+        self.toasts.len() != before
     }
 
     #[must_use]
-    pub fn newest(&self) -> Option<&str> {
-        self.held.back().map(|held| held.notice.as_str())
+    pub fn due(&self) -> Option<Instant> {
+        self.toasts.iter().filter_map(Notice::fades_at).min()
     }
 
     #[must_use]
-    pub fn newest_since(&self, since: Mark) -> Option<&str> {
-        self.held
-            .back()
-            .filter(|held| held.said > since)
-            .map(|held| held.notice.as_str())
+    pub fn dismiss(&mut self) -> bool {
+        self.toasts.pop_back().is_some()
     }
 
     #[must_use]
-    pub fn waiting(&self) -> usize {
-        self.held.len().saturating_sub(1)
-    }
-
-    pub fn dismiss(&mut self) {
-        self.held.pop_back();
-    }
-
-    #[must_use]
-    pub fn forget(&mut self, notice: &str) -> bool {
-        let before = self.held.len();
-        self.held.retain(|held| held.notice != notice);
-        let forgotten = before - self.held.len();
-        assert!(forgotten <= 1, "a notice is held once");
+    pub fn forget(&mut self, text: &str) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|toast| toast.text != text);
+        let forgotten = before - self.toasts.len();
+        assert!(forgotten <= 1, "a notice is toasted once");
         forgotten == 1
     }
 
+    pub fn toasts(&self) -> impl ExactSizeIterator<Item = &Notice> {
+        self.toasts.iter().rev()
+    }
+
+    pub fn log(&self) -> impl ExactSizeIterator<Item = &Notice> {
+        self.log.iter().rev()
+    }
+
     #[must_use]
-    pub fn hint(&self, dismiss: char) -> Option<String> {
-        self.newest()?;
-        Some(match self.waiting() {
-            0 => format!("{dismiss} dismisses"),
-            waiting => format!("{dismiss} dismisses, {waiting} more"),
-        })
+    pub fn logged(&self) -> Option<String> {
+        if self.log.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = self.log().map(Notice::line).collect();
+        Some(lines.join("\n"))
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn newest(&self) -> Option<&str> {
+        self.toasts.back().map(|toast| toast.text.as_str())
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.toasts.len().saturating_sub(1)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+    use std::time::SystemTime;
+
     use super::*;
 
-    fn held(notices: &[&str]) -> Notices {
-        let mut held = Notices::default();
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+    fn moment(millis: u64) -> Moment {
+        let by = Duration::from_millis(millis);
+        Moment {
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + by,
+            steady: *START + by,
+        }
+    }
+
+    fn held(level: Level, notices: &[&str]) -> Notices {
+        let mut held = Notices::new(moment(0));
         for notice in notices {
-            held.push((*notice).to_owned());
+            held.push(level, (*notice).to_owned());
         }
         held
     }
 
-    #[test]
-    fn every_notice_pushed_is_kept_and_the_newest_shows() {
-        let mut notices = held(&["folds: unread", "news: unread"]);
-        assert_eq!(notices.newest(), Some("news: unread"));
-        assert_eq!(notices.waiting(), 1);
-        notices.dismiss();
-        assert_eq!(notices.newest(), Some("folds: unread"));
-        assert_eq!(notices.waiting(), 0);
-        notices.dismiss();
-        assert_eq!(notices.newest(), None);
-        notices.dismiss();
-        assert_eq!(notices.newest(), None);
+    fn texts<'n>(notices: impl Iterator<Item = &'n Notice>) -> Vec<&'n str> {
+        notices.map(Notice::text).collect()
     }
 
     #[test]
-    fn a_notice_said_again_moves_to_the_front_rather_than_twice() {
-        let notices = held(&["a", "b", "a"]);
-        assert_eq!(notices.newest(), Some("a"));
-        assert_eq!(notices.waiting(), 1);
+    fn toasts_stack_newest_first_and_x_takes_the_newest() {
+        let mut notices = held(Level::Error, &["folds: unread", "news: unread"]);
+        assert_eq!(texts(notices.toasts()), ["news: unread", "folds: unread"]);
+        assert!(notices.dismiss());
+        assert_eq!(texts(notices.toasts()), ["folds: unread"]);
+        assert!(notices.dismiss());
+        assert!(!notices.dismiss());
+        assert_eq!(notices.toasts().len(), 0);
     }
 
     #[test]
-    fn the_oldest_notice_goes_when_the_queue_is_full() {
-        let said: Vec<String> = (0..=NOTICES_MAX).map(|n| n.to_string()).collect();
-        let mut notices = held(&said.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(notices.waiting(), NOTICES_MAX - 1);
-        while notices.waiting() > 0 {
-            notices.dismiss();
-        }
-        assert_eq!(notices.newest(), Some("1"));
+    fn a_notice_said_again_moves_to_the_top_rather_than_twice() {
+        let notices = held(Level::Warn, &["a", "b", "a"]);
+        assert_eq!(texts(notices.toasts()), ["a", "b"]);
+        assert_eq!(texts(notices.log()), ["a", "b", "a"], "the log keeps each");
     }
 
     #[test]
-    fn forgetting_a_notice_leaves_the_others() {
-        let mut notices = held(&["a", "b", "c"]);
-        assert!(notices.forget("b"));
-        assert!(!notices.forget("b"));
-        assert_eq!(notices.newest(), Some("c"));
-        assert_eq!(notices.waiting(), 1);
+    fn the_oldest_toast_goes_when_they_are_full_and_the_log_keeps_it() {
+        let said: Vec<String> = (0..=TOASTS_MAX).map(|n| n.to_string()).collect();
+        let notices = held(
+            Level::Error,
+            &said.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        assert_eq!(notices.toasts().len(), TOASTS_MAX);
+        assert_eq!(notices.toasts().last().map(Notice::text), Some("1"));
+        assert_eq!(notices.log().len(), TOASTS_MAX + 1);
+        assert_eq!(notices.log().last().map(Notice::text), Some("0"));
     }
 
     #[test]
-    fn only_a_notice_said_since_a_mark_is_newer_than_it() {
-        let mut notices = held(&["a"]);
-        let mark = notices.said();
-        assert_eq!(notices.newest_since(mark), None);
-        notices.push("b".to_owned());
-        assert_eq!(notices.newest_since(mark), Some("b"));
-        notices.dismiss();
-        assert_eq!(notices.newest_since(mark), None);
-        notices.push("a".to_owned());
+    fn the_log_drops_its_oldest_past_its_bound() {
+        let said: Vec<String> = (0..LOG_MAX + 2).map(|n| n.to_string()).collect();
+        let notices = held(
+            Level::Info,
+            &said.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        assert_eq!(notices.log().len(), LOG_MAX);
+        assert_eq!(notices.log().last().map(Notice::text), Some("2"));
+        let newest = (LOG_MAX + 1).to_string();
         assert_eq!(
-            notices.newest_since(mark),
-            Some("a"),
-            "a notice said again is new again"
+            notices.log().next().map(Notice::text),
+            Some(newest.as_str())
         );
     }
 
     #[test]
-    fn the_hint_counts_the_notices_behind_the_newest() {
-        assert_eq!(Notices::default().hint('x'), None);
-        assert_eq!(held(&["a"]).hint('x').as_deref(), Some("x dismisses"));
+    fn info_fades_and_warnings_and_errors_stay() {
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Error, "width: denied".to_owned());
+        notices.push(Level::Warn, "folds: unread".to_owned());
+        notices.push(Level::Info, "nothing needs you".to_owned());
+        assert_eq!(notices.due(), Some(moment(0).steady + INFO_SHOWS));
+        let shows = u64::try_from(INFO_SHOWS.as_millis()).unwrap();
+        notices.clock(moment(shows - 1));
+        assert!(!notices.fade());
+        assert_eq!(notices.toasts().len(), 3);
+        notices.clock(moment(shows));
+        assert!(notices.fade());
+        assert_eq!(texts(notices.toasts()), ["folds: unread", "width: denied"]);
+        assert_eq!(notices.due(), None, "nothing else fades");
+        notices.clock(moment(3_600_000));
+        assert!(!notices.fade());
+        assert_eq!(notices.toasts().len(), 2);
+        assert_eq!(notices.log().len(), 3, "a faded notice stays in the log");
+    }
+
+    #[test]
+    fn an_info_said_later_fades_later() {
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Info, "first".to_owned());
+        notices.clock(moment(2_000));
+        notices.push(Level::Info, "second".to_owned());
+        assert_eq!(notices.due(), Some(moment(0).steady + INFO_SHOWS));
+        notices.clock(moment(3_000));
+        assert!(notices.fade());
+        assert_eq!(texts(notices.toasts()), ["second"]);
+        assert_eq!(notices.due(), Some(moment(2_000).steady + INFO_SHOWS));
+    }
+
+    #[test]
+    fn forgetting_a_notice_leaves_the_others_and_the_log() {
+        let mut notices = held(Level::Info, &["a", "b", "c"]);
+        assert!(notices.forget("b"));
+        assert!(!notices.forget("b"));
+        assert_eq!(texts(notices.toasts()), ["c", "a"]);
+        assert_eq!(texts(notices.log()), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn the_logged_text_has_a_line_per_notice_newest_first_with_time_and_level() {
+        assert_eq!(Notices::new(moment(0)).logged(), None);
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Warn, "folds: unread".to_owned());
+        notices.clock(moment(1_500));
+        notices.push(Level::Info, "nothing needs you".to_owned());
         assert_eq!(
-            held(&["a", "b", "c"]).hint('x').as_deref(),
-            Some("x dismisses, 2 more")
+            notices.logged().as_deref(),
+            Some(
+                "2023-11-14T22:13:21.500Z info nothing needs you\n\
+                 2023-11-14T22:13:20.000Z warn folds: unread"
+            )
         );
     }
 }
