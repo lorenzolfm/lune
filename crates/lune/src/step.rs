@@ -67,6 +67,10 @@ const STDERR_DRAIN_CHUNKS_MAX: u64 = TURN_BYTES_MAX / STDERR_DRAIN_CHUNK_BYTES a
 
 const DETAIL_CHARS_MAX: usize = 120;
 
+pub const OUTPUT_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+pub const OUTPUT_CUT: &str = "\n─── lune keeps no more of this step's output ───\n";
+
 const OSC_TITLE_BYTES_MAX: usize = 128;
 
 const OSC_MESSAGE_BYTES_MAX: usize = 256;
@@ -143,6 +147,7 @@ const _: () = assert!(STDERR_DRAIN_CHUNK_BYTES > 0);
 const _: () = assert!(STDERR_DRAIN_CHUNKS_MAX > 0);
 const _: () = assert!(TURN_BYTES_MAX.is_multiple_of(STDERR_DRAIN_CHUNK_BYTES as u64));
 const _: () = assert!(DETAIL_CHARS_MAX > 0);
+const _: () = assert!(OUTPUT_BYTES_MAX > OUTPUT_CUT.len());
 const _: () = assert!(OSC_TITLE_BYTES_MAX > 0);
 const _: () = assert!(OSC_MESSAGE_BYTES_MAX > 0);
 const _: () = assert!(CHILD_WAIT_POLL_MS > 0);
@@ -206,6 +211,8 @@ pub struct StepArgs {
     pub session_out: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     pub stop_file: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    pub output_file: Option<PathBuf>,
     #[arg(
         long,
         default_value_t = TIMEOUT_SECS_DEFAULT,
@@ -346,6 +353,9 @@ pub fn run(args: &StepArgs) -> ExitCode {
         signalled,
     };
     let mut renderer = Renderer::new(io::stdout().lock());
+    if let Some(path) = &args.output_file {
+        renderer.keep_in(path);
+    }
     let step = StepPlan {
         harness: args.harness,
         stage,
@@ -1015,8 +1025,48 @@ fn printable(text: &str) -> Cow<'_, str> {
     )
 }
 
+struct KeptOutput {
+    file: fs::File,
+    path: PathBuf,
+    room_bytes: usize,
+}
+
+enum Room {
+    Left,
+    Full,
+}
+
+impl KeptOutput {
+    fn create(path: &Path) -> io::Result<KeptOutput> {
+        Ok(KeptOutput {
+            file: fs::File::create(path)?,
+            path: path.to_path_buf(),
+            room_bytes: OUTPUT_BYTES_MAX - OUTPUT_CUT.len(),
+        })
+    }
+
+    fn keep(&mut self, text: &str) -> io::Result<Room> {
+        assert!(self.room_bytes <= OUTPUT_BYTES_MAX - OUTPUT_CUT.len());
+        assert!(
+            !text.contains('\x1b'),
+            "the kept output holds no escapes, as the terminal's text does not"
+        );
+        if text.len() <= self.room_bytes {
+            self.file.write_all(text.as_bytes())?;
+            self.room_bytes -= text.len();
+            return Ok(Room::Left);
+        }
+        let fits = truncate_utf8(text, self.room_bytes);
+        self.file.write_all(fits.as_bytes())?;
+        self.file.write_all(OUTPUT_CUT.as_bytes())?;
+        self.room_bytes = 0;
+        Ok(Room::Full)
+    }
+}
+
 struct Renderer<W: Write> {
     out: W,
+    kept: Option<KeptOutput>,
     mid_line: bool,
     streamed_delta: bool,
     failed: Option<io::Error>,
@@ -1026,9 +1076,40 @@ impl<W: Write> Renderer<W> {
     fn new(out: W) -> Renderer<W> {
         Renderer {
             out,
+            kept: None,
             mid_line: false,
             streamed_delta: false,
             failed: None,
+        }
+    }
+
+    fn keep_in(&mut self, path: &Path) {
+        assert!(self.kept.is_none(), "a step keeps its output in one file");
+        match KeptOutput::create(path) {
+            Ok(kept) => self.kept = Some(kept),
+            Err(error) => self.note(&format!(
+                "lune _step: the output is not kept in {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    fn keep(&mut self, shown: &str) -> Option<String> {
+        let kept = self.kept.as_mut()?;
+        match kept.keep(shown) {
+            Ok(Room::Left) => None,
+            Ok(Room::Full) => {
+                self.kept = None;
+                None
+            }
+            Err(error) => {
+                let lost = format!(
+                    "lune _step: {} keeps no more of the output: {error}",
+                    kept.path.display()
+                );
+                self.kept = None;
+                Some(lost)
+            }
         }
     }
 
@@ -1061,18 +1142,31 @@ impl<W: Write> Renderer<W> {
             !shown.contains('\x1b'),
             "agent text reaches the terminal without escapes"
         );
+        self.show(&shown);
+        if let Some(lost) = self.keep(&shown) {
+            assert!(self.kept.is_none(), "a lost file is let go");
+            let start = if self.mid_line { "\n" } else { "" };
+            self.show(&format!("{start}{lost}\n"));
+            assert!(!self.mid_line);
+        }
+    }
+
+    fn show(&mut self, shown: &str) {
         let written = self
             .out
             .write_all(shown.as_bytes())
             .and_then(|()| self.out.flush());
         self.written(written);
+        if let Some(last) = shown.chars().next_back() {
+            self.mid_line = last != '\n';
+        }
     }
 
     fn end_line(&mut self) {
         if self.mid_line {
             self.text("\n");
-            self.mid_line = false;
         }
+        assert!(!self.mid_line);
     }
 
     fn delta(&mut self, delta: &str) {
@@ -1080,7 +1174,6 @@ impl<W: Write> Renderer<W> {
             return;
         }
         self.text(delta);
-        self.mid_line = !delta.ends_with('\n');
         self.streamed_delta = true;
     }
 
@@ -2237,6 +2330,79 @@ mod tests {
                 "pi aborted the turn".to_owned()
             ))]
         );
+    }
+
+    #[test]
+    fn the_kept_output_stops_at_its_bound_on_a_char_boundary_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.txt");
+        let mut renderer = Renderer::new(Vec::new());
+        renderer.keep_in(&path);
+        let chunk = "é".repeat(1000);
+        let chunks = OUTPUT_BYTES_MAX / chunk.len() + 2;
+        for _ in 0..chunks {
+            renderer.text(&chunk);
+        }
+        renderer.note("after the bound");
+        assert!(renderer.kept.is_none(), "a full file is let go");
+        assert_eq!(renderer.failure(), Ok(()));
+
+        let kept = fs::read_to_string(&path).unwrap();
+        assert!(kept.len() <= OUTPUT_BYTES_MAX, "{}", kept.len());
+        assert!(kept.len() > OUTPUT_BYTES_MAX - OUTPUT_CUT.len() - "é".len());
+        assert!(kept.ends_with(OUTPUT_CUT));
+        let shown = String::from_utf8(renderer.out).unwrap();
+        assert!(
+            shown.ends_with("after the bound\n"),
+            "the terminal is not bounded"
+        );
+        assert_eq!(
+            shown.len(),
+            chunks * chunk.len() + "\nafter the bound\n".len()
+        );
+    }
+
+    #[test]
+    fn an_output_file_that_cannot_be_made_is_said_and_the_step_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("output.txt");
+        let mut renderer = Renderer::new(Vec::new());
+        renderer.keep_in(&path);
+        assert!(renderer.kept.is_none());
+        renderer.delta("after\n");
+        assert_eq!(renderer.failure(), Ok(()));
+
+        let shown = String::from_utf8(renderer.out).unwrap();
+        let said = format!("lune _step: the output is not kept in {}: ", path.display());
+        assert!(shown.starts_with(&said), "{shown}");
+        assert!(shown.ends_with("\nafter\n"), "{shown}");
+        assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_output_file_that_stops_taking_writes_is_said_on_its_own_line() {
+        let path = Path::new("/dev/full");
+        let mut renderer = Renderer::new(Vec::new());
+        renderer.keep_in(path);
+        assert!(renderer.kept.is_some());
+        renderer.delta("abc");
+        assert!(renderer.kept.is_none(), "a file that failed is let go");
+        renderer.delta("def\n");
+        assert_eq!(renderer.failure(), Ok(()));
+
+        let shown = String::from_utf8(renderer.out).unwrap();
+        let lines: Vec<&str> = shown.lines().collect();
+        let [before, lost, after] = lines.as_slice() else {
+            panic!("three lines: {shown:?}");
+        };
+        assert_eq!(*before, "abc");
+        assert!(
+            lost.starts_with("lune _step: /dev/full keeps no more of the output: "),
+            "{lost}"
+        );
+        assert_eq!(*after, "def");
+        assert!(shown.ends_with('\n'));
     }
 
     #[test]

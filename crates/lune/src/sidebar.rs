@@ -10049,6 +10049,7 @@ mod tests {
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::sync::LazyLock;
 
+    use lune_domain::flows::StepAt;
     use lune_protocol::github::PullPage;
     use lune_protocol::said::Said;
     use luned::api::shell::{Doing, Ended, Going, Stopped, ended};
@@ -16385,8 +16386,7 @@ mod tests {
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
             flow_name: "default".to_owned(),
             mode: FlowMode::Unattended,
-            step_number: 1,
-            step_total: 4,
+            step: StepAt::of(1, 4).unwrap(),
             stage_label: "implement".to_owned(),
             badge: reason.label().to_owned(),
             badge_kind: FlowBadgeKind::Paused,
