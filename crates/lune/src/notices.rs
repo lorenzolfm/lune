@@ -21,7 +21,10 @@ pub const NOTHING_TO_YANK: &str = "log: nothing to yank";
 
 const CUT: char = '…';
 
-const _: () = assert!(TOASTS_MAX <= LOG_MAX, "every toast is still in the log");
+const _: () = assert!(
+    TOASTS_MAX < LOG_MAX,
+    "a full log holds a notice no toast holds"
+);
 
 const _: () = assert!(TEXT_MAX > CUT.len_utf8(), "a cut notice keeps some words");
 
@@ -147,16 +150,20 @@ impl Notices {
             text,
             at: self.now,
         };
-        if self.log.len() == LOG_MAX {
-            let oldest = self.log.pop_front();
-            assert!(oldest.is_some(), "a full log has an oldest notice");
-        }
-        self.log.push_back(notice.clone());
         self.toasts.retain(|toast| toast.text != notice.text);
         if self.toasts.len() == TOASTS_MAX {
             let oldest = self.toasts.pop_front();
             assert!(oldest.is_some(), "full toasts have an oldest one");
         }
+        if self.log.len() == LOG_MAX {
+            let toasted =
+                |logged: &Notice| self.toasts.iter().any(|toast| toast.said == logged.said);
+            let unheld = self.log.iter().position(|logged| !toasted(logged));
+            let unheld = unheld.expect("a full log holds more notices than the toasts");
+            let dropped = self.log.remove(unheld);
+            assert!(dropped.is_some(), "the log drops a notice it held");
+        }
+        self.log.push_back(notice.clone());
         self.toasts.push_back(notice);
         assert!(self.log.len() <= LOG_MAX, "the log stays within its bound");
         assert!(
@@ -362,6 +369,30 @@ mod tests {
         assert_eq!(
             notices.log().next().map(Notice::text),
             Some(newest.as_str())
+        );
+    }
+
+    #[test]
+    fn a_toast_kept_past_the_log_s_bound_stays_in_the_log() {
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Warn, "no notifications: no session bus".to_owned());
+        for _ in 0..=LOG_MAX {
+            notices.push(Level::Info, "nothing needs you".to_owned());
+        }
+        assert_eq!(
+            texts(notices.toasts()),
+            ["nothing needs you", "no notifications: no session bus"]
+        );
+        assert_eq!(notices.log().len(), LOG_MAX);
+        assert_eq!(
+            notices.log().last().map(Notice::text),
+            Some("no notifications: no session bus"),
+            "the log drops the oldest notice no toast holds"
+        );
+        let marks: Vec<Mark> = notices.log().map(Notice::mark).collect();
+        assert!(
+            marks.windows(2).all(|pair| pair[0] > pair[1]),
+            "newest first"
         );
     }
 

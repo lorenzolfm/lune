@@ -150,6 +150,8 @@ const NAMING: &str = "lune names a session already: try again once it has made i
 
 const REVIVING: &str = "lune revives a view already: try again once it has answered";
 
+const LOG_NO_ROOM: &str = "log: the views have too little room to show it";
+
 const MAKE_PANICKED: &str = "lune could not ask luned for the worktree: asking panicked";
 
 const PULL_PANICKED: &str = "lune could not ask luned for the pull: asking panicked";
@@ -3075,9 +3077,10 @@ impl App {
 
     fn log_command(&mut self, command: LogCommand) {
         match command {
-            LogCommand::Open => {
+            LogCommand::Open if log_window::fits(self.areas().1) => {
                 self.log.get_or_insert_with(LogWindow::default);
             }
+            LogCommand::Open => self.sidebar.notify(Level::Info, LOG_NO_ROOM.to_owned()),
             LogCommand::Close => self.log = None,
             LogCommand::Yank => {
                 let notices = self.sidebar.notices();
@@ -5133,6 +5136,10 @@ impl App {
         let size = window(right);
         if let Some(right) = self.viewed_mut() {
             right.resize(size.columns, size.lines);
+        }
+        if self.log.is_some() && !log_window::fits(right) {
+            self.log = None;
+            self.sidebar.notify(Level::Info, LOG_NO_ROOM.to_owned());
         }
     }
 
@@ -9415,6 +9422,32 @@ mod tests {
         app.follow(Asked::Log(LogCommand::Dismiss), later);
         let toasts: Vec<&str> = app.sidebar.notices().toasts().map(Notice::text).collect();
         assert_eq!(toasts, ["folds: unread"], "dismiss takes the newest toast");
+    }
+
+    #[test]
+    fn the_log_opens_only_where_it_fits_and_closes_when_the_views_shrink_past_it() {
+        let (mut terminal, _written) = test_terminal(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
+        let now = Moment::now();
+        let newest = |app: &App| {
+            let toast = app.sidebar.notices().toasts().next();
+            toast.map(|toast| (toast.level(), toast.text().to_owned()))
+        };
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert!(app.log.is_some());
+        let resize = Event::Input(Input::Resize(40, 24));
+        app.handle_at(resize, &mut terminal, now).unwrap();
+        assert!(app.log.is_none(), "a log with no room closes");
+        assert!(!matches!(app.holder(), Holder::Log(_)));
+        assert_eq!(newest(&app), Some((Level::Info, LOG_NO_ROOM.to_owned())));
+
+        app.sidebar.dismiss_every_notice();
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert!(app.log.is_none(), "no log opens where it cannot show");
+        assert_eq!(newest(&app), Some((Level::Info, LOG_NO_ROOM.to_owned())));
+        let text = painted_text(&painted_buffer(&mut app, 40, 24, now)).join("\n");
+        assert!(text.contains("─ info "), "the toast says why: {text}");
     }
 
     #[test]

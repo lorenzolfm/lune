@@ -36,6 +36,17 @@ pub struct LogWindow {
     cursor: Option<Mark>,
     errors_only: bool,
     top: Option<Mark>,
+    scroll: Scroll,
+    above: usize,
+    below: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Scroll {
+    #[default]
+    Top,
+    Bottom,
+    Down(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +64,11 @@ pub enum Keyed {
     Yank(String),
 }
 
+#[must_use]
+pub fn fits(over: Rect) -> bool {
+    over.width >= WIDTH_MIN && over.height >= HEIGHT_MIN + 2 * MARGIN
+}
+
 impl LogWindow {
     pub fn key(&mut self, key: &KeyEvent, notices: &Notices) -> Keyed {
         if key.kind == KeyEventKind::Release {
@@ -63,11 +79,24 @@ impl LogWindow {
             KeyCode::Char('y') => {
                 return self.yank(notices).map_or(Keyed::Nothing, Keyed::Yank);
             }
+            KeyCode::Down | KeyCode::Char('j') if self.below > 0 => {
+                self.above += 1;
+                self.below -= 1;
+                self.scroll = Scroll::Down(self.above);
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.above > 0 => {
+                self.above -= 1;
+                self.below += 1;
+                self.scroll = Scroll::Down(self.above);
+            }
             KeyCode::Down | KeyCode::Char('j') => self.step(notices, 1),
             KeyCode::Up | KeyCode::Char('k') => self.step(notices, -1),
             KeyCode::Home | KeyCode::Char('g') => self.first(notices),
             KeyCode::End | KeyCode::Char('G') => self.last(notices),
-            KeyCode::Char('e') => self.errors_only = !self.errors_only,
+            KeyCode::Char('e') => {
+                self.errors_only = !self.errors_only;
+                self.unscroll();
+            }
             _ => {}
         }
         Keyed::Nothing
@@ -88,11 +117,9 @@ impl LogWindow {
         wall: SystemTime,
     ) -> Cadence {
         let mut cadence = Cadence::default();
+        assert!(fits(over), "the log is open only where it fits");
         let width = over.width.min(WIDTH_MAX);
-        let height = over.height.saturating_sub(2 * MARGIN);
-        if width < WIDTH_MIN || height < HEIGHT_MIN {
-            return cadence;
-        }
+        let height = over.height - 2 * MARGIN;
         let area = Rect::new(
             over.x + (over.width - width) / 2,
             over.y + MARGIN,
@@ -104,6 +131,7 @@ impl LogWindow {
         let shown = self.shown(notices);
         let mut lines = match self.at(&shown) {
             None => {
+                self.unscroll();
                 let nothing = if self.errors_only {
                     "no errors in this lune"
                 } else {
@@ -153,12 +181,35 @@ impl LogWindow {
     ) -> Vec<Line<'static>> {
         assert!(at < shown.len(), "the cursor is on a shown notice");
         assert!(room > 0, "the window has room for a notice");
+        let under = entry(shown[at], inner, wall);
+        if under.len() > room {
+            let hidden = under.len() - room;
+            let skipped = match self.scroll {
+                Scroll::Top => 0,
+                Scroll::Bottom => hidden,
+                Scroll::Down(lines) => lines.min(hidden),
+            };
+            self.scroll = Scroll::Down(skipped);
+            (self.above, self.below) = (skipped, hidden - skipped);
+            self.top = Some(shown[at].mark());
+            cadence.age(shown[at].at().system, wall);
+            let lit = Style::new().bg(sidebar::LIT);
+            let lines: Vec<Line<'static>> = under
+                .into_iter()
+                .skip(skipped)
+                .take(room)
+                .map(|line| line.patch_style(lit))
+                .collect();
+            assert_eq!(lines.len(), room, "a tall entry fills the window");
+            return lines;
+        }
+        self.unscroll();
         let top = self
             .top
             .and_then(|mark| shown.iter().position(|notice| notice.mark() == mark))
             .unwrap_or(0)
             .min(at);
-        let mut above = vec![entry(shown[at], inner, wall)];
+        let mut above = vec![under];
         let mut taken = above[0].len();
         let mut first = at;
         while first > top {
@@ -178,7 +229,11 @@ impl LogWindow {
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(room);
         for (index, entry) in (first..=at).zip(above.into_iter().rev()) {
             cadence.age(shown[index].at().system, wall);
-            for line in entry.into_iter().take(room - lines.len()) {
+            assert!(
+                lines.len() + entry.len() <= room,
+                "an entry above the cursor shows whole"
+            );
+            for line in entry {
                 lines.push(if index == at {
                     line.patch_style(Style::new().bg(sidebar::LIT))
                 } else {
@@ -215,6 +270,11 @@ impl LogWindow {
         Some(kept.unwrap_or(0))
     }
 
+    fn unscroll(&mut self) {
+        self.scroll = Scroll::Top;
+        (self.above, self.below) = (0, 0);
+    }
+
     fn step(&mut self, notices: &Notices, by: isize) {
         let shown = self.shown(notices);
         let Some(at) = self.at(&shown) else {
@@ -225,7 +285,14 @@ impl LogWindow {
             to.abs_diff(at) <= by.unsigned_abs(),
             "the cursor moves no further than asked"
         );
+        if to == at {
+            return;
+        }
+        self.unscroll();
         self.cursor = Some(shown[to].mark());
+        if to < at {
+            self.scroll = Scroll::Bottom;
+        }
         assert_eq!(
             self.at(&shown),
             Some(to),
@@ -234,6 +301,7 @@ impl LogWindow {
     }
 
     fn first(&mut self, notices: &Notices) {
+        self.unscroll();
         let shown = self.shown(notices);
         self.cursor = shown.first().map(|notice| notice.mark());
         let first = (!shown.is_empty()).then_some(0);
@@ -241,6 +309,7 @@ impl LogWindow {
     }
 
     fn last(&mut self, notices: &Notices) {
+        self.unscroll();
         let shown = self.shown(notices);
         self.cursor = shown.last().map(|notice| notice.mark());
         let last = shown.len().checked_sub(1);
@@ -429,6 +498,51 @@ mod tests {
         let lines = drawn(&mut window, &notices, Rect::new(0, 0, 60, 10)).join("\n");
         assert!(lines.contains("failure 0"), "{lines}");
         assert!(!lines.contains("failure 19"), "{lines}");
+    }
+
+    #[test]
+    fn an_entry_taller_than_the_window_scrolls_rather_than_being_cut() {
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Warn, "folds: unread".to_owned());
+        let words: Vec<String> = (0..40).map(|n| format!("word{n:02}")).collect();
+        notices.push(Level::Error, words.join(" "));
+        let mut window = LogWindow::default();
+        let area = Rect::new(0, 0, 30, 10);
+        let mut seen = String::new();
+        let mut presses = 0;
+        loop {
+            let lines = drawn(&mut window, &notices, area).join("\n");
+            seen.push_str(&lines);
+            if lines.contains("folds: unread") {
+                break;
+            }
+            assert!(presses < 40, "j reaches the next entry: {lines}");
+            let _ = press(&mut window, &notices, KeyCode::Char('j'));
+            presses += 1;
+        }
+        assert!(presses > 1, "the tall entry scrolled line by line");
+        for word in &words {
+            assert!(seen.contains(word.as_str()), "{word} shows: {seen}");
+        }
+        let _ = press(&mut window, &notices, KeyCode::Char('k'));
+        let back = drawn(&mut window, &notices, area).join("\n");
+        assert!(
+            back.contains("word39"),
+            "k comes back to its last line: {back}"
+        );
+        assert!(!back.contains("word00"), "{back}");
+        assert_eq!(
+            window.yank(&notices).map(|line| line.ends_with("word39")),
+            Some(true),
+            "y yanks the whole entry"
+        );
+    }
+
+    #[test]
+    fn the_window_fits_only_where_it_has_room() {
+        assert!(fits(Rect::new(0, 0, WIDTH_MIN, HEIGHT_MIN + 2 * MARGIN)));
+        assert!(!fits(Rect::new(0, 0, WIDTH_MIN - 1, 40)));
+        assert!(!fits(Rect::new(0, 0, 80, HEIGHT_MIN + 2 * MARGIN - 1)));
     }
 
     #[test]
