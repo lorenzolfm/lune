@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-const NOTICES_MAX: usize = 8;
+pub(crate) const NOTICES_MAX: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark(u64);

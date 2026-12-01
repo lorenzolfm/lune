@@ -211,7 +211,33 @@ struct File {
     entrypoint: Option<Said>,
     name: Option<Said>,
     telemetry: Option<AgentTelemetry>,
-    transcript: Result<Option<TranscriptFile>, &'static str>,
+    transcript: SessionFile,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionFile {
+    Named(TranscriptFile),
+    Unnamed,
+    Refused(&'static str),
+}
+
+impl SessionFile {
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
+            return SessionFile::Unnamed;
+        };
+        match TranscriptFile::parse(raw) {
+            Ok(transcript) => SessionFile::Named(transcript),
+            Err(why) => SessionFile::Refused(why),
+        }
+    }
+
+    fn named(self) -> Option<TranscriptFile> {
+        match self {
+            SessionFile::Named(transcript) => Some(transcript),
+            SessionFile::Unnamed | SessionFile::Refused(_) => None,
+        }
+    }
 }
 
 impl File {
@@ -254,11 +280,7 @@ impl File {
             .and_then(|text| Said::new(text.trim().to_owned()))
             .filter(|text| text.len() <= NAME_BYTES_MAX);
         let telemetry = raw.telemetry.as_ref().and_then(parse_telemetry);
-        let transcript = raw
-            .session_file
-            .as_deref()
-            .map(TranscriptFile::parse)
-            .transpose();
+        let transcript = SessionFile::parse(raw.session_file.as_deref());
         Ok(File {
             session_id: raw.session_id,
             cwd: raw.cwd,
@@ -354,7 +376,7 @@ impl AgentFiles {
             };
             match read(&path, id.start(), started) {
                 Found::Read(file, proof) => {
-                    if let Err(why) = &file.transcript {
+                    if let SessionFile::Refused(why) = &file.transcript {
                         self.troubles
                             .say(format!("{}: sessionFile {why}", path.display()));
                     }
@@ -519,7 +541,7 @@ fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> Reported
     };
     ReportedAgent::new(READS, id, sighting, update, proof)
         .with_telemetry(file.telemetry)
-        .with_transcript(file.transcript.unwrap_or(None))
+        .with_transcript(file.transcript.named())
 }
 
 #[cfg(test)]
@@ -628,7 +650,10 @@ mod tests {
         let mut relative = base("stopped", Some("42"));
         relative.session_file = Some("sessions/a.jsonl".to_owned());
         let relative = File::parse(relative).expect("a refused sessionFile keeps the status");
-        assert_eq!(relative.transcript, Err("is not absolute"));
+        assert_eq!(
+            relative.transcript,
+            super::SessionFile::Refused("is not absolute")
+        );
 
         let mut consistent = base("waiting", Some("42"));
         consistent.phase = Some(RawPhase::Running {

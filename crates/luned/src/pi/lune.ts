@@ -473,7 +473,9 @@ function procStart(): string | undefined {
 }
 
 function parseSessionFile(raw: unknown): string | undefined {
-  if (typeof raw !== "string" || !raw.startsWith("/") || raw === "/") return undefined;
+  if (typeof raw !== "string") return undefined;
+  if (!raw.startsWith("/")) return undefined;
+  if (raw === "/") return undefined;
   if (Buffer.byteLength(raw, "utf8") > PATH_BYTES_MAX) return undefined;
   if (hasControlChar(raw)) return undefined;
   return raw;

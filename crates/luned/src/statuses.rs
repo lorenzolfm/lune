@@ -254,6 +254,13 @@ impl ReportedAgent {
 
     #[must_use]
     pub fn with_transcript(mut self, transcript: Option<TranscriptFile>) -> Self {
+        if transcript.is_some() {
+            assert_eq!(
+                self.seen.harness,
+                Harness::Pi,
+                "only pi names its transcript"
+            );
+        }
         self.seen.transcript = transcript;
         self
     }
