@@ -249,12 +249,18 @@ impl Holds {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Checkout {
+    pub branch: String,
+    pub rebasing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Worktree {
     pub id: u64,
     pub name: String,
     pub renamed: bool,
     pub folder: String,
-    pub branch: Option<String>,
+    pub checkout: Option<Checkout>,
     pub seen: Seen,
     pub views: Vec<View>,
     pub flow: Option<Flow>,
@@ -623,20 +629,18 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> Held {
         None => return Held::Untold,
     };
     let statuses = ParsedGitStatuses::of_api(seat.git_statuses);
-    let branches: HashMap<&str, &str> = statuses
+    let checkouts: HashMap<&str, Checkout> = statuses
         .by_dir
         .iter()
         .filter_map(|(&dir, status)| match status {
-            GitStatus::Checkout {
-                head: Head::Branch { name, .. },
-                ..
-            } => Some((dir, name.as_str())),
-            GitStatus::Outside
-            | GitStatus::NoCheckout { .. }
-            | GitStatus::Checkout {
-                head: Head::Detached,
-                ..
-            } => None,
+            GitStatus::Checkout { head, .. } => {
+                let checkout = Checkout {
+                    branch: head.branch()?.as_str().to_owned(),
+                    rebasing: matches!(head, Head::Rebasing { .. }),
+                };
+                Some((dir, checkout))
+            }
+            GitStatus::Outside | GitStatus::NoCheckout { .. } => None,
         })
         .collect();
     let pulls = ParsedPullRequests::of_api(seat.pull_requests);
@@ -649,7 +653,7 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> Held {
     let projects = kept
         .projects
         .iter()
-        .map(|it| project_of(seat.name, it, &branches, &conflicts, noting))
+        .map(|it| project_of(seat.name, it, &checkouts, &conflicts, noting))
         .collect();
     Held::Kept { projects }
 }
@@ -657,19 +661,19 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> Held {
 fn project_of(
     machine: &str,
     project: &api::Project,
-    branches: &HashMap<&str, &str>,
+    checkouts: &HashMap<&str, Checkout>,
     conflicts: &HashSet<&str>,
     noting: &Noting,
 ) -> Project {
     let holds = match &project.holds {
         Some(project::Holds::Folder(worktree)) => Holds::Folder {
-            worktree: worktree_of(machine, worktree, branches, conflicts, noting),
+            worktree: worktree_of(machine, worktree, checkouts, conflicts, noting),
         },
         Some(project::Holds::Clone(clone)) => {
             let worktrees = clone
                 .worktrees
                 .iter()
-                .map(|it| worktree_of(machine, it, branches, conflicts, noting))
+                .map(|it| worktree_of(machine, it, checkouts, conflicts, noting))
                 .collect();
             let unopened = match &clone.listing {
                 Some(clone::Listing::Unopened(unopened)) => Unopened::Listed {
@@ -701,7 +705,7 @@ fn project_of(
 fn worktree_of(
     machine: &str,
     worktree: &api::Worktree,
-    branches: &HashMap<&str, &str>,
+    checkouts: &HashMap<&str, Checkout>,
     conflicts: &HashSet<&str>,
     noting: &Noting,
 ) -> Worktree {
@@ -734,9 +738,7 @@ fn worktree_of(
         name: worktree.name.clone(),
         renamed: worktree.renamed,
         folder: worktree.folder.clone(),
-        branch: branches
-            .get(worktree.folder.as_str())
-            .map(|&branch| branch.to_owned()),
+        checkout: checkouts.get(worktree.folder.as_str()).cloned(),
         seen,
         views: worktree
             .terminals
@@ -1381,27 +1383,59 @@ mod tests {
             name: "issue-723".to_owned(),
             ..api::Branch::default()
         };
-        let head = Some(api::checkout::Head::Branch(branch));
-        let checkout = api::Checkout {
-            head,
-            changes: Some(api::Changes::default()),
-            ..api::Checkout::default()
+        let rebasing = api::Rebasing {
+            name: "issue-836".to_owned(),
+            changed: None,
         };
+        let heads = [
+            ("/w/lune/fix", api::checkout::Head::Branch(branch)),
+            ("/w/lune/keep", api::checkout::Head::Rebasing(rebasing)),
+            ("/w/lune/look", api::checkout::Head::Detached(())),
+        ];
+        let git_statuses = heads
+            .into_iter()
+            .map(|(dir, head)| api::GitStatus {
+                dir: dir.to_owned(),
+                stands: Some(api::git_status::Stands::Checkout(api::Checkout {
+                    head: Some(head),
+                    changes: Some(api::Changes::default()),
+                    ..api::Checkout::default()
+                })),
+            })
+            .collect();
+        let worktrees = vec![
+            worktree_with(5, "fix", 9),
+            worktree_with(6, "keep", 10),
+            worktree_with(7, "look", 11),
+        ];
         let host = api::Host {
-            git_statuses: vec![api::GitStatus {
-                dir: "/w/lune/fix".to_owned(),
-                stands: Some(api::git_status::Stands::Checkout(checkout)),
-            }],
-            projects: Some(kept(vec![clone_of(vec![worktree_with(5, "fix", 9)])])),
+            git_statuses,
+            projects: Some(kept(vec![clone_of(worktrees)])),
             ..api::Host::default()
         };
         let model = told("nixos", &host);
         let Held::Kept { projects } = here(&model) else {
             panic!("the projects are kept");
         };
+        let checkouts: Vec<Option<Checkout>> = projects[0]
+            .holds
+            .worktrees()
+            .iter()
+            .map(|it| it.checkout.clone())
+            .collect();
+        let checkout = |branch: &str, rebasing| {
+            Some(Checkout {
+                branch: branch.to_owned(),
+                rebasing,
+            })
+        };
         assert_eq!(
-            projects[0].holds.worktrees()[0].branch.as_deref(),
-            Some("issue-723")
+            checkouts,
+            [
+                checkout("issue-723", false),
+                checkout("issue-836", true),
+                None
+            ]
         );
     }
 

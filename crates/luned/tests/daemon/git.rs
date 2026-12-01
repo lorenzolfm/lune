@@ -1133,6 +1133,78 @@ fn gh_is_asked_once_for_the_pull_request_of_each_branch() {
 }
 
 #[test]
+fn a_branch_stopped_mid_rebase_keeps_its_pull_request_and_counts_only_its_own_work() {
+    let host = Host::new();
+    let dir = scratch();
+    let tree = dir.path().to_path_buf();
+    assert!(git(&tree, &["init", "-q", "-b", "main"]));
+    commit(&tree, "base", "a\n");
+    assert!(git(&tree, &["switch", "-q", "-c", "fix"]));
+    commit(&tree, "extra", "e\n");
+    commit(&tree, "base", "fix\n");
+    assert!(git(&tree, &["switch", "-q", "main"]));
+    commit(&tree, "base", "main\n");
+    commit(&tree, "more", "m1\nm2\nm3\n");
+    assert!(git(&tree, &["switch", "-q", "fix"]));
+    host.gh.open(
+        "fix",
+        &json!({
+            "number": 9, "state": "OPEN", "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/9", "mergeable": "CONFLICTING",
+        }),
+    );
+    let cwd = tree.display().to_string();
+    let mut daemon = start(host.vars()).unwrap();
+    watched(&host, &cwd);
+    let stands = || {
+        let head = checkout(&host, &cwd).and_then(|it| it.head);
+        let pull_requests = host.host().pull_requests.into_iter();
+        let number = pull_requests
+            .filter(|it| it.dir == cwd)
+            .map(|it| number(&it))
+            .next();
+        (head, number)
+    };
+    let changed = |added, deleted| Some(api::Changed { added, deleted });
+    let on_fix = (
+        Some(Head::Branch(Branch {
+            name: "fix".to_owned(),
+            upstream: None,
+            changed: changed(2, 1),
+        })),
+        Some(9),
+    );
+    let rebasing = (
+        Some(Head::Rebasing(api::Rebasing {
+            name: "fix".to_owned(),
+            changed: changed(5, 0),
+        })),
+        Some(9),
+    );
+    let shows = |what: &str, wanted: &(Option<Head>, Option<u32>)| {
+        eventually(what, || (stands() == *wanted).then_some(()));
+    };
+    shows("fix shows its pull request and its lines", &on_fix);
+
+    assert!(!git(&tree, &["rebase", "main"]));
+    shows("fix mid-rebase keeps its pull request", &rebasing);
+    assert!(git(&tree, &["rebase", "--abort"]));
+    shows("fix shows as before once the rebase is let go", &on_fix);
+
+    assert!(!git(&tree, &["rebase", "main"]));
+    shows("fix mid-rebase again keeps its pull request", &rebasing);
+    fs::write(tree.join("base"), "fix\n").unwrap();
+    assert!(git(&tree, &["add", "base"]));
+    assert!(git(
+        &tree,
+        &["-c", "core.editor=true", "rebase", "--continue"]
+    ));
+    shows("fix shows as before once the rebase goes on", &on_fix);
+    never_says_from(&mut daemon, "gh says something", &[Tool::Gh]);
+    assert_eq!(host.gh.asked(), ["fix"]);
+}
+
+#[test]
 fn a_branch_shows_the_issue_it_was_made_for_or_the_one_its_pull_request_closes() {
     let host = Host::new();
     let dirs = scratch();

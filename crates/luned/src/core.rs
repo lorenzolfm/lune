@@ -1068,16 +1068,8 @@ impl Known {
 
     fn branch(&self, dir: &Dir) -> Option<&str> {
         match self.statuses.get(dir)? {
-            GitStatus::Checkout {
-                head: Head::Branch { name, .. },
-                ..
-            } => Some(name.as_str()),
-            GitStatus::Checkout {
-                head: Head::Detached,
-                ..
-            }
-            | GitStatus::NoCheckout { .. }
-            | GitStatus::Outside => None,
+            GitStatus::Checkout { head, .. } => head.branch().map(Said::as_str),
+            GitStatus::NoCheckout { .. } | GitStatus::Outside => None,
         }
     }
 

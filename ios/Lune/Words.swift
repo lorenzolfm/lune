@@ -59,6 +59,12 @@ extension Holds {
     }
 }
 
+extension Checkout {
+    var words: String {
+        rebasing ? "\(branch) · rebasing" : branch
+    }
+}
+
 extension Seen {
     var words: String? {
         switch self {

@@ -9024,11 +9024,7 @@ fn checkout(
     issue: Option<&Issue>,
 ) -> Option<Checkout> {
     let GitStatus::Checkout {
-        head: Head::Branch {
-            name,
-            upstream,
-            changed,
-        },
+        head,
         changes,
         stashes,
         ..
@@ -9036,10 +9032,18 @@ fn checkout(
     else {
         return None;
     };
+    let (name, status) = match head {
+        Head::Branch { name, upstream, .. } => (name, glyphs(changes, *stashes, *upstream)),
+        Head::Rebasing { name, .. } => (
+            name,
+            format!("{REBASING}{}", glyphs(changes, *stashes, None)),
+        ),
+        Head::Detached => return None,
+    };
     Some(Checkout {
         branch: name.clone(),
-        status: glyphs(changes, *stashes, *upstream),
-        changed: *changed,
+        status,
+        changed: head.changed(),
         pull_request: pull_request.and_then(numbered),
         issue: issue.map(IssueNumbered::of),
     })
@@ -9082,6 +9086,8 @@ fn conflict_mark(stale: bool) -> Span<'static> {
     };
     Span::styled("≠", Style::new().fg(colour))
 }
+
+const REBASING: char = '↻';
 
 fn glyphs(changes: &Changes, stashes: u32, upstream: Option<Upstream>) -> String {
     let kinds = [
@@ -13816,6 +13822,65 @@ mod tests {
         assert_eq!(colour(first, added, "-"), moonlight::RED);
         assert_eq!(colour(first + 3, 0, "+"), moonlight::GREEN);
         assert_eq!(colour(first + 6, 0, "-"), moonlight::RED);
+    }
+
+    #[test]
+    fn a_branch_mid_rebase_shows_its_lines_and_pull_request_and_that_it_is_rebasing() {
+        let views = ["/w/a", "/w/b"];
+        let views = views
+            .iter()
+            .zip(1..)
+            .map(|(cwd, id)| view(id, id, cwd, "fish"))
+            .collect();
+        let mut host = host(vec![session("s", 10, views)], Vec::new());
+        let name = Said::new("fix".to_owned()).expect("a branch's name");
+        let heads = [
+            (
+                "/w/a",
+                Head::Rebasing {
+                    name,
+                    changed: Changed::new(5, 0),
+                },
+            ),
+            ("/w/b", Head::Detached),
+        ];
+        for (dir, head) in heads {
+            let status = GitStatus::Checkout {
+                repository: None,
+                head,
+                changes: Changes {
+                    conflicted: 1,
+                    ..Changes::default()
+                },
+                stashes: 0,
+            };
+            host.git_statuses.push(status.to_api(dir));
+            let pull_request = PullRequest {
+                page: owner_s_page(12),
+                state: open_pull_state(false),
+                stale: false,
+            };
+            host.pull_requests.push(pull_request.to_api(dir));
+        }
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+
+        let buffer = drawn(&mut sidebar, false, 34, 23);
+        let line = |y: u16| {
+            let line: String = (0..33).map(|x| buffer[(x, y)].symbol()).collect();
+            line.trim_end().to_owned()
+        };
+        let lines: Vec<String> = (5..10).map(line).collect();
+        assert_eq!(
+            lines,
+            [
+                "  ▾ Tab #2",
+                "       fix +5 #12             ↻=",
+                "     \u{e795} w/a",
+                "  ▾ Tab #3",
+                "     \u{e795} w/b",
+            ]
+        );
     }
 
     #[test]
