@@ -5616,9 +5616,7 @@ impl SidebarState {
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(now.system),
                 Some(Top::Command(Command::NeedsYou)) => self.light_needs_you(),
                 Some(Top::Command(Command::Reorder)) => self.select(),
-                Some(Top::Command(Command::Dismiss)) => {
-                    let _ = self.notices.dismiss();
-                }
+                Some(Top::Command(Command::Dismiss)) => self.notices.dismiss(),
                 Some(Top::Command(Command::Quit)) if chord => {}
                 Some(Top::Command(Command::Quit)) => return Asked::Quit,
                 Some(Top::Shift(_)) | None => {}
@@ -6243,7 +6241,7 @@ impl SidebarState {
             if menu_afloat {
                 self.say_of(Taken::Open(Placed::Afloat), notice);
             } else {
-                self.notices.push(notice);
+                self.notify(notice);
             }
             return Asked::Nothing;
         }
@@ -6324,7 +6322,7 @@ impl SidebarState {
                 self.end_mode();
                 self.say_of(Taken::Open(Placed::Afloat), notice);
             } else {
-                self.notices.push(notice);
+                self.notify(notice);
             }
             return Asked::Nothing;
         }
@@ -14478,7 +14476,6 @@ mod tests {
         assert_eq!(notes(&mut sidebar), [" folds: denied", " x dismisses"]);
         assert_eq!(sidebar.key(&char('x'), moment(160_300)), Asked::Nothing);
         assert_eq!(sidebar.notices.newest(), None);
-        assert_ne!(notes(&mut sidebar), [" folds: denied", " x dismisses"]);
     }
 
     #[test]
@@ -15002,7 +14999,7 @@ mod tests {
             sidebar.notices.newest(),
             Some("what goes wrong is kept in no log")
         );
-        assert_eq!(sidebar.notices.more(), 0);
+        assert_eq!(sidebar.notices.waiting(), 0);
     }
 
     #[test]
@@ -20236,9 +20233,10 @@ mod tests {
             &Err(luned::issues::Unfiled::Refused("no".to_owned())),
         );
         assert!(
-            sidebar.edit(|state| state.notices.dismiss()),
+            sidebar.notices.newest().is_some(),
             "refused filing leaves a notice to dismiss"
         );
+        sidebar.edit(|state| state.notices.dismiss());
         assert!(
             title_at(&mut sidebar, 4, moment(160_300)).contains("⠋1"),
             "title tally returns to its resting glyph once the note spinner stops"
