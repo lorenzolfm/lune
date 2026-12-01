@@ -802,8 +802,8 @@ const SAID_WITHIN: Span = Span::of(QUIET.saturating_mul(10));
 fn stalled(host: &Host, elsewhere: &Path, starts: usize) -> String {
     let lune = host.home.path().join(".local/state/lune/lune.log");
     let folder = host.folder();
-    let held = folder::open(&folder)
-        .and_then(|found| found.map(|found| folder::held(&found)).transpose())
+    let claimed = folder::open(&folder)
+        .and_then(|found| found.map(|found| folder::claimed(&found)).transpose())
         .map_err(|refusal| refusal.to_string());
     let listed = match fs::read_dir(&folder) {
         Ok(entries) => entries
@@ -826,11 +826,11 @@ fn stalled(host: &Host, elsewhere: &Path, starts: usize) -> String {
             .join("\n"),
         Err(error) => error.to_string(),
     };
-    let (ps, pids) = ours(&[&folder, elsewhere]);
-    let lsof = if pids.is_empty() {
+    let ours = ours(&[&folder, elsewhere]);
+    let lsof = if ours.pids.is_empty() {
         "no process of this test runs".to_owned()
     } else {
-        let pids = pids.join(",");
+        let pids = ours.pids.join(",");
         said(
             &["lsof", "/usr/sbin/lsof"],
             &["-nP", "-a", "-U", "-p", &pids],
@@ -838,20 +838,26 @@ fn stalled(host: &Host, elsewhere: &Path, starts: usize) -> String {
     };
     format!(
         "lune started luned {starts} times\n\
-         --- {} (held: {held:?})\n{listed}\n\
+         --- {} (claimed: {claimed:?})\n{listed}\n\
          --- lune.log\n{}\n\
          --- luned.log\n{}\n\
-         --- ps\n{ps}\n\
+         --- ps\n{}\n\
          --- lsof\n{lsof}",
         folder.display(),
         last_lines(&lune),
         last_lines(&folder.join(folder::LOG)),
+        ours.listed,
     )
 }
 
-fn ours(named: &[&Path]) -> (String, Vec<String>) {
-    let listed = said(&["ps"], &["-A", "-o", "pid=,ppid=,stat=,etime=,args="]);
-    let processes: Vec<(&str, &str, &str)> = listed
+struct Ours {
+    listed: String,
+    pids: Vec<String>,
+}
+
+fn ours(named: &[&Path]) -> Ours {
+    let ps = said(&["ps"], &["-A", "-o", "pid=,ppid=,stat=,etime=,args="]);
+    let processes: Vec<(&str, &str, &str)> = ps
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -880,13 +886,16 @@ fn ours(named: &[&Path]) -> (String, Vec<String>) {
         }
         picked.extend(children);
     }
-    let lines = processes
+    let listed = processes
         .iter()
         .filter(|(pid, _, _)| picked.contains(pid))
         .map(|(_, _, line)| *line)
         .collect::<Vec<_>>()
         .join("\n");
-    (lines, picked.into_iter().map(str::to_owned).collect())
+    Ours {
+        listed,
+        pids: picked.into_iter().map(str::to_owned).collect(),
+    }
 }
 
 fn last_lines(file: &Path) -> String {

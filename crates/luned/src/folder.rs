@@ -199,16 +199,27 @@ pub fn make(path: &Path) -> Result<Folder, Refusal> {
     Ok(Folder(check(path)?))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claimed {
+    Held,
+    LetGo,
+    Unmade,
+}
+
 pub fn held(folder: &Folder) -> Result<bool, Refusal> {
+    Ok(claimed(folder)? == Claimed::Held)
+}
+
+pub fn claimed(folder: &Folder) -> Result<Claimed, Refusal> {
     let path = folder.0.join(LOCK);
     let lock = match File::open(&path) {
         Ok(lock) => lock,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Claimed::Unmade),
         Err(error) => return Err(Refusal::Io(path, error)),
     };
     match lock.try_lock_shared() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
+        Ok(()) => Ok(Claimed::LetGo),
+        Err(TryLockError::WouldBlock) => Ok(Claimed::Held),
         Err(TryLockError::Error(error)) => Err(Refusal::Io(path, error)),
     }
 }
@@ -253,17 +264,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lune");
         let folder = make(&path).unwrap();
+        assert_eq!(
+            claimed(&folder).unwrap(),
+            Claimed::Unmade,
+            "no luned made the lock of a new folder"
+        );
         assert!(!held(&folder).unwrap(), "a folder with no lock is not held");
 
         let claim = crate::daemon::Claim::take(&path).unwrap();
+        assert_eq!(claimed(&folder).unwrap(), Claimed::Held);
         assert!(held(&folder).unwrap(), "the luned that claims it holds it");
         drop(claim);
-        assert!(!held(&folder).unwrap(), "a luned that ends lets it go");
+        assert_eq!(
+            claimed(&folder).unwrap(),
+            Claimed::LetGo,
+            "a luned that ends lets it go"
+        );
+        assert!(!held(&folder).unwrap());
 
         let asking = File::open(path.join(LOCK)).unwrap();
         asking.try_lock_shared().unwrap();
-        assert!(
-            !held(&folder).unwrap(),
+        assert_eq!(
+            claimed(&folder).unwrap(),
+            Claimed::LetGo,
             "another lune's question in flight is no luned"
         );
     }

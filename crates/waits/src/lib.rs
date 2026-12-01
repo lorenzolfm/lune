@@ -218,12 +218,12 @@ pub fn eventually_or_stalled<T>(
     if let Some(found) = seen_within(BEFORE_STALLING, &mut check) {
         return found;
     }
-    let seen = stalled();
-    eprintln!("{STALLING:?} into waiting for {what}, it stood so:\n{seen}");
+    let stood = stalled();
+    eprintln!("{STALLING:?} into waiting for {what}, it stood so:\n{stood}");
     match seen_within(AFTER_STALLING, check) {
         Some(found) => found,
         None => panic!(
-            "never came to be in {:?}: {what}, and {STALLING:?} in it stood so:\n{seen}",
+            "never came to be in {:?}: {what}, and {STALLING:?} in it stood so:\n{stood}",
             began.elapsed()
         ),
     }

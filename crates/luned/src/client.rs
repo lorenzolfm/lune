@@ -30,8 +30,8 @@ use tower::{BoxError, Service, service_fn};
 use crate::api;
 use crate::api::daemon_client::DaemonClient;
 use crate::daemon::{ANSWERING_MAX, QUESTIONS_MAX};
-use crate::folder::{self, Folder};
-use crate::{release, remote, tasks};
+use crate::folder::{self, Claimed, Folder};
+use crate::{log, release, remote, tasks};
 
 const CONNECT: Duration = Duration::from_secs(1);
 
@@ -167,6 +167,8 @@ impl<const MAX: usize> OwnedSlots<MAX> {
 }
 
 static KEPT: Mutex<BTreeMap<PathBuf, Kept>> = Mutex::new(BTreeMap::new());
+
+static LOCK_UNREAD: AtomicBool = AtomicBool::new(false);
 
 static CONNECTING: LazyLock<OwnedSlots<CONNECTING_MAX>> = LazyLock::new(OwnedSlots::new);
 
@@ -1151,11 +1153,26 @@ fn lock_kept() -> MutexGuard<'static, BTreeMap<PathBuf, Kept>> {
 #[must_use]
 pub fn kept(folder: &Folder) -> Option<Shared> {
     let shared = kept_at(&folder.socket())?;
-    if matches!(folder::held(folder), Ok(false)) {
-        shared.gone.mark();
-        return None;
+    match folder::claimed(folder) {
+        Ok(Claimed::LetGo) => {
+            LOCK_UNREAD.store(false, Ordering::Relaxed);
+            shared.gone.mark();
+            None
+        }
+        Ok(Claimed::Held | Claimed::Unmade) => {
+            LOCK_UNREAD.store(false, Ordering::Relaxed);
+            Some(shared)
+        }
+        Err(refusal) => {
+            if !LOCK_UNREAD.swap(true, Ordering::Relaxed) {
+                log::say(&format!(
+                    "lune keeps its channel to luned, unsure whether a luned holds \
+                     its folder: {refusal}"
+                ));
+            }
+            Some(shared)
+        }
     }
-    Some(shared)
 }
 
 fn kept_at(socket: &Path) -> Option<Shared> {
@@ -2371,6 +2388,41 @@ mod tests {
             };
             again.list_agents(ANSWER).await.unwrap();
             assert_eq!(fresh.accepted(), 1, "lune connects afresh");
+        });
+    }
+
+    #[test]
+    fn a_kept_channel_stays_while_its_folder_s_lock_is_missing_or_unread() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, folder) = temp_folder();
+        let stub = Stub::own();
+        let served = stub.serve(&folder);
+        let lock = folder.path().join(folder::LOCK);
+
+        let tasks = tasks::shared();
+        tasks.block_on(async {
+            let Reached::Matched(first) = reach(&folder).await.unwrap() else {
+                panic!("the own build did not match");
+            };
+
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&lock).is_err() {
+                assert!(
+                    kept(&folder).is_some(),
+                    "a lock lune cannot read leaves its channel kept"
+                );
+            }
+
+            std::fs::remove_file(&lock).unwrap();
+            assert_eq!(folder::claimed(&folder).unwrap(), folder::Claimed::Unmade);
+            assert!(
+                kept(&folder).is_some(),
+                "a missing lock is no sign that luned ended"
+            );
+            assert!(!first.gone.is());
+            first.list_agents(ANSWER).await.unwrap();
+            assert_eq!(served.accepted(), 1, "lune never connected again");
         });
     }
 
