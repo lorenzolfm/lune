@@ -1698,6 +1698,7 @@ impl Context {
             | Action::Unread
             | Action::NeedsYou
             | Action::Reorder
+            | Action::Dismiss
             | Action::PastedWorktree
             | Action::PastedReview
             | Action::PastedTackle

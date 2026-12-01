@@ -750,7 +750,7 @@ struct Hover {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImageKey {
     Unhandled,
-    Handled { dirty: bool },
+    Handled,
 }
 
 #[derive(Debug)]
@@ -2387,7 +2387,6 @@ impl App {
             None => {}
         }
         let mut dirty = false;
-        let mut kept_notice = false;
         match self.sidebar.floating() {
             Some(Floating::Waiting(_)) => {
                 if key.kind == KeyEventKind::Repeat {
@@ -2405,7 +2404,6 @@ impl App {
                 }
                 let left = self.sidebar.leave_floating_waiting();
                 assert!(left.left(), "a waiting floating menu was left");
-                kept_notice = left.kept_notice();
                 dirty = true;
             }
             Some(Floating::Menu(_)) => {
@@ -2442,18 +2440,14 @@ impl App {
             Holder::Terminal if !self.sidebar.pressed() => {
                 if chord == images::KEY {
                     match self.key_for_image(key) {
-                        ImageKey::Handled { dirty: image_dirty } => return dirty || image_dirty,
+                        ImageKey::Handled => return dirty,
                         ImageKey::Unhandled => {}
                     }
                 }
                 self.key_to_session(key, now.system) | dirty
             }
             Holder::Terminal | Holder::Sidebar(_) => {
-                let asked = if kept_notice {
-                    self.sidebar.key_keeping_notice(key, now)
-                } else {
-                    self.sidebar.key(key, now)
-                };
+                let asked = self.sidebar.key(key, now);
                 self.follow(asked, now);
                 true
             }
@@ -2802,8 +2796,8 @@ impl App {
         if desktop::elsewhere() {
             return ImageKey::Unhandled;
         }
-        let dirty = self.image.send(on.clone(), *key, &self.events) && self.sidebar.clear_notice();
-        ImageKey::Handled { dirty }
+        self.image.send(on.clone(), *key, &self.events);
+        ImageKey::Handled
     }
 
     fn clip<W: io::Write>(
@@ -2851,16 +2845,11 @@ impl App {
     }
 
     fn notify_or_float(&mut self, note: String) {
-        assert!(!note.is_empty(), "notifications carry text");
         let replaces_note = matches!(self.sidebar.floating(), Some(Floating::Note(_)));
         match (self.holder(), self.pane.side()) {
-            (Holder::Terminal, SplitSide::Collapsed) => {
-                log::say(&note);
-                self.sidebar.float_note(note);
-            }
+            (Holder::Terminal, SplitSide::Collapsed) => self.sidebar.float_note(note),
             (Holder::Sidebar(Holding::Afloat), SplitSide::Collapsed) if replaces_note => {
                 self.sidebar.close_note();
-                log::say(&note);
                 self.sidebar.float_note(note);
             }
             (Holder::Terminal, SplitSide::Session | SplitSide::Sidebar)
@@ -2916,6 +2905,7 @@ impl App {
             "a view was revived only while revive_view was in flight"
         );
         self.reviving = Reviving::Idle;
+        let _ = self.sidebar.unsay(REVIVING);
         let revived = match revived {
             Ok(revived) => revived,
             Err(unchanged) => {
@@ -2924,10 +2914,6 @@ impl App {
                 return;
             }
         };
-        let _ = self.sidebar.clear_notice();
-        if matches!(self.sidebar.floating(), Some(Floating::Note(note)) if note == REVIVING) {
-            self.sidebar.close_note();
-        }
         self.go_worktree(on, revived.worktree, Some(revived.view), now);
         assert_eq!(
             self.viewed().map(Viewed::worktree),
@@ -4198,14 +4184,11 @@ impl App {
         {
             match briefing.read_aloud() {
                 ReadAloud::Now(brief) => return self.read_brief(&brief),
-                ReadAloud::OnceWritten => {
-                    let _ = self.sidebar.clear_notice();
-                    return true;
-                }
+                ReadAloud::OnceWritten => return true,
                 ReadAloud::AskedBefore => {}
             }
         }
-        let mut dirty = self.sidebar.clear_notice();
+        let mut dirty = false;
         match self.desktop.reader() {
             Reader::This => {
                 if let Err(nothing) = self.aloud.key(self.copies.excerpt()) {
@@ -4224,7 +4207,7 @@ impl App {
 
     #[must_use]
     fn read_brief(&mut self, brief: &str) -> bool {
-        let mut dirty = self.sidebar.clear_notice();
+        let mut dirty = false;
         match self.desktop.reader() {
             Reader::This => {
                 if let Err(nothing) = self.aloud.brief(brief) {
@@ -4243,7 +4226,7 @@ impl App {
 
     #[must_use]
     fn stop_aloud(&mut self) -> bool {
-        let mut dirty = self.sidebar.clear_notice();
+        let mut dirty = false;
         match self.desktop.reader() {
             Reader::This => self.aloud.press(aloud::Button::Stop),
             Reader::Another(holder) => holder.stopped(),
@@ -7920,6 +7903,15 @@ mod tests {
         .unwrap();
         assert_eq!(app.reviving, Reviving::Idle);
         assert!(app.pane.right().is_none());
+        assert!(
+            !app.sidebar.unsay(REVIVING),
+            "the busy notice goes once the revive answers"
+        );
+        assert!(
+            app.sidebar
+                .unsay("no view revived: nothing closed to revive"),
+            "a refusal with the sidebar open is a sidebar notice"
+        );
 
         app.reviving = Reviving::Busy;
         app.handle_at(
@@ -7960,8 +7952,17 @@ mod tests {
             "refusal replaces the collapsed busy floating note"
         );
         assert!(
-            !app.sidebar.clear_notice(),
-            "replacing a collapsed floating note leaves sidebar notice clean"
+            !app.sidebar.unsay(REVIVING),
+            "the busy note replaced afloat leaves the sidebar's notices too"
+        );
+        assert!(
+            app.sidebar
+                .unsay("no view revived: nothing closed to revive"),
+            "a refusal floated over a collapsed sidebar waits in its notices for x"
+        );
+        assert!(
+            app.sidebar.floating().is_none(),
+            "unsaying a floated notice closes its note"
         );
 
         app.give(SplitSide::Collapsed, None, now.system);
@@ -7984,6 +7985,10 @@ mod tests {
         assert!(
             app.sidebar.floating().is_none(),
             "successful revive dismisses the stale collapsed busy note"
+        );
+        assert!(
+            !app.sidebar.unsay(REVIVING),
+            "successful revive leaves no busy notice to dismiss"
         );
         assert!(
             matches!(app.holder(), Holder::Terminal),

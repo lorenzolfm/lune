@@ -22,9 +22,9 @@ pub enum Went {
 pub struct Going(bool);
 
 impl Going {
-    pub fn send(&mut self, on: Destination, key: KeyEvent, events: &Sender<Event>) -> bool {
+    pub fn send(&mut self, on: Destination, key: KeyEvent, events: &Sender<Event>) {
         if self.0 || key.kind != KeyEventKind::Press {
-            return false;
+            return;
         }
         self.0 = true;
         let events = events.clone();
@@ -32,7 +32,6 @@ impl Going {
             let went = went(on, key, &events);
             let _ = events.send(Event::Image(went));
         });
-        true
     }
 
     pub fn heard(&mut self) {
