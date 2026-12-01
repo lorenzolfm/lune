@@ -20,6 +20,8 @@ const FETCH_LEAST: Duration = Duration::from_secs(5);
 
 const REF_RACE_LOST: &str = "cannot lock ref";
 
+const REF_RACED_BY: [&str; 2] = [" but expected ", ".lock': File exists"];
+
 const _: () = assert!(FETCH_RACES_MAX > 1);
 const _: () = assert!(MAKING.as_millis().is_multiple_of(60));
 const _: () = assert!(
@@ -131,6 +133,7 @@ enum Fetched {
     Raced { why: String },
 }
 
+#[derive(Clone, Copy)]
 enum RacedOut {
     EveryRace,
     NoTimeLeft,
@@ -152,10 +155,14 @@ fn locked_ref(ran: &Ran) -> Option<String> {
         Ran::Ended { status, stderr, .. } if !status.success() => String::from_utf8_lossy(stderr)
             .lines()
             .map(str::trim)
-            .find(|line| line.contains(REF_RACE_LOST))
+            .find(|line| raced_by_another_git(line))
             .map(str::to_owned),
         Ran::Ended { .. } | Ran::Stuck => None,
     }
+}
+
+fn raced_by_another_git(line: &str) -> bool {
+    line.contains(REF_RACE_LOST) && REF_RACED_BY.iter().any(|raced| line.contains(raced))
 }
 
 fn paused(until: Instant, pause: Duration) -> Option<Duration> {
@@ -348,6 +355,24 @@ mod tests {
         assert_eq!(
             why,
             "error: cannot lock ref 'refs/remotes/origin/main': is at a but expected b"
+        );
+    }
+
+    #[test]
+    fn a_ref_that_cannot_be_made_is_no_race() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let said = "error: cannot lock ref 'refs/heads/fix': 'refs/heads/fix/old' exists; cannot create 'refs/heads/fix'\n";
+        let ran = Ran::Ended {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: said.as_bytes().to_vec(),
+        };
+        let Fetched::Answered(answer) = fetched(ran) else {
+            panic!("a ref in another's way is no race");
+        };
+        assert_eq!(
+            answer.unwrap_err(),
+            "git fetch: error: cannot lock ref 'refs/heads/fix': 'refs/heads/fix/old' exists; cannot create 'refs/heads/fix'"
         );
     }
 }
