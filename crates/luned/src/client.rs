@@ -30,8 +30,8 @@ use tower::{BoxError, Service, service_fn};
 use crate::api;
 use crate::api::daemon_client::DaemonClient;
 use crate::daemon::{ANSWERING_MAX, QUESTIONS_MAX};
-use crate::folder::Folder;
-use crate::{release, remote, tasks};
+use crate::folder::{self, Claimed, Folder};
+use crate::{log, release, remote, tasks};
 
 const CONNECT: Duration = Duration::from_secs(1);
 
@@ -569,6 +569,7 @@ impl Watching {
 pub struct Shared {
     channel: Channel,
     gone: Gone,
+    unsure_said: Arc<AtomicBool>,
     budget: Arc<Budget>,
 }
 
@@ -577,6 +578,7 @@ impl Shared {
         Shared {
             channel,
             gone,
+            unsure_said: Arc::new(AtomicBool::new(false)),
             budget: Arc::new(Budget::new()),
         }
     }
@@ -1161,7 +1163,25 @@ fn lock_kept() -> MutexGuard<'static, BTreeMap<PathBuf, Kept>> {
 
 #[must_use]
 pub fn kept(folder: &Folder) -> Option<Shared> {
-    kept_at(&folder.socket())
+    let shared = kept_at(&folder.socket())?;
+    let unsure = match folder::claimed(folder) {
+        Ok(Claimed::LetGo) => {
+            shared.gone.mark();
+            return None;
+        }
+        Ok(Claimed::Held) => {
+            shared.unsure_said.store(false, Ordering::Relaxed);
+            return Some(shared);
+        }
+        Ok(Claimed::Unmade) => format!("{} is gone", folder.path().join(folder::LOCK).display()),
+        Err(refusal) => refusal.to_string(),
+    };
+    if !shared.unsure_said.swap(true, Ordering::Relaxed) {
+        log::say(&format!(
+            "lune keeps its channel to luned, unsure whether a luned holds its folder: {unsure}"
+        ));
+    }
+    Some(shared)
 }
 
 fn kept_at(socket: &Path) -> Option<Shared> {
@@ -1271,12 +1291,12 @@ enum Connected {
 
 pub async fn reach(folder: &Folder) -> Result<Reached, Unreached> {
     let socket = folder.socket();
-    if let Some(shared) = kept_at(&socket) {
+    if let Some(shared) = kept(folder) {
         return Ok(Reached::Matched(shared));
     }
     let mut connecting = CONNECTING.try_acquire().ok_or(Unreached::Busy)?;
     for _ in 0..REACH_ATTEMPTS_MAX {
-        if let Some(shared) = kept_at(&socket) {
+        if let Some(shared) = kept(folder) {
             return Ok(Reached::Matched(shared));
         }
         let at = socket.clone();
@@ -1829,6 +1849,14 @@ mod tests {
 
         fn serve(&self, folder: &Folder) -> Served {
             let tasks = tasks::shared();
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(folder.path().join(folder::LOCK))
+                .unwrap();
+            lock.try_lock()
+                .expect("a stub serves a folder no other stub holds, as luned does");
             let socket = folder.socket();
             let _ = std::fs::remove_file(&socket);
             let std_listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -1856,6 +1884,7 @@ mod tests {
             });
             Served {
                 accepted,
+                lock: Some(lock),
                 stop: Some(stop),
                 handle,
             }
@@ -1864,6 +1893,7 @@ mod tests {
 
     struct Served {
         accepted: Arc<AtomicUsize>,
+        lock: Option<std::fs::File>,
         stop: Option<oneshot::Sender<()>>,
         handle: tokio::task::JoinHandle<()>,
     }
@@ -1871,6 +1901,14 @@ mod tests {
     impl Served {
         fn accepted(&self) -> usize {
             self.accepted.load(Ordering::Relaxed)
+        }
+
+        fn lets_go_of_its_folder(&mut self) {
+            let lock = self.lock.take();
+            assert!(
+                lock.is_some(),
+                "a served stub holds its folder until it lets go"
+            );
         }
 
         async fn stop(mut self) {
@@ -2332,10 +2370,88 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_channel_to_a_folder_no_luned_holds_is_gone_though_its_connection_stays_open() {
+        let (_dir, folder) = temp_folder();
+        let stub = Stub::own();
+        let mut served = stub.serve(&folder);
+
+        let tasks = tasks::shared();
+        tasks.block_on(async {
+            let Reached::Matched(first) = reach(&folder).await.unwrap() else {
+                panic!("the own build did not match");
+            };
+            first.list_agents(ANSWER).await.unwrap();
+            assert!(kept(&folder).is_some(), "a held folder keeps its channel");
+
+            served.lets_go_of_its_folder();
+            assert!(
+                kept(&folder).is_none(),
+                "a folder no luned holds keeps no channel"
+            );
+            assert!(first.gone.is(), "its channel is gone, open as it is");
+            let gone = first.list_agents(ANSWER).await.unwrap_err();
+            assert!(
+                matches!(gone, Unasked::Unsent(Unsent::ChannelGone)),
+                "a gone channel refuses before sending: {gone:?}"
+            );
+            assert_eq!(served.accepted(), 1);
+        });
+
+        let fresh = stub.serve(&folder);
+        tasks.block_on(async {
+            let Reached::Matched(again) = reach(&folder).await.unwrap() else {
+                panic!("a fresh luned did not match");
+            };
+            again.list_agents(ANSWER).await.unwrap();
+            assert_eq!(fresh.accepted(), 1, "lune connects afresh");
+        });
+    }
+
+    #[test]
+    fn a_kept_channel_stays_while_its_folder_s_lock_is_missing_or_unread() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, folder) = temp_folder();
+        let stub = Stub::own();
+        let served = stub.serve(&folder);
+        let lock = folder.path().join(folder::LOCK);
+
+        let tasks = tasks::shared();
+        tasks.block_on(async {
+            let Reached::Matched(first) = reach(&folder).await.unwrap() else {
+                panic!("the own build did not match");
+            };
+
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&lock).is_err() {
+                assert!(
+                    kept(&folder).is_some(),
+                    "a lock lune cannot read leaves its channel kept"
+                );
+                assert!(first.unsure_said.load(Ordering::Relaxed));
+            }
+
+            std::fs::remove_file(&lock).unwrap();
+            assert_eq!(folder::claimed(&folder).unwrap(), folder::Claimed::Unmade);
+            assert!(
+                kept(&folder).is_some(),
+                "a missing lock is no sign that luned ended"
+            );
+            assert!(
+                first.unsure_said.load(Ordering::Relaxed),
+                "lune says it is unsure once its folder's lock is gone"
+            );
+            assert!(!first.gone.is());
+            first.list_agents(ANSWER).await.unwrap();
+            assert_eq!(served.accepted(), 1, "lune never connected again");
+        });
+    }
+
+    #[test]
     fn a_replaced_socket_rechecks_luned_s_build_and_never_caches_another_build() {
         let (_dir, folder) = temp_folder();
         let own = Stub::own();
-        let _old = own.serve(&folder);
+        let mut old = own.serve(&folder);
 
         let tasks = tasks::shared();
         tasks.block_on(async {
@@ -2347,7 +2463,8 @@ mod tests {
             assert!(kept(&folder).is_some());
 
             let next_own = Stub::own();
-            let next_served = next_own.serve(&folder);
+            old.lets_go_of_its_folder();
+            let mut next_served = next_own.serve(&folder);
             let Reached::Matched(second) = reach(&folder).await.unwrap() else {
                 panic!("a replaced own build did not match");
             };
@@ -2377,6 +2494,7 @@ mod tests {
             newer.version = "99.0.0".to_owned();
             newer.built = None;
             newer.pid = 4242;
+            next_served.lets_go_of_its_folder();
             let replaced = newer.serve(&folder);
 
             let Reached::Unmatched(unmatched) = reach(&folder).await.unwrap() else {

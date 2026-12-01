@@ -20,6 +20,8 @@ pub const OUTLASTING: Duration = PATIENCE.saturating_mul(2);
 
 const LOOK: Duration = Duration::from_millis(20);
 
+const STALLING: Duration = Duration::from_secs(20);
+
 const _: () = assert!(
     LOOK.as_millis() < QUIET.as_millis(),
     "a quiet window is looked at more than once"
@@ -36,6 +38,14 @@ const _: () = assert!(
 );
 
 const QUIETLY: Span = Span::of(QUIET);
+
+const BEFORE_STALLING: Span = Span::of(STALLING);
+
+const AFTER_STALLING: Span = Span::of(
+    PATIENCE
+        .checked_sub(STALLING)
+        .expect("a wait stalls before it runs out"),
+);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Span(Duration);
@@ -197,6 +207,26 @@ pub fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         || check().ok_or(()),
         |()| panic!("never came to be in {PATIENCE:?}: {what}"),
     )
+}
+
+pub fn eventually_or_stalled<T>(
+    what: &str,
+    mut check: impl FnMut() -> Option<T>,
+    stalled: impl FnOnce() -> String,
+) -> T {
+    let began = Instant::now();
+    if let Some(found) = seen_within(BEFORE_STALLING, &mut check) {
+        return found;
+    }
+    let stood = stalled();
+    eprintln!("{STALLING:?} into waiting for {what}, it stood so:\n{stood}");
+    match seen_within(AFTER_STALLING, check) {
+        Some(found) => found,
+        None => panic!(
+            "never came to be in {:?}: {what}, and {STALLING:?} in it stood so:\n{stood}",
+            began.elapsed()
+        ),
+    }
 }
 
 pub fn eventually_showing<T, E: Debug>(what: &str, check: impl FnMut() -> Result<T, E>) -> T {

@@ -199,16 +199,23 @@ pub fn make(path: &Path) -> Result<Folder, Refusal> {
     Ok(Folder(check(path)?))
 }
 
-pub fn held(folder: &Folder) -> Result<bool, Refusal> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claimed {
+    Held,
+    LetGo,
+    Unmade,
+}
+
+pub fn claimed(folder: &Folder) -> Result<Claimed, Refusal> {
     let path = folder.0.join(LOCK);
     let lock = match File::open(&path) {
         Ok(lock) => lock,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Claimed::Unmade),
         Err(error) => return Err(Refusal::Io(path, error)),
     };
-    match lock.try_lock() {
-        Ok(()) => Ok(false),
-        Err(TryLockError::WouldBlock) => Ok(true),
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(Claimed::LetGo),
+        Err(TryLockError::WouldBlock) => Ok(Claimed::Held),
         Err(TryLockError::Error(error)) => Err(Refusal::Io(path, error)),
     }
 }
@@ -247,6 +254,39 @@ fn check(folder: &Path) -> Result<PathBuf, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_held_by_the_luned_that_claims_it_and_never_by_a_question_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lune");
+        let folder = make(&path).unwrap();
+        assert_eq!(
+            claimed(&folder).unwrap(),
+            Claimed::Unmade,
+            "no luned made the lock of a new folder"
+        );
+
+        let claim = crate::daemon::Claim::take(&path).unwrap();
+        assert_eq!(
+            claimed(&folder).unwrap(),
+            Claimed::Held,
+            "the luned that claims it holds it"
+        );
+        drop(claim);
+        assert_eq!(
+            claimed(&folder).unwrap(),
+            Claimed::LetGo,
+            "a luned that ends lets it go"
+        );
+
+        let asking = File::open(path.join(LOCK)).unwrap();
+        asking.try_lock_shared().unwrap();
+        assert_eq!(
+            claimed(&folder).unwrap(),
+            Claimed::LetGo,
+            "another lune's question in flight is no luned"
+        );
+    }
 
     fn environ(entries: &[&str]) -> Vec<OsString> {
         entries.iter().map(OsString::from).collect()

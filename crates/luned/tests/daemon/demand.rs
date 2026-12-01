@@ -102,7 +102,8 @@ fn told(host: &Host) -> Option<InfoResponse> {
 }
 
 fn held(host: &Host) -> bool {
-    folder_in(host.runtime.path()).is_some_and(|folder| folder::held(&folder).unwrap())
+    folder_in(host.runtime.path())
+        .is_some_and(|folder| folder::claimed(&folder).unwrap() == folder::Claimed::Held)
 }
 
 pub fn stop(pid: u32) {

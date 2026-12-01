@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use luned::api::InfoResponse;
-use luned::folder::{self, ANOTHER_RUNS, Folder, LOCK, LOG, SOCKET};
+use luned::folder::{self, ANOTHER_RUNS, Claimed, Folder, LOCK, LOG, SOCKET};
 use luned::release::{self, Build, Other};
 use luned::terminate::LUNED;
 use luned::{
@@ -108,14 +108,14 @@ pub async fn running(path: &Path) -> Result<Shared, Unreached> {
         Ok(luned::Reached::Unmatched(unmatched)) => Err(Unreached::Failed(unmatched.to_string())),
         Err(luned::Unreached::Busy) => Err(Unreached::Failed(luned::Unreached::Busy.to_string())),
         Err(luned::Unreached::Changed) => {
-            if folder::held(&folder).map_err(refused)? {
+            if folder::claimed(&folder).map_err(refused)? == Claimed::Held {
                 Err(Unreached::Failed(luned::Unreached::Changed.to_string()))
             } else {
                 Err(Unreached::NoneRuns(path.to_owned()))
             }
         }
         Err(luned::Unreached::Connect(error)) => {
-            if folder::held(&folder).map_err(refused)? {
+            if folder::claimed(&folder).map_err(refused)? == Claimed::Held {
                 Err(Unreached::Failed(format!(
                     "{}: {}",
                     folder.socket().display(),
@@ -136,7 +136,7 @@ pub async fn info(path: &Path) -> Result<InfoResponse, Unreached> {
     match luned::info_of_any_build(&folder, luned::ANSWER).await {
         Ok(info) => Ok(info),
         Err(luned::Unreached::Connect(error)) => {
-            if folder::held(&folder).map_err(refused)? {
+            if folder::claimed(&folder).map_err(refused)? == Claimed::Held {
                 Err(Unreached::Failed(format!(
                     "{}: {}",
                     folder.socket().display(),
@@ -322,7 +322,8 @@ async fn reach(path: &Path) -> Result<Current, String> {
         }
         match &mut started {
             Starting::NotYet => {
-                held = folder::held(&folder).map_err(|refusal| refusal.to_string())?;
+                held = folder::claimed(&folder).map_err(|refusal| refusal.to_string())?
+                    == Claimed::Held;
                 if !held {
                     if spawns >= START_SPAWNS_MAX {
                         break;

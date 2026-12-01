@@ -750,7 +750,7 @@ impl Host {
 const LET_GO: &str = "no child forked by the luned that ended still holds its folder";
 
 fn let_go(folder: &Folder) -> Option<()> {
-    (!folder::held(folder).unwrap()).then_some(())
+    (folder::claimed(folder).unwrap() == folder::Claimed::LetGo).then_some(())
 }
 
 pub fn folder_in(runtime: &Path) -> Option<Folder> {

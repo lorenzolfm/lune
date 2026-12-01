@@ -1,8 +1,9 @@
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -13,10 +14,11 @@ use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use base64::Engine as _;
-use lune_waits::{Began, eventually};
+use lune_waits::{Began, QUIET, Span, eventually, eventually_or_stalled, seen_within};
 use luned::api;
 use luned::api::projects::Held;
 use luned::api::terminal::Found;
+use luned::folder;
 use luned::program::alone;
 use luned::shells;
 use rustix::fs::{Mode, OFlags};
@@ -780,15 +782,172 @@ fn a_luned_that_does_not_start_is_started_once_a_second_at_the_most() {
                 .lines()
                 .count()
         };
-        eventually("lune starts luned again and again", || {
-            (starts() >= 3).then_some(())
-        });
+        eventually_or_stalled(
+            "lune starts luned again and again",
+            || (starts() >= 3).then_some(()),
+            || stalled(&owned.host, elsewhere.path(), starts()),
+        );
         stop(lune.pid());
     });
     let lasted = began.unwrap().lasted();
     assert_eq!(ended.status.code(), Some(1), "{}", ended.said);
     let starts = fs::read_to_string(&started).unwrap().lines().count();
     lasted.at_most_once_a_second(starts, "lune starts luned");
+}
+
+const LAST_LINES_MAX: usize = 200;
+
+const SAID_WITHIN: Span = Span::of(QUIET.saturating_mul(10));
+
+fn stalled(host: &Host, elsewhere: &Path, starts: usize) -> String {
+    let lune = host.home.path().join(".local/state/lune/lune.log");
+    let folder = host.folder();
+    let claimed = folder::open(&folder)
+        .and_then(|found| found.map(|found| folder::claimed(&found)).transpose())
+        .map_err(|refusal| refusal.to_string());
+    let listed = match fs::read_dir(&folder) {
+        Ok(entries) => entries
+            .map(|entry| match entry {
+                Ok(entry) => {
+                    let kind = entry.file_type().map_or("unread", |kind| {
+                        if kind.is_socket() {
+                            "socket"
+                        } else if kind.is_dir() {
+                            "folder"
+                        } else {
+                            "file"
+                        }
+                    });
+                    format!("{} ({kind})", entry.file_name().display())
+                }
+                Err(error) => error.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(error) => error.to_string(),
+    };
+    let ours = ours(&[&folder, elsewhere]);
+    let lsof = if ours.pids.is_empty() {
+        "no process of this test runs".to_owned()
+    } else {
+        let pids = ours.pids.join(",");
+        said(
+            &["lsof", "/usr/sbin/lsof"],
+            &["-nP", "-a", "-U", "-p", &pids],
+        )
+    };
+    format!(
+        "lune started luned {starts} times\n\
+         --- {} (claimed: {claimed:?})\n{listed}\n\
+         --- lune.log\n{}\n\
+         --- luned.log\n{}\n\
+         --- ps\n{}\n\
+         --- lsof\n{lsof}",
+        folder.display(),
+        last_lines(&lune),
+        last_lines(&folder.join(folder::LOG)),
+        ours.listed,
+    )
+}
+
+struct Ours {
+    listed: String,
+    pids: Vec<String>,
+}
+
+fn ours(named: &[&Path]) -> Ours {
+    let ps = said(&["ps"], &["-A", "-o", "pid=,ppid=,stat=,etime=,args="]);
+    let processes: Vec<(&str, &str, &str)> = ps
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?, fields.next()?, line))
+        })
+        .collect();
+    let me = std::process::id().to_string();
+    let mut picked: Vec<&str> = processes
+        .iter()
+        .filter(|(pid, _, line)| {
+            *pid == me
+                || named
+                    .iter()
+                    .any(|path| line.contains(&*path.to_string_lossy()))
+        })
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    for _ in 0..processes.len() {
+        let children: Vec<&str> = processes
+            .iter()
+            .filter(|(pid, parent, _)| picked.contains(parent) && !picked.contains(pid))
+            .map(|(pid, _, _)| *pid)
+            .collect();
+        if children.is_empty() {
+            break;
+        }
+        picked.extend(children);
+    }
+    let listed = processes
+        .iter()
+        .filter(|(pid, _, _)| picked.contains(pid))
+        .map(|(_, _, line)| *line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ours {
+        listed,
+        pids: picked.into_iter().map(str::to_owned).collect(),
+    }
+}
+
+fn last_lines(file: &Path) -> String {
+    match fs::read_to_string(file) {
+        Ok(read) => {
+            let lines: Vec<&str> = read.lines().collect();
+            lines[lines.len().saturating_sub(LAST_LINES_MAX)..].join("\n")
+        }
+        Err(error) => format!("{}: {error}", file.display()),
+    }
+}
+
+fn said(programs: &[&str], args: &[&str]) -> String {
+    let mut failed = Vec::new();
+    for program in programs {
+        let mut out = tempfile::tempfile().unwrap();
+        let spawned = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out.try_clone().unwrap())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let ended = ended_within(program, &mut child);
+                out.seek(SeekFrom::Start(0)).unwrap();
+                let mut read = Vec::new();
+                out.read_to_end(&mut read).unwrap();
+                let mut said = String::from_utf8_lossy(&read).into_owned();
+                if let Some(ended) = ended {
+                    said.push_str(&ended);
+                }
+                return said;
+            }
+            Err(error) => failed.push(format!("{program}: {error}")),
+        }
+    }
+    failed.join("\n")
+}
+
+fn ended_within(program: &str, child: &mut Child) -> Option<String> {
+    match seen_within(SAID_WITHIN, || child.try_wait().transpose()) {
+        Some(Ok(status)) if status.success() => None,
+        Some(Ok(status)) => Some(format!("{program} {status}")),
+        Some(Err(error)) => Some(format!("{program}: {error}")),
+        None => {
+            let killed = child.kill().and_then(|()| child.wait());
+            Some(format!(
+                "{program} did not end in {SAID_WITHIN:?}, so it was killed: {killed:?}"
+            ))
+        }
+    }
 }
 
 const REVIVE: &str = "\x1b[116;10u";
