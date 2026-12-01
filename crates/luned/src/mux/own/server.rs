@@ -498,7 +498,7 @@ impl Server {
 
 fn unavailable_if_broken(status: Status) -> Status {
     let broken = std::error::Error::source(&status)
-        .is_some_and(|source| source.is::<tonic::transport::Error>());
+        .is_some_and(<dyn std::error::Error>::is::<tonic::transport::Error>);
     if broken && status.code() != Code::Unavailable {
         let said = status.message();
         Status::unavailable(format!("lune-mux went while it was asked: {said}"))
