@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ pub enum Heard {
 
 #[derive(Default)]
 pub struct Ears {
-    session: Option<Session>,
+    loaded: Option<(PathBuf, Session)>,
 }
 
 impl Ears {
@@ -47,23 +47,28 @@ impl Ears {
         stop: &Receiver<()>,
         said: &dyn Fn(Heard),
     ) -> Result<String, String> {
-        heard(&mut self.session, model, stop, said)
+        heard(&mut self.loaded, model, stop, said)
     }
 }
 
 fn heard(
-    session: &mut Option<Session>,
+    loaded: &mut Option<(PathBuf, Session)>,
     model: &Path,
     stop: &Receiver<()>,
     said: &dyn Fn(Heard),
 ) -> Result<String, String> {
     let (sender, heard) = mpsc::channel();
     let mic = Mic::open(sender)?;
-    let session = if let Some(session) = session {
+    let session = if let Some((path, session)) = loaded {
+        assert_eq!(
+            path.as_path(),
+            model,
+            "the speech model changed once loaded"
+        );
         session
     } else {
         said(Heard::Loading);
-        session.insert(load(model)?)
+        &mut loaded.insert((model.to_owned(), load(model)?)).1
     };
     let mut stream = session
         .stream(&RunOptions::default(), &StreamOptions::default())

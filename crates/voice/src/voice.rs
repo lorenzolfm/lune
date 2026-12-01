@@ -26,22 +26,29 @@ pub struct Files {
 
 #[derive(Default)]
 pub struct Mouth {
-    synth: Option<Synth>,
+    loaded: Option<(Files, Synth)>,
 }
 
 impl Mouth {
     pub fn read(&mut self, model: &Files, text: &str, quiet: &Quiet) -> Result<(), String> {
-        read(&mut self.synth, model, text, quiet)
+        read(&mut self.loaded, model, text, quiet)
     }
 }
 
-fn read(synth: &mut Option<Synth>, model: &Files, text: &str, quiet: &Quiet) -> Result<(), String> {
+fn read(
+    loaded: &mut Option<(Files, Synth)>,
+    model: &Files,
+    text: &str,
+    quiet: &Quiet,
+) -> Result<(), String> {
     if quiet.cut.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let synth = match synth {
-        Some(synth) => synth,
-        None => synth.insert(load(model)?),
+    let synth = if let Some((files, synth)) = loaded {
+        assert_eq!(&*files, model, "the voice model changed once loaded");
+        synth
+    } else {
+        &mut loaded.insert((model.clone(), load(model)?)).1
     };
     let failed = |error: ptts::Error| format!("the voice failed: {error}");
     let mut speaker = Speaker::open(synth.sample_rate(), quiet.clone())?;
