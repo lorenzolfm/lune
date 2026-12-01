@@ -177,6 +177,9 @@ Where the model differs from the code at `34e4026`:
   never compares. No invariant asks that a kept entry is still live, so a `v2` made in M1 that died with it stays
   known, and the passing config says nothing about what #931's fix does with such an entry.
 - `Mux1Empties` can fire while `v2` is live in M1, which the code can't reach. It's harmless to the invariants.
+- The model's store is always kept. In the code the store can go unkept for good, when another writer changed the
+  projects file; `heard_made` then reaps the terminal it hears made (`Holding::Unkept`), as it does when the view left
+  the store, so the `ELSE` branch of `LayoutsHearsMadeV2` stands for both.
 - The `layouts mux` thread runs its calls one at a time, in order. The model has no `Call::Close` of a view being made,
   so it doesn't show that such a close finds the terminal the make before it left, nor that `heard_listed` leaves alone
   a terminal whose close is out.

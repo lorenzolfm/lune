@@ -798,12 +798,10 @@ struct Revival {
     staged: bool,
 }
 
-#[derive(Clone, Copy)]
 struct ViewClosing {
     view: ViewId,
     terminal: TerminalViewId,
-    recall: Recall,
-    live: bool,
+    recalled: Recalled,
 }
 
 enum Asker {
@@ -1397,20 +1395,20 @@ impl Layouts {
             "terminal {terminal} is made by the one call just answered"
         );
         let key = key?;
-        let held = |projects: &Projects| {
-            projects
-                .holding_terminal(terminal.view())
-                .is_some_and(|(_, held)| held.id() == terminal)
-        };
-        if self
-            .store
-            .projects()
-            .is_some_and(|projects| !held(projects))
-        {
-            self.reap(key);
-            return Err(format!(
-                "terminal {terminal} closed before lune-mux made it"
-            ));
+        match self.holding(terminal) {
+            Holding::Held => {}
+            Holding::Unheld => {
+                self.reap(key);
+                return Err(format!(
+                    "terminal {terminal} closed before lune-mux made it"
+                ));
+            }
+            Holding::Unkept(why) => {
+                self.reap(key);
+                return Err(format!(
+                    "terminal {terminal} is not kept, as lune-mux made it: {why}"
+                ));
+            }
         }
         match self.known.get_mut(&terminal) {
             None => self.made(terminal, key, at, Some(inner), remade),
@@ -1428,6 +1426,14 @@ impl Layouts {
             "terminal {terminal} is known once lune-mux has made it"
         );
         Ok(())
+    }
+
+    fn holding(&self, terminal: TerminalViewId) -> Holding {
+        match self.kept() {
+            Ok(projects) if projects.holding_terminal(terminal.view()).is_some() => Holding::Held,
+            Ok(_) => Holding::Unheld,
+            Err(why) => Holding::Unkept(why),
+        }
     }
 
     fn reap(&mut self, key: TerminalKey) {
@@ -2250,14 +2256,17 @@ impl Layouts {
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
-        let held = |projects: &Projects| projects.holding_terminal(terminal.view()).is_some();
-        if self
-            .store
-            .projects()
-            .is_some_and(|projects| !held(projects))
-        {
-            self.homes.forget(terminal);
-            return;
+        match self.holding(terminal) {
+            Holding::Held => {}
+            Holding::Unheld => {
+                self.homes.forget(terminal);
+                return;
+            }
+            Holding::Unkept(why) => {
+                self.troubles
+                    .say(format!("terminal {terminal} stays lost: {why}"));
+                return;
+            }
         }
         let view = terminal.view();
         let heir = self
@@ -2635,9 +2644,9 @@ impl Layouts {
 
     fn unclose(&mut self, closed: &[TerminalViewId], rollback: CloseRollback) {
         for terminal in closed {
-            let held = |projects: &Projects| projects.holding_terminal(terminal.view()).is_some();
-            if !self.store.projects().is_some_and(held) {
-                continue;
+            match self.holding(*terminal) {
+                Holding::Held => {}
+                Holding::Unheld | Holding::Unkept(_) => continue,
             }
             let source = match rollback {
                 CloseRollback::LiveIfKnown if self.known.contains_key(terminal) => {
@@ -3999,7 +4008,8 @@ impl Layouts {
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (_, held) = projects.holding_view(view).ok_or_else(unheld)?;
         let View::Terminal(terminal) = held else {
-            self.closed_as(view, CloseSource::Live, recall)?;
+            let recalled = self.recalled(view, recall)?;
+            self.closed_as(view, recalled)?;
             return Ok(Closes::Now);
         };
         let terminal = terminal.id();
@@ -4007,12 +4017,12 @@ impl Layouts {
         if live {
             self.read_runs();
         }
+        let recalled = self.recalled(view, recall)?;
         let call = self.shut(&[terminal])?;
         let closing = ViewClosing {
             view,
             terminal,
-            recall,
-            live,
+            recalled,
         };
         Ok(Closes::Later(Pending {
             call,
@@ -4024,8 +4034,7 @@ impl Layouts {
         let ViewClosing {
             view,
             terminal,
-            recall,
-            live,
+            recalled,
         } = closing;
         let found = match closed {
             Closed::All(found) => found,
@@ -4041,24 +4050,11 @@ impl Layouts {
         let [found] = found[..] else {
             unreachable!("one terminal is closed for one view");
         };
-        let held = |projects: &Projects| {
-            projects
-                .holding_terminal(view)
-                .is_some_and(|(_, held)| held.id() == terminal)
+        let closed = match self.holding(terminal) {
+            Holding::Held => self.closed_as(view, recalled),
+            Holding::Unheld => return Ok(()),
+            Holding::Unkept(why) => Err(Failed::NotKept(why)),
         };
-        if self
-            .store
-            .projects()
-            .is_some_and(|projects| !held(projects))
-        {
-            return Ok(());
-        }
-        let source = if live && self.known.contains_key(&terminal) {
-            CloseSource::Live
-        } else {
-            CloseSource::Ended(None)
-        };
-        let closed = self.closed_as(view, source, recall);
         if closed.is_ok() {
             assert!(
                 !self.known.contains_key(&terminal),
@@ -4073,21 +4069,40 @@ impl Layouts {
     }
 
     fn closed_with(&mut self, view: ViewId, source: CloseSource<'_>) -> Result<(), Failed> {
-        self.closed_as(view, source, Recall::Kept)
+        let snapshot = self.snapshot_view(view, source)?;
+        self.closed_as(view, Recalled::Kept(Box::new(snapshot)))
     }
 
-    fn closed_as(
-        &mut self,
-        view: ViewId,
-        source: CloseSource<'_>,
-        recall: Recall,
-    ) -> Result<(), Failed> {
+    fn recalled(&self, view: ViewId, recall: Recall) -> Result<Recalled, Failed> {
+        match recall {
+            Recall::Kept => {
+                let source = match self.kept().map_err(Failed::NotKept)?.holding_terminal(view) {
+                    Some((_, terminal)) if !self.known.contains_key(&terminal.id()) => {
+                        CloseSource::Ended(None)
+                    }
+                    Some(_) | None => CloseSource::Live,
+                };
+                let snapshot = self.snapshot_view(view, source)?;
+                Ok(Recalled::Kept(Box::new(snapshot)))
+            }
+            Recall::Forgotten => Ok(Recalled::Forgotten),
+        }
+    }
+
+    fn snapshot_view(&self, view: ViewId, source: CloseSource<'_>) -> Result<ClosedView, Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (held_in, held_view) = projects.holding_view(view).ok_or_else(unheld)?;
         let (project, _) = projects
             .find(held_in.id())
             .expect("a worktree holding a view belongs to a project");
+        Ok(self.snapshot_closed(project, held_in, held_view, source))
+    }
+
+    fn closed_as(&mut self, view: ViewId, recalled: Recalled) -> Result<(), Failed> {
+        let projects = self.kept().map_err(Failed::NotKept)?;
+        let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
+        let (held_in, held_view) = projects.holding_view(view).ok_or_else(unheld)?;
         let tree = held_in
             .layout()
             .tree()
@@ -4095,15 +4110,12 @@ impl Layouts {
         let heir = tree.heir(view);
         let terminal = held_view.terminal().map(Terminal::id);
         let history_count = self.closed_views.len();
-        let snapshot = match recall {
-            Recall::Kept => Some(self.snapshot_closed(project, held_in, held_view, source)),
-            Recall::Forgotten => None,
-        };
+        let forgotten = matches!(recalled, Recalled::Forgotten);
         if let Some(why) = self.store.followed(Change::Close { view })? {
             self.unwritten(&why);
         }
-        if let Some(snapshot) = snapshot {
-            self.push_closed(snapshot);
+        if let Recalled::Kept(snapshot) = recalled {
+            self.push_closed(*snapshot);
         }
         if let Some(terminal) = terminal {
             self.known.remove(&terminal);
@@ -4142,7 +4154,7 @@ impl Layouts {
             matches!(client.place, ClientPlace::Showing { focus, .. } if focus == Some(view))
         });
         assert!(!focused, "no client focuses view {view}, which closed");
-        if recall == Recall::Forgotten {
+        if forgotten {
             assert_eq!(
                 self.closed_views.len(),
                 history_count,
@@ -4393,10 +4405,10 @@ impl Layouts {
         staged: bool,
         why: &str,
     ) -> ReviveFailure {
-        let held = |projects: &Projects| projects.holding_terminal(terminal.view()).is_some();
-        let unopened = match self.store.projects() {
-            Some(projects) if !held(projects) => Ok(()),
-            Some(_) | None => self.followed(Change::Unopen { terminal }),
+        let unopened = match self.holding(terminal) {
+            Holding::Held => self.followed(Change::Unopen { terminal }),
+            Holding::Unheld => Ok(()),
+            Holding::Unkept(why) => Err(why),
         };
         let failure_message = unopened_in(worktree, why);
         if staged && let Err(remove_why) = self.resume_store.remove(terminal.view()) {
@@ -5848,6 +5860,17 @@ enum Recall {
     Forgotten,
 }
 
+enum Holding {
+    Held,
+    Unheld,
+    Unkept(String),
+}
+
+enum Recalled {
+    Kept(Box<ClosedView>),
+    Forgotten,
+}
+
 #[derive(Clone, Copy)]
 enum CloseSource<'a> {
     Live,
@@ -7236,5 +7259,82 @@ mod tests {
                 "{how}: a step in the terminal made since runs on"
             );
         }
+    }
+
+    #[test]
+    fn a_closed_terminal_is_recalled_as_it_was_when_its_close_was_asked() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(file), core);
+        let home = Dir::parse("/w").unwrap();
+        let made = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(home.clone(), None),
+            name: None,
+        });
+        let Ok(Some(Made::Project(project))) = made else {
+            panic!("a folder is made a project");
+        };
+        let projects = layouts.kept().unwrap();
+        let worktree = projects.project_of(project).unwrap().worktrees().next();
+        let worktree = worktree.expect("a folder project holds its folder").id();
+        let terminal = layouts.store.fresh_terminal().unwrap();
+        let view = terminal.view();
+        let (placed, _) = placement(
+            layouts.layout(worktree).unwrap(),
+            None,
+            Beside::Largest,
+            view,
+            UNSHOWN_SIZE,
+        )
+        .unwrap();
+        layouts
+            .changed(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::new(terminal, home.clone(), Runs::Shell)),
+                placed,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let key = TerminalKey {
+            id: 1.try_into().unwrap(),
+            made: OwnMade::from_nanos(5),
+        };
+        layouts.made(terminal, key, Instant::now(), None, None);
+        let mut moved = running(None, Some(Doing::Ready));
+        moved.cwd = Some(Directory::parse("/w/moved".to_owned()).unwrap());
+        layouts.listed.insert(key, moved);
+
+        let recalled = layouts.recalled(view, Recall::Kept).unwrap();
+        layouts.known.clear();
+        layouts.listed.clear();
+        let closing = ViewClosing {
+            view,
+            terminal,
+            recalled,
+        };
+        layouts
+            .closed_view(closing, Closed::All(vec![true]))
+            .unwrap();
+
+        assert!(
+            layouts.layout(worktree).unwrap().is_empty(),
+            "the closed view left its layout"
+        );
+        let Some(ClosedView {
+            kind: ClosedKind::Terminal(closed),
+            ..
+        }) = layouts.closed_views.back()
+        else {
+            panic!("the closed terminal is kept to revive");
+        };
+        assert_eq!(
+            closed.folder.as_str(),
+            "/w/moved",
+            "a terminal emptied out of lune-mux before its close was answered is \
+             recalled in the folder it was listed in"
+        );
     }
 }

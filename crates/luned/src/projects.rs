@@ -21,6 +21,8 @@ mod file;
 pub(crate) mod spot;
 
 pub(crate) use file::HELD_WAIT_MAX;
+#[cfg(test)]
+pub(crate) use file::tests::store_at;
 pub use file::{Changed, Elsewhere, Failed, Forgotten, Lock, Revision, forget, holder, kept, take};
 pub use file::{Opened, Store, Unheld};
 pub use spot::{LOOK as SPOT_LOOK, Unlisted, clone_of, subfolders, subfolders_checked};
