@@ -3,7 +3,7 @@ use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
@@ -105,9 +105,10 @@ impl std::fmt::Display for Label {
     }
 }
 
-pub(crate) const MOVES: [(Label, &str); 10] = [
+pub(crate) const MOVES: [(Label, &str); 11] = [
     (Label::Two('j', 'k'), "Next row, row before"),
     (Label::Two('g', 'g'), "First row"),
+    (Label::Two('d', 'd'), "Close the view or worktree"),
     (Label::char('G'), "Last row"),
     (Label::Two('h', 'l'), "Fold, unfold"),
     (Label::char(' '), "Fold or unfold"),
@@ -155,6 +156,7 @@ pub enum Top {
     Move(isize),
     Last,
     First,
+    Close,
     Shift(isize),
     Fold(Option<bool>),
     Menu,
@@ -168,6 +170,7 @@ impl Top {
             'j' => Some(Top::Move(1)),
             'k' => Some(Top::Move(-1)),
             'g' => Some(Top::First),
+            'd' => Some(Top::Close),
             'G' => Some(Top::Last),
             'J' => Some(Top::Shift(1)),
             'K' => Some(Top::Shift(-1)),
@@ -1025,7 +1028,10 @@ enum Answer {
     Nothing,
 }
 
-fn answer(key: &KeyEvent, asked: char) -> Answer {
+fn answer(key: &KeyEvent, again: Option<char>) -> Answer {
+    if key.kind == KeyEventKind::Repeat {
+        return Answer::Nothing;
+    }
     if closes(key) {
         return Answer::Close;
     }
@@ -1033,21 +1039,31 @@ fn answer(key: &KeyEvent, asked: char) -> Answer {
         return Answer::Nothing;
     }
     match key.code {
-        KeyCode::Char(c) if c == 'y' || c == asked => Answer::Yes,
+        KeyCode::Char(c) if c == 'y' || Some(c) == again => Answer::Yes,
         KeyCode::Char('n') | KeyCode::Backspace => Answer::Back,
         _ => Answer::Nothing,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begun {
+    Menu,
+    Chord,
 }
 
 #[derive(Clone, Debug)]
 struct Close {
     session: Listed,
     scope: Scope,
+    begun: Begun,
 }
 
 impl Close {
-    fn key(&self) -> char {
-        yes_key(self.scope.action())
+    fn again(&self) -> Option<char> {
+        match self.begun {
+            Begun::Menu => Some(yes_key(self.scope.action())),
+            Begun::Chord => None,
+        }
     }
 }
 
@@ -2316,11 +2332,17 @@ enum WaitingStage {
 }
 
 impl Menu {
-    pub fn acting(number: MenuId, context: &Context, action: Action, agent: Picked) -> Did {
+    pub fn acting(
+        number: MenuId,
+        context: &Context,
+        action: Action,
+        agent: Picked,
+        begun: Begun,
+    ) -> Did {
         let offer = context
             .offer(action)
             .expect("the palette lists only actions its context fits");
-        InteractiveMenu::act(number, context, Keys::new(context, agent), offer)
+        InteractiveMenu::act(number, context, Keys::new(context, agent), offer, begun)
     }
 
     #[must_use]
@@ -2415,7 +2437,13 @@ impl InteractiveMenu {
         true
     }
 
-    fn act(number: MenuId, context: &Context, mut keys: Keys, offer: Offer<'_>) -> Did {
+    fn act(
+        number: MenuId,
+        context: &Context,
+        mut keys: Keys,
+        offer: Offer<'_>,
+        begun: Begun,
+    ) -> Did {
         let stays = |stage: InteractiveStage, wants: Wants| {
             Did::Stays(
                 Menu::Interactive(InteractiveMenu {
@@ -2442,7 +2470,11 @@ impl InteractiveMenu {
                 session: session.clone(),
                 scope,
             };
-            let close = Close { session, scope };
+            let close = Close {
+                session,
+                scope,
+                begun,
+            };
             stays(
                 InteractiveStage::Planning {
                     keys,
@@ -2707,7 +2739,7 @@ impl InteractiveMenu {
                     }
                 }
                 Pressed::Act(action) => match context.offer(action) {
-                    Some(offer) => InteractiveMenu::act(number, &context, keys, offer),
+                    Some(offer) => InteractiveMenu::act(number, &context, keys, offer, Begun::Menu),
                     None => stays(InteractiveStage::Choosing(keys), Wants::Nothing),
                 },
             },
@@ -2766,7 +2798,7 @@ impl InteractiveMenu {
             }
             stage @ InteractiveStage::Planning { .. } => stays(stage, Wants::Nothing),
             InteractiveStage::Swept { keys, dir, plan } => {
-                match answer(key, yes_key(Action::DeleteMerged)) {
+                match answer(key, Some(yes_key(Action::DeleteMerged))) {
                     Answer::Yes if !plan.goes.is_empty() => {
                         let wants = Wants::Prune {
                             dir: dir.clone(),
@@ -2793,7 +2825,7 @@ impl InteractiveMenu {
                 close,
                 plan,
                 asks,
-            } => match answer(key, close.key()) {
+            } => match answer(key, close.again()) {
                 Answer::Yes => {
                     let session = close.session.clone();
                     let wants = Wants::Plan {
@@ -5145,7 +5177,7 @@ mod tests {
         assert_eq!(Top::of('a'), None);
         assert_eq!(Top::of('c'), None);
         assert_eq!(Top::of('r'), None);
-        assert_eq!(Top::of('d'), None);
+        assert_eq!(Top::of('d'), Some(Top::Close));
         assert_eq!(Top::of('b'), None);
     }
 
@@ -6578,6 +6610,39 @@ mod tests {
         assert_eq!(
             closed(menu.planned(Ok(plan(waiting())))),
             Done::Act(Machine::Local, act)
+        );
+    }
+
+    #[test]
+    fn a_question_takes_no_held_key_and_one_d_d_asked_takes_y_alone() {
+        let busy = || vec![(4, Doing::Busy)];
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Char('d'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        let asking = |begun: Begun| {
+            let did = Menu::acting(id(), &view_row(), Action::CloseTerminal, PICKED, begun);
+            let (menu, _) = stays(did);
+            let (menu, wants) = stays(menu.planned(Ok(plan(busy()))));
+            assert_eq!(wants, Wants::Nothing, "{begun:?} asks first");
+            menu
+        };
+        let plans = Wants::Plan {
+            session: listed(),
+            scope: Scope::View(ViewKey::terminal(4)),
+        };
+        for begun in [Begun::Menu, Begun::Chord] {
+            let (menu, wants) = stays(asking(begun).key(&held));
+            assert_eq!(wants, Wants::Nothing, "a held d says no yes");
+            let (_, wants) = stays(menu.key(&char('y')));
+            assert_eq!(wants, plans, "y says yes to {begun:?}");
+        }
+        let (_, wants) = stays(asking(Begun::Menu).key(&char('d')));
+        assert_eq!(wants, plans, "m t d d says yes with the key again");
+        let (menu, wants) = stays(asking(Begun::Chord).key(&char('d')));
+        assert_eq!(wants, Wants::Nothing, "a third d after d d says no yes");
+        assert_eq!(
+            text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
+            [" Close the view? 1 agent, 1", " busy"],
+            "the question stays"
         );
     }
 
