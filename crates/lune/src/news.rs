@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use luned::folder;
@@ -188,7 +188,7 @@ impl News {
     }
 }
 
-pub fn watch(news: &News, events: Sender<Event>) -> notify::Result<RecommendedWatcher> {
+pub fn watch(news: &News, events: SyncSender<Event>) -> notify::Result<RecommendedWatcher> {
     state::watch(&news.dirs(), events, || Event::News)
 }
 

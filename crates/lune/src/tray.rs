@@ -335,7 +335,7 @@ mod mac {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, Stdio};
-    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::mpsc::RecvTimeoutError;
     use std::thread;
     use std::time::{Duration, SystemTime};
 
@@ -490,7 +490,7 @@ mod mac {
 
     fn watch(folder: PathBuf) {
         thread::spawn(move || {
-            let (events, heard) = mpsc::channel();
+            let (events, heard) = crate::host::events();
             crate::watch::start(folder.clone(), events.clone(), LocalWatch::Stays);
             let news = News::within(&folder);
             let news_watched = news::watch(&news, events);
@@ -831,7 +831,7 @@ mod tests {
         let Ok(Told::Opens(opener)) = opening.tell(folder.path(), goes(5)) else {
             panic!("with no lune listening, a click opens one");
         };
-        let (events, heard) = std::sync::mpsc::channel();
+        let (events, heard) = crate::host::events();
         peers::listening(&folder.path().join(peers::SOCKET), &events).expect("it listens");
         assert!(
             matches!(opening.tell(folder.path(), goes(6)), Ok(Told::Redirected)),

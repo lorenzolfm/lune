@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -933,7 +933,7 @@ impl SupportedState {
         number: u64,
         cell: CellPixels,
         colours: Colours,
-        events: &Sender<Event>,
+        events: &SyncSender<Event>,
         spec: &SpawnSpec<'_>,
     ) {
         assert!(
@@ -1141,13 +1141,13 @@ pub struct Browsers {
     number: u64,
     cell: CellPixels,
     colours: Colours,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
     mode: BrowsersMode,
 }
 
 impl Browsers {
     #[must_use]
-    pub fn new(number: u64, config: Config, events: Sender<Event>) -> Browsers {
+    pub fn new(number: u64, config: Config, events: SyncSender<Event>) -> Browsers {
         let mode = match config.mode {
             Mode::Unsupported => BrowsersMode::Unsupported,
             Mode::Supported(runtime) => BrowsersMode::Supported(SupportedState::new(runtime)),
@@ -1698,7 +1698,7 @@ struct Peer {
     listener: UnixListener,
     init: ToGuest,
     receiver: mpsc::Receiver<ToGuest>,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
     stop: Arc<AtomicBool>,
 }
 
@@ -1958,7 +1958,7 @@ fn serve_stream(
     view: ViewId,
     init: &ToGuest,
     receiver: mpsc::Receiver<ToGuest>,
-    events: &Sender<Event>,
+    events: &SyncSender<Event>,
     stop: &Arc<AtomicBool>,
     timeouts: PeerTimeouts,
 ) {
@@ -2682,7 +2682,7 @@ mod tests {
             Folder::new(PathBuf::new()).is_none(),
             "empty runtime folder is rejected"
         );
-        let (events_tx, _events_rx) = mpsc::channel();
+        let (events_tx, _events_rx) = crate::host::events();
         let mut browsers = Browsers::new(
             1,
             Config {
@@ -2795,7 +2795,7 @@ mod tests {
         let socket = dir.path().join("embed.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let (events_tx, events_rx) = mpsc::channel();
+        let (events_tx, events_rx) = crate::host::events();
         let (to_guest_tx, to_guest_rx) = mpsc::sync_channel(TO_GUEST_QUEUE_MAX);
         let stop = Arc::new(AtomicBool::new(false));
         let view = ViewId::of(7).unwrap();
@@ -2935,7 +2935,7 @@ mod tests {
         let socket = dir.path().join("timeout.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let (events_tx, events_rx) = mpsc::channel();
+        let (events_tx, events_rx) = crate::host::events();
         let (_to_guest_tx, to_guest_rx) = mpsc::sync_channel(TO_GUEST_QUEUE_MAX);
         let stop = Arc::new(AtomicBool::new(false));
         let view = ViewId::of(8).unwrap();
@@ -2991,7 +2991,7 @@ mod tests {
         let handshake_socket = dir.path().join("handshake.sock");
         let listener = UnixListener::bind(&handshake_socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let (events_tx, _events_rx) = mpsc::channel();
+        let (events_tx, _events_rx) = crate::host::events();
         let (_to_guest_tx, to_guest_rx) = mpsc::sync_channel(TO_GUEST_QUEUE_MAX);
         let stop = Arc::new(AtomicBool::new(false));
         let peer = Peer {

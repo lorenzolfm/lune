@@ -1,4 +1,4 @@
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 
 use lune_domain::mux::TerminalKey;
@@ -79,7 +79,7 @@ pub fn read(
     on: Machine,
     terminal: Result<TerminalKey, String>,
     ended: Ended,
-    events: &Sender<Event>,
+    events: &SyncSender<Event>,
 ) {
     let due = Due::new(events, move |printed| Event::Printed { menu, printed });
     thread::spawn(move || {

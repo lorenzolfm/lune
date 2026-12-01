@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 
 use lune_domain::projects::{Argv, Opens};
@@ -72,7 +72,7 @@ pub fn start(
     on: Machine,
     dir: Directory,
     branch: Said,
-    events: &Sender<Event>,
+    events: &SyncSender<Event>,
 ) -> JoinHandle<()> {
     let due = Due::new(
         events,

@@ -1,4 +1,4 @@
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -22,7 +22,7 @@ pub enum Went {
 pub struct Going(bool);
 
 impl Going {
-    pub fn send(&mut self, on: Destination, key: KeyEvent, events: &Sender<Event>) {
+    pub fn send(&mut self, on: Destination, key: KeyEvent, events: &SyncSender<Event>) {
         if self.0 || key.kind != KeyEventKind::Press {
             return;
         }
@@ -39,7 +39,7 @@ impl Going {
     }
 }
 
-fn went(on: Destination, key: KeyEvent, events: &Sender<Event>) -> Went {
+fn went(on: Destination, key: KeyEvent, events: &SyncSender<Event>) -> Went {
     let png = match clipboard::image() {
         Ok(Some(png)) => png,
         Ok(None) => return Went::NoImage { key, on },

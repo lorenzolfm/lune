@@ -1,4 +1,6 @@
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{
+    self, Receiver, RecvTimeoutError, SendError, Sender, SyncSender, TryRecvError,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,7 +55,7 @@ pub fn fetched() -> bool {
     models::fetched(&PINS)
 }
 
-pub fn fetch(events: &Sender<Event>) -> Asking {
+pub fn fetch(events: &SyncSender<Event>) -> Asking {
     models::fetch(&PINS, events, Event::Fetched, || Ok(()))
 }
 
@@ -63,7 +65,7 @@ pub struct Speech {
 
 struct Job {
     number: u64,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
     stop: Receiver<()>,
     ended: Due<String>,
 }
@@ -81,18 +83,21 @@ impl Speech {
         Speech { jobs }
     }
 
-    pub fn listen(&self, number: u64, events: &Sender<Event>) -> Listening {
+    pub fn listen(&self, number: u64, events: &SyncSender<Event>) -> Listening {
         let (listening, stop) = Listening::new();
         let ended = Due::new(events, move |ended| Event::Spoken {
             number,
             spoken: Spoken::Ended(ended),
         });
-        let _ = self.jobs.send(Job {
+        let job = Job {
             number,
             events: events.clone(),
             stop,
             ended,
-        });
+        };
+        if let Err(SendError(job)) = self.jobs.send(job) {
+            job.ended.unpaid_here();
+        }
         listening
     }
 }

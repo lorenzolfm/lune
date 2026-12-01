@@ -8,7 +8,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -332,6 +333,28 @@ const _: () = assert!(FRAME_INTERVAL.as_millis() < sidebar::SCROLL.as_millis());
 
 const FRAME_EVENTS_MAX: usize = 256;
 
+pub(crate) const EVENTS_MAX: usize = 4 * FRAME_EVENTS_MAX;
+
+const _: () = assert!(FRAME_EVENTS_MAX <= EVENTS_MAX);
+
+const OWN_MAX: usize = 16;
+
+const DRAINING: Duration = Duration::from_millis(10);
+
+#[must_use]
+pub(crate) fn events() -> (SyncSender<Event>, Receiver<Event>) {
+    mpsc::sync_channel(EVENTS_MAX)
+}
+
+pub(crate) fn send_or_drop(events: &SyncSender<Event>, event: Event) {
+    match events.try_send(event) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        Err(TrySendError::Full(_)) => {
+            log::say("lune's events are full: what it told itself was dropped");
+        }
+    }
+}
+
 const GROWS: [Chord; 4] = [
     GROW,
     (KeyCode::Char('+'), KeyModifiers::ALT),
@@ -564,6 +587,9 @@ impl Inbox {
 
     pub fn answer(&mut self, deadline: Instant) -> Option<Answer> {
         loop {
+            if self.aside.len() == EVENTS_MAX {
+                return None;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left).ok()? {
                 Event::Answered(answer) => return Some(answer),
@@ -572,6 +598,33 @@ impl Inbox {
                     return None;
                 }
                 event => self.aside.push_back(event),
+            }
+            assert!(self.aside.len() <= EVENTS_MAX);
+        }
+    }
+
+    fn drained_while<T>(&mut self, during: impl FnOnce() -> T) -> T {
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let draining = scope.spawn(|| self.drain_until(&done));
+            let ran = during();
+            done.store(true, Ordering::Release);
+            if draining.join().is_err() {
+                log::say("the thread that drained lune's events panicked");
+            }
+            ran
+        })
+    }
+
+    fn drain_until(&mut self, done: &AtomicBool) {
+        while !done.load(Ordering::Acquire) {
+            match self.events.recv_timeout(DRAINING) {
+                Ok(filed @ Event::Filed { .. }) if self.aside.len() < EVENTS_MAX => {
+                    self.aside.push_back(filed);
+                }
+                Ok(Event::Filed { .. }) => log::say("an issue lune filed went unsaid at its end"),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }
@@ -827,6 +880,7 @@ pub struct App {
     pointer: Option<Position>,
     pointer_shape: Option<embedded::PointerShape>,
     pending_graphics: Vec<u8>,
+    own: VecDeque<Event>,
     graphics: Graphics,
     exact_cell: Option<CellPixels>,
     cell: CellPixels,
@@ -853,7 +907,7 @@ pub struct App {
     diff: DiffFetch,
     ribbons: Ribbons,
     daemon: Option<PathBuf>,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
     _watching: Vec<notify::RecommendedWatcher>,
     dir: PathBuf,
     gave_up: Option<String>,
@@ -912,7 +966,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, String>) -> ExitCode {
         let _ = put_back(&mut io::stdout());
         restore(panic);
     }));
-    let (events, inbox) = mpsc::channel();
+    let (events, inbox) = events();
     let mut inbox = Inbox::new(inbox);
     input::read(events.clone(), ends);
     let answers = answers::ask(&mut inbox);
@@ -967,9 +1021,11 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, String>) -> ExitCode {
         log::say(&format!("its terminal was not put back: {error}"));
     }
     let mut said = io::stderr();
-    wait_for(sent, SLOW_END, || {
-        log::say(WAITS);
-        let _ = writeln!(said, "lune: {WAITS}");
+    inbox.drained_while(|| {
+        wait_for(sent, SLOW_END, || {
+            log::say(WAITS);
+            let _ = writeln!(said, "lune: {WAITS}");
+        });
     });
     for event in iter::from_fn(|| inbox.try_next()) {
         if let Event::Filed {
@@ -1041,7 +1097,7 @@ fn run_in(
     terminal: &mut DefaultTerminal,
     (folder, dir): (Result<PathBuf, String>, &Path),
     arriving: Arriving,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
     inbox: &mut Inbox,
     sent: &mut Vec<JoinHandle<()>>,
 ) -> io::Result<Option<String>> {
@@ -1055,6 +1111,15 @@ fn run_in(
     };
     let mut app = App::opened(launch, &state::Folder::of_user(), arriving, events);
     let ran = run_loop(terminal, &mut app, inbox);
+    inbox.drained_while(|| put_away(terminal, app, ran, sent))
+}
+
+fn put_away(
+    terminal: &mut DefaultTerminal,
+    mut app: App,
+    ran: io::Result<()>,
+    sent: &mut Vec<JoinHandle<()>>,
+) -> io::Result<Option<String>> {
     let mut deletes = std::mem::take(&mut app.pending_graphics);
     if let Some(right) = app.viewed_mut() {
         deletes.extend(right.drain_all_deletes());
@@ -1103,7 +1168,7 @@ impl App {
             Ok(runtime) => News::within(runtime),
             Err(why) => News::unshared(why),
         };
-        let (events, inbox) = mpsc::channel();
+        let (events, inbox) = events();
         let arriving = Arriving {
             start: None,
             runs_in: None,
@@ -1127,7 +1192,7 @@ impl App {
         launch: Launch,
         state_folder: &state::Folder,
         arriving: Arriving,
-        events: Sender<Event>,
+        events: SyncSender<Event>,
     ) -> App {
         let Launch {
             folder,
@@ -1276,6 +1341,7 @@ impl App {
             pointer: None,
             pointer_shape: None,
             pending_graphics: Vec::new(),
+            own: VecDeque::new(),
             graphics,
             exact_cell,
             cell,
@@ -1376,7 +1442,7 @@ fn gone(projected: &Projected, home: &Home) -> bool {
     home.known() && projected.lacks(home.machine(), home.project())
 }
 
-fn fetch_work(luned: &Path, events: &Sender<Event>, home: &Home) {
+fn fetch_work(luned: &Path, events: &SyncSender<Event>, home: &Home) {
     assert!(
         home.fetching(),
         "a home is fetched for only once it asks, and so once at a time"
@@ -1402,7 +1468,7 @@ struct Mover {
 }
 
 impl Mover {
-    fn on(luned: &Path, on: &Machine, events: &Sender<Event>) -> Mover {
+    fn on(luned: &Path, on: &Machine, events: &SyncSender<Event>) -> Mover {
         let (moves, asked) = mpsc::sync_channel::<Move>(sidebar::MOVES_MAX);
         let (luned, on, events) = (luned.to_owned(), on.clone(), events.clone());
         let moving = thread::spawn(move || {
@@ -1543,7 +1609,19 @@ impl App {
         event: Event,
         terminal: &mut Terminal<CrosstermBackend<W>>,
     ) -> io::Result<()> {
-        self.handle_at(event, terminal, Moment::now())
+        self.handle_at(event, terminal, Moment::now())?;
+        while let Some(own) = self.own.pop_front() {
+            self.handle_at(own, terminal, Moment::now())?;
+        }
+        Ok(())
+    }
+
+    fn tell_own(&mut self, event: Event) {
+        assert!(
+            self.own.len() < OWN_MAX,
+            "an event lune handles tells itself at most {OWN_MAX} more"
+        );
+        self.own.push_back(event);
     }
 
     fn handle_at<W: io::Write>(
@@ -2772,10 +2850,8 @@ impl App {
         }
     }
 
-    fn copy_excerpt(&self, excerpt: Excerpt) {
-        if let Err(error) = self.events.send(Event::Copy(Clip::Excerpt(excerpt))) {
-            log::say(&format!("copy event dropped on closed channel: {error}"));
-        }
+    fn copy_excerpt(&mut self, excerpt: Excerpt) {
+        self.tell_own(Event::Copy(Clip::Excerpt(excerpt)));
     }
 
     fn dropped_home(&mut self, dropped: &Home) {
@@ -3199,7 +3275,7 @@ impl App {
             (MouseEventKind::Up(_), Held::WorktreeSelecting) => {
                 self.held = Held::Nothing;
                 if let Some(excerpt) = own.selected() {
-                    let _ = self.events.send(Event::Copy(Clip::Excerpt(excerpt)));
+                    self.tell_own(Event::Copy(Clip::Excerpt(excerpt)));
                 }
                 true
             }
@@ -3287,10 +3363,10 @@ impl App {
             Asked::Take => self.give(SplitSide::Sidebar, None, wall),
             Asked::Leave => self.leave(wall),
             Asked::Copy(link) => {
-                let _ = self.events.send(Event::Copy(Clip::Link(link)));
+                self.tell_own(Event::Copy(Clip::Link(link)));
             }
             Asked::CopyText(excerpt) => {
-                let _ = self.events.send(Event::Copy(Clip::Excerpt(excerpt)));
+                self.tell_own(Event::Copy(Clip::Excerpt(excerpt)));
             }
             Asked::Browse(link) => {
                 let _ = self.browse_link(&link, now);
@@ -4591,7 +4667,7 @@ impl App {
             }
             Heeded::Copy(text) => {
                 if let Some(excerpt) = Excerpt::of(text) {
-                    let _ = self.events.send(Event::Copy(Clip::Excerpt(excerpt)));
+                    self.tell_own(Event::Copy(Clip::Excerpt(excerpt)));
                 }
                 false
             }
@@ -6771,11 +6847,112 @@ mod tests {
         );
     }
 
-    fn drain_copies(app: &mut App, inbox: &mut Inbox, terminal: &mut TestTerminal, now: Moment) {
-        while let Some(event) = inbox.try_next() {
-            if matches!(event, Event::Copy(_)) {
-                app.handle_at(event, terminal, now).unwrap();
-            }
+    fn filled(events: &SyncSender<Event>) {
+        for number in 0..EVENTS_MAX {
+            events.try_send(Event::Notice(number.to_string())).unwrap();
+        }
+        assert!(matches!(
+            events.try_send(Event::Folds),
+            Err(TrySendError::Full(Event::Folds))
+        ));
+    }
+
+    fn noticed(inbox: &mut Inbox) -> Vec<String> {
+        let notice = |event| match event {
+            Event::Notice(notice) => notice,
+            _ => panic!("only notices were sent"),
+        };
+        iter::from_fn(|| inbox.try_next()).map(notice).collect()
+    }
+
+    #[test]
+    fn a_worker_waits_on_a_full_queue_and_its_event_comes_after_the_rest() {
+        let (events, heard) = events();
+        let mut inbox = Inbox::new(heard);
+        filled(&events);
+        let worker = {
+            let events = events.clone();
+            thread::spawn(move || events.send(Event::Notice("waited".to_owned())).is_ok())
+        };
+        lune_waits::never("a worker sends into a full queue", || {
+            worker.is_finished().then_some(())
+        });
+
+        let first = inbox.try_next();
+        assert!(matches!(first, Some(Event::Notice(notice)) if notice == "0"));
+        assert!(worker.join().unwrap());
+        let rest = (1..EVENTS_MAX).map(|number| number.to_string());
+        let sent: Vec<String> = rest.chain(["waited".to_owned()]).collect();
+        assert_eq!(noticed(&mut inbox), sent);
+    }
+
+    #[test]
+    fn what_the_app_copies_while_its_queue_is_full_is_copied_and_the_queue_kept() {
+        let (mut terminal, written) = test_terminal(80, 8);
+        let (mut app, mut inbox, _state) = test_app(80, 8);
+        filled(&app.events);
+
+        let excerpt = Excerpt::of("copied while full".to_owned()).unwrap();
+        app.follow(Asked::CopyText(excerpt), Moment::now());
+        app.handle(Event::Notice("handled".to_owned()), &mut terminal)
+            .unwrap();
+
+        assert_eq!(osc52_texts(&written), ["copied while full"]);
+        assert!(app.own.is_empty());
+        let kept: Vec<String> = (0..EVENTS_MAX).map(|number| number.to_string()).collect();
+        assert_eq!(noticed(&mut inbox), kept);
+    }
+
+    #[test]
+    fn what_lune_only_tells_itself_is_dropped_when_its_queue_is_full() {
+        let (events, heard) = events();
+        let mut inbox = Inbox::new(heard);
+        filled(&events);
+
+        send_or_drop(&events, Event::Notice("dropped".to_owned()));
+
+        let kept: Vec<String> = (0..EVENTS_MAX).map(|number| number.to_string()).collect();
+        assert_eq!(noticed(&mut inbox), kept);
+    }
+
+    #[test]
+    fn the_end_drains_a_full_queue_so_its_workers_end_and_keeps_what_was_filed() {
+        let (events, heard) = events();
+        let mut inbox = Inbox::new(heard);
+        filled(&events);
+        let filed = Event::Filed {
+            number: 1,
+            repository: issue::Repository {
+                on: Machine::Local,
+                dir: luned::Directory::parse("/w/lune/main".to_owned()).unwrap(),
+                home: "/w/lune".to_owned(),
+                name: "lune".to_owned(),
+            },
+            to: OnGitHub::parse("lorenzolfm/lune").unwrap(),
+            words: "the words".to_owned(),
+            filed: Err(Unfiled::Refused("gh is not logged in".to_owned())),
+        };
+        let worker = {
+            let events = events.clone();
+            thread::spawn(move || {
+                for number in 0..EVENTS_MAX {
+                    events.send(Event::Notice(number.to_string())).unwrap();
+                }
+                events.send(filed).unwrap();
+            })
+        };
+
+        inbox.drained_while(|| worker.join().unwrap());
+
+        let kept = inbox.try_next();
+        assert!(matches!(kept, Some(Event::Filed { words, .. }) if words == "the words"));
+        assert!(inbox.try_next().is_none());
+    }
+
+    fn drain_copies(app: &mut App, terminal: &mut TestTerminal, now: Moment) {
+        while let Some(event) = app.own.pop_front() {
+            assert!(matches!(event, Event::Copy(_)));
+            app.handle_at(event, terminal, now).unwrap();
         }
     }
 
@@ -6841,7 +7018,7 @@ mod tests {
     #[test]
     fn dragging_in_the_overlay_ask_box_copies_via_osc52_and_focus_loss_cancels_active_drag() {
         let (mut terminal, written) = test_terminal(100, 24);
-        let (mut app, mut inbox, _state) = test_app(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
         let at = |ms| Moment {
@@ -6884,7 +7061,7 @@ mod tests {
             at(60),
         )
         .unwrap();
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(60));
+        drain_copies(&mut app, &mut terminal, at(60));
         app.draw_due(&mut terminal, at(80)).unwrap();
         let after_copy = painted_buffer(&mut app, 100, 24, at(80));
 
@@ -6929,7 +7106,7 @@ mod tests {
             at(200),
         )
         .unwrap();
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(200));
+        drain_copies(&mut app, &mut terminal, at(200));
         assert!(
             osc52_texts(&written).is_empty(),
             "a drag dropped by focus loss copies nothing"
@@ -6939,7 +7116,7 @@ mod tests {
     #[test]
     fn dragging_in_the_home_ask_box_copies_via_osc52_even_past_the_sidebar_edge() {
         let (mut terminal, written) = test_terminal(100, 24);
-        let (mut app, mut inbox, _state) = test_app(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
         let at = |ms| Moment {
@@ -7004,7 +7181,7 @@ mod tests {
             at(100),
         )
         .unwrap();
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(100));
+        drain_copies(&mut app, &mut terminal, at(100));
         app.draw_due(&mut terminal, at(120)).unwrap();
         let after_copy = painted_buffer(&mut app, 100, 24, at(120));
 
@@ -7058,7 +7235,7 @@ mod tests {
     #[test]
     fn home_ask_drag_stays_in_sync_across_resize_right_click_overlay_and_view_switch() {
         let (mut terminal, _written) = test_terminal(100, 24);
-        let (mut app, mut inbox, _state) = test_app(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
         let at = |ms| Moment {
@@ -7220,7 +7397,7 @@ mod tests {
             at(400),
         )
         .unwrap();
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(400));
+        drain_copies(&mut app, &mut terminal, at(400));
         let swept = painted_buffer(&mut app, 100, 24, at(420));
         assert!(swept[(x, y)].modifier.contains(Modifier::REVERSED));
 
@@ -7236,7 +7413,7 @@ mod tests {
     #[test]
     fn home_ask_drag_cancels_on_menu_note_sidebar_click_and_never_sets_held_session() {
         let (mut terminal, written) = test_terminal(100, 24);
-        let (mut app, mut inbox, _state) = test_app(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
         let at = |ms| Moment {
@@ -7410,7 +7587,7 @@ mod tests {
             Held::Nothing,
             "Up after burst hit releases Held::Taken even while Over::Ask is open"
         );
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(340));
+        drain_copies(&mut app, &mut terminal, at(340));
         assert_eq!(osc52_texts(&written), Vec::<String>::new());
     }
 

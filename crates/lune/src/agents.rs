@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 
 pub use lune_domain::agent::Harness;
 use lune_domain::projects::Argv;
@@ -226,7 +226,7 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
 }
 
-pub fn watch(file: &Path, events: Sender<Event>) -> notify::Result<RecommendedWatcher> {
+pub fn watch(file: &Path, events: SyncSender<Event>) -> notify::Result<RecommendedWatcher> {
     state::watch_file(file, events, || Event::Agent)
 }
 

@@ -1,4 +1,4 @@
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 
 pub use luned::checks::{Failed, Failing, Log, PullPage};
@@ -58,7 +58,7 @@ fn kept_file(failed: &Failed) -> Option<&str> {
     }
 }
 
-pub fn fetch(menu: MenuId, on: &Machine, page: PullPage, events: &Sender<Event>) {
+pub fn fetch(menu: MenuId, on: &Machine, page: PullPage, events: &SyncSender<Event>) {
     let on = on.clone();
     let due = Due::new(events, move |checks| Event::Checks { menu, checks });
     thread::spawn(move || {

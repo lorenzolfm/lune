@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -582,7 +582,7 @@ impl Ask {
         self.typed.push_str(&text);
     }
 
-    pub fn send(&mut self, marked: Marked, picked: Harness, events: &Sender<Event>) {
+    pub fn send(&mut self, marked: Marked, picked: Harness, events: &SyncSender<Event>) {
         if self.turning() {
             return;
         }
@@ -1252,7 +1252,6 @@ fn highlighted(context: &Context) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
 
     use super::*;
     use crate::menu::{Cwd, Folder, Ran, ViewKind, ViewRow};
@@ -1707,7 +1706,7 @@ mod tests {
     fn a_turn_that_is_none_says_why() {
         let mut ask = Ask::new(1, &project_on(Machine::Local), Path::new("w"));
         typed(&mut ask, "close it");
-        let (events, _heard) = mpsc::channel();
+        let (events, _heard) = crate::host::events();
         ask.send(Marked::default(), Harness::ClaudeCode, &events);
         let wrong = "ask: cwd: w is no absolute path".to_owned();
         assert_eq!(

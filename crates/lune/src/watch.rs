@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::Duration;
 
@@ -16,13 +16,13 @@ const MAKING_WAY: Duration = Duration::from_millis(50);
 
 const _: () = assert!(MAKING_WAY.as_millis() < AGAIN.as_millis());
 
-pub fn start(folder: PathBuf, events: Sender<Event>, waiter: LocalWatch) {
+pub fn start(folder: PathBuf, events: SyncSender<Event>, waiter: LocalWatch) {
     thread::spawn(move || {
         luned::tasks::shared().block_on(watch(folder, events, waiter));
     });
 }
 
-async fn watch(folder: PathBuf, events: Sender<Event>, waiter: LocalWatch) {
+async fn watch(folder: PathBuf, events: SyncSender<Event>, waiter: LocalWatch) {
     loop {
         let reaching = Instant::now();
         let failure = match daemon::current(&folder).await {

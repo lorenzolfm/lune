@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -105,7 +105,7 @@ impl Poll {
     }
 }
 
-pub fn fetch(folder: &Path, on: &Machine, events: &Sender<Event>) {
+pub fn fetch(folder: &Path, on: &Machine, events: &SyncSender<Event>) {
     let (folder, on) = (folder.to_owned(), on.clone());
     let asked = on.clone();
     let due = Due::new(events, move |used| Event::Hardware { on: asked, used });

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 
 use luned::Directory;
@@ -189,7 +189,7 @@ fn listed(plan: &Plan) -> Vec<String> {
     goes.chain(kept).chain(unasked).collect()
 }
 
-pub fn plan(menu: MenuId, on: Machine, dir: Directory, events: &Sender<Event>) {
+pub fn plan(menu: MenuId, on: Machine, dir: Directory, events: &SyncSender<Event>) {
     let due = Due::new(events, move |plan| Event::Prunes { menu, plan });
     thread::spawn(move || due.pay(planned(&on, &dir)));
 }
@@ -203,7 +203,7 @@ pub fn delete(
     on: Machine,
     dir: Directory,
     agreed: BTreeSet<Deleting>,
-    events: &Sender<Event>,
+    events: &SyncSender<Event>,
 ) -> JoinHandle<()> {
     let due = Due::new(events, move |pruned| Event::Pruned { menu, pruned });
     thread::spawn(move || due.pay(deleted(&on, &dir, &agreed)))

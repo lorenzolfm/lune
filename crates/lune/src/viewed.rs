@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::vte::ansi::CursorShape;
@@ -35,7 +35,7 @@ use crate::attached::{
 use crate::copied::Excerpt;
 use crate::desktop;
 use crate::embedded::{self, Browsers, Desired, Outcome, PointerShape, Shown};
-use crate::host::Event;
+use crate::host::{self, Event};
 use crate::machines::Machine;
 use crate::moonlight;
 use crate::review::{self, KittyTarget, LoadedDiff, ReviewAction, ReviewPane, RibbonOverlay};
@@ -1423,7 +1423,7 @@ pub struct Viewed {
     watched_at: Option<Instant>,
     opened: BTreeMap<WorktreeId, WorktreeOpen>,
     steps: u64,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
 }
 
 impl Viewed {
@@ -1436,7 +1436,7 @@ impl Viewed {
         greeting: Greeting,
         runs_in_here: Option<TerminalKey>,
         browser_config: embedded::Config,
-        events: &Sender<Event>,
+        events: &SyncSender<Event>,
     ) -> Viewed {
         let runs_in = where_on(&machine, runs_in_here).runs_in();
         let browsers = Browsers::new(number, browser_config, events.clone());
@@ -1470,14 +1470,12 @@ impl Viewed {
 
     fn shown(&mut self) {
         self.shown_at = Instant::now();
-        let (number, events) = (self.number, self.events.clone());
-        let lost = |why: String| drop(events.send(Event::Shown(number, Heard::Lost(why))));
         let opened = match folder::open(&self.folder) {
             Ok(Some(opened)) => opened,
-            Ok(None) => return lost("luned has made no folder yet".to_owned()),
-            Err(refusal) => return lost(refusal.to_string()),
+            Ok(None) => return self.lost("luned has made no folder yet".to_owned()),
+            Err(refusal) => return self.lost(refusal.to_string()),
         };
-        let events = self.events.clone();
+        let (number, events) = (self.number, self.events.clone());
         let told = move |heard| drop(events.send(Event::Shown(number, heard)));
         let worktree = self.layout.worktree;
         let again = self.laid_in == Some(worktree);
@@ -1789,6 +1787,11 @@ impl Viewed {
         }
     }
 
+    fn lost(&mut self, why: String) {
+        self.lose_stream(Instant::now());
+        host::send_or_drop(&self.events, Event::Shown(self.number, Heard::Lost(why)));
+    }
+
     fn watch(&mut self) {
         let wanted = self.layout.wanted();
         match &mut self.watcher {
@@ -1803,16 +1806,8 @@ impl Viewed {
                 self.watchers += 1;
                 self.watched_at = Some(Instant::now());
                 let (number, watcher, events) = (self.number, self.watchers, self.events.clone());
-                let reach = match self.reach() {
-                    Ok(reach) => reach,
-                    Err(why) => {
-                        let _ = events.send(Event::Seen {
-                            number,
-                            watcher,
-                            seen: Seen::Lost(why),
-                        });
-                        return;
-                    }
+                let Ok(reach) = self.reach() else {
+                    return;
                 };
                 let greeting = self.greeting;
                 let told = move |seen| {
@@ -3000,7 +2995,7 @@ mod tests {
     #[test]
     fn a_worktree_emptied_is_left_and_one_gone_back_to_opens_again() {
         let unserved = tempfile::tempdir().unwrap();
-        let (events, _heard) = std::sync::mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(6).unwrap());
         let greeting = Greeting {
             foreground: None,
@@ -3058,7 +3053,7 @@ mod tests {
     fn opening_browser_on_empty_worktree_waits_for_browser_before_allowing_emptied() {
         use show_response::view::{Browser, Found as Said};
         let unserved = tempfile::tempdir().unwrap();
-        let (events, _heard) = std::sync::mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(6).unwrap());
         let greeting = Greeting {
             foreground: None,
@@ -3366,7 +3361,7 @@ mod tests {
 
         let area = Rect::new(0, 0, 48, 12);
         let mut buffer = Buffer::empty(area);
-        let (events, _rx) = std::sync::mpsc::channel();
+        let (events, _rx) = crate::host::events();
         let config = embedded::Config {
             mode: embedded::Mode::Unsupported,
             cell: crate::answers::CellPixels {
@@ -3913,7 +3908,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let dir = tempfile::tempdir().unwrap();
         let served = dir.path().join("served");
         luned::folder::make(&served).unwrap();
-        let (events, _heard) = std::sync::mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(6).unwrap());
         let greeting = Greeting {
             foreground: None,
@@ -4014,7 +4009,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let dir = tempfile::tempdir().unwrap();
         let served = dir.path().join("served");
         luned::folder::make(&served).unwrap();
-        let (events, _heard) = std::sync::mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(6).unwrap());
         let greeting = Greeting {
             foreground: None,
@@ -4117,7 +4112,7 @@ diff --git a/src/lib.rs b/src/lib.rs
     fn opening_a_view_after_stepping_cancels_the_pending_step_edge_and_disconnect_hides_arrangement()
      {
         let unserved = tempfile::tempdir().unwrap();
-        let (events, _heard) = std::sync::mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(6).unwrap());
         let greeting = Greeting {
             foreground: None,
@@ -4186,7 +4181,7 @@ diff --git a/src/lib.rs b/src/lib.rs
     #[test]
     fn let_go_cancels_active_pointer_captures_while_keeping_shown_selection() {
         let dir = tempfile::tempdir().unwrap();
-        let (events, _heard) = std::sync::mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(6).unwrap());
         let greeting = Greeting {
             foreground: None,

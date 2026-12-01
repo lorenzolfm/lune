@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
@@ -278,7 +278,13 @@ impl Home {
             .collect()
     }
 
-    pub fn key(&mut self, key: &KeyEvent, asks: &mut u64, picked: Harness, events: &Sender<Event>) {
+    pub fn key(
+        &mut self,
+        key: &KeyEvent,
+        asks: &mut u64,
+        picked: Harness,
+        events: &SyncSender<Event>,
+    ) {
         let bare = key.modifiers.is_empty();
         match key.code {
             KeyCode::Up if bare => self.step_up(),
@@ -295,7 +301,13 @@ impl Home {
         }
     }
 
-    fn prompt(&mut self, key: &KeyEvent, asks: &mut u64, picked: Harness, events: &Sender<Event>) {
+    fn prompt(
+        &mut self,
+        key: &KeyEvent,
+        asks: &mut u64,
+        picked: Harness,
+        events: &SyncSender<Event>,
+    ) {
         let Named::As { name, dir, ask } = &mut self.named else {
             return;
         };
@@ -738,7 +750,6 @@ fn row(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
 
     use luned::work::{Issue, More, Pull};
 
@@ -791,7 +802,7 @@ mod tests {
     }
 
     fn press(home: &mut Home, code: KeyCode) {
-        let (events, _heard) = mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let mut asks = 1;
         home.key(
             &KeyEvent::from(code),
@@ -802,7 +813,7 @@ mod tests {
     }
 
     fn start_over(home: &mut Home, asks: &mut u64) {
-        let (events, _heard) = mpsc::channel();
+        let (events, _heard) = crate::host::events();
         home.key(
             &KeyEvent::from(KeyCode::Esc),
             asks,
@@ -1150,7 +1161,7 @@ mod tests {
         press(&mut home, KeyCode::Tab);
         press(&mut home, KeyCode::Char('x'));
         let mut asks = 1;
-        let (events, _heard) = mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         home.key(&interrupt, &mut asks, Harness::ClaudeCode, &events);
         assert_eq!(

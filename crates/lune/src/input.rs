@@ -6,7 +6,7 @@ use std::os::fd::AsFd as _;
 use std::str;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 
 use crossterm::event::{
@@ -31,7 +31,7 @@ const APC_LONGEST: usize = 256;
 
 const END_SIGNALS: [i32; 2] = [SIGHUP, SIGTERM];
 
-pub fn read(events: Sender<Event>, ends: Ends) {
+pub fn read(events: SyncSender<Event>, ends: Ends) {
     resizes(events.clone());
     ends.tell(events.clone());
     thread::spawn(move || {
@@ -41,7 +41,7 @@ pub fn read(events: Sender<Event>, ends: Ends) {
     });
 }
 
-fn listen(events: &Sender<Event>) -> io::Result<()> {
+fn listen(events: &SyncSender<Event>) -> io::Result<()> {
     let mut terminal = terminal()?;
     let mut parser = Parser::default();
     let mut bytes = [0; 1024];
@@ -66,7 +66,7 @@ fn listen(events: &Sender<Event>) -> io::Result<()> {
     }
 }
 
-fn resizes(events: Sender<Event>) {
+fn resizes(events: SyncSender<Event>) {
     let Ok(mut signals) = Signals::new([SIGWINCH]) else {
         return;
     };
@@ -109,7 +109,7 @@ impl Ends {
             .map_or(Ok(done), Err)
     }
 
-    fn tell(mut self, events: Sender<Event>) {
+    fn tell(mut self, events: SyncSender<Event>) {
         thread::spawn(move || {
             if let Some(signal) = self.signals.forever().next() {
                 let ended = Ended::by(signal);

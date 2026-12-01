@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 
 use tokio::sync::mpsc::{self as channel, UnboundedReceiver, UnboundedSender};
@@ -9,7 +9,7 @@ use luned::issues::{Filed, Unfiled};
 use luned::links::Link;
 
 use crate::alerts::{Alert, Key, Sound};
-use crate::host::Event;
+use crate::host::{self, Event};
 use crate::peers::{self, Heard, NO_READER, Peers, Reaching};
 
 pub fn elsewhere() -> bool {
@@ -86,7 +86,7 @@ impl Told {
 pub struct Desktop {
     serving: Option<(UnboundedSender<Order>, JoinHandle<()>)>,
     role: Role,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
 }
 
 enum Role {
@@ -109,7 +109,7 @@ pub enum Reader<'a> {
 }
 
 impl Desktop {
-    pub fn start(events: &Sender<Event>, luned: Result<PathBuf, String>) -> Desktop {
+    pub fn start(events: &SyncSender<Event>, luned: Result<PathBuf, String>) -> Desktop {
         let events = events.clone();
         if elsewhere() {
             return Desktop {
@@ -129,7 +129,7 @@ impl Desktop {
         }
     }
 
-    pub fn unserved(events: &Sender<Event>) -> Desktop {
+    pub fn unserved(events: &SyncSender<Event>) -> Desktop {
         Desktop {
             serving: None,
             role: Role::Undecided,
@@ -164,9 +164,8 @@ impl Desktop {
                 let socket = match socket {
                     Ok(socket) => Some(socket),
                     Err(why) => {
-                        let _ = self.events.send(Event::Notice(format!(
-                            "a click on a notification goes nowhere: {why}"
-                        )));
+                        let why = format!("a click on a notification goes nowhere: {why}");
+                        host::send_or_drop(&self.events, Event::Notice(why));
                         None
                     }
                 };
@@ -294,7 +293,7 @@ impl Drop for Desktop {
     }
 }
 
-fn say(events: &Sender<Event>, said: &mut bool, why: &str) {
+fn say(events: &SyncSender<Event>, said: &mut bool, why: &str) {
     if !*said {
         *said = true;
         let _ = events.send(Event::Notice(format!("no notifications: {why}")));
@@ -302,12 +301,12 @@ fn say(events: &Sender<Event>, said: &mut bool, why: &str) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn serve(orders: UnboundedReceiver<Order>, events: &Sender<Event>) {
+fn serve(orders: UnboundedReceiver<Order>, events: &SyncSender<Event>) {
     luned::tasks::shared().block_on(freedesktop::serve(orders, events));
 }
 
 #[cfg(target_os = "macos")]
-fn serve(orders: UnboundedReceiver<Order>, events: &Sender<Event>) {
+fn serve(orders: UnboundedReceiver<Order>, events: &SyncSender<Event>) {
     notifier::serve(orders, events);
 }
 
@@ -318,7 +317,7 @@ mod freedesktop {
     use std::num::NonZeroU32;
     use std::path::Path;
     use std::process::Stdio;
-    use std::sync::mpsc::Sender;
+    use std::sync::mpsc::SyncSender;
     use std::time::Duration;
 
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -356,7 +355,7 @@ mod freedesktop {
         Ended,
     }
 
-    pub async fn serve(orders: UnboundedReceiver<Order>, events: &Sender<Event>) {
+    pub async fn serve(orders: UnboundedReceiver<Order>, events: &SyncSender<Event>) {
         let mut said = false;
         let (proxy, signals) = match connect().await {
             Ok(connected) => connected,
@@ -607,7 +606,7 @@ mod notifier {
     #[cfg(target_os = "macos")]
     use std::process::{Command, Stdio};
     #[cfg(target_os = "macos")]
-    use std::sync::mpsc::Sender;
+    use std::sync::mpsc::SyncSender;
 
     use super::{Came, Told};
     #[cfg(target_os = "macos")]
@@ -709,7 +708,7 @@ mod notifier {
     #[cfg(target_os = "macos")]
     pub(super) fn serve(
         mut orders: tokio::sync::mpsc::UnboundedReceiver<super::Order>,
-        events: &Sender<Event>,
+        events: &SyncSender<Event>,
     ) {
         use super::{Order, say};
 
@@ -854,14 +853,13 @@ mod notifier {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
 
     use super::*;
 
     #[test]
     fn the_keys_of_what_is_read_aloud_go_to_the_reader_and_only_ssh_blames_the_speakers() {
         let folder = tempfile::tempdir().expect("a folder");
-        let (events, _heard) = mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let desktop = |role| Desktop {
             serving: None,
             role,
@@ -904,7 +902,7 @@ mod tests {
     fn what_came_of_the_lock_says_which_lune_the_keys_are_for() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join("alerts.sock");
-        let (events, _heard) = mpsc::channel();
+        let (events, _heard) = crate::host::events();
 
         let mut desktop = Desktop {
             serving: None,
@@ -960,7 +958,7 @@ mod tests {
     #[test]
     fn a_lune_that_may_not_hear_in_the_folder_still_reads_aloud_and_says_why() {
         let folder = tempfile::tempdir().expect("a folder");
-        let (events, heard) = mpsc::channel();
+        let (events, heard) = crate::host::events();
         let mut desktop = Desktop {
             serving: None,
             role: Role::Undecided,

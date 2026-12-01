@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -447,7 +447,7 @@ impl Written {
     }
 }
 
-pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Sender<Event>) -> Briefing {
+pub fn ask(number: u64, brief: Brief, harness: Harness, events: &SyncSender<Event>) -> Briefing {
     let title = brief.title().to_owned();
     let due = Due::new(events, move |written: Result<Written, String>| {
         let unanswered = |why| Written {

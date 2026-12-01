@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 
 use lune_domain::projects::{ProjectId, WorktreeId};
 use luned::Destination;
@@ -248,13 +248,12 @@ impl Folds {
     }
 }
 
-pub fn watch(dirs: &[&Path], events: Sender<Event>) -> notify::Result<RecommendedWatcher> {
+pub fn watch(dirs: &[&Path], events: SyncSender<Event>) -> notify::Result<RecommendedWatcher> {
     state::watch(dirs, events, || Event::Folds)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
 
     use lune_waits::{QUIET, Span, eventually, never, seen_within};
 
@@ -394,7 +393,7 @@ mod tests {
     fn a_fold_made_elsewhere_is_heard() {
         let scratch = tempfile::tempdir().unwrap();
         let mut here = within(scratch.path());
-        let (events, heard) = mpsc::channel();
+        let (events, heard) = crate::host::events();
         let _watcher = watch(&here.dirs(), events).unwrap();
         let quiet = || seen_within(const { Span::of(QUIET) }, || heard.try_recv().ok()).is_none();
         let settles = || eventually("the watch goes quiet", || quiet().then_some(()));
@@ -417,5 +416,27 @@ mod tests {
         assert!(matches!(far, Event::Folds));
         let two = WorktreeId::of(2).unwrap();
         assert!(here.reload() && here.contains(Fold::Worktree(&vps, two)));
+    }
+
+    #[test]
+    fn a_fold_made_while_lune_s_queue_is_full_is_heard_once_it_has_room() {
+        let scratch = tempfile::tempdir().unwrap();
+        let here = within(scratch.path());
+        let (events, heard) = crate::host::events();
+        let _watcher = watch(&here.dirs(), events.clone()).unwrap();
+        let quiet = || seen_within(const { Span::of(QUIET) }, || heard.try_recv().ok()).is_none();
+        eventually("the watch goes quiet", || quiet().then_some(()));
+        for _ in 0..crate::host::EVENTS_MAX {
+            events.try_send(Event::News).unwrap();
+        }
+
+        within(scratch.path()).set(project(1), true);
+        for _ in 0..crate::host::EVENTS_MAX {
+            assert!(matches!(heard.try_recv(), Ok(Event::News)));
+        }
+        assert!(matches!(
+            lune_waits::heard("a fold made while the queue was full", &heard),
+            Event::Folds
+        ));
     }
 }

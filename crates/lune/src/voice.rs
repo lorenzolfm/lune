@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SendError, Sender, SyncSender};
 use std::thread;
 use std::time::Duration;
 
@@ -67,7 +67,7 @@ pub fn fetched() -> bool {
     models::fetched(&PINS)
 }
 
-pub fn fetch(events: &Sender<Event>) -> Asking {
+pub fn fetch(events: &SyncSender<Event>) -> Asking {
     models::fetch(&PINS, events, Event::VoiceFetched, Speaker::there)
 }
 
@@ -95,10 +95,12 @@ impl Voice {
         Voice { jobs, held }
     }
 
-    pub fn read(&self, number: u64, text: String, events: &Sender<Event>) -> Reading {
+    pub fn read(&self, number: u64, text: String, events: &SyncSender<Event>) -> Reading {
         let (reading, quiet) = Reading::new(Arc::clone(&self.held));
         let ended = Due::new(events, move |ended| Event::Voiced { number, ended });
-        let _ = self.jobs.send(Job { text, quiet, ended });
+        if let Err(SendError(job)) = self.jobs.send(Job { text, quiet, ended }) {
+            job.ended.unpaid_here();
+        }
         reading
     }
 }

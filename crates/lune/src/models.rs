@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -85,7 +85,7 @@ pub const fn bytes(pins: &[Pin]) -> u64 {
 
 pub fn fetch(
     pins: &'static [Pin],
-    events: &Sender<Event>,
+    events: &SyncSender<Event>,
     event: fn(Fetched) -> Event,
     useful: fn() -> Result<(), String>,
 ) -> Asking {
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn a_model_of_no_use_is_not_fetched() {
-        let (events, heard) = std::sync::mpsc::channel();
+        let (events, heard) = crate::host::events();
         let no_use = || Err("this machine has no speakers".to_owned());
         let _asking = fetch(&[PIN], &events, Event::VoiceFetched, no_use);
         let Event::VoiceFetched(fetched) = lune_waits::heard("how the fetch went", &heard) else {

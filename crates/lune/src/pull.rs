@@ -1,5 +1,5 @@
 use std::num::NonZeroU32;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 
 use luned::Directory;
@@ -40,7 +40,7 @@ pub struct Asking {
     pub others: Others,
 }
 
-pub fn prepare(menu: MenuId, asking: Asking, events: &Sender<Event>) {
+pub fn prepare(menu: MenuId, asking: Asking, events: &SyncSender<Event>) {
     let due = Due::new(events, move |found| Event::Pulled { menu, found });
     let Asking {
         on,
@@ -57,7 +57,7 @@ pub fn resolve_issue(
     on: Machine,
     dir: Directory,
     number: NonZeroU32,
-    events: &Sender<Event>,
+    events: &SyncSender<Event>,
 ) {
     let due = Due::new(events, move |resolved| Event::IssueResolved {
         menu,

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
@@ -91,7 +91,7 @@ impl Issue {
         repository: Repository,
         harness: Harness,
         kept: &Kept,
-        events: &Sender<Event>,
+        events: &SyncSender<Event>,
     ) -> Self {
         let due = Due::new(
             events,
@@ -248,7 +248,7 @@ impl Issue {
 
     pub fn send(
         self,
-        events: &Sender<Event>,
+        events: &SyncSender<Event>,
         kept: &mut Kept,
     ) -> Option<(u64, OnGitHub, JoinHandle<()>)> {
         let words = self.typed.trim().to_owned();
@@ -409,7 +409,6 @@ fn plain(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
 
     use super::*;
     use crate::moonlight;
@@ -670,7 +669,7 @@ mod tests {
 
     #[test]
     fn nothing_typed_sends_nothing() {
-        let (events, heard) = mpsc::channel();
+        let (events, heard) = crate::host::events();
         let issue = open(
             1,
             &repository(Machine::Local),
@@ -691,7 +690,7 @@ mod tests {
 
     #[test]
     fn the_words_of_an_issue_not_filed_stay_with_its_repository_until_sent() {
-        let (events, _heard) = mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let here = repository(Machine::Local);
         let elsewhere = Repository {
             home: "/w/zed".to_owned(),

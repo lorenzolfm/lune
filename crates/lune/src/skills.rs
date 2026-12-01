@@ -1,4 +1,4 @@
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 
 use luned::Directory;
@@ -14,7 +14,7 @@ pub fn find(
     on: &Machine,
     dir: &Directory,
     harness: Harness,
-    events: &Sender<Event>,
+    events: &SyncSender<Event>,
     said: impl FnOnce(Result<Vec<Skill>, String>) -> Event + Send + 'static,
 ) {
     let (on, dir, events) = (on.clone(), dir.clone(), events.clone());

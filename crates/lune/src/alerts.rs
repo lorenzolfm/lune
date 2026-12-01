@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -717,7 +717,7 @@ pub struct Read {
     pub alert: Alert,
 }
 
-pub fn read(due: Due, events: &Sender<Event>) {
+pub fn read(due: Due, events: &SyncSender<Event>) {
     let events = events.clone();
     thread::spawn(move || {
         let end = due.transcript.clone().and_then(|id| {

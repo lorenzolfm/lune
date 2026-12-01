@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -418,7 +418,7 @@ pub enum Ask {
     },
 }
 
-pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Sender<Event>) {
+pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &SyncSender<Event>) {
     let events = events.clone();
     let hear: Box<dyn FnOnce() -> Heard + Send> = match ask {
         Ask::Peek { on, session, asked } => {
@@ -5770,7 +5770,7 @@ mod tests {
     }
 
     fn asked(ask: Ask, projected: &Projected) -> Heard {
-        let (events, heard) = std::sync::mpsc::channel();
+        let (events, heard) = crate::host::events();
         super::ask(1, ask, projected, &events);
         match lune_waits::heard("the picker's ask", &heard) {
             Event::Picker { number: 1, heard } => heard,
