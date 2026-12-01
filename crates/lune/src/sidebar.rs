@@ -76,7 +76,7 @@ use crate::menu::{
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
-use crate::notices::{Level, Notices};
+use crate::notices::{Level, NOTHING_TO_DISMISS, Notices};
 use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
@@ -3233,9 +3233,8 @@ impl Sidebar {
         self.edit_without_layout(|state| state.notices.clock(now));
     }
 
-    #[must_use]
-    pub fn dismiss_notice(&mut self) -> bool {
-        self.edit_without_layout(|state| state.notices.dismiss())
+    pub fn dismiss_notice(&mut self) {
+        self.edit_without_layout(SidebarState::dismiss_notice);
     }
 
     #[must_use]
@@ -3867,12 +3866,12 @@ impl SidebarState {
         dropped
     }
 
-    fn drop_menu_saying(&mut self, menu: MenuId, level: Level, notice: String) {
+    fn drop_menu_saying(&mut self, menu: MenuId, why: String) {
         if self.open().is_some_and(|open| open.number() == menu) {
             let taken = self.take_open();
             assert!(taken.is_some(), "the menu is open");
         }
-        self.notify(level, notice);
+        self.notify(Level::Error, why);
     }
 
     fn open(&self) -> Option<&Menu> {
@@ -4630,8 +4629,14 @@ impl SidebarState {
     }
 
     fn notify(&mut self, level: Level, notice: String) {
-        log::say(&notice);
-        self.notices.push(level, notice);
+        let notice = self.notices.push(level, notice);
+        log::say_at(notice.text(), notice.at().system);
+    }
+
+    fn dismiss_notice(&mut self) {
+        if !self.notices.dismiss() {
+            self.notify(Level::Info, NOTHING_TO_DISMISS.to_owned());
+        }
     }
 
     fn unsay(&mut self, notice: &str) -> bool {
@@ -5631,9 +5636,7 @@ impl SidebarState {
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(now.system),
                 Some(Top::Command(Command::NeedsYou)) => self.light_needs_you(),
                 Some(Top::Command(Command::Reorder)) => self.select(),
-                Some(Top::Command(Command::Dismiss)) => {
-                    let _ = self.notices.dismiss();
-                }
+                Some(Top::Command(Command::Dismiss)) => self.dismiss_notice(),
                 Some(Top::Command(Command::Quit)) if chord => {}
                 Some(Top::Command(Command::Quit)) => return Asked::Quit,
                 Some(Top::Shift(_)) | None => {}
@@ -6651,7 +6654,7 @@ impl SidebarState {
                 let known = known.find(|it| it.project.id() == project);
                 let refused = known.and_then(Known::refuses_new_worktree);
                 if let Some(refused) = refused {
-                    self.drop_menu_saying(number, Level::Error, format!("menu: {refused}"));
+                    self.drop_menu_saying(number, format!("menu: {refused}"));
                 }
                 Asked::Nothing
             }
@@ -13656,6 +13659,13 @@ mod tests {
         sidebar.notify(Level::Error, "width: denied".to_owned());
         assert_eq!(sidebar.key(&char('x'), now), Asked::Nothing);
         assert_eq!(sidebar.notices().toasts().len(), 0);
+        assert_eq!(sidebar.key(&char('x'), now), Asked::Nothing);
+        let said = sidebar.notices().toasts().next();
+        assert_eq!(
+            said.map(|toast| (toast.level(), toast.text())),
+            Some((Level::Info, NOTHING_TO_DISMISS)),
+            "x with no toast says so"
+        );
     }
 
     #[test]

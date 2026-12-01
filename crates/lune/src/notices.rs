@@ -13,7 +13,17 @@ pub const LOG_MAX: usize = 256;
 
 pub const INFO_SHOWS: Duration = Duration::from_secs(3);
 
+pub const TEXT_MAX: usize = log::SAID_MAX;
+
+pub const NOTHING_TO_DISMISS: &str = "log: nothing to dismiss";
+
+pub const NOTHING_TO_YANK: &str = "log: nothing to yank";
+
+const CUT: char = '…';
+
 const _: () = assert!(TOASTS_MAX <= LOG_MAX, "every toast is still in the log");
+
+const _: () = assert!(TEXT_MAX > CUT.len_utf8(), "a cut notice keeps some words");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -92,7 +102,8 @@ impl Notice {
         if !self.level.fades() {
             return None;
         }
-        self.at.steady.checked_add(INFO_SHOWS)
+        let fades = self.at.steady.checked_add(INFO_SHOWS);
+        Some(fades.expect("an info toast fades within the clock's range"))
     }
 }
 
@@ -119,8 +130,16 @@ impl Notices {
         self.now = now;
     }
 
-    pub fn push(&mut self, level: Level, text: String) {
+    pub fn push(&mut self, level: Level, text: String) -> &Notice {
         assert!(!text.is_empty(), "a notice says something");
+        let text = bounded(text);
+        assert!(text.len() <= TEXT_MAX, "a notice stays within its bound");
+        assert!(
+            self.log
+                .back()
+                .is_none_or(|newest| newest.at.steady <= self.now.steady),
+            "notices are logged in the order of their moments"
+        );
         self.said += 1;
         let notice = Notice {
             said: Mark(self.said),
@@ -166,6 +185,7 @@ impl Notices {
                 .all(|toast| self.log.iter().any(|logged| logged.said == toast.said)),
             "every toast is in the log"
         );
+        self.toasts.back().expect("a toast was just pushed")
     }
 
     #[must_use]
@@ -191,7 +211,14 @@ impl Notices {
 
     #[must_use]
     pub fn dismiss(&mut self) -> bool {
-        self.toasts.pop_back().is_some()
+        let before = self.toasts.len();
+        let dismissed = self.toasts.pop_back().is_some();
+        assert_eq!(
+            before - self.toasts.len(),
+            usize::from(dismissed),
+            "a dismiss takes the newest toast alone"
+        );
+        dismissed
     }
 
     #[must_use]
@@ -233,6 +260,21 @@ impl Notices {
     }
 }
 
+fn bounded(mut text: String) -> String {
+    if text.len() <= TEXT_MAX {
+        return text;
+    }
+    let room = TEXT_MAX - CUT.len_utf8();
+    let end = (0..=room)
+        .rev()
+        .find(|&end| text.is_char_boundary(end))
+        .expect("the string's start is a char boundary");
+    assert!(room - end < 4, "a char is at most four bytes");
+    text.truncate(end);
+    text.push(CUT);
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
@@ -260,6 +302,20 @@ mod tests {
 
     fn texts<'n>(notices: impl Iterator<Item = &'n Notice>) -> Vec<&'n str> {
         notices.map(Notice::text).collect()
+    }
+
+    #[test]
+    fn a_notice_past_its_bound_is_cut_on_a_char_boundary() {
+        let mut notices = Notices::new(moment(0));
+        let long = format!("{}é{}", "a".repeat(TEXT_MAX - 4), "b".repeat(TEXT_MAX));
+        let kept = notices.push(Level::Error, long).text().to_owned();
+        assert!(kept.len() <= TEXT_MAX, "{}", kept.len());
+        assert!(
+            kept.ends_with("a…"),
+            "the cut falls before the é it would split"
+        );
+        let exact = "c".repeat(TEXT_MAX);
+        assert_eq!(notices.push(Level::Error, exact.clone()).text(), exact);
     }
 
     #[test]

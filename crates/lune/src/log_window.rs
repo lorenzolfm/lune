@@ -21,6 +21,8 @@ const HEIGHT_MIN: u16 = 5;
 
 const MARGIN: u16 = 1;
 
+const BORDERS: u16 = 2;
+
 const CHROME: u16 = 3;
 
 const AGE_WIDTH: usize = 3;
@@ -33,7 +35,7 @@ const _: () = assert!(HEIGHT_MIN > CHROME, "the window has room for a notice");
 pub struct LogWindow {
     cursor: Option<Mark>,
     errors_only: bool,
-    top: usize,
+    top: Option<Mark>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +65,8 @@ impl LogWindow {
             }
             KeyCode::Down | KeyCode::Char('j') => self.step(notices, 1),
             KeyCode::Up | KeyCode::Char('k') => self.step(notices, -1),
-            KeyCode::Home | KeyCode::Char('g') => self.end(notices, false),
-            KeyCode::End | KeyCode::Char('G') => self.end(notices, true),
+            KeyCode::Home | KeyCode::Char('g') => self.first(notices),
+            KeyCode::End | KeyCode::Char('G') => self.last(notices),
             KeyCode::Char('e') => self.errors_only = !self.errors_only,
             _ => {}
         }
@@ -97,53 +99,21 @@ impl LogWindow {
             width,
             height,
         );
-        let inner = usize::from(width - 2);
+        let inner = usize::from(width - BORDERS);
         let room = usize::from(height - CHROME);
         let shown = self.shown(notices);
-        let entries: Vec<Vec<Line<'static>>> = shown
-            .iter()
-            .map(|notice| entry(notice, inner, wall))
-            .collect();
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        match self.at(&shown) {
+        let mut lines = match self.at(&shown) {
             None => {
                 let nothing = if self.errors_only {
                     "no errors in this lune"
                 } else {
                     "no notices in this lune yet"
                 };
-                lines.extend(menu::wrap(nothing, inner, Style::new().fg(moonlight::MUTE)));
+                menu::wrap(nothing, inner, Style::new().fg(moonlight::MUTE))
             }
-            Some(at) => {
-                self.top = self.top.min(at);
-                while self.top < at && taken(&entries[self.top..=at]) > room {
-                    self.top += 1;
-                }
-                for (index, entry) in entries.iter().enumerate().skip(self.top) {
-                    let fits = lines.len() + entry.len() <= room;
-                    if !fits && index != at {
-                        break;
-                    }
-                    cadence.age(shown[index].at().system, wall);
-                    let lit = index == at;
-                    for line in entry.iter().take(room - lines.len()) {
-                        let line = line.clone();
-                        lines.push(if lit {
-                            line.patch_style(Style::new().bg(sidebar::LIT))
-                        } else {
-                            line
-                        });
-                    }
-                    if !fits {
-                        break;
-                    }
-                }
-            }
-        }
-        assert!(
-            lines.len() <= room.max(1),
-            "the window's lines fit its room"
-        );
+            Some(at) => self.page(&shown, at, inner, room, wall, &mut cadence),
+        };
+        assert!(lines.len() <= room, "the window's lines fit its room");
         lines.resize(room, Line::default());
         let filter = if self.errors_only {
             "All"
@@ -172,6 +142,62 @@ impl LogWindow {
         cadence
     }
 
+    fn page(
+        &mut self,
+        shown: &[&Notice],
+        at: usize,
+        inner: usize,
+        room: usize,
+        wall: SystemTime,
+        cadence: &mut Cadence,
+    ) -> Vec<Line<'static>> {
+        assert!(at < shown.len(), "the cursor is on a shown notice");
+        assert!(room > 0, "the window has room for a notice");
+        let top = self
+            .top
+            .and_then(|mark| shown.iter().position(|notice| notice.mark() == mark))
+            .unwrap_or(0)
+            .min(at);
+        let mut above = vec![entry(shown[at], inner, wall)];
+        let mut taken = above[0].len();
+        let mut first = at;
+        while first > top {
+            let before = entry(shown[first - 1], inner, wall);
+            if taken + before.len() > room {
+                break;
+            }
+            taken += before.len();
+            above.push(before);
+            first -= 1;
+        }
+        assert!(
+            above.len() <= room,
+            "each entry above the cursor takes a line"
+        );
+        self.top = Some(shown[first].mark());
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(room);
+        for (index, entry) in (first..=at).zip(above.into_iter().rev()) {
+            cadence.age(shown[index].at().system, wall);
+            for line in entry.into_iter().take(room - lines.len()) {
+                lines.push(if index == at {
+                    line.patch_style(Style::new().bg(sidebar::LIT))
+                } else {
+                    line
+                });
+            }
+        }
+        for notice in shown.iter().skip(at + 1) {
+            let below = entry(notice, inner, wall);
+            if lines.len() + below.len() > room {
+                break;
+            }
+            cadence.age(notice.at().system, wall);
+            lines.extend(below);
+        }
+        assert!(lines.len() <= room, "the page fits the window's room");
+        lines
+    }
+
     fn shown<'n>(&self, notices: &'n Notices) -> Vec<&'n Notice> {
         notices
             .log()
@@ -195,18 +221,31 @@ impl LogWindow {
             return;
         };
         let to = at.saturating_add_signed(by).min(shown.len() - 1);
+        assert!(
+            to.abs_diff(at) <= by.unsigned_abs(),
+            "the cursor moves no further than asked"
+        );
         self.cursor = Some(shown[to].mark());
+        assert_eq!(
+            self.at(&shown),
+            Some(to),
+            "the cursor lands where it stepped"
+        );
     }
 
-    fn end(&mut self, notices: &Notices, last: bool) {
+    fn first(&mut self, notices: &Notices) {
         let shown = self.shown(notices);
-        let end = if last { shown.last() } else { shown.first() };
-        self.cursor = end.map(|notice| notice.mark());
+        self.cursor = shown.first().map(|notice| notice.mark());
+        let first = (!shown.is_empty()).then_some(0);
+        assert_eq!(self.at(&shown), first, "the cursor is on the newest");
     }
-}
 
-fn taken(entries: &[Vec<Line<'static>>]) -> usize {
-    entries.iter().map(Vec::len).sum()
+    fn last(&mut self, notices: &Notices) {
+        let shown = self.shown(notices);
+        self.cursor = shown.last().map(|notice| notice.mark());
+        let last = shown.len().checked_sub(1);
+        assert_eq!(self.at(&shown), last, "the cursor is on the oldest");
+    }
 }
 
 fn entry(notice: &Notice, inner: usize, wall: SystemTime) -> Vec<Line<'static>> {
@@ -390,5 +429,32 @@ mod tests {
         let lines = drawn(&mut window, &notices, Rect::new(0, 0, 60, 10)).join("\n");
         assert!(lines.contains("failure 0"), "{lines}");
         assert!(!lines.contains("failure 19"), "{lines}");
+    }
+
+    #[test]
+    fn a_notice_said_while_the_log_is_open_leaves_its_page_in_place() {
+        let mut notices = Notices::new(moment(0));
+        for n in 0..20 {
+            notices.push(Level::Error, format!("failure {n}"));
+        }
+        let mut window = LogWindow::default();
+        let area = Rect::new(0, 0, 60, 10);
+        let _ = press(&mut window, &notices, KeyCode::Char('G'));
+        let _ = drawn(&mut window, &notices, area);
+        let _ = press(&mut window, &notices, KeyCode::Char('k'));
+        let _ = press(&mut window, &notices, KeyCode::Char('k'));
+        let before = drawn(&mut window, &notices, area).join("\n");
+        assert!(before.contains("failure 0"), "{before}");
+        assert!(!before.contains("failure 5"), "{before}");
+        notices.push(Level::Error, "failure 20".to_owned());
+        let after = drawn(&mut window, &notices, area).join("\n");
+        assert!(after.contains("failure 0"), "{after}");
+        assert!(!after.contains("failure 5"), "{after}");
+        assert_eq!(
+            window
+                .yank(&notices)
+                .map(|line| line.ends_with(" failure 2")),
+            Some(true)
+        );
     }
 }

@@ -16,6 +16,8 @@ const BORDERS: u16 = 2;
 
 const PADDING: usize = 2;
 
+const TITLE_CHROME: usize = 3;
+
 pub fn draw<'n>(
     buffer: &mut Buffer,
     over: Rect,
@@ -60,17 +62,18 @@ pub fn draw<'n>(
     buffer.set_string(over.right() - said_width, y, said, dim);
 }
 
-fn inner(toast: &Notice, most: usize) -> usize {
-    let titled = toast.level().name().width() + 4;
-    let said = toast.text().width() + PADDING;
-    said.max(titled).min(most)
+fn inner(toast: &Notice, width_max: usize) -> usize {
+    assert!(width_max > 0, "a toast has room inside its borders");
+    let title_width = toast.level().name().width() + TITLE_CHROME + 1;
+    let text_width = toast.text().width() + PADDING;
+    text_width.max(title_width).min(width_max)
 }
 
 fn titled(level: Level, width: usize) -> Line<'static> {
     let dim = Style::new().fg(moonlight::LIFTED);
     let name = level.name();
-    let stretch = width.saturating_sub(name.width() + 3);
-    Line::from(vec![
+    let stretch = width.saturating_sub(name.width() + TITLE_CHROME);
+    let title = Line::from(vec![
         Span::styled("─ ", dim),
         Span::styled(
             name,
@@ -78,7 +81,11 @@ fn titled(level: Level, width: usize) -> Line<'static> {
         ),
         Span::raw(" "),
         Span::styled("─".repeat(stretch), dim),
-    ])
+    ]);
+    if width >= name.width() + TITLE_CHROME {
+        assert_eq!(title.width(), width, "the title fills the toast's rule");
+    }
+    title
 }
 
 #[cfg(test)]

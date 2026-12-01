@@ -78,7 +78,7 @@ use crate::menu::{self, Choice, MenuId, Origin, Rename};
 use crate::models::Fetched;
 use crate::named;
 use crate::news::{self, News};
-use crate::notices::Level;
+use crate::notices::{Level, NOTHING_TO_YANK};
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
@@ -3067,18 +3067,14 @@ impl App {
                 };
                 self.yank(text);
             }
-            LogCommand::Dismiss => {
-                let _ = self.sidebar.dismiss_notice();
-            }
+            LogCommand::Dismiss => self.sidebar.dismiss_notice(),
         }
     }
 
     fn yank(&mut self, text: Option<String>) {
         match text.and_then(Excerpt::of) {
             Some(excerpt) => self.copy_excerpt(excerpt),
-            None => self
-                .sidebar
-                .notify(Level::Info, "log: nothing to yank".to_owned()),
+            None => self.sidebar.notify(Level::Info, NOTHING_TO_YANK.to_owned()),
         }
     }
 
