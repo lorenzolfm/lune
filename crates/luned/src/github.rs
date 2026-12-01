@@ -1843,6 +1843,23 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_says_whether_a_commit_status_is_pending() {
+        let head = r#""baseRefName":"main","headRefName":"fold","headRefOid":"abc""#;
+        let url = "https://github.com/owner/repo/pull/126";
+        let rolled = |rollup: &str| {
+            let said = format!(
+                r#"{{"isDraft":false,"state":"OPEN",{head},"url":"{url}","statusCheckRollup":{rollup}}}"#
+            );
+            parse(said.as_bytes()).map(|pulled| pulled.statuses_pending)
+        };
+        let status = r#"{"__typename":"StatusContext","context":"ci","state":"PENDING"}"#;
+        let run = r#"{"__typename":"CheckRun","name":"test","status":"IN_PROGRESS"}"#;
+        assert_eq!(rolled(&format!("[{status}]")), Ok(true));
+        assert_eq!(rolled(&format!("[{run}]")), Ok(false));
+        assert_eq!(rolled("null"), Ok(false));
+    }
+
+    #[test]
     fn a_pull_request_reads_as_gh_writes_it() {
         let read = |said: &str| parse(said.as_bytes()).map(|pulled| pulled.pull_request);
         let state = |said: &str| read(said).map(|pull_request| pull_request.state);

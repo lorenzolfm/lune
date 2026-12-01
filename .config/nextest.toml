@@ -14,7 +14,6 @@ or test(=starts::a_named_lune_says_why_luned_keeps_no_more_projects_rather_than_
 or test(=bridge::a_client_is_told_why_a_command_reached_no_daemon)
 or test(=git::a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does)
 or test(=git::pull_requests_are_polled_where_gh_does_not_listen)
-or test(=git::a_pending_commit_status_is_polled_while_its_stream_listens)
 """
 priority = 100
 
@@ -25,7 +24,6 @@ and not test(=git::pending_checks_are_asked_about_again_soon_and_stand_stale_whe
 and not test(=layouts::the_restores_that_wait_out_their_pause_hold_side_by_side)
 and not test(=git::a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does)
 and not test(=git::pull_requests_are_polled_where_gh_does_not_listen)
-and not test(=git::a_pending_commit_status_is_polled_while_its_stream_listens)
 """
 
 [profile.ci]

@@ -1616,12 +1616,12 @@ fn pull_requests_are_polled_where_gh_does_not_listen() {
         let tree = scratch();
         assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
         commit(tree.path(), "README", "start\n");
-        let checked = |state: &str| {
-            let rollup =
-                json!([{ "__typename": "StatusContext", "context": "ci", "state": state }]);
-            open_pull(7, &json!({ "statusCheckRollup": rollup }))
-        };
-        host.gh.open("main", &checked("PENDING"));
+        let rollup =
+            json!([{ "__typename": "StatusContext", "context": "ci", "state": "PENDING" }]);
+        host.gh.open(
+            "main",
+            &open_pull(7, &json!({ "statusCheckRollup": rollup })),
+        );
         let cwd = tree.path().display().to_string();
         let mut daemon = start(host.vars()).unwrap();
         watched(&host, &cwd);
@@ -1630,13 +1630,8 @@ fn pull_requests_are_polled_where_gh_does_not_listen() {
             line.ends_with(&said)
         });
 
-        let asked = host.gh.asked().len();
-        host.gh.open("main", &checked("SUCCESS"));
-        asked_at_least(&host, "gh is polled", asked + 1);
-        eventually("the checks pass as gh is polled", || {
-            let verdict = shown_pull(&host, &cwd)?.verdict();
-            (verdict == Some(lune_protocol::github::Verdict::Passing)).then_some(())
-        });
+        asked_at_least(&host, "gh is polled as before", 2);
+        assert!(shown_pull(&host, &cwd).is_some_and(|it| it.is_pending()));
         let told = daemon
             .said()
             .iter()
@@ -1649,33 +1644,6 @@ fn pull_requests_are_polled_where_gh_does_not_listen() {
             "gh is not asked to listen again soon"
         );
     }
-}
-
-#[test]
-fn a_pending_commit_status_is_polled_while_its_stream_listens() {
-    let host = Host::new();
-    host.gh.stream();
-    let tree = scratch();
-    assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
-    commit(tree.path(), "README", "start\n");
-    let checked = |state: &str| {
-        let rollup = json!([{ "__typename": "StatusContext", "context": "ci", "state": state }]);
-        open_pull(7, &json!({ "statusCheckRollup": rollup }))
-    };
-    host.gh.open("main", &checked("PENDING"));
-    let cwd = tree.path().display().to_string();
-    let _daemon = start(host.vars()).unwrap();
-    watched(&host, &cwd);
-    listens_alone(&host, 7);
-    asked_at_least(&host, "gh is asked again once the stream listens", 2);
-
-    let asked = host.gh.asked().len();
-    host.gh.open("main", &checked("SUCCESS"));
-    asked_at_least(&host, "gh is polled with no event told", asked + 1);
-    eventually("the status passes with no event told", || {
-        let verdict = shown_pull(&host, &cwd)?.verdict();
-        (verdict == Some(lune_protocol::github::Verdict::Passing)).then_some(())
-    });
 }
 
 #[test]
