@@ -981,7 +981,7 @@ impl Asked {
         if said.statuses_pending {
             return false;
         }
-        let settled = |found: &PullRequest| !found.is_pending();
+        let settled = |found: &PullRequest| found.verdict().is_some() && !found.is_pending();
         said.found.as_ref().is_some_and(settled)
     }
 
@@ -1696,6 +1696,14 @@ mod tests {
             rests.settled(),
             "no event tells of a commit status"
         );
+        let unchecked = answered(None, stayed(checks(0, 0, 0), known, false), rests);
+        assert_eq!(
+            after(&unchecked, true, None),
+            rests.settled(),
+            "no event tells when a pushed head's checks start"
+        );
+        let unrolled = answered(None, stayed(None, known, false), rests);
+        assert_eq!(after(&unrolled, true, None), rests.settled());
         let unknown = Some(Mergeability::Unknown);
         let unknown = answered(None, stayed(checks(0, 0, 1), unknown, false), rests);
         assert_eq!(

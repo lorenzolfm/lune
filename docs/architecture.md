@@ -120,10 +120,11 @@ pull request merges or closes, when no worktree is on its branch, and when
 luned ends. An event, or the stream attaching again, has gh ask about the pull
 request within a second. While its stream listens, a settled pull request is
 asked about every 10 minutes instead of 2, and so is one with a failed check,
-even while its other checks run. One whose checks run with none failed yet, or
-whose mergeability GitHub has yet to work out, is polled as before: a check
-suite sends its event only once all its checks end, and a commit status and
-mergeability send none. A gh with no `event` command, or an account GitHub
+even while its other checks run. One whose checks run with none failed yet, one
+with no checks yet, or one whose mergeability GitHub has yet to work out, is
+polled as before: a check suite sends its event only once all its checks end,
+none as it starts after a push, and a commit status and mergeability send none.
+So is every pull request whose gh is reconnecting, until it listens again. A gh with no `event` command, or an account GitHub
 refuses, leaves every pull request polled as before.
 
 ### How a request flows

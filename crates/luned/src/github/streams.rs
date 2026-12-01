@@ -44,7 +44,17 @@ const SAID_LINE_CHARS_MAX: usize = 512;
 
 const LISTENING: &str = "Listening for events";
 
-const NOT_REPLAYED: &str = "Changes made before this point";
+const NOT_REPLAYED: [&str; 2] = [
+    "Changes made before this point",
+    "Changes made since the previous subscription ended",
+];
+
+const DETACHED: [&str; 4] = [
+    "Event stream ",
+    "Could not attach the event stream",
+    "Could not create the subscription",
+    "Subscription ",
+];
 
 const LAPSED: &str = "Timed out waiting for events";
 
@@ -62,6 +72,7 @@ pub(super) type Id = u64;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Heard {
     Listening,
+    Detached,
     Event,
     Ended(Failure),
 }
@@ -118,16 +129,17 @@ impl Listeners {
 }
 
 #[derive(Default)]
-struct InFlight {
+struct Told {
+    attached: AtomicBool,
     event: AtomicBool,
     listening: AtomicBool,
+    detached: AtomicBool,
 }
 
 struct Live {
     id: Id,
     page: PullPage,
-    listening: bool,
-    in_flight: Arc<InFlight>,
+    told: Arc<Told>,
     alone: Alone,
 }
 
@@ -180,7 +192,8 @@ impl Streams {
 
     pub(super) fn listening(&self, page: &PullPage) -> bool {
         let listening = |live: &mut HashMap<String, Live>| {
-            live.get(page.url()).is_some_and(|live| live.listening)
+            let attached = |live: &Live| live.told.attached.load(Ordering::Acquire);
+            live.get(page.url()).is_some_and(attached)
         };
         self.children.live(listening) == Some(true)
     }
@@ -231,16 +244,21 @@ impl Streams {
         match heard {
             Heard::Listening => {
                 let page = self.children.of(id, |live| {
-                    live.listening = true;
-                    live.in_flight.listening.store(false, Ordering::Release);
+                    live.told.listening.swap(false, Ordering::AcqRel);
                     live.page.clone()
                 })?;
                 self.retries.remove(page.url());
                 self.off = None;
                 Some(page)
             }
+            Heard::Detached => {
+                self.children.of(id, |live| {
+                    live.told.detached.swap(false, Ordering::AcqRel);
+                });
+                None
+            }
             Heard::Event => self.children.of(id, |live| {
-                live.in_flight.event.store(false, Ordering::Release);
+                live.told.event.store(false, Ordering::Release);
                 live.page.clone()
             }),
             Heard::Ended(failure) => {
@@ -326,7 +344,7 @@ impl Streams {
         crate::program::ends_with_its_starter(&mut gh);
         let id = self.ids;
         self.ids = self.ids.checked_add(1).expect("stream ids fit a u64");
-        let in_flight = Arc::new(InFlight::default());
+        let told = Arc::new(Told::default());
         let mut children = locked(&self.children.0);
         let Children::Running(live) = &mut *children else {
             return;
@@ -351,8 +369,8 @@ impl Streams {
         let stderr = child.stderr.take().expect("its stderr is piped");
         let (tell, wake) = (self.tell.clone(), self.wake.clone());
         let teller = (id, tell, wake);
-        let events = read_events(stdout, Arc::clone(&in_flight), teller.clone());
-        let said = events.and_then(|()| read_said(stderr, Arc::clone(&in_flight), teller));
+        let events = read_events(stdout, Arc::clone(&told), teller.clone());
+        let said = events.and_then(|()| read_said(stderr, Arc::clone(&told), teller));
         if let Err(error) = said {
             drop(children);
             stop(alone);
@@ -362,8 +380,7 @@ impl Streams {
         let started = Live {
             id,
             page: page.clone(),
-            listening: false,
-            in_flight,
+            told,
             alone,
         };
         live.insert(url.to_owned(), started);
@@ -431,7 +448,7 @@ fn send_once(in_flight: &AtomicBool, teller: &Teller, heard: Heard) -> bool {
 
 fn read_events(
     stdout: impl Read + Send + 'static,
-    in_flight: Arc<InFlight>,
+    told: Arc<Told>,
     teller: Teller,
 ) -> io::Result<()> {
     thread::Builder::new()
@@ -441,7 +458,7 @@ fn read_events(
                 if line.is_empty() {
                     return true;
                 }
-                send_once(&in_flight.event, &teller, Heard::Event)
+                send_once(&told.event, &teller, Heard::Event)
             });
             if let Err(error) = read {
                 send_heard(&teller, Heard::Ended(Failure::Unread(error.to_string())));
@@ -450,38 +467,79 @@ fn read_events(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    Listening,
+    Detached,
+    Other,
+}
+
+#[derive(Default)]
+struct Stderr {
+    said: Vec<String>,
+    detached: Option<String>,
+}
+
+impl Stderr {
+    fn hear(&mut self, line: &str) -> Line {
+        if line.starts_with(LISTENING) {
+            self.said.clear();
+            self.detached = None;
+            return Line::Listening;
+        }
+        if DETACHED.iter().any(|it| line.starts_with(it)) {
+            self.detached = Some(bounded(line));
+            return Line::Detached;
+        }
+        if line.is_empty() || NOT_REPLAYED.iter().any(|it| line.starts_with(it)) {
+            return Line::Other;
+        }
+        if self.said.len() < SAID_LINES_MAX {
+            self.said.push(bounded(line));
+        }
+        assert!(self.said.len() <= SAID_LINES_MAX, "what gh said is bounded");
+        Line::Other
+    }
+
+    fn ended(self, read: io::Result<()>) -> Failure {
+        let ended = match read {
+            Err(error) if self.said.is_empty() => Failure::Unread(error.to_string()),
+            Ok(()) | Err(_) => failure(&self.said),
+        };
+        match (ended, self.detached) {
+            (Failure::Lapsed, Some(detached)) => Failure::Broke(detached),
+            (ended, _) => ended,
+        }
+    }
+}
+
+fn bounded(line: &str) -> String {
+    line.chars().take(SAID_LINE_CHARS_MAX).collect()
+}
+
 fn read_said(
     stderr: impl Read + Send + 'static,
-    in_flight: Arc<InFlight>,
+    told: Arc<Told>,
     teller: Teller,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("gh event".to_owned())
         .spawn(move || {
-            let mut said: Vec<String> = Vec::new();
+            let mut heard = Stderr::default();
             let read = each_line(stderr, |line| {
-                let line = String::from_utf8_lossy(line);
-                if line.starts_with(LISTENING) {
-                    said.clear();
-                    return send_once(&in_flight.listening, &teller, Heard::Listening);
+                match heard.hear(&String::from_utf8_lossy(line)) {
+                    Line::Listening => {
+                        told.attached.store(true, Ordering::Release);
+                        send_once(&told.listening, &teller, Heard::Listening)
+                    }
+                    Line::Detached => {
+                        told.attached.store(false, Ordering::Release);
+                        send_once(&told.detached, &teller, Heard::Detached)
+                    }
+                    Line::Other => true,
                 }
-                if line.is_empty() {
-                    return true;
-                }
-                if line.starts_with(NOT_REPLAYED) {
-                    return true;
-                }
-                if said.len() < SAID_LINES_MAX {
-                    said.push(line.chars().take(SAID_LINE_CHARS_MAX).collect());
-                }
-                true
             });
-            assert!(said.len() <= SAID_LINES_MAX, "what gh said is bounded");
-            let ended = match read {
-                Err(error) if said.is_empty() => Failure::Unread(error.to_string()),
-                Ok(()) | Err(_) => failure(&said),
-            };
-            send_heard(&teller, Heard::Ended(ended));
+            send_heard(&teller, Heard::Ended(heard.ended(read)));
         })?;
     Ok(())
 }
@@ -515,7 +573,7 @@ fn locked(children: &Mutex<Children>) -> MutexGuard<'_, Children> {
 mod tests {
     use std::io::{self, Read};
 
-    use super::{EVENTS, Failure, LINE_BYTES_MAX, each_line, failure};
+    use super::{EVENTS, Failure, LINE_BYTES_MAX, Line, Stderr, each_line, failure};
 
     fn said(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_owned()).collect()
@@ -555,6 +613,85 @@ mod tests {
         assert_eq!(failure(&[]), Failure::Silent);
         let lapsed = said(&["Timed out waiting for events."]);
         assert_eq!(failure(&lapsed), Failure::Lapsed);
+    }
+
+    fn heard(lines: &[&str]) -> (Vec<Line>, Stderr) {
+        let mut stderr = Stderr::default();
+        let heard = lines.iter().map(|line| stderr.hear(line)).collect();
+        (heard, stderr)
+    }
+
+    #[test]
+    fn gh_is_detached_from_its_reconnect_until_it_listens_again() {
+        let (lines, stderr) = heard(&[
+            "Listening for events.",
+            "Changes made before this point are not reported; read the current state now.",
+            "Event stream closed, reconnecting.",
+            "Could not attach the event stream, retrying: HTTP 502 (https://api.github.com)",
+            "Subscription expired, creating it again.",
+            "Listening for events on a new subscription.",
+            "Changes made since the previous subscription ended are not reported; read the current state now.",
+        ]);
+        assert_eq!(
+            lines,
+            [
+                Line::Listening,
+                Line::Other,
+                Line::Detached,
+                Line::Detached,
+                Line::Detached,
+                Line::Listening,
+                Line::Other,
+            ]
+        );
+        assert_eq!(stderr.ended(Ok(())), Failure::Silent);
+    }
+
+    #[test]
+    fn what_gh_says_as_it_reconnects_does_not_hide_why_it_ended() {
+        let (_, after_reconnects) = heard(&[
+            "Listening for events.",
+            "Event stream ended (server_shutdown), reconnecting.",
+            "Event stream failed, reconnecting: unexpected EOF",
+            "Event stream closed, reconnecting.",
+            "Could not attach the event stream, retrying: HTTP 503",
+            "access forbidden: HTTP 403: Forbidden (https://api.github.com/event-subscriptions)",
+        ]);
+        assert_eq!(
+            after_reconnects.ended(Ok(())),
+            Failure::Refused(
+                "access forbidden: HTTP 403: Forbidden (https://api.github.com/event-subscriptions)"
+                    .to_owned()
+            )
+        );
+        let reconnects = [
+            "Listening for events.",
+            "Event stream closed, reconnecting.",
+            "Listening for events.",
+            "Event stream closed, reconnecting.",
+            "Listening for events.",
+            "Event stream closed, reconnecting.",
+            "Event stream closed, reconnecting.",
+            "Event stream closed, reconnecting.",
+            "Event stream closed, reconnecting.",
+            "Listening for events.",
+            "Timed out waiting for events.",
+        ];
+        assert_eq!(heard(&reconnects).1.ended(Ok(())), Failure::Lapsed);
+    }
+
+    #[test]
+    fn a_stream_that_times_out_while_detached_broke() {
+        let (_, stderr) = heard(&[
+            "Listening for events.",
+            "Event stream failed, reconnecting: no data received for 45s",
+            "Could not attach the event stream, retrying: HTTP 503",
+            "Timed out waiting for events.",
+        ]);
+        assert_eq!(
+            stderr.ended(Ok(())),
+            Failure::Broke("Could not attach the event stream, retrying: HTTP 503".to_owned())
+        );
     }
 
     #[test]
