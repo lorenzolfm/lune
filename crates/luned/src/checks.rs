@@ -374,7 +374,14 @@ fn never_started_said(
                 .into_iter()
                 .find(|annotation| annotation.annotation_level == Level::Failure)
         })
-        .map(|annotation| annotation.message.trim().to_owned())
+        .map(|annotation| {
+            annotation
+                .message
+                .trim()
+                .trim_end_matches('.')
+                .trim_end()
+                .to_owned()
+        })
         .filter(|message| !message.is_empty());
     let said = cut_at_char(
         said.unwrap_or_else(|| NO_STEPS.to_owned()),
@@ -894,8 +901,11 @@ mod tests {
         let unstarted = job(r#"{"status":"completed","conclusion":"failure","steps":[]}"#);
         assert_eq!(
             never_started_said(&unstarted, annotations),
-            Some(said(billing))
+            Some(said(billing.strip_suffix('.').unwrap()))
         );
+        let dots = serde_json::json!([{ "annotation_level": "failure", "message": " ... " }]);
+        let dots = || Some(serde_json::from_value(dots).unwrap());
+        assert_eq!(never_started_said(&unstarted, dots), Some(said(NO_STEPS)));
         assert_eq!(
             never_started_said(&unstarted, || None),
             Some(said(NO_STEPS))

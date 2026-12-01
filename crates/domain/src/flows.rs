@@ -6754,9 +6754,12 @@ mod tests {
             "a holder that fixes its CI keeps its place at the front"
         );
         assert!(!registry.get(wt(1)).unwrap().holds_turn());
-        registry.handle(wt(1), FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
-            prompt: said("fix it"),
-        })));
+        registry.handle(
+            wt(1),
+            FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
+                prompt: said("fix it"),
+            })),
+        );
         registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) });
         registry.handle(
             wt(1),
@@ -6834,9 +6837,12 @@ mod tests {
             0,
             2,
         );
-        registry.handle(wt(3), FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
-            prompt: said("fix it"),
-        })));
+        registry.handle(
+            wt(3),
+            FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
+                prompt: said("fix it"),
+            })),
+        );
         registry.handle(wt(3), FlowEvent::ViewOpened { view: view(30) });
         registry.handle(
             wt(3),

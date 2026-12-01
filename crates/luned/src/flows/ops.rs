@@ -181,37 +181,72 @@ pub fn check_fix_checks_post_conditions(
     Err(FixChecksGateFailure::HeadUnchanged)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FixSeen {
+    Fixed,
+    Failing,
+    Unread(String),
+    Ended(String),
+}
+
+fn fix_seen(pulled: Option<(&State, &GitOid)>, head: &GitOid) -> FixSeen {
+    let Some((state, head_now)) = pulled else {
+        return FixSeen::Ended("the branch has no pull request now".to_owned());
+    };
+    let checks = match state {
+        State::Open {
+            draft: false,
+            checks,
+            ..
+        } => checks,
+        State::Open { draft: true, .. } => {
+            return FixSeen::Ended("the pull request is a draft now".to_owned());
+        }
+        State::Merged => return FixSeen::Ended("the pull request is merged".to_owned()),
+        State::Closed => return FixSeen::Ended("the pull request is closed".to_owned()),
+    };
+    if head_now != head {
+        return FixSeen::Ended(format!("the pull request moved to {head_now}"));
+    }
+    match checks {
+        Some(checks) if checks.failed == 0 => FixSeen::Fixed,
+        Some(_) => FixSeen::Failing,
+        None => FixSeen::Unread("GitHub said checks that do not read".to_owned()),
+    }
+}
+
 fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
     let until = Instant::now() + FIXED_ON_GITHUB_WAIT;
+    let mut asker = github::Asker::default();
+    let mut slowest = github::LIMIT;
     let mut failures: u32 = 0;
     for look in 0..FIXED_ON_GITHUB_LOOKS_MAX {
         assert!(failures < FIXED_ON_GITHUB_FAILURES_MAX);
         if look > 0 {
-            if Instant::now() + FIXED_ON_GITHUB_PAUSE + github::LIMIT > until {
+            if Instant::now() + FIXED_ON_GITHUB_PAUSE + slowest > until {
                 return false;
             }
             thread::sleep(FIXED_ON_GITHUB_PAUSE);
         }
-        match poll_pr(dir) {
-            Ok(Some(pr)) if pr.state != PrState::Open => {
+        let looked_at = Instant::now();
+        let seen = match pulled(dir, &mut asker) {
+            Ok(pulled) => {
+                let pulled = pulled.as_ref().map(|p| (&p.pull_request.state, &p.head));
+                fix_seen(pulled, head)
+            }
+            Err(why) => FixSeen::Unread(why),
+        };
+        slowest = slowest.max(looked_at.elapsed());
+        match seen {
+            FixSeen::Fixed => return true,
+            FixSeen::Failing => {}
+            FixSeen::Ended(why) => {
                 log::say(&format!(
-                    "flows {dir}: the pull request is {:?} as a CI fix made on GitHub is awaited",
-                    pr.state
+                    "flows {dir}: no CI fix made on GitHub is awaited any more: {why}"
                 ));
                 return false;
             }
-            Ok(Some(pr)) if pr.head_oid != *head => {
-                log::say(&format!(
-                    "flows {dir}: the pull request moved to {} as a CI fix made on GitHub is \
-                     awaited",
-                    pr.head_oid
-                ));
-                return false;
-            }
-            Ok(Some(pr)) if pr.failed_checks == 0 => return true,
-            Ok(Some(_)) => {}
-            Ok(None) => return false,
-            Err(why) => {
+            FixSeen::Unread(why) => {
                 failures += 1;
                 log::say(&format!(
                     "flows {dir}: no telling whether a CI fix made on GitHub took: {why}"
@@ -226,6 +261,10 @@ fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
 }
 
 pub fn poll_pr(dir: &str) -> Result<Option<PrSnapshot>, String> {
+    Ok(pulled(dir, &mut github::Asker::default())?.map(snapshot_of_pulled))
+}
+
+fn pulled(dir: &str, asker: &mut github::Asker) -> Result<Option<Pulled>, String> {
     assert!(!dir.is_empty(), "worktree directory is non-empty");
     let Some(branch) = git::branch(dir)? else {
         return Ok(None);
@@ -237,8 +276,7 @@ pub fn poll_pr(dir: &str) -> Result<Option<PrSnapshot>, String> {
         Common::BareUnread(bare) => return Err(Common::bare_unread(&bare)),
         Common::Unsaid(why) => return Err(why),
     };
-    let pulled = github::Asker::default().pull_of(dir, &repository, &branch)?;
-    Ok(pulled.map(snapshot_of_pulled))
+    asker.pull_of(dir, &repository, &branch)
 }
 
 #[must_use]
@@ -640,6 +678,38 @@ mod tests {
 
     fn said(text: &str) -> Said {
         Said::new(text.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn only_a_readable_open_pull_request_at_the_same_head_with_none_failing_is_fixed() {
+        use lune_protocol::github::Checks;
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let moved = GitOid::parse(&"b".repeat(40)).unwrap();
+        let open = |draft: bool, failed: Option<u32>| State::Open {
+            draft,
+            checks: failed.map(|failed| Checks {
+                pending: 1,
+                failed,
+                passed: 2,
+            }),
+            mergeability: None,
+        };
+        let seen = |state: &State, now: &GitOid| fix_seen(Some((state, now)), &head);
+        assert_eq!(seen(&open(false, Some(0)), &head), FixSeen::Fixed);
+        assert_eq!(seen(&open(false, Some(1)), &head), FixSeen::Failing);
+        assert!(matches!(
+            seen(&open(false, None), &head),
+            FixSeen::Unread(_)
+        ));
+        for ended in [
+            seen(&open(false, Some(0)), &moved),
+            seen(&open(true, Some(0)), &head),
+            seen(&State::Merged, &head),
+            seen(&State::Closed, &head),
+            fix_seen(None, &head),
+        ] {
+            assert!(matches!(ended, FixSeen::Ended(_)), "{ended:?}");
+        }
     }
 
     #[test]
