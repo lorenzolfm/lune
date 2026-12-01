@@ -2845,16 +2845,11 @@ impl App {
     }
 
     fn notify_or_float(&mut self, note: String) {
-        assert!(!note.is_empty(), "notifications carry text");
         let replaces_note = matches!(self.sidebar.floating(), Some(Floating::Note(_)));
         match (self.holder(), self.pane.side()) {
-            (Holder::Terminal, SplitSide::Collapsed) => {
-                log::say(&note);
-                self.sidebar.float_note(note);
-            }
+            (Holder::Terminal, SplitSide::Collapsed) => self.sidebar.float_note(note),
             (Holder::Sidebar(Holding::Afloat), SplitSide::Collapsed) if replaces_note => {
                 self.sidebar.close_note();
-                log::say(&note);
                 self.sidebar.float_note(note);
             }
             (Holder::Terminal, SplitSide::Session | SplitSide::Sidebar)
@@ -2910,6 +2905,7 @@ impl App {
             "a view was revived only while revive_view was in flight"
         );
         self.reviving = Reviving::Idle;
+        let _ = self.sidebar.unsay(REVIVING);
         let revived = match revived {
             Ok(revived) => revived,
             Err(unchanged) => {
@@ -2918,9 +2914,6 @@ impl App {
                 return;
             }
         };
-        if matches!(self.sidebar.floating(), Some(Floating::Note(note)) if note == REVIVING) {
-            self.sidebar.close_note();
-        }
         self.go_worktree(on, revived.worktree, Some(revived.view), now);
         assert_eq!(
             self.viewed().map(Viewed::worktree),
@@ -7911,6 +7904,10 @@ mod tests {
         assert_eq!(app.reviving, Reviving::Idle);
         assert!(app.pane.right().is_none());
         assert!(
+            !app.sidebar.unsay(REVIVING),
+            "the busy notice goes once the revive answers"
+        );
+        assert!(
             app.sidebar
                 .unsay("no view revived: nothing closed to revive"),
             "a refusal with the sidebar open is a sidebar notice"
@@ -7955,9 +7952,17 @@ mod tests {
             "refusal replaces the collapsed busy floating note"
         );
         assert!(
-            !app.sidebar
+            !app.sidebar.unsay(REVIVING),
+            "the busy note replaced afloat leaves the sidebar's notices too"
+        );
+        assert!(
+            app.sidebar
                 .unsay("no view revived: nothing closed to revive"),
-            "replacing a collapsed floating note leaves the refusal out of the sidebar's notices"
+            "a refusal floated over a collapsed sidebar waits in its notices for x"
+        );
+        assert!(
+            app.sidebar.floating().is_none(),
+            "unsaying a floated notice closes its note"
         );
 
         app.give(SplitSide::Collapsed, None, now.system);
@@ -7980,6 +7985,10 @@ mod tests {
         assert!(
             app.sidebar.floating().is_none(),
             "successful revive dismisses the stale collapsed busy note"
+        );
+        assert!(
+            !app.sidebar.unsay(REVIVING),
+            "successful revive leaves no busy notice to dismiss"
         );
         assert!(
             matches!(app.holder(), Holder::Terminal),

@@ -3724,11 +3724,11 @@ impl SidebarState {
     }
 
     fn leave_floating_waiting(&mut self) -> LeftFloating {
-        let (number, said) = match &self.mode {
+        let number = match &self.mode {
             Mode::Afloat {
                 menu: Menu::Waiting(menu),
-                said,
-            } => (menu.number(), said.clone()),
+                ..
+            } => menu.number(),
             Mode::Idle
             | Mode::Pending(_)
             | Mode::Search(_)
@@ -3753,13 +3753,6 @@ impl SidebarState {
             self.working.contains_key(&number),
             "leaving a waiting menu keeps it tracked in working"
         );
-        if let Some(said) = said {
-            assert_eq!(
-                self.notices.newest(),
-                Some(said.as_str()),
-                "leaving a waiting menu keeps its floating notice"
-            );
-        }
         LeftFloating::Left
     }
 
@@ -3772,6 +3765,7 @@ impl SidebarState {
     fn float_note(&mut self, note: String) {
         self.end_mode();
         let _ = self.let_go();
+        self.notify(note.clone());
         self.mode = Mode::AfloatNote(note);
     }
 
@@ -3884,15 +3878,12 @@ impl SidebarState {
 
     fn end_mode(&mut self) {
         match std::mem::take(&mut self.mode) {
-            Mode::Menu(menu) => self.keep_working(Some(menu)),
-            Mode::Afloat { menu, said } => {
-                self.keep_working(Some(menu));
-                if let Some(said) = said {
-                    self.notices.push(said);
-                }
-            }
-            Mode::AfloatNote(note) => self.notices.push(note),
-            Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Reorder(_) => {}
+            Mode::Menu(menu) | Mode::Afloat { menu, .. } => self.keep_working(Some(menu)),
+            Mode::Idle
+            | Mode::Pending(_)
+            | Mode::Search(_)
+            | Mode::Reorder(_)
+            | Mode::AfloatNote(_) => {}
         }
     }
 
@@ -4609,6 +4600,21 @@ impl SidebarState {
     }
 
     fn unsay(&mut self, notice: &str) -> bool {
+        let floated = match &mut self.mode {
+            Mode::AfloatNote(note) => note == notice,
+            Mode::Afloat { said, .. } => {
+                if said.as_deref() == Some(notice) {
+                    *said = None;
+                }
+                false
+            }
+            Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Reorder(_) | Mode::Menu(_) => {
+                false
+            }
+        };
+        if floated {
+            self.mode = Mode::Idle;
+        }
         self.notices.forget(notice)
     }
 
@@ -4645,15 +4651,9 @@ impl SidebarState {
     }
 
     fn say(&mut self, notice: String) {
-        log::say(&notice);
-        match &mut self.mode {
-            Mode::Afloat { said, .. } => *said = Some(notice),
-            Mode::Idle
-            | Mode::Pending(_)
-            | Mode::Search(_)
-            | Mode::Reorder(_)
-            | Mode::Menu(_)
-            | Mode::AfloatNote(_) => self.notices.push(notice),
+        self.notify(notice.clone());
+        if let Mode::Afloat { said, .. } = &mut self.mode {
+            *said = Some(notice);
         }
     }
 
@@ -4661,7 +4661,7 @@ impl SidebarState {
         let Taken::Open(Placed::Afloat) = taken else {
             return self.say(notice);
         };
-        log::say(&notice);
+        self.notify(notice.clone());
         match &mut self.mode {
             Mode::Afloat { said, .. } => *said = Some(notice),
             Mode::AfloatNote(note) => *note = notice,
@@ -16866,6 +16866,22 @@ mod tests {
     }
 
     #[test]
+    fn each_word_said_over_a_floating_menu_waits_for_x() {
+        let mut sidebar = two_sessions();
+        float_a_menu(&mut sidebar);
+        sidebar.edit(|state| state.say("menu: first".to_owned()));
+        sidebar.edit(|state| state.say("menu: second".to_owned()));
+        sidebar.focus(Keys::Terminal, test_wall());
+        assert!(sidebar.floating().is_none());
+        assert_eq!(sidebar.notices.newest(), Some("menu: second"));
+        assert_eq!(
+            sidebar.notices.waiting(),
+            1,
+            "the word the second replaced afloat still waits"
+        );
+    }
+
+    #[test]
     fn the_menu_over_the_session_says_over_it_what_went_wrong() {
         let mut sidebar = fresh();
         let own = worktree_of(31, "notes", "/w/notes", &[1]);
@@ -16898,10 +16914,15 @@ mod tests {
         type_in(&mut sidebar, "wn");
         assert_eq!(
             (floated(&sidebar).as_deref(), sidebar.notices.newest()),
-            (Some(wrong), None)
+            (Some(wrong), Some(wrong))
         );
         sidebar.close_note();
         assert!(sidebar.floating().is_none());
+        assert_eq!(
+            sidebar.notices.newest(),
+            Some(wrong),
+            "closing the note leaves its notice for x to dismiss"
+        );
 
         float_a_menu(&mut sidebar);
         type_in(&mut sidebar, "wn");
@@ -19297,7 +19318,11 @@ mod tests {
         assert_eq!(sidebar.key(&char('n'), moment(160_000)), Asked::Nothing);
         let said = "menu: notes is a folder, and its own is its one worktree";
         assert!(matches!(sidebar.floating(), Some(Floating::Note(note)) if note == said));
-        assert_eq!(sidebar.notices.newest(), None);
+        assert_eq!(
+            sidebar.notices.newest(),
+            Some(said),
+            "a floated note waits in the notices too"
+        );
     }
 
     #[test]
