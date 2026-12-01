@@ -447,11 +447,8 @@ fn a_lune_whose_luned_is_stopped_as_it_starts_reaches_the_one_started_in_its_pla
     thread::scope(|scope| {
         let asking = scope.spawn(|| watch(&host, &lune));
         let stopped = eventually("lune starts a luned", || {
-            fs::read_to_string(&spawned)
-                .ok()?
-                .trim()
-                .parse::<u32>()
-                .ok()
+            let read = fs::read_to_string(&spawned).ok()?;
+            read.split_once('\n')?.0.parse::<u32>().ok()
         });
         eventually("lune sees its luned stopped", || {
             gone(stopped).then_some(())
