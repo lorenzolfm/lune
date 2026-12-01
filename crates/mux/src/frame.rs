@@ -16,15 +16,22 @@ pub struct Flags {
 pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> api::Frame {
     let size = view.size();
     let rows = match since {
-        Since::Changed(rows) => api::frame::Rows::Changed(api::Changed {
-            rows: rows
-                .iter()
-                .map(|&index| api::Row {
-                    index: index.into(),
-                    line: Some(line_said(&view.lines()[usize::from(index)])),
-                })
-                .collect(),
-        }),
+        Since::Changed(rows) => {
+            assert!(rows.is_sorted_by(|above, below| above < below));
+            assert!(
+                rows.last()
+                    .is_none_or(|&last| usize::from(last) < view.lines().len())
+            );
+            api::frame::Rows::Changed(api::Changed {
+                rows: rows
+                    .iter()
+                    .map(|&index| api::Row {
+                        index: index.into(),
+                        line: Some(line_said(&view.lines()[usize::from(index)])),
+                    })
+                    .collect(),
+            })
+        }
         Since::Whole => api::frame::Rows::Whole(api::Whole {
             lines: view.lines().iter().map(line_said).collect(),
         }),
