@@ -20,7 +20,7 @@ mod tests {
     use crate::statuses::tests::decided;
     use crate::statuses::{ActiveStatus, Proof, ReportedAgent, RungUpdate};
     use crate::topics::{Due, TopicKey, Topics, Wrote};
-    use crate::transcripts::{Folders, SessionId, TranscriptHarness};
+    use crate::transcripts::{Folders, RunsIn, SessionId, TranscriptHarness};
     use crate::{Directory, agy, claude, pi, titles};
 
     const SESSION_ID: &str = "9c696c75-660f-4097-934f-e1cc290e4bd1";
@@ -234,10 +234,16 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let id = SessionId::parse(SESSION_ID).unwrap();
         let folders = (scenario.folders)(scratch.path());
-        assert!(folders.any(), "{harness:?}: folders reports present");
+        assert!(
+            folders.folder(reader).is_some(),
+            "{harness:?}: its folder is set"
+        );
         (scenario.write_records)(scratch.path(), &id, &fixture.first_prompt);
         assert!(
-            folders.find(reader, &id, None).unwrap().is_some(),
+            folders
+                .find(reader, &id, &RunsIn::default())
+                .unwrap()
+                .is_some(),
             "{harness:?}: transcript is found on disk"
         );
 
