@@ -105,6 +105,13 @@ pub enum Command {
     AgentSessions(BTreeMap<ViewId, String>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StepRunFiles {
+    transient: Vec<PathBuf>,
+    output: PathBuf,
+    output_view: Option<ViewId>,
+}
+
 struct WorkerDone {
     worktree: WorktreeId,
     generation: NonZeroU64,
@@ -202,7 +209,7 @@ pub fn start(
     }
     let restarted = !restart_effects.is_empty();
     let mut actor = Actor::new(registry, store, loaded_config, core, layouts, wake_github);
-    actor.log_alerts(restart_effects);
+    actor.hold_alerts(restart_effects);
     actor.stages_said = actor.stages();
     actor.dirty = restarted;
     actor.load_warning = load_warning;
@@ -286,7 +293,6 @@ impl Actor {
             session_files: BTreeMap::new(),
             delivered_sessions: BTreeMap::new(),
             step_files: BTreeMap::new(),
-            step_outputs: BTreeMap::new(),
             stop_files: BTreeMap::new(),
             step_openings: BTreeMap::new(),
             unclaimed_exits: BTreeMap::new(),
@@ -294,6 +300,7 @@ impl Actor {
             last_pr_poll: BTreeMap::new(),
             told_summaries: None,
             stages_said: BTreeMap::new(),
+            held_alerts: Vec::new(),
             workers_active: Arc::new(AtomicUsize::new(0)),
             dirty: false,
             load_warning: None,
@@ -320,6 +327,33 @@ fn close_flow_view(layouts: &SyncSender<layouts::Command>, view: ViewId) {
 
 fn unknown_worktree(worktree: WorktreeId) -> String {
     format!("no worktree has the id {worktree}")
+}
+
+fn alerts_said(effects: Vec<FlowEffect>) -> Vec<(WorktreeId, String)> {
+    effects
+        .into_iter()
+        .map(|effect| {
+            let FlowEffect::Alert {
+                worktree,
+                title,
+                detail,
+                ..
+            } = effect
+            else {
+                unreachable!("this event only alerts: {effect:?}");
+            };
+            (worktree, format!("{title} — {detail}"))
+        })
+        .collect()
+}
+
+fn stage_said(summary: &FlowSummary) -> String {
+    assert!(summary.step_number >= 1);
+    assert!(summary.step_number <= summary.step_total);
+    format!(
+        "{}/{} {}",
+        summary.step_number, summary.step_total, summary.stage_label
+    )
 }
 
 fn flow_said(named: &str, what: &str) {
@@ -353,8 +387,7 @@ struct Actor {
     steps_opened_count: u64,
     session_files: BTreeMap<WorktreeId, PathBuf>,
     delivered_sessions: BTreeMap<WorktreeId, SessionId>,
-    step_files: BTreeMap<WorktreeId, Vec<PathBuf>>,
-    step_outputs: BTreeMap<WorktreeId, PathBuf>,
+    step_files: BTreeMap<WorktreeId, StepRunFiles>,
     stop_files: BTreeMap<WorktreeId, PathBuf>,
     step_openings: BTreeMap<WorktreeId, StepOpening>,
     unclaimed_exits: BTreeMap<ViewId, TerminalExit>,
@@ -362,6 +395,7 @@ struct Actor {
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
     told_summaries: Option<BTreeMap<WorktreeId, api::FlowSummary>>,
     stages_said: BTreeMap<WorktreeId, String>,
+    held_alerts: Vec<(WorktreeId, String)>,
     workers_active: Arc<AtomicUsize>,
     dirty: bool,
     load_warning: Option<String>,
@@ -402,7 +436,8 @@ impl StepPrompt {
 
 fn run(mut actor: Actor, commands: &Receiver<Command>) {
     let (worker_tx, worker_rx) = mpsc::sync_channel::<WorkerDone>(WORKER_QUEUE_MAX);
-    actor.tell_core();
+    let summaries = actor.registry.summaries();
+    actor.tell_core(&summaries);
     let mut last_sweep = Instant::now();
     loop {
         assert!(actor.registry.len() <= FLOWS_MAX);
@@ -414,6 +449,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
             Ok(command) => actor.handle_command(command, &worker_tx),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
+                actor.say_held_alerts();
                 actor.flush_dirty();
                 actor.persist();
                 return;
@@ -425,8 +461,9 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
             last_sweep = Instant::now();
         }
         actor.flush_dirty();
-        actor.say_stages();
-        actor.tell_core();
+        let summaries = actor.registry.summaries();
+        actor.say_stages(&summaries);
+        actor.tell_core(&summaries);
     }
 }
 
@@ -456,40 +493,47 @@ impl Actor {
     }
 
     fn log_alerts(&self, effects: Vec<FlowEffect>) {
-        for effect in effects {
-            let FlowEffect::Alert {
-                worktree,
-                title,
-                detail,
-                ..
-            } = effect
-            else {
-                unreachable!("this event only alerts: {effect:?}");
-            };
-            self.say(worktree, &format!("{title} — {detail}"));
+        for (worktree, alert) in alerts_said(effects) {
+            self.say(worktree, &alert);
         }
     }
 
-    fn stage_of(&self, worktree: WorktreeId) -> Option<String> {
-        let summary = self.registry.summary(worktree)?;
-        Some(format!(
-            "{}/{} {}",
-            summary.step_number, summary.step_total, summary.stage_label
-        ))
+    fn hold_alerts(&mut self, effects: Vec<FlowEffect>) {
+        assert!(
+            self.held_alerts.is_empty(),
+            "alerts are held once, at start"
+        );
+        self.held_alerts = alerts_said(effects);
+        assert!(self.held_alerts.len() <= FLOWS_MAX);
+    }
+
+    fn say_held_alerts(&mut self) {
+        for (worktree, alert) in std::mem::take(&mut self.held_alerts) {
+            self.say(worktree, &alert);
+        }
+        assert!(self.held_alerts.is_empty());
     }
 
     fn stages(&self) -> BTreeMap<WorktreeId, String> {
-        self.registry
+        let stages: BTreeMap<WorktreeId, String> = self
+            .registry
+            .summaries()
             .iter()
-            .filter_map(|(worktree, _)| Some((worktree, self.stage_of(worktree)?)))
-            .collect()
+            .map(|(worktree, summary)| (*worktree, stage_said(summary)))
+            .collect();
+        assert_eq!(stages.len(), self.registry.len());
+        stages
     }
 
     fn say_stage(&mut self, worktree: WorktreeId) {
-        let Some(stage) = self.stage_of(worktree) else {
+        let Some(summary) = self.registry.summary(worktree) else {
             self.stages_said.remove(&worktree);
             return;
         };
+        self.say_stage_now(worktree, stage_said(&summary));
+    }
+
+    fn say_stage_now(&mut self, worktree: WorktreeId, stage: String) {
         if self.stages_said.get(&worktree) == Some(&stage) {
             return;
         }
@@ -498,14 +542,13 @@ impl Actor {
         assert!(self.stages_said.len() <= FLOWS_MAX);
     }
 
-    fn say_stages(&mut self) {
-        let registry = &self.registry;
+    fn say_stages(&mut self, summaries: &BTreeMap<WorktreeId, FlowSummary>) {
         self.stages_said
-            .retain(|worktree, _| registry.get(*worktree).is_some());
-        let worktrees: Vec<WorktreeId> = self.registry.iter().map(|(id, _)| id).collect();
-        for worktree in worktrees {
-            self.say_stage(worktree);
+            .retain(|worktree, _| summaries.contains_key(worktree));
+        for (worktree, summary) in summaries {
+            self.say_stage_now(*worktree, stage_said(summary));
         }
+        assert_eq!(self.stages_said.len(), summaries.len());
     }
 
     fn generation(&self, worktree: WorktreeId) -> Option<NonZeroU64> {
@@ -568,10 +611,9 @@ impl Actor {
 
     fn cleanup_step_files(&mut self, worktree: WorktreeId) {
         self.session_files.remove(&worktree);
-        self.step_outputs.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
         if let Some(files) = self.step_files.remove(&worktree) {
-            store::remove_run_files(&files);
+            store::remove_run_files(&files.transient);
         }
     }
 
@@ -754,12 +796,10 @@ impl Actor {
             .map(|summary| summary_to_api(&summary)))
     }
 
-    fn tell_core(&mut self) {
-        let summaries: BTreeMap<WorktreeId, api::FlowSummary> = self
-            .registry
-            .summaries()
-            .into_iter()
-            .map(|(id, summary)| (id, summary_to_api(&summary)))
+    fn tell_core(&mut self, summaries: &BTreeMap<WorktreeId, FlowSummary>) {
+        let summaries: BTreeMap<WorktreeId, api::FlowSummary> = summaries
+            .iter()
+            .map(|(id, summary)| (*id, summary_to_api(summary)))
             .collect();
         if self.told_summaries.as_ref() == Some(&summaries) {
             return;
@@ -846,6 +886,7 @@ impl Actor {
                 if self.worktrees.known_at(dirs, revision) == Snapshot::Older {
                     return;
                 }
+                self.say_held_alerts();
                 let before = self.registry.len();
                 let mut removed_files: Vec<WorktreeId> = self
                     .step_files
@@ -943,6 +984,16 @@ impl Actor {
             self.abandoned(worktree, report, told_to_stop);
             return;
         }
+        if let WorkerReport::OpenStep {
+            agent: StepAgent::Unattended { .. },
+            event: FlowEvent::ViewOpened { view },
+            ..
+        } = &report
+            && let Some(files) = self.step_files.get_mut(&worktree)
+        {
+            assert!(files.output_view.is_none(), "a step's output is one view's");
+            files.output_view = Some(*view);
+        }
         let event = match report {
             WorkerReport::StepEnded(terminal) => {
                 if let Err(why) = self.take_over_terminal(worktree, terminal) {
@@ -1017,9 +1068,11 @@ impl Actor {
         worker_tx: &SyncSender<WorkerDone>,
     ) {
         self.read_session_file_for(worktree);
-        let kept = match self.step_outputs.get(&worktree) {
-            Some(output) => format!("; {} keeps what it printed", output.display()),
-            None => String::new(),
+        let kept = match self.step_files.get(&worktree) {
+            Some(files) if files.output_view == Some(view) => {
+                format!("; {} keeps what it printed", files.output.display())
+            }
+            Some(_) | None => String::new(),
         };
         self.say(
             worktree,
@@ -1508,8 +1561,14 @@ impl Actor {
                 files.output.display()
             ),
         );
-        self.step_files.insert(worktree, files.transient());
-        self.step_outputs.insert(worktree, files.output.clone());
+        let transient = files.transient();
+        assert!(transient.contains(&files.output));
+        let run_files = StepRunFiles {
+            transient,
+            output: files.output.clone(),
+            output_view: None,
+        };
+        assert!(self.step_files.insert(worktree, run_files).is_none());
         self.session_files
             .insert(worktree, files.session_out.clone());
         self.stop_files.insert(worktree, files.stop.clone());
@@ -2133,11 +2192,38 @@ mod tests {
     }
 
     #[test]
+    fn a_step_s_output_belongs_to_the_view_it_opened_in() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let opening = h.actor.step_files.get(&wt(1)).cloned().unwrap();
+        assert_eq!(opening.output_view, None);
+        let step_view = h.open_the_step();
+        let opened = h.actor.step_files.get(&wt(1)).cloned().unwrap();
+        assert_eq!(opened.output_view, Some(step_view));
+        assert_eq!(opened.output, opening.output);
+    }
+
+    #[test]
+    fn restart_alerts_wait_for_the_worktrees_folders() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        h.open_the_step();
+        let restart_effects = h.actor.registry.on_daemon_restarted();
+        assert!(!restart_effects.is_empty());
+        h.actor.hold_alerts(restart_effects);
+        assert!(!h.actor.held_alerts.is_empty());
+        h.known(BTreeMap::from([(wt(1), h.dir())]), revision(1));
+        assert!(h.actor.held_alerts.is_empty());
+    }
+
+    #[test]
     fn a_failed_step_s_output_stays_until_the_next_step_opens() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
-        let output = h.actor.step_outputs.get(&wt(1)).cloned().unwrap();
+        let output = h.actor.step_files.get(&wt(1)).cloned().unwrap().output;
         fs::write(&output, "what the step printed").unwrap();
         h.pause_with_a_session();
         assert!(output.is_file(), "a paused flow keeps its step's output");
@@ -2364,7 +2450,11 @@ mod tests {
         let generation = h.actor.generation(wt(1));
         let _opened = h.next_worker_event();
         let files = h.actor.step_files.get(&wt(1)).cloned().unwrap();
-        let written: Vec<&PathBuf> = files.iter().filter(|file| file.exists()).collect();
+        let written: Vec<&PathBuf> = files
+            .transient
+            .iter()
+            .filter(|file| file.exists())
+            .collect();
         assert!(!written.is_empty(), "the step's prompt is written");
 
         h.known(BTreeMap::from([other.clone()]), revision(2));
@@ -2764,7 +2854,7 @@ mod tests {
             )
             .unwrap();
         let run_dir = h.folder.path().join(store::RUN_DIR);
-        let files = h.actor.step_files.get(&wt(1)).cloned().unwrap();
+        let files = h.actor.step_files.get(&wt(1)).cloned().unwrap().transient;
         assert!(files.iter().all(|file| file.starts_with(&run_dir)));
         assert!(
             files

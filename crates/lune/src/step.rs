@@ -1028,11 +1028,11 @@ fn printable(text: &str) -> Cow<'_, str> {
 struct KeptOutput {
     file: fs::File,
     path: PathBuf,
-    room: usize,
+    room_bytes: usize,
 }
 
-enum Kept {
-    Room,
+enum Room {
+    Left,
     Full,
 }
 
@@ -1041,22 +1041,26 @@ impl KeptOutput {
         Ok(KeptOutput {
             file: fs::File::create(path)?,
             path: path.to_path_buf(),
-            room: OUTPUT_BYTES_MAX - OUTPUT_CUT.len(),
+            room_bytes: OUTPUT_BYTES_MAX - OUTPUT_CUT.len(),
         })
     }
 
-    fn keep(&mut self, text: &str) -> io::Result<Kept> {
-        assert!(self.room <= OUTPUT_BYTES_MAX - OUTPUT_CUT.len());
-        if text.len() <= self.room {
+    fn keep(&mut self, text: &str) -> io::Result<Room> {
+        assert!(self.room_bytes <= OUTPUT_BYTES_MAX - OUTPUT_CUT.len());
+        assert!(
+            !text.contains('\x1b'),
+            "the kept output holds no escapes, as the terminal's text does not"
+        );
+        if text.len() <= self.room_bytes {
             self.file.write_all(text.as_bytes())?;
-            self.room -= text.len();
-            return Ok(Kept::Room);
+            self.room_bytes -= text.len();
+            return Ok(Room::Left);
         }
-        let fits = truncate_utf8(text, self.room);
+        let fits = truncate_utf8(text, self.room_bytes);
         self.file.write_all(fits.as_bytes())?;
         self.file.write_all(OUTPUT_CUT.as_bytes())?;
-        self.room = 0;
-        Ok(Kept::Full)
+        self.room_bytes = 0;
+        Ok(Room::Full)
     }
 }
 
@@ -1090,20 +1094,21 @@ impl<W: Write> Renderer<W> {
         }
     }
 
-    fn keep(&mut self, shown: &str) {
-        let Some(kept) = &mut self.kept else {
-            return;
-        };
+    fn keep(&mut self, shown: &str) -> Option<String> {
+        let kept = self.kept.as_mut()?;
         match kept.keep(shown) {
-            Ok(Kept::Room) => {}
-            Ok(Kept::Full) => self.kept = None,
-            Err(error) => {
-                let path = kept.path.clone();
+            Ok(Room::Left) => None,
+            Ok(Room::Full) => {
                 self.kept = None;
-                self.note(&format!(
+                None
+            }
+            Err(error) => {
+                let lost = format!(
                     "lune _step: {} keeps no more of the output: {error}",
-                    path.display()
-                ));
+                    kept.path.display()
+                );
+                self.kept = None;
+                Some(lost)
             }
         }
     }
@@ -1137,19 +1142,31 @@ impl<W: Write> Renderer<W> {
             !shown.contains('\x1b'),
             "agent text reaches the terminal without escapes"
         );
+        self.show(&shown);
+        if let Some(lost) = self.keep(&shown) {
+            assert!(self.kept.is_none(), "a lost file is let go");
+            let start = if self.mid_line { "\n" } else { "" };
+            self.show(&format!("{start}{lost}\n"));
+            assert!(!self.mid_line);
+        }
+    }
+
+    fn show(&mut self, shown: &str) {
         let written = self
             .out
             .write_all(shown.as_bytes())
             .and_then(|()| self.out.flush());
         self.written(written);
-        self.keep(&shown);
+        if let Some(last) = shown.chars().next_back() {
+            self.mid_line = last != '\n';
+        }
     }
 
     fn end_line(&mut self) {
         if self.mid_line {
             self.text("\n");
-            self.mid_line = false;
         }
+        assert!(!self.mid_line);
     }
 
     fn delta(&mut self, delta: &str) {
@@ -1157,7 +1174,6 @@ impl<W: Write> Renderer<W> {
             return;
         }
         self.text(delta);
-        self.mid_line = !delta.ends_with('\n');
         self.streamed_delta = true;
     }
 
@@ -2342,8 +2358,51 @@ mod tests {
         );
         assert_eq!(
             shown.len(),
-            chunks * chunk.len() + "after the bound\n".len()
+            chunks * chunk.len() + "\nafter the bound\n".len()
         );
+    }
+
+    #[test]
+    fn an_output_file_that_cannot_be_made_is_said_and_the_step_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("output.txt");
+        let mut renderer = Renderer::new(Vec::new());
+        renderer.keep_in(&path);
+        assert!(renderer.kept.is_none());
+        renderer.delta("after\n");
+        assert_eq!(renderer.failure(), Ok(()));
+
+        let shown = String::from_utf8(renderer.out).unwrap();
+        let said = format!("lune _step: the output is not kept in {}: ", path.display());
+        assert!(shown.starts_with(&said), "{shown}");
+        assert!(shown.ends_with("\nafter\n"), "{shown}");
+        assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_output_file_that_stops_taking_writes_is_said_on_its_own_line() {
+        let path = Path::new("/dev/full");
+        let mut renderer = Renderer::new(Vec::new());
+        renderer.keep_in(path);
+        assert!(renderer.kept.is_some());
+        renderer.delta("abc");
+        assert!(renderer.kept.is_none(), "a file that failed is let go");
+        renderer.delta("def\n");
+        assert_eq!(renderer.failure(), Ok(()));
+
+        let shown = String::from_utf8(renderer.out).unwrap();
+        let lines: Vec<&str> = shown.lines().collect();
+        let [before, lost, after] = lines.as_slice() else {
+            panic!("three lines: {shown:?}");
+        };
+        assert_eq!(*before, "abc");
+        assert!(
+            lost.starts_with("lune _step: /dev/full keeps no more of the output: "),
+            "{lost}"
+        );
+        assert_eq!(*after, "def");
+        assert!(shown.ends_with('\n'));
     }
 
     #[test]
