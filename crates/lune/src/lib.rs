@@ -42,6 +42,7 @@ mod models;
 mod moonlight;
 mod named;
 mod news;
+mod notices;
 mod peers;
 mod picker;
 mod printed;

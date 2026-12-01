@@ -50,7 +50,7 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::actions::{Action, Command, QUIT, Shortcut};
+use crate::actions::{Action, Command, DISMISS, QUIT, Shortcut};
 use crate::agents::{self, Kept};
 use crate::alerts::{self, Reach};
 use crate::aloud;
@@ -75,6 +75,7 @@ use crate::menu::{
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
+use crate::notices::Notices;
 use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
@@ -2362,7 +2363,7 @@ pub enum Floating<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeftFloating {
     Stayed,
-    Left { kept_notice: bool },
+    Left,
 }
 
 impl LeftFloating {
@@ -2370,15 +2371,7 @@ impl LeftFloating {
     pub fn left(self) -> bool {
         match self {
             LeftFloating::Stayed => false,
-            LeftFloating::Left { .. } => true,
-        }
-    }
-
-    #[must_use]
-    pub fn kept_notice(self) -> bool {
-        match self {
-            LeftFloating::Stayed => false,
-            LeftFloating::Left { kept_notice } => kept_notice,
+            LeftFloating::Left => true,
         }
     }
 }
@@ -2525,7 +2518,7 @@ pub struct SidebarState {
     mode: Mode,
     viewport: Viewport,
     revealed: Option<Spot>,
-    notice: Option<String>,
+    notices: Notices,
     copied: Option<(Copied, Instant)>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
@@ -2571,12 +2564,6 @@ enum Pending {
 enum Came {
     Typed,
     Read,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Notice {
-    Clear,
-    Keep,
 }
 
 #[derive(Debug)]
@@ -3187,11 +3174,6 @@ impl Sidebar {
     }
 
     #[must_use]
-    pub fn clear_notice(&mut self) -> bool {
-        self.edit_if(SidebarState::clear_notice)
-    }
-
-    #[must_use]
     pub fn unsay(&mut self, notice: &str) -> bool {
         self.edit_if(|state| state.unsay(notice))
     }
@@ -3220,11 +3202,7 @@ impl Sidebar {
     }
 
     pub fn key(&mut self, key: &KeyEvent, now: Moment) -> Asked {
-        self.edit(|state| state.key_from(key, now, Came::Typed, Notice::Clear))
-    }
-
-    pub fn key_keeping_notice(&mut self, key: &KeyEvent, now: Moment) -> Asked {
-        self.edit(|state| state.key_keeping_notice(key, now))
+        self.edit(|state| state.key_from(key, now, Came::Typed))
     }
 
     #[must_use]
@@ -3428,7 +3406,7 @@ impl SidebarState {
                 top: 0,
             },
             revealed: None,
-            notice: None,
+            notices: Notices::default(),
             copied: None,
             image_going: None,
             aloud: None,
@@ -3746,11 +3724,11 @@ impl SidebarState {
     }
 
     fn leave_floating_waiting(&mut self) -> LeftFloating {
-        let (number, kept_notice) = match &self.mode {
+        let (number, said) = match &self.mode {
             Mode::Afloat {
                 menu: Menu::Waiting(menu),
                 said,
-            } => (menu.number(), said.is_some()),
+            } => (menu.number(), said.clone()),
             Mode::Idle
             | Mode::Pending(_)
             | Mode::Search(_)
@@ -3775,13 +3753,14 @@ impl SidebarState {
             self.working.contains_key(&number),
             "leaving a waiting menu keeps it tracked in working"
         );
-        if kept_notice {
-            assert!(
-                self.notice.is_some(),
+        if let Some(said) = said {
+            assert_eq!(
+                self.notices.newest(),
+                Some(said.as_str()),
                 "leaving a waiting menu keeps its floating notice"
             );
         }
-        LeftFloating::Left { kept_notice }
+        LeftFloating::Left
     }
 
     fn next_menu(&mut self) -> MenuId {
@@ -3909,10 +3888,10 @@ impl SidebarState {
             Mode::Afloat { menu, said } => {
                 self.keep_working(Some(menu));
                 if let Some(said) = said {
-                    self.notice = Some(said);
+                    self.notices.push(said);
                 }
             }
-            Mode::AfloatNote(note) => self.notice = Some(note),
+            Mode::AfloatNote(note) => self.notices.push(note),
             Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Reorder(_) => {}
         }
     }
@@ -4626,19 +4605,11 @@ impl SidebarState {
 
     fn notify(&mut self, notice: String) {
         log::say(&notice);
-        self.notice = Some(notice);
-    }
-
-    fn clear_notice(&mut self) -> bool {
-        self.notice.take().is_some()
+        self.notices.push(notice);
     }
 
     fn unsay(&mut self, notice: &str) -> bool {
-        if self.notice.as_deref() == Some(notice) {
-            self.notice = None;
-            return true;
-        }
-        false
+        self.notices.forget(notice)
     }
 
     fn filing(&mut self, number: u64, repository: &str) {
@@ -4682,7 +4653,7 @@ impl SidebarState {
             | Mode::Search(_)
             | Mode::Reorder(_)
             | Mode::Menu(_)
-            | Mode::AfloatNote(_) => self.notice = Some(notice),
+            | Mode::AfloatNote(_) => self.notices.push(notice),
         }
     }
 
@@ -5532,14 +5503,6 @@ impl SidebarState {
         self.rebuild(now);
     }
 
-    fn key_keeping_notice(&mut self, key: &KeyEvent, now: Moment) -> Asked {
-        assert!(
-            self.notice.is_some(),
-            "keeping a promoted notice requires one to be set"
-        );
-        self.key_from(key, now, Came::Typed, Notice::Keep)
-    }
-
     fn tuck_waiting_sidebar_menu(&mut self, number: MenuId) {
         assert!(
             !self.working.contains_key(&number),
@@ -5556,7 +5519,7 @@ impl SidebarState {
         );
     }
 
-    fn key_from(&mut self, key: &KeyEvent, now: Moment, came: Came, notice: Notice) -> Asked {
+    fn key_from(&mut self, key: &KeyEvent, now: Moment, came: Came) -> Asked {
         if self.pressed() {
             if key.code == KeyCode::Esc {
                 let _ = self.let_go();
@@ -5569,9 +5532,6 @@ impl SidebarState {
             }
             let number = menu.number();
             if menu::closes(key) {
-                if notice == Notice::Clear {
-                    self.notice = None;
-                }
                 self.copied = None;
                 self.filed = None;
                 self.tuck_waiting_sidebar_menu(number);
@@ -5583,9 +5543,6 @@ impl SidebarState {
             } else {
                 return Asked::Nothing;
             }
-        }
-        if notice == Notice::Clear {
-            self.notice = None;
         }
         self.copied = None;
         self.filed = None;
@@ -5659,6 +5616,9 @@ impl SidebarState {
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(now.system),
                 Some(Top::Command(Command::NeedsYou)) => self.light_needs_you(),
                 Some(Top::Command(Command::Reorder)) => self.select(),
+                Some(Top::Command(Command::Dismiss)) => {
+                    let _ = self.notices.dismiss();
+                }
                 Some(Top::Command(Command::Quit)) if chord => {}
                 Some(Top::Command(Command::Quit)) => return Asked::Quit,
                 Some(Top::Shift(_)) | None => {}
@@ -5710,7 +5670,6 @@ impl SidebarState {
     }
 
     fn number_clicked(&mut self, link: Link) -> Asked {
-        self.notice = None;
         self.unpend();
         Asked::Copy(link)
     }
@@ -5987,7 +5946,6 @@ impl SidebarState {
     }
 
     fn open_menu_for(&mut self, context: Context) {
-        self.notice = None;
         self.end_mode();
         let number = self.next_menu();
         let agent = self.agent_for(&context);
@@ -6234,7 +6192,6 @@ impl SidebarState {
     }
 
     fn float_menu(&mut self, context: Context) {
-        self.notice = None;
         let number = self.next_menu();
         let agent = self.agent_for(&context);
         self.end_mode();
@@ -6246,7 +6203,6 @@ impl SidebarState {
     }
 
     fn act_in_menu(&mut self, context: &Context, action: Action, agent: agents::Picked) -> Asked {
-        self.notice = None;
         self.end_mode();
         let origin = context.origin();
         if Command::of(action) == Some(Command::Quit) {
@@ -6262,7 +6218,6 @@ impl SidebarState {
     }
 
     fn chained(&mut self, done: Done, origin: Origin) -> Asked {
-        self.notice = None;
         self.menu_did(Placed::of(origin), Did::Closed(done))
     }
 
@@ -6288,7 +6243,7 @@ impl SidebarState {
             if menu_afloat {
                 self.say_of(Taken::Open(Placed::Afloat), notice);
             } else {
-                self.notice = Some(notice);
+                self.notices.push(notice);
             }
             return Asked::Nothing;
         }
@@ -6369,7 +6324,7 @@ impl SidebarState {
                 self.end_mode();
                 self.say_of(Taken::Open(Placed::Afloat), notice);
             } else {
-                self.notice = Some(notice);
+                self.notices.push(notice);
             }
             return Asked::Nothing;
         }
@@ -6446,7 +6401,7 @@ impl SidebarState {
             return Asked::Nothing;
         }
         match choice {
-            Choice::Key(key) => self.key_from(&key, now, Came::Typed, Notice::Clear),
+            Choice::Key(key) => self.key_from(&key, now, Came::Typed),
             Choice::Skill(name) => self.pick(&name),
         }
     }
@@ -6460,11 +6415,10 @@ impl SidebarState {
         if !self.has_keys() || there != Some(keyed) {
             return Asked::Nothing;
         }
-        self.key_from(key, now, Came::Read, Notice::Clear)
+        self.key_from(key, now, Came::Read)
     }
 
     fn pick(&mut self, name: &Name) -> Asked {
-        self.notice = None;
         self.unpend();
         if !matches!(self.open(), Some(Menu::Interactive(_))) {
             return Asked::Nothing;
@@ -8103,8 +8057,11 @@ impl SidebarState {
         if let Some(lost) = self.news.lost() {
             notes.say(&format!("dots stay in this lune: {lost}"), width, error);
         }
-        if let Some(notice) = &self.notice {
+        if let Some(notice) = self.notices.newest() {
             notes.say(notice, width, error);
+        }
+        if let Some(hint) = self.notices.hint(DISMISS) {
+            notes.say(&hint, width, Style::new().fg(NAME));
         }
         if let Some((copied, _)) = &self.copied {
             notes.say(&copied.said(note_room(width)), width, Style::new().fg(NAME));
@@ -11797,10 +11754,11 @@ mod tests {
         sidebar.notify("a word".to_owned());
         let area = Rect::new(0, 0, 32, 7);
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[5], " a word", "{lines:?}");
+        assert_eq!(lines[4..6], [" a word", " x dismisses"], "{lines:?}");
+        assert_eq!(click(&mut sidebar, 10, 4, area), Asked::Take);
         assert_eq!(click(&mut sidebar, 10, 5, area), Asked::Take);
         let older = Place::Session(listed("older", 10));
-        assert_eq!(click(&mut sidebar, 10, 4, area), go_here(older));
+        assert_eq!(click(&mut sidebar, 10, 3, area), go_here(older));
     }
 
     #[test]
@@ -12941,7 +12899,7 @@ mod tests {
         assert_eq!(press_n(&mut sidebar), Some(s(6)));
         assert_eq!(press_n(&mut sidebar), Some(s(2)));
         assert_eq!(press_n(&mut sidebar), Some(s(6)));
-        assert_eq!(sidebar.notice, None);
+        assert_eq!(sidebar.notices.newest(), None);
     }
 
     #[test]
@@ -12966,12 +12924,12 @@ mod tests {
         sidebar.light(Spot::Local(own_view_of("a", 1, 1)));
         let b = Place::Session(own_listed("b", 2));
         assert_eq!(press_n(&mut sidebar), Some(b.clone()));
-        assert_eq!(sidebar.notice, None);
+        assert_eq!(sidebar.notices.newest(), None);
         assert_eq!(press_n(&mut sidebar), Some(b.clone()));
-        assert_eq!(sidebar.notice.as_deref(), Some("nothing else needs you"));
+        assert_eq!(sidebar.notices.newest(), Some("nothing else needs you"));
         sidebar.hear(host(sessions(), agents(Status::Idle)));
         assert_eq!(press_n(&mut sidebar), Some(b));
-        assert_eq!(sidebar.notice.as_deref(), Some("nothing needs you"));
+        assert_eq!(sidebar.notices.newest(), Some("nothing needs you"));
     }
 
     #[test]
@@ -13132,7 +13090,7 @@ mod tests {
         );
         sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
         assert_eq!(press_n(&mut sidebar), Some(own_view_of("s", 1, 1)));
-        assert_eq!(sidebar.notice.as_deref(), Some("nothing needs you"));
+        assert_eq!(sidebar.notices.newest(), Some("nothing needs you"));
     }
 
     fn looked_for(mut host: Host, terminal: u64) -> Host {
@@ -14499,6 +14457,31 @@ mod tests {
     }
 
     #[test]
+    fn every_warning_said_at_once_is_read_in_turn_until_x_dismisses_it() {
+        let mut sidebar = two_sessions();
+        let notes = |sidebar: &mut Sidebar| {
+            let (lines, _) = seen_at(sidebar, false, 32, 19, moment(160_000));
+            let first = lines
+                .iter()
+                .rposition(String::is_empty)
+                .map_or(0, |at| at + 1);
+            lines[first..].to_vec()
+        };
+        sidebar.notify("folds: denied".to_owned());
+        sidebar.notify("width: denied".to_owned());
+        let both = [" width: denied", " x dismisses, 1 more"];
+        assert_eq!(notes(&mut sidebar), both);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        assert_eq!(sidebar.key(&char('j'), moment(160_100)), Asked::Nothing);
+        assert_eq!(notes(&mut sidebar), both, "a key typed keeps the warnings");
+        assert_eq!(sidebar.key(&char('x'), moment(160_200)), Asked::Nothing);
+        assert_eq!(notes(&mut sidebar), [" folds: denied", " x dismisses"]);
+        assert_eq!(sidebar.key(&char('x'), moment(160_300)), Asked::Nothing);
+        assert_eq!(sidebar.notices.newest(), None);
+        assert_ne!(notes(&mut sidebar), [" folds: denied", " x dismisses"]);
+    }
+
+    #[test]
     fn an_issue_shows_in_the_notes_as_it_is_filed_and_then_what_came_of_it() {
         let mut sidebar = two_sessions();
         let notes = |sidebar: &mut Sidebar, at| {
@@ -14535,6 +14518,7 @@ mod tests {
             [
                 " issue in zed: gh: no GitHub r",
                 " emote; i has your words again",
+                " x dismisses",
                 " filed #355 in lune: A red but",
                 " ton; link copied",
             ]
@@ -14544,9 +14528,14 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.key(&char('j'), later);
         assert_eq!(
-            (sidebar.filed.as_ref(), sidebar.notice.as_ref()),
-            (None, None)
+            (sidebar.filed.as_ref(), sidebar.notices.newest()),
+            (
+                None,
+                Some("issue in zed: gh: no GitHub remote; i has your words again")
+            )
         );
+        sidebar.key(&char('x'), later);
+        assert_eq!(sidebar.notices.newest(), None);
         sidebar.filing(3, "lune");
         let stuck = Unfiled::InDoubt("gh: it did not answer in time".to_owned());
         sidebar.filed(3, "lune", &Err(stuck));
@@ -14556,6 +14545,7 @@ mod tests {
                 " issue in lune may be filed: g",
                 " h: it did not answer in time;",
                 "  i has your words, look first",
+                " x dismisses",
             ]
         );
     }
@@ -14720,11 +14710,11 @@ mod tests {
             sidebar.light(spot);
             type_in(&mut sidebar, "mg");
             assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing, "{note}");
-            assert_eq!(sidebar.notice.as_deref(), Some(note));
+            assert_eq!(sidebar.notices.newest(), Some(note));
             assert_eq!(sidebar.copied, None);
-            let _ = sidebar.clear_notice();
+            sidebar.edit(|state| state.notices = Notices::default());
             assert_eq!(open_pull(&mut sidebar, now), Asked::Nothing, "{note}");
-            assert_eq!(sidebar.notice.as_deref(), Some(note));
+            assert_eq!(sidebar.notices.newest(), Some(note));
         }
         for spot in [
             Spot::Local(Place::Session(listed("s", 10))),
@@ -14770,10 +14760,10 @@ mod tests {
         let note = "#5: luned says no link of it on github.com";
         type_in(&mut sidebar, "mg");
         assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
-        assert_eq!(sidebar.notice.as_deref(), Some(note));
+        assert_eq!(sidebar.notices.newest(), Some(note));
         assert_eq!(sidebar.copied, None);
         assert_eq!(open_pull(&mut sidebar, now), Asked::Nothing);
-        assert_eq!(sidebar.notice.as_deref(), Some(note));
+        assert_eq!(sidebar.notices.newest(), Some(note));
     }
 
     #[test]
@@ -14983,7 +14973,7 @@ mod tests {
         sidebar.place_rows(short);
         let drawn = sidebar.draw_rows(&mut Buffer::empty(short), short, test_wall());
         assert_eq!(number_spot(&drawn, 6), [] as [u16; 0]);
-        let _ = sidebar.clear_notice();
+        sidebar.edit(|state| state.notices = Notices::default());
 
         let area = Rect::new(0, 0, 32, 24);
         let left = MouseButton::Left;
@@ -15003,12 +14993,16 @@ mod tests {
         sidebar.notify("what goes wrong is kept in no log".to_owned());
         let _ = sidebar.unsay("no one reads");
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("what goes wrong is kept in no log")
         );
         sidebar.notify("no one reads".to_owned());
         let _ = sidebar.unsay("no one reads");
-        assert_eq!(sidebar.notice, None);
+        assert_eq!(
+            sidebar.notices.newest(),
+            Some("what goes wrong is kept in no log")
+        );
+        assert_eq!(sidebar.notices.more(), 0);
     }
 
     #[test]
@@ -15021,7 +15015,7 @@ mod tests {
         assert_eq!(sidebar.number_clicked(link()), Asked::Copy(link()));
         assert_eq!(sidebar.lit_spot().cloned(), here);
         assert_eq!(sidebar.keys, Keys::Terminal);
-        assert_eq!(sidebar.notice, None);
+        assert_eq!(sidebar.notices.newest(), Some("what went wrong before"));
 
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
@@ -15874,7 +15868,7 @@ mod tests {
         );
         assert_eq!(asked, Asked::Nothing);
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("menu: older:4 has it; nobody went")
         );
     }
@@ -15920,11 +15914,11 @@ mod tests {
         assert_eq!(sidebar.open().map(Menu::number), Some(number));
         sidebar.focus(Keys::Terminal, test_wall());
         assert!(sidebar.working.contains_key(&number));
-        let _ = sidebar.clear_notice();
+        sidebar.edit(|state| state.notices = Notices::default());
         sidebar.focus(Keys::Terminal, test_wall());
         assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
         assert!(sidebar.open().is_none());
-        assert_eq!(sidebar.notice.as_deref(), Some("#5 is on its way"));
+        assert_eq!(sidebar.notices.newest(), Some("#5 is on its way"));
         assert_eq!(
             sidebar.paste("https://github.com/lorenzolfm/lune/issues/6", test_wall()),
             Asked::Nothing
@@ -15940,7 +15934,7 @@ mod tests {
         assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
         assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
         assert_eq!(sidebar.open().map(Menu::number), Some(MenuId::of(2)));
-        assert_eq!(sidebar.notice, None);
+        assert_eq!(sidebar.notices.newest(), None);
         assert!(sidebar.working.is_empty());
     }
 
@@ -15962,7 +15956,7 @@ mod tests {
         };
         assert_eq!(pull(&mut picked), keyed);
         assert_eq!(pull(&mut picked), Asked::Nothing);
-        assert_eq!(picked.notice.as_deref(), Some("#5 is on its way"));
+        assert_eq!(picked.notices.newest(), Some("#5 is on its way"));
     }
 
     #[test]
@@ -15992,7 +15986,7 @@ mod tests {
             panic!("expected ResolveIssue, got {second:?}");
         };
         assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
-        assert_eq!(sidebar.notice.as_deref(), Some("#892 is on its way"));
+        assert_eq!(sidebar.notices.newest(), Some("#892 is on its way"));
         assert!(sidebar.open().is_none());
     }
 
@@ -16023,11 +16017,11 @@ mod tests {
         assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
         assert!(
             sidebar
-                .notice
-                .as_deref()
+                .notices
+                .newest()
                 .is_some_and(|note| note.contains("me@vps")),
             "unreachable remote error is surfaced as notice: {:?}",
-            sidebar.notice
+            sidebar.notices.newest()
         );
         assert!(
             !sidebar.working_on(),
@@ -16059,12 +16053,15 @@ mod tests {
             };
             assert_eq!(harness, FlowHarness::Pi, "{keys}");
             assert_eq!(asks.as_deref(), prompt, "{keys}");
-            assert_eq!(sidebar.notice, None, "{keys}");
+            assert_eq!(sidebar.notices.newest(), None, "{keys}");
         }
         let unrun = FlowHarness::of(agents::Harness::Codex).unwrap_err();
         let (sidebar, asked) = start(agents::Harness::Codex, "ms", char('a'));
         assert_eq!(asked, Asked::Nothing);
-        assert_eq!(sidebar.notice, Some(format!("ship: {unrun}")));
+        assert_eq!(
+            sidebar.notices.newest(),
+            Some(format!("ship: {unrun}").as_str())
+        );
 
         let (mut sidebar, asked) = start(agents::Harness::Codex, "mspdo it", enter);
         assert_eq!(asked, Asked::Nothing);
@@ -16205,7 +16202,7 @@ mod tests {
             Asked::Nothing
         );
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("menu: lorenzolfm/lune#5: gh failed")
         );
         assert!(sidebar.working.is_empty());
@@ -16317,7 +16314,10 @@ mod tests {
                     ready,
                 }),
             );
-            (matches!(asked, Asked::Make { .. }), sidebar.notice.clone())
+            (
+                matches!(asked, Asked::Make { .. }),
+                sidebar.notices.newest().map(str::to_owned),
+            )
         };
         let on_dev_docs = "#5's worktree is on dev-docs, not issue-5";
         assert_eq!(
@@ -16368,7 +16368,7 @@ mod tests {
             );
             assert_eq!(asked, Asked::Nothing);
             assert_eq!(floating_menu(&sidebar).is_some(), floats);
-            assert_eq!(sidebar.notice.as_deref(), None);
+            assert_eq!(sidebar.notices.newest(), None);
             let Asked::Pull {
                 wanted: Wanted::AsItIs,
                 ..
@@ -16450,7 +16450,7 @@ mod tests {
         type_in(&mut sidebar, "jmcf");
         assert!(sidebar.open().is_none());
         let why = "menu: terminal 2 runs `make` still, and what it prints is not over";
-        assert_eq!(sidebar.notice.as_deref(), Some(why));
+        assert_eq!(sidebar.notices.newest(), Some(why));
 
         type_in(&mut sidebar, "mc");
         let shells = |busy: Doing| {
@@ -16481,7 +16481,7 @@ mod tests {
         assert_eq!(sidebar.printed(MenuId::of(3), nothing()), Asked::Nothing);
         assert!(sidebar.open().is_none());
         let why = "menu: terminal 2's shell went on as lune read what `make` printed; ask again";
-        assert_eq!(sidebar.notice.as_deref(), Some(why));
+        assert_eq!(sidebar.notices.newest(), Some(why));
     }
 
     #[test]
@@ -16587,7 +16587,7 @@ mod tests {
         );
         assert_eq!(asked, Asked::Nothing);
         assert!(sidebar.working.is_empty());
-        let notice = sidebar.notice.as_deref().unwrap_or_default();
+        let notice = sidebar.notices.newest().unwrap_or_default();
         assert!(notice.starts_with("menu: /w/lune/issue-5 is "), "{notice}");
         let tail = "so no agent starts there; w opens it once #5 is pasted again";
         assert!(notice.ends_with(tail), "{notice}");
@@ -16900,7 +16900,7 @@ mod tests {
         float_a_menu(&mut sidebar);
         type_in(&mut sidebar, "wn");
         assert_eq!(
-            (floated(&sidebar).as_deref(), sidebar.notice.as_deref()),
+            (floated(&sidebar).as_deref(), sidebar.notices.newest()),
             (Some(wrong), None)
         );
         sidebar.close_note();
@@ -16910,18 +16910,22 @@ mod tests {
         type_in(&mut sidebar, "wn");
         sidebar.focus(Keys::Terminal, test_wall());
         assert_eq!(
-            (floated(&sidebar).as_deref(), sidebar.notice.as_deref()),
+            (floated(&sidebar).as_deref(), sidebar.notices.newest()),
             (None, Some(wrong))
         );
 
         sidebar.focus(Keys::Sidebar, test_wall());
         type_in(&mut sidebar, "mwn");
         assert_eq!(
-            (floated(&sidebar).as_deref(), sidebar.notice.as_deref()),
+            (floated(&sidebar).as_deref(), sidebar.notices.newest()),
             (None, Some(wrong))
         );
         float_a_menu(&mut sidebar);
-        assert!(sidebar.notice.is_none());
+        assert_eq!(
+            sidebar.notices.newest(),
+            Some(wrong),
+            "a menu opened leaves the notice for x to dismiss"
+        );
     }
 
     #[test]
@@ -17068,12 +17072,12 @@ mod tests {
         sidebar.step(1);
         type_in(&mut sidebar, "mbh");
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("brief: no agent in this view")
         );
         sidebar.step(1);
         type_in(&mut sidebar, "mbt");
-        assert_eq!(sidebar.notice.as_deref(), Some("brief: no agents in newer"));
+        assert_eq!(sidebar.notices.newest(), Some("brief: no agents in newer"));
         sidebar.step(-2);
         type_in(&mut sidebar, "h");
         let tab = WorktreePlace {
@@ -17129,7 +17133,7 @@ mod tests {
         sidebar.hear(renumbered);
         assert_eq!(sidebar.key(&char('h'), moment(160_000)), Asked::Nothing);
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("brief: no agent in this view")
         );
     }
@@ -17172,7 +17176,7 @@ mod tests {
                 Asked::Nothing,
                 "{key}"
             );
-            assert_eq!(sidebar.notice.as_deref(), Some(note), "{key}");
+            assert_eq!(sidebar.notices.newest(), Some(note), "{key}");
         }
 
         sidebar.light(Spot::Local(view_of("both", 10, 1)));
@@ -17289,7 +17293,7 @@ mod tests {
         let here = || Spot::Local(Place::Session(listed("main", 10)));
         sidebar.light(here());
         type_in(&mut sidebar, "mbt");
-        assert_eq!(sidebar.notice.as_deref(), Some("brief: no agents in main"));
+        assert_eq!(sidebar.notices.newest(), Some("brief: no agents in main"));
         sidebar.light(Spot::Remote(nixos(), view));
         type_in(&mut sidebar, "mb");
         let mut host = machines();
@@ -17297,7 +17301,7 @@ mod tests {
         sidebar.hear(host.clone());
         assert_eq!(sidebar.key(&char('h'), moment(160_000)), Asked::Nothing);
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("brief: luned does not reach nixos now")
         );
         sidebar.light(here());
@@ -17305,7 +17309,7 @@ mod tests {
         assert_eq!(sidebar.key(&char('e'), moment(160_000)), Asked::Nothing);
         let nowhere = "brief: no agents to brief you on; luned does not reach nixos, me@vps, pi \
                        now";
-        assert_eq!(sidebar.notice.as_deref(), Some(nowhere));
+        assert_eq!(sidebar.notices.newest(), Some(nowhere));
         sidebar.hear(machines());
         sidebar.light(session());
         type_in(&mut sidebar, "mb");
@@ -17313,7 +17317,7 @@ mod tests {
         sidebar.hear(host);
         assert_eq!(sidebar.key(&char('t'), moment(160_000)), Asked::Nothing);
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("brief: luned does not reach nixos now")
         );
     }
@@ -17531,7 +17535,7 @@ mod tests {
         let refused = Unchanged::Refused("luned refused".to_owned());
         sidebar.unclosed(&Machine::Local, &closes_nvim(), ticket, refused);
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("menu: not closed: luned refused")
         );
         assert_eq!(lit_place(sidebar), Some(tab_view_of("older", 10, 1, 2)));
@@ -17561,7 +17565,7 @@ mod tests {
         let late = Unchanged::InDoubt("luned did not answer in 15s".to_owned());
         sidebar.unclosed(&Machine::Local, &closes_nvim(), later, late);
         let maybe = "menu: luned did not answer in 15s, so the view may be closed";
-        assert_eq!(sidebar.notice.as_deref(), Some(maybe));
+        assert_eq!(sidebar.notices.newest(), Some(maybe));
         sidebar.hear(without_nvim());
         assert_eq!(
             lit_place(&sidebar),
@@ -18216,7 +18220,7 @@ mod tests {
         let mut sidebar = searched();
         sidebar.notify("first word".to_owned());
         framed(&mut sidebar, area);
-        assert_eq!(swept(&mut sidebar, area, (1, 25), (5, 25)), copied("first"));
+        assert_eq!(swept(&mut sidebar, area, (1, 24), (5, 24)), copied("first"));
         assert_eq!(reversed(&framed(&mut sidebar, area)).len(), 5);
         sidebar.copied(Copied::text(&excerpt("first")), moment(160_000).steady);
         assert_eq!(reversed(&framed(&mut sidebar, area)), []);
@@ -18241,7 +18245,7 @@ mod tests {
             dragged(&mut sidebar, area, (7, 6), (9, 6));
             let_go(&mut sidebar);
             assert!(!sidebar.pressed(), "case {case}");
-            assert_eq!(sidebar.notice.as_deref(), Some("a note"), "case {case}");
+            assert_eq!(sidebar.notices.newest(), Some("a note"), "case {case}");
             assert_eq!(reversed(&framed(&mut sidebar, area)), [], "case {case}");
             let up = sidebar.mouse_rows(
                 mouse(MouseEventKind::Up(MouseButton::Left), 9, 6),
@@ -18263,8 +18267,8 @@ mod tests {
         let _ = sidebar.lost(why.to_owned());
         sidebar.notify(notice.to_owned());
         framed(&mut sidebar, area);
-        let said = format!(" luned: {why}\n {notice}");
-        assert_eq!(swept(&mut sidebar, area, (0, 22), (30, 25)), copied(&said));
+        let said = format!(" luned: {why}\n {notice}\n x dismisses");
+        assert_eq!(swept(&mut sidebar, area, (0, 21), (30, 25)), copied(&said));
     }
 
     #[test]
@@ -18649,7 +18653,7 @@ mod tests {
         assert_eq!(sidebar.rebased(number, Ok(rebased)), Asked::Nothing);
         assert!(sidebar.open().is_none());
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("menu: fix is on origin/main already")
         );
 
@@ -18735,7 +18739,7 @@ mod tests {
         sidebar.key(&KeyEvent::from(KeyCode::Esc), now);
         assert_eq!(sidebar.pruned(number, changed), Asked::Nothing);
         let note = "menu: nothing deleted: what would go changed";
-        assert_eq!(sidebar.notice.as_deref(), Some(note));
+        assert_eq!(sidebar.notices.newest(), Some(note));
         type_in(&mut sidebar, "mw");
         let number = sidebar.open().expect("the menu").number();
         sidebar.key(&char('m'), now);
@@ -18752,7 +18756,7 @@ mod tests {
         );
         assert!(sidebar.open().is_none());
         let note = "menu: deleted 0 of 1 worktrees; one stays: it has a view";
-        assert_eq!(sidebar.notice.as_deref(), Some(note));
+        assert_eq!(sidebar.notices.newest(), Some(note));
         type_in(&mut sidebar, "mw");
         let number = sidebar.open().expect("the menu").number();
         sidebar.key(&char('m'), now);
@@ -18760,7 +18764,7 @@ mod tests {
         assert_eq!(sidebar.prunes(number, Ok(plan)), Asked::Nothing);
         assert!(sidebar.working.is_empty());
         let note = "menu: nothing deleted: the menu closed before you said yes; w m asks again";
-        assert_eq!(sidebar.notice.as_deref(), Some(note));
+        assert_eq!(sidebar.notices.newest(), Some(note));
     }
 
     #[test]
@@ -19055,7 +19059,7 @@ mod tests {
         assert_eq!(sidebar.key(&char('w'), moment(160_000)), Asked::Nothing);
         assert!(sidebar.open().is_none());
         let why = "menu: lorenzolfm/lune#5: luned does not reach me@vps now";
-        assert_eq!(sidebar.notice.as_deref(), Some(why));
+        assert_eq!(sidebar.notices.newest(), Some(why));
     }
 
     #[test]
@@ -19133,7 +19137,7 @@ mod tests {
             }
             assert_eq!(sidebar.key(&char('y'), moment(160_000)), Asked::Nothing);
             let refused = Some("menu: luned does not reach nixos now");
-            assert_eq!(sidebar.notice.as_deref(), refused, "answers: {answers}");
+            assert_eq!(sidebar.notices.newest(), refused, "answers: {answers}");
         }
     }
 
@@ -19262,7 +19266,7 @@ mod tests {
         type_in(&mut sidebar, "mw");
         assert_eq!(sidebar.key(&char('n'), moment(160_000)), Asked::Nothing);
         assert!(sidebar.open().is_none(), "no box asks for a branch");
-        let said = sidebar.notice.as_deref();
+        let said = sidebar.notices.newest();
         assert_eq!(
             said,
             Some("menu: notes is a folder, and its own is its one worktree")
@@ -19296,7 +19300,7 @@ mod tests {
         assert_eq!(sidebar.key(&char('n'), moment(160_000)), Asked::Nothing);
         let said = "menu: notes is a folder, and its own is its one worktree";
         assert!(matches!(sidebar.floating(), Some(Floating::Note(note)) if note == said));
-        assert_eq!(sidebar.notice, None);
+        assert_eq!(sidebar.notices.newest(), None);
     }
 
     #[test]
@@ -19684,9 +19688,9 @@ mod tests {
         };
         refused(&mut sidebar, 1);
         assert_eq!(projects_shown(&mut sidebar), ["bipa", "notes", "zed"]);
-        assert_eq!(sidebar.notice, Some(stale.clone()));
+        assert_eq!(sidebar.notices.newest(), Some(stale.as_str()));
 
-        let _ = sidebar.clear_notice();
+        sidebar.edit(|state| state.notices = Notices::default());
         assert_eq!(shift(&mut sidebar), moved(&[10, 20, 30], &[20, 10, 30], 2));
         refused(&mut sidebar, 1);
         assert_eq!(
@@ -19695,22 +19699,23 @@ mod tests {
             "an older refusal"
         );
         assert_eq!(
-            sidebar.notice, None,
+            sidebar.notices.newest(),
+            None,
             "a refusal a newer move replaced says nothing"
         );
         let elsewhere = Machine::Remote(nixos());
         let order = projects(&[20, 40], &[40, 20]);
         sidebar.unmoved(&elsewhere, 1, &order, stale.clone(), test_wall());
         assert_eq!(
-            sidebar.notice,
-            Some(stale.clone()),
+            sidebar.notices.newest(),
+            Some(stale.as_str()),
             "another machine's refusal says so"
         );
 
-        let _ = sidebar.clear_notice();
+        sidebar.edit(|state| state.notices = Notices::default());
         refused(&mut sidebar, 2);
         assert_eq!(projects_shown(&mut sidebar), ["bipa", "notes", "zed"]);
-        assert_eq!(sidebar.notice, Some(stale));
+        assert_eq!(sidebar.notices.newest(), Some(stale.as_str()));
     }
 
     #[test]
@@ -19726,7 +19731,7 @@ mod tests {
             "full",
             test_wall(),
         );
-        assert_eq!(sidebar.notice, Some("not moved: full".to_owned()));
+        assert_eq!(sidebar.notices.newest(), Some("not moved: full"));
         assert_eq!(
             projects_shown(&mut sidebar),
             ["notes", "bipa", "zed"],
@@ -19769,7 +19774,7 @@ mod tests {
         }
         assert_eq!(shift(&mut sidebar, 'J'), Asked::Nothing);
         let held = format!("not moved: luned has not answered the last {MOVES_MAX} moves");
-        assert_eq!(sidebar.notice, Some(held));
+        assert_eq!(sidebar.notices.newest(), Some(held.as_str()));
         assert_eq!(projects_shown(&mut sidebar), ["bipa", "notes", "zed"]);
 
         sidebar.moved(1, Some(version(1)), test_wall());
@@ -20231,8 +20236,8 @@ mod tests {
             &Err(luned::issues::Unfiled::Refused("no".to_owned())),
         );
         assert!(
-            sidebar.clear_notice(),
-            "refused filing leaves a notice to clear"
+            sidebar.edit(|state| state.notices.dismiss()),
+            "refused filing leaves a notice to dismiss"
         );
         assert!(
             title_at(&mut sidebar, 4, moment(160_300)).contains("⠋1"),
@@ -20771,32 +20776,23 @@ mod tests {
         };
         assert!(sidebar.floating_waits());
         sidebar.edit(|state| state.say("background note".to_owned()));
-        assert_eq!(
-            sidebar.leave_floating_waiting(),
-            LeftFloating::Left { kept_notice: true }
-        );
+        assert_eq!(sidebar.leave_floating_waiting(), LeftFloating::Left);
         assert!(sidebar.floating().is_none());
         assert_eq!(sidebar.holding(), Holding::Nothing);
         assert!(sidebar.working.contains_key(&menu));
-        assert_eq!(sidebar.notice.as_deref(), Some("background note"));
+        assert_eq!(sidebar.notices.newest(), Some("background note"));
 
         sidebar.focus(Keys::Sidebar, test_wall());
         let before = sidebar.lit_spot().cloned();
-        assert_eq!(
-            sidebar.key_keeping_notice(&char('j'), moment(163_000)),
-            Asked::Nothing
-        );
+        assert_eq!(sidebar.key(&char('j'), moment(163_000)), Asked::Nothing);
         assert_ne!(sidebar.lit_spot().cloned(), before);
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some("background note"),
             "pass-through sidebar key keeps a freshly promoted floating notice"
         );
-        assert_eq!(sidebar.key(&char('k'), moment(163_100)), Asked::Nothing);
-        assert!(
-            sidebar.notice.is_none(),
-            "the following sidebar key clears the notice as usual"
-        );
+        assert_eq!(sidebar.key(&char('x'), moment(163_100)), Asked::Nothing);
+        assert_eq!(sidebar.notices.newest(), None, "x dismisses the notice");
 
         let docked = "https://github.com/lorenzolfm/lune/issues/10";
         assert_eq!(sidebar.paste(docked, test_wall()), Asked::Nothing);
@@ -20838,7 +20834,7 @@ mod tests {
         );
         assert!(sidebar.working.is_empty());
         assert_eq!(
-            sidebar.notice.as_deref(),
+            sidebar.notices.newest(),
             Some(
                 "menu: terminal 1's shell went on as lune read what `cargo test` printed; ask again"
             )
@@ -21164,7 +21160,7 @@ mod tests {
     }
 
     #[test]
-    fn all_keys_scroll_uses_post_clear_bottom_room_when_a_notice_clears() {
+    fn all_keys_scroll_uses_the_bottom_room_left_once_a_notice_goes() {
         let mut sidebar = two_sessions();
         let wall = test_wall();
         let now = moment(160_000);
@@ -21176,7 +21172,10 @@ mod tests {
         for _ in 0..200 {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
-        sidebar.notify("a long error note ".repeat(8));
+        let note = "a long error note ".repeat(8);
+        sidebar.notify(note.clone());
+        assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
+        assert!(sidebar.unsay(&note));
         assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         assert_eq!(sidebar.key(&char('k'), now), Asked::Nothing);
 
