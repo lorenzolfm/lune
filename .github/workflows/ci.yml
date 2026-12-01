@@ -354,8 +354,37 @@ jobs:
           | jq -er '.inputs | .. | objects | .path | strings'
           | xargs -r nix build --out-link "$RUNNER_TEMP/inputs"
 
+      - name: Sample inotify instances
+        if: runner.os == 'Linux'
+        run: |
+          sysctl fs.inotify.max_user_instances fs.inotify.max_user_watches user.max_inotify_instances || true
+          ulimit -n; ulimit -Hn
+          systemctl show nix-daemon -p LimitNOFILE -p LimitNOFILESoft || true
+          cat > "$RUNNER_TEMP/sample.sh" <<'SH'
+          while :; do
+            ts=$(date +%T.%N | cut -c1-12)
+            find /proc/[0-9]*/fd -lname 'anon_inode:inotify' 2>/dev/null | cut -d/ -f3 | sort | uniq -c | while read n p; do
+              echo "$n $(stat -c %u /proc/$p 2>/dev/null) $(cat /proc/$p/comm 2>/dev/null)"
+            done | awk -v ts="$ts" '{t+=$1; u[$2]+=$1; c[$2":"$3]+=$1; k[$2":"$3]++} END {printf "%s total=%d |", ts, t; for (x in u) printf " uid%s=%d", x, u[x]; printf " |"; for (x in c) printf " %s=%d/%d", x, c[x], k[x]; print ""}'
+            sleep 0.2
+          done >> "$RUNNER_TEMP/inotify.log"
+          SH
+          sudo nohup bash "$RUNNER_TEMP/sample.sh" > /dev/null 2>&1 &
+          sleep 2
+          cat "$RUNNER_TEMP/inotify.log"
+
       - name: Build and test the daemon
         run: nix build -L ".#checks.${{ matrix.system }}.luned"
+
+      - name: Inotify peaks
+        if: always() && runner.os == 'Linux'
+        run: |
+          sudo pkill -f sample.sh || true
+          echo "samples: $(wc -l < "$RUNNER_TEMP/inotify.log")"
+          echo "--- top 15 by total"
+          sort -t= -k2 -n -r "$RUNNER_TEMP/inotify.log" | head -15
+          echo "--- first 3"
+          head -3 "$RUNNER_TEMP/inotify.log"
 
       - *attic-push
 
