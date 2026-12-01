@@ -5424,7 +5424,12 @@ impl SidebarState {
     }
 
     fn machine_row(&self, machine: &Machine) -> (&str, Option<&Away>, Heads) {
-        let found = self.rows.iter().find_map(|row| match row {
+        let found = self.listed_machine_row(machine);
+        found.expect("a machine's rows sit under its own")
+    }
+
+    fn listed_machine_row(&self, machine: &Machine) -> Option<(&str, Option<&Away>, Heads)> {
+        self.rows.iter().find_map(|row| match row {
             Row::Machine {
                 machine: of,
                 name,
@@ -5434,8 +5439,7 @@ impl SidebarState {
             Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } | Row::Making { .. } => {
                 None
             }
-        });
-        found.expect("a machine's rows sit under its own")
+        })
     }
 
     fn home_row(&self, at: usize) -> Option<usize> {
@@ -5634,6 +5638,9 @@ impl SidebarState {
     }
 
     fn set_fold(&mut self, spot: &Spot, folding: Folding, folded: bool, now: SystemTime) {
+        if let Spot::Making(..) = spot {
+            return;
+        }
         let machine = spot.machine();
         if folding == Folding::Machine {
             let (_, _, heads) = self.machine_row(&machine);
@@ -6666,7 +6673,7 @@ impl SidebarState {
                         .making
                         .get_mut(&menu)
                         .expect("the making was looked up");
-                    making.begin(opening);
+                    making.opens(opening);
                 }
                 self.menu_did_after(taken, Did::Stays(Menu::Waiting(waiting), wants))
             }
@@ -8712,7 +8719,7 @@ impl SidebarState {
             return None;
         }
         let machine = self.lit_spot()?.machine();
-        match self.machine_row(&machine) {
+        match self.listed_machine_row(&machine)? {
             (
                 name,
                 Some(Away::Unreached {
@@ -21684,6 +21691,43 @@ mod tests {
         assert!(sidebar.shown_making(None));
         assert_eq!(row(&sidebar), None, "a failure left goes");
         assert!(sidebar.making(menu).is_none());
+    }
+
+    #[test]
+    fn a_making_whose_machine_leaves_the_list_stays_lit_without_its_machine_row() {
+        let mut sidebar = fresh();
+        let far = Machine::Remote("far".parse().unwrap());
+        sidebar.hear(Host {
+            remotes: vec![remote("far", up(Vec::new(), Vec::new()))],
+            ..host(Vec::new(), Vec::new())
+        });
+        let work = Work::parse("https://github.com/lorenzolfm/lune/issues/9", None).unwrap();
+        let context = Context::of_machine(far.clone(), Origin::Sidebar);
+        let harness = sidebar.kept_harness();
+        let Asked::Making { menu, .. } = sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
+        else {
+            panic!("the tackle did not start");
+        };
+        assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
+        sidebar.hear(host(Vec::new(), Vec::new()));
+        let spot = Spot::Making(far, menu);
+        let header =
+            |row: &Row| matches!(row, Row::Machine { machine, .. } if *machine != Machine::Local);
+        assert!(!sidebar.rows.iter().any(header), "far has no row now");
+        assert_eq!(sidebar.rows.last().map(Row::spot), Some(spot.clone()));
+
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(spot.clone());
+        let lines = screen(&mut sidebar, true, 32, 12);
+        assert!(
+            lines.iter().any(|line| line.contains("#9 · being made")),
+            "{lines:?}"
+        );
+        for fold in [KeyCode::Left, KeyCode::Right] {
+            let asked = sidebar.key(&KeyEvent::from(fold), moment(160_000));
+            assert_eq!(asked, Asked::Nothing, "a making's row folds nothing");
+            assert_eq!(sidebar.lit_spot(), Some(&spot));
+        }
     }
 
     #[test]

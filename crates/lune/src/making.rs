@@ -41,6 +41,7 @@ pub struct Making {
     on: Machine,
     of: String,
     steps: Vec<Step>,
+    opening: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +68,7 @@ impl Making {
             on,
             of,
             steps: vec![asking],
+            opening: false,
         }
     }
 
@@ -137,9 +139,11 @@ impl Making {
         let _forgotten = self.steps.remove(oldest);
     }
 
-    pub fn begin(&mut self, said: &str) {
+    pub fn opens(&mut self, said: &str) {
+        assert!(!self.opening, "a making opens its worktree once");
         let said = Said::new(said.to_owned()).expect("what lune does is said in words");
         let _changed = self.told(Progress::doing(said));
+        self.opening = true;
     }
 
     #[must_use]
@@ -164,9 +168,10 @@ impl Making {
             Machine::Local => String::new(),
             Machine::Remote(destination) => format!(" on {destination}"),
         };
-        let title = match failed {
-            None => format!("Making a worktree of {}{at}", self.of),
-            Some(_) => format!("No worktree of {}{at} was made", self.of),
+        let title = match (failed, self.opening) {
+            (None, _) => format!("Making a worktree of {}{at}", self.of),
+            (Some(_), false) => format!("No worktree of {}{at} was made", self.of),
+            (Some(_), true) => format!("The worktree of {}{at} did not open", self.of),
         };
         let mut lines = vec![Line::from(Span::styled(title, bold)), Line::default()];
         if let Some(why) = failed {
@@ -296,7 +301,7 @@ mod tests {
             &["asking GitHub what #921 is", "fetching origin/main"]
         ));
         assert!(told(&mut making, &["fetching origin/main"]));
-        making.begin("opening the worktree");
+        making.opens("opening the worktree");
         assert_eq!(
             shown(&making)[..7],
             [
@@ -367,11 +372,15 @@ mod tests {
         ));
         assert!(told(&mut making, &["far: looking for a clone of o/n"]));
         assert!(told(&mut making, &[]));
-        making.begin("opening the worktree");
+        making.opens("opening the worktree");
         let unmade = making.fail("luned: the worktree did not open".to_owned());
         assert_eq!(
-            drawn_lines(Shown::Unmade(&unmade))[5..9],
+            drawn_lines(Shown::Unmade(&unmade))[1..9],
             [
+                "  The worktree of #7 did not open",
+                "",
+                "  ✗ luned: the worktree did not open",
+                "",
                 "  ✓ asking luned",
                 "  · looking for a clone of o/n",
                 "  ✓ far: looking for a clone of o/n",

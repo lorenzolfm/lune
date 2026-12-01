@@ -2558,6 +2558,9 @@ impl App {
                             self.follow(asked, now);
                             true
                         }
+                        Holder::Terminal if self.pane.right().and_then(Right::making).is_some() => {
+                            self.paste_beside_making(&text, now) | left
+                        }
                         Holder::Terminal => self.paste(&text) | left,
                         Holder::Log(_) => left,
                         Holder::Box(_) => unreachable!("a box takes the paste"),
@@ -2891,6 +2894,21 @@ impl App {
             }
             Some(Right::Making(_)) | None => false,
         }
+    }
+
+    #[must_use]
+    fn paste_beside_making(&mut self, text: &str, now: Moment) -> bool {
+        assert!(
+            matches!(self.holder(), Holder::Terminal),
+            "a making's view holds the keys it hands on"
+        );
+        if pull::Work::parse(text, None).is_none() {
+            return false;
+        }
+        self.give(SplitSide::Sidebar, None, now.system);
+        let asked = self.sidebar.paste(text, now.system);
+        self.follow(asked, now);
+        true
     }
 
     fn tell_focus(&mut self, has: bool) {
@@ -6790,6 +6808,14 @@ mod tests {
     }
 
     fn opening(app: &mut App, menu: MenuId, url: &str) {
+        let asked = opened(app, menu, url);
+        assert!(
+            matches!(asked, Asked::Make { menu: of, .. } if of == menu),
+            "{asked:?}"
+        );
+    }
+
+    fn opened(app: &mut App, menu: MenuId, url: &str) -> Asked {
         let link = pull::Link::parse(url).unwrap();
         let ready = pull::Ready {
             at: pull::At::Unopened,
@@ -6802,11 +6828,7 @@ mod tests {
             on: Machine::Local,
             ready,
         });
-        let asked = app.sidebar.pulled(menu, found);
-        assert!(
-            matches!(asked, Asked::Make { menu: of, .. } if of == menu),
-            "{asked:?}"
-        );
+        app.sidebar.pulled(menu, found)
     }
 
     fn made(app: &mut App, terminal: &mut TestTerminal, menu: MenuId, now: Moment) {
@@ -6911,6 +6933,62 @@ mod tests {
         assert!(app.sidebar.making(menu).is_none());
         let listed = sidebar_text(&mut app, now);
         assert!(!listed.contains("#921"), "{listed}");
+    }
+
+    #[test]
+    fn a_link_pasted_on_a_making_view_is_asked_of_in_the_sidebar_and_a_refused_opening_did_not_open()
+     {
+        use crate::menu::Pull;
+
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let mut tick = 0u64;
+        let mut next = || {
+            tick += 1;
+            let offset = Duration::from_secs(tick);
+            Moment {
+                steady: start + offset,
+                system: system + offset,
+            }
+        };
+
+        let now = next();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+
+        let url = "https://github.com/lorenzolfm/lune/issues/921";
+        let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, next());
+        assert!(matches!(app.holder(), Holder::Terminal));
+
+        let paste = |text: &str| Event::Input(Input::Paste(text.to_owned()));
+        app.handle_at(paste("plain text"), &mut terminal, next())
+            .unwrap();
+        assert!(
+            matches!(app.holder(), Holder::Terminal),
+            "text that names no work leaves the keys on the view"
+        );
+        let other = "https://github.com/lorenzolfm/lune/issues/922";
+        app.handle_at(paste(other), &mut terminal, next()).unwrap();
+        assert!(
+            matches!(app.holder(), Holder::Sidebar(Holding::Menu)),
+            "the sidebar asks what the pasted link is for"
+        );
+        assert_eq!(making_shown(&app), Some(menu), "the making stays shown");
+
+        let asked = opened(&mut app, menu, url);
+        app.naming = Naming::Busy;
+        let now = next();
+        app.follow(asked, now);
+        let shown = right_text(&mut app, now);
+        assert!(
+            shown.contains("The worktree of #921 did not open"),
+            "{shown}"
+        );
+        assert!(shown.contains("lune names a session already"), "{shown}");
     }
 
     #[test]
