@@ -1829,7 +1829,8 @@ mod tests {
                 .write(true)
                 .open(folder.path().join(folder::LOCK))
                 .unwrap();
-            lock.lock_shared().unwrap();
+            lock.try_lock()
+                .expect("a stub serves a folder no other stub holds, as luned does");
             let socket = folder.socket();
             let _ = std::fs::remove_file(&socket);
             let std_listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -2377,7 +2378,7 @@ mod tests {
     fn a_replaced_socket_rechecks_luned_s_build_and_never_caches_another_build() {
         let (_dir, folder) = temp_folder();
         let own = Stub::own();
-        let _old = own.serve(&folder);
+        let mut old = own.serve(&folder);
 
         let tasks = tasks::shared();
         tasks.block_on(async {
@@ -2389,7 +2390,8 @@ mod tests {
             assert!(kept(&folder).is_some());
 
             let next_own = Stub::own();
-            let next_served = next_own.serve(&folder);
+            old.lets_go_of_its_folder();
+            let mut next_served = next_own.serve(&folder);
             let Reached::Matched(second) = reach(&folder).await.unwrap() else {
                 panic!("a replaced own build did not match");
             };
@@ -2419,6 +2421,7 @@ mod tests {
             newer.version = "99.0.0".to_owned();
             newer.built = None;
             newer.pid = 4242;
+            next_served.lets_go_of_its_folder();
             let replaced = newer.serve(&folder);
 
             let Reached::Unmatched(unmatched) = reach(&folder).await.unwrap() else {
