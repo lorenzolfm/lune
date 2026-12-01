@@ -95,6 +95,9 @@ pub const PAUSE: Duration = Duration::from_millis(200);
 
 const GO: &str = "Go";
 const GO_KEYS: [(Label, &str); 1] = [(Label::char('g'), "First row")];
+const CLOSE: &str = "Close";
+const CLOSE_VIEW_KEYS: [(Label, &str); 1] = [(Label::char('d'), "This view")];
+const CLOSE_WORKTREE_KEYS: [(Label, &str); 1] = [(Label::char('d'), "This worktree")];
 
 const SELECTED_KEYS: [(Label, &str); 4] = [
     (Label::Two('j', 'k'), "Grow"),
@@ -2555,9 +2558,31 @@ enum ChordWait {
     Shown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closes {
+    View,
+    Worktree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lead {
+    Go,
+    Close(Closes),
+}
+
+impl Lead {
+    fn keys(self) -> (&'static str, &'static [(Label, &'static str)]) {
+        match self {
+            Lead::Go => (GO, &GO_KEYS),
+            Lead::Close(Closes::View) => (CLOSE, &CLOSE_VIEW_KEYS),
+            Lead::Close(Closes::Worktree) => (CLOSE, &CLOSE_WORKTREE_KEYS),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Pending {
-    First(ChordWait),
+    Chord(Lead, ChordWait),
     AllKeys(AllKeys),
 }
 
@@ -3634,7 +3659,7 @@ impl SidebarState {
         }
         let has_keys = self.has_keys();
         match &mut self.mode {
-            Mode::Pending(Pending::First(wait @ ChordWait::Until(_))) if has_keys => {
+            Mode::Pending(Pending::Chord(_, wait @ ChordWait::Until(_))) if has_keys => {
                 if let ChordWait::Until(shows) = *wait
                     && steady >= shows
                 {
@@ -3691,7 +3716,7 @@ impl SidebarState {
             (Mode::Afloat { .. } | Mode::AfloatNote(_), _) => Holding::Afloat,
             (_, true) => Holding::Press,
             (Mode::Idle | Mode::Pending(Pending::AllKeys(_)), false) => Holding::Nothing,
-            (Mode::Pending(Pending::First(_)), false) => Holding::Chord,
+            (Mode::Pending(Pending::Chord(..)), false) => Holding::Chord,
             (Mode::Search(_), false) => Holding::Search,
             (Mode::Reorder(_), false) => Holding::Reorder,
             (Mode::Menu(_), false) => Holding::Menu,
@@ -5591,7 +5616,7 @@ impl SidebarState {
             },
             pending => pending,
         };
-        let chord = matches!(pending, Some(Pending::First(_)));
+        let chord = matches!(pending, Some(Pending::Chord(..)));
         if let Mode::Reorder(_) = self.mode
             && let Some(asked) = self.selected_key(key, now.system)
         {
@@ -5610,10 +5635,19 @@ impl SidebarState {
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::Move(by)) => self.step(by),
                 Some(Top::Last) => self.end(true),
-                Some(Top::First) if matches!(pending, Some(Pending::First(_))) => {
+                Some(Top::First) if matches!(pending, Some(Pending::Chord(Lead::Go, _))) => {
                     self.end(false);
                 }
-                Some(Top::First) => self.pend(Pending::First(wait)),
+                Some(Top::First) => self.pend(Pending::Chord(Lead::Go, wait)),
+                Some(Top::Close) if key.kind == KeyEventKind::Repeat => {}
+                Some(Top::Close) if matches!(pending, Some(Pending::Chord(Lead::Close(_), _))) => {
+                    return self.close_lit();
+                }
+                Some(Top::Close) => {
+                    if let Some(closes) = self.closes_lit() {
+                        self.pend(Pending::Chord(Lead::Close(closes), wait));
+                    }
+                }
                 Some(Top::AllKeys) => self.pend(Pending::AllKeys(AllKeys::default())),
                 Some(Top::Fold(Some(folded))) => self.fold(folded, now.system),
                 Some(Top::Fold(None)) => self.toggle(now.system),
@@ -5634,7 +5668,7 @@ impl SidebarState {
 
     fn due(&self, now: Moment) -> Option<Instant> {
         let shows = match &self.mode {
-            Mode::Pending(Pending::First(ChordWait::Until(shows))) if self.has_keys() => {
+            Mode::Pending(Pending::Chord(_, ChordWait::Until(shows))) if self.has_keys() => {
                 Some(*shows)
             }
             Mode::Idle
@@ -5941,6 +5975,27 @@ impl SidebarState {
 
     fn lifting(&self, at: usize) -> Option<Movable> {
         Movable::of(self.rows[at].spot())
+    }
+
+    fn closes_lit(&self) -> Option<Closes> {
+        let spot = self.lit_spot()?;
+        self.row_of(spot)?;
+        match spot.place()? {
+            Place::View(_) => Some(Closes::View),
+            Place::Worktree(_) => Some(Closes::Worktree),
+            Place::Session(_) => None,
+        }
+    }
+
+    fn close_lit(&mut self) -> Asked {
+        let context = self.row_context();
+        let scope = match context.focus() {
+            Focus::View { view, .. } => Scope::View(view.view()),
+            Focus::Worktree { worktree, .. } => Scope::Worktree(worktree.place.worktree),
+            Focus::Machine | Focus::Project(_) => return Asked::Nothing,
+        };
+        let agent = self.agent_for(&context);
+        self.act_in_menu(&context, scope.action(), agent)
     }
 
     fn open_menu(&mut self) -> Asked {
@@ -8317,9 +8372,12 @@ impl SidebarState {
             Mode::Search(search) => Bottom::Search(search),
             _ if !self.has_keys() => Bottom::Nothing,
             Mode::Pending(Pending::AllKeys(all)) => Bottom::AllKeys(all),
-            Mode::Pending(Pending::First(ChordWait::Shown)) => Bottom::Keys(GO, &GO_KEYS),
+            Mode::Pending(Pending::Chord(lead, ChordWait::Shown)) => {
+                let (title, keys) = lead.keys();
+                Bottom::Keys(title, keys)
+            }
             Mode::Reorder(_) => Bottom::Keys(Action::Reorder.name(), &SELECTED_KEYS),
-            Mode::Idle | Mode::Pending(Pending::First(ChordWait::Until(_))) => Bottom::Hint,
+            Mode::Idle | Mode::Pending(Pending::Chord(_, ChordWait::Until(_))) => Bottom::Hint,
             Mode::Afloat { .. } | Mode::AfloatNote(_) => Bottom::Nothing,
         }
     }
@@ -10814,8 +10872,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_worktree_s_row_closes_the_worktree_with_its_views() {
+    fn two_worktrees() -> Sidebar {
         let mut sidebar = fresh();
         let fix = worktree_of(31, "fix", "/w/fix", &[1, 2]);
         let main = worktree_of(32, "main", "/w/main", &[3]);
@@ -10828,10 +10885,21 @@ mod tests {
             SystemTime::UNIX_EPOCH,
         );
         sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar
+    }
+
+    fn lune_worktree(id: u64) -> WorktreePlace {
+        WorktreePlace {
+            project: project_row("lune", 7),
+            worktree: WorktreeId::of(id).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_worktree_s_row_closes_the_worktree_with_its_views() {
+        let mut sidebar = two_worktrees();
         let worktree = WorktreeId::of(31).unwrap();
-        let project = project_row("lune", 7);
-        let place = Place::Worktree(WorktreePlace { project, worktree });
-        sidebar.light(Spot::Local(place));
+        sidebar.light(Spot::Local(Place::Worktree(lune_worktree(31))));
         type_in(&mut sidebar, "mw");
         let seen = [1, 2].map(|id| ViewId::of(id).unwrap()).to_vec();
         let views = [1, 2]
@@ -10850,12 +10918,89 @@ mod tests {
             Some(Lit::On(_)) | None => None,
         };
         let past = "the highlight lands past the worktree's views";
-        let main = WorktreePlace {
-            project: project_row("lune", 7),
-            worktree: WorktreeId::of(32).unwrap(),
-        };
-        let next = ViewPlace::new(main, ViewKey::terminal(3));
+        let next = ViewPlace::new(lune_worktree(32), ViewKey::terminal(3));
         assert_eq!(landing, Some(Spot::Local(Place::View(next))), "{past}");
+    }
+
+    #[test]
+    fn d_d_closes_the_highlighted_view_or_worktree() {
+        let mut sidebar = two_worktrees();
+        let view = ViewKey::terminal(1);
+        let place = Place::View(ViewPlace::new(lune_worktree(31), view));
+        sidebar.light(Spot::Local(place));
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Char('d'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        for _ in 0..3 {
+            assert_eq!(sidebar.key(&held, moment(160_000)), Asked::Nothing);
+        }
+        assert_eq!(
+            sidebar.holding(),
+            Holding::Nothing,
+            "a held d closes nothing"
+        );
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        let asked = sidebar.key(&char('d'), moment(160_000));
+        assert_eq!(asked, close_here(Act::View(view), 1));
+
+        sidebar.light(Spot::Local(Place::Worktree(lune_worktree(32))));
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        let act = Act::Worktree {
+            worktree: WorktreeId::of(32).unwrap(),
+            views: vec![ViewKey::terminal(3).terminal_key().unwrap()],
+            seen: vec![ViewId::of(3).unwrap()],
+            seen_browsers: Vec::new(),
+        };
+        let asked = sidebar.key(&char('d'), moment(160_000));
+        assert_eq!(asked, close_here(act, 2));
+    }
+
+    #[test]
+    fn d_names_what_a_second_d_closes_and_any_other_key_lets_it_go() {
+        let mut sidebar = two_worktrees();
+        let view = Place::View(ViewPlace::new(lune_worktree(31), ViewKey::terminal(1)));
+        sidebar.light(Spot::Local(view));
+        let pressed = moment(160_000);
+        sidebar.key(&char('d'), pressed);
+        assert_eq!(sidebar.holding(), Holding::Chord);
+        assert!(matches!(sidebar.bottom(), Bottom::Hint));
+        assert!(sidebar.ticked(pressed + PAUSE, true));
+        assert!(
+            matches!(sidebar.bottom(), Bottom::Keys(CLOSE, keys) if *keys == CLOSE_VIEW_KEYS),
+            "a paused d names the view it closes"
+        );
+        assert_eq!(sidebar.key(&char('j'), pressed), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        let next = Place::View(ViewPlace::new(lune_worktree(31), ViewKey::terminal(2)));
+        assert_eq!(lit_place(&sidebar), Some(next));
+        let worktree = Some(Place::Worktree(lune_worktree(32)));
+        sidebar.light(Spot::Local(Place::Worktree(lune_worktree(32))));
+        sidebar.key(&char('d'), pressed);
+        assert!(sidebar.ticked(pressed + PAUSE, true));
+        assert!(
+            matches!(sidebar.bottom(), Bottom::Keys(CLOSE, keys) if *keys == CLOSE_WORKTREE_KEYS),
+            "on a worktree's row it names the worktree"
+        );
+        assert_eq!(sidebar.key(&char('g'), pressed), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('d'), pressed), Asked::Nothing);
+        assert_eq!(
+            sidebar.key(&KeyEvent::from(KeyCode::Esc), pressed),
+            Asked::Nothing
+        );
+        assert_eq!(lit_place(&sidebar), worktree, "Esc lets the d go and stays");
+        assert!(sidebar.open().is_none());
+
+        let project = Place::Session(Listed::new_project("lune", 7));
+        sidebar.light(Spot::Local(project.clone()));
+        assert_eq!(sidebar.key(&char('d'), pressed), Asked::Nothing);
+        assert_eq!(
+            sidebar.holding(),
+            Holding::Nothing,
+            "a project's row waits for no d"
+        );
+        assert_eq!(sidebar.key(&char('d'), pressed), Asked::Nothing);
+        assert_eq!(lit_place(&sidebar), Some(project));
+        assert!(sidebar.open().is_none());
     }
 
     #[test]
@@ -14887,7 +15032,7 @@ mod tests {
         let now = moment(160_000);
         let mut sidebar = pulls();
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
-        for key in ['o', 'y', 'n', 'd', 'f', 'c', 'a', 'b', 'r', 't', 'w', 'p'] {
+        for key in ['o', 'y', 'n', 'f', 'c', 'a', 'b', 'r', 't', 'w', 'p'] {
             assert_eq!(
                 sidebar.key(&char(key), now),
                 Asked::Nothing,
@@ -20589,7 +20734,7 @@ mod tests {
         let _ = sidebar.draw(&mut buffer, area, shown_at.system);
         assert!(matches!(
             sidebar.mode,
-            Mode::Pending(Pending::First(ChordWait::Shown))
+            Mode::Pending(Pending::Chord(Lead::Go, ChordWait::Shown))
         ));
 
         let jumped_back = Moment {

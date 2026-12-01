@@ -105,9 +105,10 @@ impl std::fmt::Display for Label {
     }
 }
 
-pub(crate) const MOVES: [(Label, &str); 10] = [
+pub(crate) const MOVES: [(Label, &str); 11] = [
     (Label::Two('j', 'k'), "Next row, row before"),
     (Label::Two('g', 'g'), "First row"),
+    (Label::Two('d', 'd'), "Close the view or worktree"),
     (Label::char('G'), "Last row"),
     (Label::Two('h', 'l'), "Fold, unfold"),
     (Label::char(' '), "Fold or unfold"),
@@ -155,6 +156,7 @@ pub enum Top {
     Move(isize),
     Last,
     First,
+    Close,
     Shift(isize),
     Fold(Option<bool>),
     Menu,
@@ -168,6 +170,7 @@ impl Top {
             'j' => Some(Top::Move(1)),
             'k' => Some(Top::Move(-1)),
             'g' => Some(Top::First),
+            'd' => Some(Top::Close),
             'G' => Some(Top::Last),
             'J' => Some(Top::Shift(1)),
             'K' => Some(Top::Shift(-1)),
@@ -5145,7 +5148,7 @@ mod tests {
         assert_eq!(Top::of('a'), None);
         assert_eq!(Top::of('c'), None);
         assert_eq!(Top::of('r'), None);
-        assert_eq!(Top::of('d'), None);
+        assert_eq!(Top::of('d'), Some(Top::Close));
         assert_eq!(Top::of('b'), None);
     }
 
