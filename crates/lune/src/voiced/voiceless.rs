@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -13,21 +13,32 @@ pub struct Voiced(Never);
 
 pub enum Hearing {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeechFile(());
+
+impl SpeechFile {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "matches lune_voice::SpeechFile::new"
+    )]
+    pub fn new(path: PathBuf) -> Result<Self, String> {
+        if path.as_os_str().is_empty() {
+            return Err("the speech model path is empty".to_owned());
+        }
+        Ok(Self(()))
+    }
+}
+
 pub struct Ears {
     voiced: Voiced,
 }
 
-pub fn ears(voiced: Voiced) -> Ears {
+pub fn ears(voiced: Voiced, _: SpeechFile) -> Ears {
     Ears { voiced }
 }
 
 impl Ears {
-    pub fn hear(
-        &mut self,
-        _: &Path,
-        _: &Receiver<()>,
-        _: &dyn Fn(Hearing),
-    ) -> Result<String, String> {
+    pub fn hear(&mut self, _: &Receiver<()>, _: &dyn Fn(Hearing)) -> Result<String, String> {
         match self.voiced.0 {}
     }
 }
@@ -35,31 +46,47 @@ impl Ears {
 #[derive(Clone, Debug, Default)]
 pub struct Quiet {
     pub cut: Arc<AtomicBool>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only a voice reads whether it is held")
-    )]
+    #[expect(dead_code, reason = "only a voice reads whether it is held")]
     pub held: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VoiceFiles {
-    pub config: PathBuf,
-    pub tokenizer: PathBuf,
-    pub voice: PathBuf,
-    pub weights: PathBuf,
+pub struct VoiceFiles(());
+
+impl VoiceFiles {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "matches lune_voice::VoiceFiles::new"
+    )]
+    pub fn new(
+        config: PathBuf,
+        tokenizer: PathBuf,
+        voice: PathBuf,
+        weights: PathBuf,
+    ) -> Result<Self, String> {
+        let paths = [&config, &tokenizer, &voice, &weights];
+        if paths.iter().any(|path| path.as_os_str().is_empty()) {
+            return Err("a voice model path is empty".to_owned());
+        }
+        for (index, first) in paths.iter().enumerate() {
+            if paths[index + 1..].contains(first) {
+                return Err("voice model files must be distinct".to_owned());
+            }
+        }
+        Ok(Self(()))
+    }
 }
 
 pub struct Mouth {
     voiced: Voiced,
 }
 
-pub fn mouth(voiced: Voiced) -> Mouth {
+pub fn mouth(voiced: Voiced, _: VoiceFiles) -> Mouth {
     Mouth { voiced }
 }
 
 impl Mouth {
-    pub fn read(&mut self, _: &VoiceFiles, _: &str, _: &Quiet) -> Result<(), String> {
+    pub fn read(&mut self, _: &str, _: &Quiet) -> Result<(), String> {
         match self.voiced.0 {}
     }
 }

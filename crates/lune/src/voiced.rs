@@ -1,11 +1,12 @@
 #[cfg(feature = "voice")]
-pub use lune_voice::{Ears, Hearing, Mouth, Quiet, VoiceFiles};
+pub use lune_voice::{Ears, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles};
 
 #[cfg(not(feature = "voice"))]
 mod voiceless;
 #[cfg(not(feature = "voice"))]
 pub use voiceless::{
-    Ears, Hearing, NO_VOICE, Quiet, VoiceFiles, Voiced, ears, mouth, speakers_there,
+    Ears, Hearing, Mouth, NO_VOICE, Quiet, SpeechFile, VoiceFiles, Voiced, ears, mouth,
+    speakers_there,
 };
 
 use crate::speech::Spoken;
@@ -20,13 +21,13 @@ pub const VOICE: Result<Voiced, &str> = Ok(Voiced(()));
 pub const VOICE: Result<Voiced, &str> = Err(NO_VOICE);
 
 #[cfg(feature = "voice")]
-pub fn ears(_: Voiced) -> Ears {
-    Ears::default()
+pub fn ears(_: Voiced, model: SpeechFile) -> Ears {
+    Ears::new(model)
 }
 
 #[cfg(feature = "voice")]
-pub fn mouth(_: Voiced) -> Mouth {
-    Mouth::default()
+pub fn mouth(_: Voiced, files: VoiceFiles) -> Mouth {
+    Mouth::new(files)
 }
 
 #[cfg(feature = "voice")]

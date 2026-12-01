@@ -17,10 +17,15 @@ use crate::alerts::Key;
 use crate::aloud::NothingToRead;
 use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
+use crate::voiced::Voiced;
 
 const LOCK: &str = "alerts.lock";
 
 pub const SOCKET: &str = "alerts.sock";
+
+const VOICE_LOCK: &str = "voice.lock";
+
+pub const VOICE_SOCKET: &str = "voice.sock";
 
 const GROUPS: &str = "lune-";
 
@@ -39,15 +44,6 @@ const _: () =
 
 pub const NO_READER: &str = "this lune reads nothing aloud, and reaches no other that does";
 
-pub const VOICELESS_READER: &str =
-    "the lune that reads aloud for this one was built without a voice, so it reads nothing";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unread {
-    Nothing,
-    Voiceless,
-}
-
 pub enum Heard {
     Holding(File, Result<PathBuf, String>),
     Peering(PathBuf),
@@ -60,6 +56,17 @@ pub enum Peered {
     Focused,
     Unfocused,
     Looks(Vec<Key>),
+    Gone,
+}
+
+pub enum VoiceHeard {
+    Holding(Voiced, File, Result<PathBuf, String>),
+    Peering(Voiced, PathBuf),
+    Peer(Voiced, u64, VoicePeered),
+}
+
+pub enum VoicePeered {
+    Came(UnixStream),
     Dictating(bool),
     Gone,
 }
@@ -72,6 +79,10 @@ enum ToHolder {
     Looks(Vec<Key>),
     Clicked(Key),
     Goes(Goes),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToVoiceHolder {
     Selected(String),
     Brief(String),
     Stopped,
@@ -124,7 +135,11 @@ const WHOLE: &str = "-";
 enum FromHolder {
     Clicked(Key),
     Goes(Goes),
-    Unread(Unread),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FromVoiceHolder {
+    NothingToRead,
 }
 
 const SELECTION: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -139,17 +154,6 @@ impl ToHolder {
             "looks" => ToHolder::Looks(words.by_ref().map(key_of).collect::<Option<_>>()?),
             "clicked" => ToHolder::Clicked(key_of(words.next()?)?),
             "goes" => return Goes::parse(words).map(ToHolder::Goes),
-            "selected" => {
-                let selected = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
-                ToHolder::Selected(String::from_utf8(selected).ok()?)
-            }
-            "brief" => {
-                let brief = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
-                ToHolder::Brief(String::from_utf8(brief).ok()?)
-            }
-            "stopped" => ToHolder::Stopped,
-            "dictating" => ToHolder::Dictating(true),
-            "dictated" => ToHolder::Dictating(false),
             _ => return None,
         };
         words.next().is_none().then_some(line)
@@ -167,11 +171,6 @@ impl ToHolder {
             }
             ToHolder::Clicked(key) => clicked(key),
             ToHolder::Goes(going) => going.said(),
-            ToHolder::Selected(selected) => format!("selected {}\n", SELECTION.encode(selected)),
-            ToHolder::Brief(brief) => format!("brief {}\n", SELECTION.encode(brief)),
-            ToHolder::Stopped => "stopped\n".to_owned(),
-            ToHolder::Dictating(true) => "dictating\n".to_owned(),
-            ToHolder::Dictating(false) => "dictated\n".to_owned(),
         }
     }
 }
@@ -182,8 +181,6 @@ impl FromHolder {
         let line = match words.next()? {
             "clicked" => FromHolder::Clicked(key_of(words.next()?)?),
             "goes" => return Goes::parse(words).map(FromHolder::Goes),
-            "nothing-to-read" => FromHolder::Unread(Unread::Nothing),
-            "voiceless" => FromHolder::Unread(Unread::Voiceless),
             _ => return None,
         };
         words.next().is_none().then_some(line)
@@ -193,8 +190,56 @@ impl FromHolder {
         match self {
             FromHolder::Clicked(key) => clicked(key),
             FromHolder::Goes(going) => going.said(),
-            FromHolder::Unread(Unread::Nothing) => "nothing-to-read\n".to_owned(),
-            FromHolder::Unread(Unread::Voiceless) => "voiceless\n".to_owned(),
+        }
+    }
+}
+
+impl ToVoiceHolder {
+    fn parse(text: &str) -> Option<ToVoiceHolder> {
+        let mut words = text.split_whitespace();
+        let line = match words.next()? {
+            "selected" => {
+                let selected = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
+                ToVoiceHolder::Selected(String::from_utf8(selected).ok()?)
+            }
+            "brief" => {
+                let brief = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
+                ToVoiceHolder::Brief(String::from_utf8(brief).ok()?)
+            }
+            "stopped" => ToVoiceHolder::Stopped,
+            "dictating" => ToVoiceHolder::Dictating(true),
+            "dictated" => ToVoiceHolder::Dictating(false),
+            _ => return None,
+        };
+        words.next().is_none().then_some(line)
+    }
+
+    fn said(&self) -> String {
+        match self {
+            ToVoiceHolder::Selected(selected) => {
+                format!("selected {}\n", SELECTION.encode(selected))
+            }
+            ToVoiceHolder::Brief(brief) => format!("brief {}\n", SELECTION.encode(brief)),
+            ToVoiceHolder::Stopped => "stopped\n".to_owned(),
+            ToVoiceHolder::Dictating(true) => "dictating\n".to_owned(),
+            ToVoiceHolder::Dictating(false) => "dictated\n".to_owned(),
+        }
+    }
+}
+
+impl FromVoiceHolder {
+    fn parse(text: &str) -> Option<FromVoiceHolder> {
+        let mut words = text.split_whitespace();
+        let line = match words.next()? {
+            "nothing-to-read" => FromVoiceHolder::NothingToRead,
+            _ => return None,
+        };
+        words.next().is_none().then_some(line)
+    }
+
+    fn said(&self) -> String {
+        match self {
+            FromVoiceHolder::NothingToRead => "nothing-to-read\n".to_owned(),
         }
     }
 }
@@ -236,30 +281,70 @@ pub fn wait(events: ToLoop, luned: Result<PathBuf, String>) {
     });
 }
 
-fn take(path: &Path, events: &ToLoop) -> Result<(), String> {
+pub fn wait_voice(voiced: Voiced, events: ToLoop, folder: PathBuf) {
+    thread::spawn(move || {
+        if let Err(why) = take_voice(voiced, &folder, &events) {
+            let why = format!("nothing read aloud: {why}");
+            let _ = events.send(Event::Notice(why));
+        }
+    });
+}
+
+fn take_lock(
+    path: &Path,
+    lock_name: &str,
+    socket_name: &str,
+    events: &ToLoop,
+    peering: impl FnOnce(PathBuf) -> Event,
+    holding: impl FnOnce(File, Result<PathBuf, String>) -> Event,
+) -> Result<(), String> {
     let folder = checked(path)?;
-    let at = folder.join(LOCK);
+    let at = folder.join(lock_name);
     let lock = File::create(&at).map_err(|error| format!("{}: {error}", at.display()))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
-            if events
-                .send(Event::Peers(Heard::Peering(folder.join(SOCKET))))
-                .is_err()
-            {
+            if events.send(peering(folder.join(socket_name))).is_err() {
                 return Ok(());
             }
             lock.lock().map_err(|error| error.to_string())?;
         }
         Err(TryLockError::Error(error)) => return Err(error.to_string()),
     }
-    let socket = checked(path).map(|folder| folder.join(SOCKET));
-    let _ = events.send(Event::Peers(Heard::Holding(lock, socket)));
+    let socket = checked(path).map(|folder| folder.join(socket_name));
+    let _ = events.send(holding(lock, socket));
     Ok(())
+}
+
+fn take(path: &Path, events: &ToLoop) -> Result<(), String> {
+    take_lock(
+        path,
+        LOCK,
+        SOCKET,
+        events,
+        |socket| Event::Peers(Heard::Peering(socket)),
+        |lock, socket| Event::Peers(Heard::Holding(lock, socket)),
+    )
+}
+
+fn take_voice(voiced: Voiced, path: &Path, events: &ToLoop) -> Result<(), String> {
+    take_lock(
+        path,
+        VOICE_LOCK,
+        VOICE_SOCKET,
+        events,
+        |socket| Event::VoicePeers(VoiceHeard::Peering(voiced, socket)),
+        |lock, socket| Event::VoicePeers(VoiceHeard::Holding(voiced, lock, socket)),
+    )
 }
 
 pub fn listening(socket: &Path, events: &Events) -> Result<(), String> {
     listen(socket, events.to_loop()).map_err(|error| format!("{}: {error}", socket.display()))
+}
+
+pub fn listening_voice(voiced: Voiced, socket: &Path, events: &Events) -> Result<(), String> {
+    listen_voice(voiced, socket, events.to_loop())
+        .map_err(|error| format!("{}: {error}", socket.display()))
 }
 
 fn listen(socket: &Path, events: ToLoop) -> io::Result<()> {
@@ -284,31 +369,78 @@ fn listen(socket: &Path, events: ToLoop) -> io::Result<()> {
     Ok(())
 }
 
+fn listen_voice(voiced: Voiced, socket: &Path, events: ToLoop) -> io::Result<()> {
+    let _ = fs::remove_file(socket);
+    let listener = UnixListener::bind(socket)?;
+    thread::spawn(move || {
+        for (number, stream) in (0_u64..).zip(listener.incoming().flatten()) {
+            let Ok(writes) = stream.try_clone() else {
+                continue;
+            };
+            let _ = writes.set_write_timeout(Some(WRITES));
+            if events
+                .send(Event::VoicePeers(VoiceHeard::Peer(
+                    voiced,
+                    number,
+                    VoicePeered::Came(writes),
+                )))
+                .is_err()
+            {
+                return;
+            }
+            let events = events.clone();
+            thread::spawn(move || hear_voice(voiced, number, stream, &events));
+        }
+    });
+    Ok(())
+}
+
 fn hear(number: u64, stream: UnixStream, events: &ToLoop) {
     for line in lines(stream, ToHolder::parse) {
         let event = match line {
             ToHolder::Clicked(key) => Event::Clicked(key),
             ToHolder::Goes(going) => Event::Goes(going),
-            ToHolder::Selected(selected) => Event::ReadAloud {
-                from: number,
-                selected,
-            },
-            ToHolder::Brief(brief) => Event::ReadBrief {
-                from: number,
-                brief,
-            },
-            ToHolder::Stopped => Event::StopAloud,
             ToHolder::Unfocuses => Event::Peers(Heard::Peer(number, Peered::Unfocuses)),
             ToHolder::Focused => Event::Peers(Heard::Peer(number, Peered::Focused)),
             ToHolder::Unfocused => Event::Peers(Heard::Peer(number, Peered::Unfocused)),
             ToHolder::Looks(keys) => Event::Peers(Heard::Peer(number, Peered::Looks(keys))),
-            ToHolder::Dictating(now) => Event::Peers(Heard::Peer(number, Peered::Dictating(now))),
         };
         if events.send(event).is_err() {
             return;
         }
     }
     let _ = events.send(Event::Peers(Heard::Peer(number, Peered::Gone)));
+}
+
+fn hear_voice(voiced: Voiced, number: u64, stream: UnixStream, events: &ToLoop) {
+    for line in lines(stream, ToVoiceHolder::parse) {
+        let event = match line {
+            ToVoiceHolder::Selected(selected) => Event::ReadAloud {
+                voiced,
+                from: number,
+                selected,
+            },
+            ToVoiceHolder::Brief(brief) => Event::ReadBrief {
+                voiced,
+                from: number,
+                brief,
+            },
+            ToVoiceHolder::Stopped => Event::StopAloud(voiced),
+            ToVoiceHolder::Dictating(now) => Event::VoicePeers(VoiceHeard::Peer(
+                voiced,
+                number,
+                VoicePeered::Dictating(now),
+            )),
+        };
+        if events.send(event).is_err() {
+            return;
+        }
+    }
+    let _ = events.send(Event::VoicePeers(VoiceHeard::Peer(
+        voiced,
+        number,
+        VoicePeered::Gone,
+    )));
 }
 
 fn lines<L>(stream: UnixStream, parse: fn(&str) -> Option<L>) -> impl Iterator<Item = L> {
@@ -354,7 +486,6 @@ struct Last {
 struct Peer {
     stream: UnixStream,
     looks: Vec<Key>,
-    dictating: bool,
     unfocuses: bool,
 }
 
@@ -371,7 +502,6 @@ impl Peers {
                 let peer = Peer {
                     stream,
                     looks: Vec::new(),
-                    dictating: false,
                     unfocuses: false,
                 };
                 let other = self.peers.insert(number, peer);
@@ -402,11 +532,6 @@ impl Peers {
                     peer.looks = looks;
                 }
             }
-            Peered::Dictating(now) => {
-                if let Some(peer) = self.peers.get_mut(&number) {
-                    peer.dictating = now;
-                }
-            }
             Peered::Gone => self.gone(number),
         }
     }
@@ -433,10 +558,6 @@ impl Peers {
             .collect()
     }
 
-    pub fn dictating(&self) -> bool {
-        self.peers.values().any(|peer| peer.dictating)
-    }
-
     pub fn hand(&mut self, key: &Key) -> bool {
         self.hand_on(&FromHolder::Clicked(key.clone()))
     }
@@ -452,10 +573,6 @@ impl Peers {
         self.tell(number, line)
     }
 
-    pub fn unread(&mut self, number: u64, unread: Unread) {
-        self.tell(number, &FromHolder::Unread(unread));
-    }
-
     fn tell(&mut self, number: u64, line: &FromHolder) -> bool {
         let line = line.said();
         let told = (self.peers.get_mut(&number))
@@ -467,19 +584,66 @@ impl Peers {
     }
 }
 
+#[derive(Default)]
+pub struct VoicePeers {
+    peers: HashMap<u64, VoicePeer>,
+}
+
+struct VoicePeer {
+    stream: UnixStream,
+    dictating: bool,
+}
+
+impl Drop for VoicePeer {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+impl VoicePeers {
+    pub fn heard(&mut self, number: u64, peered: VoicePeered) {
+        match peered {
+            VoicePeered::Came(stream) => {
+                let peer = VoicePeer {
+                    stream,
+                    dictating: false,
+                };
+                let other = self.peers.insert(number, peer);
+                assert!(other.is_none(), "another connection has number {number}");
+            }
+            VoicePeered::Dictating(now) => {
+                if let Some(peer) = self.peers.get_mut(&number) {
+                    peer.dictating = now;
+                }
+            }
+            VoicePeered::Gone => {
+                self.peers.remove(&number);
+            }
+        }
+    }
+
+    pub fn dictating(&self) -> bool {
+        self.peers.values().any(|peer| peer.dictating)
+    }
+
+    pub fn nothing_to_read(&mut self, number: u64) {
+        let line = FromVoiceHolder::NothingToRead.said();
+        let told = (self.peers.get_mut(&number))
+            .is_some_and(|peer| peer.stream.write_all(line.as_bytes()).is_ok());
+        if !told {
+            self.peers.remove(&number);
+        }
+    }
+}
+
 pub struct Reaching {
     told: Sender<Tell>,
     looks: Vec<Key>,
-    dictating: bool,
 }
 
 enum Tell {
     Focus(bool),
     Looks(Vec<Key>),
-    Selected(String),
-    Brief(String),
-    Stopped,
-    Dictating(bool),
 }
 
 impl Reaching {
@@ -489,26 +653,11 @@ impl Reaching {
         Reaching {
             told,
             looks: Vec::new(),
-            dictating: false,
         }
     }
 
     pub fn focus(&mut self, focused: bool) {
         let _ = self.told.send(Tell::Focus(focused));
-    }
-
-    pub fn selected(&self, selected: &str) {
-        let end = selected.floor_char_boundary(SELECTED_BYTES);
-        let _ = self.told.send(Tell::Selected(selected[..end].to_owned()));
-    }
-
-    pub fn brief(&self, brief: &str) {
-        let end = brief.floor_char_boundary(SELECTED_BYTES);
-        let _ = self.told.send(Tell::Brief(brief[..end].to_owned()));
-    }
-
-    pub fn stopped(&self) {
-        let _ = self.told.send(Tell::Stopped);
     }
 
     pub fn looks(&mut self, looks: &[Key]) {
@@ -517,11 +666,52 @@ impl Reaching {
             let _ = self.told.send(Tell::Looks(looks.to_vec()));
         }
     }
+}
+
+pub struct VoiceReaching {
+    _voiced: Voiced,
+    told: Sender<VoiceTell>,
+    dictating: bool,
+}
+
+enum VoiceTell {
+    Selected(String),
+    Brief(String),
+    Stopped,
+    Dictating(bool),
+}
+
+impl VoiceReaching {
+    pub fn to(voiced: Voiced, socket: PathBuf, events: ToLoop) -> VoiceReaching {
+        let (told, telling) = mpsc::channel();
+        thread::spawn(move || reach_voice(&socket, &telling, &events));
+        VoiceReaching {
+            _voiced: voiced,
+            told,
+            dictating: false,
+        }
+    }
+
+    pub fn selected(&self, selected: &str) {
+        let end = selected.floor_char_boundary(SELECTED_BYTES);
+        let _ = self
+            .told
+            .send(VoiceTell::Selected(selected[..end].to_owned()));
+    }
+
+    pub fn brief(&self, brief: &str) {
+        let end = brief.floor_char_boundary(SELECTED_BYTES);
+        let _ = self.told.send(VoiceTell::Brief(brief[..end].to_owned()));
+    }
+
+    pub fn stopped(&self) {
+        let _ = self.told.send(VoiceTell::Stopped);
+    }
 
     pub fn dictating(&mut self, dictating: bool) {
         if self.dictating != dictating {
             self.dictating = dictating;
-            let _ = self.told.send(Tell::Dictating(dictating));
+            let _ = self.told.send(VoiceTell::Dictating(dictating));
         }
     }
 }
@@ -531,25 +721,16 @@ fn unreached(events: &ToLoop) {
 }
 
 fn reach(socket: &Path, telling: &Receiver<Tell>, mut focused: bool, events: &ToLoop) {
-    let (mut looks, mut dictating) = (Vec::new(), false);
+    let mut looks = Vec::new();
     loop {
         if let Ok(stream) = UnixStream::connect(socket)
-            && !talk(
-                &stream,
-                telling,
-                &mut focused,
-                &mut looks,
-                &mut dictating,
-                events,
-            )
+            && !talk(&stream, telling, &mut focused, &mut looks, events)
         {
             return;
         }
         match telling.recv_timeout(AGAIN) {
             Ok(Tell::Focus(now)) => focused = now,
             Ok(Tell::Looks(now)) => looks = now,
-            Ok(Tell::Dictating(now)) => dictating = now,
-            Ok(Tell::Selected(_) | Tell::Brief(_) | Tell::Stopped) => unreached(events),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -561,7 +742,6 @@ fn talk(
     telling: &Receiver<Tell>,
     focused: &mut bool,
     looks: &mut Vec<Key>,
-    dictating: &mut bool,
     events: &ToLoop,
 ) -> bool {
     let _ = stream.set_write_timeout(Some(WRITES));
@@ -573,10 +753,6 @@ fn talk(
                 let event = match line {
                     FromHolder::Clicked(key) => Event::Clicked(key),
                     FromHolder::Goes(going) => Event::Goes(going),
-                    FromHolder::Unread(Unread::Nothing) => Event::Notice(NothingToRead.to_string()),
-                    FromHolder::Unread(Unread::Voiceless) => {
-                        Event::Notice(VOICELESS_READER.to_owned())
-                    }
                 };
                 if events.send(event).is_err() {
                     break;
@@ -586,17 +762,9 @@ fn talk(
         });
     }
     let tell = |line: ToHolder| (&*stream).write_all(line.said().as_bytes()).is_ok();
-    let key = |line: ToHolder| {
-        let told = tell(line);
-        if !told {
-            unreached(events);
-        }
-        told
-    };
     let mut talking = tell(ToHolder::Unfocuses)
         && tell(ToHolder::Looks(looks.clone()))
-        && (!*focused || tell(ToHolder::Focused))
-        && (!*dictating || tell(ToHolder::Dictating(true)));
+        && (!*focused || tell(ToHolder::Focused));
     while talking {
         match telling.recv_timeout(AGAIN) {
             Ok(Tell::Focus(now)) => {
@@ -611,12 +779,75 @@ fn talk(
                 *looks = now;
                 talking = tell(ToHolder::Looks(looks.clone()));
             }
-            Ok(Tell::Selected(selected)) => talking = key(ToHolder::Selected(selected)),
-            Ok(Tell::Brief(brief)) => talking = key(ToHolder::Brief(brief)),
-            Ok(Tell::Stopped) => talking = key(ToHolder::Stopped),
-            Ok(Tell::Dictating(now)) => {
+            Err(RecvTimeoutError::Timeout) => talking = !gone.load(Ordering::Relaxed),
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = stream.shutdown(Shutdown::Both);
+                return false;
+            }
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    true
+}
+
+fn reach_voice(socket: &Path, telling: &Receiver<VoiceTell>, events: &ToLoop) {
+    let mut dictating = false;
+    loop {
+        if let Ok(stream) = UnixStream::connect(socket)
+            && !talk_voice(&stream, telling, &mut dictating, events)
+        {
+            return;
+        }
+        match telling.recv_timeout(AGAIN) {
+            Ok(VoiceTell::Dictating(now)) => dictating = now,
+            Ok(VoiceTell::Selected(_) | VoiceTell::Brief(_) | VoiceTell::Stopped) => {
+                unreached(events);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn talk_voice(
+    stream: &UnixStream,
+    telling: &Receiver<VoiceTell>,
+    dictating: &mut bool,
+    events: &ToLoop,
+) -> bool {
+    let _ = stream.set_write_timeout(Some(WRITES));
+    let gone = Arc::new(AtomicBool::new(false));
+    if let Ok(reads) = stream.try_clone() {
+        let (gone, events) = (Arc::clone(&gone), events.clone());
+        thread::spawn(move || {
+            for line in lines(reads, FromVoiceHolder::parse) {
+                let event = match line {
+                    FromVoiceHolder::NothingToRead => Event::Notice(NothingToRead.to_string()),
+                };
+                if events.send(event).is_err() {
+                    break;
+                }
+            }
+            gone.store(true, Ordering::Relaxed);
+        });
+    }
+    let tell = |line: ToVoiceHolder| (&*stream).write_all(line.said().as_bytes()).is_ok();
+    let key = |line: ToVoiceHolder| {
+        let told = tell(line);
+        if !told {
+            unreached(events);
+        }
+        told
+    };
+    let mut talking = !*dictating || tell(ToVoiceHolder::Dictating(true));
+    while talking {
+        match telling.recv_timeout(AGAIN) {
+            Ok(VoiceTell::Selected(selected)) => talking = key(ToVoiceHolder::Selected(selected)),
+            Ok(VoiceTell::Brief(brief)) => talking = key(ToVoiceHolder::Brief(brief)),
+            Ok(VoiceTell::Stopped) => talking = key(ToVoiceHolder::Stopped),
+            Ok(VoiceTell::Dictating(now)) => {
                 *dictating = now;
-                talking = tell(ToHolder::Dictating(now));
+                talking = tell(ToVoiceHolder::Dictating(now));
             }
             Err(RecvTimeoutError::Timeout) => talking = !gone.load(Ordering::Relaxed),
             Err(RecvTimeoutError::Disconnected) => {
@@ -695,13 +926,6 @@ mod tests {
             ToHolder::Unfocused,
             ToHolder::Looks(Vec::new()),
             ToHolder::Looks(vec![key(41), far(7)]),
-            ToHolder::Selected(String::new()),
-            ToHolder::Selected("two words\nand a line é".to_owned()),
-            ToHolder::Brief(String::new()),
-            ToHolder::Brief("You have 2 sessions open:\n- lune: done é".to_owned()),
-            ToHolder::Stopped,
-            ToHolder::Dictating(true),
-            ToHolder::Dictating(false),
             ToHolder::Clicked(far(7)),
             ToHolder::Goes(going(None, None)),
             ToHolder::Goes(going(Some(9), Some("me@my-vps"))),
@@ -721,21 +945,21 @@ mod tests {
             "looks other-41",
             "clicked",
             "clicked lune-1 lune-2",
-            "brief !!",
             "goes",
             "goes 1 2",
             "goes 0000000000000000 0000000000000002 -",
             "goes 0000000000000001 0000000000000002 x",
             "goes 0000000000000001 0000000000000002 - me@my-vps more",
+            "focused x",
+            "stopped",
+            "dictating",
         ];
-        for text in unsaid.into_iter().chain(["focused x"]) {
+        for text in unsaid {
             assert_eq!(ToHolder::parse(text), None, "{text:?}");
         }
         let back = [
             FromHolder::Clicked(far(7)),
             FromHolder::Goes(going(Some(9), Some("me@my-vps"))),
-            FromHolder::Unread(Unread::Nothing),
-            FromHolder::Unread(Unread::Voiceless),
         ];
         for line in back {
             assert_eq!(
@@ -753,16 +977,40 @@ mod tests {
             FromHolder::Goes(going(None, None)).said(),
             ToHolder::Goes(going(None, None)).said()
         );
-        for unread in [Unread::Nothing, Unread::Voiceless] {
-            assert_eq!(ToHolder::parse(&FromHolder::Unread(unread).said()), None);
-        }
-        for text in [
-            ToHolder::Stopped.said().as_str(),
-            "clicked",
-            "nothing-to-read x",
-            "voiceless x",
-        ] {
+        for text in ["clicked", "nothing-to-read", "voiceless"] {
             assert_eq!(FromHolder::parse(text), None, "{text:?}");
+        }
+
+        let voice_lines = [
+            ToVoiceHolder::Selected(String::new()),
+            ToVoiceHolder::Selected("two words\nand a line é".to_owned()),
+            ToVoiceHolder::Brief(String::new()),
+            ToVoiceHolder::Brief("You have 2 sessions open:\n- lune: done é".to_owned()),
+            ToVoiceHolder::Stopped,
+            ToVoiceHolder::Dictating(true),
+            ToVoiceHolder::Dictating(false),
+        ];
+        for line in voice_lines {
+            assert_eq!(
+                ToVoiceHolder::parse(&line.said()),
+                Some(line.clone()),
+                "{:?}",
+                line.said()
+            );
+        }
+        for text in ["", "hello", "brief !!", "focused", "nothing-to-read"] {
+            assert_eq!(ToVoiceHolder::parse(text), None, "{text:?}");
+        }
+        assert_eq!(
+            FromVoiceHolder::parse(&FromVoiceHolder::NothingToRead.said()),
+            Some(FromVoiceHolder::NothingToRead)
+        );
+        for text in [
+            ToVoiceHolder::Stopped.said().as_str(),
+            "nothing-to-read x",
+            "voiceless",
+        ] {
+            assert_eq!(FromVoiceHolder::parse(text), None, "{text:?}");
         }
     }
 
@@ -905,27 +1153,59 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "voice")]
+    fn next_voice_within(patience: Patience, heard: &Receiver<Event>) -> (u64, VoicePeered) {
+        patience.heard_first(
+            "the lune holding the voice lock hears it",
+            heard,
+            |event| match event {
+                Event::VoicePeers(VoiceHeard::Peer(_, number, peered)) => Some((number, peered)),
+                _ => None,
+            },
+        )
+    }
+
+    #[cfg(feature = "voice")]
+    fn hear_voice_until(
+        heard: &Receiver<Event>,
+        peers: &mut VoicePeers,
+        done: impl Fn(&VoicePeers) -> bool,
+    ) {
+        let patience = Patience::begun();
+        while !done(peers) {
+            let (number, peered) = next_voice_within(patience, heard);
+            peers.heard(number, peered);
+        }
+    }
+
+    #[cfg(feature = "voice")]
+    fn voiced() -> Voiced {
+        crate::voiced::VOICE.expect("voice feature is enabled")
+    }
+
+    #[cfg(feature = "voice")]
     #[test]
-    fn the_key_that_stops_reaches_the_lune_that_holds_the_lock() {
+    fn the_key_that_stops_reaches_the_lune_that_holds_the_voice_lock() {
         let folder = tempfile::tempdir().expect("a folder");
-        let socket = folder.path().join(SOCKET);
+        let socket = folder.path().join(VOICE_SOCKET);
         let (events, heard) = crate::host::events();
-        listen(&socket, events.to_loop()).expect("it listens");
+        listen_voice(voiced(), &socket, events.to_loop()).expect("it listens");
         let (clicks, _clicked) = crate::host::events();
-        let reaching = Reaching::to(socket, false, clicks.to_loop());
+        let reaching = VoiceReaching::to(voiced(), socket, clicks.to_loop());
         reaching.stopped();
-        let stops = |event| matches!(event, Event::StopAloud).then_some(());
+        let stops = |event| matches!(event, Event::StopAloud(_)).then_some(());
         let () = Patience::begun().heard_first("the key that stops", &heard, stops);
     }
 
+    #[cfg(feature = "voice")]
     #[test]
-    fn a_brief_to_read_reaches_the_lune_that_holds_the_lock() {
+    fn a_brief_to_read_reaches_the_lune_that_holds_the_voice_lock() {
         let folder = tempfile::tempdir().expect("a folder");
-        let socket = folder.path().join(SOCKET);
+        let socket = folder.path().join(VOICE_SOCKET);
         let (events, heard) = crate::host::events();
-        listen(&socket, events.to_loop()).expect("it listens");
+        listen_voice(voiced(), &socket, events.to_loop()).expect("it listens");
         let (clicks, _clicked) = crate::host::events();
-        let reaching = Reaching::to(socket, false, clicks.to_loop());
+        let reaching = VoiceReaching::to(voiced(), socket, clicks.to_loop());
         let brief = "You have 1 session open:\n- lune: done é";
         reaching.brief(brief);
         let briefs = |event| match event {
@@ -936,6 +1216,7 @@ mod tests {
         assert_eq!(read, brief);
     }
 
+    #[cfg(feature = "voice")]
     fn note(heard: &Receiver<Event>) -> String {
         Patience::begun().heard_first("it says why", heard, |event| match event {
             Event::Notice(note) => Some(note),
@@ -943,12 +1224,13 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn a_key_of_what_is_read_aloud_that_reaches_no_lune_says_so() {
         let folder = tempfile::tempdir().expect("a folder");
-        let socket = folder.path().join(SOCKET);
+        let socket = folder.path().join(VOICE_SOCKET);
         let (events, heard) = crate::host::events();
-        let reaching = Reaching::to(socket.clone(), false, events.to_loop());
+        let reaching = VoiceReaching::to(voiced(), socket.clone(), events.to_loop());
         reaching.stopped();
         assert_eq!(note(&heard), NO_READER);
         reaching.selected("words");
@@ -958,19 +1240,17 @@ mod tests {
 
         let listener = UnixListener::bind(&socket).expect("it listens");
         let (stream, _) = listener.accept().expect("the other comes");
-        let mut said = lines(stream, ToHolder::parse);
-        assert_eq!(said.next(), Some(ToHolder::Unfocuses));
-        assert_eq!(said.next(), Some(ToHolder::Looks(Vec::new())));
-        drop((said, listener));
+        drop((stream, listener));
         reaching.stopped();
         assert_eq!(note(&heard), NO_READER);
     }
 
-    fn came(heard: &Receiver<Event>, peers: &mut Peers) -> u64 {
+    #[cfg(feature = "voice")]
+    fn voice_came(heard: &Receiver<Event>, peers: &mut VoicePeers) -> u64 {
         let patience = Patience::begun();
         loop {
-            let (number, peered) = next_within(patience, heard);
-            let came = matches!(peered, Peered::Came(_));
+            let (number, peered) = next_voice_within(patience, heard);
+            let came = matches!(peered, VoicePeered::Came(_));
             peers.heard(number, peered);
             if came {
                 return number;
@@ -978,51 +1258,36 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "voice")]
     fn read_aloud(heard: &Receiver<Event>) -> (u64, String) {
         Patience::begun().heard_first("what to read aloud", heard, |event| match event {
-            Event::ReadAloud { from, selected } => Some((from, selected)),
+            Event::ReadAloud { from, selected, .. } => Some((from, selected)),
             _ => None,
         })
     }
 
+    #[cfg(feature = "voice")]
     #[test]
-    fn the_lune_that_holds_the_lock_tells_only_the_one_that_asked_it_has_nothing_to_read() {
+    fn the_lune_that_holds_the_voice_lock_tells_only_the_one_that_asked_it_has_nothing_to_read() {
         let folder = tempfile::tempdir().expect("a folder");
-        let socket = folder.path().join(SOCKET);
+        let socket = folder.path().join(VOICE_SOCKET);
         let (events, heard) = crate::host::events();
-        listen(&socket, events.to_loop()).expect("it listens");
-        let mut peers = Peers::default();
+        listen_voice(voiced(), &socket, events.to_loop()).expect("it listens");
+        let mut peers = VoicePeers::default();
         let (asker_events, asker_heard) = crate::host::events();
-        let asker = Reaching::to(socket.clone(), false, asker_events.to_loop());
-        let asker_number = came(&heard, &mut peers);
+        let asker = VoiceReaching::to(voiced(), socket.clone(), asker_events.to_loop());
+        let asker_number = voice_came(&heard, &mut peers);
         let (other_events, other_heard) = crate::host::events();
-        let _other = Reaching::to(socket, false, other_events.to_loop());
-        assert_ne!(came(&heard, &mut peers), asker_number);
+        let _other = VoiceReaching::to(voiced(), socket, other_events.to_loop());
+        assert_ne!(voice_came(&heard, &mut peers), asker_number);
 
         asker.selected("");
         assert_eq!(read_aloud(&heard), (asker_number, String::new()));
-        peers.unread(asker_number, Unread::Nothing);
+        peers.nothing_to_read(asker_number);
         assert_eq!(note(&asker_heard), NothingToRead.to_string());
         never("the other lune is told something", || {
             other_heard.try_recv().ok().map(drop)
         });
-    }
-
-    #[test]
-    fn a_lune_without_a_voice_that_holds_the_lock_tells_the_one_that_asked_why() {
-        let folder = tempfile::tempdir().expect("a folder");
-        let socket = folder.path().join(SOCKET);
-        let (events, heard) = crate::host::events();
-        listen(&socket, events.to_loop()).expect("it listens");
-        let mut peers = Peers::default();
-        let (asker_events, asker_heard) = crate::host::events();
-        let asker = Reaching::to(socket, false, asker_events.to_loop());
-        let asker_number = came(&heard, &mut peers);
-
-        asker.selected("read this");
-        assert_eq!(read_aloud(&heard), (asker_number, "read this".to_owned()));
-        peers.unread(asker_number, Unread::Voiceless);
-        assert_eq!(note(&asker_heard), VOICELESS_READER);
     }
 
     fn relay(at: &Path, holder: PathBuf, stopped: Receiver<()>) {
@@ -1054,11 +1319,9 @@ mod tests {
         let (clicks, _clicked) = crate::host::events();
         let mut reaching = Reaching::to(relayed, true, clicks.to_loop());
         reaching.looks(&[key(41)]);
-        reaching.dictating(true);
 
         let mut peers = Peers::default();
-        let known =
-            |peers: &Peers| peers.focused() && peers.looks() == [key(41)] && peers.dictating();
+        let known = |peers: &Peers| peers.focused() && peers.looks() == [key(41)];
         hear_until(&heard, &mut peers, known);
         let Some(Last { number: first, .. }) = peers.last else {
             panic!("its window has the focus");
@@ -1107,44 +1370,66 @@ mod tests {
         assert_eq!(socket_after_waiting(&folder, open), Err(refused));
     }
 
+    #[cfg(feature = "voice")]
     #[test]
-    fn the_lune_that_holds_the_lock_knows_you_dictate_in_another_until_it_goes() {
+    fn the_lune_that_holds_the_voice_lock_knows_you_dictate_in_another_until_it_goes() {
         let folder = tempfile::tempdir().expect("a folder");
-        let socket = folder.path().join(SOCKET);
+        let socket = folder.path().join(VOICE_SOCKET);
         let (clicks, _clicked) = crate::host::events();
-        let mut reaching = Reaching::to(socket.clone(), false, clicks.to_loop());
+        let mut reaching = VoiceReaching::to(voiced(), socket.clone(), clicks.to_loop());
         reaching.dictating(true);
         let (events, heard) = crate::host::events();
-        listen(&socket, events.to_loop()).expect("it listens");
+        listen_voice(voiced(), &socket, events.to_loop()).expect("it listens");
 
-        let mut peers = Peers::default();
+        let mut peers = VoicePeers::default();
         assert!(!peers.dictating());
-        hear_until(&heard, &mut peers, Peers::dictating);
+        hear_voice_until(&heard, &mut peers, VoicePeers::dictating);
         reaching.dictating(false);
-        hear_until(&heard, &mut peers, |peers| !peers.dictating());
+        hear_voice_until(&heard, &mut peers, |peers| !peers.dictating());
         reaching.dictating(true);
-        hear_until(&heard, &mut peers, Peers::dictating);
+        hear_voice_until(&heard, &mut peers, VoicePeers::dictating);
         drop(reaching);
-        hear_until(&heard, &mut peers, |peers| !peers.dictating());
+        hear_voice_until(&heard, &mut peers, |peers| !peers.dictating());
         assert!(peers.peers.is_empty());
     }
 
+    #[cfg(feature = "voice")]
     #[test]
-    fn a_lune_that_comes_to_hold_the_lock_is_told_you_dictate_in_another() {
+    fn a_lune_that_comes_to_hold_the_voice_lock_is_told_you_dictate_in_another() {
         let folder = tempfile::tempdir().expect("a folder");
-        let socket = folder.path().join(SOCKET);
+        let socket = folder.path().join(VOICE_SOCKET);
         let (clicks, _clicked) = crate::host::events();
-        let mut reaching = Reaching::to(socket.clone(), false, clicks.to_loop());
+        let mut reaching = VoiceReaching::to(voiced(), socket.clone(), clicks.to_loop());
         let first = UnixListener::bind(&socket).expect("it listens");
         let (stream, _) = first.accept().expect("the other comes");
         reaching.dictating(true);
-        assert!(lines(stream, ToHolder::parse).any(|line| line == ToHolder::Dictating(true)));
+        assert!(
+            lines(stream, ToVoiceHolder::parse).any(|line| line == ToVoiceHolder::Dictating(true))
+        );
         drop(first);
 
         let (events, heard) = crate::host::events();
-        listen(&socket, events.to_loop()).expect("another listens");
-        let mut second = Peers::default();
-        hear_until(&heard, &mut second, Peers::dictating);
+        listen_voice(voiced(), &socket, events.to_loop()).expect("another listens");
+        let mut second = VoicePeers::default();
+        hear_voice_until(&heard, &mut second, VoicePeers::dictating);
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn holding_the_alerts_lock_does_not_block_the_voice_lock() {
+        let root = tempfile::tempdir().expect("a folder");
+        let folder = root.path().join("lune");
+        let alerts =
+            File::create(checked(&folder).expect("a folder").join(LOCK)).expect("an alerts lock");
+        alerts.try_lock().expect("alerts lock is held");
+
+        let (events, heard) = crate::host::events();
+        take_voice(voiced(), &folder, &events.to_loop()).expect("voice lock succeeds");
+        let event = lune_waits::heard("it holds the voice lock", &heard);
+        assert!(
+            matches!(event, Event::VoicePeers(VoiceHeard::Holding(_, _, Ok(_)))),
+            "holding alerts.lock must not block acquiring voice.lock"
+        );
     }
 
     #[test]

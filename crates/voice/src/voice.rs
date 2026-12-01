@@ -20,57 +20,69 @@ const TAIL: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoiceFiles {
-    pub config: PathBuf,
-    pub tokenizer: PathBuf,
-    pub voice: PathBuf,
-    pub weights: PathBuf,
+    config: PathBuf,
+    tokenizer: PathBuf,
+    voice: PathBuf,
+    weights: PathBuf,
 }
 
-#[derive(Default)]
+impl VoiceFiles {
+    pub fn new(
+        config: PathBuf,
+        tokenizer: PathBuf,
+        voice: PathBuf,
+        weights: PathBuf,
+    ) -> Result<Self, String> {
+        let paths = [&config, &tokenizer, &voice, &weights];
+        if paths.iter().any(|path| path.as_os_str().is_empty()) {
+            return Err("a voice model path is empty".to_owned());
+        }
+        for (index, first) in paths.iter().enumerate() {
+            if paths[index + 1..].contains(first) {
+                return Err("voice model files must be distinct".to_owned());
+            }
+        }
+        Ok(Self {
+            config,
+            tokenizer,
+            voice,
+            weights,
+        })
+    }
+}
+
 pub struct Mouth {
-    loaded: Option<(VoiceFiles, Synth)>,
+    files: VoiceFiles,
+    loaded: Option<Synth>,
 }
 
 impl Mouth {
-    pub fn read(&mut self, model: &VoiceFiles, text: &str, quiet: &Quiet) -> Result<(), String> {
-        read(&mut self.loaded, model, text, quiet)
-    }
-}
-
-fn assert_valid_files(files: &VoiceFiles) {
-    let paths = [
-        &files.config,
-        &files.tokenizer,
-        &files.voice,
-        &files.weights,
-    ];
-    for path in paths {
-        assert!(!path.as_os_str().is_empty(), "a voice model path is empty");
-    }
-    for (index, first) in paths.iter().enumerate() {
-        for second in &paths[index + 1..] {
-            assert_ne!(first, second, "voice model files must be distinct");
+    #[must_use]
+    pub fn new(files: VoiceFiles) -> Self {
+        Self {
+            files,
+            loaded: None,
         }
+    }
+
+    pub fn read(&mut self, text: &str, quiet: &Quiet) -> Result<(), String> {
+        read(&self.files, &mut self.loaded, text, quiet)
     }
 }
 
 fn read(
-    loaded: &mut Option<(VoiceFiles, Synth)>,
     model: &VoiceFiles,
+    loaded: &mut Option<Synth>,
     text: &str,
     quiet: &Quiet,
 ) -> Result<(), String> {
-    assert_valid_files(model);
-    if let Some((files, _)) = loaded {
-        assert_eq!(&*files, model, "the voice model changed once loaded");
-    }
     if quiet.cut.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let synth = if let Some((_, synth)) = loaded {
+    let synth = if let Some(synth) = loaded {
         synth
     } else {
-        &mut loaded.insert((model.clone(), load(model)?)).1
+        loaded.insert(load(model)?)
     };
     let failed = |error: ptts::Error| format!("the voice failed: {error}");
     let mut speaker = Speaker::open(synth.sample_rate(), quiet.clone())?;
@@ -87,7 +99,6 @@ fn read(
 }
 
 fn load(model: &VoiceFiles) -> Result<Synth, String> {
-    assert_valid_files(model);
     start_pool_with(
         PoolConfig {
             workers: THREADS - 1,
@@ -113,41 +124,44 @@ mod tests {
     use super::*;
 
     fn sample_files() -> VoiceFiles {
-        VoiceFiles {
-            config: PathBuf::from("config.json"),
-            tokenizer: PathBuf::from("tokenizer.json"),
-            voice: PathBuf::from("voice.safetensors"),
-            weights: PathBuf::from("model.gguf"),
-        }
+        VoiceFiles::new(
+            PathBuf::from("config.json"),
+            PathBuf::from("tokenizer.json"),
+            PathBuf::from("voice.safetensors"),
+            PathBuf::from("model.gguf"),
+        )
+        .expect("valid voice files")
     }
 
     #[test]
-    fn valid_files_pass_the_precondition_and_cut_returns_early() {
-        let mut mouth = Mouth::default();
+    fn cut_returns_early_without_loading_the_model() {
+        let mut mouth = Mouth::new(sample_files());
         let quiet = Quiet::default();
         quiet.cut.store(true, Ordering::Relaxed);
-        assert_eq!(mouth.read(&sample_files(), "hello", &quiet), Ok(()));
+        assert_eq!(mouth.read("hello", &quiet), Ok(()));
     }
 
     #[test]
-    #[should_panic(expected = "a voice model path is empty")]
-    fn empty_file_path_panics_before_cut_returns_early() {
-        let mut mouth = Mouth::default();
-        let quiet = Quiet::default();
-        quiet.cut.store(true, Ordering::Relaxed);
-        let mut files = sample_files();
-        files.weights = PathBuf::new();
-        let _ = mouth.read(&files, "hello", &quiet);
+    fn voice_files_rejects_an_empty_path() {
+        let err = VoiceFiles::new(
+            PathBuf::from("config.json"),
+            PathBuf::from("tokenizer.json"),
+            PathBuf::from("voice.safetensors"),
+            PathBuf::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "a voice model path is empty");
     }
 
     #[test]
-    #[should_panic(expected = "voice model files must be distinct")]
-    fn duplicate_file_paths_panic_before_cut_returns_early() {
-        let mut mouth = Mouth::default();
-        let quiet = Quiet::default();
-        quiet.cut.store(true, Ordering::Relaxed);
-        let mut files = sample_files();
-        files.tokenizer = files.config.clone();
-        let _ = mouth.read(&files, "hello", &quiet);
+    fn voice_files_rejects_duplicate_paths() {
+        let err = VoiceFiles::new(
+            PathBuf::from("config.json"),
+            PathBuf::from("config.json"),
+            PathBuf::from("voice.safetensors"),
+            PathBuf::from("model.gguf"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "voice model files must be distinct");
     }
 }

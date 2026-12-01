@@ -9,7 +9,7 @@ use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::models::{self, Pin};
-use crate::voiced::{self, Quiet, VoiceFiles, Voiced};
+use crate::voiced::{self, Mouth, Quiet, VoiceFiles, Voiced};
 
 macro_rules! of_revision {
     ($file:literal) => {
@@ -79,10 +79,18 @@ impl Voice {
     pub fn start(voiced: Voiced, held: Arc<AtomicBool>) -> Voice {
         let (jobs, taken) = mpsc::channel::<Job>();
         thread::spawn(move || {
-            let mut mouth = voiced::mouth(voiced);
+            let mut mouth: Option<Mouth> = None;
             for job in taken {
                 let Job { text, quiet, ended } = job;
-                ended.pay(files().and_then(|model| mouth.read(&model, &text, &quiet)));
+                let read = match &mut mouth {
+                    Some(mouth) => mouth.read(&text, &quiet),
+                    None => files().and_then(|files| {
+                        mouth
+                            .insert(voiced::mouth(voiced, files))
+                            .read(&text, &quiet)
+                    }),
+                };
+                ended.pay(read);
             }
         });
         Voice { jobs, held, voiced }
@@ -131,10 +139,10 @@ impl Drop for Reading {
 }
 
 fn files() -> Result<VoiceFiles, String> {
-    Ok(VoiceFiles {
-        config: CONFIG.path()?,
-        tokenizer: TOKENIZER.path()?,
-        voice: VOICE.path()?,
-        weights: WEIGHTS.path()?,
-    })
+    VoiceFiles::new(
+        CONFIG.path()?,
+        TOKENIZER.path()?,
+        VOICE.path()?,
+        WEIGHTS.path()?,
+    )
 }

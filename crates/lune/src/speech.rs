@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::mpsc::{self, Receiver, SendError, Sender};
 use std::thread;
 
@@ -7,7 +8,7 @@ use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events, ToLoop};
 use crate::models::{self, Pin};
-use crate::voiced::{self, Ears, Voiced};
+use crate::voiced::{self, Ears, SpeechFile, Voiced};
 
 const PINS: [Pin; 1] = [Pin {
     file: "parakeet-unified-en-0.6b-Q8_0.gguf",
@@ -42,7 +43,7 @@ pub struct Speech {
 }
 
 struct Job {
-    number: u64,
+    number: NonZeroU64,
     events: ToLoop,
     stop: Receiver<()>,
     ended: Due<String>,
@@ -52,15 +53,15 @@ impl Speech {
     pub fn start(voiced: Voiced) -> Speech {
         let (jobs, taken) = mpsc::channel::<Job>();
         thread::spawn(move || {
-            let mut ears = voiced::ears(voiced);
+            let mut ears: Option<Ears> = None;
             for job in taken {
-                listen(&mut ears, job);
+                listen(voiced, &mut ears, job);
             }
         });
         Speech { jobs, voiced }
     }
 
-    pub fn listen(&mut self, number: u64, events: &Events) -> Listening {
+    pub fn listen(&mut self, number: NonZeroU64, events: &Events) -> Listening {
         let (listening, stop) = Listening::new();
         let ended = Due::new(events, move |ended| Event::Spoken {
             number,
@@ -104,7 +105,7 @@ impl Listening {
     }
 }
 
-fn listen(ears: &mut Ears, job: Job) {
+fn listen(voiced: Voiced, ears: &mut Option<Ears>, job: Job) {
     let Job {
         number,
         events,
@@ -115,9 +116,12 @@ fn listen(ears: &mut Ears, job: Job) {
         let spoken = Spoken::from(heard);
         let _ = events.send(Event::Spoken { number, spoken });
     };
-    ended.pay(
-        PINS[0]
+    let heard = match ears {
+        Some(ears) => ears.hear(&stop, &said),
+        None => PINS[0]
             .path()
-            .and_then(|model| ears.hear(&model, &stop, &said)),
-    );
+            .and_then(SpeechFile::new)
+            .and_then(|model| ears.insert(voiced::ears(voiced, model)).hear(&stop, &said)),
+    };
+    ended.pay(heard);
 }

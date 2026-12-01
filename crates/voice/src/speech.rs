@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,46 +38,50 @@ pub enum Hearing {
     Words(String),
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeechFile(PathBuf);
+
+impl SpeechFile {
+    pub fn new(path: PathBuf) -> Result<Self, String> {
+        if path.as_os_str().is_empty() {
+            return Err("the speech model path is empty".to_owned());
+        }
+        Ok(Self(path))
+    }
+}
+
 pub struct Ears {
-    loaded: Option<(PathBuf, Session)>,
+    model: SpeechFile,
+    loaded: Option<Session>,
 }
 
 impl Ears {
-    pub fn hear(
-        &mut self,
-        model: &Path,
-        stop: &Receiver<()>,
-        said: &dyn Fn(Hearing),
-    ) -> Result<String, String> {
-        heard(&mut self.loaded, model, stop, said)
+    #[must_use]
+    pub fn new(model: SpeechFile) -> Self {
+        Self {
+            model,
+            loaded: None,
+        }
+    }
+
+    pub fn hear(&mut self, stop: &Receiver<()>, said: &dyn Fn(Hearing)) -> Result<String, String> {
+        heard(&self.model, &mut self.loaded, stop, said)
     }
 }
 
 fn heard(
-    loaded: &mut Option<(PathBuf, Session)>,
-    model: &Path,
+    model: &SpeechFile,
+    loaded: &mut Option<Session>,
     stop: &Receiver<()>,
     said: &dyn Fn(Hearing),
 ) -> Result<String, String> {
-    assert!(
-        !model.as_os_str().is_empty(),
-        "the speech model path is not empty"
-    );
-    if let Some((path, _)) = loaded {
-        assert_eq!(
-            path.as_path(),
-            model,
-            "the speech model changed once loaded"
-        );
-    }
     let (sender, heard) = mpsc::channel();
     let mic = Mic::open(sender)?;
-    let session = if let Some((_, session)) = loaded {
+    let session = if let Some(session) = loaded {
         session
     } else {
         said(Hearing::Loading);
-        &mut loaded.insert((model.to_owned(), load(model)?)).1
+        loaded.insert(load(model)?)
     };
     let mut stream = session
         .stream(&RunOptions::default(), &StreamOptions::default())
@@ -141,11 +145,8 @@ fn heard(
     Ok(text)
 }
 
-fn load(path: &Path) -> Result<Session, String> {
-    assert!(
-        !path.as_os_str().is_empty(),
-        "the speech model path is not empty"
-    );
+fn load(model: &SpeechFile) -> Result<Session, String> {
+    let path = model.0.as_path();
     transcribe_cpp::disable_logging();
     let model = Model::load(path).map_err(|error| {
         format!(
@@ -249,6 +250,12 @@ mod tests {
         assert!(!loudest.heard());
         loudest.hear(last);
         assert!(loudest.heard());
+    }
+
+    #[test]
+    fn speech_file_rejects_an_empty_path() {
+        assert!(SpeechFile::new(PathBuf::new()).is_err());
+        assert!(SpeechFile::new(PathBuf::from("model.gguf")).is_ok());
     }
 
     #[test]
