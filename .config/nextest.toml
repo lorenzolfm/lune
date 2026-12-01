@@ -4,6 +4,7 @@ fail-fast = false
 [[profile.default.overrides]]
 filter = """
 test(=git::pending_checks_are_asked_about_again_soon_and_stand_stale_where_gh_fails)
+or test(=git::a_pull_request_s_head_pushed_from_elsewhere_is_fetched_at_once)
 or test(=layouts::the_restores_that_wait_out_their_pause_hold_side_by_side)
 or test(=demand::the_waits_of_half_a_minute_hold_side_by_side)
 or test(=resume::missing_explicit_cwd_skips_resume_and_tried_prevents_retry_after_failure)
@@ -21,6 +22,7 @@ priority = 100
 default-filter = """
 not test(=demand::the_waits_of_half_a_minute_hold_side_by_side)
 and not test(=git::pending_checks_are_asked_about_again_soon_and_stand_stale_where_gh_fails)
+and not test(=git::a_pull_request_s_head_pushed_from_elsewhere_is_fetched_at_once)
 and not test(=layouts::the_restores_that_wait_out_their_pause_hold_side_by_side)
 and not test(=git::a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does)
 and not test(=git::pull_requests_are_polled_where_gh_does_not_listen)

@@ -8,6 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use lune_domain::flows::GitOid;
 #[cfg(test)]
 use lune_protocol::github::State;
 
@@ -463,19 +464,24 @@ fn remote_default(common: &Directory, remote: &str) -> Result<Option<String>, St
     Ok(named.map(str::to_owned))
 }
 
-fn remote_heads(common: &Directory, remote: &str) -> Result<HashMap<String, String>, String> {
+fn remote_heads(common: &Directory, remote: &str) -> Result<HashMap<String, GitOid>, String> {
     let mut git = Git::of(common, "ls-remote");
     git.arg("--heads");
     let said = says(git.named([remote]).run_alone(GIT_SAYS), "ls-remote")?;
     let said = String::from_utf8_lossy(&said);
-    let heads = said.lines().filter_map(|line| {
-        let (head, name) = line.split_once('\t')?;
-        Some((
-            name.strip_prefix("refs/heads/")?.to_owned(),
-            head.to_owned(),
-        ))
-    });
-    Ok(heads.collect())
+    let mut heads = HashMap::new();
+    for line in said.lines() {
+        let Some((head, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(name) = name.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        let head = GitOid::parse(head)
+            .map_err(|why| format!("ls-remote {remote} said {name} is at {why}"))?;
+        heads.insert(name.to_owned(), head);
+    }
+    Ok(heads)
 }
 
 fn push_urls(common: &Directory, remote: &str) -> Result<Vec<String>, String> {
@@ -500,7 +506,7 @@ fn push_urls(common: &Directory, remote: &str) -> Result<Vec<String>, String> {
 
 struct Remotes<'a> {
     common: &'a Directory,
-    heads: HashMap<String, Result<HashMap<String, String>, String>>,
+    heads: HashMap<String, Result<HashMap<String, GitOid>, String>>,
     urls: HashMap<String, Result<Vec<String>, String>>,
     logins: HashMap<String, Result<String, String>>,
 }
@@ -656,7 +662,7 @@ pub(crate) fn plan(
         goes.push(Goes {
             folder,
             branch,
-            head: pulled.head,
+            head: pulled.head.into(),
             number,
             pushed,
             bytes: None,
@@ -713,7 +719,7 @@ fn sorted_out<'a>(
     let mut going = Vec::new();
     for (on, pulled) in merged {
         let (folder, number) = (on.listed.path.clone(), pulled.pull_request.number().get());
-        let why = match stays(on.listed, all, &pulled.head, occupied) {
+        let why = match stays(on.listed, all, pulled.head.as_str(), occupied) {
             Ok(why) => why,
             Err(why) => {
                 plan.unasked.push(Unasked { folder, why });
@@ -1082,6 +1088,7 @@ pub fn told(on: Option<On>, dir: &Directory, agreed: &BTreeSet<Deleting>) -> Pru
 mod tests {
 
     use lune_domain::agent::Harness;
+    use lune_domain::flows::GitOid;
     use lune_protocol::github::{PullPage, PullRequest};
 
     use crate::github::RepositoryName;
@@ -1354,6 +1361,10 @@ mod tests {
         );
     }
 
+    const ABC: &str = "abcabcabcabcabcabcabcabcabcabcabcabcabca";
+
+    const DEF: &str = "defdefdefdefdefdefdefdefdefdefdefdefdefd";
+
     fn pulled(author: Option<&str>, head: &str) -> Pulled {
         let page = PullPage::parse("https://github.com/o/n/pull/1").unwrap();
         Pulled {
@@ -1364,7 +1375,7 @@ mod tests {
             },
             base_name: "main".to_owned(),
             head_name: "origin-branch".to_owned(),
-            head: head.to_owned(),
+            head: GitOid::parse(head).unwrap(),
             author: author.map(str::to_owned),
             head_repository: Some(RepositoryName {
                 host: "github.com".to_owned(),
@@ -1383,18 +1394,18 @@ mod tests {
         let ok = |remote: &str, head: &str| {
             Ok(HashMap::from([(
                 format!("{remote}-branch"),
-                head.to_owned(),
+                GitOid::parse(head).unwrap(),
             )]))
         };
         let nowhere = Directory::parse("/nowhere".to_owned()).unwrap();
         let mut remotes = Remotes {
             common: &nowhere,
             heads: HashMap::from([
-                ("origin".to_owned(), ok("origin", "abc")),
+                ("origin".to_owned(), ok("origin", ABC)),
                 ("gone".to_owned(), Err("no key".to_owned())),
-                ("unsaid".to_owned(), ok("unsaid", "abc")),
-                ("fork".to_owned(), ok("fork", "abc")),
-                ("mirrored".to_owned(), ok("mirrored", "abc")),
+                ("unsaid".to_owned(), ok("unsaid", ABC)),
+                ("fork".to_owned(), ok("fork", ABC)),
+                ("mirrored".to_owned(), ok("mirrored", ABC)),
             ]),
             urls: HashMap::from([
                 (
@@ -1424,25 +1435,25 @@ mod tests {
         };
         let goes = Pushed::Goes(on_origin("origin-branch"));
         assert_eq!(
-            remotes.pushed(target("origin").as_ref(), &pulled(Some("me"), "abc")),
+            remotes.pushed(target("origin").as_ref(), &pulled(Some("me"), ABC)),
             goes
         );
         assert_eq!(
-            remotes.pushed(None, &pulled(Some("me"), "abc")),
+            remotes.pushed(None, &pulled(Some("me"), ABC)),
             Pushed::Nowhere
         );
         let elsewhere = Some(on_origin("other"));
         assert_eq!(
-            remotes.pushed(elsewhere.as_ref(), &pulled(Some("me"), "abc")),
+            remotes.pushed(elsewhere.as_ref(), &pulled(Some("me"), ABC)),
             Pushed::Nowhere
         );
         assert_eq!(
-            remotes.pushed(target("origin").as_ref(), &pulled(Some("me"), "def")),
+            remotes.pushed(target("origin").as_ref(), &pulled(Some("me"), DEF)),
             Pushed::Stays("origin has it at another commit".to_owned())
         );
         let elsewhere = Pulled {
             head_name: "fix".to_owned(),
-            ..pulled(Some("me"), "abc")
+            ..pulled(Some("me"), ABC)
         };
         assert_eq!(
             remotes.pushed(target("origin").as_ref(), &elsewhere),
@@ -1452,7 +1463,7 @@ mod tests {
             let head_name = format!("{remote}-branch");
             Pulled {
                 head_name,
-                ..pulled(Some("me"), "abc")
+                ..pulled(Some("me"), ABC)
             }
         };
         for remote in ["fork", "mirrored"] {
@@ -1467,7 +1478,7 @@ mod tests {
         );
         let gone = Pulled {
             head_repository: None,
-            ..pulled(Some("me"), "abc")
+            ..pulled(Some("me"), ABC)
         };
         assert_eq!(
             remotes.pushed(target("origin").as_ref(), &gone),
@@ -1475,15 +1486,15 @@ mod tests {
         );
         let theirs = Pushed::Stays("someone else wrote its pull request".to_owned());
         assert_eq!(
-            remotes.pushed(target("origin").as_ref(), &pulled(Some("them"), "abc")),
+            remotes.pushed(target("origin").as_ref(), &pulled(Some("them"), ABC)),
             theirs
         );
         assert_eq!(
-            remotes.pushed(target("origin").as_ref(), &pulled(None, "abc")),
+            remotes.pushed(target("origin").as_ref(), &pulled(None, ABC)),
             theirs
         );
         assert_eq!(
-            remotes.pushed(target("gone").as_ref(), &pulled(Some("me"), "abc")),
+            remotes.pushed(target("gone").as_ref(), &pulled(Some("me"), ABC)),
             Pushed::Stays("git did not reach gone: no key".to_owned())
         );
     }

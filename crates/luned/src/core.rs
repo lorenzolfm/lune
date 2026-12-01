@@ -266,8 +266,8 @@ pub enum Command {
     ProjectFolders(oneshot::Sender<BTreeSet<Dir>>),
     Clones(oneshot::Sender<BTreeMap<Dir, BTreeSet<WorktreeId>>>),
     Plain(oneshot::Sender<BTreeSet<Dir>>),
-    Branches(oneshot::Sender<BTreeMap<Dir, String>>),
-    Tracking(oneshot::Sender<BTreeMap<String, Branch>>),
+    Branches(oneshot::Sender<BTreeMap<Dir, Said>>),
+    Tracking(oneshot::Sender<BTreeMap<Dir, Branch>>),
     AllAgents(oneshot::Sender<Vec<Agent>>),
     List(oneshot::Sender<api::ListAgentsResponse>),
     HostAll(oneshot::Sender<AllSnapshot>),
@@ -1075,8 +1075,12 @@ impl Known {
     }
 
     fn branch(&self, dir: &Dir) -> Option<&str> {
+        self.branch_named(dir).map(Said::as_str)
+    }
+
+    fn branch_named(&self, dir: &Dir) -> Option<&Said> {
         match self.statuses.get(dir)? {
-            GitStatus::Checkout { head, .. } => head.branch().map(Said::as_str),
+            GitStatus::Checkout { head, .. } => head.branch(),
             GitStatus::NoCheckout { .. } | GitStatus::Outside => None,
         }
     }
@@ -1095,12 +1099,12 @@ impl Known {
         self.found_on_branch(dir)?.issue()
     }
 
-    fn branches(&self) -> BTreeMap<Dir, String> {
-        let branch = |dir: &Dir| Some((dir.clone(), self.branch(dir)?.to_owned()));
+    fn branches(&self) -> BTreeMap<Dir, Said> {
+        let branch = |dir: &Dir| Some((dir.clone(), self.branch_named(dir)?.clone()));
         self.statuses.keys().filter_map(branch).collect()
     }
 
-    fn tracking(&self) -> BTreeMap<String, Branch> {
+    fn tracking(&self) -> BTreeMap<Dir, Branch> {
         let tracking = |(dir, status): (&Dir, &GitStatus)| {
             let GitStatus::Checkout {
                 repository: Some(repository),
@@ -1116,7 +1120,7 @@ impl Known {
                 return None;
             };
             Some((
-                dir.as_str().to_owned(),
+                dir.clone(),
                 Branch {
                     repository: repository.clone(),
                     name: name.clone(),

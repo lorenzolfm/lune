@@ -629,7 +629,7 @@ fn with_head(branch: &str, said: &serde_json::Value) -> serde_json::Value {
 }
 
 pub struct NotedGit {
-    notes: PathBuf,
+    folder: PathBuf,
 }
 
 impl NotedGit {
@@ -639,14 +639,16 @@ impl NotedGit {
             .map(|dir| dir.join("git"))
             .find(|it| it.is_file());
         let noted = NotedGit {
-            notes: bin.join("statuses"),
+            folder: bin.to_path_buf(),
         };
         let text = format!(
             r#"for arg; do
-    if [ "$arg" = status ]; then
-        echo "$*" >> "${{0%/*}}/statuses"
+    case "$arg" in
+    status | ls-remote)
+        echo "$*" >> "${{0%/*}}/noted-$arg"
         break
-    fi
+        ;;
+    esac
 done
 exec "{git}" "$@"
 "#,
@@ -664,7 +666,15 @@ exec "{git}" "$@"
     }
 
     pub fn statuses(&self) -> usize {
-        match fs::read_to_string(&self.notes) {
+        self.asked("status")
+    }
+
+    pub fn ls_remotes(&self) -> usize {
+        self.asked("ls-remote")
+    }
+
+    fn asked(&self, command: &str) -> usize {
+        match fs::read_to_string(self.folder.join(format!("noted-{command}"))) {
             Ok(notes) => notes.lines().count(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => panic!("what git was asked does not read: {error}"),

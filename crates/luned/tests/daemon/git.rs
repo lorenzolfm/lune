@@ -92,6 +92,24 @@ fn forgotten(host: &Host, project: u64) {
 }
 
 fn git(dir: &Path, args: &[&str]) -> bool {
+    git_at(dir, args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn git_says(dir: &Path, args: &[&str]) -> String {
+    let said = git_at(dir, args).stderr(Stdio::inherit()).output().unwrap();
+    assert!(said.status.success(), "git {args:?} in {}", dir.display());
+    String::from_utf8(said.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+fn git_at(dir: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
     for repository in [
         "GIT_DIR",
@@ -114,12 +132,8 @@ fn git(dir: &Path, args: &[&str]) -> bool {
         .args(["-c", "maintenance.auto=false"])
         .arg("-C")
         .arg(dir)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+        .args(args);
+    git
 }
 
 fn commit(dir: &Path, file: &str, text: &str) {
@@ -1052,6 +1066,79 @@ fn the_fetch_runs_no_command_a_repository_names() {
         ran.exists(),
         "git runs no command the repository names here"
     );
+}
+
+#[test]
+fn a_pull_request_s_head_pushed_from_elsewhere_is_fetched_at_once() {
+    let host = Host::new();
+    let noted = host.note_git();
+    let dirs = scratch();
+    let path = |name: &str| dirs.path().join(name);
+    let (origin, tree, elsewhere) = (path("origin.git"), path("tree"), path("elsewhere"));
+    fs::create_dir(&origin).unwrap();
+    assert!(git(&origin, &["init", "-q", "--bare", "-b", "main"]));
+    let spelled = |dir: &Path| dir.display().to_string();
+    assert!(git(
+        dirs.path(),
+        &["clone", "-q", &spelled(&origin), "elsewhere"]
+    ));
+    commit(&elsewhere, "README", "start\n");
+    assert!(git(&elsewhere, &["push", "-q", "-u", "origin", "main"]));
+    assert!(git(
+        dirs.path(),
+        &["clone", "-q", &spelled(&origin), "tree"]
+    ));
+    let head = |dir: &Path| git_says(dir, &["rev-parse", "--verify", "HEAD"]);
+    let page = "https://github.com/owner/repo/pull/7";
+    let pull = |head: String, pending: usize| {
+        let check = json!({ "__typename": "StatusContext", "context": "ci", "state": "PENDING" });
+        json!({
+            "number": 7, "state": "OPEN", "isDraft": false, "url": page, "headRefOid": head,
+            "statusCheckRollup": vec![check; pending],
+        })
+    };
+    commit(&elsewhere, "one", "new\n");
+    assert!(git(&elsewhere, &["push", "-q"]));
+    host.gh.open("main", &pull(head(&elsewhere), 1));
+
+    let cwd = spelled(&tree);
+    let _daemon = start(host.vars()).unwrap();
+    watched(&host, &cwd);
+    let upstream = |it: Checkout| match it.head {
+        Some(Head::Branch(branch)) => branch.upstream.map(|it| (it.ahead, it.behind)),
+        _ => None,
+    };
+    let stands = |what: &str, wanted: (u32, u32)| {
+        eventually(what, || {
+            checkout(&host, &cwd)
+                .and_then(upstream)
+                .filter(|it| *it == wanted)
+        });
+    };
+    stands("the first fetch leaves the branch one behind", (0, 1));
+    eventually("main's pull request shows", || {
+        let shown = host.host().pull_requests.into_iter();
+        shown.into_iter().find(|it| it.dir == cwd)
+    });
+
+    commit(&elsewhere, "two", "new\n");
+    assert!(git(&elsewhere, &["push", "-q"]));
+    host.gh.open("main", &pull(head(&elsewhere), 2));
+    stands("gh's new head is fetched long before the sweep", (0, 2));
+
+    assert!(git(&tree, &["merge", "-q", "--ff-only", "origin/main"]));
+    commit(&tree, "three", "new\n");
+    assert!(git(&tree, &["push", "-q"]));
+    stands("the push moved the remote-tracking ref", (0, 0));
+    let (fetched, asked) = (noted.ls_remotes(), host.gh.asked().len());
+    host.gh.open("main", &pull(head(&tree), 1));
+    eventually("gh is asked about the pushed head", || {
+        (host.gh.asked().len() > asked).then_some(())
+    });
+    lune_waits::never("a head pushed from here is fetched again", || {
+        let now = noted.ls_remotes();
+        (now != fetched).then_some(now)
+    });
 }
 
 #[test]
