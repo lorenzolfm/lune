@@ -12,7 +12,7 @@ const HARNESSES: [v1::Harness; 5] = [
 ];
 
 #[must_use]
-pub const fn file(harness: v1::Harness) -> &'static str {
+pub const fn file_of(harness: v1::Harness) -> &'static str {
     match harness {
         v1::Harness::ClaudeCode => "Claude Code's session file",
         v1::Harness::Pi => "pi's status file",
@@ -22,7 +22,7 @@ pub const fn file(harness: v1::Harness) -> &'static str {
     }
 }
 
-const fn files(harness: v1::Harness) -> &'static str {
+const fn files_of(harness: v1::Harness) -> &'static str {
     match harness {
         v1::Harness::ClaudeCode => "Claude Code's session files",
         v1::Harness::Pi => "pi's status files",
@@ -32,12 +32,23 @@ const fn files(harness: v1::Harness) -> &'static str {
     }
 }
 
-fn place(harness: v1::Harness) -> usize {
-    HARNESSES
-        .iter()
-        .position(|it| *it == harness)
-        .expect("every harness has its place")
+const fn place(harness: v1::Harness) -> usize {
+    match harness {
+        v1::Harness::ClaudeCode => 0,
+        v1::Harness::Pi => 1,
+        v1::Harness::Antigravity => 2,
+        v1::Harness::Codex => 3,
+        v1::Harness::Unspecified => 4,
+    }
 }
+
+const _: () = {
+    let mut index = 0;
+    while index < HARNESSES.len() {
+        assert!(place(HARNESSES[index]) == index);
+        index += 1;
+    }
+};
 
 impl v1::UnreadFile {
     #[must_use]
@@ -51,27 +62,30 @@ impl v1::UnreadFile {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unread {
-    files: [u32; HARNESSES.len()],
+    counts: [u32; HARNESSES.len()],
 }
 
 impl Unread {
     #[must_use]
     pub fn of(told: u32, listed: &[v1::UnreadFile]) -> Option<Self> {
-        let mut files = [0_u32; HARNESSES.len()];
+        let mut counts = [0_u32; HARNESSES.len()];
         for file in listed {
-            let count = &mut files[place(file.runs_in())];
+            let count = &mut counts[place(file.runs_in())];
             *count = count.saturating_add(1);
         }
         let listed = u32::try_from(listed.len()).unwrap_or(u32::MAX);
-        let unlisted = &mut files[place(v1::Harness::ClaudeCode)];
+        let unlisted = &mut counts[place(v1::Harness::ClaudeCode)];
         *unlisted = unlisted.saturating_add(told.saturating_sub(listed));
-        let unread = Unread { files };
-        (unread.count() > 0).then_some(unread)
+        let unread = Unread { counts };
+        let count = unread.count();
+        assert!(count >= told, "{count} unread of {told} told");
+        assert!(count >= listed, "{count} unread of {listed} listed");
+        (count > 0).then_some(unread)
     }
 
     #[must_use]
     pub fn count(&self) -> u32 {
-        self.files
+        self.counts
             .iter()
             .fold(0_u32, |sum, count| sum.saturating_add(*count))
     }
@@ -81,9 +95,9 @@ impl fmt::Display for Unread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let said: Vec<String> = HARNESSES
             .iter()
-            .zip(self.files)
+            .zip(self.counts)
             .filter(|(_, count)| *count > 0)
-            .map(|(harness, count)| format!("{count} of {}", files(*harness)))
+            .map(|(harness, count)| format!("{count} of {}", files_of(*harness)))
             .collect();
         let (last, first) = said.split_last().expect("an unread count is never 0");
         f.write_str("luned cannot read ")?;

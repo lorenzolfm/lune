@@ -17740,7 +17740,7 @@ mod tests {
     }
 
     #[test]
-    fn a_close_asks_first_where_an_agent_s_session_file_does_not_read() {
+    fn a_close_asks_first_where_an_agent_s_file_does_not_read() {
         let harnesses = [
             (Harness::ClaudeCode, "Claude Code's session files"),
             (Harness::Pi, "pi's status files"),

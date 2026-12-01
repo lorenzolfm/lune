@@ -370,10 +370,16 @@ impl AgentFiles {
                 Err(error) => {
                     self.troubles.say(format!("{}: {error}", path.display()));
                     let terminal = cached.map_or_else(
-                        || mux::terminal_of(&id.to_process_id()).ok().flatten(),
+                        || {
+                            terminal_or_trouble(
+                                pid,
+                                mux::terminal_of(&id.to_process_id()),
+                                &mut self.troubles,
+                            )
+                        },
                         |it| it.terminal,
                     );
-                    processes.extend(cached.map(|it| (id, it)));
+                    processes.insert(id, Process { started, terminal });
                     unread.push(Unread {
                         pid: pid.get(),
                         terminal,

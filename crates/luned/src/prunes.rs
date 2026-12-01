@@ -216,7 +216,7 @@ impl Occupied {
             harness,
         } in unread
         {
-            let file = lune_protocol::unread::file(harness);
+            let file = lune_protocol::unread::file_of(harness);
             match terminal {
                 None => {
                     return Err(format!(

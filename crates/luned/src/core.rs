@@ -24,8 +24,7 @@ use prost::Message as _;
 use tokio::sync::oneshot;
 
 use crate::Directory;
-use crate::agent::Scan;
-use crate::agent::{Agent, SeenAgent, Unread};
+use crate::agent::{Agent, Scan, SeenAgent, Unread};
 use crate::api;
 use crate::claude;
 use crate::claude_status::ClaudeTelemetry;
@@ -812,31 +811,41 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
     for command in commands {
         match command {
             Command::Agents(now) => {
-                let pids: HashSet<AgentPid> = now
-                    .agents
-                    .iter()
-                    .map(|agent| agent.seen().id.pid())
-                    .collect();
-                assert_eq!(pids.len(), now.agents.len(), "an agent's pid comes twice");
+                let pids: HashSet<u32> = now.pids().into_iter().collect();
+                assert_eq!(
+                    pids.len(),
+                    now.agents.len() + now.unread.len(),
+                    "an agent's pid comes twice"
+                );
                 assert!(
                     now.agents
                         .iter()
                         .all(|agent| agent.report().reads() == claude::READS)
                 );
+                assert!(
+                    now.unread
+                        .iter()
+                        .all(|file| file.harness == api::Harness::ClaudeCode)
+                );
                 known.found = now;
                 known.settle_readers();
             }
             Command::PiAgents(now) => {
-                let pids: HashSet<AgentPid> = now
-                    .agents
-                    .iter()
-                    .map(|agent| agent.seen().id.pid())
-                    .collect();
-                assert_eq!(pids.len(), now.agents.len(), "an agent's pid comes twice");
+                let pids: HashSet<u32> = now.pids().into_iter().collect();
+                assert_eq!(
+                    pids.len(),
+                    now.agents.len() + now.unread.len(),
+                    "an agent's pid comes twice"
+                );
                 assert!(
                     now.agents
                         .iter()
                         .all(|agent| agent.report().reads() == pi::READS)
+                );
+                assert!(
+                    now.unread
+                        .iter()
+                        .all(|file| file.harness == api::Harness::Pi)
                 );
                 known.pi = now;
                 known.settle_readers();
