@@ -42,6 +42,8 @@ pub const MERGE_RACE_REPOLL_MAX: u32 = 1;
 
 pub const PR_INDEX_SECS_MAX: u64 = 600;
 
+pub const PR_UNKNOWN_SNAPSHOTS_MIN: u32 = 6;
+
 pub const CHECKS_WAIT_SECS_MAX: u64 = STEP_TIMEOUT_SECS_MAX;
 
 pub const NAME_BYTES_MAX: usize = 64;
@@ -83,6 +85,7 @@ const _: () = assert!(CI_SETTLE_SECS_DEFAULT <= CI_SETTLE_SECS_MAX);
 const _: () = assert!(MERGE_RACE_REPOLL_MAX > 0);
 const _: () = assert!(CI_SETTLE_SECS_MAX < PR_INDEX_SECS_MAX);
 const _: () = assert!(PR_INDEX_SECS_MAX < CHECKS_WAIT_SECS_MAX);
+const _: () = assert!(PR_UNKNOWN_SNAPSHOTS_MIN > 1);
 const _: () = assert!(NAME_BYTES_MAX > 0);
 const _: () = assert!(PROMPT_BYTES_MAX > 0);
 const _: () = assert!(REASON_BYTES_MAX > 0);
@@ -1211,7 +1214,7 @@ pub enum LandState {
         expected_head: GitOid,
         pushed_at_secs: u64,
         settle_skipped: bool,
-        unknown_since_secs: Option<u64>,
+        unknown_streak: Option<UnknownStreak>,
         turn: WaitTurn,
     },
     WaitingTurn {
@@ -1259,6 +1262,62 @@ pub enum LandState {
 enum TurnAccess {
     Free,
     Taken,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownStreak {
+    since_secs: u64,
+    snapshots: u32,
+}
+
+impl UnknownStreak {
+    fn started(now_secs: u64) -> Self {
+        Self {
+            since_secs: now_secs,
+            snapshots: 1,
+        }
+    }
+
+    fn heard(self, now_secs: u64) -> Self {
+        assert!(self.snapshots > 0);
+        assert!(self.snapshots <= PR_UNKNOWN_SNAPSHOTS_MIN);
+        if self.since_secs <= now_secs {
+            Self {
+                since_secs: self.since_secs,
+                snapshots: (self.snapshots + 1).min(PR_UNKNOWN_SNAPSHOTS_MIN),
+            }
+        } else {
+            Self::started(now_secs)
+        }
+    }
+
+    fn timed_out_after_secs(self, now_secs: u64) -> Option<u64> {
+        assert!(
+            self.since_secs <= now_secs,
+            "a streak never starts after it is heard"
+        );
+        assert!(self.snapshots > 0);
+        assert!(self.snapshots <= PR_UNKNOWN_SNAPSHOTS_MIN);
+        let unknown_secs = now_secs - self.since_secs;
+        if self.snapshots == PR_UNKNOWN_SNAPSHOTS_MIN && unknown_secs >= PR_INDEX_SECS_MAX {
+            Some(unknown_secs)
+        } else {
+            None
+        }
+    }
+
+    fn validate(self) -> Result<(), String> {
+        if self.snapshots == 0 {
+            return Err("an unknown merge state streak counts no snapshot".to_owned());
+        }
+        if self.snapshots > PR_UNKNOWN_SNAPSHOTS_MIN {
+            return Err(format!(
+                "an unknown merge state streak counts {} snapshots, more than {PR_UNKNOWN_SNAPSHOTS_MIN}",
+                self.snapshots
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1822,7 +1881,7 @@ enum StructuredLandStateOnDisk {
         pushed_at_secs: u64,
         settle_skipped: bool,
         #[serde(default)]
-        unknown_since_secs: Option<u64>,
+        unknown_streak: Option<UnknownStreak>,
         #[serde(default)]
         turn: WaitTurn,
     },
@@ -1992,14 +2051,14 @@ impl FlowPhaseOnDisk {
                     expected_head,
                     pushed_at_secs,
                     settle_skipped,
-                    unknown_since_secs,
+                    unknown_streak,
                     turn,
                 } => Ok((
                     FlowPhase::Landing(LandState::WaitingPr {
                         expected_head,
                         pushed_at_secs,
                         settle_skipped,
-                        unknown_since_secs,
+                        unknown_streak,
                         turn,
                     }),
                     false,
@@ -2425,9 +2484,10 @@ impl FlowRun {
 
     fn validate_land(&self, land: &LandState) -> Result<(), String> {
         match land {
-            LandState::Pushing { .. } | LandState::WaitingPr { .. } | LandState::Merging { .. } => {
-                Ok(())
+            LandState::WaitingPr { unknown_streak, .. } => {
+                unknown_streak.map_or(Ok(()), UnknownStreak::validate)
             }
+            LandState::Pushing { .. } | LandState::Merging { .. } => Ok(()),
             LandState::WaitingTurn { resumes, .. } => match resumes {
                 RebaseResume::ResolveRebase { onto, .. } => {
                     validate_onto(onto)?;
@@ -3272,7 +3332,7 @@ impl FlowRun {
             expected_head,
             pushed_at_secs: now_secs,
             settle_skipped: false,
-            unknown_since_secs: None,
+            unknown_streak: None,
             turn,
         });
         effects.push(FlowEffect::PollPr {
@@ -3346,14 +3406,12 @@ impl FlowRun {
         );
     }
 
-    fn mark_unknown_since(&mut self, since_secs: Option<u64>) {
-        let FlowPhase::Landing(LandState::WaitingPr {
-            unknown_since_secs, ..
-        }) = &mut self.phase
+    fn mark_unknown_streak(&mut self, streak: Option<UnknownStreak>) {
+        let FlowPhase::Landing(LandState::WaitingPr { unknown_streak, .. }) = &mut self.phase
         else {
             unreachable!("only a PR wait hears whether GitHub knows the merge state");
         };
-        *unknown_since_secs = since_secs;
+        *unknown_streak = streak;
     }
 
     fn on_pr_ended_on_github(
@@ -3460,7 +3518,7 @@ impl FlowRun {
                     expected_head,
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
-                    unknown_since_secs: None,
+                    unknown_streak: None,
                     turn: WaitTurn::Held(TurnTicket {
                         pr: snapshot.url,
                         since_secs: turn.since_secs,
@@ -3483,7 +3541,7 @@ impl FlowRun {
                         expected_head,
                         pushed_at_secs: now_secs,
                         settle_skipped: true,
-                        unknown_since_secs: None,
+                        unknown_streak: None,
                         turn: WaitTurn::Held(ticket),
                     });
                 }
@@ -3492,7 +3550,7 @@ impl FlowRun {
                     expected_head,
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
-                    unknown_since_secs: None,
+                    unknown_streak: None,
                     turn: WaitTurn::InLine(TurnTicket {
                         pr: snapshot.url,
                         since_secs: now_secs,
@@ -3529,7 +3587,7 @@ impl FlowRun {
             expected_head,
             pushed_at_secs,
             settle_skipped,
-            unknown_since_secs,
+            unknown_streak,
             turn,
         }) = &self.phase
         else {
@@ -3537,11 +3595,11 @@ impl FlowRun {
                 "expects_pr_snapshots is true only for ConfirmingMerge, WaitingTurn and WaitingPr"
             );
         };
-        let (expected_head, pushed_at_secs, settle_skipped, unknown_since_secs, turn) = (
+        let (expected_head, pushed_at_secs, settle_skipped, unknown_streak_stored, turn) = (
             expected_head.clone(),
             *pushed_at_secs,
             *settle_skipped,
-            *unknown_since_secs,
+            *unknown_streak,
             turn.clone(),
         );
         let turn = match turn {
@@ -3599,13 +3657,15 @@ impl FlowRun {
             return;
         }
 
-        let unknown = snapshot.mergeable == Mergeable::Unknown
+        let merge_state_unknown = snapshot.mergeable == Mergeable::Unknown
             || snapshot.merge_state == MergeStateStatus::Unknown;
-        let unknown_since_secs = unknown.then(|| unknown_since_secs.unwrap_or(now_secs));
-        self.mark_unknown_since(unknown_since_secs);
-        if let Some(since_secs) = unknown_since_secs {
-            let unknown_secs = now_secs.saturating_sub(since_secs);
-            if unknown_secs >= PR_INDEX_SECS_MAX {
+        let unknown_streak = merge_state_unknown.then(|| match unknown_streak_stored {
+            Some(streak) => streak.heard(now_secs),
+            None => UnknownStreak::started(now_secs),
+        });
+        self.mark_unknown_streak(unknown_streak);
+        if let Some(streak) = unknown_streak {
+            if let Some(unknown_secs) = streak.timed_out_after_secs(now_secs) {
                 let detail = format!(
                     "GitHub has not said whether the pull request can merge for {unknown_secs}s"
                 );
@@ -3927,7 +3987,7 @@ impl FlowRun {
                     expected_head,
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
-                    unknown_since_secs: None,
+                    unknown_streak: None,
                     turn: WaitTurn::Held(turn),
                 });
                 effects.push(FlowEffect::PollPr {
@@ -5299,11 +5359,8 @@ mod tests {
         });
         let mut saved = serde_json::to_value(&run).unwrap();
         let waiting = &mut saved["phase"]["Landing"]["WaitingPr"];
-        assert_eq!(waiting["unknown_since_secs"], serde_json::Value::Null);
-        waiting
-            .as_object_mut()
-            .unwrap()
-            .remove("unknown_since_secs");
+        assert_eq!(waiting["unknown_streak"], serde_json::Value::Null);
+        waiting.as_object_mut().unwrap().remove("unknown_streak");
         let loaded: FlowRun = serde_json::from_value(saved).unwrap();
         assert_eq!(loaded, run);
     }
@@ -6213,6 +6270,28 @@ mod tests {
                 } }
             });
         });
+        let streak_of = |snapshots: u32| {
+            move |run: &mut serde_json::Value| {
+                run["stages"] = serde_json::json!([{ "label": "land", "kind": "Land" }]);
+                run["phase"] = serde_json::json!({
+                    "Landing": { "WaitingPr": {
+                        "expected_head": "1".repeat(40),
+                        "pushed_at_secs": 1,
+                        "settle_skipped": false,
+                        "unknown_streak": { "since_secs": 1, "snapshots": snapshots }
+                    } }
+                });
+            }
+        };
+        for snapshots in [1, PR_UNKNOWN_SNAPSHOTS_MIN] {
+            let mut raw = saved.clone();
+            streak_of(snapshots)(&mut raw["flows"][0]);
+            let loaded = serde_json::from_value::<FlowRegistry>(raw).map_err(|why| why.to_string());
+            assert!(loaded.is_ok(), "a streak of {snapshots} loads: {loaded:?}");
+        }
+        for snapshots in [0, PR_UNKNOWN_SNAPSHOTS_MIN + 1] {
+            rejects(&streak_of(snapshots));
+        }
         rejects(&|run| {
             run["stages"][0] = serde_json::json!({
                 "label": "implement",
@@ -7479,6 +7558,70 @@ mod tests {
         assert!(matches!(effects.as_slice(), [FlowEffect::MergePr { .. }]));
     }
 
+    fn waiting_on_unknown_merge_state() -> (FlowRun, PrSnapshot) {
+        let mut run = land_only(FlowMode::Unattended);
+        run.handle(FlowEvent::PushFinished {
+            result: Ok(oid('c')),
+            now_secs: 1000,
+        });
+        let unknown = pr(
+            'c',
+            PrState::Open,
+            Mergeable::Unknown,
+            MergeStateStatus::Unknown,
+            0,
+            0,
+            0,
+        );
+        (run, unknown)
+    }
+
+    fn hear_unknown(run: &mut FlowRun, unknown: &PrSnapshot, now_secs: u64) -> Option<PauseReason> {
+        run.handle(FlowEvent::PrSnapshot {
+            snapshot: unknown.clone(),
+            now_secs,
+        });
+        run.summary().pause_reason
+    }
+
+    #[test]
+    fn unknown_merge_state_seen_once_after_a_gap_does_not_pause() {
+        let (mut run, unknown) = waiting_on_unknown_merge_state();
+        let before_gap = 2000;
+        let after_gap = before_gap + 3600;
+        assert_eq!(hear_unknown(&mut run, &unknown, before_gap), None);
+        for offset_secs in 0..u64::from(PR_UNKNOWN_SNAPSHOTS_MIN) - 2 {
+            assert_eq!(
+                hear_unknown(&mut run, &unknown, after_gap + offset_secs),
+                None,
+                "too few snapshots since the gap at {offset_secs}s"
+            );
+        }
+        assert_eq!(
+            hear_unknown(&mut run, &unknown, after_gap + 60),
+            Some(PauseReason::PullRequestStateUnknown)
+        );
+    }
+
+    #[test]
+    fn unknown_merge_state_restarts_its_streak_when_the_clock_goes_back() {
+        let (mut run, unknown) = waiting_on_unknown_merge_state();
+        let ahead = 5000;
+        let behind = 2000;
+        assert_eq!(hear_unknown(&mut run, &unknown, ahead), None);
+        for offset_secs in 0..u64::from(PR_UNKNOWN_SNAPSHOTS_MIN) - 2 {
+            assert_eq!(hear_unknown(&mut run, &unknown, behind + offset_secs), None);
+        }
+        assert_eq!(
+            hear_unknown(&mut run, &unknown, behind + PR_INDEX_SECS_MAX - 1),
+            None
+        );
+        assert_eq!(
+            hear_unknown(&mut run, &unknown, behind + PR_INDEX_SECS_MAX),
+            Some(PauseReason::PullRequestStateUnknown)
+        );
+    }
+
     #[test]
     fn waiting_for_the_pull_request_times_out_into_a_pause() {
         let mut run = land_only(FlowMode::Unattended);
@@ -7511,12 +7654,12 @@ mod tests {
         let unknown_state = open('c', Mergeable::Unknown, MergeStateStatus::Unknown, 0);
         let known_state = open('c', Mergeable::Mergeable, MergeStateStatus::Clean, 1);
         let mut unknown = run.clone();
-        for (snapshot, now_secs) in [
-            (unknown_state.clone(), early),
-            (known_state, early + 1),
-            (unknown_state.clone(), late),
-            (unknown_state.clone(), late + PR_INDEX_SECS_MAX - 1),
-        ] {
+        let mut heard = vec![(unknown_state.clone(), early), (known_state, early + 1)];
+        for offset_secs in 0..u64::from(PR_UNKNOWN_SNAPSHOTS_MIN) - 2 {
+            heard.push((unknown_state.clone(), late + offset_secs));
+        }
+        heard.push((unknown_state.clone(), late + PR_INDEX_SECS_MAX - 1));
+        for (snapshot, now_secs) in heard {
             let effects = unknown.handle(FlowEvent::PrSnapshot { snapshot, now_secs });
             assert_eq!(
                 effects,
