@@ -446,6 +446,7 @@ message Checkout {
   oneof head {
     google.protobuf.Empty detached = 1;
     Branch branch = 2;
+    Rebasing rebasing = 6;
   }
   Changes changes = 3;
   uint32 stashes = 4;
@@ -456,6 +457,11 @@ message Branch {
   string name = 1;
   Upstream upstream = 2;
   Changed changed = 3;
+}
+
+message Rebasing {
+  string name = 1;
+  Changed changed = 2;
 }
 
 message Changed {

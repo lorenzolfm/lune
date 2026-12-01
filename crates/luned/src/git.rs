@@ -291,14 +291,21 @@ fn status(dir: &Dir, placed: &Placed, common: Option<&AbsPath>) -> Stood {
     match (said, placed) {
         (Ok(stdout), _) => GitStatus::parse(&String::from_utf8_lossy(&stdout), repository)
             .map(|mut status| {
+                let unread = match &mut status {
+                    GitStatus::Checkout {
+                        head: head @ Head::Detached,
+                        ..
+                    } => rebased(dir, head),
+                    _ => None,
+                };
                 let uncounted = match &mut status {
                     GitStatus::Checkout {
-                        head: Head::Branch { name, changed, .. },
+                        head: Head::Branch { name, changed, .. } | Head::Rebasing { name, changed },
                         ..
                     } => counted(dir, name.as_str(), changed),
                     _ => None,
                 };
-                (status, uncounted)
+                (status, unread.or(uncounted))
             })
             .map_err(|why| format!("git status in {dir} said {why}")),
         (Err(_), Placed::Outside(_)) => Ok((GitStatus::NoCheckout { repository }, None)),
@@ -309,6 +316,63 @@ fn status(dir: &Dir, placed: &Placed, common: Option<&AbsPath>) -> Stood {
 }
 
 type Stood = Result<(GitStatus, Option<String>), String>;
+
+fn rebased(dir: &str, head: &mut Head) -> Option<String> {
+    match rebasing(dir) {
+        Ok(Some(name)) => {
+            *head = Head::Rebasing {
+                name,
+                changed: None,
+            };
+            None
+        }
+        Ok(None) => None,
+        Err(why) => Some(format!(
+            "git in {dir} did not say which branch is being rebased: {why}"
+        )),
+    }
+}
+
+const HEAD_NAMES: [&str; 2] = ["rebase-merge/head-name", "rebase-apply/head-name"];
+
+const HEAD_NAME_BYTES_MAX: u64 = 4096;
+
+pub fn rebasing(dir: &str) -> Result<Option<Said>, String> {
+    let mut asked = Vec::with_capacity(HEAD_NAMES.len() * 2);
+    for path in HEAD_NAMES {
+        asked.extend(["--git-path", path]);
+    }
+    let said = says(dir, "rev-parse", &asked, &[] as &[&str])?;
+    let paths: Vec<&str> = said.lines().collect();
+    if paths.len() != HEAD_NAMES.len() {
+        return Err(format!(
+            "git rev-parse --git-path said {} paths of {}",
+            paths.len(),
+            HEAD_NAMES.len()
+        ));
+    }
+    for path in paths {
+        let path = Path::new(dir).join(path);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{} does not open: {error}", path.display())),
+        };
+        let mut named = String::new();
+        file.take(HEAD_NAME_BYTES_MAX + 1)
+            .read_to_string(&mut named)
+            .map_err(|error| format!("{} does not read: {error}", path.display()))?;
+        if named.len() as u64 > HEAD_NAME_BYTES_MAX {
+            return Err(format!(
+                "{} holds more than {HEAD_NAME_BYTES_MAX} bytes",
+                path.display()
+            ));
+        }
+        let branch = named.trim_end().strip_prefix("refs/heads/");
+        return Ok(branch.and_then(|branch| Said::new(branch.to_owned())));
+    }
+    Ok(None)
+}
 
 fn counted(dir: &str, branch: &str, count: &mut Option<Changed>) -> Option<String> {
     let (changed, why) = match changed(dir, branch) {
@@ -537,16 +601,16 @@ pub fn changed(dir: &str, branch: &str) -> Result<Option<Changed>, String> {
         .map_err(|why| format!("git for-each-ref said {why}"))?;
     let listed = String::from_utf8_lossy(&listed);
     let listed = refs(&listed);
-    let Some(&(tip, _)) = listed.get(tip.as_str()) else {
+    if !listed.contains_key(tip.as_str()) {
         return Ok(None);
-    };
+    }
     let Some((base, target)) = first_default(&bases, &listed) else {
         return Ok(None);
     };
     if DefaultBranch::of(target).is_some_and(|default| default.branch() == branch) {
         return Ok(None);
     }
-    let fork = match git("merge-base", &[], &[tip, base])? {
+    let fork = match git("merge-base", &[], &["HEAD", base])? {
         Ran::Ended { status, .. } if status.code() == Some(1) => return Ok(None),
         ran => ran
             .answer()
@@ -585,7 +649,10 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
             .run(LIMIT)
             .map_err(|error| format!("git could not be run: {error}"))
     };
-    let head_branch = branch(dir)?;
+    let head_branch = match branch(dir)? {
+        Some(branch) => Some(branch),
+        None => rebasing(dir)?.map(|branch| branch.as_str().to_owned()),
+    };
     let head = head_branch
         .clone()
         .and_then(Said::new)
@@ -631,12 +698,12 @@ fn patch_base(
             .map_err(|why| format!("git for-each-ref said {why}"))?;
         let listed = String::from_utf8_lossy(&listed);
         let listed = refs(&listed);
-        if let Some(&(tip_oid, _)) = listed.get(tip.as_str())
+        if listed.contains_key(tip.as_str())
             && let Some((base_oid, target)) = first_default(&bases, &listed)
             && let Some(default) = DefaultBranch::of(target)
             && default.branch() != branch
         {
-            match git("merge-base", &[], &[tip_oid, base_oid])? {
+            match git("merge-base", &[], &["HEAD", base_oid])? {
                 Ran::Ended { status, .. } if status.code() == Some(1) => {}
                 ran => {
                     let fork = ran
@@ -4411,8 +4478,8 @@ mod tests {
         TrackedDirs, Tree, TreeWatch, Troubles, WatchEngine, Watches, Watching, add_one, ask,
         assert_watches_consistent, branch, changed, config_count, handle_event, head_oid,
         is_ancestor, is_clean, locked, place, pointed, push_force_with_lease, push_if_ahead,
-        rebase_in_progress, reconcile, reconcile_with, scratch, stamp, upstream_oid, watched,
-        watched_with,
+        rebase_in_progress, rebasing, reconcile, reconcile_with, scratch, stamp, status,
+        upstream_oid, watched, watched_with,
     };
 
     fn git(dir: &Path, args: &[&str]) -> bool {
@@ -4652,6 +4719,85 @@ mod tests {
         commit("lone", "l\n");
         assert_eq!(changed(at, "lone"), Ok(None));
         assert_eq!(changed(at, "unborn"), Ok(None));
+    }
+
+    #[test]
+    fn a_branch_stopped_mid_rebase_stays_its_branch_and_counts_only_its_own_work() {
+        use lune_protocol::git::{GitStatus, Head};
+        use lune_protocol::said::Said;
+
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| git(dir.path(), args);
+        let commit = |file: &str, text: &str| {
+            fs::write(dir.path().join(file), text).unwrap();
+            assert!(git(&["add", file]));
+            assert!(git(&["commit", "-q", "-m", file]));
+        };
+        let at = dir.path().to_str().unwrap();
+        let folder = Dir::parse(at).unwrap();
+        let head = || match status(&folder, &Placed::Unsaid, None) {
+            Ok((GitStatus::Checkout { head, .. }, None)) => head,
+            said => panic!("a checkout, counted: {said:?}"),
+        };
+        let fix = || Said::new("fix".to_owned()).unwrap();
+        assert!(git(&["init", "-q", "-b", "main"]));
+        commit("base", "a\n");
+        assert!(git(&["switch", "-q", "-c", "fix"]));
+        commit("extra", "e\n");
+        commit("base", "fix\n");
+        assert!(git(&["switch", "-q", "main"]));
+        commit("base", "main\n");
+        commit("more", "m1\nm2\nm3\n");
+        assert!(git(&["switch", "-q", "fix"]));
+        assert_eq!(rebasing(at), Ok(None));
+        let before = head();
+        assert_eq!(
+            before,
+            Head::Branch {
+                name: fix(),
+                upstream: None,
+                changed: Changed::new(2, 1),
+            }
+        );
+
+        for backend in ["--merge", "--apply"] {
+            assert!(!git(&["rebase", backend, "main"]), "{backend} stops");
+            assert_eq!(rebasing(at), Ok(Some(fix())), "{backend}");
+            assert_eq!(changed(at, "fix"), Ok(Changed::new(5, 0)), "{backend}");
+            let rebasing = Head::Rebasing {
+                name: fix(),
+                changed: Changed::new(5, 0),
+            };
+            assert_eq!(head(), rebasing, "{backend}");
+            let diff = super::patch(&folder).unwrap();
+            let (base, named) = (diff.base().as_str(), diff.head().as_str());
+            assert_eq!((base, named), ("main", "fix"), "{backend}");
+            let patch = String::from_utf8_lossy(diff.patch());
+            assert!(patch.contains("b/extra"), "{backend}: {patch}");
+            assert!(!patch.contains("b/more"), "{backend}: {patch}");
+            assert!(git(&["rebase", "--abort"]));
+            assert_eq!(head(), before, "{backend}");
+        }
+
+        assert!(!git(&["rebase", "main"]));
+        fs::write(dir.path().join("base"), "fix\n").unwrap();
+        assert!(git(&["add", "base"]));
+        assert!(git(&["-c", "core.editor=true", "rebase", "--continue"]));
+        assert_eq!(
+            head(),
+            Head::Branch {
+                name: fix(),
+                upstream: None,
+                changed: Changed::new(2, 1),
+            }
+        );
+
+        assert!(git(&["switch", "-q", "--detach", "main~2"]));
+        commit("base", "loose\n");
+        assert!(!git(&["rebase", "main"]));
+        assert_eq!(rebasing(at), Ok(None));
+        assert_eq!(head(), Head::Detached);
+        assert!(git(&["rebase", "--abort"]));
     }
 
     #[test]

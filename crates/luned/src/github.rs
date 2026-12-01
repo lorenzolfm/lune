@@ -436,6 +436,9 @@ fn in_parent(
 }
 
 fn view(dir: &str, (repository, branch): &Branch, forks: &Forks) -> Result<Answer, String> {
+    if git::branch(dir)?.as_deref() != Some(branch.as_str()) {
+        return Ok(Answer::Moved);
+    }
     let own = find(dir, None)?;
     let settled = own
         .as_ref()
