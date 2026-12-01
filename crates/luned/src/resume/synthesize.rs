@@ -434,6 +434,7 @@ mod tests {
             name: None,
             entrypoint: None,
             terminal: Some(key),
+            transcript: None,
         };
         let config = parse_config_toml("", None, Some(Path::new("/home/u")));
         let now = Instant::now();

@@ -3252,9 +3252,13 @@ impl Sidebar {
     #[cfg(test)]
     pub fn dismiss_every_notice(&mut self) {
         self.edit(|state| {
-            while state.notices.newest().is_some() {
+            for _ in 0..crate::notices::NOTICES_MAX {
                 state.notices.dismiss();
             }
+            assert!(
+                state.notices.newest().is_none(),
+                "every notice is dismissed"
+            );
         });
     }
 

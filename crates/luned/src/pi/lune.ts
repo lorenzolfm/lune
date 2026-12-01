@@ -16,6 +16,7 @@ const MESSAGE_BYTES_MAX = 1024;
 const MESSAGE_RAW_CODE_UNITS_MAX = MESSAGE_BYTES_MAX * 4;
 const NAME_BYTES_MAX = 1024;
 const NAME_RAW_CODE_UNITS_MAX = NAME_BYTES_MAX * 4;
+const PATH_BYTES_MAX = 4096;
 const OSC7577_TOKEN_VAR = "OSC7577_TOKEN";
 const OSC7577_PAYLOAD_BYTES_MAX = 2048;
 const OSC7577_TOKEN_LEN_MIN = 22;
@@ -291,6 +292,7 @@ type SessionIdentity = {
   readonly sessionId: string;
   readonly cwd: string;
   readonly mode?: string;
+  readonly sessionFile?: string;
 };
 
 type RestingReport =
@@ -371,6 +373,7 @@ type OutboundFile = OutboundReport & {
   readonly cwd: string;
   readonly statusSince: number;
   readonly mode?: string;
+  readonly sessionFile?: string;
   readonly procStart?: string;
   readonly phase: PersistedPhase;
   readonly promptOpen: boolean;
@@ -406,6 +409,7 @@ type Context = {
   sessionManager: {
     getSessionId(): string;
     getSessionName?: () => string | undefined;
+    getSessionFile?: () => string | undefined;
     getEntries?: () => readonly unknown[];
   };
   getContextUsage?: () =>
@@ -468,18 +472,36 @@ function procStart(): string | undefined {
   return field !== undefined && field.length > 0 ? field : undefined;
 }
 
+function parseSessionFile(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  if (!raw.startsWith("/")) return undefined;
+  if (raw === "/") return undefined;
+  if (Buffer.byteLength(raw, "utf8") > PATH_BYTES_MAX) return undefined;
+  if (hasControlChar(raw)) return undefined;
+  return raw;
+}
+
 function parseIdentity(ctx: Context): SessionIdentity | undefined {
   const sessionId = quietly(() => ctx.sessionManager.getSessionId());
   if (typeof sessionId !== "string" || sessionId.trim().length === 0) return undefined;
   if (typeof ctx.cwd !== "string" || !ctx.cwd.startsWith("/")) return undefined;
   if (ctx.mode !== undefined && typeof ctx.mode !== "string") return undefined;
-  return ctx.mode !== undefined
-    ? { sessionId, cwd: ctx.cwd, mode: ctx.mode }
-    : { sessionId, cwd: ctx.cwd };
+  const sessionFile = parseSessionFile(quietly(() => ctx.sessionManager.getSessionFile?.()));
+  return {
+    sessionId,
+    cwd: ctx.cwd,
+    ...(ctx.mode !== undefined ? { mode: ctx.mode } : {}),
+    ...(sessionFile !== undefined ? { sessionFile } : {}),
+  };
 }
 
 function sameIdentity(a: SessionIdentity, b: SessionIdentity): boolean {
-  return a.sessionId === b.sessionId && a.cwd === b.cwd && a.mode === b.mode;
+  return (
+    a.sessionId === b.sessionId &&
+    a.cwd === b.cwd &&
+    a.mode === b.mode &&
+    a.sessionFile === b.sessionFile
+  );
 }
 
 function errorReport(raw: unknown): RestingReport {
@@ -548,6 +570,7 @@ function serializeOutbound(
     ...report,
     statusSince: since,
     ...(identity.mode !== undefined ? { mode: identity.mode } : {}),
+    ...(identity.sessionFile !== undefined ? { sessionFile: identity.sessionFile } : {}),
     ...(started !== undefined ? { procStart: started } : {}),
     phase: serializePhase(snapshot.phase),
     promptOpen: snapshot.promptOpen,
@@ -895,6 +918,9 @@ function snapshotInFile(ctx: Context, started: string | undefined): RestoredSnap
   if (started !== undefined ? parsed["procStart"] !== started : parsed["procStart"] !== undefined) {
     return undefined;
   }
+  const savedFile = parsed["sessionFile"];
+  if (savedFile !== undefined && savedFile !== identity.sessionFile) return undefined;
+  const savedFileCurrent = savedFile === identity.sessionFile;
   const since = parsed["statusSince"];
   if (typeof since !== "number" || !Number.isSafeInteger(since) || since < 0) return undefined;
   const report = parseReport(parsed["status"], parsed["statusMessage"]);
@@ -918,6 +944,7 @@ function snapshotInFile(ctx: Context, started: string | undefined): RestoredSnap
     };
     const kind =
       persistedTelemetry.valid &&
+      savedFileCurrent &&
       parsed["name"] === name &&
       isCanonicalReportFields(parsed, projected)
         ? "exact"

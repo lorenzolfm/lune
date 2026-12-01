@@ -606,6 +606,7 @@ mod tests {
             name: None,
             entrypoint: None,
             terminal: None,
+            transcript: None,
         }
     }
 

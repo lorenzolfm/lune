@@ -298,15 +298,13 @@ pub async fn serve(
         agy: agy_folder,
         pi: pi_folder,
     };
-    if folders.any() {
-        topics::follow(
-            core.clone(),
-            watchers.shown.subscribe(),
-            folders.clone(),
-            started,
-            SWEEP,
-        )?;
-    }
+    topics::follow(
+        core.clone(),
+        watchers.shown.subscribe(),
+        folders.clone(),
+        started,
+        SWEEP,
+    )?;
     tokio::spawn(sweep_keeps(claim.folder.clone()));
     let browser_bound = crate::terminal_socket::bind(&claim.folder);
     log::say(&format!("listening on {}", claim.socket.display()));
@@ -976,10 +974,7 @@ impl Daemon for Host {
             return daemon.transcript_ends(reading.asked(None)).await;
         }
         let folders = self.folders.clone();
-        if !folders.any() {
-            return Ok(Response::new(TranscriptEndsResponse::default()));
-        }
-        let ListAgentsResponse { agents, .. } = self.ask(Command::List).await?;
+        let agents = self.ask(Command::AllAgents).await?;
         let runs_in = transcripts::RunsIn::of(&agents);
         let read = task::spawn_blocking(move || reading.ends(&folders, &runs_in)).await;
         let read = read.map_err(|error| unfinished(&error))?;

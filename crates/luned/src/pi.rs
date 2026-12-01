@@ -26,6 +26,7 @@ use crate::process::{self, AgentId};
 use crate::statuses::{
     ActiveStatus, BlockedReason, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX,
 };
+use crate::transcripts::TranscriptFile;
 use crate::watch::{self, Troubles};
 use crate::{Directory, log};
 
@@ -67,6 +68,7 @@ struct RawFile {
     prompt_open: Option<bool>,
     name: Option<String>,
     telemetry: Option<Value>,
+    session_file: Option<String>,
 }
 
 fn parse_telemetry(raw: &Value) -> Option<AgentTelemetry> {
@@ -209,6 +211,33 @@ struct File {
     entrypoint: Option<Said>,
     name: Option<Said>,
     telemetry: Option<AgentTelemetry>,
+    transcript: SessionFile,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionFile {
+    Named(TranscriptFile),
+    Unnamed,
+    Refused(&'static str),
+}
+
+impl SessionFile {
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
+            return SessionFile::Unnamed;
+        };
+        match TranscriptFile::parse(raw) {
+            Ok(transcript) => SessionFile::Named(transcript),
+            Err(why) => SessionFile::Refused(why),
+        }
+    }
+
+    fn named(self) -> Option<TranscriptFile> {
+        match self {
+            SessionFile::Named(transcript) => Some(transcript),
+            SessionFile::Unnamed | SessionFile::Refused(_) => None,
+        }
+    }
 }
 
 impl File {
@@ -251,6 +280,7 @@ impl File {
             .and_then(|text| Said::new(text.trim().to_owned()))
             .filter(|text| text.len() <= NAME_BYTES_MAX);
         let telemetry = raw.telemetry.as_ref().and_then(parse_telemetry);
+        let transcript = SessionFile::parse(raw.session_file.as_deref());
         Ok(File {
             session_id: raw.session_id,
             cwd: raw.cwd,
@@ -260,6 +290,7 @@ impl File {
             entrypoint,
             name,
             telemetry,
+            transcript,
         })
     }
 }
@@ -345,6 +376,10 @@ impl AgentFiles {
             };
             match read(&path, id.start(), started) {
                 Found::Read(file, proof) => {
+                    if let SessionFile::Refused(why) = &file.transcript {
+                        self.troubles
+                            .say(format!("{}: sessionFile {why}", path.display()));
+                    }
                     let terminal = cached.map_or_else(
                         || {
                             terminal_or_trouble(
@@ -504,7 +539,9 @@ fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> Reported
         entrypoint: file.entrypoint,
         terminal: process.terminal,
     };
-    ReportedAgent::new(READS, id, sighting, update, proof).with_telemetry(file.telemetry)
+    ReportedAgent::new(READS, id, sighting, update, proof)
+        .with_telemetry(file.telemetry)
+        .with_transcript(file.transcript.named())
 }
 
 #[cfg(test)]
@@ -578,6 +615,18 @@ mod tests {
     }
 
     #[test]
+    fn the_extension_bounds_a_session_file_as_luned_bounds_a_path() {
+        let bound = format!(
+            "const PATH_BYTES_MAX = {};",
+            lune_domain::projects::PATH_BYTES_MAX
+        );
+        assert!(
+            super::EXTENSION.lines().any(|line| line == bound),
+            "{bound}"
+        );
+    }
+
+    #[test]
     fn pi_file_validates_proc_start_status_and_phase_projection() {
         let base = |status: &str, proc_start: Option<&str>| RawFile {
             session_id: Said::new("s1".to_owned()).unwrap(),
@@ -591,11 +640,20 @@ mod tests {
             prompt_open: None,
             name: None,
             telemetry: None,
+            session_file: None,
         };
         assert!(File::parse(base("stopped", Some("42"))).is_ok());
         assert!(File::parse(base("stopped", Some(""))).is_err());
         assert!(File::parse(base("stopped", Some("   "))).is_err());
         assert!(File::parse(base("   ", Some("42"))).is_err());
+
+        let mut relative = base("stopped", Some("42"));
+        relative.session_file = Some("sessions/a.jsonl".to_owned());
+        let relative = File::parse(relative).expect("a refused sessionFile keeps the status");
+        assert_eq!(
+            relative.transcript,
+            super::SessionFile::Refused("is not absolute")
+        );
 
         let mut consistent = base("waiting", Some("42"));
         consistent.phase = Some(RawPhase::Running {

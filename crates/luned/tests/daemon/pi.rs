@@ -9,11 +9,13 @@ use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::program_status::{MESSAGE_BYTES_MAX, Message};
 use lune_waits::eventually;
 use luned::api::agent::Status as Reported;
-use luned::api::{Agent, Harness, Name, Status, UnreadFile};
+use luned::api::{
+    Agent, Harness, Name, Status, TranscriptEndsRequest, TranscriptEndsResponse, UnreadFile,
+};
 use serde_json::{Value, json};
 
 use crate::agents::{Host, MADE_NANOS, hidden, process, terminal};
-use crate::host::{Daemon, LUNE, LUNED, Running, Vars, start, start_as};
+use crate::host::{Daemon, LUNE, LUNED, PATIENT, Running, Vars, folder_in, start, start_as};
 
 const PI: &str = r#"
 import { createInterface } from "node:readline";
@@ -51,6 +53,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     thinking = event.setThinking;
   } else if ("setContext" in event) {
     ctx.getContextUsage = () => event.setContext;
+  } else if ("sessionFile" in event) {
+    ctx.sessionManager.getSessionFile = () => event.sessionFile;
   } else {
     await handlers.get(event.type)?.(event, ctx);
   }
@@ -1009,4 +1013,145 @@ fn reload_preserves_running_state_across_early_telemetry_events_and_syncs_teleme
     assert_eq!(status_in(&file), "busy");
     let cleared: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert!(cleared.get("telemetry").is_none(), "{cleared}");
+}
+
+fn transcript_ends(host: &Host, ids: &[&str]) -> TranscriptEndsResponse {
+    let folder = folder_in(host.runtime()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        let request = TranscriptEndsRequest {
+            on: None,
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            share: 8192,
+        };
+        daemon.transcript_ends(request).await.unwrap().into_inner()
+    })
+}
+
+fn session_said(path: &Path, words: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let record = json!({
+        "type": "message",
+        "id": "00000000",
+        "parentId": null,
+        "timestamp": "2026-11-29T10:00:00.000Z",
+        "message": {"role": "user", "content": [{"type": "text", "text": words}]}
+    });
+    fs::write(path, format!("{record}\n")).unwrap();
+}
+
+#[test]
+fn the_transcript_of_a_pi_with_its_own_agent_folder_is_read_from_the_file_it_names() {
+    let (host, _daemon) = with_pi();
+    let (away_id, home_id) = (
+        "01a2215a-a12d-70e9-af3a-ec1a4e09cb88",
+        "01a2215a-a12d-70e9-af3a-ec1a4e09cb89",
+    );
+    let elsewhere = tempfile::tempdir().unwrap();
+    let numes = elsewhere.path().join("numes/apps/pi/sessions/--w--");
+    let away_session = numes.join(format!("2026-11-29T10-00-00-000Z_{away_id}.jsonl"));
+    let home_session = host
+        .pi_folder()
+        .join("sessions/--w--")
+        .join(format!("2026-11-29T10-00-00-000Z_{home_id}.jsonl"));
+    session_said(&away_session, "read me from afar");
+    session_said(&home_session, "read me from home");
+
+    let mut away = Pi::start(&host, "tui");
+    away.says(&json!({ "load": away_id }));
+    away.says(&json!({ "sessionFile": away_session }));
+    away.says(&json!({ "type": "session_start", "reason": "startup" }));
+    let mut home = Pi::start(&host, "tui");
+    home.says(&json!({ "load": home_id }));
+    home.says(&json!({ "type": "session_start", "reason": "startup" }));
+    let said = |pi: &Pi| -> Value {
+        serde_json::from_slice(&fs::read(file_of(&host, pi.process.pid())).unwrap()).unwrap()
+    };
+    assert_eq!(said(&away)["sessionFile"], json!(away_session));
+    assert_eq!(said(&home).get("sessionFile"), None);
+    as_status(&host, away.process.pid(), Status::Stopped);
+    as_status(&host, home.process.pid(), Status::Stopped);
+
+    let read = eventually("both transcripts are read", || {
+        let read = transcript_ends(&host, &[away_id, home_id]);
+        (read.typed_ends.len() == 2).then_some(read)
+    });
+    assert_eq!(read.unread, std::collections::HashMap::new());
+    for (id, words) in [
+        (away_id, "read me from afar"),
+        (home_id, "read me from home"),
+    ] {
+        let end = &read.typed_ends[id];
+        assert_eq!(end.harness, i32::from(Harness::Pi));
+        assert!(end.lines.contains(words), "{}", end.lines);
+    }
+
+    away.says(&json!({ "sessionFile": numes }));
+    away.event("agent_start");
+    assert_eq!(said(&away)["sessionFile"], json!(numes));
+    eventually("a folder named as the session is not read", || {
+        let read = transcript_ends(&host, &[away_id, home_id]);
+        let gone = !read.typed_ends.contains_key(away_id) && read.typed_ends.contains_key(home_id);
+        gone.then_some(())
+    });
+
+    away.says(&json!({ "sessionFile": "sessions/--w--/relative.jsonl" }));
+    away.event("agent_settled");
+    assert_eq!(said(&away).get("sessionFile"), None);
+
+    away.says(&json!({ "sessionFile": away_session }));
+    away.event("agent_start");
+    let mut older = said(&away);
+    assert_eq!(older["sessionFile"], json!(away_session));
+    older.as_object_mut().unwrap().remove("sessionFile");
+    fs::write(file_of(&host, away.process.pid()), older.to_string()).unwrap();
+    away.says(&json!({ "type": "session_shutdown", "reason": "reload" }));
+    away.says(&json!({ "load": away_id }));
+    away.says(&json!({ "type": "session_start", "reason": "reload" }));
+    let rewritten = said(&away);
+    assert_eq!(rewritten["status"], json!("busy"), "{rewritten}");
+    assert_eq!(rewritten["sessionFile"], json!(away_session));
+}
+
+#[test]
+fn the_extension_keeps_a_session_file_exactly_when_luned_takes_it() {
+    let (host, _daemon) = with_pi();
+    let mut pi = Pi::start(&host, "tui");
+    pi.says(&json!({ "load": "01a2215a-a12d-70e9-af3a-ec1a4e09cb88" }));
+    pi.says(&json!({ "type": "session_start", "reason": "startup" }));
+    let bytes_max = lune_domain::projects::PATH_BYTES_MAX;
+    let longest = format!("/{}", "a".repeat(bytes_max - 1));
+    let widest = format!("/{}", "é".repeat((bytes_max - 1) / 2));
+    let named = [
+        "/s/a.jsonl".to_owned(),
+        "/".to_owned(),
+        "s/a.jsonl".to_owned(),
+        String::new(),
+        "/s/a\u{1f}.jsonl".to_owned(),
+        "/s/a\u{7f}.jsonl".to_owned(),
+        "/s/a\u{85}.jsonl".to_owned(),
+        "/s/a\u{9f}.jsonl".to_owned(),
+        "/s/a\u{a0}.jsonl".to_owned(),
+        longest.clone(),
+        format!("{longest}a"),
+        widest.clone(),
+        format!("{widest}é"),
+    ];
+    for (turn, name) in named.iter().enumerate() {
+        pi.says(&json!({ "sessionFile": name }));
+        pi.event(if turn % 2 == 0 {
+            "agent_start"
+        } else {
+            "agent_settled"
+        });
+        let said: Value =
+            serde_json::from_slice(&fs::read(file_of(&host, pi.process.pid())).unwrap()).unwrap();
+        let kept = luned::transcripts::TranscriptFile::parse(name).is_ok();
+        let expected = kept.then(|| json!(name));
+        assert_eq!(said.get("sessionFile"), expected.as_ref(), "{name:?}");
+    }
 }
