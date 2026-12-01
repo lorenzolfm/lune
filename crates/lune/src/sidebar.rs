@@ -75,7 +75,7 @@ use crate::menu::{
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
-use crate::notices::Notices;
+use crate::notices::{self, Notices};
 use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
@@ -2519,6 +2519,7 @@ pub struct SidebarState {
     viewport: Viewport,
     revealed: Option<Spot>,
     notices: Notices,
+    menu_over: Option<(MenuId, notices::Mark)>,
     copied: Option<(Copied, Instant)>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
@@ -3407,6 +3408,7 @@ impl SidebarState {
             },
             revealed: None,
             notices: Notices::default(),
+            menu_over: None,
             copied: None,
             image_going: None,
             aloud: None,
@@ -3857,6 +3859,10 @@ impl SidebarState {
     }
 
     fn put(&mut self, menu: Menu, placed: Placed) {
+        if placed == Placed::Sidebar && self.menu_over.is_none_or(|(over, _)| over != menu.number())
+        {
+            self.menu_over = Some((menu.number(), self.notices.said()));
+        }
         self.mode = match (placed, std::mem::take(&mut self.mode)) {
             (Placed::Sidebar, Mode::Idle) => Mode::Menu(menu),
             (Placed::Afloat, Mode::Idle) => Mode::Afloat { menu, said: None },
@@ -8055,10 +8061,12 @@ impl SidebarState {
         if let Some(lost) = self.news.lost() {
             notes.say(&format!("dots stay in this lune: {lost}"), width, error);
         }
-        if let Some(notice) = self.notices.newest() {
+        if let Some(notice) = self.notice_shown() {
             notes.say(notice, width, error);
         }
-        if let Some(hint) = self.notices.hint(DISMISS) {
+        if self.dismisses()
+            && let Some(hint) = self.notices.hint(DISMISS)
+        {
             notes.say(&hint, width, Style::new().fg(NAME));
         }
         if let Some((copied, _)) = &self.copied {
@@ -8105,6 +8113,24 @@ impl SidebarState {
             }
         }
         (notes, buttons)
+    }
+
+    fn notice_shown(&self) -> Option<&str> {
+        let Mode::Menu(menu) = &self.mode else {
+            return self.notices.newest();
+        };
+        let (over, since) = self
+            .menu_over
+            .expect("an open sidebar menu marks the notices it opened over");
+        assert_eq!(over, menu.number(), "the mark is the open menu's");
+        self.notices.newest_since(since)
+    }
+
+    fn dismisses(&self) -> bool {
+        match self.bottom() {
+            Bottom::Hint | Bottom::Keys(..) | Bottom::AllKeys(_) => true,
+            Bottom::Menu(_) | Bottom::Search(_) | Bottom::Nothing => false,
+        }
     }
 
     fn bottom_room(&self) -> usize {
@@ -14457,8 +14483,8 @@ mod tests {
     #[test]
     fn every_warning_said_at_once_is_read_in_turn_until_x_dismisses_it() {
         let mut sidebar = two_sessions();
-        let notes = |sidebar: &mut Sidebar| {
-            let (lines, _) = seen_at(sidebar, false, 32, 19, moment(160_000));
+        let notes = |sidebar: &mut Sidebar, focused: bool| {
+            let (lines, _) = seen_at(sidebar, focused, 32, 19, moment(160_000));
             let first = lines
                 .iter()
                 .rposition(String::is_empty)
@@ -14467,15 +14493,54 @@ mod tests {
         };
         sidebar.notify("folds: denied".to_owned());
         sidebar.notify("width: denied".to_owned());
-        let both = [" width: denied", " x dismisses, 1 more"];
-        assert_eq!(notes(&mut sidebar), both);
-        sidebar.focus(Keys::Sidebar, test_wall());
+        assert_eq!(
+            notes(&mut sidebar, false),
+            [" width: denied"],
+            "no hint of x while the terminal takes it"
+        );
+        let legend = " m commands · / search · ? keys";
+        let both = [" width: denied", " x dismisses, 1 more", legend];
+        assert_eq!(notes(&mut sidebar, true), both);
         assert_eq!(sidebar.key(&char('j'), moment(160_100)), Asked::Nothing);
-        assert_eq!(notes(&mut sidebar), both, "a key typed keeps the warnings");
+        assert_eq!(
+            notes(&mut sidebar, true),
+            both,
+            "a key typed keeps the warnings"
+        );
         assert_eq!(sidebar.key(&char('x'), moment(160_200)), Asked::Nothing);
-        assert_eq!(notes(&mut sidebar), [" folds: denied", " x dismisses"]);
+        assert_eq!(
+            notes(&mut sidebar, true),
+            [" folds: denied", " x dismisses", legend]
+        );
         assert_eq!(sidebar.key(&char('x'), moment(160_300)), Asked::Nothing);
         assert_eq!(sidebar.notices.newest(), None);
+    }
+
+    #[test]
+    fn an_open_menu_shows_only_the_notices_said_since_it_opened() {
+        let mut sidebar = two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let shown = |sidebar: &mut Sidebar| {
+            let (lines, _) = seen_at(sidebar, true, 32, 40, moment(160_000));
+            lines.join("\n")
+        };
+        sidebar.notify("folds: denied".to_owned());
+        type_in(&mut sidebar, "m");
+        assert!(sidebar.open().is_some());
+        let opened = shown(&mut sidebar);
+        assert!(!opened.contains("folds: denied"), "{opened}");
+        assert!(!opened.contains("dismisses"), "{opened}");
+        sidebar.notify("menu: said".to_owned());
+        type_in(&mut sidebar, "j");
+        assert!(sidebar.open().is_some());
+        let said = shown(&mut sidebar);
+        assert!(said.contains("menu: said"), "{said}");
+        assert!(!said.contains("dismisses"), "{said}");
+        sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(160_000));
+        assert!(sidebar.open().is_none());
+        let closed = shown(&mut sidebar);
+        assert!(closed.contains("menu: said"), "{closed}");
+        assert!(closed.contains("x dismisses, 1 more"), "{closed}");
     }
 
     #[test]
@@ -14515,7 +14580,6 @@ mod tests {
             [
                 " issue in zed: gh: no GitHub r",
                 " emote; i has your words again",
-                " x dismisses",
                 " filed #355 in lune: A red but",
                 " ton; link copied",
             ]
@@ -14542,7 +14606,6 @@ mod tests {
                 " issue in lune may be filed: g",
                 " h: it did not answer in time;",
                 "  i has your words, look first",
-                " x dismisses",
             ]
         );
     }
@@ -18238,7 +18301,7 @@ mod tests {
         let mut sidebar = searched();
         sidebar.notify("first word".to_owned());
         framed(&mut sidebar, area);
-        assert_eq!(swept(&mut sidebar, area, (1, 24), (5, 24)), copied("first"));
+        assert_eq!(swept(&mut sidebar, area, (1, 25), (5, 25)), copied("first"));
         assert_eq!(reversed(&framed(&mut sidebar, area)).len(), 5);
         sidebar.copied(Copied::text(&excerpt("first")), moment(160_000).steady);
         assert_eq!(reversed(&framed(&mut sidebar, area)), []);
@@ -18285,8 +18348,8 @@ mod tests {
         let _ = sidebar.lost(why.to_owned());
         sidebar.notify(notice.to_owned());
         framed(&mut sidebar, area);
-        let said = format!(" luned: {why}\n {notice}\n x dismisses");
-        assert_eq!(swept(&mut sidebar, area, (0, 21), (30, 25)), copied(&said));
+        let said = format!(" luned: {why}\n {notice}");
+        assert_eq!(swept(&mut sidebar, area, (0, 22), (30, 25)), copied(&said));
     }
 
     #[test]

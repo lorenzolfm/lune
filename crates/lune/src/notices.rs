@@ -2,35 +2,70 @@ use std::collections::VecDeque;
 
 const NOTICES_MAX: usize = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Mark(u64);
+
+#[derive(Debug)]
+struct Held {
+    said: Mark,
+    notice: String,
+}
+
 #[derive(Debug, Default)]
 pub struct Notices {
-    held: VecDeque<String>,
+    held: VecDeque<Held>,
+    said: u64,
 }
 
 impl Notices {
     pub fn push(&mut self, notice: String) {
         assert!(!notice.is_empty(), "a notice says something");
-        self.held.retain(|held| *held != notice);
+        self.held.retain(|held| held.notice != notice);
         if self.held.len() == NOTICES_MAX {
             let oldest = self.held.pop_front();
             assert!(oldest.is_some(), "a full queue has an oldest notice");
         }
-        self.held.push_back(notice);
+        self.said += 1;
+        let said = Mark(self.said);
+        self.held.push_back(Held { said, notice });
         assert!(
             self.held.len() <= NOTICES_MAX,
             "notices stay within their bound"
         );
         let newest = self.held.back().expect("a notice was just pushed");
         assert_eq!(
-            self.held.iter().filter(|held| *held == newest).count(),
+            self.held
+                .iter()
+                .filter(|held| held.notice == newest.notice)
+                .count(),
             1,
             "a notice is held once"
+        );
+        assert!(
+            self.held
+                .iter()
+                .zip(self.held.iter().skip(1))
+                .all(|(older, newer)| older.said < newer.said),
+            "notices are held in the order they were said"
         );
     }
 
     #[must_use]
+    pub fn said(&self) -> Mark {
+        Mark(self.said)
+    }
+
+    #[must_use]
     pub fn newest(&self) -> Option<&str> {
-        self.held.back().map(String::as_str)
+        self.held.back().map(|held| held.notice.as_str())
+    }
+
+    #[must_use]
+    pub fn newest_since(&self, since: Mark) -> Option<&str> {
+        self.held
+            .back()
+            .filter(|held| held.said > since)
+            .map(|held| held.notice.as_str())
     }
 
     #[must_use]
@@ -45,7 +80,7 @@ impl Notices {
     #[must_use]
     pub fn forget(&mut self, notice: &str) -> bool {
         let before = self.held.len();
-        self.held.retain(|held| held != notice);
+        self.held.retain(|held| held.notice != notice);
         let forgotten = before - self.held.len();
         assert!(forgotten <= 1, "a notice is held once");
         forgotten == 1
@@ -112,6 +147,23 @@ mod tests {
         assert!(!notices.forget("b"));
         assert_eq!(notices.newest(), Some("c"));
         assert_eq!(notices.waiting(), 1);
+    }
+
+    #[test]
+    fn only_a_notice_said_since_a_mark_is_newer_than_it() {
+        let mut notices = held(&["a"]);
+        let mark = notices.said();
+        assert_eq!(notices.newest_since(mark), None);
+        notices.push("b".to_owned());
+        assert_eq!(notices.newest_since(mark), Some("b"));
+        notices.dismiss();
+        assert_eq!(notices.newest_since(mark), None);
+        notices.push("a".to_owned());
+        assert_eq!(
+            notices.newest_since(mark),
+            Some("a"),
+            "a notice said again is new again"
+        );
     }
 
     #[test]
