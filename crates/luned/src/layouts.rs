@@ -698,7 +698,7 @@ impl OnMade {
         }
     }
 
-    fn shown(&self) -> bool {
+    fn in_round(&self) -> bool {
         match self {
             OnMade::Open(..) | OnMade::Restore(_, Remaker::Revive(..)) => false,
             OnMade::Restore(_, Remaker::Round) => true,
@@ -744,6 +744,17 @@ impl Awaiting {
         self.making.contains_key(&terminal)
     }
 
+    fn restoring(&self) -> usize {
+        let restoring = self.making.values();
+        let restoring = restoring.filter(|making| making.then.in_round());
+        let restoring = restoring.count();
+        assert!(
+            restoring <= RESTORES_PER_PASS,
+            "a round has at most {RESTORES_PER_PASS} terminals made at once"
+        );
+        restoring
+    }
+
     fn closes(&self, terminal: TerminalViewId) -> bool {
         let closes_view = self.closing.values();
         let closes_view = closes_view.map(|(closing, _)| slice::from_ref(&closing.terminal));
@@ -755,7 +766,7 @@ impl Awaiting {
 
     fn unshown(&self) -> impl Iterator<Item = TerminalViewId> + '_ {
         let made = self.making.iter();
-        let made = made.filter(|(_, making)| !making.then.shown());
+        let made = made.filter(|(_, making)| !making.then.in_round());
         let made = made.map(|(terminal, _)| *terminal);
         let closed = self.closing.values().map(|(closing, _)| closing.terminal);
         let shut = self
@@ -1083,7 +1094,7 @@ fn run(mut layouts: Layouts, commands: &Receiver<Command>, sweep: Duration) {
             layouts.calls.out(),
             "each call out to lune-mux is awaited once"
         );
-        let restoring = !layouts.restore_round.is_empty() && layouts.calls.room();
+        let restoring = !layouts.restore_round.is_empty() && layouts.restore_room();
         let wait = if restoring {
             Duration::ZERO
         } else {
@@ -3706,6 +3717,10 @@ impl Layouts {
         self.restore_round = lost.difference(&adopted).copied().collect();
     }
 
+    fn restore_room(&self) -> bool {
+        self.calls.room() && self.awaiting.restoring() < RESTORES_PER_PASS
+    }
+
     fn restore_some(&mut self) {
         let mut remade = 0;
         while remade < RESTORES_PER_PASS {
@@ -3723,7 +3738,7 @@ impl Layouts {
             if !held {
                 continue;
             }
-            if !self.calls.room() {
+            if !self.restore_room() {
                 self.restore_round.insert(terminal);
                 break;
             }
