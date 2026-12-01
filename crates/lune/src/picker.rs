@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,7 +32,7 @@ use crate::alerts::Doing;
 use crate::cadence::Cadence;
 use crate::close::{self, Act, Plan};
 use crate::fuzzy::{Fuzzy, Score, Typos};
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::{self, Chain, Chained, Context, Done, Focus, Hint, Origin, Pull, Pulls};
 use crate::moonlight;
@@ -418,8 +417,8 @@ pub enum Ask {
     },
 }
 
-pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &SyncSender<Event>) {
-    let events = events.clone();
+pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) {
+    let events = events.to_loop();
     let hear: Box<dyn FnOnce() -> Heard + Send> = match ask {
         Ask::Peek { on, session, asked } => {
             let terminal = match asked {

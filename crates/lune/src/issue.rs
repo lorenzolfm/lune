@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
@@ -15,7 +14,7 @@ use ratatui::text::Line;
 use crate::brief;
 use crate::cadence::Cadence;
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::reach::{self, Luned};
@@ -91,7 +90,7 @@ impl Issue {
         repository: Repository,
         harness: Harness,
         kept: &Kept,
-        events: &SyncSender<Event>,
+        events: &Events,
     ) -> Self {
         let due = Due::new(
             events,
@@ -246,11 +245,7 @@ impl Issue {
         self.typed.push_str(&text);
     }
 
-    pub fn send(
-        self,
-        events: &SyncSender<Event>,
-        kept: &mut Kept,
-    ) -> Option<(u64, OnGitHub, JoinHandle<()>)> {
+    pub fn send(self, events: &Events, kept: &mut Kept) -> Option<(u64, OnGitHub, JoinHandle<()>)> {
         let words = self.typed.trim().to_owned();
         let filing = self.picked().cloned().and_then(|to| {
             let filing = Filing::new(self.repository.dir.clone(), to.clone(), &words);

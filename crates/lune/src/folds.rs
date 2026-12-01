@@ -3,13 +3,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::SyncSender;
 
 use lune_domain::projects::{ProjectId, WorktreeId};
 use luned::Destination;
 use notify::RecommendedWatcher;
 
-use crate::host::Event;
+use crate::host::{Event, ToLoop};
 use crate::machines::Machine;
 use crate::state;
 
@@ -248,7 +247,7 @@ impl Folds {
     }
 }
 
-pub fn watch(dirs: &[&Path], events: SyncSender<Event>) -> notify::Result<RecommendedWatcher> {
+pub fn watch(dirs: &[&Path], events: ToLoop) -> notify::Result<RecommendedWatcher> {
     state::watch(dirs, events, || Event::Folds)
 }
 
@@ -394,7 +393,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let mut here = within(scratch.path());
         let (events, heard) = crate::host::events();
-        let _watcher = watch(&here.dirs(), events).unwrap();
+        let _watcher = watch(&here.dirs(), events.to_loop()).unwrap();
         let quiet = || seen_within(const { Span::of(QUIET) }, || heard.try_recv().ok()).is_none();
         let settles = || eventually("the watch goes quiet", || quiet().then_some(()));
         settles();
@@ -423,11 +422,11 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let here = within(scratch.path());
         let (events, heard) = crate::host::events();
-        let _watcher = watch(&here.dirs(), events.clone()).unwrap();
+        let _watcher = watch(&here.dirs(), events.to_loop()).unwrap();
         let quiet = || seen_within(const { Span::of(QUIET) }, || heard.try_recv().ok()).is_none();
         eventually("the watch goes quiet", || quiet().then_some(()));
         for _ in 0..crate::host::EVENTS_MAX {
-            events.try_send(Event::News).unwrap();
+            events.to_loop().send(Event::News).unwrap();
         }
 
         within(scratch.path()).set(project(1), true);

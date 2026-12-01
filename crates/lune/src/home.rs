@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
@@ -18,7 +17,7 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::ask::{self, Ask};
 use crate::cadence::Cadence;
-use crate::host::Event;
+use crate::host::Events;
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
@@ -278,13 +277,7 @@ impl Home {
             .collect()
     }
 
-    pub fn key(
-        &mut self,
-        key: &KeyEvent,
-        asks: &mut u64,
-        picked: Harness,
-        events: &SyncSender<Event>,
-    ) {
+    pub fn key(&mut self, key: &KeyEvent, asks: &mut u64, picked: Harness, events: &Events) {
         let bare = key.modifiers.is_empty();
         match key.code {
             KeyCode::Up if bare => self.step_up(),
@@ -301,13 +294,7 @@ impl Home {
         }
     }
 
-    fn prompt(
-        &mut self,
-        key: &KeyEvent,
-        asks: &mut u64,
-        picked: Harness,
-        events: &SyncSender<Event>,
-    ) {
+    fn prompt(&mut self, key: &KeyEvent, asks: &mut u64, picked: Harness, events: &Events) {
         let Named::As { name, dir, ask } = &mut self.named else {
             return;
         };

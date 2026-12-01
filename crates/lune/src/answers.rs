@@ -192,7 +192,7 @@ mod tests {
             Event::Answered(Answer::Device),
             Event::Answered(Answer::Foreground(background)),
         ] {
-            events.send(event).unwrap();
+            events.to_loop().send(event).unwrap();
         }
         let mut inbox = Inbox::new(inbox);
         let heard = hear(&mut inbox, Instant::now() + Duration::from_secs(10));

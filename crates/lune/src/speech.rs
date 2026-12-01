@@ -1,14 +1,14 @@
-use std::sync::mpsc::{
-    self, Receiver, RecvTimeoutError, SendError, Sender, SyncSender, TryRecvError,
-};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use transcribe_cpp::{Model, RunOptions, Session, SessionOptions, Stream, StreamOptions};
 
+use luned::log;
+
 use crate::brief::Asking;
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events, ToLoop};
 use crate::mic::{self, Mic};
 use crate::models::{self, Pin};
 
@@ -55,7 +55,7 @@ pub fn fetched() -> bool {
     models::fetched(&PINS)
 }
 
-pub fn fetch(events: &SyncSender<Event>) -> Asking {
+pub fn fetch(events: &Events) -> Asking {
     models::fetch(&PINS, events, Event::Fetched, || Ok(()))
 }
 
@@ -65,7 +65,7 @@ pub struct Speech {
 
 struct Job {
     number: u64,
-    events: SyncSender<Event>,
+    events: ToLoop,
     stop: Receiver<()>,
     ended: Due<String>,
 }
@@ -83,7 +83,7 @@ impl Speech {
         Speech { jobs }
     }
 
-    pub fn listen(&self, number: u64, events: &SyncSender<Event>) -> Listening {
+    pub fn listen(&mut self, number: u64, events: &Events) -> Listening {
         let (listening, stop) = Listening::new();
         let ended = Due::new(events, move |ended| Event::Spoken {
             number,
@@ -91,12 +91,21 @@ impl Speech {
         });
         let job = Job {
             number,
-            events: events.clone(),
+            events: events.to_loop(),
             stop,
             ended,
         };
         if let Err(SendError(job)) = self.jobs.send(job) {
-            job.ended.unanswered_without_waiting();
+            log::say("dictation's thread had ended: another listens");
+            *self = Speech::start();
+            let sent = self
+                .jobs
+                .send(job)
+                .map_err(|SendError(job)| job.ended.forgone());
+            assert!(
+                sent.is_ok(),
+                "dictation just started takes what it is given"
+            );
         }
         listening
     }

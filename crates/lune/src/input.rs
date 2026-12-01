@@ -6,7 +6,6 @@ use std::os::fd::AsFd as _;
 use std::str;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::SyncSender;
 use std::thread;
 
 use crossterm::event::{
@@ -18,7 +17,7 @@ use signal_hook::flag;
 use signal_hook::iterator::Signals;
 
 use crate::answers::{self, Answer, CellPixels, Theme, WindowPixels};
-use crate::host::Event;
+use crate::host::{Event, ToLoop};
 
 const ESC: u8 = 0x1b;
 
@@ -31,7 +30,7 @@ const APC_LONGEST: usize = 256;
 
 const END_SIGNALS: [i32; 2] = [SIGHUP, SIGTERM];
 
-pub fn read(events: SyncSender<Event>, ends: Ends) {
+pub fn read(events: ToLoop, ends: Ends) {
     resizes(events.clone());
     ends.tell(events.clone());
     thread::spawn(move || {
@@ -41,7 +40,7 @@ pub fn read(events: SyncSender<Event>, ends: Ends) {
     });
 }
 
-fn listen(events: &SyncSender<Event>) -> io::Result<()> {
+fn listen(events: &ToLoop) -> io::Result<()> {
     let mut terminal = terminal()?;
     let mut parser = Parser::default();
     let mut bytes = [0; 1024];
@@ -66,7 +65,7 @@ fn listen(events: &SyncSender<Event>) -> io::Result<()> {
     }
 }
 
-fn resizes(events: SyncSender<Event>) {
+fn resizes(events: ToLoop) {
     let Ok(mut signals) = Signals::new([SIGWINCH]) else {
         return;
     };
@@ -109,7 +108,7 @@ impl Ends {
             .map_or(Ok(done), Err)
     }
 
-    fn tell(mut self, events: SyncSender<Event>) {
+    fn tell(mut self, events: ToLoop) {
         thread::spawn(move || {
             if let Some(signal) = self.signals.forever().next() {
                 let ended = Ended::by(signal);

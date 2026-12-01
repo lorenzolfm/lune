@@ -491,9 +491,9 @@ mod mac {
     fn watch(folder: PathBuf) {
         thread::spawn(move || {
             let (events, heard) = crate::host::events();
-            crate::watch::start(folder.clone(), events.clone(), LocalWatch::Stays);
+            crate::watch::start(folder.clone(), events.to_loop(), LocalWatch::Stays);
             let news = News::within(&folder);
-            let news_watched = news::watch(&news, events);
+            let news_watched = news::watch(&news, events.to_loop());
             if let Err(why) = &news_watched {
                 log::say(&format!("the tray watches no news: {why}"));
             }

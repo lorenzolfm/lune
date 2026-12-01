@@ -1,11 +1,9 @@
-use std::sync::mpsc::SyncSender;
-
-use crate::host::{self, Event};
+use crate::host::{Event, Events, ToLoop};
 
 pub const UNANSWERED: &str = "it ended with no answer";
 
 pub struct Due<T> {
-    events: SyncSender<Event>,
+    events: ToLoop,
     event: Option<Box<Answers<T>>>,
 }
 
@@ -13,11 +11,11 @@ type Answers<T> = dyn FnOnce(Result<T, String>) -> Event + Send;
 
 impl<T> Due<T> {
     pub fn new(
-        events: &SyncSender<Event>,
+        events: &Events,
         event: impl FnOnce(Result<T, String>) -> Event + Send + 'static,
     ) -> Self {
         Due {
-            events: events.clone(),
+            events: events.to_loop(),
             event: Some(Box::new(event)),
         }
     }
@@ -26,18 +24,12 @@ impl<T> Due<T> {
         self.send(answer);
     }
 
-    pub fn unanswered_without_waiting(mut self) {
-        if let Some(event) = self.event.take() {
-            host::send_or_drop(&self.events, event(Err(UNANSWERED.to_owned())));
-        }
+    pub fn forgone(mut self) {
+        self.event = None;
     }
 
     fn send(&mut self, answer: Result<T, String>) {
         if let Some(event) = self.event.take() {
-            assert!(
-                !host::on_the_loop(),
-                "lune's loop never waits on its own events to answer what is due"
-            );
             let _ = self.events.send(event(answer));
         }
     }
@@ -56,10 +48,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_box_hears_its_answer_once_or_that_there_was_none() {
+    fn a_box_hears_its_answer_once_or_that_there_was_none_unless_it_was_forgone() {
         let (events, heard) = crate::host::events();
         let voiced = |number| move |ended| Event::Voiced { number, ended };
         Due::new(&events, voiced(7)).pay(Ok(()));
+        Due::<()>::new(&events, voiced(9)).forgone();
         let due = Due::<()>::new(&events, voiced(8));
         let panicked = thread::spawn(move || {
             let _due = due;

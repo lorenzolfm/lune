@@ -1,5 +1,4 @@
 use std::num::NonZeroU32;
-use std::sync::mpsc::SyncSender;
 use std::thread;
 
 use luned::Directory;
@@ -8,7 +7,7 @@ pub use luned::links::{At, Kind, Link, Readied, Wanted, Work};
 use luned::log;
 
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::MenuId;
 use crate::reach::{self, Luned};
@@ -40,7 +39,7 @@ pub struct Asking {
     pub others: Others,
 }
 
-pub fn prepare(menu: MenuId, asking: Asking, events: &SyncSender<Event>) {
+pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
     let due = Due::new(events, move |found| Event::Pulled { menu, found });
     let Asking {
         on,
@@ -57,7 +56,7 @@ pub fn resolve_issue(
     on: Machine,
     dir: Directory,
     number: NonZeroU32,
-    events: &SyncSender<Event>,
+    events: &Events,
 ) {
     let due = Due::new(events, move |resolved| Event::IssueResolved {
         menu,

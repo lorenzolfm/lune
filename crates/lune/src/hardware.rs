@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -7,7 +6,7 @@ use luned::hardware::Use;
 use luned::log;
 
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
 
@@ -105,7 +104,7 @@ impl Poll {
     }
 }
 
-pub fn fetch(folder: &Path, on: &Machine, events: &SyncSender<Event>) {
+pub fn fetch(folder: &Path, on: &Machine, events: &Events) {
     let (folder, on) = (folder.to_owned(), on.clone());
     let asked = on.clone();
     let due = Due::new(events, move |used| Event::Hardware { on: asked, used });

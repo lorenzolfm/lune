@@ -28,7 +28,7 @@ use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 
 use crate::answers::{CellPixels, Colours, WindowPixels};
-use crate::host::Event;
+use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
 
 pub const EMBEDDED_MAX: usize = 16;
@@ -933,7 +933,7 @@ impl SupportedState {
         number: u64,
         cell: CellPixels,
         colours: Colours,
-        events: &SyncSender<Event>,
+        events: &Events,
         spec: &SpawnSpec<'_>,
     ) {
         assert!(
@@ -1016,7 +1016,7 @@ impl SupportedState {
             listener,
             init,
             receiver,
-            events: events.clone(),
+            events: events.to_loop(),
             stop: Arc::clone(&stop),
         };
         thread::spawn(move || run_peer(peer, Some(child)));
@@ -1141,13 +1141,13 @@ pub struct Browsers {
     number: u64,
     cell: CellPixels,
     colours: Colours,
-    events: SyncSender<Event>,
+    events: Events,
     mode: BrowsersMode,
 }
 
 impl Browsers {
     #[must_use]
-    pub fn new(number: u64, config: Config, events: SyncSender<Event>) -> Browsers {
+    pub fn new(number: u64, config: Config, events: Events) -> Browsers {
         let mode = match config.mode {
             Mode::Unsupported => BrowsersMode::Unsupported,
             Mode::Supported(runtime) => BrowsersMode::Supported(SupportedState::new(runtime)),
@@ -1346,7 +1346,7 @@ impl Browsers {
 
     pub fn heard(&mut self, view: ViewId, heard: Heard) -> Option<Outcome> {
         let number = self.number;
-        let events = self.events.clone();
+        let events = self.events.to_loop();
         let BrowsersMode::Supported(state) = &mut self.mode else {
             return None;
         };
@@ -1698,7 +1698,7 @@ struct Peer {
     listener: UnixListener,
     init: ToGuest,
     receiver: mpsc::Receiver<ToGuest>,
-    events: SyncSender<Event>,
+    events: ToLoop,
     stop: Arc<AtomicBool>,
 }
 
@@ -1958,7 +1958,7 @@ fn serve_stream(
     view: ViewId,
     init: &ToGuest,
     receiver: mpsc::Receiver<ToGuest>,
-    events: &SyncSender<Event>,
+    events: &ToLoop,
     stop: &Arc<AtomicBool>,
     timeouts: PeerTimeouts,
 ) {
@@ -2815,7 +2815,7 @@ mod tests {
                 colors: None,
             },
             receiver: to_guest_rx,
-            events: events_tx,
+            events: events_tx.to_loop(),
             stop: Arc::clone(&stop),
         };
         let handle = thread::spawn(move || run_peer(peer, None));
@@ -2963,7 +2963,7 @@ mod tests {
                 colors: None,
             },
             receiver: to_guest_rx,
-            events: events_tx,
+            events: events_tx.to_loop(),
             stop: Arc::clone(&stop),
         };
         let short = PeerTimeouts {
@@ -3010,7 +3010,7 @@ mod tests {
                 colors: None,
             },
             receiver: to_guest_rx,
-            events: events_tx,
+            events: events_tx.to_loop(),
             stop: Arc::clone(&stop),
         };
         let handle =

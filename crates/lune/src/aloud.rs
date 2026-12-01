@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -17,7 +16,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::brief::Asking;
-use crate::host::Event;
+use crate::host::Events;
 use crate::machines::{self, Machine};
 use crate::models::Fetched;
 use crate::sidebar::{ACCENT, NAME, cut};
@@ -417,7 +416,7 @@ pub struct Aloud {
     fetched: bool,
     dictating: bool,
     held: Arc<AtomicBool>,
-    events: SyncSender<Event>,
+    events: Events,
 }
 
 struct Fetching {
@@ -426,7 +425,7 @@ struct Fetching {
 }
 
 impl Aloud {
-    pub fn new(events: SyncSender<Event>) -> Aloud {
+    pub fn new(events: Events) -> Aloud {
         Aloud {
             queue: Queue::default(),
             voice: None,

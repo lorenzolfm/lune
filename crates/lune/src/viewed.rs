@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::vte::ansi::CursorShape;
@@ -35,7 +34,7 @@ use crate::attached::{
 use crate::copied::Excerpt;
 use crate::desktop;
 use crate::embedded::{self, Browsers, Desired, Outcome, PointerShape, Shown};
-use crate::host::{self, Event};
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::moonlight;
 use crate::review::{self, KittyTarget, LoadedDiff, ReviewAction, ReviewPane, RibbonOverlay};
@@ -1424,7 +1423,7 @@ pub struct Viewed {
     unwatched_why: Option<String>,
     opened: BTreeMap<WorktreeId, WorktreeOpen>,
     steps: u64,
-    events: SyncSender<Event>,
+    events: Events,
 }
 
 impl Viewed {
@@ -1437,8 +1436,8 @@ impl Viewed {
         greeting: Greeting,
         runs_in_here: Option<TerminalKey>,
         browser_config: embedded::Config,
-        events: &SyncSender<Event>,
-    ) -> Viewed {
+        events: &Events,
+    ) -> (Viewed, Result<(), String>) {
         let runs_in = where_on(&machine, runs_in_here).runs_in();
         let browsers = Browsers::new(number, browser_config, events.clone());
         let mut viewed = Viewed {
@@ -1462,22 +1461,22 @@ impl Viewed {
             steps: 0,
             events: events.clone(),
         };
-        viewed.shown();
-        viewed
+        let shown = viewed.shown();
+        (viewed, shown)
     }
 
     fn at(&self) -> Where {
         where_on(&self.machine, self.runs_in_here)
     }
 
-    fn shown(&mut self) {
+    fn shown(&mut self) -> Result<(), String> {
         self.shown_at = Instant::now();
         let opened = match folder::open(&self.folder) {
             Ok(Some(opened)) => opened,
             Ok(None) => return self.lost("luned has made no folder yet".to_owned()),
             Err(refusal) => return self.lost(refusal.to_string()),
         };
-        let (number, events) = (self.number, self.events.clone());
+        let (number, events) = (self.number, self.events.to_loop());
         let told = move |heard| drop(events.send(Event::Shown(number, heard)));
         let worktree = self.layout.worktree;
         let again = self.laid_in == Some(worktree);
@@ -1491,6 +1490,7 @@ impl Viewed {
                 });
             }
         }
+        Ok(())
     }
 
     fn flush_browser_ttys(&mut self) {
@@ -1789,9 +1789,9 @@ impl Viewed {
         }
     }
 
-    fn lost(&mut self, why: String) {
+    fn lost(&mut self, why: String) -> Result<(), String> {
         self.lose_stream(Instant::now());
-        host::send_or_drop(&self.events, Event::Shown(self.number, Heard::Lost(why)));
+        Err(why)
     }
 
     fn watch(&mut self) {
@@ -1818,7 +1818,7 @@ impl Viewed {
                 };
                 self.unwatched_why = None;
                 self.watchers += 1;
-                let (number, watcher, events) = (self.number, self.watchers, self.events.clone());
+                let (number, watcher, events) = (self.number, self.watchers, self.events.to_loop());
                 let greeting = self.greeting;
                 let told = move |seen| {
                     drop(events.send(Event::Seen {
@@ -1884,14 +1884,17 @@ impl Viewed {
         self.layout.screens.clear();
     }
 
-    pub fn ticked(&mut self) {
-        if self.show.is_disconnected() && self.shown_at.elapsed() >= AGAIN {
-            self.shown();
-        }
+    pub fn ticked(&mut self) -> Result<(), String> {
+        let shown = if self.show.is_disconnected() && self.shown_at.elapsed() >= AGAIN {
+            self.shown()
+        } else {
+            Ok(())
+        };
         if self.watcher.is_none() {
             self.watch();
             self.send_unsent();
         }
+        shown
     }
 
     fn ask(&mut self, asked: LayoutAsked) {
@@ -1948,13 +1951,14 @@ impl Viewed {
         self.layout.crossed_edge(Instant::now());
     }
 
-    pub fn go(&mut self, on: &Machine, worktree: WorktreeId) -> Vec<u8> {
+    pub fn go(&mut self, on: &Machine, worktree: WorktreeId) -> (Vec<u8>, Result<(), String>) {
         if *on != self.machine {
             let deletes = self.browsers.drain_all_deletes();
             let (number, folder, on) = (self.number + 1, self.folder.clone(), on.clone());
             let (size, greeting, here) = (self.size, self.greeting, self.runs_in_here);
             let (browser_config, events) = (self.browsers.config().clone(), self.events.clone());
-            *self = Viewed::start(
+            let shown;
+            (*self, shown) = Viewed::start(
                 number,
                 folder,
                 on,
@@ -1965,10 +1969,10 @@ impl Viewed {
                 browser_config,
                 &events,
             );
-            return deletes;
+            return (deletes, shown);
         }
         if worktree == self.layout.worktree {
-            return Vec::new();
+            return (Vec::new(), Ok(()));
         }
         self.opened.remove(&worktree);
         self.layout.go(worktree, Instant::now());
@@ -1976,7 +1980,7 @@ impl Viewed {
         let _ = self.browsers.drain_tty_changes();
         self.ask_focus(FocusAsked::Go(worktree));
         self.watch();
-        self.browsers.drain_all_deletes()
+        (self.browsers.drain_all_deletes(), Ok(()))
     }
 
     fn mark_opening(&mut self) {
@@ -3020,7 +3024,7 @@ mod tests {
             },
             colours: Colours::default(),
         };
-        let mut viewed = Viewed::start(
+        let (mut viewed, shown) = Viewed::start(
             1,
             folder,
             Machine::Local,
@@ -3031,6 +3035,7 @@ mod tests {
             browser_config,
             &events,
         );
+        assert!(shown.is_err(), "no luned serves this folder");
         let one = || vec![view(11, (0, 0, 20, 4), Some(1))];
         assert!(
             matches!(viewed.heard(laid_in(1, Vec::new())), Heeded::Changed),
@@ -3042,10 +3047,10 @@ mod tests {
             matches!(emptied, Heeded::Emptied),
             "its last terminal closed, lune leaves it"
         );
-        viewed.go(&Machine::Local, worktree(2));
+        viewed.go(&Machine::Local, worktree(2)).1.unwrap();
         let two = vec![view(21, (0, 0, 20, 4), Some(2))];
         assert!(matches!(viewed.heard(laid_in(2, two)), Heeded::Changed));
-        viewed.go(&Machine::Local, worktree(1));
+        viewed.go(&Machine::Local, worktree(1)).1.unwrap();
         let back = viewed.heard(laid_in(1, Vec::new()));
         assert!(
             matches!(back, Heeded::Changed),
@@ -3077,7 +3082,7 @@ mod tests {
             },
             colours: Colours::default(),
         };
-        let mut viewed = Viewed::start(
+        let (mut viewed, shown) = Viewed::start(
             1,
             unserved.path().to_owned(),
             Machine::Local,
@@ -3088,6 +3093,7 @@ mod tests {
             browser_config,
             &events,
         );
+        assert!(shown.is_err(), "no luned serves this folder");
         viewed.open_browser(None);
         assert!(
             matches!(viewed.heard(laid_in(1, Vec::new())), Heeded::Changed),
@@ -3932,7 +3938,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             },
             colours: Colours::default(),
         };
-        let mut viewed = Viewed::start(
+        let (mut viewed, shown) = Viewed::start(
             1,
             served,
             Machine::Local,
@@ -3943,6 +3949,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             browser_config,
             &events,
         );
+        shown.unwrap();
         viewed.watched_at = Some(Instant::now());
         let at = |n| Echoed::Through(AskNumber::of(n).unwrap());
         let empty = |id, heard| {
@@ -3998,7 +4005,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             "startup typeahead survives auto-opening Beside::Alone",
         );
 
-        viewed.go(&Machine::Local, worktree(2));
+        viewed.go(&Machine::Local, worktree(2)).1.unwrap();
         assert!(!viewed.paste("go-a"));
         assert!(matches!(viewed.heard(empty(2, at(3))), Heeded::Changed));
         assert!(!viewed.paste("go-b"));
@@ -4033,7 +4040,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             },
             colours: Colours::default(),
         };
-        let mut viewed = Viewed::start(
+        let (mut viewed, shown) = Viewed::start(
             1,
             served,
             Machine::Local,
@@ -4044,6 +4051,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             browser_config,
             &events,
         );
+        shown.unwrap();
         viewed.watched_at = Some(Instant::now());
         assert!(!viewed.live(), "connecting show is not live yet");
         assert_eq!(viewed.arranged(), None);
@@ -4064,7 +4072,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(viewed.arranged(), None);
         assert_eq!(viewed.focused(), Some(terminal(11)));
 
-        viewed.shown();
+        viewed.shown().unwrap();
         assert!(
             !viewed.live(),
             "reconnecting show stays not live until fresh Laid"
@@ -4137,7 +4145,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             },
             colours: Colours::default(),
         };
-        let mut viewed = Viewed::start(
+        let (mut viewed, shown) = Viewed::start(
             1,
             folder,
             Machine::Local,
@@ -4148,6 +4156,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             browser_config,
             &events,
         );
+        assert!(shown.is_err(), "no luned serves this folder");
         let one = vec![view(11, (0, 0, 20, 4), Some(1))];
         assert!(matches!(viewed.heard(laid_in(1, one)), Heeded::Changed));
         assert_eq!(
@@ -4205,7 +4214,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             },
             colours: Colours::default(),
         };
-        let mut viewed = Viewed::start(
+        let (mut viewed, shown) = Viewed::start(
             1,
             dir.path().to_owned(),
             Machine::Local,
@@ -4216,6 +4225,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             browser_config,
             &events,
         );
+        assert!(shown.is_err(), "no luned serves this folder");
         let one = vec![view(11, (0, 0, 20, 4), Some(1))];
         assert!(matches!(viewed.heard(laid_in(1, one)), Heeded::Changed));
         assert!(

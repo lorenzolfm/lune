@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -20,7 +20,7 @@ use ratatui::text::Line;
 use crate::aloud;
 use crate::cadence::Cadence;
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
@@ -447,7 +447,7 @@ impl Written {
     }
 }
 
-pub fn ask(number: u64, brief: Brief, harness: Harness, events: &SyncSender<Event>) -> Briefing {
+pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Events) -> Briefing {
     let title = brief.title().to_owned();
     let due = Due::new(events, move |written: Result<Written, String>| {
         let unanswered = |why| Written {

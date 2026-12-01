@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -12,7 +11,7 @@ use luned::transcripts::{Reading, SessionId, TAILS_BYTES, TranscriptEnd, Turn, o
 use serde_json::Value;
 
 use crate::brief;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::picker::{Here, Seated};
 use crate::sidebar::{Listed, TerminalPlace, ViewPlace};
@@ -717,8 +716,8 @@ pub struct Read {
     pub alert: Alert,
 }
 
-pub fn read(due: Due, events: &SyncSender<Event>) {
-    let events = events.clone();
+pub fn read(due: Due, events: &Events) {
+    let events = events.to_loop();
     thread::spawn(move || {
         let end = due.transcript.clone().and_then(|id| {
             let reading = Reading::new(vec![id], SHARE_BYTES).expect("one share fits the tails");

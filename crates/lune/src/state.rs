@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, TrySendError};
 use std::thread;
 
 pub use luned::state::Unset;
@@ -9,7 +9,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use luned::log;
 
-use crate::host::Event;
+use crate::host::{Event, ToLoop};
 
 #[derive(Clone, Debug)]
 pub struct Folder(Result<PathBuf, Unset>);
@@ -50,7 +50,7 @@ pub fn unfinished() -> String {
 
 pub fn watch(
     dirs: &[&Path],
-    events: SyncSender<Event>,
+    events: ToLoop,
     event: fn() -> Event,
 ) -> notify::Result<RecommendedWatcher> {
     watching(dirs, |_| true, events, event)
@@ -58,7 +58,7 @@ pub fn watch(
 
 pub fn watch_file(
     file: &Path,
-    events: SyncSender<Event>,
+    events: ToLoop,
     event: fn() -> Event,
 ) -> notify::Result<RecommendedWatcher> {
     let dir = file
@@ -78,7 +78,7 @@ pub fn watch_file(
 fn watching(
     dirs: &[&Path],
     wanted: impl Fn(&notify::Event) -> bool + Send + 'static,
-    events: SyncSender<Event>,
+    events: ToLoop,
     event: fn() -> Event,
 ) -> notify::Result<RecommendedWatcher> {
     let (nudge, nudged) = mpsc::sync_channel::<()>(1);

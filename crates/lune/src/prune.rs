@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 
 use luned::Directory;
@@ -10,7 +9,7 @@ use luned::prunes::{Came, Deleting, Goes, Outcome, Plan, Pruned, Pushed, name_of
 
 use crate::agreed::{self, Agreed, PLANNED};
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::MenuId;
 use crate::reach::{self, Luned};
@@ -189,7 +188,7 @@ fn listed(plan: &Plan) -> Vec<String> {
     goes.chain(kept).chain(unasked).collect()
 }
 
-pub fn plan(menu: MenuId, on: Machine, dir: Directory, events: &SyncSender<Event>) {
+pub fn plan(menu: MenuId, on: Machine, dir: Directory, events: &Events) {
     let due = Due::new(events, move |plan| Event::Prunes { menu, plan });
     thread::spawn(move || due.pay(planned(&on, &dir)));
 }
@@ -203,7 +202,7 @@ pub fn delete(
     on: Machine,
     dir: Directory,
     agreed: BTreeSet<Deleting>,
-    events: &SyncSender<Event>,
+    events: &Events,
 ) -> JoinHandle<()> {
     let due = Due::new(events, move |pruned| Event::Pruned { menu, pruned });
     thread::spawn(move || due.pay(deleted(&on, &dir, &agreed)))

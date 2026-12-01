@@ -1,6 +1,5 @@
 use std::fs::{self, File};
 use std::path::PathBuf;
-use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 
 use tokio::sync::mpsc::{self as channel, UnboundedReceiver, UnboundedSender};
@@ -9,7 +8,7 @@ use luned::issues::{Filed, Unfiled};
 use luned::links::Link;
 
 use crate::alerts::{Alert, Key, Sound};
-use crate::host::{self, Event};
+use crate::host::{Event, Events, ToLoop};
 use crate::peers::{self, Heard, NO_READER, Peers, Reaching};
 
 pub fn elsewhere() -> bool {
@@ -86,7 +85,7 @@ impl Told {
 pub struct Desktop {
     serving: Option<(UnboundedSender<Order>, JoinHandle<()>)>,
     role: Role,
-    events: SyncSender<Event>,
+    events: Events,
 }
 
 enum Role {
@@ -102,6 +101,13 @@ enum Role {
 
 const NO_SPEAKERS: &str = "this lune reads nothing aloud: it has no speakers of yours";
 
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Taken {
+    Unchanged,
+    Holding { clicks: Result<(), String> },
+}
+
 pub enum Reader<'a> {
     This,
     Another(&'a Reaching),
@@ -109,7 +115,7 @@ pub enum Reader<'a> {
 }
 
 impl Desktop {
-    pub fn start(events: &SyncSender<Event>, luned: Result<PathBuf, String>) -> Desktop {
+    pub fn start(events: &Events, luned: Result<PathBuf, String>) -> Desktop {
         let events = events.clone();
         if elsewhere() {
             return Desktop {
@@ -119,9 +125,9 @@ impl Desktop {
             };
         }
         let (orders, taken) = channel::unbounded_channel();
-        let serving = events.clone();
+        let serving = events.to_loop();
         let worker = thread::spawn(move || serve(taken, &serving));
-        peers::wait(events.clone(), luned);
+        peers::wait(events.to_loop(), luned);
         Desktop {
             serving: Some((orders, worker)),
             role: Role::Undecided,
@@ -129,7 +135,7 @@ impl Desktop {
         }
     }
 
-    pub fn unserved(events: &SyncSender<Event>) -> Desktop {
+    pub fn unserved(events: &Events) -> Desktop {
         Desktop {
             serving: None,
             role: Role::Undecided,
@@ -155,19 +161,18 @@ impl Desktop {
         }
     }
 
-    pub fn heard(&mut self, heard: Heard, focused: bool) -> bool {
+    pub fn heard(&mut self, heard: Heard, focused: bool) -> Taken {
         match heard {
             Heard::Holding(lock, socket) => {
                 self.role = Role::Undecided;
                 let socket = socket
                     .and_then(|socket| peers::listening(&socket, &self.events).map(|()| socket));
-                let socket = match socket {
-                    Ok(socket) => Some(socket),
-                    Err(why) => {
-                        let why = format!("a click on a notification goes nowhere: {why}");
-                        host::send_or_drop(&self.events, Event::Notice(why));
-                        None
-                    }
+                let (socket, clicks) = match socket {
+                    Ok(socket) => (Some(socket), Ok(())),
+                    Err(why) => (
+                        None,
+                        Err(format!("a click on a notification goes nowhere: {why}")),
+                    ),
                 };
                 self.order(Order::Hold(socket.clone()));
                 self.role = Role::Holder {
@@ -175,19 +180,19 @@ impl Desktop {
                     socket,
                     peers: Peers::default(),
                 };
-                true
+                Taken::Holding { clicks }
             }
             Heard::Peering(socket) => {
                 if matches!(self.role, Role::Undecided) {
-                    self.role = Role::Peer(Reaching::to(socket, focused, self.events.clone()));
+                    self.role = Role::Peer(Reaching::to(socket, focused, self.events.to_loop()));
                 }
-                false
+                Taken::Unchanged
             }
             Heard::Peer(number, peered) => {
                 if let Role::Holder { peers, .. } = &mut self.role {
                     peers.heard(number, peered);
                 }
-                false
+                Taken::Unchanged
             }
         }
     }
@@ -293,7 +298,7 @@ impl Drop for Desktop {
     }
 }
 
-fn say(events: &SyncSender<Event>, said: &mut bool, why: &str) {
+fn say(events: &ToLoop, said: &mut bool, why: &str) {
     if !*said {
         *said = true;
         let _ = events.send(Event::Notice(format!("no notifications: {why}")));
@@ -301,12 +306,12 @@ fn say(events: &SyncSender<Event>, said: &mut bool, why: &str) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn serve(orders: UnboundedReceiver<Order>, events: &SyncSender<Event>) {
+fn serve(orders: UnboundedReceiver<Order>, events: &ToLoop) {
     luned::tasks::shared().block_on(freedesktop::serve(orders, events));
 }
 
 #[cfg(target_os = "macos")]
-fn serve(orders: UnboundedReceiver<Order>, events: &SyncSender<Event>) {
+fn serve(orders: UnboundedReceiver<Order>, events: &ToLoop) {
     notifier::serve(orders, events);
 }
 
@@ -317,7 +322,6 @@ mod freedesktop {
     use std::num::NonZeroU32;
     use std::path::Path;
     use std::process::Stdio;
-    use std::sync::mpsc::SyncSender;
     use std::time::Duration;
 
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -329,7 +333,7 @@ mod freedesktop {
 
     use super::{Came, Order, Told, say};
     use crate::alerts::{Alert, Key, Kind, Sound};
-    use crate::host::Event;
+    use crate::host::{Event, ToLoop};
 
     const SERVER: &str = "org.freedesktop.Notifications";
     const PATH: &str = "/org/freedesktop/Notifications";
@@ -355,7 +359,7 @@ mod freedesktop {
         Ended,
     }
 
-    pub async fn serve(orders: UnboundedReceiver<Order>, events: &SyncSender<Event>) {
+    pub async fn serve(orders: UnboundedReceiver<Order>, events: &ToLoop) {
         let mut said = false;
         let (proxy, signals) = match connect().await {
             Ok(connected) => connected,
@@ -605,15 +609,13 @@ mod notifier {
     use std::path::PathBuf;
     #[cfg(target_os = "macos")]
     use std::process::{Command, Stdio};
-    #[cfg(target_os = "macos")]
-    use std::sync::mpsc::SyncSender;
 
     use super::{Came, Told};
     #[cfg(target_os = "macos")]
     use crate::alerts::Key;
     use crate::alerts::{Alert, Sound};
     #[cfg(target_os = "macos")]
-    use crate::host::Event;
+    use crate::host::ToLoop;
     #[cfg(target_os = "macos")]
     use crate::peers::group;
 
@@ -708,7 +710,7 @@ mod notifier {
     #[cfg(target_os = "macos")]
     pub(super) fn serve(
         mut orders: tokio::sync::mpsc::UnboundedReceiver<super::Order>,
-        events: &SyncSender<Event>,
+        events: &ToLoop,
     ) {
         use super::{Order, say};
 
@@ -876,7 +878,7 @@ mod tests {
         assert!(holder.reads());
         assert!(!desktop(Role::Undecided).reads());
         let socket = folder.path().join("nobody-hears.sock");
-        let reaching = Reaching::to(socket, false, events.clone());
+        let reaching = Reaching::to(socket, false, events.to_loop());
         assert!(matches!(
             desktop(Role::Peer(reaching)).reader(),
             Reader::Another(_)
@@ -909,10 +911,16 @@ mod tests {
             role: Role::Undecided,
             events: events.clone(),
         };
-        assert!(!desktop.heard(Heard::Peering(socket.clone()), false));
+        assert_eq!(
+            desktop.heard(Heard::Peering(socket.clone()), false),
+            Taken::Unchanged
+        );
         assert!(matches!(desktop.reader(), Reader::Another(_)));
         let lock = File::create(folder.path().join("lock")).expect("a lock");
-        assert!(desktop.heard(Heard::Holding(lock, Ok(socket.clone())), false));
+        assert_eq!(
+            desktop.heard(Heard::Holding(lock, Ok(socket.clone())), false),
+            Taken::Holding { clicks: Ok(()) }
+        );
         assert!(matches!(desktop.reader(), Reader::This));
 
         let mut over_ssh = Desktop {
@@ -920,7 +928,10 @@ mod tests {
             role: Role::Elsewhere,
             events,
         };
-        assert!(!over_ssh.heard(Heard::Peering(socket), false));
+        assert_eq!(
+            over_ssh.heard(Heard::Peering(socket), false),
+            Taken::Unchanged
+        );
         assert!(matches!(over_ssh.reader(), Reader::Nobody(NO_SPEAKERS)));
     }
 
@@ -958,7 +969,7 @@ mod tests {
     #[test]
     fn a_lune_that_may_not_hear_in_the_folder_still_reads_aloud_and_says_why() {
         let folder = tempfile::tempdir().expect("a folder");
-        let (events, heard) = crate::host::events();
+        let (events, _heard) = crate::host::events();
         let mut desktop = Desktop {
             serving: None,
             role: Role::Undecided,
@@ -966,12 +977,12 @@ mod tests {
         };
 
         let lock = File::create(folder.path().join("lock")).expect("a lock");
-        assert!(desktop.heard(Heard::Holding(lock, Err("why".to_owned())), false));
+        let clicks = Err("a click on a notification goes nowhere: why".to_owned());
+        assert_eq!(
+            desktop.heard(Heard::Holding(lock, Err("why".to_owned())), false),
+            Taken::Holding { clicks }
+        );
         assert!(matches!(desktop.reader(), Reader::This));
         assert!(matches!(desktop.role, Role::Holder { socket: None, .. }));
-        let Ok(Event::Notice(said)) = heard.try_recv() else {
-            panic!("it says why");
-        };
-        assert_eq!(said, "a click on a notification goes nowhere: why");
     }
 }
