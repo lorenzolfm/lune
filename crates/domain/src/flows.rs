@@ -4,6 +4,7 @@ use std::num::NonZeroU64;
 
 use lune_protocol::github::{PULL_PAGE_BYTES_MAX, PullPage};
 use lune_protocol::moonlight::{self, Rgb};
+use lune_protocol::said::Said;
 use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
 
@@ -915,8 +916,8 @@ pub enum FixChecksGateFailure {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FetchedChecks {
-    Fixable { prompt: String },
-    NeverStarted { detail: String },
+    Fixable { prompt: Said },
+    NeverStarted { detail: Said },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3939,15 +3940,16 @@ impl FlowRun {
         let (expected_head, place) = (expected_head.clone(), place.clone());
         match result {
             Ok(FetchedChecks::NeverStarted { detail }) => {
-                assert!(!detail.is_empty(), "a check that never started says why");
                 self.fix_checks_attempts -= 1;
                 assert!(self.fix_checks_attempts < self.policy.fix_checks_attempts_max);
-                let paused =
-                    PauseState::bare(PauseReason::ChecksNeverStarted, detail, Resumes::Restart);
+                let paused = PauseState::bare(
+                    PauseReason::ChecksNeverStarted,
+                    detail.into(),
+                    Resumes::Restart,
+                );
                 self.pause(paused, effects, true);
             }
             Ok(FetchedChecks::Fixable { prompt }) => {
-                assert!(!prompt.is_empty(), "a CI fix is asked for in words");
                 let view_name = fix_checks_view_name(self.fix_checks_attempts);
                 self.phase = FlowPhase::Landing(LandState::FixingChecks {
                     expected_head,
@@ -3958,7 +3960,7 @@ impl FlowRun {
                     worktree: self.worktree,
                     view_name,
                     harness: self.harness,
-                    prompt,
+                    prompt: prompt.into(),
                     limits: self.policy.step_limits(),
                     replaces: None,
                 });
@@ -5792,7 +5794,7 @@ mod tests {
             }]
         );
         let effects = run.handle(FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
-            prompt: "Fix test_foo".to_owned(),
+            prompt: said("Fix test_foo"),
         })));
         assert!(matches!(
             effects.as_slice(),
@@ -6753,7 +6755,7 @@ mod tests {
         );
         assert!(!registry.get(wt(1)).unwrap().holds_turn());
         registry.handle(wt(1), FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
-            prompt: "fix it".to_owned(),
+            prompt: said("fix it"),
         })));
         registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) });
         registry.handle(
@@ -6833,7 +6835,7 @@ mod tests {
             2,
         );
         registry.handle(wt(3), FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
-            prompt: "fix it".to_owned(),
+            prompt: said("fix it"),
         })));
         registry.handle(wt(3), FlowEvent::ViewOpened { view: view(30) });
         registry.handle(
@@ -7405,6 +7407,10 @@ mod tests {
         ));
     }
 
+    fn said(text: &str) -> Said {
+        Said::new(text.to_owned()).unwrap()
+    }
+
     fn fixing_failed_checks() -> FlowRun {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
@@ -7438,9 +7444,9 @@ mod tests {
     #[test]
     fn a_check_that_never_started_pauses_with_no_fix_attempt_spent() {
         let mut run = fixing_failed_checks();
-        let detail = "clippy never started: recent account payments have failed".to_owned();
+        let detail = "clippy never started: recent account payments have failed";
         let effects = run.handle(FlowEvent::ChecksFetched(Ok(FetchedChecks::NeverStarted {
-            detail: detail.clone(),
+            detail: said(detail),
         })));
         assert!(
             matches!(effects.as_slice(), [FlowEffect::Alert { urgent: true, .. }]),
@@ -7449,7 +7455,7 @@ mod tests {
         let summary = run.summary();
         assert_eq!(summary.pause_reason, Some(PauseReason::ChecksNeverStarted));
         assert_eq!(run.fix_checks_attempts, 0);
-        assert!(summary.detail.unwrap().starts_with(&detail));
+        assert!(summary.detail.unwrap().starts_with(detail));
 
         let effects = run.control(FlowControl::Resume).unwrap();
         assert_eq!(effects, vec![FlowEffect::PushIfAhead { worktree: wt(9) }]);
@@ -7459,7 +7465,7 @@ mod tests {
     fn a_ci_fix_made_on_github_with_no_commit_waits_for_the_checks_again() {
         let mut run = fixing_failed_checks();
         let effects = run.handle(FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
-            prompt: "Fix the pr-title check".to_owned(),
+            prompt: said("Fix the pr-title check"),
         })));
         assert!(matches!(
             effects.as_slice(),

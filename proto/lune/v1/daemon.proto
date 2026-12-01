@@ -107,6 +107,7 @@ message KeepChecksResponse {
     oneof log {
       PrintedFile kept = 3;
       string unkept = 4;
+      string never_started = 5;
     }
   }
 }

@@ -1769,7 +1769,7 @@ fn kept_checks(
                 Log::Kept(kept) => keep_checks_response::failed::Log::Kept(file(kept)),
                 Log::Unkept(why) => keep_checks_response::failed::Log::Unkept(why),
                 Log::NeverStarted(why) => {
-                    keep_checks_response::failed::Log::Unkept(format!("it never started: {why}"))
+                    keep_checks_response::failed::Log::NeverStarted(why.into())
                 }
             }),
         });

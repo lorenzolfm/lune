@@ -172,6 +172,11 @@ impl Luned {
             let log = match check.log.ok_or_else(newer)? {
                 failed::Log::Kept(kept) => Log::Kept(Kept::of_api(kept).map_err(unread)?),
                 failed::Log::Unkept(why) => Log::Unkept(why),
+                failed::Log::NeverStarted(why) => {
+                    Log::NeverStarted(Said::new(why).ok_or_else(|| {
+                        unread("its luned says a check never started, with no word why".to_owned())
+                    })?)
+                }
             };
             let link = Some(check.link).filter(|link| !link.is_empty());
             Ok(Failed {

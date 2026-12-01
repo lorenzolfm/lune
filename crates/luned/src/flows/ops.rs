@@ -11,6 +11,7 @@ use lune_domain::flows::{
 };
 use lune_domain::projects::Argv;
 use lune_protocol::github::{PullPage, State};
+use lune_protocol::said::Said;
 
 use crate::checks::{self, Failing, Log};
 use crate::directory::Directory;
@@ -319,6 +320,7 @@ fn fetched_checks(failing: &Failing, pr_url: &str) -> FetchedChecks {
     for check in &failing.failed {
         match &check.log {
             Log::NeverStarted(why) => {
+                let why = why.as_str();
                 let same = never_started.iter_mut().find(|(said, _)| *said == why);
                 match same {
                     Some((_, names)) => names.push(&check.name),
@@ -351,15 +353,12 @@ fn fetched_checks(failing: &Failing, pr_url: &str) -> FetchedChecks {
         };
         parts.push(format!("also failed: {}{more}", named.join(", ")));
     }
-    let detail = parts.join("; ");
-    assert!(
-        !detail.is_empty(),
-        "a pause for a check that never started says why"
-    );
+    let detail =
+        Said::new(parts.join("; ")).expect("a pause for a check that never started says why");
     FetchedChecks::NeverStarted { detail }
 }
 
-fn format_checks_prompt(failing: &Failing, pr_url: &str) -> String {
+fn format_checks_prompt(failing: &Failing, pr_url: &str) -> Said {
     assert!(
         !failing.failed.is_empty(),
         "failing checks list is non-empty"
@@ -398,7 +397,7 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> String {
          once the pull request is edited."
             .to_owned(),
     );
-    lines.join("\n")
+    Said::new(lines.join("\n")).expect("a CI fix is asked for in words")
 }
 
 #[must_use]
@@ -639,6 +638,10 @@ mod tests {
         );
     }
 
+    fn said(text: &str) -> Said {
+        Said::new(text.to_owned()).unwrap()
+    }
+
     #[test]
     fn checks_that_never_started_go_to_no_agent_and_the_rest_do() {
         let failed = |name: &str, log: Log| checks::Failed {
@@ -654,24 +657,22 @@ mod tests {
         };
         let url = "https://github.com/owner/repo/pull/42";
         let mixed = failing(vec![
-            failed(
-                "ci / clippy",
-                Log::NeverStarted("payments failed".to_owned()),
-            ),
+            failed("ci / clippy", Log::NeverStarted(said("payments failed"))),
             failed("pr-title", Log::Unkept("gh: HTTP 500".to_owned())),
-            failed("ci / test", Log::NeverStarted("payments failed".to_owned())),
+            failed("ci / test", Log::NeverStarted(said("payments failed"))),
         ]);
         assert_eq!(
             fetched_checks(&mixed, url),
             FetchedChecks::NeverStarted {
-                detail: "ci / clippy, ci / test never started: payments failed; also failed: \
+                detail: said(
+                    "ci / clippy, ci / test never started: payments failed; also failed: \
                          pr-title"
-                    .to_owned()
+                )
             }
         );
         let mut many = vec![
-            failed("lint", Log::NeverStarted("payments failed".to_owned())),
-            failed("deploy", Log::NeverStarted("no runner".to_owned())),
+            failed("lint", Log::NeverStarted(said("payments failed"))),
+            failed("deploy", Log::NeverStarted(said("no runner"))),
         ];
         let ran = (1..=ALSO_FAILED_NAMED_MAX + 2)
             .map(|n| failed(&format!("t{n}"), Log::Unkept(String::new())));
@@ -679,9 +680,10 @@ mod tests {
         assert_eq!(
             fetched_checks(&failing(many), url),
             FetchedChecks::NeverStarted {
-                detail: "lint never started: payments failed; deploy never started: no runner; \
+                detail: said(
+                    "lint never started: payments failed; deploy never started: no runner; \
                          also failed: t1, t2, t3, t4 and 2 more"
-                    .to_owned()
+                )
             }
         );
         let titled = failing(vec![failed(
