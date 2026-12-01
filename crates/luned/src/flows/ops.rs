@@ -6,8 +6,7 @@ use std::time::Duration;
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FixChecksGateFailure, FlowEntry, GitOid, MergeMethod, MergeOutcome, PrSnapshot,
-    PrState, RebaseOutcome, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_TIMEOUT_SECS_MAX,
-    STEP_TIMEOUT_SECS_MIN, SessionId, StageGateFailure, StepLimits,
+    PrState, RebaseOutcome, SessionId, StageGateFailure, StepLimits,
 };
 use lune_domain::projects::Argv;
 use lune_protocol::github::{PullPage, State};
@@ -422,8 +421,6 @@ pub fn unattended_step_argv(
 ) -> Result<Argv, String> {
     assert!(!lune_bin.is_empty(), "lune binary path is non-empty");
     assert!(!stage_label.trim().is_empty(), "stage label is non-empty");
-    assert!((STEP_TIMEOUT_SECS_MIN..=STEP_TIMEOUT_SECS_MAX).contains(&limits.timeout_secs));
-    assert!((STEP_IDLE_SECS_MIN..=STEP_IDLE_SECS_MAX).contains(&limits.idle_secs));
     let path = |path: &Path| -> Result<String, String> {
         path.to_str()
             .map(str::to_owned)
@@ -443,9 +440,9 @@ pub fn unattended_step_argv(
         "--stop-file".to_owned(),
         path(&files.stop)?,
         "--timeout-secs".to_owned(),
-        limits.timeout_secs.to_string(),
+        limits.timeout.secs().to_string(),
         "--idle-secs".to_owned(),
-        limits.idle_secs.to_string(),
+        limits.idle.secs().to_string(),
     ];
     if let Some(followup) = &files.followup {
         words.push("--followup-file".to_owned());

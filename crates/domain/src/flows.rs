@@ -217,30 +217,103 @@ pub struct FlowPolicy {
     pub rebase_attempts_max: u32,
     pub fix_checks_attempts_max: u32,
     pub wait_for_all_checks: bool,
-    pub step_timeout_secs: u64,
-    #[serde(default = "step_idle_secs_default")]
-    pub step_idle_secs: u64,
+    #[serde(rename = "step_timeout_secs")]
+    pub step_timeout: StepTimeout,
+    #[serde(rename = "step_idle_secs", default = "StepIdle::default_limit")]
+    pub step_idle: StepIdle,
     pub ci_settle_secs: u64,
     pub interactive_land: InteractiveLandPolicy,
     pub merge_method: MergeMethod,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StepLimits {
-    pub timeout_secs: u64,
-    pub idle_secs: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct StepTimeout(u64);
+
+impl StepTimeout {
+    pub const DEFAULT: StepTimeout = StepTimeout(STEP_TIMEOUT_SECS_DEFAULT);
+
+    pub fn of(secs: u64) -> Result<StepTimeout, String> {
+        if !(STEP_TIMEOUT_SECS_MIN..=STEP_TIMEOUT_SECS_MAX).contains(&secs) {
+            return Err(format!(
+                "step_timeout_secs {secs} must be in {STEP_TIMEOUT_SECS_MIN}..={STEP_TIMEOUT_SECS_MAX}"
+            ));
+        }
+        Ok(StepTimeout(secs))
+    }
+
+    #[must_use]
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
 }
 
-const fn step_idle_secs_default() -> u64 {
-    STEP_IDLE_SECS_DEFAULT
+impl TryFrom<u64> for StepTimeout {
+    type Error = String;
+
+    fn try_from(secs: u64) -> Result<StepTimeout, String> {
+        StepTimeout::of(secs)
+    }
+}
+
+impl From<StepTimeout> for u64 {
+    fn from(limit: StepTimeout) -> u64 {
+        limit.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct StepIdle(u64);
+
+impl StepIdle {
+    pub const DEFAULT: StepIdle = StepIdle(STEP_IDLE_SECS_DEFAULT);
+
+    pub fn of(secs: u64) -> Result<StepIdle, String> {
+        if !(STEP_IDLE_SECS_MIN..=STEP_IDLE_SECS_MAX).contains(&secs) {
+            return Err(format!(
+                "step_idle_secs {secs} must be in {STEP_IDLE_SECS_MIN}..={STEP_IDLE_SECS_MAX}"
+            ));
+        }
+        Ok(StepIdle(secs))
+    }
+
+    #[must_use]
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
+
+    const fn default_limit() -> StepIdle {
+        StepIdle::DEFAULT
+    }
+}
+
+impl TryFrom<u64> for StepIdle {
+    type Error = String;
+
+    fn try_from(secs: u64) -> Result<StepIdle, String> {
+        StepIdle::of(secs)
+    }
+}
+
+impl From<StepIdle> for u64 {
+    fn from(limit: StepIdle) -> u64 {
+        limit.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepLimits {
+    pub timeout: StepTimeout,
+    pub idle: StepIdle,
 }
 
 impl FlowPolicy {
     #[must_use]
     pub const fn step_limits(&self) -> StepLimits {
         StepLimits {
-            timeout_secs: self.step_timeout_secs,
-            idle_secs: self.step_idle_secs,
+            timeout: self.step_timeout,
+            idle: self.step_idle,
         }
     }
 
@@ -250,8 +323,8 @@ impl FlowPolicy {
             rebase_attempts_max: REBASE_ATTEMPTS_MAX_DEFAULT,
             fix_checks_attempts_max: FIX_CHECKS_ATTEMPTS_MAX_DEFAULT,
             wait_for_all_checks: true,
-            step_timeout_secs: STEP_TIMEOUT_SECS_DEFAULT,
-            step_idle_secs: STEP_IDLE_SECS_DEFAULT,
+            step_timeout: StepTimeout::DEFAULT,
+            step_idle: StepIdle::DEFAULT,
             ci_settle_secs: CI_SETTLE_SECS_DEFAULT,
             interactive_land: InteractiveLandPolicy::CheckThenConfirmMerge,
             merge_method: MergeMethod::Squash,
@@ -269,18 +342,6 @@ impl FlowPolicy {
             return Err(format!(
                 "flow {flow_name}: fix_checks_attempts_max {} exceeds {RETRY_ATTEMPTS_MAX}",
                 self.fix_checks_attempts_max
-            ));
-        }
-        if !(STEP_TIMEOUT_SECS_MIN..=STEP_TIMEOUT_SECS_MAX).contains(&self.step_timeout_secs) {
-            return Err(format!(
-                "flow {flow_name}: step_timeout_secs {} must be in {STEP_TIMEOUT_SECS_MIN}..={STEP_TIMEOUT_SECS_MAX}",
-                self.step_timeout_secs
-            ));
-        }
-        if !(STEP_IDLE_SECS_MIN..=STEP_IDLE_SECS_MAX).contains(&self.step_idle_secs) {
-            return Err(format!(
-                "flow {flow_name}: step_idle_secs {} must be in {STEP_IDLE_SECS_MIN}..={STEP_IDLE_SECS_MAX}",
-                self.step_idle_secs
             ));
         }
         if self.ci_settle_secs > CI_SETTLE_SECS_MAX {
@@ -5788,16 +5849,16 @@ mod tests {
         rejects(&|run| run["policy"]["step_timeout_secs"] = serde_json::json!(0));
         rejects(&|run| run["policy"]["step_idle_secs"] = serde_json::json!(0));
         let mut before_idle_limit = saved.clone();
-        before_idle_limit["flows"][0]["policy"]
+        let policy = before_idle_limit["flows"][0]["policy"]
             .as_object_mut()
-            .unwrap()
-            .remove("step_idle_secs")
             .unwrap();
+        policy.remove("step_idle_secs").unwrap();
+        policy.insert("step_timeout_secs".to_owned(), serde_json::json!(600));
         let loaded = serde_json::from_value::<FlowRegistry>(before_idle_limit).unwrap();
-        assert_eq!(
-            loaded.get(wt(14)).unwrap().policy.step_idle_secs,
-            STEP_IDLE_SECS_DEFAULT
-        );
+        let policy = &loaded.get(wt(14)).unwrap().policy;
+        assert_eq!(policy.step_idle, StepIdle::DEFAULT);
+        assert_eq!(policy.step_timeout.secs(), 600);
+        assert!(policy.step_idle.secs() > policy.step_timeout.secs());
         rejects(&|run| run["harness"] = serde_json::json!("opencode"));
         for harness in Harness::ALL {
             let mut raw = saved.clone();

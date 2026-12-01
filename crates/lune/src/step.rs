@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write};
-use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -207,9 +206,17 @@ pub struct StepArgs {
     pub session_out: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     pub stop_file: Option<PathBuf>,
-    #[arg(long, default_value_t = TIMEOUT_SECS_DEFAULT)]
+    #[arg(
+        long,
+        default_value_t = TIMEOUT_SECS_DEFAULT,
+        value_parser = clap::value_parser!(u64).range(TIMEOUT_SECS_MIN..=TIMEOUT_SECS_MAX)
+    )]
     pub timeout_secs: u64,
-    #[arg(long, default_value_t = IDLE_SECS_DEFAULT)]
+    #[arg(
+        long,
+        default_value_t = IDLE_SECS_DEFAULT,
+        value_parser = clap::value_parser!(u64).range(IDLE_SECS_MIN..=IDLE_SECS_MAX)
+    )]
     pub idle_secs: u64,
 }
 
@@ -302,24 +309,6 @@ pub fn run(args: &StepArgs) -> ExitCode {
         eprintln!("lune _step: stage name must not be empty");
         return ExitCode::FAILURE;
     }
-    let timeout = match validate_secs(
-        "timeout_secs",
-        args.timeout_secs,
-        TIMEOUT_SECS_MIN..=TIMEOUT_SECS_MAX,
-    ) {
-        Ok(timeout) => timeout,
-        Err(why) => {
-            eprintln!("lune _step: {why}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let idle_max = match validate_secs("idle_secs", args.idle_secs, IDLE_SECS_MIN..=IDLE_SECS_MAX) {
-        Ok(idle_max) => idle_max,
-        Err(why) => {
-            eprintln!("lune _step: {why}");
-            return ExitCode::FAILURE;
-        }
-    };
     let prompt = match read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref()) {
         Ok(Some(text)) => text,
         Ok(None) => {
@@ -364,8 +353,8 @@ pub fn run(args: &StepArgs) -> ExitCode {
         followup: followup.as_ref(),
         pi_session: pi_session.as_ref(),
         session_out: args.session_out.as_deref(),
-        deadline: Instant::now() + timeout,
-        idle_max,
+        deadline: Instant::now() + Duration::from_secs(args.timeout_secs),
+        idle_max: Duration::from_secs(args.idle_secs),
     };
     let result = execute(&step, &stopping, &mut renderer);
     match result {
@@ -376,18 +365,6 @@ pub fn run(args: &StepArgs) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn validate_secs(name: &str, secs: u64, range: RangeInclusive<u64>) -> Result<Duration, String> {
-    assert!(!range.is_empty(), "{name} has a range");
-    if !range.contains(&secs) {
-        return Err(format!(
-            "{name} {secs} must be within {}..={}",
-            range.start(),
-            range.end()
-        ));
-    }
-    Ok(Duration::from_secs(secs))
 }
 
 fn parse_pi_session(
@@ -452,8 +429,6 @@ fn execute(
 ) -> Result<(), String> {
     let harness = step.harness.into_harness();
     assert!(!step.stage.is_empty(), "stage label is non-empty");
-    assert!(step.idle_max >= Duration::from_secs(IDLE_SECS_MIN));
-    assert!(step.idle_max <= Duration::from_secs(IDLE_SECS_MAX));
     if let (Some(out_path), Some(session)) = (step.session_out, step.pi_session) {
         write_session_id(out_path, session)?;
     }

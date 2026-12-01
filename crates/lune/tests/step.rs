@@ -328,6 +328,29 @@ fn a_timed_out_step_ends_even_when_its_agent_floods_the_terminal() {
 }
 
 #[test]
+fn a_step_refuses_a_limit_outside_its_range_before_its_agent_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let body = format!("#!/bin/sh\ntouch '{}'\n", started.display());
+    write_script(dir.path(), "claude", &body);
+    let over = (lune::step::IDLE_SECS_MAX + 1).to_string();
+    for (flag, secs) in [
+        ("--idle-secs", "0"),
+        ("--timeout-secs", "0"),
+        ("--idle-secs", over.as_str()),
+    ] {
+        let output = step_command(dir.path(), "claude")
+            .args([flag, secs])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{flag} {secs}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(flag), "{flag} {secs}: {stderr}");
+    }
+    assert!(!started.exists(), "no agent started");
+}
+
+#[test]
 fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap() {
     let dir = tempfile::tempdir().unwrap();
     let body = "#!/bin/sh\n\
