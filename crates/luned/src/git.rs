@@ -64,7 +64,11 @@ const REFRESHES_MAX: usize = 16;
 
 const STATUS_WORKERS: usize = 3;
 
-const WANTED_REFS_MAX: usize = 4 + DEFAULT_REMOTES.len() * 3 + 2 + 1;
+const BRANCH_REFS_MAX: usize = 4;
+
+const DEFAULTS_CONSULTED_MAX: usize = DEFAULTS_COUNT + 1;
+
+const WANTED_REFS_MAX: usize = BRANCH_REFS_MAX + DEFAULTS_CONSULTED_MAX;
 
 pub(crate) const REFRESH_WAIT_MAX: Duration = Duration::from_secs(5);
 
@@ -412,6 +416,8 @@ fn counted(
                 wanted.insert(format!("refs/remotes/{upstream}"));
                 wanted.insert(format!("refs/heads/{upstream}"));
             }
+            assert!(wanted.len() <= BRANCH_REFS_MAX);
+            assert!(bases.len() <= DEFAULTS_CONSULTED_MAX);
             wanted.extend(bases);
             assert!(wanted.len() <= WANTED_REFS_MAX);
             *refs = WantedRefs::Only(wanted);
@@ -653,6 +659,10 @@ pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Counted, String> {
     let Some((base, target)) = first_default(&bases, &listed) else {
         return none(consulted);
     };
+    assert!(
+        consulted.iter().any(|name| name == target),
+        "the refs a count consulted hold the default it used"
+    );
     if DefaultBranch::of(target).is_some_and(|default| default.branch() == branch) {
         return none(consulted);
     }
@@ -910,16 +920,22 @@ fn read_untracked(
 
 const DEFAULT_REMOTES: [&str; 3] = ["upstream", "github", "origin"];
 
+const DEFAULT_NAMES: [&str; 2] = ["main", "master"];
+
+const DEFAULTS_COUNT: usize =
+    DEFAULT_REMOTES.len() + DEFAULT_NAMES.len() * (DEFAULT_REMOTES.len() + 1);
+
 const LISTING: &str = "--format=%(refname) %(objectname) %(symref)";
 
 fn defaults() -> Vec<String> {
     let mut named = DEFAULT_REMOTES
         .map(|remote| format!("refs/remotes/{remote}/HEAD"))
         .to_vec();
-    for name in ["main", "master"] {
+    for name in DEFAULT_NAMES {
         named.extend(DEFAULT_REMOTES.map(|remote| format!("refs/remotes/{remote}/{name}")));
         named.push(format!("refs/heads/{name}"));
     }
+    assert_eq!(named.len(), DEFAULTS_COUNT);
     named
 }
 
@@ -948,6 +964,7 @@ fn consulted(named: &[String], listed: &HashMap<&str, (&str, &str)>) -> Vec<Stri
         }
     }
     assert!(consulted.len() <= named.len() + 1);
+    assert!(consulted.len() <= DEFAULTS_CONSULTED_MAX);
     consulted
 }
 
@@ -4427,12 +4444,13 @@ impl Pool {
                         };
                         let started = Instant::now();
                         let read = status(&asking.dir, asking.kind, asking.common.as_ref());
+                        let ended = Instant::now();
                         let answered = Answered {
                             target: asking.target,
                             id: asking.id,
                             read,
-                            ended: Instant::now(),
-                            took: started.elapsed(),
+                            ended,
+                            took: ended.duration_since(started),
                         };
                         if answer.send(answered).is_err() {
                             return;
@@ -4591,6 +4609,10 @@ impl Follow {
                 .remove(&answered.target)
                 .expect("each answer lands a flight");
             assert_eq!(flight.id, answered.id);
+            assert!(
+                answered.ended.duration_since(flight.started) >= answered.took,
+                "a flight's status began after the flight started"
+            );
             let Read { said, refs } = answered.read;
             let trouble = match &said {
                 Ok((_, uncounted)) => uncounted.clone(),
@@ -4636,8 +4658,30 @@ impl Follow {
                 }
             }
         }
-        assert!(self.flights.len() <= STATUS_WORKERS);
+        self.assert_flights_consistent();
         true
+    }
+
+    fn assert_flights_consistent(&self) {
+        assert!(self.flights.len() <= STATUS_WORKERS);
+        let mut ids = BTreeSet::new();
+        for flight in self.flights.values() {
+            assert!(flight.id.0 < self.flown);
+            assert!(ids.insert(flight.id), "each flight has its own id");
+            assert!(!flight.members.is_empty());
+            assert!(flight.members.len() <= FOLLOW_DIRS_MAX);
+        }
+        for (dir, was) in &self.asked {
+            let Some(id) = was.flight else {
+                continue;
+            };
+            let flight = self
+                .flights
+                .get(&Target::of(dir, &was.placed))
+                .expect("a dir in flight has a flight for its target");
+            assert_eq!(flight.id, id);
+            assert!(flight.members.contains_key(dir));
+        }
     }
 
     fn wait_for(&mut self, dirs: &FollowDirs, pending: &mut Vec<Refresh>) {
@@ -4770,10 +4814,12 @@ impl Follow {
             assert!(self.flights.len() <= STATUS_WORKERS);
             if woken.try_recv().is_ok() {
                 assert_watches_consistent(&self.asked, &self.trees, &self.watches);
+                self.assert_flights_consistent();
                 return None;
             }
         }
         assert_watches_consistent(&self.asked, &self.trees, &self.watches);
+        self.assert_flights_consistent();
         Some(blocked)
     }
 
@@ -4797,16 +4843,25 @@ impl Follow {
     }
 
     fn rest(&self, sweep: Duration, blocked: &BTreeSet<Dir>) -> Duration {
+        assert!(self.waiting.len() <= REFRESHES_MAX);
         let now = Instant::now();
-        self.asked
+        let dirs = self
+            .asked
             .iter()
             .filter(|(dir, was)| was.flight.is_none() && !blocked.contains(*dir))
             .map(|(_, was)| {
                 was.due(sweep)
                     .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
-            })
-            .min()
-            .unwrap_or(sweep)
+            });
+        let refreshes = self
+            .waiting
+            .iter()
+            .map(|waiting| (waiting.begun + REFRESH_WAIT_MAX).saturating_duration_since(now));
+        let rest = dirs.chain(refreshes).min().unwrap_or(sweep);
+        if !self.waiting.is_empty() {
+            assert!(rest <= REFRESH_WAIT_MAX);
+        }
+        rest
     }
 
     fn plan_refreshes(
@@ -4906,6 +4961,7 @@ impl Follow {
     ) {
         let mut pending = Vec::with_capacity(REFRESHES_MAX);
         'sweep: loop {
+            self.answer_waiting();
             assert!(pending.len() + self.waiting.len() <= REFRESHES_MAX);
             drain_refreshes(refreshes, &mut pending, REFRESHES_MAX - self.waiting.len());
             let Some(dirs) = core::ask(core, core::Command::Dirs) else {
@@ -7338,6 +7394,31 @@ mod tests {
             assert!(follow.land(core));
             follow.flights.is_empty().then_some(())
         });
+    }
+
+    #[test]
+    fn a_waiting_refresh_wakes_the_follow_thread_by_its_deadline() {
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        let sweep = Duration::from_hours(1);
+        let unblocked = BTreeSet::new();
+        assert_eq!(follow.rest(sweep, &unblocked), sweep);
+
+        let dir = Dir::parse("/tmp/lune-rest-test").unwrap();
+        let (done, _replies) = mpsc::sync_channel(1);
+        follow.waiting.push(super::Waiting {
+            request: super::Refresh {
+                dir: Directory::parse(dir.as_str().to_owned()).unwrap(),
+                done,
+            },
+            plan: super::RefreshPlan::Matched(vec![dir]),
+            begun: std::time::Instant::now(),
+            results: BTreeMap::new(),
+        });
+        assert!(
+            follow.rest(sweep, &unblocked) <= super::REFRESH_WAIT_MAX,
+            "a refresh no answer will finish is failed on time"
+        );
     }
 
     #[test]
