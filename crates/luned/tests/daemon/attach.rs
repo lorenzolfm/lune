@@ -1083,7 +1083,10 @@ fn a_lune_started_in_a_shell_of_the_view_it_shows_leaves_the_view_its_size() {
             .size
             .map(|it| (it.columns, it.rows))
     };
-    let first = eventually("the shell is sized", size);
+    let first = eventually("the shell takes the size of the view lune draws", || {
+        let sized = size()?;
+        (Some(sized) == drawn_inside(&window.screen())).then_some(sized)
+    });
     window.send(&format!("{}\r", LUNE.as_str()));
     eventually("the inner lune says it runs there", || {
         window.shows(HERE).then_some(())
@@ -1091,6 +1094,21 @@ fn a_lune_started_in_a_shell_of_the_view_it_shows_leaves_the_view_its_size() {
     let resized = || (size() != Some(first)).then(|| (size(), window.screen()));
     let quiet = const { Span::of(QUIET.saturating_mul(2)) };
     lune_waits::through(quiet, "the inner lune resizes its view", resized);
+}
+
+fn drawn_inside(screen: &[String]) -> Option<(u32, u32)> {
+    let beside_sidebar = |line: &String| {
+        let rest = line.strip_prefix('│')?.split_once('│')?.1;
+        (rest.starts_with('│') && rest.ends_with('│')).then(|| rest.chars().count())
+    };
+    let widths: Vec<usize> = screen.iter().filter_map(beside_sidebar).collect();
+    let width = *widths.first()?;
+    if widths.iter().any(|it| *it != width) {
+        return None;
+    }
+    let columns = u32::try_from(width.checked_sub(2)?).unwrap();
+    let rows = u32::try_from(widths.len()).unwrap();
+    Some((columns, rows))
 }
 
 #[test]
