@@ -1568,6 +1568,11 @@ fn a_stream_ends_with_its_worktree_and_with_luned() {
     eventually("the stream ends with luned", || {
         (!alive(second)).then_some(())
     });
+    lune_waits::never("luned says the stream it ended broke", || {
+        let said = daemon.said();
+        let broke = said.iter().find(|line| line.contains("gh event listen"));
+        broke.cloned()
+    });
 }
 
 #[test]

@@ -200,8 +200,9 @@ impl Streams {
             }
             Heard::Ended { said } => {
                 self.live.remove(&url);
-                self.stop(id);
-                self.failed(&page, &said, now);
+                if self.stop(id) {
+                    self.failed(&page, &said, now);
+                }
                 None
             }
         }
@@ -250,11 +251,13 @@ impl Streams {
         }
     }
 
-    fn stop(&self, id: Id) {
+    fn stop(&self, id: Id) -> bool {
         let alone = locked(&self.children.0).running.remove(&id);
+        let running = alone.is_some();
         if let Some(alone) = alone {
             stop(alone);
         }
+        running
     }
 
     fn start(&mut self, page: &PullPage, now: Instant) {
