@@ -125,7 +125,7 @@ impl Printed {
 }
 
 pub(crate) fn kept_in(terminal: TerminalKey, typed: &Said) -> Result<Printed, String> {
-    kept(&Terminals.dumped(terminal, Dumped::Text)?, typed)
+    kept(&Terminals.dumped(terminal, Dumped::Text)?.text, typed)
 }
 
 fn kept(dump: &str, typed: &Said) -> Result<Printed, String> {

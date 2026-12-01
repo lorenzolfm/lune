@@ -29,7 +29,7 @@ use tonic::{Code, Response, Status, Streaming};
 use tower::service_fn;
 
 use super::api::{self, mux_client::MuxClient};
-use super::frames::colours;
+use super::frames::{colours, size_heard};
 use super::in_no_terminal;
 use crate::changes::Unchanged;
 use crate::client::Within;
@@ -707,6 +707,12 @@ impl Shown {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dump {
+    pub size: Size,
+    pub text: String,
+}
+
 #[derive(Debug)]
 pub struct Looked {
     pub text: String,
@@ -1254,13 +1260,15 @@ impl Terminals {
         asked.await.map(drop).map_err(|status| refused(&status))
     }
 
-    pub fn dumped(&self, key: TerminalKey, dumped: api::Dumped) -> Result<String, Failure> {
+    pub fn dumped(&self, key: TerminalKey, dumped: api::Dumped) -> Result<Dump, Failure> {
         let request = api::DumpRequest {
             dumped: dumped.into(),
             terminal: Some(key.said()),
         };
         let asked = server_blocking()?.ask(|mut client| async move { client.dump(request).await });
-        Ok(asked.map_err(|status| refused(&status))?.text)
+        let api::DumpResponse { text, size } = asked.map_err(|status| refused(&status))?;
+        let size = size_heard("a dump", size).map_err(Failure::Own)?;
+        Ok(Dump { size, text })
     }
 
     pub fn looked(&self, key: TerminalKey) -> Result<Looked, Failure> {

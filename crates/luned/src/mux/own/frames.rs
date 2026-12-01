@@ -3,7 +3,7 @@ pub use lune_domain::projects::layout::{SIDE_MAX, Side, Size};
 
 use super::api;
 
-fn size_heard(what: &str, size: Option<api::Size>) -> Result<Size, String> {
+pub(super) fn size_heard(what: &str, size: Option<api::Size>) -> Result<Size, String> {
     let size = size.ok_or_else(|| format!("{what} has no size"))?;
     let cells = |name: &str, count: u32| {
         let cells = u16::try_from(count).ok().and_then(Side::new);
@@ -173,7 +173,7 @@ impl Line {
         })
     }
 
-    fn heard(line: Option<api::Line>, columns: Side) -> Result<Line, String> {
+    pub fn heard(line: Option<api::Line>, columns: Side) -> Result<Line, String> {
         let line = line.ok_or("a row of a frame has no line")?;
         let ending = match line.ending() {
             api::Ending::Here => Ending::Here,

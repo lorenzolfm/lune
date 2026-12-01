@@ -146,7 +146,7 @@ enum Held {
 
 pub enum ToTerminal {
     Input(ClientId, Input),
-    Dump(Dumped, oneshot::Sender<Result<String, Status>>),
+    Dump(Dumped, oneshot::Sender<Result<api::DumpResponse, Status>>),
     Look(oneshot::Sender<Result<Looked, Status>>),
     Press(u64, Vec<Input>, oneshot::Sender<Result<(), Status>>),
 }
@@ -1040,7 +1040,9 @@ impl Thread {
                     Dumped::Text => self.screen.dumped_text(),
                 };
                 let failed = |error| Status::internal(format!("the dump failed: {error}"));
-                let _ = answer.send(text.map_err(failed));
+                let size = Some(self.screen.size().said());
+                let dump = text.map(|text| api::DumpResponse { text, size });
+                let _ = answer.send(dump.map_err(failed));
             }
             ToTerminal::Look(answer) => {
                 let failed = |error| Status::internal(format!("the look failed: {error}"));

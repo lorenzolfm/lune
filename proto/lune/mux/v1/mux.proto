@@ -96,6 +96,7 @@ enum Dumped {
 
 message DumpResponse {
   string text = 1;
+  Size size = 2;
 }
 
 message LookRequest {

@@ -21,4 +21,5 @@ mod ran;
 mod terminal;
 mod unread;
 
+pub use frame::line_said;
 pub use pty::leads;

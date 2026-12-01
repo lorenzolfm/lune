@@ -261,7 +261,7 @@ fn a_terminal_s_program_sees_the_terminal_s_ids_and_not_zellij_s() {
 }
 
 #[test]
-fn a_terminal_dumps_its_text() {
+fn a_terminal_dumps_its_text_and_its_size() {
     run(async {
         let server = Server::start().await;
         let mut mux = server.client().await;
@@ -283,8 +283,13 @@ fn a_terminal_dumps_its_text() {
             dumped: api::Dumped::Text.into(),
             terminal: Some(key),
         };
-        let text = mux.dump(dumped).await.unwrap().into_inner().text;
+        let api::DumpResponse { text, size: told } = mux.dump(dumped).await.unwrap().into_inner();
         assert!(text.lines().any(|line| line == "said"), "{text}");
+        assert_eq!(
+            told,
+            Some(size(20, 4)),
+            "a dump says the size of its screen"
+        );
         let untold = api::DumpRequest {
             dumped: api::Dumped::Text.into(),
             terminal: None,

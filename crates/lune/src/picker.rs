@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::num::NonZeroU16;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -10,7 +9,6 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
 use lune_domain::rows::Unopened;
-use lune_mux::screen::View;
 use lune_protocol::said::Said;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
@@ -19,13 +17,16 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use luned::links::{Branch, Work};
+use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::repositories::{self, Repository};
+use luned::screens::{self, Dump};
 use luned::transcripts::SessionId;
-use luned::{Destination, Directory, screens};
+use luned::{Destination, Directory};
 
 use crate::actions::{self, Action, Domain, Pasted, Shortcut, Spec};
 use crate::agents;
 use crate::alerts::Doing;
+use crate::attached;
 use crate::cadence::Cadence;
 use crate::close::{self, Act, Plan};
 use crate::fuzzy::{Fuzzy, Score, Typos};
@@ -51,10 +52,7 @@ const PEEKS_MAX: usize = 32;
 
 const PEEK_LINES_MAX: usize = 200;
 
-const PEEK_COLUMNS_MAX: usize = 1000;
-
-const _: () = assert!(PEEK_LINES_MAX <= u16::MAX as usize);
-const _: () = assert!(PEEK_COLUMNS_MAX <= u16::MAX as usize);
+const _: () = assert!(PEEK_LINES_MAX <= SIDE_MAX as usize);
 
 const INPUT_HEIGHT: u16 = 3;
 
@@ -386,7 +384,7 @@ pub enum Heard {
         on: Machine,
         session: Listed,
         asked: Option<TerminalKey>,
-        peek: Result<(u32, String), String>,
+        peek: Result<(u32, Dump), String>,
     },
     Repositories {
         on: Machine,
@@ -702,7 +700,7 @@ enum Aimed {
 }
 
 struct Shot {
-    view: View,
+    rows: Vec<attached::Row>,
     first: usize,
     end: usize,
 }
@@ -714,27 +712,18 @@ impl fmt::Debug for Shot {
 }
 
 impl Shot {
-    fn of(lines: &[&str]) -> Result<Shot, String> {
-        assert!(lines.len() <= PEEK_LINES_MAX, "{} lines", lines.len());
-        let widest = lines.iter().map(|line| line.len()).max().unwrap_or(0);
-        let side = |count: usize| {
-            u16::try_from(count)
-                .ok()
-                .and_then(NonZeroU16::new)
-                .expect("a shot is at least one cell and at most its maximum")
-        };
-        let columns = side(widest.clamp(1, PEEK_COLUMNS_MAX));
-        let rows = side(lines.len().max(1));
-        let view = screen::read(lines.join("\r\n").as_bytes(), columns, rows)?;
-        let used: Vec<bool> = view.lines().iter().map(screen::used).collect();
+    fn of(bytes: &[u8], size: Size) -> Result<Shot, String> {
+        let lines = screen::read(bytes, size)?;
+        let used: Vec<bool> = lines.iter().map(screen::used).collect();
         let first = used.iter().position(|used| *used).unwrap_or(0);
         let end = used
             .iter()
             .rposition(|used| *used)
             .map_or(first, |last| last + 1);
         assert!(first <= end, "lines {first}..{end}");
-        assert!(end <= usize::from(rows.get()), "line {end} of {rows}");
-        Ok(Shot { view, first, end })
+        assert!(end <= lines.len(), "line {end} of {}", lines.len());
+        let rows = lines.into_iter().map(attached::Row::from).collect();
+        Ok(Shot { rows, first, end })
     }
 
     fn is_blank(&self) -> bool {
@@ -742,7 +731,7 @@ impl Shot {
     }
 
     fn show(&self, buffer: &mut Buffer, area: Rect, top: usize) {
-        screen::show(&self.view, buffer, area, top);
+        screen::show(&self.rows, buffer, area, top);
     }
 }
 
@@ -754,10 +743,8 @@ enum Peek {
 }
 
 impl Peek {
-    fn of(dumped: &str) -> Peek {
-        let lines: Vec<&str> = dumped.lines().collect();
-        let lines = &lines[lines.len().saturating_sub(PEEK_LINES_MAX)..];
-        match Shot::of(lines) {
+    fn of(dump: &Dump) -> Peek {
+        match Shot::of(dump.text.as_bytes(), dump.size) {
             Ok(shot) => Peek::Ready { shot },
             Err(why) => Peek::Failed(why),
         }
@@ -777,7 +764,20 @@ impl Contents {
             .lines()
             .filter(|line| !line.trim().is_empty())
             .collect();
-        match Shot::of(&entries[..entries.len().min(PEEK_LINES_MAX)]) {
+        let shown = &entries[..entries.len().min(PEEK_LINES_MAX)];
+        let widest = shown.iter().map(|line| line.len()).max().unwrap_or(0);
+        let within = |cells: usize| {
+            let cells = cells.clamp(1, usize::from(SIDE_MAX));
+            u16::try_from(cells)
+                .ok()
+                .and_then(Side::new)
+                .expect("a side clamped to 1..=SIDE_MAX")
+        };
+        let listing = Size {
+            columns: within(widest),
+            rows: within(shown.len()),
+        };
+        match Shot::of(shown.join("\r\n").as_bytes(), listing) {
             Ok(shot) => Contents::Ready {
                 total: entries.len(),
                 shot,
@@ -1042,7 +1042,7 @@ impl Picker {
                 peek,
             } => {
                 let peek = match peek {
-                    Ok((_, dumped)) => Peek::of(&dumped),
+                    Ok((_, dump)) => Peek::of(&dump),
                     Err(why) => Peek::Failed(why),
                 };
                 self.peeks.insert((on, session, asked), peek);
@@ -3554,6 +3554,17 @@ mod tests {
         ViewKey::terminal(id).terminal_key().unwrap()
     }
 
+    fn dump(columns: u16, rows: u16, text: &str) -> Dump {
+        let size = Size {
+            columns: Side::new(columns).unwrap(),
+            rows: Side::new(rows).unwrap(),
+        };
+        Dump {
+            size,
+            text: text.to_owned(),
+        }
+    }
+
     fn seated(name: &str, started: u64, view: u32, label: &str, mark: Mark) -> Seated {
         Seated {
             place: TerminalPlace::new(place(name, started, 1), terminal_key(view)),
@@ -5020,8 +5031,8 @@ mod tests {
         let dumped = (1..=40)
             .map(|n| format!("\x1b[mline {n}"))
             .collect::<Vec<_>>()
-            .join("\n");
-        let peek = Ok((4, format!("{dumped}\n\n\n")));
+            .join("\r\n");
+        let peek = Ok((4, dump(20, 45, &format!("{dumped}\r\n\r\n\r\n"))));
         let (session, asked) = (api().project.listed().clone(), Some(terminal_key(4)));
         picker.heard(Heard::Peek {
             on: Machine::Local,
@@ -5055,6 +5066,19 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_is_as_wide_as_the_terminal_whose_dump_steps_over_blanks() {
+        let peek = Peek::of(&dump(12, 2, "x\x1b[10Cy"));
+        let Peek::Ready { shot } = peek else {
+            panic!("the dump is read: {peek:?}");
+        };
+        let area = Rect::new(0, 0, 12, 2);
+        let mut buffer = Buffer::empty(area);
+        shot.show(&mut buffer, area, shot.first);
+        let row: String = (0..12).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert_eq!(row, format!("x{}y", " ".repeat(10)));
+    }
+
+    #[test]
     fn the_preview_of_another_machine_s_worktree_is_its_screen_there() {
         let mut picker = opened(machines());
         picker.ticked(picker.due().unwrap());
@@ -5069,7 +5093,7 @@ mod tests {
             }]
         );
         let peek = |on, session, screen: &str| {
-            let peek = Ok((6, screen.to_owned()));
+            let peek = Ok((6, dump(20, 4, screen)));
             Heard::Peek {
                 on,
                 session,
