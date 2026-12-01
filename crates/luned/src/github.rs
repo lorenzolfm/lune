@@ -977,8 +977,8 @@ impl Asked {
         let Some(said) = self.said.as_ref().filter(|_| self.failed == 0) else {
             return false;
         };
-        let known = |found: &PullRequest| found.mergeability() != Some(Mergeability::Unknown);
-        !said.statuses_pending && said.found.as_ref().is_some_and(known)
+        let settled = |found: &PullRequest| !found.is_pending();
+        !said.statuses_pending && said.found.as_ref().is_some_and(settled)
     }
 
     fn next(&self, listening: bool, rests: Rests) -> Instant {
@@ -1644,19 +1644,21 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_events_tell_of_is_polled_seldom_while_its_stream_listens() {
+    fn a_settled_pull_request_is_polled_seldom_while_its_stream_listens() {
         let rests = Rests::try_new(
             Duration::from_secs(15),
             Duration::from_mins(2),
             Duration::from_mins(10),
         )
         .unwrap();
-        let checks = Some(Checks {
-            pending: 1,
-            failed: 0,
-            passed: 0,
-        });
-        let stayed = |mergeability, statuses_pending| {
+        let checks = |pending, failed, passed| {
+            Some(Checks {
+                pending,
+                failed,
+                passed,
+            })
+        };
+        let stayed = |checks, mergeability, statuses_pending| {
             let pull_request = pull("owner/repo", 7, open_state(checks, mergeability));
             let pulled = Pulled {
                 statuses_pending,
@@ -1665,30 +1667,40 @@ mod tests {
             Ok(Answer::Stayed(Some(pulled)))
         };
         let known = Some(Mergeability::Mergeable);
-        let asked = answered(None, stayed(known, false), rests);
-        assert_eq!(asked.rest, rests.pending());
         let after = |asked: &Asked, listening, nudged| {
             next_of(asked, listening, nudged, rests).duration_since(asked.at)
         };
-        assert_eq!(after(&asked, false, None), rests.pending());
-        assert_eq!(after(&asked, true, None), rests.streamed());
-        let nudged = asked.at + Duration::from_secs(1);
-        assert_eq!(after(&asked, true, Some(nudged)), Duration::from_secs(1));
-        assert_eq!(after(&asked, false, Some(nudged)), Duration::from_secs(1));
 
-        let statuses = answered(None, stayed(known, true), rests);
+        let passed = answered(None, stayed(checks(0, 0, 1), known, false), rests);
+        assert_eq!(after(&passed, false, None), rests.settled());
+        assert_eq!(after(&passed, true, None), rests.streamed());
+        let nudged = passed.at + Duration::from_secs(1);
+        assert_eq!(after(&passed, true, Some(nudged)), Duration::from_secs(1));
+        assert_eq!(after(&passed, false, Some(nudged)), Duration::from_secs(1));
+
+        let failing = answered(None, stayed(checks(1, 1, 0), known, false), rests);
+        assert_eq!(after(&failing, true, None), rests.streamed());
+
+        let running = answered(None, stayed(checks(1, 0, 1), known, false), rests);
+        assert_eq!(
+            after(&running, true, None),
+            rests.pending(),
+            "a check that runs ends with no event until its whole suite does"
+        );
+        let statuses = answered(None, stayed(checks(1, 1, 0), known, true), rests);
         assert_eq!(
             after(&statuses, true, None),
-            rests.pending(),
+            rests.settled(),
             "no event tells of a commit status"
         );
-        let unknown = answered(None, stayed(Some(Mergeability::Unknown), false), rests);
+        let unknown = Some(Mergeability::Unknown);
+        let unknown = answered(None, stayed(checks(0, 0, 1), unknown, false), rests);
         assert_eq!(
             after(&unknown, true, None),
             rests.pending(),
             "no event tells when GitHub knows whether it merges"
         );
-        let failed = answered(Some(asked), Err("gh failed".to_owned()), rests);
+        let failed = answered(Some(passed), Err("gh failed".to_owned()), rests);
         assert_eq!(
             after(&failed, true, None),
             failed.rest,

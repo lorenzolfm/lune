@@ -118,10 +118,12 @@ gh also listens for what GitHub tells of an open pull request on github.com:
 requests at once, each in a process group of its own that luned ends when the
 pull request merges or closes, when no worktree is on its branch, and when
 luned ends. An event, or the stream attaching again, has gh ask about the pull
-request within a second. While its stream listens, a pull request is asked about
-every 10 minutes, unless a commit status is pending or GitHub does not know yet
-whether it merges, which no event tells of. A gh with no `event` command, or an
-account GitHub refuses, leaves every pull request polled as before.
+request within a second. While its stream listens, a settled pull request is
+asked about every 10 minutes instead of 2. One whose checks run, or whose
+mergeability GitHub has yet to work out, is polled as before: a check suite
+sends its event only once all its checks end, and a commit status and
+mergeability send none. A gh with no `event` command, or an account GitHub
+refuses, leaves every pull request polled as before.
 
 ### How a request flows
 
