@@ -486,12 +486,24 @@ impl Server {
     }
 
     fn went<T>(&self, answer: Result<T, Status>) -> Result<T, Status> {
+        let answer = answer.map_err(unavailable_if_broken);
         if let Err(status) = &answer
             && status.code() == Code::Unavailable
         {
             self.gone.mark_unavailable();
         }
         answer
+    }
+}
+
+fn unavailable_if_broken(status: Status) -> Status {
+    let broken = std::error::Error::source(&status)
+        .is_some_and(<dyn std::error::Error>::is::<tonic::transport::Error>);
+    if broken && status.code() != Code::Unavailable {
+        let said = status.message();
+        Status::unavailable(format!("lune-mux went while it was asked: {said}"))
+    } else {
+        status
     }
 }
 
@@ -1304,11 +1316,20 @@ impl Terminals {
 }
 
 fn listed() -> Result<Vec<api::Terminal>, Failure> {
-    let Some(server) = Server::here_blocking()? else {
-        return Ok(Vec::new());
-    };
-    let listed = server.ask(|mut client| async move { client.list(api::ListRequest {}).await });
-    Ok(listed.map_err(|status| refused(&status))?.terminals)
+    let deadline = Instant::now() + MAKING;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(Failure::Own("no lune-mux listed in time".to_owned()));
+        }
+        let Some(server) = Server::here_blocking()? else {
+            return Ok(Vec::new());
+        };
+        match server.ask(|mut client| async move { client.list(api::ListRequest {}).await }) {
+            Ok(listed) => return Ok(listed.terminals),
+            Err(status) if status.code() == Code::Unavailable => gone_by(&server, deadline)?,
+            Err(status) => return Err(refused(&status)),
+        }
+    }
 }
 
 async fn server() -> Result<Server, Failure> {
@@ -1703,6 +1724,47 @@ mod tests {
         assert!(!gone.is(), "a connection held is not gone");
         drop(tracked);
         assert!(gone.is(), "a connection let go of without a word is gone");
+    }
+
+    #[test]
+    fn a_question_lune_mux_goes_in_the_middle_of_is_heard_as_unavailable_and_its_channel_gone() {
+        use std::io::Read;
+        const PREFACE: usize = 24;
+        const FRAME_HEAD: usize = 9;
+        const HEADERS: u8 = 1;
+        const FRAMES_MAX: usize = 64;
+        let tasks = crate::tasks::shared();
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join(SOCKET);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        MATCHED.store(rustix::process::getpid().as_raw_pid(), Ordering::Relaxed);
+        let Ok(Reached::Matched(matched)) = tasks.block_on(reached_at(&socket)) else {
+            panic!("lune-mux is not matched");
+        };
+        let server = Server::matched(matched);
+        let goes = thread::spawn(move || {
+            let (mut accepted, _) = listener.accept().unwrap();
+            let mut preface = [0; PREFACE];
+            accepted.read_exact(&mut preface).unwrap();
+            for _ in 0..FRAMES_MAX {
+                let mut head = [0; FRAME_HEAD];
+                accepted.read_exact(&mut head).unwrap();
+                let [high, middle, low, kind, ..] = head.map(usize::from);
+                let mut body = vec![0; high << 16 | middle << 8 | low];
+                accepted.read_exact(&mut body).unwrap();
+                if kind == usize::from(HEADERS) {
+                    return;
+                }
+            }
+            panic!("no question is asked in {FRAMES_MAX} frames");
+        });
+        let asked = tasks.block_on(server.client.clone().list(api::ListRequest {}));
+        goes.join().unwrap();
+        let Err(went) = server.went(asked) else {
+            panic!("a question lune-mux went in the middle of is answered");
+        };
+        assert_eq!(went.code(), Code::Unavailable, "{went:?}");
+        assert!(server.gone.is(), "a channel lune-mux went from is gone");
     }
 
     #[test]
