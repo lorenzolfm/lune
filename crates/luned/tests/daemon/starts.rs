@@ -34,6 +34,10 @@ pub const UNSHOWN: &str = "No worktree to show yet.";
 
 pub const SPLIT: &str = "\x1b[97;3uto";
 
+const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
+
+const FRAME_ENDS: &[u8] = b"\x1b[?2026l";
+
 const CD_FEAT: &str = "cd ../feat && printf '\\033]7;file://localhost%s\\007' \"$PWD\"\r";
 
 pub struct Ended {
@@ -195,7 +199,8 @@ impl Window {
             rows: cells(40),
         };
         let mut screen = Screen::new(size, 0).unwrap();
-        screen.write(&said).unwrap();
+        screen.write(drawn(&said)).unwrap();
+        assert!(!screen.syncs(), "a frame lune has not ended is not read");
         screen.view(0).unwrap()
     }
 
@@ -339,6 +344,24 @@ pub fn shown(owned: &Owned, folder: &Path) -> Option<api::Worktree> {
     let found = |terminal: &api::Terminal| matches!(terminal.found, Some(Found::Key(_)));
     held.find(|worktree| worktree.terminals.iter().any(found))
         .cloned()
+}
+
+fn drawn(said: &[u8]) -> &[u8] {
+    let last = |mark: &[u8]| said.windows(mark.len()).rposition(|bytes| bytes == mark);
+    match (last(FRAME_BEGINS), last(FRAME_ENDS)) {
+        (Some(begun), Some(ended)) if ended > begun => said,
+        (Some(begun), _) => &said[..begun],
+        (None, _) => said,
+    }
+}
+
+#[test]
+fn a_window_reads_lune_s_frames_whole() {
+    let said = [b"one".as_slice(), FRAME_BEGINS, b"two", FRAME_ENDS].concat();
+    assert_eq!(drawn(&said), said);
+    let held = [said.as_slice(), FRAME_BEGINS, b"thr"].concat();
+    assert_eq!(drawn(&held), said);
+    assert_eq!(drawn(b"plain"), b"plain");
 }
 
 #[test]
