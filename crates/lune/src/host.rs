@@ -4307,7 +4307,7 @@ impl App {
                     self.sidebar.notify(why.clone());
                 }
                 let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
-                let listening = speech.listen(voiced, number, &self.events);
+                let listening = speech.listen(number, &self.events);
                 Dictation::hearing(number, listening, skills, self.releases, now.steady)
             }
             Ok(voiced) => {
@@ -4366,6 +4366,10 @@ impl App {
         from: u64,
         read: impl FnOnce(&mut Aloud) -> Result<(), aloud::NothingToRead>,
     ) {
+        assert!(
+            self.desktop.holds_lock(),
+            "only the lune that holds the lock reads for another window"
+        );
         let unread = match voiced::VOICE {
             Ok(_) => read(&mut self.aloud).err().map(|_| Unread::Nothing),
             Err(_) => Some(Unread::Voiceless),
@@ -8944,5 +8948,69 @@ mod tests {
             .unwrap();
         assert_eq!(app.unheard_goes, None);
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
+    }
+
+    #[cfg(not(feature = "voice"))]
+    #[test]
+    fn a_voiceless_lune_opens_dictation_wrong_and_tells_peers_it_cannot_read() {
+        let (mut terminal, _written) = test_terminal(80, 20);
+        let (mut app, mut inbox, state) = test_app(80, 20);
+        let now = Moment::now();
+
+        let going = peers::Goes {
+            on: Machine::Local,
+            project: lune_domain::projects::ProjectId::of(1).unwrap(),
+            worktree: WorktreeId::of(100).unwrap(),
+            view: None,
+        };
+        app.handle_at(Event::Goes(going), &mut terminal, now)
+            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), &mut terminal, now)
+            .unwrap();
+        app.give(SplitSide::Session, None, now.system);
+        assert!(app.dictate(now));
+        let Some(Over::Dictation(dictation, _)) = &app.over else {
+            panic!("dictation box did not open");
+        };
+        assert_eq!(dictation.number(), 1);
+        assert!(!dictation.turning());
+        assert!(app.speech.is_none());
+        assert!(app.fetching.is_none());
+
+        let lock = std::fs::File::create(state.path().join("lock")).unwrap();
+        let socket = state.path().join("peers.sock");
+        app.handle_at(
+            Event::Peers(peers::Heard::Holding(lock, Ok(socket.clone()))),
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        assert!(app.desktop.holds_lock());
+
+        let (asker_events, asker_heard) = events();
+        let asker = peers::Reaching::to(socket, false, asker_events.to_loop());
+        let came = lune_waits::eventually("the peer joins the holder", || {
+            let event = inbox.try_next()?;
+            matches!(event, Event::Peers(peers::Heard::Peer(_, _))).then_some(event)
+        });
+        app.handle_at(came, &mut terminal, now).unwrap();
+
+        asker.selected("read this");
+        let request = lune_waits::eventually("the holder hears the read request", || {
+            let event = inbox.try_next()?;
+            matches!(event, Event::ReadAloud { .. }).then_some(event)
+        });
+        app.handle_at(request, &mut terminal, now).unwrap();
+        assert_eq!(app.aloud.shown(), None);
+
+        let notice =
+            lune_waits::eventually("the peer hears why nothing was read", || match asker_heard
+                .try_recv()
+                .ok()?
+            {
+                Event::Notice(notice) => Some(notice),
+                _ => None,
+            });
+        assert_eq!(notice, peers::VOICELESS_READER);
     }
 }

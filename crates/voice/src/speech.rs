@@ -25,10 +25,13 @@ const QUIET: f32 = 1e-5;
 
 const THREADS: usize = 16;
 
+const _: () = assert!(THREADS >= 1);
+const _: () = assert!(THREADS <= i32::MAX as usize);
+
 const UNHEARD: &str = "the microphone heard nothing: is it muted?";
 
 #[derive(Debug, PartialEq)]
-pub enum Heard {
+pub enum Hearing {
     Loading,
     Listening,
     Level(f32),
@@ -45,7 +48,7 @@ impl Ears {
         &mut self,
         model: &Path,
         stop: &Receiver<()>,
-        said: &dyn Fn(Heard),
+        said: &dyn Fn(Hearing),
     ) -> Result<String, String> {
         heard(&mut self.loaded, model, stop, said)
     }
@@ -55,25 +58,31 @@ fn heard(
     loaded: &mut Option<(PathBuf, Session)>,
     model: &Path,
     stop: &Receiver<()>,
-    said: &dyn Fn(Heard),
+    said: &dyn Fn(Hearing),
 ) -> Result<String, String> {
-    let (sender, heard) = mpsc::channel();
-    let mic = Mic::open(sender)?;
-    let session = if let Some((path, session)) = loaded {
+    assert!(
+        !model.as_os_str().is_empty(),
+        "the speech model path is not empty"
+    );
+    if let Some((path, _)) = loaded {
         assert_eq!(
             path.as_path(),
             model,
             "the speech model changed once loaded"
         );
+    }
+    let (sender, heard) = mpsc::channel();
+    let mic = Mic::open(sender)?;
+    let session = if let Some((_, session)) = loaded {
         session
     } else {
-        said(Heard::Loading);
+        said(Hearing::Loading);
         &mut loaded.insert((model.to_owned(), load(model)?)).1
     };
     let mut stream = session
         .stream(&RunOptions::default(), &StreamOptions::default())
         .map_err(|error| format!("the speech model does not start: {error}"))?;
-    said(Heard::Listening);
+    said(Hearing::Listening);
     let started = Instant::now();
     let (mut loudest, mut batch, mut fed) = (Loudest::default(), Vec::new(), 0);
     let mut leveled: Option<Instant> = None;
@@ -97,7 +106,7 @@ fn heard(
         };
         loudest.hear(&samples);
         if leveled.is_none_or(|leveled| now - leveled >= LEVEL) {
-            said(Heard::Level(level(&samples)));
+            said(Hearing::Level(level(&samples)));
             leveled = Some(now);
         }
         batch.extend(samples);
@@ -133,6 +142,10 @@ fn heard(
 }
 
 fn load(path: &Path) -> Result<Session, String> {
+    assert!(
+        !path.as_os_str().is_empty(),
+        "the speech model path is not empty"
+    );
     transcribe_cpp::disable_logging();
     let model = Model::load(path).map_err(|error| {
         format!(
@@ -151,12 +164,16 @@ fn load(path: &Path) -> Result<Session, String> {
     session.map_err(|error| format!("the speech model does not start: {error}"))
 }
 
-fn feed(stream: &mut Stream<'_>, samples: &[f32], said: &dyn Fn(Heard)) -> Result<(), String> {
+fn feed(stream: &mut Stream<'_>, samples: &[f32], said: &dyn Fn(Hearing)) -> Result<(), String> {
+    assert!(
+        !samples.is_empty(),
+        "the speech model is fed no empty batch"
+    );
     let update = stream
         .feed(samples)
         .map_err(|error| format!("the speech model failed: {error}"))?;
     if update.committed_changed || update.tentative_changed {
-        said(Heard::Words(stream.text().display()));
+        said(Hearing::Words(stream.text().display()));
     }
     Ok(())
 }

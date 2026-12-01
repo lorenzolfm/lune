@@ -9,7 +9,7 @@ use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::models::{self, Pin};
-use crate::voiced::{self, Files, Quiet, Voiced};
+use crate::voiced::{self, Quiet, VoiceFiles, Voiced};
 
 macro_rules! of_revision {
     ($file:literal) => {
@@ -57,13 +57,16 @@ pub fn fetched() -> bool {
     models::fetched(&PINS)
 }
 
-pub fn fetch(_: Voiced, events: &Events) -> Asking {
-    models::fetch(&PINS, events, Event::VoiceFetched, voiced::speakers_there)
+pub fn fetch(voiced: Voiced, events: &Events) -> Asking {
+    models::fetch(&PINS, events, Event::VoiceFetched, move || {
+        voiced::speakers_there(voiced)
+    })
 }
 
 pub struct Voice {
     jobs: Sender<Job>,
     held: Arc<AtomicBool>,
+    voiced: Voiced,
 }
 
 struct Job {
@@ -82,15 +85,15 @@ impl Voice {
                 ended.pay(files().and_then(|model| mouth.read(&model, &text, &quiet)));
             }
         });
-        Voice { jobs, held }
+        Voice { jobs, held, voiced }
     }
 
-    pub fn read(&mut self, voiced: Voiced, number: u64, text: String, events: &Events) -> Reading {
+    pub fn read(&mut self, number: u64, text: String, events: &Events) -> Reading {
         let (reading, quiet) = Reading::new(Arc::clone(&self.held));
         let ended = Due::new(events, move |ended| Event::Voiced { number, ended });
         if let Err(SendError(job)) = self.jobs.send(Job { text, quiet, ended }) {
             log::say("the voice's thread had ended: another reads");
-            *self = Voice::start(voiced, Arc::clone(&self.held));
+            *self = Voice::start(self.voiced, Arc::clone(&self.held));
             let sent = self
                 .jobs
                 .send(job)
@@ -127,8 +130,8 @@ impl Drop for Reading {
     }
 }
 
-fn files() -> Result<Files, String> {
-    Ok(Files {
+fn files() -> Result<VoiceFiles, String> {
+    Ok(VoiceFiles {
         config: CONFIG.path()?,
         tokenizer: TOKENIZER.path()?,
         voice: VOICE.path()?,

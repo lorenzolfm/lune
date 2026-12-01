@@ -7,7 +7,6 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyModifiers};
 use luned::api::say::Does;
 use luned::api::{Saying, Utterance};
-use luned::log;
 use luned::sayings::STALE;
 use luned::transcripts::one_line;
 use ratatui::buffer::Buffer;
@@ -540,13 +539,8 @@ impl Aloud {
         if self.queue.now.is_some() || !self.queue.waits() {
             return;
         }
-        let voiced = match voiced::VOICE {
-            Ok(voiced) => voiced,
-            Err(why) => {
-                self.queue.stop();
-                log::say(why);
-                return;
-            }
+        let Ok(voiced) = voiced::VOICE else {
+            unreachable!("a voiceless lune queues nothing to read")
         };
         self.fetched = self.fetched || voice::fetched();
         if !self.fetched {
@@ -572,7 +566,7 @@ impl Aloud {
             .get_or_insert_with(|| Voice::start(voiced, Arc::clone(held)));
         self.queue.numbered += 1;
         let number = self.queue.numbered;
-        let reading = voice.read(voiced, number, spoken, &self.events);
+        let reading = voice.read(number, spoken, &self.events);
         let text = one_line(&text, SHOWN_CHARS);
         self.queue.now = Some(Now {
             number,

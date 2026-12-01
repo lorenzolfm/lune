@@ -5,14 +5,14 @@ use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, SupportedStrea
 
 pub const RATE: u32 = 16_000;
 
-pub type Heard = Result<Vec<f32>, String>;
+pub type Samples = Result<Vec<f32>, String>;
 
 pub struct Mic {
     _stream: Stream,
 }
 
 impl Mic {
-    pub fn open(heard: Sender<Heard>) -> Result<Mic, String> {
+    pub fn open(heard: Sender<Samples>) -> Result<Mic, String> {
         crate::hush::alsa_errors();
         let host = cpal::default_host();
         let device = host
@@ -59,7 +59,7 @@ fn chosen(device: &Device) -> Result<SupportedStreamConfig, String> {
 fn stream<T>(
     device: &Device,
     config: &SupportedStreamConfig,
-    heard: Sender<Heard>,
+    heard: Sender<Samples>,
 ) -> Result<Stream, String>
 where
     T: SizedSample,

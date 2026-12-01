@@ -1,10 +1,12 @@
 #[cfg(feature = "voice")]
-pub use lune_voice::{Ears, Files, Heard, Mouth, Quiet, speakers_there};
+pub use lune_voice::{Ears, Hearing, Mouth, Quiet, VoiceFiles};
 
 #[cfg(not(feature = "voice"))]
 mod voiceless;
 #[cfg(not(feature = "voice"))]
-pub use voiceless::{Ears, Files, Heard, NO_VOICE, Quiet, Voiced, ears, mouth, speakers_there};
+pub use voiceless::{
+    Ears, Hearing, NO_VOICE, Quiet, VoiceFiles, Voiced, ears, mouth, speakers_there,
+};
 
 use crate::speech::Spoken;
 
@@ -28,20 +30,25 @@ pub fn mouth(_: Voiced) -> Mouth {
 }
 
 #[cfg(feature = "voice")]
-impl From<Heard> for Spoken {
-    fn from(heard: Heard) -> Spoken {
-        match heard {
-            Heard::Loading => Spoken::Loading,
-            Heard::Listening => Spoken::Listening,
-            Heard::Level(level) => Spoken::Level(level),
-            Heard::Words(words) => Spoken::Words(words),
+pub fn speakers_there(_: Voiced) -> Result<(), String> {
+    lune_voice::speakers_there()
+}
+
+#[cfg(feature = "voice")]
+impl From<Hearing> for Spoken {
+    fn from(hearing: Hearing) -> Spoken {
+        match hearing {
+            Hearing::Loading => Spoken::Loading,
+            Hearing::Listening => Spoken::Listening,
+            Hearing::Level(level) => Spoken::Level(level),
+            Hearing::Words(words) => Spoken::Words(words),
         }
     }
 }
 
 #[cfg(not(feature = "voice"))]
-impl From<Heard> for Spoken {
-    fn from(heard: Heard) -> Spoken {
-        match heard {}
+impl From<Hearing> for Spoken {
+    fn from(hearing: Hearing) -> Spoken {
+        match hearing {}
     }
 }

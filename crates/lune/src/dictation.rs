@@ -186,6 +186,8 @@ impl Dictation {
     }
 
     pub fn wrong(number: u64, why: &str) -> Self {
+        assert!(number > 0, "a dictation has a non-zero number");
+        assert!(!why.trim().is_empty(), "a wrong dictation says why");
         Dictation {
             number,
             stage: Stage::Wrong(why.to_owned()),
@@ -940,6 +942,27 @@ mod tests {
                 "└──────────────────────────────────────────────────────────┘",
                 Z,
             ]
+        );
+    }
+
+    #[test]
+    fn a_wrong_dictation_says_why_and_closes_on_a_key() {
+        let mut dictation = Dictation::wrong(1, "no voice");
+        assert_eq!(dictation.number(), 1);
+        assert!(!dictation.turning());
+        let lines = shown(&dictation, 40, 10, Instant::now());
+        assert!(
+            lines.iter().any(|line| line.contains("no voice")),
+            "{lines:?}"
+        );
+        let at = Instant::now();
+        assert_eq!(
+            dictation.key(&KeyEvent::new(KEY.0, KEY.1), at),
+            Keyed::Dictate
+        );
+        assert_eq!(
+            dictation.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), at),
+            Keyed::Close
         );
     }
 }

@@ -206,6 +206,10 @@ impl Desktop {
         }
     }
 
+    pub fn holds_lock(&self) -> bool {
+        matches!(self.role, Role::Holder { .. })
+    }
+
     pub fn reads_aloud(&self) -> bool {
         matches!(self.reader(), Reader::This)
     }

@@ -6,9 +6,12 @@ use std::sync::mpsc::Receiver;
 pub const NO_VOICE: &str = "this lune was built without a voice: it neither hears nor reads aloud";
 
 #[derive(Clone, Copy, Debug)]
-pub enum Voiced {}
+enum Never {}
 
-pub enum Heard {}
+#[derive(Clone, Copy, Debug)]
+pub struct Voiced(Never);
+
+pub enum Hearing {}
 
 pub struct Ears {
     voiced: Voiced,
@@ -23,9 +26,9 @@ impl Ears {
         &mut self,
         _: &Path,
         _: &Receiver<()>,
-        _: &dyn Fn(Heard),
+        _: &dyn Fn(Hearing),
     ) -> Result<String, String> {
-        match self.voiced {}
+        match self.voiced.0 {}
     }
 }
 
@@ -40,7 +43,7 @@ pub struct Quiet {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Files {
+pub struct VoiceFiles {
     pub config: PathBuf,
     pub tokenizer: PathBuf,
     pub voice: PathBuf,
@@ -56,11 +59,11 @@ pub fn mouth(voiced: Voiced) -> Mouth {
 }
 
 impl Mouth {
-    pub fn read(&mut self, _: &Files, _: &str, _: &Quiet) -> Result<(), String> {
-        match self.voiced {}
+    pub fn read(&mut self, _: &VoiceFiles, _: &str, _: &Quiet) -> Result<(), String> {
+        match self.voiced.0 {}
     }
 }
 
-pub fn speakers_there() -> Result<(), String> {
-    Err(NO_VOICE.to_owned())
+pub fn speakers_there(voiced: Voiced) -> Result<(), String> {
+    match voiced.0 {}
 }

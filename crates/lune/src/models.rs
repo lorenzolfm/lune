@@ -87,7 +87,7 @@ pub fn fetch(
     pins: &'static [Pin],
     events: &Events,
     event: fn(Fetched) -> Event,
-    useful: fn() -> Result<(), String>,
+    useful: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Asking {
     let due = Due::new(events, move |ended| event(Fetched::Ended(ended)));
     let events = Mutex::new(events.to_loop());

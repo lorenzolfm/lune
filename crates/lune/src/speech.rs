@@ -38,6 +38,7 @@ pub fn fetch(_: Voiced, events: &Events) -> Asking {
 
 pub struct Speech {
     jobs: Sender<Job>,
+    voiced: Voiced,
 }
 
 struct Job {
@@ -56,10 +57,10 @@ impl Speech {
                 listen(&mut ears, job);
             }
         });
-        Speech { jobs }
+        Speech { jobs, voiced }
     }
 
-    pub fn listen(&mut self, voiced: Voiced, number: u64, events: &Events) -> Listening {
+    pub fn listen(&mut self, number: u64, events: &Events) -> Listening {
         let (listening, stop) = Listening::new();
         let ended = Due::new(events, move |ended| Event::Spoken {
             number,
@@ -73,7 +74,7 @@ impl Speech {
         };
         if let Err(SendError(job)) = self.jobs.send(job) {
             log::say("dictation's thread had ended: another listens");
-            *self = Speech::start(voiced);
+            *self = Speech::start(self.voiced);
             let sent = self
                 .jobs
                 .send(job)
