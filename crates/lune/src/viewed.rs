@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::vte::ansi::CursorShape;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
@@ -13,7 +12,7 @@ use lune_domain::projects::{
 use luned::folder;
 use luned::log;
 use luned::mux::own::api::{self, typed};
-use luned::mux::own::frames::{self, Frame};
+use luned::mux::own::frames::{Cursor, CursorShape, Frame};
 use luned::mux::own::viewer::{self, Greeting, Reach, Seen, Viewer};
 use luned::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
@@ -1172,18 +1171,39 @@ impl Layout {
         (cursor, overlays)
     }
 
-    fn cursor_style(&self) -> (CursorShape, bool) {
+    fn cursor_style(&self) -> CursorStyle {
         let screen = self.focused_screen().map(|(_, _, screen)| screen);
-        let Some(cursor) = screen.and_then(Screen::cursor) else {
-            return (CursorShape::HollowBlock, false);
+        screen
+            .and_then(Screen::cursor)
+            .map_or(CursorStyle::User, CursorStyle::of)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorStyle {
+    User,
+    Shaped { shape: Shape, blinking: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Block,
+    Bar,
+    Underline,
+}
+
+impl CursorStyle {
+    fn of(cursor: Cursor) -> CursorStyle {
+        let shaped = |shape| CursorStyle::Shaped {
+            shape,
+            blinking: cursor.blinking,
         };
-        let shape = match cursor.shape {
-            frames::CursorShape::Block => CursorShape::Block,
-            frames::CursorShape::Bar => CursorShape::Beam,
-            frames::CursorShape::Underline => CursorShape::Underline,
-            frames::CursorShape::BlockHollow => CursorShape::HollowBlock,
-        };
-        (shape, cursor.blinking)
+        match cursor.shape {
+            CursorShape::BlockHollow => CursorStyle::User,
+            CursorShape::Block => shaped(Shape::Block),
+            CursorShape::Bar => shaped(Shape::Bar),
+            CursorShape::Underline => shaped(Shape::Underline),
+        }
     }
 }
 
@@ -2286,7 +2306,7 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn cursor_style(&self) -> (CursorShape, bool) {
+    pub fn cursor_style(&self) -> CursorStyle {
         self.layout.cursor_style()
     }
 }
@@ -2298,7 +2318,7 @@ mod tests {
     use crossterm::event::{KeyModifiers, MouseButton};
     use luned::api::{show_request, show_response};
     use luned::mux::own::OwnMade;
-    use luned::mux::own::frames::{Cursor, Ending, Glyph, Grapheme, Line, Rows, Shows, Side};
+    use luned::mux::own::frames::{self, Cursor, Ending, Glyph, Grapheme, Line, Rows, Shows, Side};
     use ratatui::style::Modifier;
 
     use super::*;
@@ -2454,6 +2474,27 @@ mod tests {
 
     fn row(buffer: &Buffer, y: u16, from: u16, to: u16) -> String {
         (from..to).map(|x| buffer[(x, y)].symbol()).collect()
+    }
+
+    #[test]
+    fn a_hollow_block_leaves_the_cursor_to_the_user_and_other_shapes_keep_their_blink() {
+        let cursor = |shape, blinking| Cursor {
+            row: 0,
+            column: 0,
+            shape,
+            blinking,
+        };
+        assert_eq!(
+            CursorStyle::of(cursor(CursorShape::BlockHollow, true)),
+            CursorStyle::User
+        );
+        assert_eq!(
+            CursorStyle::of(cursor(CursorShape::Bar, true)),
+            CursorStyle::Shaped {
+                shape: Shape::Bar,
+                blinking: true
+            }
+        );
     }
 
     #[test]

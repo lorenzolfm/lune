@@ -1,8 +1,8 @@
 use lune_domain::mux::TerminalKey;
 
-use crate::mux::own::api::Dumped;
+pub use crate::mux::own::server::ScreenDump;
 use crate::mux::own::server::Terminals;
 
-pub fn terminal(key: TerminalKey) -> Result<String, String> {
-    Ok(Terminals.dumped(key, Dumped::Screen)?)
+pub fn terminal(key: TerminalKey) -> Result<ScreenDump, String> {
+    Ok(Terminals.screen(key)?)
 }

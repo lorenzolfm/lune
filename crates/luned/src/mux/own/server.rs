@@ -29,7 +29,7 @@ use tonic::{Code, Response, Status, Streaming};
 use tower::service_fn;
 
 use super::api::{self, mux_client::MuxClient};
-use super::frames::colours;
+use super::frames::{colours, size_heard};
 use super::in_no_terminal;
 use crate::changes::Unchanged;
 use crate::client::Within;
@@ -707,6 +707,29 @@ impl Shown {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenDump {
+    size: Size,
+    vt: String,
+}
+
+impl ScreenDump {
+    #[must_use]
+    pub fn new(size: Size, vt: String) -> ScreenDump {
+        ScreenDump { size, vt }
+    }
+
+    #[must_use]
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    #[must_use]
+    pub fn vt(&self) -> &str {
+        &self.vt
+    }
+}
+
 #[derive(Debug)]
 pub struct Looked {
     pub text: String,
@@ -1254,13 +1277,23 @@ impl Terminals {
         asked.await.map(drop).map_err(|status| refused(&status))
     }
 
-    pub fn dumped(&self, key: TerminalKey, dumped: api::Dumped) -> Result<String, Failure> {
+    pub fn screen(&self, key: TerminalKey) -> Result<ScreenDump, Failure> {
+        let api::DumpResponse { text, size } = Self::dump(key, api::Dumped::Screen)?;
+        let size = size_heard("a dump of a screen", size).map_err(Failure::Own)?;
+        Ok(ScreenDump::new(size, text))
+    }
+
+    pub fn text(&self, key: TerminalKey) -> Result<String, Failure> {
+        Ok(Self::dump(key, api::Dumped::Text)?.text)
+    }
+
+    fn dump(key: TerminalKey, dumped: api::Dumped) -> Result<api::DumpResponse, Failure> {
         let request = api::DumpRequest {
             dumped: dumped.into(),
             terminal: Some(key.said()),
         };
         let asked = server_blocking()?.ask(|mut client| async move { client.dump(request).await });
-        Ok(asked.map_err(|status| refused(&status))?.text)
+        asked.map_err(|status| refused(&status))
     }
 
     pub fn looked(&self, key: TerminalKey) -> Result<Looked, Failure> {

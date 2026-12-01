@@ -14,7 +14,6 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, T
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use alacritty_terminal::vte::ansi::CursorShape;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -96,7 +95,7 @@ use crate::speech::{self, Speech, Spoken};
 use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
-use crate::viewed::{self, Across, Heeded, Viewed};
+use crate::viewed::{self, Across, CursorStyle, Heeded, Viewed};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
 
@@ -171,8 +170,6 @@ const UNSHOWN: [&str; 2] = [
     "No worktree to show yet.",
     "Super k or m w o on a project's row opens one.",
 ];
-
-const UNSHOWN_CURSOR: (CursorShape, bool) = (CursorShape::HollowBlock, false);
 
 const ASKED_TO_QUIT: &str = "asked to quit";
 
@@ -943,7 +940,7 @@ pub struct App {
     graphics: Graphics,
     exact_cell: Option<CellPixels>,
     cell: CellPixels,
-    cursor: Option<(CursorShape, bool)>,
+    cursor: Option<CursorStyle>,
     title: Option<String>,
     pacing: Pacing,
     colours: Colours,
@@ -5156,7 +5153,9 @@ impl App {
         self.drawn_aloud = aloud_buttons;
         self.settling.drawn(&self.drawn_aloud, now.steady);
         self.paint_graphics(terminal.backend_mut())?;
-        let cursor = self.viewed().map_or(UNSHOWN_CURSOR, Viewed::cursor_style);
+        let cursor = self
+            .viewed()
+            .map_or(CursorStyle::User, Viewed::cursor_style);
         if self.cursor != Some(cursor) {
             execute!(terminal.backend_mut(), cursor_style(cursor))?;
             self.cursor = Some(cursor);
@@ -5452,15 +5451,17 @@ fn ignores_repeat(chord: Chord) -> bool {
     chord == dictation::KEY || chord == aloud::KEY || revives(chord)
 }
 
-fn cursor_style((shape, blinking): (CursorShape, bool)) -> SetCursorStyle {
+fn cursor_style(style: CursorStyle) -> SetCursorStyle {
+    let CursorStyle::Shaped { shape, blinking } = style else {
+        return SetCursorStyle::DefaultUserShape;
+    };
     match (shape, blinking) {
-        (CursorShape::HollowBlock, _) => SetCursorStyle::DefaultUserShape,
-        (CursorShape::Underline, true) => SetCursorStyle::BlinkingUnderScore,
-        (CursorShape::Underline, false) => SetCursorStyle::SteadyUnderScore,
-        (CursorShape::Beam, true) => SetCursorStyle::BlinkingBar,
-        (CursorShape::Beam, false) => SetCursorStyle::SteadyBar,
-        (_, true) => SetCursorStyle::BlinkingBlock,
-        (_, false) => SetCursorStyle::SteadyBlock,
+        (viewed::Shape::Underline, true) => SetCursorStyle::BlinkingUnderScore,
+        (viewed::Shape::Underline, false) => SetCursorStyle::SteadyUnderScore,
+        (viewed::Shape::Bar, true) => SetCursorStyle::BlinkingBar,
+        (viewed::Shape::Bar, false) => SetCursorStyle::SteadyBar,
+        (viewed::Shape::Block, true) => SetCursorStyle::BlinkingBlock,
+        (viewed::Shape::Block, false) => SetCursorStyle::SteadyBlock,
     }
 }
 
@@ -5469,11 +5470,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use alacritty_terminal::event::VoidListener;
-    use alacritty_terminal::index::{Column, Line, Point};
-    use alacritty_terminal::term::test::TermSize;
-    use alacritty_terminal::term::{Config, Term};
-    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+    use lune_mux::screen::{CursorShape, Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size};
     use ratatui::{TerminalOptions, Viewport};
 
     use super::*;
@@ -5664,10 +5661,47 @@ mod tests {
         assert_eq!(pasted(None, "hand this off"), ["hand this off "]);
     }
 
-    fn shown(screen: &Term<VoidListener>) -> Option<(i32, usize)> {
-        let cursor = screen.renderable_content().cursor;
-        let point = (cursor.point.line.0, cursor.point.column.0);
-        (cursor.shape != CursorShape::Hidden).then_some(point)
+    fn emulated(columns: u16, rows: u16) -> Screen {
+        let cells = |count| NonZeroU16::new(count).unwrap();
+        let size = Size {
+            columns: cells(columns),
+            rows: cells(rows),
+        };
+        Screen::new(size, SCROLLBACK_BYTES_NONE).unwrap()
+    }
+
+    fn row(screen: &mut Screen, row: usize) -> String {
+        let view = screen.drawn().unwrap().view().clone();
+        let mut said = String::new();
+        for cell in view.lines()[row].cells() {
+            match &cell.glyph {
+                Glyph::Blank => said.push(' '),
+                Glyph::Narrow(grapheme) => said.extend(grapheme.chars().take(1)),
+                Glyph::Wide(grapheme) => {
+                    said.extend(grapheme.chars().take(1));
+                    said.push(' ');
+                }
+            }
+        }
+        if view.lines()[row].ending() == Ending::WrapsWide {
+            said.push(' ');
+        }
+        said
+    }
+
+    fn shown(screen: &mut Screen) -> Option<(u16, u16)> {
+        let cursor = screen.drawn().unwrap().view().clone().cursor()?;
+        Some((cursor.row, cursor.column))
+    }
+
+    fn glyph(screen: &mut Screen, row: usize, column: usize) -> Glyph {
+        let view = screen.drawn().unwrap().view().clone();
+        view.lines()[row].cells()[column].glyph.clone()
+    }
+
+    fn cursor_style_shown(screen: &mut Screen) -> (CursorShape, bool) {
+        let cursor = screen.drawn().unwrap().view().clone().cursor().unwrap();
+        (cursor.shape, cursor.blinking)
     }
 
     #[test]
@@ -5677,43 +5711,45 @@ mod tests {
         let written = Rc::clone(&writes.written);
         let backend = CrosstermBackend::new(writes);
         let mut terminal = Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
-        let mut screen = Term::new(Config::default(), &TermSize::new(20, 4), VoidListener);
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        let mut screen = emulated(20, 4);
         let right = Position::new(15, 3);
         frame(&mut terminal, "⠋", right);
         for write in written.take() {
-            parser.advance(&mut screen, &write);
+            screen.write(&write).unwrap();
         }
-        assert_eq!(shown(&screen), Some((3, 15)));
+        assert_eq!(shown(&mut screen), Some((3, 15)));
         frame(&mut terminal, "⠙", right);
         let writes = written.take();
         assert!(writes.len() > 1, "a frame goes out in more than one write");
+        let mut held = false;
         for write in writes {
-            parser.advance(&mut screen, &write);
-            assert_eq!(shown(&screen), Some((3, 15)));
+            screen.write(&write).unwrap();
+            if screen.syncs() {
+                held = true;
+            } else {
+                assert_eq!(shown(&mut screen), Some((3, 15)));
+            }
         }
-        assert_eq!(screen.grid()[Point::new(Line(1), Column(1))].c, '⠙');
+        assert!(held, "a frame is held until it is whole");
+        assert_eq!(glyph(&mut screen, 1, 1), Glyph::Narrow("⠙".to_owned()));
     }
 
     #[test]
     fn putting_back_shows_a_frame_lune_ended_in() {
-        let mut screen = Term::new(Config::default(), &TermSize::new(20, 4), VoidListener);
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        let mut screen = emulated(20, 4);
         let mut ended = Vec::new();
         execute!(ended, SetCursorStyle::SteadyBar, BeginSynchronizedUpdate).unwrap();
         ended.extend_from_slice("⠙".as_bytes());
-        parser.advance(&mut screen, &ended);
-        let spinner = Point::new(Line(0), Column(0));
-        assert_eq!(screen.grid()[spinner].c, ' ', "the frame is held");
-        assert_eq!(screen.cursor_style().shape, CursorShape::Beam);
+        screen.write(&ended).unwrap();
+        assert!(screen.syncs(), "the frame is held");
+        assert_eq!(cursor_style_shown(&mut screen), (CursorShape::Bar, false));
         let mut put = Vec::new();
         put_back(&mut put).unwrap();
-        parser.advance(&mut screen, &put);
-        assert_eq!(screen.grid()[spinner].c, '⠙');
-        assert_eq!(
-            screen.cursor_style(),
-            Config::default().default_cursor_style
-        );
+        screen.write(&put).unwrap();
+        assert!(!screen.syncs(), "the frame is shown");
+        assert_eq!(glyph(&mut screen, 0, 0), Glyph::Narrow("⠙".to_owned()));
+        let unset = cursor_style_shown(&mut emulated(20, 4));
+        assert_eq!(cursor_style_shown(&mut screen), unset);
     }
 
     #[test]
@@ -5981,14 +6017,14 @@ mod tests {
             "a view no luned serves says why at once"
         );
 
-        let mut screen = Term::new(Config::default(), &TermSize::new(80, 20), VoidListener);
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        let mut screen = emulated(80, 20);
         let mut title_row = |written: &Written| {
             for write in written.borrow_mut().drain(..) {
-                parser.advance(&mut screen, &write);
+                screen.write(&write).unwrap();
             }
-            (0..usize::from(sidebar::COLUMNS))
-                .map(|column| screen.grid()[Point::new(Line(1), Column(column))].c)
+            row(&mut screen, 1)
+                .chars()
+                .take(usize::from(sidebar::COLUMNS))
                 .collect::<String>()
         };
         let (mut tall, tall_written) = test_terminal(80, 20);
@@ -8590,15 +8626,12 @@ mod tests {
         app.tick(at(Duration::ZERO));
         assert!(drew(&mut app, &mut terminal, &written, at(Duration::ZERO)));
 
-        let mut screen = Term::new(Config::default(), &TermSize::new(120, 12), VoidListener);
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
+        let mut screen = emulated(120, 12);
         let mut bottom_row = |written: &Written| -> String {
             for write in written.borrow_mut().drain(..) {
-                parser.advance(&mut screen, &write);
+                screen.write(&write).unwrap();
             }
-            (0..120)
-                .map(|column| screen.grid()[Point::new(Line(11), Column(column))].c)
-                .collect()
+            row(&mut screen, 11)
         };
         let initial_bar = bottom_row(&written);
         assert!(initial_bar.contains("☾ ⠋1 › lune › main"), "{initial_bar}");

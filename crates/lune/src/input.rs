@@ -706,9 +706,8 @@ fn apc(bytes: &[u8]) -> Parsed {
 
 #[cfg(test)]
 mod tests {
-    use alacritty_terminal::vte::ansi::Rgb;
-
     use super::*;
+    use crate::answers::Rgb;
 
     fn sent(reads: &[&[u8]]) -> Vec<Sent> {
         let mut parser = Parser::default();

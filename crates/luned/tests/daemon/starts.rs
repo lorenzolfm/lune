@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::num::NonZeroU16;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
@@ -7,13 +8,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::Dimensions as _;
-use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use base64::Engine as _;
+use lune_mux::screen::{Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size, View};
 use lune_waits::{Began, QUIET, Span, eventually, eventually_or_stalled, seen_within};
 use luned::api;
 use luned::api::projects::Held;
@@ -37,6 +33,10 @@ use crate::worktree::{cloned_as_wt, git, worktree_added};
 pub const UNSHOWN: &str = "No worktree to show yet.";
 
 pub const SPLIT: &str = "\x1b[97;3uto";
+
+const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
+
+const FRAME_ENDS: &[u8] = b"\x1b[?2026l";
 
 const CD_FEAT: &str = "cd ../feat && printf '\\033]7;file://localhost%s\\007' \"$PWD\"\r";
 
@@ -191,31 +191,43 @@ impl Window {
         self.typed.write_all(sent.as_bytes()).unwrap();
     }
 
-    fn term(&self) -> Term<VoidListener> {
+    fn view(&self) -> View {
         let said = self.said.lock().unwrap().clone();
-        let mut screen = Term::new(Config::default(), &TermSize::new(120, 40), VoidListener);
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
-        parser.advance(&mut screen, &said);
-        screen
+        let cells = |count| NonZeroU16::new(count).unwrap();
+        let size = Size {
+            columns: cells(120),
+            rows: cells(40),
+        };
+        let mut screen = Screen::new(size, SCROLLBACK_BYTES_NONE).unwrap();
+        screen.write(drawn(&said)).unwrap();
+        assert!(!screen.syncs(), "a frame lune has not ended is not read");
+        screen.drawn().unwrap().view().clone()
     }
 
     pub fn cursor(&self) -> Option<(usize, usize)> {
-        let term = self.term();
-        let point = term.grid().cursor.point;
-        let shown = term.mode().contains(TermMode::SHOW_CURSOR);
-        shown.then(|| (usize::try_from(point.line.0).unwrap(), point.column.0))
+        let cursor = self.view().cursor()?;
+        Some((usize::from(cursor.row), usize::from(cursor.column)))
     }
 
     pub fn screen(&self) -> Vec<String> {
-        let screen = self.term();
-        let grid = screen.grid();
-        let line = |row: usize| -> String {
-            let row = Line(i32::try_from(row).unwrap());
-            (0..screen.columns())
-                .map(|column| grid[Point::new(row, Column(column))].c)
-                .collect()
+        let line = |line: &lune_mux::screen::Line| -> String {
+            let mut said = String::new();
+            for cell in line.cells() {
+                match &cell.glyph {
+                    Glyph::Blank => said.push(' '),
+                    Glyph::Narrow(grapheme) => said.extend(grapheme.chars().take(1)),
+                    Glyph::Wide(grapheme) => {
+                        said.extend(grapheme.chars().take(1));
+                        said.push(' ');
+                    }
+                }
+            }
+            if line.ending() == Ending::WrapsWide {
+                said.push(' ');
+            }
+            said
         };
-        (0..screen.screen_lines()).map(line).collect()
+        self.view().lines().iter().map(line).collect()
     }
 
     pub fn shows(&self, text: &str) -> bool {
@@ -332,6 +344,24 @@ pub fn shown(owned: &Owned, folder: &Path) -> Option<api::Worktree> {
     let found = |terminal: &api::Terminal| matches!(terminal.found, Some(Found::Key(_)));
     held.find(|worktree| worktree.terminals.iter().any(found))
         .cloned()
+}
+
+fn drawn(said: &[u8]) -> &[u8] {
+    let last = |mark: &[u8]| said.windows(mark.len()).rposition(|bytes| bytes == mark);
+    match (last(FRAME_BEGINS), last(FRAME_ENDS)) {
+        (Some(begun), Some(ended)) if ended > begun => said,
+        (Some(begun), _) => &said[..begun],
+        (None, _) => said,
+    }
+}
+
+#[test]
+fn a_window_reads_lune_s_frames_whole() {
+    let said = [b"one".as_slice(), FRAME_BEGINS, b"two", FRAME_ENDS].concat();
+    assert_eq!(drawn(&said), said);
+    let held = [said.as_slice(), FRAME_BEGINS, b"thr"].concat();
+    assert_eq!(drawn(&held), said);
+    assert_eq!(drawn(b"plain"), b"plain");
 }
 
 #[test]

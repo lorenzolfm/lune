@@ -50,7 +50,8 @@ pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> 
     }
 }
 
-fn line_said(line: &Line) -> api::Line {
+#[must_use]
+pub fn line_said(line: &Line) -> api::Line {
     api::Line {
         glyphs: line.cells().iter().map(glyph_said).collect(),
         ending: match line.ending() {

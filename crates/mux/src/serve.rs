@@ -58,8 +58,8 @@ impl mux_server::Mux for Service {
         let handle = self.mux.terminal(key)?;
         let (answer, answered) = oneshot::channel();
         handle.send(ToTerminal::Dump(dumped, answer)).await;
-        let text = answered.await.map_err(|_| ended(key))??;
-        Ok(Response::new(api::DumpResponse { text }))
+        let dump = answered.await.map_err(|_| ended(key))??;
+        Ok(Response::new(dump))
     }
 
     async fn look(&self, request: Request<api::LookRequest>) -> Answer<api::Looked> {

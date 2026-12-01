@@ -55,6 +55,8 @@ const ATTRIBUTES: DeviceAttributes = DeviceAttributes {
 
 pub const SCROLLBACK_BYTES_MAX: usize = 50_000_000;
 
+pub const SCROLLBACK_BYTES_NONE: usize = 0;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Glyph {
     Blank,

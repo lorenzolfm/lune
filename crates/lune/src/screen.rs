@@ -1,116 +1,85 @@
-use alacritty_terminal::event::EventListener;
-use alacritty_terminal::term::Term;
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::vte::ansi::{Color as Colour, NamedColor};
+use std::fmt;
+
+use lune_mux::screen::{self as mux, SCROLLBACK_BYTES_NONE, Screen};
+use luned::mux::own::frames::{Glyph, Line, Shows, Size};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 
-fn within(area: Rect, line: i32, column: usize) -> Option<Position> {
-    let row = u16::try_from(line).ok().filter(|row| *row < area.height)?;
-    let column = u16::try_from(column)
-        .ok()
-        .filter(|column| *column < area.width)?;
-    Some(Position::new(area.x + column, area.y + row))
+use crate::attached::{self, Row};
+
+pub fn read(bytes: &[u8], size: Size) -> Result<Vec<Line>, String> {
+    let failed = |error: &dyn fmt::Display| format!("lune could not read the screen: {error}");
+    let cells = mux::Size {
+        columns: size.columns.cells(),
+        rows: size.rows.cells(),
+    };
+    let mut screen = Screen::new(cells, SCROLLBACK_BYTES_NONE).map_err(|error| failed(&error))?;
+    screen.write(bytes).map_err(|error| failed(&error))?;
+    let drawn = screen.drawn().map_err(|error| failed(&error))?;
+    let lines = drawn
+        .view()
+        .lines()
+        .iter()
+        .map(|line| Line::heard(Some(lune_mux::line_said(line)), size.columns))
+        .collect::<Result<Vec<Line>, String>>()
+        .map_err(|error| failed(&error))?;
+    assert_eq!(
+        lines.len(),
+        usize::from(size.rows.get()),
+        "a screen gives a line for every row"
+    );
+    Ok(lines)
 }
 
-pub fn show<T: EventListener>(screen: &Term<T>, buffer: &mut Buffer, area: Rect, top: usize) {
-    let content = screen.renderable_content();
-    assert_eq!(content.display_offset, 0);
-    let top = i32::try_from(top).unwrap_or(i32::MAX);
-    for indexed in content.display_iter {
-        let line = indexed.point.line.0.saturating_sub(top);
-        let Some(position) = within(area, line, indexed.point.column.0) else {
-            continue;
-        };
-        let Some(drawn) = buffer.cell_mut(position) else {
-            continue;
-        };
-        let cell = indexed.cell;
-        if cell
-            .flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        {
-            drawn.reset();
-            continue;
-        }
-        let mut symbol = String::from(cell.c);
-        symbol.extend(cell.zerowidth().into_iter().flatten());
-        drawn.set_symbol(&symbol);
-        drawn.set_style(style(cell.fg, cell.bg, cell.flags, cell.underline_color()));
-    }
+#[must_use]
+pub fn used(line: &Line) -> bool {
+    line.glyphs().iter().any(shows)
 }
 
-fn style(fg: Colour, bg: Colour, flags: Flags, underline: Option<Colour>) -> Style {
-    let (fg, dim_fg) = colour(fg);
-    let (bg, _) = colour(bg);
-    let mut style = Style::new().fg(fg).bg(bg);
-    if let Some(underline) = underline {
-        style = style.underline_color(colour(underline).0);
-    }
-    let modifiers = [
-        (Flags::BOLD, Modifier::BOLD),
-        (Flags::DIM, Modifier::DIM),
-        (Flags::ITALIC, Modifier::ITALIC),
-        (Flags::ALL_UNDERLINES, Modifier::UNDERLINED),
-        (Flags::INVERSE, Modifier::REVERSED),
-        (Flags::HIDDEN, Modifier::HIDDEN),
-        (Flags::STRIKEOUT, Modifier::CROSSED_OUT),
+fn shows(glyph: &Glyph) -> bool {
+    let drawn = match &glyph.shows {
+        Shows::Blank => false,
+        Shows::Narrow(grapheme) | Shows::Wide(grapheme) => !grapheme.as_str().trim().is_empty(),
+    };
+    let style = &glyph.style;
+    let marked = [
+        style.background.is_some(),
+        style.inverse,
+        style.strikethrough,
+        style.underlined,
     ];
-    for (flag, modifier) in modifiers {
-        if flags.intersects(flag) {
-            style = style.add_modifier(modifier);
-        }
-    }
-    if dim_fg {
-        style = style.add_modifier(Modifier::DIM);
-    }
-    style
+    drawn || marked.contains(&true)
 }
 
-const _: () = assert!(NamedColor::Black as usize == 0);
-const _: () = assert!(NamedColor::BrightWhite as usize == 15);
-const _: () = assert!(
-    NamedColor::DimWhite as usize - NamedColor::DimBlack as usize
-        == NamedColor::White as usize - NamedColor::Black as usize
-);
-
-fn colour(colour: Colour) -> (Color, bool) {
-    match colour {
-        Colour::Spec(rgb) => (Color::Rgb(rgb.r, rgb.g, rgb.b), false),
-        Colour::Indexed(index) => (Color::Indexed(index), false),
-        Colour::Named(named) => {
-            let index = named as usize;
-            if let Ok(index @ 0..=15) = u8::try_from(index) {
-                return (Color::Indexed(index), false);
-            }
-            let dim = NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize;
-            if dim.contains(&index) {
-                let index = u8::try_from(index - NamedColor::DimBlack as usize)
-                    .expect("one of the eight dim colours");
-                return (Color::Indexed(index), true);
-            }
-            (Color::Reset, named == NamedColor::DimForeground)
-        }
-    }
+pub fn show(rows: &[Row], buffer: &mut Buffer, area: Rect) {
+    attached::draw_rows(buffer, area, rows, |_| Modifier::empty());
 }
 
 #[cfg(test)]
 mod tests {
-    use alacritty_terminal::event::VoidListener;
-    use alacritty_terminal::term::Config;
-    use alacritty_terminal::term::test::TermSize;
-    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+    use luned::mux::own::frames::Side;
+    use ratatui::buffer::CellDiffOption;
+    use ratatui::style::Color;
 
     use super::*;
 
+    fn size(columns: u16, rows: u16) -> Size {
+        Size {
+            columns: Side::new(columns).unwrap(),
+            rows: Side::new(rows).unwrap(),
+        }
+    }
+
+    fn rows(bytes: &[u8], columns: u16, lines: u16) -> Vec<Row> {
+        let lines = read(bytes, size(columns, lines)).unwrap();
+        lines.into_iter().map(Row::from).collect()
+    }
+
     fn drawn(columns: u16, lines: u16, bytes: &[u8]) -> Buffer {
-        let dimensions = TermSize::new(usize::from(columns), usize::from(lines));
-        let mut screen = Term::new(Config::default(), &dimensions, VoidListener);
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
-        parser.advance(&mut screen, bytes);
+        let rows = rows(bytes, columns, lines);
         let mut buffer = Buffer::empty(Rect::new(0, 0, columns + 4, lines + 2));
-        show(&screen, &mut buffer, Rect::new(2, 1, columns, lines), 0);
+        show(&rows, &mut buffer, Rect::new(2, 1, columns, lines));
         buffer
     }
 
@@ -121,17 +90,19 @@ mod tests {
     }
 
     #[test]
-    fn the_screen_is_drawn_where_its_area_starts() {
-        let buffer = drawn(6, 2, b"ab\r\ncd");
-        assert_eq!(line(&buffer, 1), "  ab      ");
-        assert_eq!(line(&buffer, 2), "  cd      ");
-    }
-
-    #[test]
-    fn a_wide_character_takes_two_columns_and_draws_once() {
+    fn a_preview_holds_each_glyph_to_the_width_the_mux_gave_it() {
         let buffer = drawn(4, 1, "日x".as_bytes());
-        assert_eq!(buffer[(2, 1)].symbol(), "日");
-        assert_eq!(buffer[(4, 1)].symbol(), "x");
+        assert_eq!(line(&buffer, 1), "  日 x   ");
+        let pinned = |x: u16| buffer[(x, 1)].diff_option;
+        assert_eq!(
+            pinned(2),
+            CellDiffOption::ForcedWidth(2.try_into().unwrap())
+        );
+        assert_eq!(pinned(3), CellDiffOption::Skip);
+        assert_eq!(
+            pinned(4),
+            CellDiffOption::ForcedWidth(1.try_into().unwrap())
+        );
     }
 
     #[test]
@@ -153,5 +124,22 @@ mod tests {
         let buffer = drawn(2, 1, b"\x1b[1;4ma");
         let modifiers = buffer[(2, 1)].style().add_modifier;
         assert!(modifiers.contains(Modifier::BOLD | Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn a_line_is_used_by_what_it_shows_and_by_a_background_but_not_by_blanks() {
+        let lines = read(b"a\r\n\r\n\x1b[44m \x1b[0m\r\n\x1b[31m  ", size(3, 4)).unwrap();
+        let used: Vec<bool> = lines.iter().map(used).collect();
+        assert_eq!(used, [true, false, true, false]);
+    }
+
+    #[test]
+    fn the_rows_from_the_top_are_drawn() {
+        let rows = rows(b"one\r\ntwo\r\nsix", 3, 3);
+        let area = Rect::new(0, 0, 3, 2);
+        let mut buffer = Buffer::empty(area);
+        show(&rows[1..], &mut buffer, area);
+        assert_eq!(line(&buffer, 0), "two");
+        assert_eq!(line(&buffer, 1), "six");
     }
 }

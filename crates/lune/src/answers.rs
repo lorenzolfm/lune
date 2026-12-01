@@ -4,8 +4,6 @@ use std::num::NonZeroU16;
 use std::str;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::vte::ansi::Rgb;
-
 use crate::host::Inbox;
 
 const QUESTIONS: &[u8] =
@@ -14,6 +12,13 @@ const QUESTIONS: &[u8] =
 pub const TURNED: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c";
 
 const WAIT_MAX: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellPixels {

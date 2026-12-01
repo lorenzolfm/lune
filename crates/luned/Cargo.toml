@@ -41,7 +41,6 @@ libc = "0.2.189"
 tonic-prost-build = "0.14.6"
 
 [dev-dependencies]
-alacritty_terminal = "0.26.0"
 base64 = "0.22.1"
 lune-mux = { path = "../mux" }
 lune-phone = { path = "../phone" }

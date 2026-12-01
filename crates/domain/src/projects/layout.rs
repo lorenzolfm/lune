@@ -71,6 +71,11 @@ impl Side {
     pub const fn get(self) -> u16 {
         self.0.get()
     }
+
+    #[must_use]
+    pub const fn cells(self) -> NonZeroU16 {
+        self.0
+    }
 }
 
 impl fmt::Display for Side {

@@ -671,28 +671,47 @@ pub(crate) fn draw_screen(
     selection: Option<Selection>,
     pointed: Option<Selection>,
 ) -> Option<Position> {
-    for (row, line) in (0..area.height).zip(&screen.lines) {
+    draw_rows(buffer, area, &screen.lines, |at| {
+        let holds = |span: Option<Selection>| span.is_some_and(|span| span.holds(at));
+        let mut lit = Modifier::empty();
+        if holds(selection) {
+            lit |= Modifier::REVERSED;
+        }
+        if holds(pointed) {
+            lit |= Modifier::UNDERLINED;
+        }
+        lit
+    });
+    let cursor = screen.cursor?;
+    (cursor.row < area.height && cursor.column < area.width)
+        .then(|| Position::new(area.x + cursor.column, area.y + cursor.row))
+}
+
+pub(crate) fn draw_rows(
+    buffer: &mut Buffer,
+    area: Rect,
+    rows: &[Row],
+    lit: impl Fn(At) -> Modifier,
+) {
+    if area.is_empty() {
+        return;
+    }
+    assert_eq!(
+        buffer.area.intersection(area),
+        area,
+        "rows are drawn inside the buffer"
+    );
+    for (row, line) in (0..area.height).zip(rows) {
         let mut column = 0;
         for glyph in line.glyphs() {
             if column >= area.width {
                 break;
             }
             let at = At { row, column };
-            let holds = |span: Option<Selection>| span.is_some_and(|span| span.holds(at));
-            let mut lit = Modifier::empty();
-            if holds(selection) {
-                lit |= Modifier::REVERSED;
-            }
-            if holds(pointed) {
-                lit |= Modifier::UNDERLINED;
-            }
-            paint(buffer, area, at, glyph, lit);
+            paint(buffer, area, at, glyph, lit(at));
             column += glyph.shows.columns();
         }
     }
-    let cursor = screen.cursor?;
-    (cursor.row < area.height && cursor.column < area.width)
-        .then(|| Position::new(area.x + cursor.column, area.y + cursor.row))
 }
 
 pub(crate) fn selects(tracks: bool, mouse: MouseEvent) -> bool {
