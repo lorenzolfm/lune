@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
@@ -8,7 +7,7 @@ use tokio::time::Instant;
 
 use crate::commands::causes;
 use crate::daemon::{self, Current};
-use crate::host::Event;
+use crate::host::{Event, ToLoop};
 
 const AGAIN: Duration = Duration::from_secs(1);
 
@@ -16,13 +15,13 @@ const MAKING_WAY: Duration = Duration::from_millis(50);
 
 const _: () = assert!(MAKING_WAY.as_millis() < AGAIN.as_millis());
 
-pub fn start(folder: PathBuf, events: Sender<Event>, waiter: LocalWatch) {
+pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
     thread::spawn(move || {
         luned::tasks::shared().block_on(watch(folder, events, waiter));
     });
 }
 
-async fn watch(folder: PathBuf, events: Sender<Event>, waiter: LocalWatch) {
+async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
     loop {
         let reaching = Instant::now();
         let failure = match daemon::current(&folder).await {

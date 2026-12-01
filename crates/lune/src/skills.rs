@@ -1,4 +1,3 @@
-use std::sync::mpsc::Sender;
 use std::thread;
 
 use luned::Directory;
@@ -6,7 +5,7 @@ pub use luned::skills::{Name, Runs, Skill};
 
 use crate::agents::Harness;
 use crate::fuzzy::{Fuzzy, Score, Typos};
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
 
@@ -14,10 +13,10 @@ pub fn find(
     on: &Machine,
     dir: &Directory,
     harness: Harness,
-    events: &Sender<Event>,
+    events: &Events,
     said: impl FnOnce(Result<Vec<Skill>, String>) -> Event + Send + 'static,
 ) {
-    let (on, dir, events) = (on.clone(), dir.clone(), events.clone());
+    let (on, dir, events) = (on.clone(), dir.clone(), events.to_loop());
     thread::spawn(move || {
         let skills =
             Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.skills(&dir, harness));

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SendError, Sender};
 use std::thread;
 use std::time::Duration;
 
@@ -9,9 +9,11 @@ use ptts::preprocess::Lang;
 use ptts::synth::{DeviceKind, Quant, Synth};
 use xn::threadpool::{PoolConfig, start_pool_with};
 
+use luned::log;
+
 use crate::brief::Asking;
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::models::{self, Pin};
 use crate::speaker::{Quiet, Speaker};
 
@@ -67,7 +69,7 @@ pub fn fetched() -> bool {
     models::fetched(&PINS)
 }
 
-pub fn fetch(events: &Sender<Event>) -> Asking {
+pub fn fetch(events: &Events) -> Asking {
     models::fetch(&PINS, events, Event::VoiceFetched, Speaker::there)
 }
 
@@ -95,10 +97,18 @@ impl Voice {
         Voice { jobs, held }
     }
 
-    pub fn read(&self, number: u64, text: String, events: &Sender<Event>) -> Reading {
+    pub fn read(&mut self, number: u64, text: String, events: &Events) -> Reading {
         let (reading, quiet) = Reading::new(Arc::clone(&self.held));
         let ended = Due::new(events, move |ended| Event::Voiced { number, ended });
-        let _ = self.jobs.send(Job { text, quiet, ended });
+        if let Err(SendError(job)) = self.jobs.send(Job { text, quiet, ended }) {
+            log::say("the voice's thread had ended: another reads");
+            *self = Voice::start(Arc::clone(&self.held));
+            let sent = self
+                .jobs
+                .send(job)
+                .map_err(|SendError(job)| job.ended.forgone());
+            assert!(sent.is_ok(), "a voice just started takes what it is given");
+        }
         reading
     }
 }

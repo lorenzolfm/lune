@@ -142,8 +142,9 @@ pub fn start<Told: FnMut(Seen) + Send + 'static>(
     let frames = Arc::new(Semaphore::new(FRAMES_MAX));
     let budget = Arc::clone(&frames);
     drop(tasks::shared().spawn(async move {
-        if let Ok(last) = stream(&reach, greeting, inbox, &budget, &mut told).await {
-            told(Seen::Lost(last));
+        let mut told_aside = |seen| tokio::task::block_in_place(|| told(seen));
+        if let Ok(last) = stream(&reach, greeting, inbox, &budget, &mut told_aside).await {
+            told_aside(Seen::Lost(last));
         }
     }));
     Viewer { outbox, frames }

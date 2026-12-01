@@ -1,4 +1,3 @@
-use std::sync::mpsc::Sender;
 use std::thread;
 
 use lune_domain::mux::TerminalKey;
@@ -7,7 +6,7 @@ use lune_protocol::shell::Ending;
 pub use luned::printed::{Kept, Printed};
 
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::{Ended, MenuId};
 use crate::reach::{self, Luned};
@@ -79,7 +78,7 @@ pub fn read(
     on: Machine,
     terminal: Result<TerminalKey, String>,
     ended: Ended,
-    events: &Sender<Event>,
+    events: &Events,
 ) {
     let due = Due::new(events, move |printed| Event::Printed { menu, printed });
     thread::spawn(move || {

@@ -1,12 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime};
 
 use luned::folder;
 use notify::RecommendedWatcher;
 
-use crate::host::Event;
+use crate::host::{Event, ToLoop};
 use crate::ledger::{Key, Ledger, Session};
 use crate::live::{Lists, Missing};
 use crate::state;
@@ -188,7 +187,7 @@ impl News {
     }
 }
 
-pub fn watch(news: &News, events: Sender<Event>) -> notify::Result<RecommendedWatcher> {
+pub fn watch(news: &News, events: ToLoop) -> notify::Result<RecommendedWatcher> {
     state::watch(&news.dirs(), events, || Event::News)
 }
 

@@ -1,7 +1,6 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 
 pub use lune_domain::agent::Harness;
 use lune_domain::projects::Argv;
@@ -9,7 +8,7 @@ use luned::api;
 
 use notify::RecommendedWatcher;
 
-use crate::host::Event;
+use crate::host::{Event, ToLoop};
 use crate::state;
 
 const FILE: &str = "agent";
@@ -226,7 +225,7 @@ fn read_bounded(path: &Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
 }
 
-pub fn watch(file: &Path, events: Sender<Event>) -> notify::Result<RecommendedWatcher> {
+pub fn watch(file: &Path, events: ToLoop) -> notify::Result<RecommendedWatcher> {
     state::watch_file(file, events, || Event::Agent)
 }
 

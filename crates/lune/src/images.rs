@@ -1,11 +1,10 @@
-use std::sync::mpsc::Sender;
 use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use luned::Destination;
 
 use crate::clipboard;
-use crate::host::Event;
+use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
 
@@ -22,12 +21,12 @@ pub enum Went {
 pub struct Going(bool);
 
 impl Going {
-    pub fn send(&mut self, on: Destination, key: KeyEvent, events: &Sender<Event>) {
+    pub fn send(&mut self, on: Destination, key: KeyEvent, events: &Events) {
         if self.0 || key.kind != KeyEventKind::Press {
             return;
         }
         self.0 = true;
-        let events = events.clone();
+        let events = events.to_loop();
         thread::spawn(move || {
             let went = went(on, key, &events);
             let _ = events.send(Event::Image(went));
@@ -39,7 +38,7 @@ impl Going {
     }
 }
 
-fn went(on: Destination, key: KeyEvent, events: &Sender<Event>) -> Went {
+fn went(on: Destination, key: KeyEvent, events: &ToLoop) -> Went {
     let png = match clipboard::image() {
         Ok(Some(png)) => png,
         Ok(None) => return Went::NoImage { key, on },

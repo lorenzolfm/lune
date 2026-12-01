@@ -153,7 +153,6 @@ fn channel(digits: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
 
     use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyModifiers};
 
@@ -173,7 +172,7 @@ mod tests {
 
     #[test]
     fn the_answers_are_heard_until_what_the_terminal_is_and_the_keys_wait() {
-        let (events, inbox) = mpsc::channel();
+        let (events, inbox) = crate::host::events();
         let background = Rgb {
             r: 0x1e,
             g: 0x1e,
@@ -193,7 +192,7 @@ mod tests {
             Event::Answered(Answer::Device),
             Event::Answered(Answer::Foreground(background)),
         ] {
-            events.send(event).unwrap();
+            events.to_loop().send(event).unwrap();
         }
         let mut inbox = Inbox::new(inbox);
         let heard = hear(&mut inbox, Instant::now() + Duration::from_secs(10));

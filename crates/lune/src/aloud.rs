@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -17,7 +16,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::brief::Asking;
-use crate::host::Event;
+use crate::host::Events;
 use crate::machines::{self, Machine};
 use crate::models::Fetched;
 use crate::sidebar::{ACCENT, NAME, cut};
@@ -417,7 +416,7 @@ pub struct Aloud {
     fetched: bool,
     dictating: bool,
     held: Arc<AtomicBool>,
-    events: Sender<Event>,
+    events: Events,
 }
 
 struct Fetching {
@@ -426,7 +425,7 @@ struct Fetching {
 }
 
 impl Aloud {
-    pub fn new(events: Sender<Event>) -> Aloud {
+    pub fn new(events: Events) -> Aloud {
         Aloud {
             queue: Queue::default(),
             voice: None,
@@ -856,7 +855,7 @@ mod tests {
     }
 
     fn aloud_reading() -> (Aloud, Quiet) {
-        let mut aloud = Aloud::new(std::sync::mpsc::channel().0);
+        let mut aloud = Aloud::new(crate::host::events().0);
         let (reading, quiet) = Reading::new(Arc::clone(&aloud.held));
         let whose = Whose::Selection;
         aloud.queue.now = Some(Now {
@@ -925,7 +924,7 @@ mod tests {
 
     #[test]
     fn a_button_with_nothing_left_to_do_does_nothing() {
-        let mut aloud = Aloud::new(std::sync::mpsc::channel().0);
+        let mut aloud = Aloud::new(crate::host::events().0);
         for button in [Button::Pause, Button::GoOn] {
             aloud.press(button);
             assert!(!aloud.queue.paused);
