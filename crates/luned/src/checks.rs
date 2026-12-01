@@ -96,28 +96,40 @@ impl Rolled {
                 context,
                 state,
                 target_url,
-            } => {
-                let stands = match state.as_str() {
-                    "SUCCESS" => Stands::Passed,
-                    "PENDING" | "EXPECTED" => Stands::Pending,
-                    _ => Stands::Failed,
-                };
-                Some(Check {
-                    name: context,
-                    stands,
-                    link: given(target_url),
-                })
-            }
+            } => Some(Check {
+                name: context,
+                stands: status_stands(&state),
+                link: given(target_url),
+            }),
             Rolled::Other => None,
+        }
+    }
+
+    fn is_pending_status(&self) -> bool {
+        match self {
+            Rolled::StatusContext { state, .. } => status_stands(state) == Stands::Pending,
+            Rolled::CheckRun { .. } | Rolled::Other => false,
         }
     }
 }
 
+fn status_stands(state: &str) -> Stands {
+    match state {
+        "SUCCESS" => Stands::Passed,
+        "PENDING" | "EXPECTED" => Stands::Pending,
+        _ => Stands::Failed,
+    }
+}
+
+fn rolled_of(rollup: Option<serde_json::Value>) -> Option<Vec<Rolled>> {
+    match rollup {
+        None | Some(serde_json::Value::Null) => Some(Vec::new()),
+        Some(rollup) => serde_json::from_value(rollup).ok(),
+    }
+}
+
 fn checks_of(rollup: Option<serde_json::Value>) -> Option<Vec<Check>> {
-    let rolled: Vec<Rolled> = match rollup {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(rollup) => serde_json::from_value(rollup).ok()?,
-    };
+    let rolled = rolled_of(rollup)?;
     Some(rolled.into_iter().filter_map(Rolled::check).collect())
 }
 
@@ -136,8 +148,20 @@ fn counted(checks: &[Check]) -> Checks {
     }
 }
 
-pub(crate) fn rolled_up(rollup: Option<serde_json::Value>) -> Option<Checks> {
-    checks_of(rollup).as_deref().map(counted)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rollup {
+    pub(crate) checks: Checks,
+    pub(crate) statuses_pending: bool,
+}
+
+pub(crate) fn rolled_up(rollup: Option<serde_json::Value>) -> Option<Rollup> {
+    let rolled = rolled_of(rollup)?;
+    let statuses_pending = rolled.iter().any(Rolled::is_pending_status);
+    let checks: Vec<Check> = rolled.into_iter().filter_map(Rolled::check).collect();
+    Some(Rollup {
+        checks: counted(&checks),
+        statuses_pending,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,22 +494,51 @@ mod tests {
             status("ci/expected", "EXPECTED"),
             r#"{"__typename":"SomethingNew","name":"x"}"#.to_owned(),
         ]);
+        let counted = |rollup| rolled_up(rollup).map(|rollup| rollup.checks);
         assert_eq!(
-            rolled_up(Some(checks)),
+            counted(Some(checks)),
             Some(Checks {
                 pending: 4,
                 failed: 6,
                 passed: 4
             })
         );
-        assert_eq!(rolled_up(None), Some(Checks::default()));
+        assert_eq!(counted(None), Some(Checks::default()));
         assert_eq!(
-            rolled_up(Some(serde_json::Value::Null)),
+            counted(Some(serde_json::Value::Null)),
             Some(Checks::default())
         );
-        assert_eq!(rolled_up(Some(rollup(&[]))), Some(Checks::default()));
+        assert_eq!(counted(Some(rollup(&[]))), Some(Checks::default()));
         let unread = serde_json::json!([{"__typename": "CheckRun", "name": 1}]);
         assert_eq!(rolled_up(Some(unread)), None);
+    }
+
+    #[test]
+    fn only_a_pending_commit_status_is_what_no_event_tells_of() {
+        let statuses_pending = |rollup| rolled_up(rollup).map(|rollup| rollup.statuses_pending);
+        let ran = |status, conclusion| rollup(&[run("test", status, conclusion, 1)]);
+        let stated = |state| rollup(&[status("ci", state), run("test", "COMPLETED", "SUCCESS", 1)]);
+        assert_eq!(statuses_pending(Some(ran("IN_PROGRESS", ""))), Some(false));
+        assert_eq!(
+            statuses_pending(Some(ran("COMPLETED", "FAILURE"))),
+            Some(false)
+        );
+        for state in ["PENDING", "EXPECTED"] {
+            assert_eq!(
+                statuses_pending(Some(stated(state))),
+                Some(true),
+                "{state} is pending"
+            );
+        }
+        for state in ["SUCCESS", "FAILURE", "ERROR"] {
+            assert_eq!(
+                statuses_pending(Some(stated(state))),
+                Some(false),
+                "{state} is no longer pending"
+            );
+        }
+        assert_eq!(statuses_pending(None), Some(false));
+        assert_eq!(statuses_pending(Some(serde_json::Value::Null)), Some(false));
     }
 
     #[test]

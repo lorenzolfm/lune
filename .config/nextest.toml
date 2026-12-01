@@ -12,6 +12,8 @@ or test(=resume::unlisted_flags_do_not_bypass_via_legacy_agent_and_pi_never_repl
 or test(=resume::custom_nvim_rule_resumes_across_full_restart_and_blocks_symlink_escape)
 or test(=starts::a_named_lune_says_why_luned_keeps_no_more_projects_rather_than_go_to_another)
 or test(=bridge::a_client_is_told_why_a_command_reached_no_daemon)
+or test(=git::a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does)
+or test(=git::pull_requests_are_polled_where_gh_does_not_listen)
 """
 priority = 100
 
@@ -20,6 +22,8 @@ default-filter = """
 not test(=demand::the_waits_of_half_a_minute_hold_side_by_side)
 and not test(=git::pending_checks_are_asked_about_again_soon_and_stand_stale_where_gh_fails)
 and not test(=layouts::the_restores_that_wait_out_their_pause_hold_side_by_side)
+and not test(=git::a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does)
+and not test(=git::pull_requests_are_polled_where_gh_does_not_listen)
 """
 
 [profile.ci]

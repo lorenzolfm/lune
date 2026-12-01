@@ -400,7 +400,10 @@ fn worktree_word(event: &notify::Result<Event>, folders: &WatchedFolders) -> Wor
     if event.need_rescan() {
         return WorktreeWord::Rescan;
     }
-    if event.kind.is_access() {
+    if matches!(
+        event.kind,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
+    ) {
         return WorktreeWord::Quiet;
     }
     if event.paths.is_empty() {
@@ -509,7 +512,9 @@ mod tests {
 
     #[test]
     fn only_worktrees_changes_wake_a_clone_s_watch() {
-        use notify::event::{AccessKind, CreateKind, DataChange, ModifyKind, RemoveKind};
+        use notify::event::{
+            AccessKind, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind,
+        };
 
         let bare = PathBuf::from("/w/lune/.bare");
         let worktrees = bare.join(WORKTREES_FOLDER);
@@ -566,6 +571,20 @@ mod tests {
             WorktreeWord::Quiet
         );
         assert_eq!(
+            read(
+                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Extended)),
+                worktrees.join("feat")
+            ),
+            WorktreeWord::Quiet
+        );
+        assert_eq!(
+            read(
+                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Extended)),
+                worktrees.clone()
+            ),
+            WorktreeWord::Quiet
+        );
+        assert_eq!(
             worktree_word(&Err(notify::Error::generic("full")), &folders),
             WorktreeWord::Rescan
         );
@@ -575,6 +594,8 @@ mod tests {
     fn a_clone_s_worktrees_folder_wakes_as_worktrees_come_and_go() {
         use std::sync::mpsc;
 
+        use lune_waits::{QUIET, Span};
+
         let scratch = tempfile::tempdir().unwrap();
         let clone = fs::canonicalize(scratch.path()).unwrap().join("lune");
         let bare = clone.join(BARE);
@@ -583,17 +604,24 @@ mod tests {
         let (wake, woken) = mpsc::sync_channel(1);
         let mut watches = WorktreeWatches::default();
         let mut troubles = Troubles::default();
+        let quiet = || {
+            lune_waits::seen_within(const { Span::of(QUIET) }, || woken.try_recv().ok()).is_none()
+        };
+        let settles = || lune_waits::eventually("the watch goes quiet", || quiet().then_some(()));
         watches.sync([&root], &wake, &mut troubles);
+        settles();
 
         let worktrees = bare.join(WORKTREES_FOLDER);
         fs::create_dir(&worktrees).unwrap();
         let () = lune_waits::heard("creating worktrees wakes the watch", &woken);
         watches.sync([&root], &wake, &mut troubles);
         assert!(watches.is_watching(&worktrees));
+        settles();
 
         let feat = worktrees.join("feat");
         fs::create_dir(&feat).unwrap();
         let () = lune_waits::heard("adding a worktree wakes the watch", &woken);
+        settles();
         fs::write(feat.join("index"), "staged").unwrap();
         lune_waits::never("an edit inside a worktree does not wake the watch", || {
             woken.try_recv().ok()

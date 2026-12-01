@@ -5809,7 +5809,8 @@ mod tests {
             columns,
             rows,
         };
-        let (app, inbox) = App::open(launch, state.path());
+        let (mut app, inbox) = App::open(launch, state.path());
+        app.sidebar.dismiss_every_notice();
         (app, inbox, state)
     }
 
