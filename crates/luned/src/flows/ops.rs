@@ -394,6 +394,7 @@ pub fn interactive_stage_argv(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepFiles {
     pub prompt: PathBuf,
     pub followup: Option<PathBuf>,

@@ -1596,14 +1596,50 @@ struct ShownStep {
     owned: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepAt {
+    number: u32,
+    total: u32,
+}
+
+impl StepAt {
+    pub fn of(number: u32, total: u32) -> Result<StepAt, String> {
+        let within = usize::try_from(total).is_ok_and(|total| total <= STAGES_MAX);
+        if total == 0 || !within {
+            return Err(format!(
+                "flow step_total {total} must be in 1..={STAGES_MAX}"
+            ));
+        }
+        if number == 0 || number > total {
+            return Err(format!("flow step_number {number} must be in 1..={total}"));
+        }
+        Ok(StepAt { number, total })
+    }
+
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        self.number
+    }
+
+    #[must_use]
+    pub const fn total(self) -> u32 {
+        self.total
+    }
+}
+
+impl fmt::Display for StepAt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.number, self.total)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowSummary {
     pub worktree: WorktreeId,
     pub flow_name: String,
     pub mode: FlowMode,
     pub harness: FlowHarness,
-    pub step_number: u32,
-    pub step_total: u32,
+    pub step: StepAt,
     pub stage_label: String,
     pub badge: String,
     pub badge_kind: FlowBadgeKind,
@@ -2486,9 +2522,9 @@ impl FlowRun {
     #[must_use]
     fn summary(&self) -> FlowSummary {
         self.assert_invariants();
-        let step_number = self.stage_index + 1;
         let step_total = u32::try_from(self.stages.len()).expect("STAGES_MAX fits u32");
-        assert!(step_number <= step_total);
+        let step = StepAt::of(self.stage_index + 1, step_total)
+            .expect("a run's stage index is within its stages");
         let stage_label = self.current_stage().label.clone();
         let (badge, badge_kind, pause_reason, detail) = match &self.phase {
             FlowPhase::Done(FlowDone::Merged) => {
@@ -2498,7 +2534,7 @@ impl FlowRun {
                 ("ready".to_owned(), FlowBadgeKind::ReadyToMerge, None, None)
             }
             FlowPhase::ConfirmingMerge { turn, .. } => (
-                format!("{step_number}/{step_total} merge?"),
+                format!("{step} merge?"),
                 FlowBadgeKind::ConfirmMerge,
                 None,
                 Some(clamp_reason(&format!(
@@ -2513,13 +2549,13 @@ impl FlowRun {
                 Some(self.pause_said(paused)),
             ),
             FlowPhase::WaitingInteractive { .. } => (
-                format!("{step_number}/{step_total} {stage_label}"),
+                format!("{step} {stage_label}"),
                 FlowBadgeKind::WaitingInteractive,
                 None,
                 None,
             ),
             FlowPhase::RunningStage(_) | FlowPhase::CheckingStage(_) => (
-                format!("{step_number}/{step_total} {stage_label}"),
+                format!("{step} {stage_label}"),
                 FlowBadgeKind::Running,
                 None,
                 None,
@@ -2538,12 +2574,7 @@ impl FlowRun {
                     LandState::WaitingPr { turn, .. } if turn.awaits() => "in line",
                     LandState::Pushing { .. } | LandState::WaitingPr { .. } => "CI",
                 };
-                (
-                    format!("{step_number}/{step_total} {tag}"),
-                    FlowBadgeKind::Running,
-                    None,
-                    None,
-                )
+                (format!("{step} {tag}"), FlowBadgeKind::Running, None, None)
             }
         };
         assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
@@ -2552,8 +2583,7 @@ impl FlowRun {
             flow_name: self.flow_name.clone(),
             mode: self.mode,
             harness: self.harness,
-            step_number,
-            step_total,
+            step,
             stage_label,
             badge,
             badge_kind,

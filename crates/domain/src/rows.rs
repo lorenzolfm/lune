@@ -6,7 +6,7 @@ use lune_protocol::v1::{self as api, terminal};
 
 use crate::flows::{
     BADGE_BYTES_MAX, FlowBadgeKind, FlowControl, FlowMode, NAME_BYTES_MAX, PauseReason,
-    REASON_BYTES_MAX, STAGES_MAX, SessionId,
+    REASON_BYTES_MAX, SessionId, StepAt,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
@@ -20,8 +20,7 @@ use crate::projects::{
 pub struct FlowRow {
     pub flow_name: String,
     pub mode: FlowMode,
-    pub step_number: u32,
-    pub step_total: u32,
+    pub step: StepAt,
     pub stage_label: String,
     pub badge: String,
     pub badge_kind: FlowBadgeKind,
@@ -56,20 +55,7 @@ impl FlowRow {
                 return Err(format!("flow {field} exceeds {bytes_max} bytes"));
             }
         }
-        let step_total = usize::try_from(said.step_total)
-            .map_err(|_| format!("flow step_total {} out of range", said.step_total))?;
-        if step_total == 0 || step_total > STAGES_MAX {
-            return Err(format!(
-                "flow step_total {} must be in 1..={STAGES_MAX}",
-                said.step_total
-            ));
-        }
-        if said.step_number == 0 || said.step_number > said.step_total {
-            return Err(format!(
-                "flow step_number {} must be in 1..={}",
-                said.step_number, said.step_total
-            ));
-        }
+        let step = StepAt::of(said.step_number, said.step_total)?;
         let mode = FlowMode::of_api(said.mode)?;
         let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
         let pause_reason = said.pause_reason.map(PauseReason::of_api).transpose()?;
@@ -103,8 +89,7 @@ impl FlowRow {
         let row = FlowRow {
             flow_name: said.flow_name.clone(),
             mode,
-            step_number: said.step_number,
-            step_total: said.step_total,
+            step,
             stage_label: said.stage_label.clone(),
             badge: said.badge.clone(),
             badge_kind,
@@ -114,8 +99,6 @@ impl FlowRow {
             resume_session,
             controls,
         };
-        assert!(row.step_number >= 1);
-        assert!(row.step_number <= row.step_total);
         assert!(row.controls.len() <= FlowControl::ALL.len());
         Ok(row)
     }
@@ -1189,8 +1172,7 @@ mod tests {
             past_steps: Vec::new(),
         };
         let row = FlowRow::of_api(&valid()).unwrap();
-        assert_eq!(row.step_number, 2);
-        assert_eq!(row.step_total, 4);
+        assert_eq!(row.step, StepAt::of(2, 4).unwrap());
         assert_eq!(row.active_view, ViewId::of(21));
 
         let mut bad_mode = valid();

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows;
+use lune_domain::flows::{self, StepAt};
 use lune_domain::projects::WorktreeId;
 use lune_domain::rows::Project;
 use luned::api::{
@@ -159,15 +159,39 @@ fn list(
     if !response.defined_flows.is_empty() {
         println!("flows: {}", response.defined_flows.join(", "));
     }
-    if response.flows.is_empty() {
+    let listed = ListedFlow::all(response.flows)?;
+    if listed.is_empty() {
         println!("no active flows");
         return Ok(());
     }
     let folders = Folders::kept(folder);
-    for flow in &response.flows {
+    for flow in &listed {
         print_summary_line(flow, &folders);
     }
     Ok(())
+}
+
+struct ListedFlow {
+    worktree: WorktreeId,
+    step: StepAt,
+    said: FlowSummary,
+}
+
+impl ListedFlow {
+    fn of(said: FlowSummary) -> Result<ListedFlow, String> {
+        let worktree = WorktreeId::of(said.worktree)
+            .ok_or_else(|| "luned told of a flow whose worktree id is 0".to_owned())?;
+        let step = StepAt::of(said.step_number, said.step_total)?;
+        Ok(ListedFlow {
+            worktree,
+            step,
+            said,
+        })
+    }
+
+    fn all(said: Vec<FlowSummary>) -> Result<Vec<ListedFlow>, String> {
+        said.into_iter().map(ListedFlow::of).collect()
+    }
 }
 
 struct Folders(BTreeMap<WorktreeId, String>);
@@ -192,10 +216,7 @@ impl Folders {
         Folders(folders)
     }
 
-    fn named(&self, raw: u64) -> String {
-        let Some(worktree) = WorktreeId::of(raw) else {
-            return format!("worktree {raw}");
-        };
+    fn named(&self, worktree: WorktreeId) -> String {
         match self.0.get(&worktree) {
             Some(folder) => folder.clone(),
             None => format!("worktree {worktree}"),
@@ -211,25 +232,23 @@ fn status(
 ) -> Result<(), String> {
     let response = fetch_list(tasks, daemon)?;
     print_warnings(&response.config_warnings);
+    let listed = ListedFlow::all(response.flows)?;
     let projects = worktrees::kept(folder)?;
     let folders = Folders::of(&projects);
     let (target, found) = worktree_of(&projects, dir)?;
     match (found, dir) {
         (Some(worktree), _) => {
-            let found = response
-                .flows
-                .iter()
-                .find(|flow| flow.worktree == worktree.get());
+            let found = listed.iter().find(|flow| flow.worktree == worktree);
             match found {
                 Some(flow) => print_summary_detail(flow, &folders),
-                None => println!("no active flow on {}", folders.named(worktree.get())),
+                None => println!("no active flow on {}", folders.named(worktree)),
             }
         }
         (None, None) => {
-            if response.flows.is_empty() {
+            if listed.is_empty() {
                 println!("no active flows");
             }
-            for flow in &response.flows {
+            for flow in &listed {
                 print_summary_line(flow, &folders);
             }
         }
@@ -266,9 +285,9 @@ fn start(
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
-    match response.flow {
+    match response.flow.map(ListedFlow::of).transpose()? {
         Some(flow) => print_summary_detail(&flow, &folders),
-        None => println!("flow started on {}", folders.named(worktree.get())),
+        None => println!("flow started on {}", folders.named(worktree)),
     }
     Ok(())
 }
@@ -291,9 +310,9 @@ fn control(
     let response = tasks
         .block_on(daemon.control_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
-    match response.flow {
+    match response.flow.map(ListedFlow::of).transpose()? {
         Some(flow) => print_summary_detail(&flow, &folders),
-        None => println!("flow cleared on {}", folders.named(worktree.get())),
+        None => println!("flow cleared on {}", folders.named(worktree)),
     }
     Ok(())
 }
@@ -349,11 +368,12 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
-fn print_summary_line(flow: &FlowSummary, folders: &Folders) {
+fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
+    let flow = &listed.said;
     let mode = mode_label(flow.mode);
     println!(
         "{}  {} ({mode})  {}",
-        folders.named(flow.worktree),
+        folders.named(listed.worktree),
         flow.flow_name,
         flow.badge
     );
@@ -362,13 +382,11 @@ fn print_summary_line(flow: &FlowSummary, folders: &Folders) {
     }
 }
 
-fn print_summary_detail(flow: &FlowSummary, folders: &Folders) {
-    println!("worktree: {}", folders.named(flow.worktree));
+fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
+    let flow = &listed.said;
+    println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
-    println!(
-        "stage: {}/{} {}",
-        flow.step_number, flow.step_total, flow.stage_label
-    );
+    println!("stage: {} {}", listed.step, flow.stage_label);
     println!("status: {}", flow.badge);
     if let Some(raw) = flow.pause_reason {
         match flows::PauseReason::of_api(raw) {

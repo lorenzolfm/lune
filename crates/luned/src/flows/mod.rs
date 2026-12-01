@@ -107,8 +107,7 @@ pub enum Command {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StepRunFiles {
-    transient: Vec<PathBuf>,
-    output: PathBuf,
+    files: ops::StepFiles,
     output_view: Option<ViewId>,
 }
 
@@ -348,12 +347,7 @@ fn alerts_said(effects: Vec<FlowEffect>) -> Vec<(WorktreeId, String)> {
 }
 
 fn stage_said(summary: &FlowSummary) -> String {
-    assert!(summary.step_number >= 1);
-    assert!(summary.step_number <= summary.step_total);
-    format!(
-        "{}/{} {}",
-        summary.step_number, summary.step_total, summary.stage_label
-    )
+    format!("{} {}", summary.step, summary.stage_label)
 }
 
 fn flow_said(named: &str, what: &str) {
@@ -511,7 +505,7 @@ impl Actor {
         for (worktree, alert) in std::mem::take(&mut self.held_alerts) {
             self.say(worktree, &alert);
         }
-        assert!(self.held_alerts.is_empty());
+        assert_eq!(self.held_alerts, Vec::new());
     }
 
     fn stages(&self) -> BTreeMap<WorktreeId, String> {
@@ -613,7 +607,7 @@ impl Actor {
         self.session_files.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
         if let Some(files) = self.step_files.remove(&worktree) {
-            store::remove_run_files(&files.transient);
+            store::remove_run_files(&files.files.transient());
         }
     }
 
@@ -985,14 +979,15 @@ impl Actor {
             return;
         }
         if let WorkerReport::OpenStep {
-            agent: StepAgent::Unattended { .. },
+            agent: StepAgent::Unattended { stop },
             event: FlowEvent::ViewOpened { view },
             ..
         } = &report
-            && let Some(files) = self.step_files.get_mut(&worktree)
+            && let Some(run) = self.step_files.get_mut(&worktree)
         {
-            assert!(files.output_view.is_none(), "a step's output is one view's");
-            files.output_view = Some(*view);
+            assert_eq!(&run.files.stop, stop, "the files are the opened step's");
+            assert!(run.output_view.is_none(), "a step's output is one view's");
+            run.output_view = Some(*view);
         }
         let event = match report {
             WorkerReport::StepEnded(terminal) => {
@@ -1070,7 +1065,7 @@ impl Actor {
         self.read_session_file_for(worktree);
         let kept = match self.step_files.get(&worktree) {
             Some(files) if files.output_view == Some(view) => {
-                format!("; {} keeps what it printed", files.output.display())
+                format!("; {} keeps what it printed", files.files.output.display())
             }
             Some(_) | None => String::new(),
         };
@@ -1561,11 +1556,8 @@ impl Actor {
                 files.output.display()
             ),
         );
-        let transient = files.transient();
-        assert!(transient.contains(&files.output));
         let run_files = StepRunFiles {
-            transient,
-            output: files.output.clone(),
+            files: files.clone(),
             output_view: None,
         };
         assert!(self.step_files.insert(worktree, run_files).is_none());
@@ -1876,15 +1868,13 @@ fn unix_now_secs() -> u64 {
 
 #[must_use]
 pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
-    assert!(summary.step_number >= 1);
-    assert!(summary.step_number <= summary.step_total);
     api::FlowSummary {
         worktree: summary.worktree.get(),
         flow_name: summary.flow_name.clone(),
         mode: summary.mode.to_api().into(),
         harness: summary.harness.harness().to_api().into(),
-        step_number: summary.step_number,
-        step_total: summary.step_total,
+        step_number: summary.step.number(),
+        step_total: summary.step.total(),
         stage_label: summary.stage_label.clone(),
         badge: summary.badge.clone(),
         badge_kind: summary.badge_kind.to_api().into(),
@@ -2201,7 +2191,7 @@ mod tests {
         let step_view = h.open_the_step();
         let opened = h.actor.step_files.get(&wt(1)).cloned().unwrap();
         assert_eq!(opened.output_view, Some(step_view));
-        assert_eq!(opened.output, opening.output);
+        assert_eq!(opened.files, opening.files);
     }
 
     #[test]
@@ -2211,11 +2201,11 @@ mod tests {
         h.start(&spec, FlowMode::Unattended);
         h.open_the_step();
         let restart_effects = h.actor.registry.on_daemon_restarted();
-        assert!(!restart_effects.is_empty());
+        assert_ne!(restart_effects, Vec::new());
         h.actor.hold_alerts(restart_effects);
-        assert!(!h.actor.held_alerts.is_empty());
+        assert_ne!(h.actor.held_alerts, Vec::new());
         h.known(BTreeMap::from([(wt(1), h.dir())]), revision(1));
-        assert!(h.actor.held_alerts.is_empty());
+        assert_eq!(h.actor.held_alerts, Vec::new());
     }
 
     #[test]
@@ -2223,7 +2213,14 @@ mod tests {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
-        let output = h.actor.step_files.get(&wt(1)).cloned().unwrap().output;
+        let output = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .cloned()
+            .unwrap()
+            .files
+            .output;
         fs::write(&output, "what the step printed").unwrap();
         h.pause_with_a_session();
         assert!(output.is_file(), "a paused flow keeps its step's output");
@@ -2450,11 +2447,8 @@ mod tests {
         let generation = h.actor.generation(wt(1));
         let _opened = h.next_worker_event();
         let files = h.actor.step_files.get(&wt(1)).cloned().unwrap();
-        let written: Vec<&PathBuf> = files
-            .transient
-            .iter()
-            .filter(|file| file.exists())
-            .collect();
+        let transient = files.files.transient();
+        let written: Vec<&PathBuf> = transient.iter().filter(|file| file.exists()).collect();
         assert!(!written.is_empty(), "the step's prompt is written");
 
         h.known(BTreeMap::from([other.clone()]), revision(2));
@@ -2854,7 +2848,14 @@ mod tests {
             )
             .unwrap();
         let run_dir = h.folder.path().join(store::RUN_DIR);
-        let files = h.actor.step_files.get(&wt(1)).cloned().unwrap().transient;
+        let files = h
+            .actor
+            .step_files
+            .get(&wt(1))
+            .cloned()
+            .unwrap()
+            .files
+            .transient();
         assert!(files.iter().all(|file| file.starts_with(&run_dir)));
         assert!(
             files

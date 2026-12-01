@@ -4722,6 +4722,7 @@ fn skill_line(
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use lune_domain::flows::StepAt;
     use luned::Directory;
     use ratatui::layout::Position;
 
@@ -5212,8 +5213,7 @@ mod tests {
         flowing.flow = Some(Box::new(FlowRow {
             flow_name: "default".to_owned(),
             mode: FlowMode::Interactive,
-            step_number: 1,
-            step_total: 4,
+            step: StepAt::of(1, 4).unwrap(),
             stage_label: "tigerstyle".to_owned(),
             badge: "paused".to_owned(),
             badge_kind: lune_domain::flows::FlowBadgeKind::Paused,
@@ -7437,8 +7437,7 @@ mod tests {
         let paused_flow = FlowRow {
             flow_name: "default".to_owned(),
             mode: FlowMode::Unattended,
-            step_number: 2,
-            step_total: 4,
+            step: StepAt::of(2, 4).unwrap(),
             stage_label: "illegal-states".to_owned(),
             badge: "paused".to_owned(),
             badge_kind: lune_domain::flows::FlowBadgeKind::Paused,
