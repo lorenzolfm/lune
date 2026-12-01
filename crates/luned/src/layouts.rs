@@ -3,6 +3,7 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process;
+use std::slice;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -704,16 +705,14 @@ impl Then {
         }
     }
 
-    fn unshown(&self) -> Option<TerminalViewId> {
+    fn unshown(&self) -> &[TerminalViewId] {
         match self {
-            Then::Open(opening, _) => Some(opening.terminal),
-            Then::Restore(restoring, Remaker::Revive(..)) => Some(restoring.terminal),
-            Then::Restore(_, Remaker::Round)
-            | Then::CloseView(..)
-            | Then::CloseWorktree(..)
-            | Then::CloseProject(..)
-            | Then::Adopt(_)
-            | Then::Reap(_) => None,
+            Then::Open(opening, _) => slice::from_ref(&opening.terminal),
+            Then::Restore(restoring, Remaker::Revive(..)) => slice::from_ref(&restoring.terminal),
+            Then::CloseView(closing, _) => slice::from_ref(&closing.terminal),
+            Then::CloseWorktree(closing, _) => &closing.terminals,
+            Then::CloseProject(closing, _) => &closing.terminals,
+            Then::Restore(_, Remaker::Round) | Then::Adopt(_) | Then::Reap(_) => &[],
         }
     }
 
@@ -5469,7 +5468,7 @@ impl Layouts {
         );
         let unshown: BTreeSet<WorktreeId> = awaiting
             .values()
-            .filter_map(Then::unshown)
+            .flat_map(Then::unshown)
             .filter_map(|terminal| projects.holding_terminal(terminal.view()))
             .map(|(held_in, _)| held_in.id())
             .collect();
