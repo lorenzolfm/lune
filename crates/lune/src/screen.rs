@@ -27,22 +27,30 @@ pub fn used(line: &Line) -> bool {
 }
 
 fn shows(cell: &Cell) -> bool {
-    let style = &cell.style;
     let drawn = match &cell.glyph {
         Glyph::Blank => false,
         Glyph::Narrow(grapheme) | Glyph::Wide(grapheme) => !grapheme.trim().is_empty(),
     };
-    drawn
-        || style.bg_color != StyleColor::None
-        || style.inverse
-        || style.strikethrough
-        || style.overline
-        || style.underline != Underline::None
+    if drawn {
+        return true;
+    }
+    let style = &cell.style;
+    let marked = [
+        style.bg_color != StyleColor::None,
+        style.inverse,
+        style.strikethrough,
+        style.underline != Underline::None,
+    ];
+    marked.contains(&true)
 }
 
 pub fn show(view: &View, buffer: &mut Buffer, area: Rect, top: usize) {
-    let lines = view.lines().iter().skip(top);
-    for (y, line) in (area.top()..area.bottom()).zip(lines) {
+    assert!(
+        top <= view.lines().len(),
+        "row {top} of {}",
+        view.lines().len()
+    );
+    for (y, line) in (area.top()..area.bottom()).zip(&view.lines()[top..]) {
         let mut x = area.left();
         for cell in line.cells() {
             let room = area.right().saturating_sub(x);
@@ -50,39 +58,33 @@ pub fn show(view: &View, buffer: &mut Buffer, area: Rect, top: usize) {
                 break;
             }
             let columns = u16::try_from(cell.glyph.columns()).expect("a glyph is one or two wide");
-            let style = attached::styled(&style(&cell.style));
-            if let Some(drawn) = buffer.cell_mut((x, y)) {
-                drawn.reset();
-                drawn.set_style(style);
-                match &cell.glyph {
-                    Glyph::Narrow(grapheme) => {
-                        drawn.set_symbol(grapheme);
-                    }
-                    Glyph::Wide(grapheme) if room >= 2 => {
-                        drawn.set_symbol(grapheme);
-                    }
-                    Glyph::Blank | Glyph::Wide(_) => {
-                        drawn.set_symbol(" ");
-                    }
+            let style = attached::styled(&frame_style(&cell.style));
+            match &cell.glyph {
+                Glyph::Narrow(grapheme) => paint(buffer, (x, y), grapheme, style),
+                Glyph::Wide(grapheme) if room >= 2 => {
+                    paint(buffer, (x, y), grapheme, style);
+                    paint(buffer, (x + 1, y), " ", style);
                 }
-            }
-            if columns == 2
-                && room >= 2
-                && let Some(spacer) = buffer.cell_mut((x + 1, y))
-            {
-                spacer.reset();
-                spacer.set_style(style);
+                Glyph::Blank | Glyph::Wide(_) => paint(buffer, (x, y), " ", style),
             }
             x = x.saturating_add(columns);
         }
     }
 }
 
-fn style(style: &Style) -> frames::Style {
+fn paint(buffer: &mut Buffer, position: (u16, u16), symbol: &str, style: ratatui::style::Style) {
+    if let Some(painted) = buffer.cell_mut(position) {
+        painted.reset();
+        painted.set_symbol(symbol);
+        painted.set_style(style);
+    }
+}
+
+fn frame_style(style: &Style) -> frames::Style {
     frames::Style {
-        foreground: colour(style.fg_color),
-        background: colour(style.bg_color),
-        underline_colour: colour(style.underline_color),
+        foreground: frame_colour(style.fg_color),
+        background: frame_colour(style.bg_color),
+        underline_colour: frame_colour(style.underline_color),
         bold: style.bold,
         faint: style.faint,
         italic: style.italic,
@@ -94,7 +96,7 @@ fn style(style: &Style) -> frames::Style {
     }
 }
 
-fn colour(colour: StyleColor) -> Option<frames::Colour> {
+fn frame_colour(colour: StyleColor) -> Option<frames::Colour> {
     match colour {
         StyleColor::None => None,
         StyleColor::Palette(index) => Some(frames::Colour::Palette(index.0)),

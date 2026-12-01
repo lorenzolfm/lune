@@ -53,6 +53,9 @@ const PEEK_LINES_MAX: usize = 200;
 
 const PEEK_COLUMNS_MAX: usize = 1000;
 
+const _: () = assert!(PEEK_LINES_MAX <= u16::MAX as usize);
+const _: () = assert!(PEEK_COLUMNS_MAX <= u16::MAX as usize);
+
 const INPUT_HEIGHT: u16 = 3;
 
 const MIN_RESULTS: u16 = 3;
@@ -699,7 +702,7 @@ enum Aimed {
 }
 
 struct Shot {
-    screen: View,
+    view: View,
     first: usize,
     end: usize,
 }
@@ -722,14 +725,16 @@ impl Shot {
         };
         let columns = side(widest.clamp(1, PEEK_COLUMNS_MAX));
         let rows = side(lines.len().max(1));
-        let screen = screen::read(lines.join("\r\n").as_bytes(), columns, rows)?;
-        let used: Vec<bool> = screen.lines().iter().map(screen::used).collect();
+        let view = screen::read(lines.join("\r\n").as_bytes(), columns, rows)?;
+        let used: Vec<bool> = view.lines().iter().map(screen::used).collect();
         let first = used.iter().position(|used| *used).unwrap_or(0);
         let end = used
             .iter()
             .rposition(|used| *used)
             .map_or(first, |last| last + 1);
-        Ok(Shot { screen, first, end })
+        assert!(first <= end, "lines {first}..{end}");
+        assert!(end <= usize::from(rows.get()), "line {end} of {rows}");
+        Ok(Shot { view, first, end })
     }
 
     fn is_blank(&self) -> bool {
@@ -737,7 +742,7 @@ impl Shot {
     }
 
     fn show(&self, buffer: &mut Buffer, area: Rect, top: usize) {
-        screen::show(&self.screen, buffer, area, top);
+        screen::show(&self.view, buffer, area, top);
     }
 }
 

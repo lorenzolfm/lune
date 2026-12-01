@@ -5469,7 +5469,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use lune_mux::screen::{CursorShape as Drawn, Glyph, Screen, Size};
+    use lune_mux::screen::{CursorShape as ScreenCursorShape, Ending, Glyph, Screen, Size};
     use ratatui::{TerminalOptions, Viewport};
 
     use super::*;
@@ -5682,6 +5682,9 @@ mod tests {
                 }
             }
         }
+        if view.lines()[row].ending() == Ending::WrapsWide {
+            said.push(' ');
+        }
         said
     }
 
@@ -5695,7 +5698,7 @@ mod tests {
         view.lines()[row].cells()[column].glyph.clone()
     }
 
-    fn drawn(screen: &mut Screen) -> (Drawn, bool) {
+    fn cursor_style_shown(screen: &mut Screen) -> (ScreenCursorShape, bool) {
         let cursor = screen.view(0).unwrap().cursor().unwrap();
         (cursor.shape, cursor.blinking)
     }
@@ -5738,14 +5741,17 @@ mod tests {
         ended.extend_from_slice("⠙".as_bytes());
         screen.write(&ended).unwrap();
         assert!(screen.syncs(), "the frame is held");
-        assert_eq!(drawn(&mut screen), (Drawn::Bar, false));
+        assert_eq!(
+            cursor_style_shown(&mut screen),
+            (ScreenCursorShape::Bar, false)
+        );
         let mut put = Vec::new();
         put_back(&mut put).unwrap();
         screen.write(&put).unwrap();
         assert!(!screen.syncs(), "the frame is shown");
         assert_eq!(glyph(&mut screen, 0, 0), Glyph::Narrow("⠙".to_owned()));
-        let unset = drawn(&mut emulated(20, 4));
-        assert_eq!(drawn(&mut screen), unset);
+        let unset = cursor_style_shown(&mut emulated(20, 4));
+        assert_eq!(cursor_style_shown(&mut screen), unset);
     }
 
     #[test]
