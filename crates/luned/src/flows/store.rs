@@ -2,7 +2,9 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use lune_domain::flows::{FLOWS_MAX, FlowRegistry, SESSION_ID_BYTES_MAX, SessionId};
+use lune_domain::flows::{
+    FLOWS_MAX, FlowRegistry, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId, StepFailure,
+};
 use lune_domain::projects::WorktreeId;
 
 use crate::log;
@@ -279,6 +281,23 @@ pub fn read_session_out(path: &Path) -> Result<Option<SessionId>, String> {
         return Ok(None);
     }
     SessionId::parse(trimmed)
+        .map(Some)
+        .map_err(|why| format!("{}: {why}", path.display()))
+}
+
+pub fn read_step_failure(path: &Path) -> Result<Option<StepFailure>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let limit = u64::try_from(STEP_FAILURE_BYTES_MAX).expect("usize fits u64");
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    StepFailure::decode(&text)
         .map(Some)
         .map_err(|why| format!("{}: {why}", path.display()))
 }
