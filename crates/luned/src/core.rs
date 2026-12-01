@@ -1261,6 +1261,7 @@ impl Known {
                 entrypoint,
                 terminal: Some(key),
                 telemetry: thread.and_then(|thread| thread.telemetry.clone()),
+                transcript: None,
             });
             osc_reports.push(osc_report(id, terminal));
         }

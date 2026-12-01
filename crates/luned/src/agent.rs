@@ -13,6 +13,7 @@ use crate::Directory;
 use crate::api;
 use crate::process::{AgentId, AgentPid};
 use crate::statuses::{ActiveStatus, Decided, ReportedAgent, Subagent};
+use crate::transcripts::TranscriptFile;
 use crate::watch::Troubles;
 
 pub const FILE_BYTES_MAX: u64 = 64 * 1024;
@@ -28,6 +29,7 @@ pub struct SeenAgent {
     pub entrypoint: Option<Said>,
     pub terminal: Option<TerminalKey>,
     pub telemetry: Option<AgentTelemetry>,
+    pub transcript: Option<TranscriptFile>,
 }
 
 fn is_at_prompt(harness: Harness, entrypoint: Option<&Said>) -> bool {
@@ -73,6 +75,7 @@ impl Sighting {
             entrypoint,
             terminal,
             telemetry: None,
+            transcript: None,
         }
     }
 }
@@ -88,6 +91,7 @@ pub struct Agent {
     pub name: Option<Name>,
     pub entrypoint: Option<Said>,
     pub terminal: Option<TerminalKey>,
+    pub transcript: Option<TranscriptFile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -221,6 +221,7 @@ mod tests {
                 id: NonZeroU32::MIN,
                 made: OwnMade::from_nanos(60),
             }),
+            transcript: None,
         }
     }
 

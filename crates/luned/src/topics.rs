@@ -14,7 +14,7 @@ use crate::headless::{self, AnswerWith, NonEmpty, OneAnswer};
 use crate::program;
 use crate::transcripts::{
     self, Asked, Digest, Folders, SessionId, ShareBytes, StepsMax, TITLE_CHARS, Tail, TailLimits,
-    TranscriptHarness, one_line,
+    TranscriptFile, TranscriptHarness, one_line,
 };
 use crate::watch::Troubles;
 
@@ -185,7 +185,12 @@ impl Kept {
         self.behind = true;
     }
 
-    fn grown(&mut self, folders: &Folders, key: &TopicKey) -> io::Result<Option<Digest>> {
+    fn grown(
+        &mut self,
+        folders: &Folders,
+        key: &TopicKey,
+        named: Option<&TranscriptFile>,
+    ) -> io::Result<Option<Digest>> {
         let tail = if let Some(tail) = &mut self.transcript {
             assert_eq!(
                 tail.harness(),
@@ -194,7 +199,7 @@ impl Kept {
             );
             tail
         } else {
-            let Some(path) = folders.find(key.harness(), key.id())? else {
+            let Some(path) = folders.find_or_named(key.harness(), key.id(), named)? else {
                 return Ok(None);
             };
             let tail = Tail::new(path, key.harness(), TAIL_LIMITS)
@@ -271,7 +276,7 @@ impl Topics {
                 let mut kept = Kept::default();
                 kept.went_unread();
                 if agent.started_at.is_none_or(|started| started < self.began) {
-                    match kept.grown(folders, &key) {
+                    match kept.grown(folders, &key, agent.transcript.as_ref()) {
                         Ok(Some(digest)) => kept.asked = digest.asked,
                         Ok(None) => {}
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -306,7 +311,7 @@ impl Topics {
             if !kept.read_due {
                 continue;
             }
-            let grown = match kept.grown(folders, &key) {
+            let grown = match kept.grown(folders, &key, agent.transcript.as_ref()) {
                 Ok(grown) => grown,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -621,6 +626,7 @@ mod tests {
                 id: NonZeroU32::MIN,
                 made: OwnMade::from_nanos(60),
             }),
+            transcript: None,
         }
     }
 
@@ -647,6 +653,7 @@ mod tests {
                 id: NonZeroU32::MIN,
                 made: OwnMade::from_nanos(60),
             }),
+            transcript: None,
         }
     }
 

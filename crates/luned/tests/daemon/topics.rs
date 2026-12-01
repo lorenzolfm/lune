@@ -336,12 +336,15 @@ fn a_window_has_the_daemon_name_an_agy_agent_s_topic_on_each_new_prompt(_: Slot)
     assert_eq!(topic(&host.host().agents), Some("Tab order"));
 }
 
-fn pi_prompted(host: &Host, step: usize, words: &str) {
-    let path = host
-        .home
+fn pi_session(host: &Host) -> PathBuf {
+    host.home
         .path()
-        .join(".pi/agent/sessions/--w--")
-        .join(format!("2026-11-29T10-00-00-000Z_{ID}.jsonl"));
+        .join(".local/share/numes/apps/pi/sessions/--w--")
+        .join(format!("2026-11-29T10-00-00-000Z_{ID}.jsonl"))
+}
+
+fn pi_prompted(host: &Host, step: usize, words: &str) {
+    let path = pi_session(host);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut file = OpenOptions::new()
         .create(true)
@@ -372,6 +375,7 @@ fn a_window_has_the_daemon_name_a_pi_agent_s_topic_on_each_new_prompt(_: Slot) {
 
     let mut pi = Pi::start_from(host.vars(), &extension, "tui");
     pi.says(&json!({ "load": ID }));
+    pi.says(&json!({ "sessionFile": pi_session(&host) }));
     pi.says(&json!({ "type": "session_start", "reason": "startup" }));
     eventually("the pi agent appears at its prompt", || {
         host.host().agents.into_iter().find(|agent| {

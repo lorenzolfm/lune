@@ -26,6 +26,7 @@ use crate::process::{self, AgentId};
 use crate::statuses::{
     ActiveStatus, BlockedReason, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX,
 };
+use crate::transcripts::TranscriptFile;
 use crate::watch::{self, Troubles};
 use crate::{Directory, log};
 
@@ -67,6 +68,7 @@ struct RawFile {
     prompt_open: Option<bool>,
     name: Option<String>,
     telemetry: Option<Value>,
+    session_file: Option<String>,
 }
 
 fn parse_telemetry(raw: &Value) -> Option<AgentTelemetry> {
@@ -209,6 +211,7 @@ struct File {
     entrypoint: Option<Said>,
     name: Option<Said>,
     telemetry: Option<AgentTelemetry>,
+    transcript: Option<TranscriptFile>,
 }
 
 impl File {
@@ -251,6 +254,7 @@ impl File {
             .and_then(|text| Said::new(text.trim().to_owned()))
             .filter(|text| text.len() <= NAME_BYTES_MAX);
         let telemetry = raw.telemetry.as_ref().and_then(parse_telemetry);
+        let transcript = raw.session_file.as_deref().and_then(TranscriptFile::parse);
         Ok(File {
             session_id: raw.session_id,
             cwd: raw.cwd,
@@ -260,6 +264,7 @@ impl File {
             entrypoint,
             name,
             telemetry,
+            transcript,
         })
     }
 }
@@ -504,7 +509,9 @@ fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> Reported
         entrypoint: file.entrypoint,
         terminal: process.terminal,
     };
-    ReportedAgent::new(READS, id, sighting, update, proof).with_telemetry(file.telemetry)
+    ReportedAgent::new(READS, id, sighting, update, proof)
+        .with_telemetry(file.telemetry)
+        .with_transcript(file.transcript)
 }
 
 #[cfg(test)]
@@ -591,6 +598,7 @@ mod tests {
             prompt_open: None,
             name: None,
             telemetry: None,
+            session_file: None,
         };
         assert!(File::parse(base("stopped", Some("42"))).is_ok());
         assert!(File::parse(base("stopped", Some(""))).is_err());
