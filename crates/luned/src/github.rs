@@ -28,7 +28,7 @@ mod streams;
 
 pub use streams::Listeners;
 
-use streams::Streams;
+use streams::{Streams, Wanted};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -910,15 +910,13 @@ pub struct Rests {
     streamed: Duration,
 }
 
-const fn longer(one: Duration, other: Duration) -> bool {
-    one.as_secs() > other.as_secs()
-        || (one.as_secs() == other.as_secs() && one.subsec_nanos() > other.subsec_nanos())
-}
-
 impl Rests {
     #[must_use]
     pub const fn try_new(pending: Duration, settled: Duration, streamed: Duration) -> Option<Self> {
-        if longer(pending, settled) || longer(settled, streamed) {
+        if pending.as_nanos() > settled.as_nanos() {
+            return None;
+        }
+        if settled.as_nanos() > streamed.as_nanos() {
             return None;
         }
         Some(Self {
@@ -951,8 +949,7 @@ struct Said {
 }
 
 struct Asked {
-    at: Instant,
-    next: Instant,
+    answered_at: Instant,
     rest: Duration,
     said: Option<Said>,
     failed: u32,
@@ -974,18 +971,28 @@ impl Asked {
     }
 
     fn told_by_events(&self) -> bool {
-        let Some(said) = self.said.as_ref().filter(|_| self.failed == 0) else {
+        if self.failed > 0 {
+            return false;
+        }
+        let Some(said) = self.said.as_ref() else {
             return false;
         };
+        if said.statuses_pending {
+            return false;
+        }
         let settled = |found: &PullRequest| !found.is_pending();
-        !said.statuses_pending && said.found.as_ref().is_some_and(settled)
+        said.found.as_ref().is_some_and(settled)
     }
 
     fn next(&self, listening: bool, rests: Rests) -> Instant {
         if listening && self.told_by_events() {
-            return self.at + rests.streamed();
+            assert!(
+                self.rest <= rests.streamed(),
+                "a stream never has a pull request polled sooner"
+            );
+            return self.answered_at + rests.streamed();
         }
-        self.next
+        self.answered_at + self.rest
     }
 }
 
@@ -1104,8 +1111,7 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         None => trouble,
     };
     Asked {
-        at: now,
-        next: now + rest,
+        answered_at: now,
         rest,
         said,
         failed,
@@ -1329,10 +1335,7 @@ fn nudge(
     }
 }
 
-fn streamed(
-    on: &BTreeMap<Branch, Vec<Dir>>,
-    asked: &HashMap<Branch, Ask>,
-) -> Vec<(PullPage, bool)> {
+fn streamed(on: &BTreeMap<Branch, Vec<Dir>>, asked: &HashMap<Branch, Ask>) -> Vec<Wanted> {
     let found = |branch| {
         asked
             .get(branch)
@@ -1342,9 +1345,9 @@ fn streamed(
     on.keys()
         .filter_map(found)
         .filter(PullRequest::is_open)
-        .map(|found| {
-            let pending = found.is_pending();
-            (found.page, pending)
+        .map(|found| Wanted {
+            pending: found.is_pending(),
+            page: found.page,
         })
         .collect()
 }
@@ -1537,8 +1540,7 @@ mod tests {
         let parent_s = pull("upstream/repo", 5, open_state(pending, None));
         let at = Instant::now();
         let was = |found: &PullRequest| Asked {
-            at,
-            next: at,
+            answered_at: at,
             rest: rests.pending(),
             said: Some(Said {
                 at,
@@ -1668,13 +1670,13 @@ mod tests {
         };
         let known = Some(Mergeability::Mergeable);
         let after = |asked: &Asked, listening, nudged| {
-            next_of(asked, listening, nudged, rests).duration_since(asked.at)
+            next_of(asked, listening, nudged, rests).duration_since(asked.answered_at)
         };
 
         let passed = answered(None, stayed(checks(0, 0, 1), known, false), rests);
         assert_eq!(after(&passed, false, None), rests.settled());
         assert_eq!(after(&passed, true, None), rests.streamed());
-        let nudged = passed.at + Duration::from_secs(1);
+        let nudged = passed.answered_at + Duration::from_secs(1);
         assert_eq!(after(&passed, true, Some(nudged)), Duration::from_secs(1));
         assert_eq!(after(&passed, false, Some(nudged)), Duration::from_secs(1));
 

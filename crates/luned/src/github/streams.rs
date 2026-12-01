@@ -1,6 +1,7 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,11 +35,11 @@ const RETRY_MAX: Duration = Duration::from_mins(15);
 
 const OFF: Duration = Duration::from_mins(30);
 
-const LINE_MAX: u64 = 64 * 1024;
+const LINE_BYTES_MAX: u64 = 64 * 1024;
 
-const SAID_KEPT: usize = 4;
+const SAID_LINES_MAX: usize = 4;
 
-const SAID_LINE_MAX: usize = 512;
+const SAID_LINE_CHARS_MAX: usize = 512;
 
 const LISTENING: &str = "Listening for events";
 
@@ -50,12 +51,10 @@ const UNSUPPORTED: &str = "unknown command \"event\"";
 
 const REFUSED: [&str; 3] = ["HTTP 401", "HTTP 403", "HTTP 422"];
 
-const GITHUB: &str = "github.com";
-
 const _: () = assert!(STREAMS_MAX > 0);
-const _: () = assert!(RETRY_FIRST.as_secs() <= RETRY_MAX.as_secs());
-const _: () = assert!(GATHER.as_secs() < RETRY_FIRST.as_secs());
-const _: () = assert!(SAID_KEPT > 0);
+const _: () = assert!(RETRY_FIRST.as_nanos() <= RETRY_MAX.as_nanos());
+const _: () = assert!(GATHER.as_nanos() < RETRY_FIRST.as_nanos());
+const _: () = assert!(SAID_LINES_MAX > 0);
 
 pub(super) type Id = u64;
 
@@ -64,6 +63,11 @@ pub(super) enum Heard {
     Listening,
     Event,
     Ended { said: Vec<String> },
+}
+
+pub(super) struct Wanted {
+    pub(super) page: PullPage,
+    pub(super) pending: bool,
 }
 
 #[derive(Default)]
@@ -85,16 +89,29 @@ impl Listeners {
     }
 }
 
+#[derive(Default)]
+struct InFlight {
+    event: AtomicBool,
+    listening: AtomicBool,
+}
+
 struct Live {
     id: Id,
+    page: PullPage,
     listening: bool,
-    told: Arc<AtomicBool>,
+    in_flight: Arc<InFlight>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Retry {
     at: Instant,
     wait: Duration,
+    why: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Off {
+    until: Instant,
     why: String,
 }
 
@@ -112,12 +129,7 @@ pub(super) struct Streams {
     ids: Id,
     live: HashMap<String, Live>,
     retries: HashMap<String, Retry>,
-    off: Option<Retry>,
-}
-
-#[must_use]
-pub(super) fn streamable(page: &PullPage) -> bool {
-    page.host().eq_ignore_ascii_case(GITHUB)
+    off: Option<Off>,
 }
 
 impl Streams {
@@ -141,8 +153,8 @@ impl Streams {
         self.live.get(page.url()).is_some_and(|live| live.listening)
     }
 
-    pub(super) fn want(&mut self, wanted: &[(PullPage, bool)], now: Instant) {
-        let is_wanted = |url: &str| wanted.iter().any(|(page, _)| page.url() == url);
+    pub(super) fn want(&mut self, wanted: &[Wanted], now: Instant) {
+        let is_wanted = |url: &str| wanted.iter().any(|it| it.page.url() == url);
         let unwanted: Vec<String> = self
             .live
             .keys()
@@ -151,24 +163,22 @@ impl Streams {
             .collect();
         for url in unwanted {
             let live = self.live.remove(&url).expect("an unwanted stream is live");
-            self.stop(live.id);
+            self.stop_if_running(live.id);
         }
         self.retries.retain(|url, _| is_wanted(url));
-        if self.off.as_ref().is_some_and(|off| now < off.at) {
-            return;
-        }
-        let most = if self.off.is_some() { 1 } else { STREAMS_MAX };
-        let waiting = |url: &str| self.retries.get(url).is_some_and(|retry| now < retry.at);
+        let most = match &self.off {
+            None => STREAMS_MAX,
+            Some(off) if now < off.until => 0,
+            Some(_) => 1,
+        };
         let mut fresh: BTreeMap<&str, (&PullPage, bool)> = BTreeMap::new();
-        for (page, pending) in wanted {
-            let url = page.url();
-            if !streamable(page) || self.live.contains_key(url) || waiting(url) {
-                continue;
+        for it in wanted {
+            if self.startable(&it.page, now) {
+                fresh.entry(it.page.url()).or_insert((&it.page, false)).1 |= it.pending;
             }
-            fresh.entry(url).or_insert((page, false)).1 |= pending;
         }
         let mut fresh: Vec<(&PullPage, bool)> = fresh.into_values().collect();
-        fresh.sort_by_key(|(_, pending)| !pending);
+        fresh.sort_by_key(|&(_, pending)| Reverse(pending));
         for (page, _) in fresh {
             if self.live.len() >= most {
                 break;
@@ -176,36 +186,36 @@ impl Streams {
             self.start(page, now);
         }
         assert!(self.live.len() <= STREAMS_MAX, "streams are bounded");
+        assert!(
+            self.live.keys().all(|url| is_wanted(url)),
+            "only a wanted pull request is listened to"
+        );
+        self.assert_running();
     }
 
     pub(super) fn heard(&mut self, id: Id, heard: Heard, now: Instant) -> Option<PullPage> {
-        let url = self
-            .live
-            .iter()
-            .find(|(_, live)| live.id == id)
-            .map(|(url, _)| url.clone())?;
-        let page = PullPage::parse(&url).expect("a stream listens to a pull request's page");
+        let live = self.live.values_mut().find(|live| live.id == id)?;
+        let page = live.page.clone();
         match heard {
             Heard::Listening => {
-                let live = self.live.get_mut(&url).expect("the stream heard is live");
                 live.listening = true;
-                self.retries.remove(&url);
+                live.in_flight.listening.store(false, Ordering::Release);
+                self.retries.remove(page.url());
                 self.off = None;
-                Some(page)
             }
             Heard::Event => {
-                let live = self.live.get(&url).expect("the stream heard is live");
-                live.told.store(false, Ordering::Release);
-                Some(page)
+                live.in_flight.event.store(false, Ordering::Release);
             }
             Heard::Ended { said } => {
-                self.live.remove(&url);
-                if self.stop(id) {
+                self.live.remove(page.url());
+                if self.stop_if_running(id) {
                     self.failed(&page, &said, now);
                 }
-                None
+                self.assert_running();
+                return None;
             }
         }
+        Some(page)
     }
 
     pub(super) fn troubles(&self) -> impl Iterator<Item = &str> {
@@ -217,10 +227,40 @@ impl Streams {
         let retries = self.retries.values().map(|retry| retry.at);
         self.off
             .iter()
-            .map(|off| off.at)
+            .map(|off| off.until)
             .chain(retries)
             .filter(|at| now < *at)
             .min()
+    }
+
+    fn startable(&self, page: &PullPage, now: Instant) -> bool {
+        if !page.is_on_github() {
+            return false;
+        }
+        if self.live.contains_key(page.url()) {
+            return false;
+        }
+        self.retries
+            .get(page.url())
+            .is_none_or(|retry| retry.at <= now)
+    }
+
+    fn assert_running(&self) {
+        let children = locked(&self.children.0);
+        if children.ended {
+            return;
+        }
+        assert_eq!(
+            children.running.len(),
+            self.live.len(),
+            "each live stream has one gh running"
+        );
+        for live in self.live.values() {
+            assert!(
+                children.running.contains_key(&live.id),
+                "the gh of a live stream runs"
+            );
+        }
     }
 
     fn failed(&mut self, page: &PullPage, said: &[String], now: Instant) {
@@ -229,15 +269,16 @@ impl Streams {
             Failure::Lapsed => {}
             Failure::Refused(why) => {
                 let why = format!("gh event listen said {why:?}, so pull requests are polled");
-                self.off = Some(Retry {
-                    at: now + OFF,
-                    wait: OFF,
+                self.off = Some(Off {
+                    until: now + OFF,
                     why,
                 });
             }
             Failure::Broke(why) => {
                 let longer = |retry: &Retry| retry.wait.saturating_mul(2).min(RETRY_MAX);
                 let wait = self.retries.get(url).map_or(RETRY_FIRST, longer);
+                assert!(RETRY_FIRST <= wait, "a retry waits at least its first wait");
+                assert!(wait <= RETRY_MAX, "a retry waits at most its longest wait");
                 let why = format!(
                     "gh event listen on {url} said {why:?}, so it is polled until it listens again"
                 );
@@ -251,7 +292,7 @@ impl Streams {
         }
     }
 
-    fn stop(&self, id: Id) -> bool {
+    fn stop_if_running(&self, id: Id) -> bool {
         let alone = locked(&self.children.0).running.remove(&id);
         let running = alone.is_some();
         if let Some(alone) = alone {
@@ -261,11 +302,17 @@ impl Streams {
     }
 
     fn start(&mut self, page: &PullPage, now: Instant) {
-        let url = page.url().to_owned();
+        assert!(page.is_on_github(), "only github.com sends events");
+        assert!(
+            !self.live.contains_key(page.url()),
+            "a pull request has one stream"
+        );
+        assert!(self.live.len() < STREAMS_MAX, "streams are bounded");
+        let url = page.url();
         let lasts = format!("{}s", LASTS.as_secs());
         let events = EVENTS.join(",");
         let mut gh = Command::new("gh");
-        git::local(gh.args(["event", "listen", "--follow", "--resource", &url]))
+        git::local(gh.args(["event", "listen", "--follow", "--resource", url]))
             .args(["--event", &events, "--timeout", &lasts])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -274,7 +321,7 @@ impl Streams {
         crate::program::ends_with_its_starter(&mut gh);
         let id = self.ids;
         self.ids = self.ids.checked_add(1).expect("stream ids fit a u64");
-        let told = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(InFlight::default());
         let mut children = locked(&self.children.0);
         if children.ended {
             return;
@@ -283,11 +330,11 @@ impl Streams {
             Ok(alone) => alone,
             Err(error) => {
                 drop(children);
-                let why = format!("gh event listen could not start: {error}");
-                self.off = Some(Retry {
-                    at: now + OFF,
-                    wait: OFF,
-                    why: format!("{why}, so pull requests are polled"),
+                self.off = Some(Off {
+                    until: now + OFF,
+                    why: format!(
+                        "gh event listen could not start: {error}, so pull requests are polled"
+                    ),
                 });
                 return;
             }
@@ -296,8 +343,9 @@ impl Streams {
         let stdout = child.stdout.take().expect("its stdout is piped");
         let stderr = child.stderr.take().expect("its stderr is piped");
         let (tell, wake) = (self.tell.clone(), self.wake.clone());
-        let events = read_events(stdout, Arc::clone(&told), (id, tell.clone(), wake.clone()));
-        let said = events.and_then(|()| read_said(stderr, (id, tell, wake)));
+        let teller = (id, tell, wake);
+        let events = read_events(stdout, Arc::clone(&in_flight), teller.clone());
+        let said = events.and_then(|()| read_said(stderr, Arc::clone(&in_flight), teller));
         if let Err(error) = said {
             drop(children);
             stop(alone);
@@ -305,14 +353,16 @@ impl Streams {
             self.failed(page, &said, now);
             return;
         }
-        children.running.insert(id, alone);
+        let replaced = children.running.insert(id, alone);
+        assert!(replaced.is_none(), "stream ids are never reused");
         drop(children);
         let live = Live {
             id,
+            page: page.clone(),
             listening: false,
-            told,
+            in_flight,
         };
-        self.live.insert(url, live);
+        self.live.insert(url.to_owned(), live);
     }
 }
 
@@ -336,22 +386,31 @@ fn failure(said: &[String]) -> Failure {
     Failure::Broke(first.clone())
 }
 
-fn stop(mut alone: Alone) -> Option<ExitStatus> {
-    if let Err(error) = alone.signal(Signal::KILL) {
-        log::say(&format!("gh event listen could not be ended: {error}"));
+fn stop(alone: Alone) {
+    let Err(error) = alone.signal(Signal::KILL) else {
+        reap(alone);
+        return;
+    };
+    log::say(&format!(
+        "gh event listen could not be ended, so it ends at its timeout: {error}"
+    ));
+    let reaping = thread::Builder::new()
+        .name("gh event".to_owned())
+        .spawn(move || reap(alone));
+    if let Err(error) = reaping {
+        log::say(&format!("gh event listen could not be waited for: {error}"));
     }
-    match alone.child().wait() {
-        Ok(status) => Some(status),
-        Err(error) => {
-            log::say(&format!("gh event listen could not be waited for: {error}"));
-            None
-        }
+}
+
+fn reap(mut alone: Alone) {
+    if let Err(error) = alone.child().wait() {
+        log::say(&format!("gh event listen could not be waited for: {error}"));
     }
 }
 
 type Teller = (Id, Sender<Answered>, SyncSender<()>);
 
-fn told((id, tell, wake): &Teller, heard: Heard) -> bool {
+fn send_heard((id, tell, wake): &Teller, heard: Heard) -> bool {
     let sent = tell.send(Answered::Stream { id: *id, heard }).is_ok();
     if sent {
         let _ = wake.try_send(());
@@ -359,59 +418,90 @@ fn told((id, tell, wake): &Teller, heard: Heard) -> bool {
     sent
 }
 
+fn send_once(in_flight: &AtomicBool, teller: &Teller, heard: Heard) -> bool {
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    send_heard(teller, heard)
+}
+
 fn read_events(
     stdout: impl Read + Send + 'static,
-    told_once: Arc<AtomicBool>,
+    in_flight: Arc<InFlight>,
     teller: Teller,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("gh event".to_owned())
         .spawn(move || {
-            each_line(stdout, |line| {
-                if line.is_empty() || told_once.swap(true, Ordering::AcqRel) {
+            let read = each_line(stdout, |line| {
+                if line.is_empty() {
                     return true;
                 }
-                told(&teller, Heard::Event)
+                send_once(&in_flight.event, &teller, Heard::Event)
             });
+            if let Err(error) = read {
+                let said = vec![format!("its events could not be read: {error}")];
+                send_heard(&teller, Heard::Ended { said });
+            }
         })?;
     Ok(())
 }
 
-fn read_said(stderr: impl Read + Send + 'static, teller: Teller) -> io::Result<()> {
+fn read_said(
+    stderr: impl Read + Send + 'static,
+    in_flight: Arc<InFlight>,
+    teller: Teller,
+) -> io::Result<()> {
     thread::Builder::new()
         .name("gh event".to_owned())
         .spawn(move || {
-            let mut said = Vec::new();
-            each_line(stderr, |line| {
+            let mut said: Vec<String> = Vec::new();
+            let read = each_line(stderr, |line| {
                 let line = String::from_utf8_lossy(line);
                 if line.starts_with(LISTENING) {
                     said.clear();
-                    return told(&teller, Heard::Listening);
+                    return send_once(&in_flight.listening, &teller, Heard::Listening);
                 }
-                if !line.is_empty() && !line.starts_with(NOT_REPLAYED) && said.len() < SAID_KEPT {
-                    said.push(line.chars().take(SAID_LINE_MAX).collect());
+                if line.is_empty() {
+                    return true;
+                }
+                if line.starts_with(NOT_REPLAYED) {
+                    return true;
+                }
+                if said.len() < SAID_LINES_MAX {
+                    said.push(line.chars().take(SAID_LINE_CHARS_MAX).collect());
                 }
                 true
             });
-            told(&teller, Heard::Ended { said });
+            if let Err(error) = read {
+                if said.len() == SAID_LINES_MAX {
+                    said.pop();
+                }
+                said.push(format!("its output could not be read: {error}"));
+            }
+            assert!(said.len() <= SAID_LINES_MAX, "what gh said is bounded");
+            send_heard(&teller, Heard::Ended { said });
         })?;
     Ok(())
 }
 
-fn each_line(pipe: impl Read, mut each: impl FnMut(&[u8]) -> bool) {
+fn each_line(pipe: impl Read, mut each: impl FnMut(&[u8]) -> bool) -> io::Result<()> {
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
     loop {
         line.clear();
-        match (&mut reader).take(LINE_MAX).read_until(b'\n', &mut line) {
-            Ok(0) => return,
+        match (&mut reader)
+            .take(LINE_BYTES_MAX)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) => return Ok(()),
             Ok(_) => {
                 if !each(line.trim_ascii()) {
-                    return;
+                    return Ok(());
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return,
+            Err(error) => return Err(error),
         }
     }
 }
@@ -422,7 +512,9 @@ fn locked(children: &Mutex<Children>) -> MutexGuard<'_, Children> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVENTS, Failure, each_line, failure};
+    use std::io::{self, Read};
+
+    use super::{EVENTS, Failure, LINE_BYTES_MAX, each_line, failure};
 
     fn said(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_owned()).collect()
@@ -466,14 +558,41 @@ mod tests {
 
     #[test]
     fn lines_longer_than_their_bound_are_read_in_parts() {
-        let long = vec![b'x'; usize::try_from(super::LINE_MAX).unwrap() + 10];
+        let long = vec![b'x'; usize::try_from(LINE_BYTES_MAX).unwrap() + 10];
         let mut said = long.clone();
         said.extend_from_slice(b"\nnext\n");
         let mut heard = Vec::new();
         each_line(said.as_slice(), |line| {
             heard.push(line.len());
             true
-        });
+        })
+        .unwrap();
         assert_eq!(heard, [long.len() - 10, 10, 4]);
+    }
+
+    struct Breaks {
+        said: bool,
+    }
+
+    impl Read for Breaks {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.said {
+                return Err(io::Error::other("the pipe broke"));
+            }
+            self.said = true;
+            buffer[..2].copy_from_slice(b"a\n");
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn a_pipe_that_fails_says_why_its_lines_stopped() {
+        let mut heard = Vec::new();
+        let read = each_line(Breaks { said: false }, |line| {
+            heard.push(line.to_vec());
+            true
+        });
+        assert_eq!(heard, [b"a".to_vec()]);
+        assert_eq!(read.unwrap_err().to_string(), "the pipe broke");
     }
 }
