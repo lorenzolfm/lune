@@ -206,10 +206,6 @@ pub enum Claimed {
     Unmade,
 }
 
-pub fn held(folder: &Folder) -> Result<bool, Refusal> {
-    Ok(claimed(folder)? == Claimed::Held)
-}
-
 pub fn claimed(folder: &Folder) -> Result<Claimed, Refusal> {
     let path = folder.0.join(LOCK);
     let lock = match File::open(&path) {
@@ -269,18 +265,19 @@ mod tests {
             Claimed::Unmade,
             "no luned made the lock of a new folder"
         );
-        assert!(!held(&folder).unwrap(), "a folder with no lock is not held");
 
         let claim = crate::daemon::Claim::take(&path).unwrap();
-        assert_eq!(claimed(&folder).unwrap(), Claimed::Held);
-        assert!(held(&folder).unwrap(), "the luned that claims it holds it");
+        assert_eq!(
+            claimed(&folder).unwrap(),
+            Claimed::Held,
+            "the luned that claims it holds it"
+        );
         drop(claim);
         assert_eq!(
             claimed(&folder).unwrap(),
             Claimed::LetGo,
             "a luned that ends lets it go"
         );
-        assert!(!held(&folder).unwrap());
 
         let asking = File::open(path.join(LOCK)).unwrap();
         asking.try_lock_shared().unwrap();

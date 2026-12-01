@@ -168,8 +168,6 @@ impl<const MAX: usize> OwnedSlots<MAX> {
 
 static KEPT: Mutex<BTreeMap<PathBuf, Kept>> = Mutex::new(BTreeMap::new());
 
-static LOCK_UNREAD: AtomicBool = AtomicBool::new(false);
-
 static CONNECTING: LazyLock<OwnedSlots<CONNECTING_MAX>> = LazyLock::new(OwnedSlots::new);
 
 #[derive(Clone, Copy, Debug)]
@@ -571,6 +569,7 @@ impl Watching {
 pub struct Shared {
     channel: Channel,
     gone: Gone,
+    unsure_said: Arc<AtomicBool>,
     budget: Arc<Budget>,
 }
 
@@ -579,6 +578,7 @@ impl Shared {
         Shared {
             channel,
             gone,
+            unsure_said: Arc::new(AtomicBool::new(false)),
             budget: Arc::new(Budget::new()),
         }
     }
@@ -1153,26 +1153,24 @@ fn lock_kept() -> MutexGuard<'static, BTreeMap<PathBuf, Kept>> {
 #[must_use]
 pub fn kept(folder: &Folder) -> Option<Shared> {
     let shared = kept_at(&folder.socket())?;
-    match folder::claimed(folder) {
+    let unsure = match folder::claimed(folder) {
         Ok(Claimed::LetGo) => {
-            LOCK_UNREAD.store(false, Ordering::Relaxed);
             shared.gone.mark();
-            None
+            return None;
         }
-        Ok(Claimed::Held | Claimed::Unmade) => {
-            LOCK_UNREAD.store(false, Ordering::Relaxed);
-            Some(shared)
+        Ok(Claimed::Held) => {
+            shared.unsure_said.store(false, Ordering::Relaxed);
+            return Some(shared);
         }
-        Err(refusal) => {
-            if !LOCK_UNREAD.swap(true, Ordering::Relaxed) {
-                log::say(&format!(
-                    "lune keeps its channel to luned, unsure whether a luned holds \
-                     its folder: {refusal}"
-                ));
-            }
-            Some(shared)
-        }
+        Ok(Claimed::Unmade) => format!("{} is gone", folder.path().join(folder::LOCK).display()),
+        Err(refusal) => refusal.to_string(),
+    };
+    if !shared.unsure_said.swap(true, Ordering::Relaxed) {
+        log::say(&format!(
+            "lune keeps its channel to luned, unsure whether a luned holds its folder: {unsure}"
+        ));
     }
+    Some(shared)
 }
 
 fn kept_at(socket: &Path) -> Option<Shared> {
@@ -2412,6 +2410,7 @@ mod tests {
                     kept(&folder).is_some(),
                     "a lock lune cannot read leaves its channel kept"
                 );
+                assert!(first.unsure_said.load(Ordering::Relaxed));
             }
 
             std::fs::remove_file(&lock).unwrap();
@@ -2419,6 +2418,10 @@ mod tests {
             assert!(
                 kept(&folder).is_some(),
                 "a missing lock is no sign that luned ended"
+            );
+            assert!(
+                first.unsure_said.load(Ordering::Relaxed),
+                "lune says it is unsure once its folder's lock is gone"
             );
             assert!(!first.gone.is());
             first.list_agents(ANSWER).await.unwrap();
