@@ -60,11 +60,19 @@ impl Gauge {
     pub fn read(&self) -> Result<Use, String> {
         let mut measured = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Measured { system, last } = &mut *measured;
-        let since = last.map(|(at, used)| (at.elapsed(), used));
-        match since {
-            Some((since, used)) if since < MINIMUM_CPU_UPDATE_INTERVAL => return Ok(used),
-            Some((since, _)) if since <= SPAN_MAX => {}
-            Some(_) | None => {
+        let since = last.map(|(at, _)| at.elapsed());
+        match plan(since) {
+            Plan::RepeatLast => {
+                let (_, used) = last.expect("only a reading made can be repeated");
+                return Ok(used);
+            }
+            Plan::CompareWithLast => {
+                assert!(
+                    since.is_some_and(|since| since >= MINIMUM_CPU_UPDATE_INTERVAL),
+                    "sysinfo compares two cpu reads at least its minimum apart"
+                );
+            }
+            Plan::StartOver => {
                 system.refresh_cpu_usage();
                 thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
             }
@@ -82,15 +90,36 @@ impl Gauge {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    RepeatLast,
+    CompareWithLast,
+    StartOver,
+}
+
+fn plan(since: Option<Duration>) -> Plan {
+    let Some(since) = since else {
+        return Plan::StartOver;
+    };
+    if since < MINIMUM_CPU_UPDATE_INTERVAL {
+        Plan::RepeatLast
+    } else if since <= SPAN_MAX {
+        Plan::CompareWithLast
+    } else {
+        Plan::StartOver
+    }
+}
+
 fn memory_used(used: u64, total: u64) -> Option<UsedPermille> {
     if total == 0 {
         return None;
     }
-    let permille = u128::from(used.min(total)) * 1000 / u128::from(total);
-    let permille = u16::try_from(permille).ok()?;
-    let used = UsedPermille::try_new(permille);
-    assert!(used.is_some(), "used memory stays within the total");
-    used
+    let total = u128::from(total);
+    let used = u128::from(used).min(total);
+    let rounded = (used * 1000 + total / 2) / total;
+    let permille = u16::try_from(rounded).expect("a share of the total is at most 1000‰");
+    let used = UsedPermille::try_new(permille).expect("a share of the total is at most 1000‰");
+    Some(used)
 }
 
 #[cfg(test)]
@@ -102,10 +131,12 @@ mod tests {
     }
 
     #[test]
-    fn memory_in_use_is_a_share_of_the_total_and_none_when_there_is_none() {
+    fn memory_in_use_is_a_share_of_the_total_to_the_nearest_permille_and_none_when_there_is_none() {
         assert_eq!(memory_used(0, 0), None);
         assert_eq!(memory_used(0, 16), Some(permille(0)));
         assert_eq!(memory_used(4, 16), Some(permille(250)));
+        assert_eq!(memory_used(1, 1999), Some(permille(1)));
+        assert_eq!(memory_used(1, 2001), Some(permille(0)));
         assert_eq!(memory_used(u64::MAX, u64::MAX), Some(permille(1000)));
         assert_eq!(memory_used(17, 16), Some(permille(1000)));
     }
@@ -128,11 +159,20 @@ mod tests {
     }
 
     #[test]
-    fn this_machine_s_use_is_read_each_time_it_is_asked() {
-        let gauge = Gauge::default();
-        for _ in 0..2 {
-            let used = gauge.read().unwrap();
-            assert_ne!(used.memory, UsedPermille::ZERO);
-        }
+    fn a_reading_waits_only_when_there_is_no_recent_one_to_compare_with() {
+        let minimum = MINIMUM_CPU_UPDATE_INTERVAL;
+        let nanosecond = Duration::from_nanos(1);
+        assert_eq!(plan(None), Plan::StartOver);
+        assert_eq!(plan(Some(Duration::ZERO)), Plan::RepeatLast);
+        assert_eq!(plan(minimum.checked_sub(nanosecond)), Plan::RepeatLast);
+        assert_eq!(plan(Some(minimum)), Plan::CompareWithLast);
+        assert_eq!(plan(Some(SPAN_MAX)), Plan::CompareWithLast);
+        assert_eq!(plan(Some(SPAN_MAX + nanosecond)), Plan::StartOver);
+    }
+
+    #[test]
+    fn this_machine_s_use_is_read() {
+        let used = Gauge::default().read().unwrap();
+        assert_ne!(used.memory, UsedPermille::ZERO);
     }
 }
