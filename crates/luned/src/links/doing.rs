@@ -1,5 +1,7 @@
 use std::sync::{Mutex, PoisonError};
 
+pub const DOINGS_MAX: usize = 8;
+
 pub struct Doings {
     now: Mutex<Vec<String>>,
     tell: Option<Box<dyn Fn(Vec<String>) + Send + Sync>>,
@@ -32,6 +34,10 @@ impl Doings {
         let what = what.into();
         assert!(!what.trim().is_empty(), "what luned does is said in words");
         let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            now.len() < DOINGS_MAX,
+            "a paste does a bounded number of things at once: {now:?}"
+        );
         now.push(what.clone());
         self.tell(&now);
         Doing { doings: self, what }

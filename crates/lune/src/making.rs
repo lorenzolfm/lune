@@ -2,7 +2,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Widget as _, Wrap};
 
 use crate::cadence::Cadence;
 use crate::machines::Machine;
@@ -23,7 +23,6 @@ const STEPS_MAX: usize = 32;
 enum Now {
     Doing,
     Done,
-    Stopped,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +48,7 @@ pub struct Making {
 impl Making {
     #[must_use]
     pub fn new(on: Machine, of: String) -> Making {
+        assert!(!of.trim().is_empty(), "a making names what it makes");
         let asking = Step {
             said: ASKING.to_owned(),
             now: Now::Doing,
@@ -79,45 +79,48 @@ impl Making {
         }
     }
 
-    pub fn told(&mut self, mut now: Vec<String>) -> bool {
+    pub fn told(&mut self, mut doing: Vec<String>) -> bool {
         if self.failed().is_some() {
             return false;
         }
         let was = self.steps.clone();
         for step in &mut self.steps {
-            let at = now.iter().position(|said| *said == step.said);
-            step.now = match (at, step.now) {
-                (Some(at), _) => {
-                    now.remove(at);
+            step.now = match doing.iter().position(|said| *said == step.said) {
+                Some(at) => {
+                    let _ = doing.remove(at);
                     Now::Doing
                 }
-                (None, Now::Doing | Now::Done) => Now::Done,
-                (None, Now::Stopped) => Now::Stopped,
+                None => Now::Done,
             };
         }
         let room = STEPS_MAX.saturating_sub(self.steps.len());
-        let new = now.into_iter().filter(|said| !said.trim().is_empty());
+        let new = doing.into_iter().filter(|said| !said.trim().is_empty());
         let new = new.take(room).map(|said| Step {
             said,
             now: Now::Doing,
         });
         self.steps.extend(new);
+        assert!(
+            self.steps.len() <= STEPS_MAX,
+            "a making lists a bounded number of steps"
+        );
+        assert!(
+            !self.steps.is_empty(),
+            "a making keeps the step it began with"
+        );
         self.steps != was
     }
 
     pub fn doing(&mut self, said: &str) {
-        if self.failed().is_some() {
-            return;
-        }
         let _ = self.told(vec![said.to_owned()]);
     }
 
     pub fn fail(&mut self, why: String) {
-        for step in &mut self.steps {
-            if step.now == Now::Doing {
-                step.now = Now::Stopped;
-            }
-        }
+        assert!(
+            self.failed().is_none(),
+            "a making fails once, and why it failed is not said over"
+        );
+        assert!(!why.trim().is_empty(), "a failed making says why");
         self.ending = Ending::Failed(why);
     }
 
@@ -135,7 +138,7 @@ impl Making {
         };
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .render_in(buffer, inside);
+            .render(inside, buffer);
         cadence
     }
 
@@ -153,15 +156,16 @@ impl Making {
             Ending::Failed(_) => format!("No worktree of {}{at} was made", self.of),
         };
         let mut lines = vec![Line::from(Span::styled(title, bold)), Line::default()];
+        let going = self.failed().is_none();
         for step in &self.steps {
-            let (glyph, style) = match step.now {
-                Now::Doing => (frame.glyph(), Style::new().fg(ACCENT)),
-                Now::Done => (DONE, Style::new().fg(moonlight::GREEN)),
-                Now::Stopped => (STOPPED, dim),
-            };
-            let said = match step.now {
-                Now::Doing => Style::new().fg(moonlight::TEXT),
-                Now::Done | Now::Stopped => dim,
+            let (glyph, style, said) = match (step.now, going) {
+                (Now::Doing, true) => (
+                    frame.glyph(),
+                    Style::new().fg(ACCENT),
+                    Style::new().fg(moonlight::TEXT),
+                ),
+                (Now::Doing, false) => (STOPPED, dim, dim),
+                (Now::Done, _) => (DONE, Style::new().fg(moonlight::GREEN), dim),
             };
             lines.push(Line::from(vec![
                 Span::styled(glyph, style),
@@ -178,17 +182,6 @@ impl Making {
             ]));
         }
         lines
-    }
-}
-
-trait RenderIn {
-    fn render_in(self, buffer: &mut Buffer, area: Rect);
-}
-
-impl RenderIn for Paragraph<'_> {
-    fn render_in(self, buffer: &mut Buffer, area: Rect) {
-        use ratatui::widgets::Widget as _;
-        self.render(area, buffer);
     }
 }
 

@@ -1956,7 +1956,7 @@ where
     let (answer, answered) = tokio::sync::mpsc::channel(held);
     let telling = answer.clone();
     let tell = Box::new(move |told: T| {
-        let _gone = telling.blocking_send(Ok(told));
+        let _full_or_gone = telling.try_send(Ok(told));
     });
     task::spawn(async move {
         let done = match task::spawn_blocking(move || job(tell)).await {

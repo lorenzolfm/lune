@@ -235,7 +235,7 @@ pub enum Event {
     },
     Doing {
         menu: MenuId,
-        now: Vec<String>,
+        doing: Vec<String>,
     },
     IssueResolved {
         menu: MenuId,
@@ -1972,7 +1972,7 @@ impl App {
                 self.follow(asked, now);
                 true
             }
-            Event::Doing { menu, now: doing } => {
+            Event::Doing { menu, doing } => {
                 let told = self.sidebar.told_doing(menu, doing);
                 told && self.pane.right().and_then(Right::making) == Some(menu)
             }
@@ -3001,18 +3001,37 @@ impl App {
     }
 
     fn show_making(&mut self, menu: MenuId, wall: SystemTime) {
-        let Some(making) = self.sidebar.making(menu) else {
-            return;
-        };
-        let on = making.on().clone();
+        let making = self.sidebar.making(menu);
+        let on = making.expect("lune shows a making there is").on().clone();
         if self.pane.right().and_then(Right::making) != Some(menu) {
             self.unshow_right();
             self.replace_right(Right::Making(MakingShown { menu, on }));
         }
+        assert_eq!(
+            self.pane.right().and_then(Right::making),
+            Some(menu),
+            "the making is shown"
+        );
+        assert_eq!(
+            self.sidebar.making_here(),
+            Some(menu),
+            "the sidebar marks the making lune shows"
+        );
         self.seat(wall);
+        self.let_new_view_hold(wall);
+    }
+
+    fn let_new_view_hold(&mut self, now: SystemTime) {
         match self.holder() {
-            Holder::Terminal | Holder::Sidebar(Holding::Nothing) | Holder::Log(_) => {
-                self.give(self.pane.side().session(), None, wall);
+            Holder::Terminal | Holder::Sidebar(Holding::Nothing) => {
+                self.give(self.pane.side().session(), None, now);
+                let on_terminal = matches!(self.holder(), Holder::Terminal);
+                assert!(on_terminal, "the new view takes the keys");
+            }
+            Holder::Log(_) => {
+                self.give(self.pane.side().session(), None, now);
+                let beneath = matches!(self.holder(), Holder::Log(Beneath::Terminal));
+                assert!(beneath, "the new view takes the keys once the log closes");
             }
             Holder::Sidebar(
                 Holding::Chord
@@ -3038,6 +3057,11 @@ impl App {
     fn finish_dropped(&mut self, old: Pane) {
         let shown = self.pane.right().and_then(Right::making);
         let _ = self.sidebar.shown_making(shown);
+        assert_eq!(
+            self.sidebar.making_here(),
+            shown,
+            "the sidebar marks the making lune shows"
+        );
         if let Pane::Split {
             right: Right::Worktree(mut right),
             ..
@@ -3615,6 +3639,21 @@ impl App {
     }
 
     fn follow(&mut self, asked: Asked, now: Moment) {
+        let asked = match asked {
+            Asked::Making { menu, then } => {
+                assert!(
+                    !matches!(*then, Asked::Making { .. }),
+                    "what a making asks next makes nothing more"
+                );
+                self.show_making(menu, now.system);
+                *then
+            }
+            asked => asked,
+        };
+        self.follow_one(asked, now);
+    }
+
+    fn follow_one(&mut self, asked: Asked, now: Moment) {
         let wall = now.system;
         match asked {
             Asked::Nothing => {}
@@ -3858,9 +3897,8 @@ impl App {
                 printed::read(menu, on, terminal, ended, &self.events);
             }
             Asked::Checks { menu, on, page } => checks::fetch(menu, &on, page, &self.events),
-            Asked::Making { menu, then } => {
-                self.show_making(menu, wall);
-                self.follow(*then, now);
+            Asked::Making { .. } => {
+                unreachable!("follow shows a making before what it asks next")
             }
             Asked::ShowMaking(menu) => self.show_making(menu, wall),
             Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
@@ -5156,8 +5194,8 @@ impl App {
 
     fn give_opened(&mut self, opener: Opener, now: SystemTime) {
         assert!(self.pane.right().is_some(), "lune shows the view it opened");
-        match (opener, self.holder()) {
-            (Opener::Holds, _) => {
+        match opener {
+            Opener::Holds => {
                 self.leave(now);
                 let afloat = matches!(self.holder(), Holder::Sidebar(Holding::Afloat));
                 assert!(
@@ -5165,31 +5203,7 @@ impl App {
                     "the menu that opened the view holds the keys no longer"
                 );
             }
-            (Opener::LetGo, Holder::Terminal | Holder::Sidebar(Holding::Nothing)) => {
-                self.give(self.pane.side().session(), None, now);
-                let on_terminal = matches!(self.holder(), Holder::Terminal);
-                assert!(on_terminal, "the opened view takes the keys");
-            }
-            (Opener::LetGo, Holder::Log(_)) => {
-                self.give(self.pane.side().session(), None, now);
-                let beneath = matches!(self.holder(), Holder::Log(Beneath::Terminal));
-                assert!(
-                    beneath,
-                    "the opened view takes the keys once the log closes"
-                );
-            }
-            (
-                Opener::LetGo,
-                Holder::Sidebar(
-                    Holding::Chord
-                    | Holding::Search
-                    | Holding::Reorder
-                    | Holding::Menu
-                    | Holding::Afloat
-                    | Holding::Press,
-                )
-                | Holder::Box(_),
-            ) => {}
+            Opener::LetGo => self.let_new_view_hold(now),
         }
     }
 
@@ -6885,7 +6899,7 @@ mod tests {
         app.handle_at(
             Event::Doing {
                 menu,
-                now: fetching,
+                doing: fetching,
             },
             &mut terminal,
             now,

@@ -32,7 +32,7 @@ use crate::{Destination, Directory, github, log, remote, zoxide};
 mod doing;
 pub(crate) mod sync;
 
-pub use doing::{Doing, Doings};
+pub use doing::{DOINGS_MAX, Doing, Doings};
 
 const GITHUB: &str = "github.com";
 
@@ -915,10 +915,16 @@ impl Pasted {
         let until = tokio::time::Instant::now() + PATIENCE + patience.waits();
         loop {
             match timeout_at(until, answer.message()).await {
-                Ok(Ok(Some(PasteResponse {
-                    doing: Some(doing), ..
-                }))) => told(doing.now),
-                Ok(Ok(Some(ready))) => return self.answered(ready).or_else(in_doubt),
+                Ok(Ok(Some(mut response))) => match response.doing.take() {
+                    None => return self.answered(response).or_else(in_doubt),
+                    Some(doing) if response == PasteResponse::default() => {
+                        told(doing.now.into_iter().take(DOINGS_MAX).collect());
+                    }
+                    Some(_) => {
+                        let why = "luned told what it does and answered in one message";
+                        return in_doubt(why.to_owned());
+                    }
+                },
                 Ok(Ok(None)) => {
                     return in_doubt("luned's answer ended with nothing in it".to_owned());
                 }
@@ -1733,7 +1739,7 @@ fn branched(asked: Asked<'_>) -> Result<(), String> {
     if branch_made(dir, &head) {
         return Ok(());
     }
-    let default = match base {
+    let (default, at) = match base {
         Base::Pushed { untracked: None } => return Ok(()),
         Base::Pushed {
             untracked: Some(default),
@@ -1742,20 +1748,17 @@ fn branched(asked: Asked<'_>) -> Result<(), String> {
             let tracked = tracking(remote, &default);
             return fetch_all_or_none(dir, &[remote, tracked.as_str()], basing_left(until)?);
         }
-        Base::Tracked { default, at } => {
-            let _making = doings.doing(format!(
-                "making the branch {branch} from {remote}/{default}"
-            ));
-            if made_at(dir, remote, &default, &head, &at).is_ok() || branch_made(dir, &head) {
-                return Ok(());
-            }
-            default
-        }
-        Base::Untracked { default } => default,
+        Base::Tracked { default, at } => (default, Some(at)),
+        Base::Untracked { default } => (default, None),
     };
     let _making = doings.doing(format!(
         "making the branch {branch} from {remote}/{default}"
     ));
+    if let Some(at) = at
+        && (made_at(dir, remote, &default, &head, &at).is_ok() || branch_made(dir, &head))
+    {
+        return Ok(());
+    }
     let tracked = tracking(remote, &default);
     let made = format!("refs/heads/{default}:{head}");
     let fetched = [remote, tracked.as_str(), made.as_str()];

@@ -44,8 +44,8 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
     let telling = events.clone();
     let asked = move |on: &Machine, pasted: &Pasted| {
         let told = |now: Vec<String>| {
-            let now = now.into_iter().map(|doing| said_on(on, doing)).collect();
-            let _app_gone = telling.send(Event::Doing { menu, now });
+            let doing = now.into_iter().map(|doing| said_on(on, doing)).collect();
+            let _app_gone = telling.send(Event::Doing { menu, doing });
         };
         asked(on, pasted, told)
     };

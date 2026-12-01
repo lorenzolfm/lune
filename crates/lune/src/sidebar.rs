@@ -3469,8 +3469,13 @@ impl Sidebar {
     }
 
     #[must_use]
-    pub fn told_doing(&mut self, menu: MenuId, now: Vec<String>) -> bool {
-        self.edit_without_layout(|state| state.told_doing(menu, now))
+    pub fn told_doing(&mut self, menu: MenuId, doing: Vec<String>) -> bool {
+        self.edit_without_layout(|state| state.told_doing(menu, doing))
+    }
+
+    #[must_use]
+    pub fn making_here(&self) -> Option<MenuId> {
+        self.state().making_here
     }
 
     #[must_use]
@@ -6485,7 +6490,6 @@ impl SidebarState {
             replaced.is_none_or(|was| was.failed().is_some()),
             "a menu makes one worktree at a time"
         );
-        self.shown_making(Some(number));
         let unworked = match &wants {
             Wants::Pull(work, _) => self
                 .worked(&on)
@@ -6495,21 +6499,26 @@ impl SidebarState {
         };
         let then = match unworked {
             Some(why) => {
-                self.fail_making(number, why);
+                self.fail_in_view(number, why);
                 Asked::Nothing
             }
             None => self.menu_did_after(Taken::Kept, Did::Stays(Menu::Waiting(waiting), wants)),
         };
+        assert!(
+            !matches!(then, Asked::Making { .. }),
+            "what a making asks next makes nothing more"
+        );
         Asked::Making {
             menu: number,
             then: Box::new(then),
         }
     }
 
-    fn made(&mut self, menu: MenuId, taken: Taken, did: Did) -> Asked {
+    fn making_did(&mut self, menu: MenuId, taken: Taken, did: Did) -> Asked {
         if !self.making.contains_key(&menu) {
             return self.menu_did_after(taken, did);
         }
+        let shown = self.making_here == Some(menu);
         match did {
             Did::Closed(Done::Wrong(why)) => {
                 self.fail_making(menu, why);
@@ -6517,20 +6526,22 @@ impl SidebarState {
             }
             Did::Stays(Menu::Interactive(asks), wants) => {
                 let free = matches!(self.mode, Mode::Idle);
-                let wrong = asks.wrong().map(str::to_owned);
-                match (wrong, self.making.get_mut(&menu)) {
-                    (Some(wrong), Some(making)) if free && self.making_here == Some(menu) => {
-                        making.fail(wrong);
-                        let on = asks.context().machine().clone();
-                        self.put(Menu::Interactive(asks), Placed::Afloat);
-                        self.menu_wants(menu, on, wants)
-                    }
-                    _ => {
-                        let why = asks.left().unwrap_or_else(|| MAKING_ASKS.to_owned());
-                        self.fail_making(menu, why);
-                        Asked::Nothing
-                    }
+                if let Some(wrong) = asks.wrong().map(str::to_owned)
+                    && shown
+                    && free
+                {
+                    let making = self
+                        .making
+                        .get_mut(&menu)
+                        .expect("the making was looked up");
+                    making.fail(wrong);
+                    let on = asks.context().machine().clone();
+                    self.put(Menu::Interactive(asks), Placed::Afloat);
+                    return self.menu_wants(menu, on, wants);
                 }
+                let why = asks.left().unwrap_or_else(|| MAKING_ASKS.to_owned());
+                self.fail_making(menu, why);
+                Asked::Nothing
             }
             Did::Stays(Menu::Waiting(waiting), wants) => {
                 let opening = match &wants {
@@ -6539,12 +6550,16 @@ impl SidebarState {
                     Wants::MakeAndShip { .. } => Some(OPENING_FLOW),
                     _ => None,
                 };
-                if let (Some(opening), Some(making)) = (opening, self.making.get_mut(&menu)) {
+                if let Some(opening) = opening {
+                    let making = self
+                        .making
+                        .get_mut(&menu)
+                        .expect("the making was looked up");
                     making.doing(opening);
                 }
                 self.menu_did_after(taken, Did::Stays(Menu::Waiting(waiting), wants))
             }
-            Did::Closed(Done::Go(on, place)) if self.making_here == Some(menu) => {
+            Did::Closed(Done::Go(on, place)) if shown => {
                 self.forget_making(menu);
                 Asked::Go { on, place }
             }
@@ -6556,20 +6571,29 @@ impl SidebarState {
     }
 
     fn fail_making(&mut self, menu: MenuId, why: String) {
-        let here = self.making_here == Some(menu);
-        match self.making.get_mut(&menu) {
-            Some(making) if here => {
-                log::say(&why);
-                let why = why
-                    .strip_prefix(SAID_BY_MENU)
-                    .map_or(why.clone(), str::to_owned);
-                making.fail(why);
-            }
-            Some(_) | None => {
-                self.forget_making(menu);
-                self.notify(Level::Error, why);
-            }
+        assert!(
+            self.making.contains_key(&menu),
+            "only a making there is fails"
+        );
+        if self.making_here == Some(menu) {
+            self.fail_in_view(menu, why);
+        } else {
+            self.forget_making(menu);
+            self.notify(Level::Error, why);
         }
+    }
+
+    fn fail_in_view(&mut self, menu: MenuId, why: String) {
+        log::say(&why);
+        let why = match why.strip_prefix(SAID_BY_MENU) {
+            Some(said) => said.to_owned(),
+            None => why,
+        };
+        let making = self
+            .making
+            .get_mut(&menu)
+            .expect("a making fails in its view");
+        making.fail(why);
     }
 
     fn forget_making(&mut self, menu: MenuId) {
@@ -6577,6 +6601,10 @@ impl SidebarState {
         if self.making_here == Some(menu) {
             self.making_here = None;
         }
+        assert!(
+            !self.making.contains_key(&menu),
+            "a forgotten making is gone"
+        );
     }
 
     fn unmade(&mut self, menu: MenuId, why: String) {
@@ -6589,6 +6617,10 @@ impl SidebarState {
     }
 
     fn shown_making(&mut self, shown: Option<MenuId>) -> bool {
+        assert!(
+            shown.is_none_or(|menu| self.making.contains_key(&menu)),
+            "lune shows only a making there is"
+        );
         let was = std::mem::replace(&mut self.making_here, shown);
         if was == shown {
             return false;
@@ -6601,13 +6633,17 @@ impl SidebarState {
         {
             let _ = self.making.remove(&was);
         }
+        assert_eq!(
+            self.making_here, shown,
+            "the making shown is the one lune shows"
+        );
         true
     }
 
-    fn told_doing(&mut self, menu: MenuId, now: Vec<String>) -> bool {
+    fn told_doing(&mut self, menu: MenuId, doing: Vec<String>) -> bool {
         self.making
             .get_mut(&menu)
-            .is_some_and(|making| making.told(now))
+            .is_some_and(|making| making.told(doing))
     }
 
     fn place_making(&mut self) {
@@ -7092,7 +7128,7 @@ impl SidebarState {
             self.notify(Level::Warn, off_branch);
         }
         let did = waiting.pulled(found);
-        self.made(menu, taken, did)
+        self.making_did(menu, taken, did)
     }
 
     fn issue_resolved(&mut self, menu: MenuId, resolved: Result<Link, String>) -> Asked {
@@ -7105,7 +7141,7 @@ impl SidebarState {
         let link = match resolved {
             Ok(link) => link,
             Err(why) => {
-                return self.made(
+                return self.making_did(
                     number,
                     taken,
                     Did::Closed(Done::Wrong(format!("menu: #{issue}: {why}"))),
@@ -7123,14 +7159,14 @@ impl SidebarState {
             };
         }
         if let Err(why) = self.worked(context.machine()) {
-            return self.made(
+            return self.making_did(
                 number,
                 taken,
                 Did::Closed(Done::Wrong(format!("menu: {work}: {why}"))),
             );
         }
         let (waiting, wants) = WaitingMenu::start_pull(number, context, work, pulls);
-        self.made(number, taken, Did::Stays(Menu::Waiting(waiting), wants))
+        self.making_did(number, taken, Did::Stays(Menu::Waiting(waiting), wants))
     }
 
     fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
@@ -16437,6 +16473,7 @@ mod tests {
             let Asked::Pull { .. } = making_then(sidebar.key(&char(key), moment(160_000))) else {
                 panic!("no job for the key");
             };
+            assert!(sidebar.shown_making(Some(number)), "lune shows the making");
             assert!(sidebar.open().is_none(), "no menu waits open");
             assert!(sidebar.working.contains_key(&number));
             sidebar
@@ -16604,6 +16641,7 @@ mod tests {
             panic!("expected Making, got {second:?}");
         };
         assert!(matches!(*then, Asked::ResolveIssue { .. }), "{then:?}");
+        assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
         assert_eq!(
             sidebar.issue_resolved(menu, Ok(link)),
             Asked::ShowMaking(first),
@@ -16639,7 +16677,7 @@ mod tests {
             sidebar.working_on(),
             "the issue is resolved behind its view"
         );
-        assert!(sidebar.shown_making(None), "lune shows another view");
+        assert_eq!(sidebar.making_here(), None, "lune shows another view");
 
         assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
         assert!(
@@ -16818,7 +16856,7 @@ mod tests {
         let Asked::Pull { .. } = making_then(sidebar.key(&char('w'), moment(160_000))) else {
             panic!("no job for the key");
         };
-        assert!(sidebar.shown_making(None), "lune shows another view");
+        assert_eq!(sidebar.making_here(), None, "lune shows another view");
         let page = "https://github.com/lorenzolfm/lune/issues/6";
         assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
         assert_eq!(sidebar.open().map(Menu::number), Some(MenuId::of(2)));
@@ -16900,6 +16938,7 @@ mod tests {
             else {
                 panic!("no job for the key");
             };
+            assert!(sidebar.shown_making(Some(number)), "lune shows the making");
             assert_eq!(wanted, Wanted::AsItIs);
             let at = At::Unopened;
             let (folder, work) = ("/w/lune/issue-5", Readied::Link(Link::parse(page).unwrap()));
@@ -16953,6 +16992,7 @@ mod tests {
             let Asked::Pull { .. } = making_then(sidebar.key(&char('t'), moment(160_000))) else {
                 panic!("no job for the key");
             };
+            assert!(sidebar.shown_making(Some(number)), "lune shows the making");
             let at = At::Unopened;
             let branch = Said::new("dev-docs".to_owned());
             let (folder, work) = ("/w/lune/issue-5", Readied::Link(Link::parse(page).unwrap()));
@@ -17186,7 +17226,7 @@ mod tests {
             panic!("no job for the key");
         };
         sidebar.focus(Keys::Terminal, test_wall());
-        assert!(sidebar.shown_making(None), "lune shows another view");
+        assert_eq!(sidebar.making_here(), None, "lune shows another view");
         let at = At::Unopened;
         let branch = Said::new("dev-docs".to_owned());
         let (folder, work) = ("/w/lune/issue-5", Readied::Link(Link::parse(page).unwrap()));
@@ -21446,6 +21486,7 @@ mod tests {
         else {
             panic!("the tackle did not start");
         };
+        assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
         assert!(sidebar.floating().is_none());
         assert!(sidebar.working.contains_key(&menu));
         let row = |sidebar: &Sidebar| {
