@@ -1823,13 +1823,13 @@ mod tests {
 
         fn serve(&self, folder: &Folder) -> Served {
             let tasks = tasks::shared();
-            let held = std::fs::OpenOptions::new()
+            let lock = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true)
                 .open(folder.path().join(folder::LOCK))
                 .unwrap();
-            held.lock_shared().unwrap();
+            lock.lock_shared().unwrap();
             let socket = folder.socket();
             let _ = std::fs::remove_file(&socket);
             let std_listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -1857,7 +1857,7 @@ mod tests {
             });
             Served {
                 accepted,
-                held: Some(held),
+                lock: Some(lock),
                 stop: Some(stop),
                 handle,
             }
@@ -1866,7 +1866,7 @@ mod tests {
 
     struct Served {
         accepted: Arc<AtomicUsize>,
-        held: Option<std::fs::File>,
+        lock: Option<std::fs::File>,
         stop: Option<oneshot::Sender<()>>,
         handle: tokio::task::JoinHandle<()>,
     }
@@ -1877,9 +1877,9 @@ mod tests {
         }
 
         fn lets_go_of_its_folder(&mut self) {
-            let held = self.held.take();
+            let lock = self.lock.take();
             assert!(
-                held.is_some(),
+                lock.is_some(),
                 "a served stub holds its folder until it lets go"
             );
         }

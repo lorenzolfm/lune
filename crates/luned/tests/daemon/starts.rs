@@ -1,9 +1,9 @@
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -14,7 +14,7 @@ use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use base64::Engine as _;
-use lune_waits::{Began, eventually, eventually_or_stalled};
+use lune_waits::{Began, QUIET, Span, eventually, eventually_or_stalled, seen_within};
 use luned::api;
 use luned::api::projects::Held;
 use luned::api::terminal::Found;
@@ -795,7 +795,9 @@ fn a_luned_that_does_not_start_is_started_once_a_second_at_the_most() {
     lasted.at_most_once_a_second(starts, "lune starts luned");
 }
 
-const SAID_LINES_MAX: usize = 200;
+const LAST_LINES_MAX: usize = 200;
+
+const SAID_WITHIN: Span = Span::of(QUIET.saturating_mul(10));
 
 fn stalled(host: &Host, elsewhere: &Path, starts: usize) -> String {
     let lune = host.home.path().join(".local/state/lune/lune.log");
@@ -890,7 +892,7 @@ fn last_lines(file: &Path) -> String {
     match fs::read_to_string(file) {
         Ok(read) => {
             let lines: Vec<&str> = read.lines().collect();
-            lines[lines.len().saturating_sub(SAID_LINES_MAX)..].join("\n")
+            lines[lines.len().saturating_sub(LAST_LINES_MAX)..].join("\n")
         }
         Err(error) => format!("{}: {error}", file.display()),
     }
@@ -899,16 +901,43 @@ fn last_lines(file: &Path) -> String {
 fn said(programs: &[&str], args: &[&str]) -> String {
     let mut failed = Vec::new();
     for program in programs {
-        match Command::new(program).args(args).output() {
-            Ok(output) => {
-                let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
-                said.push_str(&String::from_utf8_lossy(&output.stderr));
+        let mut out = tempfile::tempfile().unwrap();
+        let spawned = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out.try_clone().unwrap())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let ended = ended_within(program, &mut child);
+                out.seek(SeekFrom::Start(0)).unwrap();
+                let mut read = Vec::new();
+                out.read_to_end(&mut read).unwrap();
+                let mut said = String::from_utf8_lossy(&read).into_owned();
+                if let Some(ended) = ended {
+                    said.push_str(&ended);
+                }
                 return said;
             }
             Err(error) => failed.push(format!("{program}: {error}")),
         }
     }
     failed.join("\n")
+}
+
+fn ended_within(program: &str, child: &mut Child) -> Option<String> {
+    match seen_within(SAID_WITHIN, || child.try_wait().transpose()) {
+        Some(Ok(status)) if status.success() => None,
+        Some(Ok(status)) => Some(format!("{program} {status}")),
+        Some(Err(error)) => Some(format!("{program}: {error}")),
+        None => {
+            let killed = child.kill().and_then(|()| child.wait());
+            Some(format!(
+                "{program} did not end in {SAID_WITHIN:?}, so it was killed: {killed:?}"
+            ))
+        }
+    }
 }
 
 const REVIVE: &str = "\x1b[116;10u";
