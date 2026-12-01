@@ -488,6 +488,7 @@
                     ;;
                 esac
                 export PATH="${localToolchain}/bin:${pkgs.lib.makeBinPath testTools}:$PATH"
+                echo "diag: fs.inotify.max_user_instances $(cat /proc/sys/fs/inotify/max_user_instances 2>/dev/null)"
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
                   --test-threads "$test_threads"
                 cargoWithProfile test --doc --locked ${devPackages}
