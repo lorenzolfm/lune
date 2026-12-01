@@ -1759,9 +1759,7 @@ fn default_branch(said: &str) -> Option<&str> {
 }
 
 fn fetch_all_or_none(dir: &str, args: &[&str], limit: Duration) -> Result<(), String> {
-    let until = Instant::now() + limit;
-    sync::raced(until, || {
-        let left = until.saturating_duration_since(Instant::now());
+    sync::raced(limit, |left| {
         let mut git = Git::at(dir, "fetch");
         git.saying_in_english()
             .args(["--atomic", "--quiet", "--refmap="]);

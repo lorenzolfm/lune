@@ -14,12 +14,17 @@ const NOTHING_OF_THE_TREE: [(&str, &str); 2] =
 
 const FETCH_RACES_MAX: u32 = 4;
 
-const FETCH_RACE_PAUSE: Duration = Duration::from_millis(250);
+const FETCH_RACE_PAUSE_STEP: Duration = Duration::from_millis(250);
 
 const REF_RACE_LOST: &str = "cannot lock ref";
 
 const _: () = assert!(FETCH_RACES_MAX > 1);
-const _: () = assert!(FETCH_RACE_PAUSE.as_millis() * (FETCH_RACES_MAX as u128) < 5_000);
+const _: () = assert!(MAKING.as_millis().is_multiple_of(60));
+const _: () = assert!(
+    FETCH_RACE_PAUSE_STEP.as_millis()
+        * ((FETCH_RACES_MAX as u128 - 1) * (FETCH_RACES_MAX as u128) / 2)
+        < MAKING.as_millis() / 60
+);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,48 +86,59 @@ fn viewed(link: &Link) -> Result<Viewed, String> {
 }
 
 pub(crate) fn fetch(dir: &str, remote: &str, base: &str, limit: Duration) -> Result<(), String> {
-    let until = Instant::now() + limit;
     let refspec = format!("+refs/heads/{base}:refs/remotes/{remote}/{base}");
-    raced(until, || fetch_once(dir, remote, &refspec, until))
+    raced(limit, |left| fetch_once(dir, remote, &refspec, left))
 }
 
-fn fetch_once(dir: &str, remote: &str, refspec: &str, until: Instant) -> Result<Ran, String> {
-    let left = until.saturating_duration_since(Instant::now());
+fn fetch_once(dir: &str, remote: &str, refspec: &str, limit: Duration) -> Result<Ran, String> {
     let mut git = Git::at(dir, "fetch");
     git.configured(&NOTHING_OF_THE_TREE)
         .saying_in_english()
         .arg("--no-tags");
     git.named([remote, refspec])
-        .run_alone(left)
+        .run_alone(limit)
         .map_err(|error| format!("git fetch could not be run: {error}"))
 }
 
 pub(super) fn raced(
-    until: Instant,
-    mut fetch: impl FnMut() -> Result<Ran, String>,
+    limit: Duration,
+    mut fetch: impl FnMut(Duration) -> Result<Ran, String>,
 ) -> Result<(), String> {
-    for race in 1..=FETCH_RACES_MAX {
-        let ran = fetch()?;
-        let pause = FETCH_RACE_PAUSE * race;
-        let again = lost_ref_race(&ran) && race < FETCH_RACES_MAX && Instant::now() + pause < until;
-        if again {
-            thread::sleep(pause);
-            continue;
+    assert!(!limit.is_zero(), "a fetch is given time to run");
+    let until = Instant::now() + limit;
+    for fetches in 1..=FETCH_RACES_MAX {
+        let ran = fetch(until.saturating_duration_since(Instant::now()))?;
+        if lost_ref_race(&ran) {
+            if fetches == FETCH_RACES_MAX {
+                return Err(raced_out(ran, &format!("{fetches} times")));
+            }
+            let pause = FETCH_RACE_PAUSE_STEP * fetches;
+            if Instant::now() + pause < until {
+                thread::sleep(pause);
+            } else {
+                return Err(raced_out(ran, "with no time left to fetch again"));
+            }
+        } else {
+            return ran
+                .answer()
+                .map(drop)
+                .map_err(|why| format!("git fetch: {why}"));
         }
-        return ran
-            .answer()
-            .map(drop)
-            .map_err(|why| format!("git fetch: {why}"));
     }
-    unreachable!("the last race returns what git said");
+    unreachable!("the last fetch returns what git said");
+}
+
+fn raced_out(ran: Ran, lost: &str) -> String {
+    assert!(lost_ref_race(&ran));
+    let why = ran.answer().expect_err("a lost race is a failed fetch");
+    format!("git fetch: lost the ref to another fetch {lost}: {why}")
 }
 
 fn lost_ref_race(ran: &Ran) -> bool {
     match ran {
-        Ran::Ended { status, stderr, .. } if !status.success() => {
-            String::from_utf8_lossy(stderr).contains(REF_RACE_LOST)
-        }
-        Ran::Ended { .. } | Ran::Stuck => false,
+        Ran::Ended { status, .. } if status.success() => false,
+        Ran::Ended { stderr, .. } => String::from_utf8_lossy(stderr).contains(REF_RACE_LOST),
+        Ran::Stuck => false,
     }
 }
 
@@ -205,12 +221,11 @@ mod tests {
         let work = raced_in.work.to_str().unwrap();
         let lock = raced_in.work.join(".git/refs/remotes/origin/main.lock");
         fs::write(&lock, "").unwrap();
-        let until = Instant::now() + MAKING;
         let refspec = "+refs/heads/main:refs/remotes/origin/main";
         let mut fetches = 0;
-        raced(until, || {
+        raced(MAKING, |left| {
             fetches += 1;
-            let ran = fetch_once(work, "origin", refspec, until);
+            let ran = fetch_once(work, "origin", refspec, left);
             if fetches == 1 {
                 assert!(
                     lost_ref_race(ran.as_ref().unwrap()),
@@ -232,15 +247,33 @@ mod tests {
     fn a_fetch_that_fails_for_another_reason_is_not_fetched_again() {
         let raced_in = raced_repositories();
         let work = raced_in.work.to_str().unwrap();
-        let until = Instant::now() + MAKING;
         let refspec = "+refs/heads/gone:refs/remotes/origin/gone";
         let mut fetches = 0;
-        let failed = raced(until, || {
+        let failed = raced(MAKING, |left| {
             fetches += 1;
-            fetch_once(work, "origin", refspec, until)
+            fetch_once(work, "origin", refspec, left)
         })
         .unwrap_err();
         assert_eq!(fetches, 1, "{failed}");
         assert!(failed.starts_with("git fetch: "), "{failed}");
+    }
+
+    #[test]
+    fn a_fetch_that_keeps_losing_its_ref_stops_after_the_last_race() {
+        let raced_in = raced_repositories();
+        let work = raced_in.work.to_str().unwrap();
+        let lock = raced_in.work.join(".git/refs/remotes/origin/main.lock");
+        fs::write(&lock, "").unwrap();
+        let refspec = "+refs/heads/main:refs/remotes/origin/main";
+        let mut fetches = 0;
+        let failed = raced(MAKING, |left| {
+            fetches += 1;
+            fetch_once(work, "origin", refspec, left)
+        })
+        .unwrap_err();
+        assert_eq!(fetches, FETCH_RACES_MAX, "{failed}");
+        let lost = format!("git fetch: lost the ref to another fetch {FETCH_RACES_MAX} times: ");
+        assert!(failed.starts_with(&lost), "{failed}");
+        assert!(failed.contains(REF_RACE_LOST), "{failed}");
     }
 }
