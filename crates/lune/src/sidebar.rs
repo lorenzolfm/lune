@@ -3249,6 +3249,15 @@ impl Sidebar {
         self.state().turning()
     }
 
+    #[cfg(test)]
+    pub fn dismiss_every_notice(&mut self) {
+        self.edit(|state| {
+            while state.notices.newest().is_some() {
+                state.notices.dismiss();
+            }
+        });
+    }
+
     #[must_use]
     pub fn view(&self) -> SidebarView {
         self.state().view()
