@@ -11,7 +11,7 @@ use lune_domain::projects::{Opens, Size, ViewId, WorktreeId};
 use lune_waits::{Patience, QUIET, Span, eventually, eventually_showing, shell};
 use luned::Daemon;
 use luned::api::change_projects_request::{
-    Bring, Change, CloseBrowser, CloseProject, CloseView, CloseWorktree, OpenBrowser,
+    AddWorktree, Bring, Change, CloseBrowser, CloseProject, CloseView, CloseWorktree, OpenBrowser,
     RenameTerminal, RenameWorktree, ReviveView, open_browser,
 };
 use luned::api::change_projects_response::{Made, Opened};
@@ -820,6 +820,66 @@ fn a_client_is_answered_while_lune_mux_has_yet_to_size_another_client_s_terminal
         "the terminal fits the smaller client once lune-mux answers",
         || (sized(&owned, terminal) == Some((58, 18))).then_some(()),
     );
+}
+
+#[test]
+fn a_client_is_answered_while_lune_mux_has_yet_to_make_a_worktree_s_first_terminal() {
+    let mut owned = Owned::new();
+    let (project, _, other) = two_in_a_clone(&owned, "clone");
+    let clone = fs::canonicalize(owned.host.home.path())
+        .unwrap()
+        .join("clone");
+    worktree_added(&clone, "three");
+    let three = clone.join("three");
+    let mut beside = Shown::on(&owned.host, &owned.runtime, other, 80, 24);
+    let file = kept(&owned.host);
+    let kept_three = || fs::read_to_string(&file).unwrap().contains(r#""three""#);
+    assert!(!kept_three(), "no worktree three is kept yet");
+    let held = owned.listing().terminals.len();
+    let stalled = owned.mux.stall();
+    let added = std::thread::scope(|scope| {
+        let adding = scope.spawn(|| {
+            let add = AddWorktree {
+                project,
+                folder: three.to_str().unwrap().to_owned(),
+                name: None,
+                opens: Some(running(&WAITS)),
+            };
+            asked(&owned.host, Change::AddWorktree(add))
+        });
+        eventually("luned keeps the worktree before its terminal opens", || {
+            kept_three().then_some(())
+        });
+        let left = Some(focus::To::Direction(show_request::Direction::Left.into()));
+        beside.ask(Event::Focus(show_request::Focus { to: left, step: 1 }));
+        assert_eq!(
+            beside.until_edged().worktree,
+            other,
+            "the other client is answered"
+        );
+        assert!(
+            kept_three(),
+            "luned answered while lune-mux had yet to make the terminal"
+        );
+        adding.join().unwrap()
+    });
+    drop(stalled);
+    let made = match added {
+        Ok(made) => {
+            assert!(made.is_some(), "an added worktree says its id");
+            true
+        }
+        Err(unopened) => {
+            assert_eq!(unopened.code(), Code::Unavailable, "{unopened:?}");
+            let said = unopened.message();
+            assert!(said.contains("no terminal opens in worktree"), "{said}");
+            false
+        }
+    };
+    let terminals = held + usize::from(made);
+    eventually("lune-mux holds the layouts' terminals and no other", || {
+        (owned.listing().terminals.len() == terminals).then_some(())
+    });
 }
 
 #[test]

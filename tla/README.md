@@ -131,6 +131,7 @@ Two `lune-mux` instances, M1 (generation 1) and M2 (generation 2), and two views
 | `KeepMadeOnEnd` | #931: `Command::Emptied` and `Command::Crashed` keep `Heard::Made(made)` entries with `made >= since` (as `Command::Unreached` does) instead of `known.clear()` | `LiveMadeNotWiped` |
 | `AlwaysWakeOwns` | #931: `layouts::made` always sends on the `follower` channel, not only when no entry is `Heard::Seen` | `NoMissedOwnsWake` |
 | `ReapTimedOutSpawn` | #932: `lune-mux` closes a terminal whose `NewTerminal` caller gave up, instead of placing it | `NoOrphanedMuxTerminal` |
+| `CloseUnheldMade` | #958: when `layouts` hears a terminal made for a view that left the store while it waited, it closes that terminal in `lune-mux` | `NoOrphanedMuxTerminal` |
 
 | Action | Rust |
 |---|---|
@@ -138,19 +139,30 @@ Two `lune-mux` instances, M1 (generation 1) and M2 (generation 2), and two views
 | `Mux1Crashes` | process death, or `mux/src/mux.rs` `Model::end_unreached` |
 | `OwnsHearsEmptied` | `luned/src/owns.rs` `follow` hears `Ending::Emptied`, sends `layouts::Command::Emptied { since }`, sleeps on `woken` |
 | `OwnsHearsCrashed` | `luned/src/owns.rs` `follow` hears Lost/Unmatched/an error, sends `layouts::Command::Crashed`, sleeps |
-| `LayoutsOpenV2Success` | `luned/src/layouts.rs` `Layouts::spawned` → `Layouts::made`; `luned/src/mux/own/server.rs` `Terminals::made`, `on_started` |
-| `LayoutsOpenV2Timeout` | `luned/src/mux/own/server.rs` `matched` wraps the call in `Within(ANSWER)`; `Layouts::spawned` rolls back with `Change::Unopen`; `mux/src/serve.rs` `new_terminal`'s `spawn_blocking` keeps running |
+| `LayoutsAskV2` | `luned/src/layouts.rs` `Change::Open` into the store, then `Layouts::spawned` hands `Call::Make` to the `layouts mux` thread (`luned/src/layouts/calls.rs`) and awaits `Then::Open` |
+| `MuxMakesV2` | the `layouts mux` thread runs `luned/src/mux/own/server.rs` `Terminals::made` (`on_started`) and sends `Answer::Made` with the time it was answered |
+| `MuxTimesOutV2` | `luned/src/mux/own/server.rs` `matched` wraps the call in `Within(ANSWER)`; `mux/src/serve.rs` `new_terminal`'s `spawn_blocking` keeps running |
 | `MuxFinishPendingSpawn(p)` | `mux/src/mux.rs` `Reserved::start` → `Model::place` |
+| `LayoutsHearsMadeV2` | `luned/src/layouts.rs` `Layouts::answered` → `heard_made` → `Layouts::made`, or `reap` when the store holds the view no more |
+| `LayoutsHearsUnmadeV2` | `Layouts::opened` rolls back with `Layouts::unopened` (`Change::Unopen`) |
+| `LayoutsDropsV2` | any change that takes the view out of the store while its make is out, such as the projects file read again; a close asked of `layouts` instead queues `Call::Close` behind the make |
+| `MuxReapsV2` | the `layouts mux` thread runs `Terminals::closed` for `Then::Reap` |
 | `LayoutsHandleOwnsMsg` | `luned/src/layouts.rs` `Command::Emptied` (`heard_listed` with nothing listed) and `Command::Crashed` (`crashed`) |
 
 Invariants:
 
-- `LiveMadeNotWiped`: a view in the store that is live in the current `lune-mux` stays in `layouts.known`.
-- `NoOrphanedMuxTerminal`: every terminal live in the current `lune-mux` belongs to a view in the store.
+- `LiveMadeNotWiped`: a view in the store that is live in the current `lune-mux` stays in `layouts.known`, or its
+  `Answer::Made` has yet to be heard.
+- `NoOrphanedMuxTerminal`: every terminal live in the current `lune-mux` belongs to a view in the store, or its
+  `Answer::Made` has yet to be heard, or its close is out.
 - `NoMissedOwnsWake`: while `owns` sleeps after M1 ended and `v2` is live in M2, a wake is waiting for it.
 
 Bounds: `Views = {"v1", "v2"}`; the clock runs 1..5; at most 2 messages from `owns` to `layouts`; `owns` subscribed at
-`since = 0`; only `v2` is ever opened, once.
+`since = 0`; only `v2` is opened, one make or reap at a time.
+
+Since #958, `layouts` makes a terminal in two steps: it asks the `layouts mux` thread and goes on serving clients, and
+it hears the answer later as a message. `calling`, `madeAnswer` and `reaping` are that call, its answer and the close of
+a terminal no view holds.
 
 Where the model differs from the code at `34e4026`:
 
@@ -165,6 +177,9 @@ Where the model differs from the code at `34e4026`:
   never compares. No invariant asks that a kept entry is still live, so a `v2` made in M1 that died with it stays
   known, and the passing config says nothing about what #931's fix does with such an entry.
 - `Mux1Empties` can fire while `v2` is live in M1, which the code can't reach. It's harmless to the invariants.
+- The `layouts mux` thread runs its calls one at a time, in order. The model has no `Call::Close` of a view being made,
+  so it doesn't show that such a close finds the terminal the make before it left, nor that `heard_listed` leaves alone
+  a terminal whose close is out.
 - `OwnsHearsEmptied` can follow `Mux1Crashes`, as both leave the same state and the model doesn't record how M1 ended.
   `lune-mux` sends `Ending::Emptied` only from `Model::end_if_empty`, so the code can't reach that order. It only adds
   behaviours, so the passing config still proves what it says, and the `KeepMadeOnEnd` trace takes the real order
