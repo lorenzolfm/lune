@@ -16,7 +16,7 @@ const MESSAGE_BYTES_MAX = 1024;
 const MESSAGE_RAW_CODE_UNITS_MAX = MESSAGE_BYTES_MAX * 4;
 const NAME_BYTES_MAX = 1024;
 const NAME_RAW_CODE_UNITS_MAX = NAME_BYTES_MAX * 4;
-const SESSION_FILE_BYTES_MAX = 4096;
+const PATH_BYTES_MAX = 4096;
 const OSC7577_TOKEN_VAR = "OSC7577_TOKEN";
 const OSC7577_PAYLOAD_BYTES_MAX = 2048;
 const OSC7577_TOKEN_LEN_MIN = 22;
@@ -474,7 +474,7 @@ function procStart(): string | undefined {
 
 function parseSessionFile(raw: unknown): string | undefined {
   if (typeof raw !== "string" || !raw.startsWith("/") || raw === "/") return undefined;
-  if (Buffer.byteLength(raw, "utf8") > SESSION_FILE_BYTES_MAX) return undefined;
+  if (Buffer.byteLength(raw, "utf8") > PATH_BYTES_MAX) return undefined;
   if (hasControlChar(raw)) return undefined;
   return raw;
 }
@@ -918,7 +918,7 @@ function snapshotInFile(ctx: Context, started: string | undefined): RestoredSnap
   }
   const savedFile = parsed["sessionFile"];
   if (savedFile !== undefined && savedFile !== identity.sessionFile) return undefined;
-  const fileSaved = savedFile === identity.sessionFile;
+  const savedFileCurrent = savedFile === identity.sessionFile;
   const since = parsed["statusSince"];
   if (typeof since !== "number" || !Number.isSafeInteger(since) || since < 0) return undefined;
   const report = parseReport(parsed["status"], parsed["statusMessage"]);
@@ -942,7 +942,7 @@ function snapshotInFile(ctx: Context, started: string | undefined): RestoredSnap
     };
     const kind =
       persistedTelemetry.valid &&
-      fileSaved &&
+      savedFileCurrent &&
       parsed["name"] === name &&
       isCanonicalReportFields(parsed, projected)
         ? "exact"

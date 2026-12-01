@@ -6,6 +6,7 @@ use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use lune_domain::agent::Harness;
+use lune_domain::projects::PATH_BYTES_MAX;
 use lune_protocol::said::Said;
 use serde_json::Value;
 
@@ -19,8 +20,6 @@ pub const TAILS_BYTES: usize = 512 * 1024;
 pub const IDS_MAX: usize = 32;
 
 pub const SESSION_ID_BYTES_MAX: usize = 128;
-
-pub const TRANSCRIPT_PATH_BYTES_MAX: usize = 4096;
 
 pub const STEPS_MAX: usize = 64;
 
@@ -80,7 +79,7 @@ const _: () = assert!(WINDOW_BYTES < usize::MAX as u64);
 const _: () = assert!(TAILS_BYTES > 0);
 const _: () = assert!(TAILS_BYTES as u64 <= WINDOW_BYTES);
 const _: () = assert!(SESSION_ID_BYTES_MAX >= 36);
-const _: () = assert!(TRANSCRIPT_PATH_BYTES_MAX > 1);
+const _: () = assert!(PATH_BYTES_MAX > 1);
 const _: () = assert!(STEPS_MAX > 0);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -112,7 +111,17 @@ impl Folders {
         Some(path)
     }
 
-    pub fn find(&self, harness: TranscriptHarness, id: &SessionId) -> io::Result<Option<PathBuf>> {
+    pub fn find(
+        &self,
+        harness: TranscriptHarness,
+        id: &SessionId,
+        transcript: Option<&TranscriptFile>,
+    ) -> io::Result<Option<PathBuf>> {
+        if let Some(transcript) = transcript
+            && let Some(path) = transcript.found()?
+        {
+            return Ok(Some(path.to_owned()));
+        }
         let Some(root) = self.folder(harness) else {
             return Ok(None);
         };
@@ -129,18 +138,6 @@ impl Folders {
         }
         Ok(found)
     }
-
-    pub fn find_or_named(
-        &self,
-        harness: TranscriptHarness,
-        id: &SessionId,
-        named: Option<&TranscriptFile>,
-    ) -> io::Result<Option<PathBuf>> {
-        match named.and_then(TranscriptFile::found) {
-            Some(path) => Ok(Some(path.to_owned())),
-            None => self.find(harness, id),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,16 +145,51 @@ pub struct TranscriptFile(PathBuf);
 
 impl TranscriptFile {
     #[must_use]
-    pub fn parse(path: &str) -> Option<Self> {
-        let bounded = path.len() <= TRANSCRIPT_PATH_BYTES_MAX;
-        let plain = !path.chars().any(char::is_control);
-        (bounded && plain && path.starts_with('/') && path != "/")
-            .then(|| TranscriptFile(PathBuf::from(path)))
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() > PATH_BYTES_MAX {
+            return None;
+        }
+        if text.chars().any(char::is_control) {
+            return None;
+        }
+        if text == "/" {
+            return None;
+        }
+        let path = Path::new(text);
+        if !path.is_absolute() {
+            return None;
+        }
+        let transcript = TranscriptFile(path.to_owned());
+        transcript.assert_bounded();
+        Some(transcript)
     }
 
-    fn found(&self) -> Option<&Path> {
+    fn assert_bounded(&self) {
         assert!(self.0.is_absolute(), "a named transcript is absolute");
-        self.0.is_file().then_some(&self.0)
+        assert!(
+            self.0.as_os_str().len() <= PATH_BYTES_MAX,
+            "a named transcript is at most PATH_BYTES_MAX bytes"
+        );
+    }
+
+    fn found(&self) -> io::Result<Option<&Path>> {
+        self.assert_bounded();
+        match fs::metadata(&self.0) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(&self.0)),
+            Ok(_) => Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", self.0.display()),
+            )),
+        }
     }
 }
 
@@ -448,28 +480,35 @@ impl Reading {
         assert!(self.ids.len() <= IDS_MAX, "reading stays within IDS_MAX");
         let mut ends: Ends = HashMap::new();
         for harness in TranscriptHarness::ALL {
-            let mut wanted: Vec<(SessionId, Option<&Path>)> = Vec::new();
+            let mut wanted: Vec<(SessionId, io::Result<Option<&Path>>)> = Vec::new();
             for id in &self.ids {
                 if !matches!(ends.get(id), Some(Ok(_)))
                     && runs_in.may_hold(harness, id)
                     && !wanted.iter().any(|(wanted, _)| wanted == id)
                 {
-                    let named = runs_in.named(harness, id).and_then(TranscriptFile::found);
-                    wanted.push((id.clone(), named));
+                    let transcript = runs_in
+                        .transcript(harness, id)
+                        .map_or(Ok(None), TranscriptFile::found);
+                    wanted.push((id.clone(), transcript));
                 }
             }
+            assert!(wanted.len() <= self.ids.len(), "each id is wanted once");
             let unnamed: Vec<SessionId> = wanted
                 .iter()
-                .filter(|(_, named)| named.is_none())
+                .filter(|(_, transcript)| matches!(transcript, Ok(None)))
                 .map(|(id, _)| id.clone())
                 .collect();
             let root = folders.folder(harness).filter(|_| !unnamed.is_empty());
             let looked = root.map(|root| lookup(harness, root, &unnamed));
-            for (id, named) in wanted {
-                let found = match (named, &looked) {
-                    (Some(path), _) => Ok(Some(path)),
-                    (None, Some(looked)) => looked.path(&id).map(|path| path.map(PathBuf::as_path)),
-                    (None, None) => Ok(None),
+            for (id, transcript) in wanted {
+                let found = match (transcript, &looked) {
+                    (Err(error), _) => Err(error.to_string()),
+                    (Ok(Some(path)), _) => Ok(Some(path)),
+                    (Ok(None), Some(looked)) => looked
+                        .path(&id)
+                        .map(|path| path.map(PathBuf::as_path))
+                        .map_err(|why| format!("it was not found, and {why}")),
+                    (Ok(None), None) => Ok(None),
                 };
                 let read = match found {
                     Ok(None) => continue,
@@ -478,7 +517,7 @@ impl Reading {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                         Err(error) => Err(format!("{}: {error}", path.display())),
                     },
-                    Err(why) => Err(format!("it was not found, and {why}")),
+                    Err(why) => Err(why),
                 };
                 match read {
                     Ok(end) => {
@@ -498,17 +537,23 @@ impl Reading {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Holds {
+    #[default]
+    No,
+    Unnamed,
+    Named(TranscriptFile),
+}
+
 #[derive(Debug, Default)]
 pub struct RunsIn {
-    known: HashMap<SessionId, [bool; TranscriptHarness::ALL.len()]>,
-    named: HashMap<(TranscriptHarness, SessionId), TranscriptFile>,
+    known: HashMap<SessionId, [Holds; TranscriptHarness::ALL.len()]>,
 }
 
 impl RunsIn {
     #[must_use]
     pub fn of(agents: &[Agent]) -> Self {
-        let mut known: HashMap<SessionId, [bool; TranscriptHarness::ALL.len()]> = HashMap::new();
-        let mut named = HashMap::new();
+        let mut known: HashMap<SessionId, [Holds; TranscriptHarness::ALL.len()]> = HashMap::new();
         for agent in agents {
             let Some(reader) = TranscriptHarness::of(agent.harness) else {
                 continue;
@@ -520,29 +565,30 @@ impl RunsIn {
             else {
                 continue;
             };
-            if let Some(transcript) = &agent.transcript {
-                named
-                    .entry((reader, id.clone()))
-                    .or_insert_with(|| transcript.clone());
+            let holds = &mut known.entry(id).or_default()[reader.index()];
+            if !matches!(holds, Holds::Named(_)) {
+                *holds = agent
+                    .transcript
+                    .clone()
+                    .map_or(Holds::Unnamed, Holds::Named);
             }
-            known.entry(id).or_default()[reader.index()] = true;
+            assert_ne!(*holds, Holds::No, "an agent's session runs in its harness");
         }
         assert!(known.len() <= agents.len(), "at most one entry per agent");
-        assert!(
-            named.len() <= agents.len(),
-            "at most one named file per agent"
-        );
-        RunsIn { known, named }
+        RunsIn { known }
     }
 
-    fn named(&self, harness: TranscriptHarness, id: &SessionId) -> Option<&TranscriptFile> {
-        self.named.get(&(harness, id.clone()))
+    fn transcript(&self, harness: TranscriptHarness, id: &SessionId) -> Option<&TranscriptFile> {
+        match &self.known.get(id)?[harness.index()] {
+            Holds::Named(transcript) => Some(transcript),
+            Holds::No | Holds::Unnamed => None,
+        }
     }
 
     fn may_hold(&self, harness: TranscriptHarness, id: &SessionId) -> bool {
         self.known
             .get(id)
-            .is_none_or(|runs_in| runs_in[harness.index()])
+            .is_none_or(|runs_in| runs_in[harness.index()] != Holds::No)
     }
 }
 
@@ -2347,10 +2393,13 @@ mod tests {
             pi: Some(pi),
         };
         assert_eq!(
-            folders.find(TranscriptHarness::Pi, &id).unwrap(),
+            folders.find(TranscriptHarness::Pi, &id, None).unwrap(),
             Some(path.clone())
         );
-        assert_eq!(folders.find(TranscriptHarness::Pi, &other).unwrap(), None);
+        assert_eq!(
+            folders.find(TranscriptHarness::Pi, &other, None).unwrap(),
+            None
+        );
         let asked = [id.clone()];
         let Lookup::Partial { found, why } = pi_sessions(folders.pi.as_deref().unwrap(), &asked, 5)
         else {
@@ -2391,10 +2440,12 @@ mod tests {
             pi: Some(pi),
         };
         assert_eq!(
-            folders.find(TranscriptHarness::Pi, &id).unwrap(),
+            folders.find(TranscriptHarness::Pi, &id, None).unwrap(),
             Some(path)
         );
-        let unread = folders.find(TranscriptHarness::Pi, &other).unwrap_err();
+        let unread = folders
+            .find(TranscriptHarness::Pi, &other, None)
+            .unwrap_err();
         assert!(unread.to_string().contains("--w-a--"), "{unread}");
         let ends = Reading::new(vec![id.clone(), other.clone()], 4096)
             .unwrap()
@@ -2485,23 +2536,74 @@ mod tests {
             Some(&end_of(&found)),
             "a named folder is no file, so the session is looked for"
         );
-        let named_file = runs_in.named(TranscriptHarness::Pi, &id);
+        let transcript = runs_in.transcript(TranscriptHarness::Pi, &id);
         assert_eq!(
             folders
-                .find_or_named(TranscriptHarness::Pi, &id, named_file)
+                .find(TranscriptHarness::Pi, &id, transcript)
                 .unwrap(),
             Some(path.clone())
         );
         assert_eq!(
-            folders
-                .find_or_named(TranscriptHarness::Pi, &id, None)
-                .unwrap(),
+            folders.find(TranscriptHarness::Pi, &id, None).unwrap(),
             Some(in_folder.join(name(&id)))
         );
+
+        for agents in [
+            [
+                agent(&id, Harness::Pi, None),
+                agent(&id, Harness::Pi, Some(&path)),
+            ],
+            [
+                agent(&id, Harness::Pi, Some(&path)),
+                agent(&id, Harness::Pi, None),
+            ],
+        ] {
+            assert_eq!(
+                RunsIn::of(&agents).transcript(TranscriptHarness::Pi, &id),
+                TranscriptFile::parse(path.to_str().unwrap()).as_ref(),
+                "a session one agent names keeps its name"
+            );
+        }
 
         let no_folders = Folders::default();
         let ends = reading.ends(&no_folders, &runs_in);
         assert_eq!(ends, HashMap::from([(id.clone(), end_of(&named))]));
+    }
+
+    #[test]
+    fn a_named_transcript_luned_cannot_reach_is_said_not_looked_past() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().unwrap();
+        let pi = scratch.path().join("pi");
+        let id = SessionId::parse("01a2215a-a12d-70e9-af3a-ec1a4e09cb88").unwrap();
+        let name = format!("2026-11-29T10-00-00-000Z_{}.jsonl", id.as_str());
+        let shut = scratch.path().join("numes/--w--");
+        let in_folder = pi.join("sessions/--w--");
+        fs::create_dir_all(&shut).unwrap();
+        fs::create_dir_all(&in_folder).unwrap();
+        let line = pi_message("a1", None, &json!({"role": "user", "content": "found"}));
+        fs::write(shut.join(&name), format!("{line}\n")).unwrap();
+        fs::write(in_folder.join(&name), format!("{line}\n")).unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        let folders = Folders {
+            claude: None,
+            agy: None,
+            pi: Some(pi),
+        };
+
+        let runs_in = RunsIn::of(&[agent(&id, Harness::Pi, Some(&shut.join(&name)))]);
+        let transcript = runs_in.transcript(TranscriptHarness::Pi, &id);
+        let unread = folders
+            .find(TranscriptHarness::Pi, &id, transcript)
+            .unwrap_err();
+        assert_eq!(unread.kind(), io::ErrorKind::PermissionDenied, "{unread}");
+        assert!(unread.to_string().contains("numes/--w--"), "{unread}");
+        let ends = Reading::new(vec![id.clone()], 4096)
+            .unwrap()
+            .ends(&folders, &runs_in);
+        let why = ends[&id].as_ref().unwrap_err();
+        assert!(why.contains("numes/--w--"), "{why}");
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -2512,7 +2614,7 @@ mod tests {
         assert!(TranscriptFile::parse("/").is_none());
         assert!(TranscriptFile::parse("/s/a\n.jsonl").is_none());
         assert!(TranscriptFile::parse("/s/a\u{1b}.jsonl").is_none());
-        let longest = format!("/{}", "a".repeat(TRANSCRIPT_PATH_BYTES_MAX - 1));
+        let longest = format!("/{}", "a".repeat(PATH_BYTES_MAX - 1));
         assert!(TranscriptFile::parse(&longest).is_some());
         assert!(TranscriptFile::parse(&format!("{longest}a")).is_none());
     }

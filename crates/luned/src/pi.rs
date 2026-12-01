@@ -585,6 +585,18 @@ mod tests {
     }
 
     #[test]
+    fn the_extension_bounds_a_session_file_as_luned_bounds_a_path() {
+        let bound = format!(
+            "const PATH_BYTES_MAX = {};",
+            lune_domain::projects::PATH_BYTES_MAX
+        );
+        assert!(
+            super::EXTENSION.lines().any(|line| line == bound),
+            "{bound}"
+        );
+    }
+
+    #[test]
     fn pi_file_validates_proc_start_status_and_phase_projection() {
         let base = |status: &str, proc_start: Option<&str>| RawFile {
             session_id: Said::new("s1".to_owned()).unwrap(),

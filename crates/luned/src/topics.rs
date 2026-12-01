@@ -189,7 +189,7 @@ impl Kept {
         &mut self,
         folders: &Folders,
         key: &TopicKey,
-        named: Option<&TranscriptFile>,
+        transcript: Option<&TranscriptFile>,
     ) -> io::Result<Option<Digest>> {
         let tail = if let Some(tail) = &mut self.transcript {
             assert_eq!(
@@ -199,7 +199,7 @@ impl Kept {
             );
             tail
         } else {
-            let Some(path) = folders.find_or_named(key.harness(), key.id(), named)? else {
+            let Some(path) = folders.find(key.harness(), key.id(), transcript)? else {
                 return Ok(None);
             };
             let tail = Tail::new(path, key.harness(), TAIL_LIMITS)
