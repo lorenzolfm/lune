@@ -29,7 +29,7 @@ use rustix::termios::{self, Winsize};
 use tempfile::TempDir;
 
 use crate::demand::{Detached, answering, moved, stop};
-use crate::host::{Host, LUNE, Running, Vars, folder_in, script};
+use crate::host::{Host, LUNE, Running, Vars, script};
 use crate::own::Owned;
 use crate::projects::{project, worktree};
 use crate::worktree::{cloned_as_wt, git, worktree_added};
@@ -802,8 +802,9 @@ const SAID_WITHIN: Span = Span::of(QUIET.saturating_mul(10));
 fn stalled(host: &Host, elsewhere: &Path, starts: usize) -> String {
     let lune = host.home.path().join(".local/state/lune/lune.log");
     let folder = host.folder();
-    let held = folder_in(host.runtime.path())
-        .map(|found| folder::held(&found).map_err(|refusal| refusal.to_string()));
+    let held = folder::open(&folder)
+        .and_then(|found| found.map(|found| folder::held(&found)).transpose())
+        .map_err(|refusal| refusal.to_string());
     let listed = match fs::read_dir(&folder) {
         Ok(entries) => entries
             .map(|entry| match entry {
