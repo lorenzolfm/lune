@@ -15,7 +15,7 @@ use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::grid_ref::TrackedGridRef;
 use libghostty_vt::mode::Mode;
 use libghostty_vt::point::{Coordinate, Point, Space};
-use libghostty_vt::render::{CellIteration, CellIterator, RowIterator};
+use libghostty_vt::render::{CellIteration, CellIterator, RowIteration, RowIterator};
 use libghostty_vt::screen::{CellContentTag, CellWide};
 use libghostty_vt::selection::Selection;
 use libghostty_vt::terminal::ScrollViewport;
@@ -133,6 +133,89 @@ impl View {
     pub fn cursor(&self) -> Option<Cursor> {
         self.cursor
     }
+
+    #[must_use]
+    pub fn since(&self, before: &View) -> Since {
+        if before.size != self.size {
+            return Since::Whole;
+        }
+        Since::Changed(
+            self.lines
+                .iter()
+                .zip(&before.lines)
+                .enumerate()
+                .filter(|(_, (line, before))| line != before)
+                .map(|(index, _)| {
+                    u16::try_from(index).expect("a terminal's rows are counted in a u16")
+                })
+                .collect(),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Draw(u64);
+
+impl Draw {
+    fn next(self) -> Draw {
+        Draw(
+            self.0
+                .checked_add(1)
+                .expect("a screen draws fewer than u64::MAX times"),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Since {
+    Whole,
+    Changed(Vec<u16>),
+}
+
+struct Kept {
+    view: View,
+    changed: Vec<Draw>,
+    sized: Draw,
+    draw: Draw,
+}
+
+pub struct Drawn<'s> {
+    kept: &'s Kept,
+}
+
+impl Drawn<'_> {
+    #[must_use]
+    pub fn view(&self) -> &View {
+        &self.kept.view
+    }
+
+    #[must_use]
+    pub fn draw(&self) -> Draw {
+        self.kept.draw
+    }
+
+    #[must_use]
+    pub fn since(&self, before: Draw) -> Since {
+        assert!(
+            before <= self.kept.draw,
+            "{before:?} is after {:?}",
+            self.kept.draw
+        );
+        if before < self.kept.sized {
+            return Since::Whole;
+        }
+        Since::Changed(
+            self.kept
+                .changed
+                .iter()
+                .enumerate()
+                .filter(|(_, changed)| **changed > before)
+                .map(|(index, _)| {
+                    u16::try_from(index).expect("a terminal's rows are counted in a u16")
+                })
+                .collect(),
+        )
+    }
 }
 
 pub struct Written {
@@ -176,6 +259,8 @@ pub struct Screen {
     marks: Marks,
     statuses: Rc<RefCell<ProgramStatuses>>,
     render: RenderState<'static>,
+    kept: Option<Kept>,
+    drew: Draw,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
     input: input::Encoders,
@@ -204,6 +289,8 @@ impl Screen {
             marks: Marks::default(),
             statuses,
             render: RenderState::new()?,
+            kept: None,
+            drew: Draw(0),
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
             input: input::Encoders::new()?,
@@ -347,14 +434,61 @@ impl Screen {
         str::from_utf8(pwd).ok().map(str::to_owned)
     }
 
-    pub fn view(&mut self, back: usize) -> Result<View, Error> {
+    pub fn drawn(&mut self) -> Result<Drawn<'_>, Error> {
+        let terminal = self.answering.terminal();
+        let (columns, rows) = self.size.get();
+        let (column_count, row_count) = (usize::from(columns), usize::from(rows));
+        let snapshot = self.render.update(terminal)?;
+        assert_eq!((snapshot.cols()?, snapshot.rows()?), (columns, rows));
+        let cursor = cursor(&snapshot)?;
+        let mut iteration = self.rows.update(&snapshot)?;
+        let draw = self.drew.next();
+        self.drew = draw;
+        let kept = match self.kept.take() {
+            Some(mut kept) if kept.view.size == self.size => {
+                let mut moved = kept.view.cursor != cursor;
+                kept.view.cursor = cursor;
+                while let Some((y, row)) = iteration.next_dirty() {
+                    let y = usize::from(y);
+                    assert!(y < row_count, "row {y} of the screen's {row_count}");
+                    let wraps = row.raw_row()?.is_wrapped()?;
+                    let line = line(&mut self.cells.update(row)?, column_count, wraps)?;
+                    if kept.view.lines[y] != line {
+                        kept.view.lines[y] = line;
+                        kept.changed[y] = draw;
+                        moved = true;
+                    }
+                }
+                if moved {
+                    kept.draw = draw;
+                }
+                kept
+            }
+            _ => Kept {
+                view: View {
+                    size: self.size,
+                    lines: lines(&mut iteration, &mut self.cells, column_count, row_count)?,
+                    cursor,
+                },
+                changed: vec![draw; row_count],
+                sized: draw,
+                draw,
+            },
+        };
+        snapshot.clean()?;
+        assert_eq!(kept.changed.len(), kept.view.lines.len());
+        assert!(kept.sized <= kept.draw && kept.draw <= self.drew);
+        Ok(Drawn {
+            kept: self.kept.insert(kept),
+        })
+    }
+
+    pub fn scrolled(&mut self, back: usize) -> Result<View, Error> {
+        assert!(back > 0, "a view back is above the bottom");
         assert!(back <= self.scrollback(), "{back} rows back");
-        if back == 0 {
-            return self.shown();
-        }
         let delta = isize::try_from(back).map_err(|_| Error::InvalidValue)?;
         self.scroll(ScrollViewport::Delta(-delta));
-        let view = self.shown();
+        let view = self.whole();
         self.scroll(ScrollViewport::Bottom);
         view
     }
@@ -366,31 +500,19 @@ impl Screen {
         assert!(answers.is_empty(), "scrolling answered {answers:?}");
     }
 
-    fn shown(&mut self) -> Result<View, Error> {
+    fn whole(&mut self) -> Result<View, Error> {
         let terminal = self.answering.terminal();
         let (columns, rows) = self.size.get();
         let (column_count, row_count) = (usize::from(columns), usize::from(rows));
         let snapshot = self.render.update(terminal)?;
-        let cursor = match snapshot.cursor_viewport()? {
-            Some(at) if snapshot.cursor_visible()? => Some(Cursor {
-                row: at.y,
-                column: at.x,
-                shape: snapshot.cursor_visual_style()?,
-                blinking: snapshot.cursor_blinking()?,
-            }),
-            _ => None,
-        };
-        let mut rows = self.rows.update(&snapshot)?;
-        let mut lines = Vec::with_capacity(row_count);
-        while let Some(row) = rows.next() {
-            assert!(
-                lines.len() < row_count,
-                "more lines than the screen's {row_count}"
-            );
-            let wraps = row.raw_row()?.is_wrapped()?;
-            lines.push(line(&mut self.cells.update(row)?, column_count, wraps)?);
-        }
-        assert_eq!(lines.len(), row_count);
+        let cursor = cursor(&snapshot)?;
+        let lines = lines(
+            &mut self.rows.update(&snapshot)?,
+            &mut self.cells,
+            column_count,
+            row_count,
+        )?;
+        snapshot.clean()?;
         Ok(View {
             size: self.size,
             lines,
@@ -509,6 +631,39 @@ impl ScrollbackEnd {
     }
 }
 
+fn cursor(
+    snapshot: &libghostty_vt::render::Snapshot<'static, '_>,
+) -> Result<Option<Cursor>, Error> {
+    Ok(match snapshot.cursor_viewport()? {
+        Some(at) if snapshot.cursor_visible()? => Some(Cursor {
+            row: at.y,
+            column: at.x,
+            shape: snapshot.cursor_visual_style()?,
+            blinking: snapshot.cursor_blinking()?,
+        }),
+        _ => None,
+    })
+}
+
+fn lines(
+    rows: &mut RowIteration<'static, '_>,
+    cells: &mut CellIterator<'static>,
+    column_count: usize,
+    row_count: usize,
+) -> Result<Vec<Line>, Error> {
+    let mut lines = Vec::with_capacity(row_count);
+    while let Some(row) = rows.next() {
+        assert!(
+            lines.len() < row_count,
+            "more lines than the screen's {row_count}"
+        );
+        let wraps = row.raw_row()?.is_wrapped()?;
+        lines.push(line(&mut cells.update(row)?, column_count, wraps)?);
+    }
+    assert_eq!(lines.len(), row_count);
+    Ok(lines)
+}
+
 fn line(
     cells: &mut CellIteration<'static, '_>,
     column_count: usize,
@@ -610,7 +765,7 @@ mod tests {
     fn read(bytes: &str) -> Vec<Line> {
         let mut screen = screen(10, 2);
         assert_eq!(answered(&mut screen, bytes.as_bytes()), b"");
-        screen.view(0).unwrap().lines().to_vec()
+        screen.drawn().unwrap().view().lines().to_vec()
     }
 
     fn glyphs(line: &Line) -> Vec<Glyph> {
@@ -685,7 +840,7 @@ mod tests {
         assert_eq!(answered(&mut screen, "\x1b[?2027l👍🏽".as_bytes()), b"");
         assert!(!screen.clusters());
         assert_eq!(
-            glyphs(&screen.view(0).unwrap().lines()[0])[..2],
+            glyphs(&screen.drawn().unwrap().view().lines()[0])[..2],
             [wide("👍"), wide("🏽")]
         );
     }
@@ -721,7 +876,7 @@ mod tests {
     fn a_glyph_keeps_its_style() {
         let mut screen = screen(4, 1);
         assert_eq!(answered(&mut screen, b"\x1b[1;31ma\x1b[0;44m\x1b[K"), b"");
-        let cells = screen.view(0).unwrap().lines()[0].cells().to_vec();
+        let cells = screen.drawn().unwrap().view().lines()[0].cells().to_vec();
         assert_eq!(cells[0].glyph, narrow("a"));
         assert!(cells[0].style.bold);
         assert!(matches!(cells[0].style.fg_color, StyleColor::Palette(index) if index.0 == 1));
@@ -734,21 +889,102 @@ mod tests {
         let mut screen = scrolling(4, 2);
         assert_eq!(answered(&mut screen, b"1\r\n2\r\n3\r\n4"), b"");
         assert_eq!(screen.scrollback(), 2);
-        let live = screen.view(0).unwrap();
+        let live = screen.drawn().unwrap().view().clone();
         assert_eq!(glyphs(&live.lines()[0])[0], narrow("3"));
         assert_eq!(
             live.cursor().map(|cursor| (cursor.row, cursor.column)),
             Some((1, 1))
         );
-        let back = screen.view(2).unwrap();
+        let back = screen.scrolled(2).unwrap();
         assert_eq!(glyphs(&back.lines()[0])[0], narrow("1"));
         assert_eq!(glyphs(&back.lines()[1])[0], narrow("2"));
         assert_eq!(back.cursor(), None);
         assert_eq!(
-            screen.view(0).unwrap(),
+            screen.drawn().unwrap().view().clone(),
             live,
             "the view goes back to the bottom"
         );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Write(&'static str),
+        Resize(u16, u16),
+        LookBack(usize),
+    }
+
+    const STEPS: &[Step] = &[
+        Step::Write("one\r\ntwo\r\nthree"),
+        Step::Write("\x1b[2;1Hx"),
+        Step::Write("\x1b[1;1H0123456789abc"),
+        Step::Write("\x1b[1;1H\x1b[K"),
+        Step::Write("\x1b[3;10H中"),
+        Step::Write("\x1b[31mred\x1b[0m"),
+        Step::Write("\x1b[?25h"),
+        Step::Write("\x1b[2;1H\x1b[L"),
+        Step::Write("\x1b[1;1H\x1b[2P"),
+        Step::Write("\x1b[?25l"),
+        Step::Write("\x1b[?25h\x1b[3 q"),
+        Step::Write("\x1b[5;1H\r\nmore\r\nlines\r\nscroll"),
+        Step::LookBack(2),
+        Step::Write("\x1b[2;4r\x1b[4;1H\nregion\x1b[r"),
+        Step::Write("\x1b[?1049halt\r\nscreen"),
+        Step::Write("\x1b[?1049l"),
+        Step::Write("\x1b[5;1H\x1b[41m\x1b[K\x1b[0m"),
+        Step::Resize(8, 4),
+        Step::Write("\x1b[4;1Hnarrow"),
+        Step::Resize(12, 6),
+        Step::Write("\x1b[2J\x1b[Hcleared"),
+    ];
+
+    fn stepped(screen: &mut Screen, step: Step) {
+        match step {
+            Step::Write(bytes) => assert_eq!(answered(screen, bytes.as_bytes()), b""),
+            Step::Resize(columns, rows) => {
+                assert_eq!(screen.resize(size(columns, rows)).unwrap().bytes(), b"");
+            }
+            Step::LookBack(back) => {
+                screen.scrolled(back).unwrap();
+            }
+        }
+    }
+
+    fn read_whole(steps: &[Step]) -> View {
+        let mut screen = scrolling(10, 5);
+        for &step in steps {
+            stepped(&mut screen, step);
+        }
+        screen.drawn().unwrap().view().clone()
+    }
+
+    #[test]
+    fn a_screen_drawn_from_its_dirty_rows_shows_what_a_whole_read_shows() {
+        let mut screen = scrolling(10, 5);
+        let drawn = screen.drawn().unwrap();
+        let (mut draw, mut before) = (drawn.draw(), drawn.view().clone());
+        for (index, &step) in STEPS.iter().enumerate() {
+            stepped(&mut screen, step);
+            let drawn = screen.drawn().unwrap();
+            let whole = read_whole(&STEPS[..=index]);
+            assert_eq!(*drawn.view(), whole, "after {step:?}");
+            assert_eq!(drawn.since(draw), whole.since(&before), "after {step:?}");
+            (draw, before) = (drawn.draw(), whole);
+        }
+    }
+
+    #[test]
+    fn a_change_to_one_row_reads_only_that_row() {
+        let mut screen = screen(10, 3);
+        assert_eq!(answered(&mut screen, b"a\r\nb\r\nc"), b"");
+        let draw = screen.drawn().unwrap().draw();
+        let kept = screen.kept.as_mut().unwrap();
+        let unread = kept.view.lines[0].clone();
+        kept.view.lines[1] = unread.clone();
+        assert_eq!(answered(&mut screen, b"\rd"), b"");
+        let drawn = screen.drawn().unwrap();
+        assert_eq!(drawn.since(draw), Since::Changed(vec![2]));
+        assert_eq!(glyphs(&drawn.view().lines()[2])[0], narrow("d"));
+        assert_eq!(drawn.view().lines()[1], unread, "a clean row is read again");
     }
 
     #[test]
@@ -805,11 +1041,11 @@ mod tests {
         let edge = b"\x1b[999C\x1b[6n";
         assert_eq!(answered(&mut screen, b"ab\x1b[?40h\x1b[?3h"), b"");
         assert_eq!(answered(&mut screen, edge), b"\x1b[1;10R");
-        let view = screen.view(0).unwrap();
+        let view = screen.drawn().unwrap().view().clone();
         assert!(view.lines().iter().all(|line| line.cells().len() == 10));
         assert_eq!(glyphs(&view.lines()[0])[0], Glyph::Blank);
         assert_eq!(answered(&mut screen, b"\x1b[?3hcd"), b"");
-        let view = screen.view(0).unwrap();
+        let view = screen.drawn().unwrap().view().clone();
         assert_eq!(
             glyphs(&view.lines()[0])[..3],
             [narrow("c"), narrow("d"), Glyph::Blank]

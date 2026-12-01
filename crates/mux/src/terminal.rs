@@ -33,7 +33,7 @@ use crate::program_resume::{OsInspector, ProgramResumes, ResumeToken};
 use crate::pty::{Led, Pty, Queue, Raise, SignalKey};
 use crate::ran::{Job, Now, Shell};
 use crate::resume_exec;
-use crate::screen::{Answers, Looked, Pushed, Screen, View, Wheel};
+use crate::screen::{Answers, Draw, Looked, Pushed, Screen, Since, View, Wheel};
 use crate::unread::{Kept, Oldest, Refused, TYPED_BYTES_MAX, Unread};
 
 use titles::Titles;
@@ -333,8 +333,13 @@ pub fn start(
 }
 
 struct Shown {
-    view: View,
+    at: At,
     flags: Flags,
+}
+
+enum At {
+    Bottom(Draw),
+    Back(View),
 }
 
 struct Watcher {
@@ -1379,43 +1384,71 @@ impl Thread {
         self.dirty = false;
         let (clusters, tracks) = (self.screen.clusters(), self.screen.tracks_mouse());
         let scrollback = self.screen.scrollback();
-        let mut views: Vec<(usize, View)> = Vec::new();
-        for watcher in &mut self.watchers {
+        let mut ready = Vec::with_capacity(self.watchers.len());
+        for (index, watcher) in self.watchers.iter_mut().enumerate() {
             if watcher.viewer.frames.capacity() <= FOR_WORDS {
                 watcher.owed = true;
-                continue;
+            } else {
+                ready.push(index);
             }
-            if !views.iter().any(|(back, _)| *back == watcher.back) {
-                let view = self.screen.view(watcher.back).map_err(io::Error::other)?;
-                views.push((watcher.back, view));
+        }
+        let mut views: Vec<(usize, View)> = Vec::new();
+        for &index in &ready {
+            let back = self.watchers[index].back;
+            if back != 0 && !views.iter().any(|(at, _)| *at == back) {
+                let view = self.screen.scrolled(back).map_err(io::Error::other)?;
+                views.push((back, view));
             }
-            let view = &views
-                .iter()
-                .find(|(back, _)| *back == watcher.back)
-                .expect("a view from where the client looks, drawn above")
-                .1;
+        }
+        let drawn = if ready.iter().any(|&index| self.watchers[index].back == 0) {
+            Some(self.screen.drawn().map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        for &index in &ready {
+            let watcher = &mut self.watchers[index];
             let flags = Flags {
                 clusters,
                 tracks,
                 back: watcher.back,
                 scrollback,
             };
-            let unchanged = watcher
-                .shown
-                .as_ref()
-                .is_some_and(|shown| shown.flags == flags && shown.view == *view);
-            if unchanged {
-                watcher.owed = false;
-                continue;
-            }
-            let before = watcher.shown.as_ref().map(|shown| &shown.view);
-            let said = frame::said(self.key, view, before, flags);
+            let shown = watcher.shown.as_ref();
+            let same = shown.is_some_and(|shown| shown.flags == flags);
+            let (view, since, at) = if watcher.back == 0 {
+                let drawn = drawn
+                    .as_ref()
+                    .expect("a drawn screen for each client at the bottom, drawn above");
+                let since = match shown.map(|shown| &shown.at) {
+                    Some(At::Bottom(draw)) if same && *draw == drawn.draw() => {
+                        watcher.owed = false;
+                        continue;
+                    }
+                    Some(At::Bottom(draw)) => drawn.since(*draw),
+                    Some(At::Back(before)) => drawn.view().since(before),
+                    None => Since::Whole,
+                };
+                (drawn.view(), since, At::Bottom(drawn.draw()))
+            } else {
+                let view = &views
+                    .iter()
+                    .find(|(back, _)| *back == watcher.back)
+                    .expect("a view from where the client looks, drawn above")
+                    .1;
+                let since = match shown.map(|shown| &shown.at) {
+                    Some(At::Back(before)) if same && before == view => {
+                        watcher.owed = false;
+                        continue;
+                    }
+                    Some(At::Back(before)) => view.since(before),
+                    Some(At::Bottom(_)) | None => Since::Whole,
+                };
+                (view, since, At::Back(view.clone()))
+            };
+            let said = frame::said(self.key, view, &since, flags);
             match sent(&watcher.viewer.frames, said) {
                 Sent::Taken => {
-                    watcher.shown = Some(Shown {
-                        view: view.clone(),
-                        flags,
-                    });
+                    watcher.shown = Some(Shown { at, flags });
                     watcher.owed = false;
                 }
                 Sent::Full => watcher.owed = true,

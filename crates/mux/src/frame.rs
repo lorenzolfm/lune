@@ -1,7 +1,7 @@
 use crate::api;
 use crate::asked::TerminalKey;
 use crate::screen::{
-    Cell, Cursor, CursorShape, Ending, Glyph, Line, Style, StyleColor, Underline, View,
+    Cell, Cursor, CursorShape, Ending, Glyph, Line, Since, Style, StyleColor, Underline, View,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,24 +13,19 @@ pub struct Flags {
 }
 
 #[must_use]
-pub fn said(terminal: TerminalKey, view: &View, before: Option<&View>, flags: Flags) -> api::Frame {
+pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> api::Frame {
     let size = view.size();
-    let rows = match before {
-        Some(before) if before.size() == size => {
-            let rows = view
-                .lines()
+    let rows = match since {
+        Since::Changed(rows) => api::frame::Rows::Changed(api::Changed {
+            rows: rows
                 .iter()
-                .zip(before.lines())
-                .enumerate()
-                .filter(|(_, (line, before))| line != before)
-                .map(|(index, (line, _))| api::Row {
-                    index: u32::try_from(index).expect("a terminal's rows are counted in a u16"),
-                    line: Some(line_said(line)),
+                .map(|&index| api::Row {
+                    index: index.into(),
+                    line: Some(line_said(&view.lines()[usize::from(index)])),
                 })
-                .collect();
-            api::frame::Rows::Changed(api::Changed { rows })
-        }
-        _ => api::frame::Rows::Whole(api::Whole {
+                .collect(),
+        }),
+        Since::Whole => api::frame::Rows::Whole(api::Whole {
             lines: view.lines().iter().map(line_said).collect(),
         }),
     };
