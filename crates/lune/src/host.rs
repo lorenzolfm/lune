@@ -34,7 +34,6 @@ use luned::asks::Marked;
 use luned::changes::Unchanged;
 use luned::issues::{Filed, OnGitHub, Remote, Unfiled};
 use luned::log::{self, Process};
-use luned::mux::own::frames::CursorShape;
 use luned::mux::own::viewer::{Greeting, Seen};
 use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
@@ -96,7 +95,7 @@ use crate::speech::{self, Speech, Spoken};
 use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
-use crate::viewed::{self, Across, Heeded, Viewed};
+use crate::viewed::{self, Across, CursorStyle, Heeded, Viewed};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
 
@@ -171,8 +170,6 @@ const UNSHOWN: [&str; 2] = [
     "No worktree to show yet.",
     "Super k or m w o on a project's row opens one.",
 ];
-
-const UNSHOWN_CURSOR: (CursorShape, bool) = (CursorShape::BlockHollow, false);
 
 const ASKED_TO_QUIT: &str = "asked to quit";
 
@@ -943,7 +940,7 @@ pub struct App {
     graphics: Graphics,
     exact_cell: Option<CellPixels>,
     cell: CellPixels,
-    cursor: Option<(CursorShape, bool)>,
+    cursor: Option<CursorStyle>,
     title: Option<String>,
     pacing: Pacing,
     colours: Colours,
@@ -5156,7 +5153,9 @@ impl App {
         self.drawn_aloud = aloud_buttons;
         self.settling.drawn(&self.drawn_aloud, now.steady);
         self.paint_graphics(terminal.backend_mut())?;
-        let cursor = self.viewed().map_or(UNSHOWN_CURSOR, Viewed::cursor_style);
+        let cursor = self
+            .viewed()
+            .map_or(CursorStyle::User, Viewed::cursor_style);
         if self.cursor != Some(cursor) {
             execute!(terminal.backend_mut(), cursor_style(cursor))?;
             self.cursor = Some(cursor);
@@ -5452,15 +5451,17 @@ fn ignores_repeat(chord: Chord) -> bool {
     chord == dictation::KEY || chord == aloud::KEY || revives(chord)
 }
 
-fn cursor_style((shape, blinking): (CursorShape, bool)) -> SetCursorStyle {
+fn cursor_style(style: CursorStyle) -> SetCursorStyle {
+    let CursorStyle::Shaped { shape, blinking } = style else {
+        return SetCursorStyle::DefaultUserShape;
+    };
     match (shape, blinking) {
-        (CursorShape::BlockHollow, _) => SetCursorStyle::DefaultUserShape,
-        (CursorShape::Underline, true) => SetCursorStyle::BlinkingUnderScore,
-        (CursorShape::Underline, false) => SetCursorStyle::SteadyUnderScore,
-        (CursorShape::Bar, true) => SetCursorStyle::BlinkingBar,
-        (CursorShape::Bar, false) => SetCursorStyle::SteadyBar,
-        (CursorShape::Block, true) => SetCursorStyle::BlinkingBlock,
-        (CursorShape::Block, false) => SetCursorStyle::SteadyBlock,
+        (viewed::Shape::Underline, true) => SetCursorStyle::BlinkingUnderScore,
+        (viewed::Shape::Underline, false) => SetCursorStyle::SteadyUnderScore,
+        (viewed::Shape::Bar, true) => SetCursorStyle::BlinkingBar,
+        (viewed::Shape::Bar, false) => SetCursorStyle::SteadyBar,
+        (viewed::Shape::Block, true) => SetCursorStyle::BlinkingBlock,
+        (viewed::Shape::Block, false) => SetCursorStyle::SteadyBlock,
     }
 }
 
@@ -5469,9 +5470,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use lune_mux::screen::{
-        CursorShape as ScreenCursorShape, Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size,
-    };
+    use lune_mux::screen::{CursorShape, Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size};
     use ratatui::{TerminalOptions, Viewport};
 
     use super::*;
@@ -5700,7 +5699,7 @@ mod tests {
         view.lines()[row].cells()[column].glyph.clone()
     }
 
-    fn cursor_style_shown(screen: &mut Screen) -> (ScreenCursorShape, bool) {
+    fn cursor_style_shown(screen: &mut Screen) -> (CursorShape, bool) {
         let cursor = screen.drawn().unwrap().view().clone().cursor().unwrap();
         (cursor.shape, cursor.blinking)
     }
@@ -5743,10 +5742,7 @@ mod tests {
         ended.extend_from_slice("⠙".as_bytes());
         screen.write(&ended).unwrap();
         assert!(screen.syncs(), "the frame is held");
-        assert_eq!(
-            cursor_style_shown(&mut screen),
-            (ScreenCursorShape::Bar, false)
-        );
+        assert_eq!(cursor_style_shown(&mut screen), (CursorShape::Bar, false));
         let mut put = Vec::new();
         put_back(&mut put).unwrap();
         screen.write(&put).unwrap();
