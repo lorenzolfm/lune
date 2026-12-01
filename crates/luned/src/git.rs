@@ -187,6 +187,11 @@ impl Git {
         self
     }
 
+    pub fn saying_in_english(&mut self) -> &mut Git {
+        self.command.env("LC_ALL", "C");
+        self
+    }
+
     fn fetching_nothing_lazily(&mut self) -> &mut Git {
         self.command.env("GIT_NO_LAZY_FETCH", "1");
         self
