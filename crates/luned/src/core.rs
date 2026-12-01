@@ -24,7 +24,7 @@ use prost::Message as _;
 use tokio::sync::oneshot;
 
 use crate::Directory;
-use crate::agent::{Agent, Scan, SeenAgent, Unread};
+use crate::agent::{Agent, Scan, SeenAgent};
 use crate::api;
 use crate::claude;
 use crate::claude_status::ClaudeTelemetry;
@@ -822,11 +822,6 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                         .iter()
                         .all(|agent| agent.report().reads() == claude::READS)
                 );
-                assert!(
-                    now.unread
-                        .iter()
-                        .all(|file| file.harness == api::Harness::ClaudeCode)
-                );
                 known.found = now;
                 known.settle_readers();
             }
@@ -841,11 +836,6 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     now.agents
                         .iter()
                         .all(|agent| agent.report().reads() == pi::READS)
-                );
-                assert!(
-                    now.unread
-                        .iter()
-                        .all(|file| file.harness == api::Harness::Pi)
                 );
                 known.pi = now;
                 known.settle_readers();
@@ -1348,13 +1338,10 @@ impl Known {
     }
 
     fn unread(&self) -> (u32, Vec<api::UnreadFile>) {
-        let mut files: Vec<api::UnreadFile> = self
-            .found
-            .unread
-            .iter()
-            .chain(&self.pi.unread)
-            .map(Unread::to_api)
-            .collect();
+        let claude_code = self.found.unread.iter();
+        let claude_code = claude_code.map(|file| file.to_api(Harness::ClaudeCode));
+        let pi = self.pi.unread.iter().map(|file| file.to_api(Harness::Pi));
+        let mut files: Vec<api::UnreadFile> = claude_code.chain(pi).collect();
         files.sort_by_key(|file| file.pid);
         let count =
             u32::try_from(files.len()).expect("a folder listed in memory has under 2^32 files");

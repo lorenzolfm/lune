@@ -344,7 +344,7 @@ impl AgentFiles {
                 continue;
             };
             match read(&path, id.start(), started) {
-                Ok(Some((file, proof))) => {
+                Found::Read(file, proof) => {
                     let terminal = cached.map_or_else(
                         || {
                             terminal_or_trouble(
@@ -360,14 +360,14 @@ impl AgentFiles {
                     processes.insert(id, found);
                     agents.push(built);
                 }
-                Ok(None) => {
+                Found::Stale => {
                     let why = format!("{}: no process of its pid wrote it", path.display());
                     self.troubles.say(why);
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound => {
+                Found::Gone => {
                     processes.extend(cached.map(|it| (id, it)));
                 }
-                Err(error) => {
+                Found::Unread(error) => {
                     self.troubles.say(format!("{}: {error}", path.display()));
                     let terminal = cached.map_or_else(
                         || {
@@ -383,7 +383,6 @@ impl AgentFiles {
                     unread.push(Unread {
                         pid: pid.get(),
                         terminal,
-                        harness: Harness::Pi.to_api(),
                     });
                 }
             }
@@ -420,22 +419,44 @@ fn install(pi: &Path, lune: &Path) -> io::Result<()> {
     })
 }
 
-fn read(
-    path: &Path,
-    start: &process::Start,
-    started: SystemTime,
-) -> io::Result<Option<(File, Proof)>> {
-    let handle = fs::File::open(path)?;
-    let modified = handle.metadata()?.modified()?;
-    let bytes = read_file_text(handle)?;
-    let raw: RawFile = serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    let file = File::parse(raw)?;
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the scan matches it at once; a box would allocate for each file"
+)]
+enum Found {
+    Read(File, Proof),
+    Stale,
+    Gone,
+    Unread(io::Error),
+}
+
+fn read(path: &Path, start: &process::Start, started: SystemTime) -> Found {
+    let handle = match fs::File::open(path) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Found::Gone,
+        Err(error) => return Found::Unread(error),
+    };
+    let modified = match handle.metadata().and_then(|metadata| metadata.modified()) {
+        Ok(modified) => modified,
+        Err(error) => return Found::Unread(error),
+    };
+    let file = match parsed(handle) {
+        Ok(file) => file,
+        Err(_) if !dated_since(modified, started) => return Found::Stale,
+        Err(error) => return Found::Unread(error),
+    };
     let proof = match &file.proc_start {
         Some(recorded) => (recorded == start).then_some(Proof::Started { written: modified }),
         None => dated_since(modified, started).then_some(Proof::Dated),
     };
-    Ok(proof.map(|proof| (file, proof)))
+    proof.map_or(Found::Stale, |proof| Found::Read(file, proof))
+}
+
+fn parsed(handle: fs::File) -> io::Result<File> {
+    let bytes = read_file_text(handle)?;
+    let raw: RawFile = serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    File::parse(raw)
 }
 
 fn dated_since(modified: SystemTime, started: SystemTime) -> bool {

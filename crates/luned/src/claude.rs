@@ -267,7 +267,6 @@ impl SessionFiles {
                         unread.push(Unread {
                             pid: pid.get(),
                             terminal,
-                            harness: Harness::ClaudeCode.to_api(),
                         });
                     }
                     continue;

@@ -4,8 +4,14 @@ use std::num::NonZeroU32;
 use lune_domain::mux::TerminalKey;
 use lune_protocol::unread::{self, Unplaced};
 
-pub use crate::agent::Unread;
-use crate::api::{Agent, UnreadFile};
+use crate::api::{Agent, Harness, UnreadFile};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unread {
+    pub pid: u32,
+    pub terminal: Option<TerminalKey>,
+    pub harness: Harness,
+}
 
 #[must_use]
 pub fn seated(agents: &[Agent]) -> HashMap<TerminalKey, &Agent> {

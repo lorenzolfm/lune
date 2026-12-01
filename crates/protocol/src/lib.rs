@@ -145,10 +145,7 @@ pub mod mux {
 impl v1::Agent {
     #[must_use]
     pub fn runs_in(&self) -> v1::Harness {
-        match self.harness {
-            None => v1::Harness::ClaudeCode,
-            Some(said) => v1::Harness::try_from(said).unwrap_or(v1::Harness::Unspecified),
-        }
+        v1::Harness::said(self.harness)
     }
 
     #[must_use]
@@ -200,6 +197,14 @@ impl v1::project::Holds {
 }
 
 impl v1::Harness {
+    #[must_use]
+    pub fn said(said: Option<i32>) -> v1::Harness {
+        match said {
+            None => v1::Harness::ClaudeCode,
+            Some(said) => v1::Harness::try_from(said).unwrap_or(v1::Harness::Unspecified),
+        }
+    }
+
     #[must_use]
     pub fn prompt_word(self) -> Option<&'static str> {
         match self {

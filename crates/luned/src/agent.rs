@@ -173,7 +173,6 @@ impl Source {
 pub struct Unread {
     pub pid: u32,
     pub terminal: Option<TerminalKey>,
-    pub harness: api::Harness,
 }
 
 pub struct Scan {
@@ -303,11 +302,11 @@ impl Agent {
 
 impl Unread {
     #[must_use]
-    pub fn to_api(&self) -> api::UnreadFile {
+    pub fn to_api(&self, harness: Harness) -> api::UnreadFile {
         api::UnreadFile {
             pid: self.pid,
             terminal: self.terminal.map(Into::into),
-            harness: Some(self.harness.into()),
+            harness: Some(harness.to_api().into()),
         }
     }
 }

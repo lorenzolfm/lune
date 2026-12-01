@@ -644,6 +644,10 @@ fn a_file_stands_only_for_the_process_that_wrote_it() {
     fs::write(file(reused.pid()), says("reused").to_string()).unwrap();
     backdate(&file(reused.pid()));
 
+    let reused_malformed = process(None);
+    fs::write(file(reused_malformed.pid()), "{").unwrap();
+    backdate(&file(reused_malformed.pid()));
+
     let contained = process(None);
     let mut of_another = says("contained");
     of_another["procStart"] = json!("1");
