@@ -16,8 +16,9 @@ pub fn read(bytes: &[u8], size: Size) -> Result<Vec<Line>, String> {
     };
     let mut screen = Screen::new(cells, 0).map_err(|error| failed(&error))?;
     screen.write(bytes).map_err(|error| failed(&error))?;
-    let view = screen.view(0).map_err(|error| failed(&error))?;
-    let lines = view
+    let drawn = screen.drawn().map_err(|error| failed(&error))?;
+    let lines = drawn
+        .view()
         .lines()
         .iter()
         .map(|line| Line::heard(Some(lune_mux::line_said(line)), size.columns))

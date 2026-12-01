@@ -5670,7 +5670,7 @@ mod tests {
     }
 
     fn row(screen: &mut Screen, row: usize) -> String {
-        let view = screen.view(0).unwrap();
+        let view = screen.drawn().unwrap().view().clone();
         let mut said = String::new();
         for cell in view.lines()[row].cells() {
             match &cell.glyph {
@@ -5689,17 +5689,17 @@ mod tests {
     }
 
     fn shown(screen: &mut Screen) -> Option<(u16, u16)> {
-        let cursor = screen.view(0).unwrap().cursor()?;
+        let cursor = screen.drawn().unwrap().view().clone().cursor()?;
         Some((cursor.row, cursor.column))
     }
 
     fn glyph(screen: &mut Screen, row: usize, column: usize) -> Glyph {
-        let view = screen.view(0).unwrap();
+        let view = screen.drawn().unwrap().view().clone();
         view.lines()[row].cells()[column].glyph.clone()
     }
 
     fn cursor_style_shown(screen: &mut Screen) -> (ScreenCursorShape, bool) {
-        let cursor = screen.view(0).unwrap().cursor().unwrap();
+        let cursor = screen.drawn().unwrap().view().clone().cursor().unwrap();
         (cursor.shape, cursor.blinking)
     }
 

@@ -201,7 +201,7 @@ impl Window {
         let mut screen = Screen::new(size, 0).unwrap();
         screen.write(drawn(&said)).unwrap();
         assert!(!screen.syncs(), "a frame lune has not ended is not read");
-        screen.view(0).unwrap()
+        screen.drawn().unwrap().view().clone()
     }
 
     pub fn cursor(&self) -> Option<(usize, usize)> {
