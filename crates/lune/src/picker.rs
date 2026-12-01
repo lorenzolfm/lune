@@ -1,19 +1,16 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroU16;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::{Dimensions as _, GridCell as _};
-use alacritty_terminal::term::test::TermSize;
-use alacritty_terminal::term::{Config, Term};
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
 use lune_domain::rows::Unopened;
+use lune_mux::screen::View;
 use lune_protocol::said::Said;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
@@ -702,7 +699,7 @@ enum Aimed {
 }
 
 struct Shot {
-    screen: Box<Term<VoidListener>>,
+    screen: View,
     first: usize,
     end: usize,
 }
@@ -714,30 +711,25 @@ impl fmt::Debug for Shot {
 }
 
 impl Shot {
-    fn of(lines: &[&str]) -> Shot {
+    fn of(lines: &[&str]) -> Result<Shot, String> {
+        assert!(lines.len() <= PEEK_LINES_MAX, "{} lines", lines.len());
         let widest = lines.iter().map(|line| line.len()).max().unwrap_or(0);
-        let columns = widest.clamp(1, PEEK_COLUMNS_MAX);
-        let size = TermSize::new(columns, lines.len().max(1));
-        let mut screen = Term::new(Config::default(), &size, VoidListener);
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
-        parser.advance(&mut screen, lines.join("\r\n").as_bytes());
-        let mut used = vec![false; screen.screen_lines()];
-        for indexed in screen.renderable_content().display_iter {
-            let line = usize::try_from(indexed.point.line.0).ok();
-            if let Some(used) = line.and_then(|line| used.get_mut(line)) {
-                *used |= !indexed.cell.is_empty();
-            }
-        }
+        let side = |count: usize| {
+            u16::try_from(count)
+                .ok()
+                .and_then(NonZeroU16::new)
+                .expect("a shot is at least one cell and at most its maximum")
+        };
+        let columns = side(widest.clamp(1, PEEK_COLUMNS_MAX));
+        let rows = side(lines.len().max(1));
+        let screen = screen::read(lines.join("\r\n").as_bytes(), columns, rows)?;
+        let used: Vec<bool> = screen.lines().iter().map(screen::used).collect();
         let first = used.iter().position(|used| *used).unwrap_or(0);
         let end = used
             .iter()
             .rposition(|used| *used)
             .map_or(first, |last| last + 1);
-        Shot {
-            screen: Box::new(screen),
-            first,
-            end,
-        }
+        Ok(Shot { screen, first, end })
     }
 
     fn is_blank(&self) -> bool {
@@ -760,8 +752,9 @@ impl Peek {
     fn of(dumped: &str) -> Peek {
         let lines: Vec<&str> = dumped.lines().collect();
         let lines = &lines[lines.len().saturating_sub(PEEK_LINES_MAX)..];
-        Peek::Ready {
-            shot: Shot::of(lines),
+        match Shot::of(lines) {
+            Ok(shot) => Peek::Ready { shot },
+            Err(why) => Peek::Failed(why),
         }
     }
 }
@@ -779,10 +772,12 @@ impl Contents {
             .lines()
             .filter(|line| !line.trim().is_empty())
             .collect();
-        let shot = Shot::of(&entries[..entries.len().min(PEEK_LINES_MAX)]);
-        Contents::Ready {
-            total: entries.len(),
-            shot,
+        match Shot::of(&entries[..entries.len().min(PEEK_LINES_MAX)]) {
+            Ok(shot) => Contents::Ready {
+                total: entries.len(),
+                shot,
+            },
+            Err(why) => Contents::Failed(why),
         }
     }
 }

@@ -30,7 +30,7 @@ const fn colour(colour: Option<frames::Colour>) -> Color {
     }
 }
 
-const fn styled(style: &frames::Style) -> Style {
+pub(crate) const fn styled(style: &frames::Style) -> Style {
     let mut drawn = Style::new()
         .fg(colour(style.foreground))
         .bg(colour(style.background));

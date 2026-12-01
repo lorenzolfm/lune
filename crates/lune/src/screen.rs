@@ -1,116 +1,121 @@
-use alacritty_terminal::event::EventListener;
-use alacritty_terminal::term::Term;
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::vte::ansi::{Color as Colour, NamedColor};
+use std::fmt;
+use std::num::NonZeroU16;
+
+use lune_mux::screen::{Cell, Glyph, Line, Screen, Size, Style, StyleColor, Underline, View};
+use luned::mux::own::frames;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::Rect;
 
-fn within(area: Rect, line: i32, column: usize) -> Option<Position> {
-    let row = u16::try_from(line).ok().filter(|row| *row < area.height)?;
-    let column = u16::try_from(column)
-        .ok()
-        .filter(|column| *column < area.width)?;
-    Some(Position::new(area.x + column, area.y + row))
+use crate::attached;
+
+pub fn read(bytes: &[u8], columns: NonZeroU16, rows: NonZeroU16) -> Result<View, String> {
+    let failed = |error: &dyn fmt::Display| format!("lune could not read the screen: {error}");
+    let mut screen = Screen::new(Size { columns, rows }, 0).map_err(|error| failed(&error))?;
+    screen.write(bytes).map_err(|error| failed(&error))?;
+    let view = screen.view(0).map_err(|error| failed(&error))?;
+    assert_eq!(
+        view.lines().len(),
+        usize::from(rows.get()),
+        "a view holds every row of its screen"
+    );
+    Ok(view)
 }
 
-pub fn show<T: EventListener>(screen: &Term<T>, buffer: &mut Buffer, area: Rect, top: usize) {
-    let content = screen.renderable_content();
-    assert_eq!(content.display_offset, 0);
-    let top = i32::try_from(top).unwrap_or(i32::MAX);
-    for indexed in content.display_iter {
-        let line = indexed.point.line.0.saturating_sub(top);
-        let Some(position) = within(area, line, indexed.point.column.0) else {
-            continue;
-        };
-        let Some(drawn) = buffer.cell_mut(position) else {
-            continue;
-        };
-        let cell = indexed.cell;
-        if cell
-            .flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        {
-            drawn.reset();
-            continue;
+#[must_use]
+pub fn used(line: &Line) -> bool {
+    line.cells().iter().any(shows)
+}
+
+fn shows(cell: &Cell) -> bool {
+    let style = &cell.style;
+    let drawn = match &cell.glyph {
+        Glyph::Blank => false,
+        Glyph::Narrow(grapheme) | Glyph::Wide(grapheme) => !grapheme.trim().is_empty(),
+    };
+    drawn
+        || style.bg_color != StyleColor::None
+        || style.inverse
+        || style.strikethrough
+        || style.overline
+        || style.underline != Underline::None
+}
+
+pub fn show(view: &View, buffer: &mut Buffer, area: Rect, top: usize) {
+    let lines = view.lines().iter().skip(top);
+    for (y, line) in (area.top()..area.bottom()).zip(lines) {
+        let mut x = area.left();
+        for cell in line.cells() {
+            let room = area.right().saturating_sub(x);
+            if room == 0 {
+                break;
+            }
+            let columns = u16::try_from(cell.glyph.columns()).expect("a glyph is one or two wide");
+            let style = attached::styled(&style(&cell.style));
+            if let Some(drawn) = buffer.cell_mut((x, y)) {
+                drawn.reset();
+                drawn.set_style(style);
+                match &cell.glyph {
+                    Glyph::Narrow(grapheme) => {
+                        drawn.set_symbol(grapheme);
+                    }
+                    Glyph::Wide(grapheme) if room >= 2 => {
+                        drawn.set_symbol(grapheme);
+                    }
+                    Glyph::Blank | Glyph::Wide(_) => {
+                        drawn.set_symbol(" ");
+                    }
+                }
+            }
+            if columns == 2
+                && room >= 2
+                && let Some(spacer) = buffer.cell_mut((x + 1, y))
+            {
+                spacer.reset();
+                spacer.set_style(style);
+            }
+            x = x.saturating_add(columns);
         }
-        let mut symbol = String::from(cell.c);
-        symbol.extend(cell.zerowidth().into_iter().flatten());
-        drawn.set_symbol(&symbol);
-        drawn.set_style(style(cell.fg, cell.bg, cell.flags, cell.underline_color()));
     }
 }
 
-fn style(fg: Colour, bg: Colour, flags: Flags, underline: Option<Colour>) -> Style {
-    let (fg, dim_fg) = colour(fg);
-    let (bg, _) = colour(bg);
-    let mut style = Style::new().fg(fg).bg(bg);
-    if let Some(underline) = underline {
-        style = style.underline_color(colour(underline).0);
+fn style(style: &Style) -> frames::Style {
+    frames::Style {
+        foreground: colour(style.fg_color),
+        background: colour(style.bg_color),
+        underline_colour: colour(style.underline_color),
+        bold: style.bold,
+        faint: style.faint,
+        italic: style.italic,
+        underlined: style.underline != Underline::None,
+        blink: style.blink,
+        inverse: style.inverse,
+        invisible: style.invisible,
+        strikethrough: style.strikethrough,
     }
-    let modifiers = [
-        (Flags::BOLD, Modifier::BOLD),
-        (Flags::DIM, Modifier::DIM),
-        (Flags::ITALIC, Modifier::ITALIC),
-        (Flags::ALL_UNDERLINES, Modifier::UNDERLINED),
-        (Flags::INVERSE, Modifier::REVERSED),
-        (Flags::HIDDEN, Modifier::HIDDEN),
-        (Flags::STRIKEOUT, Modifier::CROSSED_OUT),
-    ];
-    for (flag, modifier) in modifiers {
-        if flags.intersects(flag) {
-            style = style.add_modifier(modifier);
-        }
-    }
-    if dim_fg {
-        style = style.add_modifier(Modifier::DIM);
-    }
-    style
 }
 
-const _: () = assert!(NamedColor::Black as usize == 0);
-const _: () = assert!(NamedColor::BrightWhite as usize == 15);
-const _: () = assert!(
-    NamedColor::DimWhite as usize - NamedColor::DimBlack as usize
-        == NamedColor::White as usize - NamedColor::Black as usize
-);
-
-fn colour(colour: Colour) -> (Color, bool) {
+fn colour(colour: StyleColor) -> Option<frames::Colour> {
     match colour {
-        Colour::Spec(rgb) => (Color::Rgb(rgb.r, rgb.g, rgb.b), false),
-        Colour::Indexed(index) => (Color::Indexed(index), false),
-        Colour::Named(named) => {
-            let index = named as usize;
-            if let Ok(index @ 0..=15) = u8::try_from(index) {
-                return (Color::Indexed(index), false);
-            }
-            let dim = NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize;
-            if dim.contains(&index) {
-                let index = u8::try_from(index - NamedColor::DimBlack as usize)
-                    .expect("one of the eight dim colours");
-                return (Color::Indexed(index), true);
-            }
-            (Color::Reset, named == NamedColor::DimForeground)
-        }
+        StyleColor::None => None,
+        StyleColor::Palette(index) => Some(frames::Colour::Palette(index.0)),
+        StyleColor::Rgb(rgb) => Some(frames::Colour::Rgb([rgb.r, rgb.g, rgb.b])),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alacritty_terminal::event::VoidListener;
-    use alacritty_terminal::term::Config;
-    use alacritty_terminal::term::test::TermSize;
-    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+    use ratatui::style::{Color, Modifier};
 
     use super::*;
 
+    fn side(count: u16) -> NonZeroU16 {
+        NonZeroU16::new(count).unwrap()
+    }
+
     fn drawn(columns: u16, lines: u16, bytes: &[u8]) -> Buffer {
-        let dimensions = TermSize::new(usize::from(columns), usize::from(lines));
-        let mut screen = Term::new(Config::default(), &dimensions, VoidListener);
-        let mut parser: Processor<StdSyncHandler> = Processor::new();
-        parser.advance(&mut screen, bytes);
+        let view = read(bytes, side(columns), side(lines)).unwrap();
         let mut buffer = Buffer::empty(Rect::new(0, 0, columns + 4, lines + 2));
-        show(&screen, &mut buffer, Rect::new(2, 1, columns, lines), 0);
+        show(&view, &mut buffer, Rect::new(2, 1, columns, lines), 0);
         buffer
     }
 
@@ -135,6 +140,14 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_character_with_one_column_left_in_the_area_draws_a_blank() {
+        let view = read("x日".as_bytes(), side(3), side(1)).unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 3, 1));
+        show(&view, &mut buffer, Rect::new(0, 0, 2, 1), 0);
+        assert_eq!(line(&buffer, 0), "x  ");
+    }
+
+    #[test]
     fn the_colours_a_terminal_names_are_left_to_its_theme() {
         let buffer = drawn(
             4,
@@ -153,5 +166,22 @@ mod tests {
         let buffer = drawn(2, 1, b"\x1b[1;4ma");
         let modifiers = buffer[(2, 1)].style().add_modifier;
         assert!(modifiers.contains(Modifier::BOLD | Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn a_line_is_used_by_what_it_shows_and_by_a_background_but_not_by_blanks() {
+        let view = read(b"a\r\n\r\n\x1b[44m \x1b[0m\r\n\x1b[31m  ", side(3), side(4)).unwrap();
+        let used: Vec<bool> = view.lines().iter().map(used).collect();
+        assert_eq!(used, [true, false, true, false]);
+    }
+
+    #[test]
+    fn the_rows_from_the_top_are_drawn() {
+        let view = read(b"one\r\ntwo\r\nsix", side(3), side(3)).unwrap();
+        let area = Rect::new(0, 0, 3, 2);
+        let mut buffer = Buffer::empty(area);
+        show(&view, &mut buffer, area, 1);
+        assert_eq!(line(&buffer, 0), "two");
+        assert_eq!(line(&buffer, 1), "six");
     }
 }
