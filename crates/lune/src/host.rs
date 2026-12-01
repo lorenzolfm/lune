@@ -438,15 +438,30 @@ enum Holder<'a> {
     Terminal,
     Sidebar(Holding),
     Box(&'a Over),
+    Log(Beneath),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beneath {
+    Terminal,
+    Sidebar,
 }
 
 impl<'a> Holder<'a> {
-    fn of(side: SplitSide, over: Option<&'a Over>, holding: Holding) -> Holder<'a> {
+    fn of(side: SplitSide, over: Option<&'a Over>, log: bool, holding: Holding) -> Holder<'a> {
         if let Some(over) = over {
             assert_ne!(holding, Holding::Afloat, "nothing floats under a box");
             return Holder::Box(over);
         }
         match (holding, side) {
+            (Holding::Nothing | Holding::Press, SplitSide::Sidebar) if log => {
+                Holder::Log(Beneath::Sidebar)
+            }
+            (Holding::Nothing | Holding::Press, SplitSide::Session | SplitSide::Collapsed)
+                if log =>
+            {
+                Holder::Log(Beneath::Terminal)
+            }
             (holding @ Holding::Afloat, _) | (holding, SplitSide::Sidebar) => {
                 Holder::Sidebar(holding)
             }
@@ -466,6 +481,7 @@ impl<'a> Holder<'a> {
                 Reported::Focused
             }
             Holder::Sidebar(_)
+            | Holder::Log(_)
             | Holder::Box(
                 Over::Brief(_)
                 | Over::Ask(_)
@@ -1392,7 +1408,7 @@ impl App {
         };
         let over: Option<Over> = None;
         sidebar.focus(pane.keys(over.as_ref()), wall);
-        let reported = Holder::of(pane.side(), over.as_ref(), sidebar.holding()).reported();
+        let reported = Holder::of(pane.side(), over.as_ref(), false, sidebar.holding()).reported();
         let focused = true;
         let mut app = App {
             pane,
@@ -2253,6 +2269,7 @@ impl App {
     }
 
     fn tick(&mut self, now: Moment) {
+        self.sidebar.clock(now);
         let mut dirty = self.ticked(now.steady);
         self.alerting(now.steady);
         dirty |= self.sidebar.ticked(now, self.focused);
@@ -2516,6 +2533,7 @@ impl App {
                             true
                         }
                         Holder::Terminal => self.paste(&text) | left,
+                        Holder::Log(_) => left,
                         Holder::Box(_) => unreachable!("a box takes the paste"),
                     }
                 }
@@ -2629,16 +2647,6 @@ impl App {
             }
             None => {}
         }
-        if let Some(window) = &mut self.log
-            && !is_chord(chord)
-        {
-            match window.key(key, self.sidebar.notices()) {
-                log_window::Keyed::Nothing => {}
-                log_window::Keyed::Close => self.log = None,
-                log_window::Keyed::Yank(text) => self.yank(Some(text)),
-            }
-            return true;
-        }
         let ran_chord = self.chord(chord, now.system);
         assert_eq!(
             ran_chord,
@@ -2663,6 +2671,15 @@ impl App {
                 self.follow(asked, now);
                 true
             }
+            Holder::Log(_) => {
+                let window = self.log.as_mut().expect("the log holds the keys");
+                match window.key(key, self.sidebar.notices()) {
+                    log_window::Keyed::Nothing => {}
+                    log_window::Keyed::Close => self.log = None,
+                    log_window::Keyed::Yank(text) => self.yank(Some(text)),
+                }
+                true
+            }
             Holder::Box(_) => unreachable!("a box takes the key"),
         }
     }
@@ -2680,7 +2697,10 @@ impl App {
     }
 
     fn swap_focus(&mut self, now: SystemTime) {
-        let on_terminal = matches!(self.holder(), Holder::Terminal);
+        let on_terminal = matches!(
+            self.holder(),
+            Holder::Terminal | Holder::Log(Beneath::Terminal)
+        );
         self.give(
             if on_terminal {
                 SplitSide::Sidebar
@@ -4638,7 +4658,10 @@ impl App {
 
     fn step_to_sidebar(&mut self, now: SystemTime) {
         self.give(SplitSide::Sidebar, None, now);
-        let held = matches!(self.holder(), Holder::Sidebar(_));
+        let held = matches!(
+            self.holder(),
+            Holder::Sidebar(_) | Holder::Log(Beneath::Sidebar)
+        );
         assert!(
             held,
             "the sidebar holds the keys past the project's left edge"
@@ -4647,7 +4670,10 @@ impl App {
 
     #[must_use]
     fn cross(&mut self, across: Across, now: SystemTime) -> bool {
-        if !matches!(self.holder(), Holder::Terminal) {
+        if !matches!(
+            self.holder(),
+            Holder::Terminal | Holder::Log(Beneath::Terminal)
+        ) {
             if let Some(right) = self.viewed_mut() {
                 right.crossed_edge();
             }
@@ -5027,6 +5053,14 @@ impl App {
                 let on_terminal = matches!(self.holder(), Holder::Terminal);
                 assert!(on_terminal, "the opened view takes the keys");
             }
+            (Opener::LetGo, Holder::Log(_)) => {
+                self.give(self.pane.side().session(), None, now);
+                let beneath = matches!(self.holder(), Holder::Log(Beneath::Terminal));
+                assert!(
+                    beneath,
+                    "the opened view takes the keys once the log closes"
+                );
+            }
             (
                 Opener::LetGo,
                 Holder::Sidebar(
@@ -5043,7 +5077,12 @@ impl App {
     }
 
     fn holder(&self) -> Holder<'_> {
-        Holder::of(self.pane.side(), self.over.as_ref(), self.sidebar.holding())
+        Holder::of(
+            self.pane.side(),
+            self.over.as_ref(),
+            self.log.is_some(),
+            self.sidebar.holding(),
+        )
     }
 
     fn covered(&self) -> bool {
@@ -5051,7 +5090,7 @@ impl App {
             return true;
         }
         match self.holder() {
-            Holder::Box(_) | Holder::Sidebar(Holding::Afloat) => true,
+            Holder::Box(_) | Holder::Log(_) | Holder::Sidebar(Holding::Afloat) => true,
             Holder::Terminal
             | Holder::Sidebar(
                 Holding::Nothing
@@ -5132,8 +5171,8 @@ impl App {
 
     fn leave(&mut self, wall: SystemTime) {
         let leaves = match self.holder() {
-            Holder::Sidebar(_) => true,
-            Holder::Terminal | Holder::Box(_) => false,
+            Holder::Sidebar(_) | Holder::Log(Beneath::Sidebar) => true,
+            Holder::Terminal | Holder::Box(_) | Holder::Log(Beneath::Terminal) => false,
         };
         if leaves {
             self.give(self.pane.side().session(), None, wall);
@@ -9376,5 +9415,50 @@ mod tests {
         app.follow(Asked::Log(LogCommand::Dismiss), later);
         let toasts: Vec<&str> = app.sidebar.notices().toasts().map(Notice::text).collect();
         assert_eq!(toasts, ["folds: unread"], "dismiss takes the newest toast");
+    }
+
+    #[test]
+    fn the_open_log_holds_paste_and_focus_rather_than_the_view_beneath() {
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+        assert!(matches!(app.holder(), Holder::Terminal));
+        let paste = |app: &mut App, terminal: &mut TestTerminal, said: &str| {
+            let input = Event::Input(Input::Paste(said.to_owned()));
+            app.handle_at(input, terminal, now).unwrap();
+        };
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        paste(&mut app, &mut terminal, "hidden");
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Terminal)));
+        assert_eq!(app.reported, Reported::Unfocused, "the view is not focused");
+        assert!(
+            !home_prompt_text(&mut app, now.system).contains("hidden"),
+            "a paste lands nowhere under the log"
+        );
+        press_key(&mut app, &mut terminal, SWAP.0, SWAP.1, now);
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Sidebar)));
+        press_key(&mut app, &mut terminal, SWAP.0, SWAP.1, now);
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Terminal)));
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        paste(&mut app, &mut terminal, "shown");
+        assert!(matches!(app.holder(), Holder::Terminal));
+        assert_eq!(app.reported, Reported::Focused);
+        let prompt = home_prompt_text(&mut app, now.system);
+        assert!(
+            prompt.contains("shown") && !prompt.contains("hidden"),
+            "{prompt}"
+        );
     }
 }
