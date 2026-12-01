@@ -860,6 +860,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "voice")]
     #[test]
     fn the_keys_of_what_is_read_aloud_go_to_the_reader_and_only_ssh_blames_the_speakers() {
         let folder = tempfile::tempdir().expect("a folder");
@@ -902,6 +903,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn what_came_of_the_lock_says_which_lune_the_keys_are_for() {
         let folder = tempfile::tempdir().expect("a folder");
@@ -984,7 +986,37 @@ mod tests {
             desktop.heard(Heard::Holding(lock, Err("why".to_owned())), false),
             Taken::Holding { clicks }
         );
-        assert!(matches!(desktop.reader(), Reader::This));
+        assert_eq!(desktop.reads_aloud(), voiced::VOICE.is_ok());
         assert!(matches!(desktop.role, Role::Holder { socket: None, .. }));
+    }
+
+    #[cfg(not(feature = "voice"))]
+    #[test]
+    fn a_lune_without_a_voice_reads_nothing_aloud_whatever_it_holds() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (events, _heard) = crate::host::events();
+        let desktop = |role| Desktop {
+            serving: None,
+            role,
+            events: events.clone(),
+        };
+
+        let lock = File::create(folder.path().join("lock")).expect("a lock");
+        let socket = folder.path().join("nobody-hears.sock");
+        let roles = [
+            Role::Holder {
+                _lock: lock,
+                socket: None,
+                peers: Peers::default(),
+            },
+            Role::Peer(Reaching::to(socket, false, events.to_loop())),
+            Role::Undecided,
+            Role::Elsewhere,
+        ];
+        for role in roles {
+            let desktop = desktop(role);
+            assert!(matches!(desktop.reader(), Reader::Nobody(voiced::NO_VOICE)));
+            assert!(!desktop.reads());
+        }
     }
 }
