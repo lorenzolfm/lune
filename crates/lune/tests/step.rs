@@ -9,7 +9,7 @@ use lune::step::ACTING_DIVIDER;
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowRegistry, FlowSpec, PauseReason,
-    StepFailure, TerminalExit,
+    STEP_SAID_BYTES_MAX, StepFailure, TerminalExit,
 };
 use lune_domain::projects::{ViewId, WorktreeId};
 use rustix::fs::{Mode, OFlags};
@@ -476,13 +476,15 @@ fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
 }
 
 #[test]
-fn a_step_whose_agent_fails_leaves_the_agent_s_words_for_luned() {
+fn a_step_whose_agent_fails_shows_all_its_words_and_leaves_them_folded_for_luned() {
     let dir = tempfile::tempdir().unwrap();
     let failure_out = dir.path().join("failure.json");
+    let trace = "0".repeat(STEP_SAID_BYTES_MAX);
+    let stderr = format!("error: unknown option '--bogus'\n  try --help\n{trace}\n");
     write_script(
         dir.path(),
         "claude",
-        "#!/bin/sh\necho \"error: unknown option '--bogus'\" >&2\nexit 2\n",
+        &format!("#!/bin/sh\nprintf '%s' \"{stderr}\" >&2\nexit 2\n"),
     );
     let output = step_command(dir.path(), "claude")
         .arg("--failure-out")
@@ -490,10 +492,20 @@ fn a_step_whose_agent_fails_leaves_the_agent_s_words_for_luned() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert_eq!(
-        luned::flows::store::read_step_failure(&failure_out),
-        Ok(Some(StepFailure::said("error: unknown option '--bogus'")))
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(shown.contains(&format!("error: {stderr}")), "{shown}");
+
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    assert_eq!(failure, Some(StepFailure::said(&stderr)));
+    let Some(StepFailure::Said(said)) = &failure else {
+        panic!("the step says why it failed: {failure:?}");
+    };
+    assert!(
+        said.as_str()
+            .starts_with("error: unknown option '--bogus' try --help 000"),
+        "{said:?}"
     );
+    assert!(said.as_str().len() <= STEP_SAID_BYTES_MAX);
 }
 
 #[test]

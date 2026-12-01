@@ -16,8 +16,9 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
-    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_TIMEOUT_SECS_DEFAULT,
-    STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN, SessionId, StepFailure,
+    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_SAID_NOTHING,
+    STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN, SessionId,
+    StepFailure,
 };
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::program::Alone;
@@ -296,7 +297,9 @@ impl Stopping {
 
     fn requested(&self) -> Option<Unfinished> {
         if self.signalled() {
-            return Some(StepFailure::said("the step was interrupted by a signal").into());
+            return Some(Unfinished::Said(
+                "the step was interrupted by a signal".to_owned(),
+            ));
         }
         let file = self.file.as_ref()?;
         if !file.exists() {
@@ -318,20 +321,31 @@ impl Stopping {
 
 enum Unfinished {
     StoppedByFlow(String),
-    Failed(StepFailure),
+    TimedOut(NonZeroU64),
+    Said(String),
 }
 
-impl From<StepFailure> for Unfinished {
-    fn from(failure: StepFailure) -> Unfinished {
-        Unfinished::Failed(failure)
+impl Unfinished {
+    fn failure(&self) -> Option<StepFailure> {
+        match self {
+            Unfinished::StoppedByFlow(_) => None,
+            Unfinished::TimedOut(limit_secs) => Some(StepFailure::TimedOut {
+                limit_secs: *limit_secs,
+            }),
+            Unfinished::Said(why) => Some(StepFailure::said(why)),
+        }
     }
 }
 
 impl fmt::Display for Unfinished {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unfinished::StoppedByFlow(why) => f.write_str(why),
-            Unfinished::Failed(failure) => failure.fmt(f),
+            Unfinished::Said(why) if why.trim().is_empty() => f.write_str(STEP_SAID_NOTHING),
+            Unfinished::StoppedByFlow(why) | Unfinished::Said(why) => f.write_str(why),
+            Unfinished::TimedOut(limit_secs) => StepFailure::TimedOut {
+                limit_secs: *limit_secs,
+            }
+            .fmt(f),
         }
     }
 }
@@ -354,15 +368,17 @@ pub fn run(args: &StepArgs) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(unfinished) => {
-            let why = unfinished.to_string();
-            if let Unfinished::Failed(failure) = &unfinished {
+            let failure = unfinished.failure();
+            if let Some(failure) = &failure {
                 leave_failure(args.failure_out.as_deref(), failure);
             }
-            renderer.note(&format!("\nerror: {why}"));
+            renderer.note(&format!("\nerror: {unfinished}"));
+            let status =
+                failure.map_or_else(|| unfinished.to_string(), |failure| failure.to_string());
             renderer.raw(&osc_7501_error(
                 args.harness.into_harness(),
                 step.stage,
-                &why,
+                &status,
             ));
             ExitCode::FAILURE
         }
@@ -477,7 +493,7 @@ fn execute(
     assert!(!step.stage.is_empty(), "stage label is non-empty");
     let pi_session = step.pi_session.as_ref();
     if let (Some(out_path), Some(session)) = (step.session_out, pi_session) {
-        write_session_id(out_path, session).map_err(StepFailure::said)?;
+        write_session_id(out_path, session).map_err(Unfinished::Said)?;
     }
     let turns = TurnPlan {
         harness: step.harness,
@@ -489,7 +505,7 @@ fn execute(
     };
     renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
     renderer.raw(&osc_7501_working(harness, step.stage));
-    renderer.failure().map_err(StepFailure::said)?;
+    renderer.failure().map_err(Unfinished::Said)?;
 
     let first = run_turn(&turns, &step.prompt, pi_session, stopping, renderer)?;
     let summary = match &step.followup {
@@ -497,21 +513,20 @@ fn execute(
         Some(followup) => {
             let resume = pi_session.or(first.session_id.as_ref());
             let Some(handle) = resume else {
-                return Err(StepFailure::said(format!(
+                return Err(Unfinished::Said(format!(
                     "{} emitted no session_id on turn 1; cannot resume for turn 2",
                     harness.program()
-                ))
-                .into());
+                )));
             };
             renderer.note(&format!("\n{ACTING_DIVIDER}"));
             renderer.raw(&osc_7501_working(harness, step.stage));
-            renderer.failure().map_err(StepFailure::said)?;
+            renderer.failure().map_err(Unfinished::Said)?;
             run_turn(&turns, followup, Some(handle), stopping, renderer)?.summary
         }
     };
     let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));
-    Ok(renderer.failure().map_err(StepFailure::said)?)
+    renderer.failure().map_err(Unfinished::Said)
 }
 
 #[must_use]
@@ -693,7 +708,7 @@ fn run_turn(
     #[cfg(target_os = "linux")]
     luned::program::ends_with_its_starter(&mut command);
     let mut agent = Alone::started(&mut command).map_err(|error| {
-        StepFailure::said(format!(
+        Unfinished::Said(format!(
             "{} could not be started: {error}",
             harness.program()
         ))
@@ -746,23 +761,15 @@ fn run_turn(
         }
         let now = Instant::now();
         let Some(deadline_remaining) = plan.deadline.checked_duration_since(now) else {
-            failure = Some(
-                StepFailure::TimedOut {
-                    limit_secs: plan.limit_secs,
-                }
-                .into(),
-            );
+            failure = Some(Unfinished::TimedOut(plan.limit_secs));
             break;
         };
         let Some(idle_remaining) = (last_heard + plan.idle_max).checked_duration_since(now) else {
-            failure = Some(
-                StepFailure::said(format!(
-                    "{} was idle: it printed nothing for {}s",
-                    harness.program(),
-                    plan.idle_max.as_secs()
-                ))
-                .into(),
-            );
+            failure = Some(Unfinished::Said(format!(
+                "{} was idle: it printed nothing for {}s",
+                harness.program(),
+                plan.idle_max.as_secs()
+            )));
             break;
         };
         match line_rx.recv_timeout(deadline_remaining.min(idle_remaining).min(STOP_POLL)) {
@@ -770,7 +777,7 @@ fn run_turn(
                 last_heard = Instant::now();
                 failure = heard_line(plan, &line, &mut heard, renderer)
                     .err()
-                    .map(|why| StepFailure::said(why).into());
+                    .map(Unfinished::Said);
                 if failure.is_some() {
                     break;
                 }
@@ -780,10 +787,10 @@ fn run_turn(
                 break;
             }
             Ok(LineItem::Error(error)) => {
-                failure = Some(
-                    StepFailure::said(format!("{} stream error: {error}", harness.program()))
-                        .into(),
-                );
+                failure = Some(Unfinished::Said(format!(
+                    "{} stream error: {error}",
+                    harness.program()
+                )));
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -792,50 +799,46 @@ fn run_turn(
                         Ok(true) => exited_at = Some(Instant::now()),
                         Ok(false) => {}
                         Err(error) => {
-                            failure = Some(StepFailure::said(error).into());
+                            failure = Some(Unfinished::Said(error));
                             break;
                         }
                     }
                 }
                 if exited_at.is_some_and(|at| at.elapsed() >= CHILD_WAIT_MAX) {
-                    signal_group(&agent, Signal::KILL).map_err(StepFailure::said)?;
+                    signal_group(&agent, Signal::KILL).map_err(Unfinished::Said)?;
                 }
             }
         }
     }
     if failure.is_none() && !ended {
-        failure = Some(
-            StepFailure::said(format!(
-                "{} streamed past the turn's bound",
-                harness.program()
-            ))
-            .into(),
-        );
+        failure = Some(Unfinished::Said(format!(
+            "{} streamed past the turn's bound",
+            harness.program()
+        )));
     }
     if let Some(why) = failure {
         drop(line_rx);
         renderer.finish();
-        end_group(&mut agent, stopping).map_err(StepFailure::said)?;
+        end_group(&mut agent, stopping).map_err(Unfinished::Said)?;
         return Err(why);
     }
 
     renderer.finish();
     stdout_thread
         .join()
-        .map_err(|_| StepFailure::said(format!("{} stdout reader panicked", harness.program())))?;
-    let status = wait_child(&mut agent, plan.deadline, stopping).map_err(StepFailure::said)?;
+        .map_err(|_| Unfinished::Said(format!("{} stdout reader panicked", harness.program())))?;
+    let status = wait_child(&mut agent, plan.deadline, stopping).map_err(Unfinished::Said)?;
     let stderr_text = match stderr_rx.recv_timeout(CHILD_WAIT_MAX) {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => {
-            return Err(StepFailure::said(format!(
+            return Err(Unfinished::Said(format!(
                 "{} stderr read error: {error}",
                 harness.program()
-            ))
-            .into());
+            )));
         }
         Err(_) => String::new(),
     };
-    renderer.failure().map_err(StepFailure::said)?;
+    renderer.failure().map_err(Unfinished::Said)?;
     let summary = interpret_turn(
         harness,
         status,
@@ -843,7 +846,7 @@ fn run_turn(
         &stderr_text,
         heard.unparsed_lines,
     )
-    .map_err(StepFailure::said)?;
+    .map_err(Unfinished::Said)?;
     Ok(Turn {
         session_id: heard.session_id,
         summary,

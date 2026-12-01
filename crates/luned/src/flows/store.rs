@@ -27,7 +27,7 @@ const FILE_BYTES_MAX: usize = 4 * 1024 * 1024;
 const RUN_FILES_MAX: usize = 4096;
 
 const _: () = assert!(FILE_BYTES_MAX > 0);
-const _: () = assert!(RUN_FILES_MAX >= FLOWS_MAX * 5);
+const _: () = assert!(RUN_FILES_MAX >= FLOWS_MAX * 6);
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 
 pub struct FlowStore {
