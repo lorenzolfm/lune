@@ -153,6 +153,12 @@ luned which terminals the worktree's views are (`Show`) and then reads their
 frames from lune-mux itself. For one on another machine, and for the phone,
 luned relays them (`Frames`).
 
+The hardware in use on the status bar comes another way too. Every 3s, lune
+asks luned for the share of CPU and memory in use on the machine it shows
+(`Hardware`). For another machine, luned asks that machine's luned over the
+bridge. A luned reads its machine only when asked, so the reading costs nothing
+while no lune shows it.
+
 ### Other machines
 
 `lune ssh <destination>` adds a line to the `hosts` file. luned runs

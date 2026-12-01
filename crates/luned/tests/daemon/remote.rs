@@ -8,6 +8,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use lune_protocol::said::Said;
+use lune_protocol::telemetry::UsedPermille;
 use lune_protocol::watch::{HostVersion, WatchedAfter, WatchedLocalAfter};
 use lune_waits::{Began, QUIET, Span, eventually};
 use luned::api::keep_checks_response::{Failed, failed};
@@ -18,11 +19,13 @@ use luned::api::remote::unreached::{self, Stopped};
 use luned::api::remote::{self, Reached};
 use luned::api::{
     self, AskRequest, AskReviewRequest, ClientWaiter, DaemonStanding, FileIssueRequest,
-    IssueRepositoriesRequest, IssueRepository, KeepChecksRequest, KeepImageRequest,
-    ListContentsRequest, ListRepositoriesRequest, ListSkillsRequest, On, PasteRequest,
-    PrintedFile as File, TranscriptEndsRequest, WatchChangesRequest, WatchLocalChangesRequest,
+    HardwareRequest, IssueRepositoriesRequest, IssueRepository, KeepChecksRequest,
+    KeepImageRequest, ListContentsRequest, ListRepositoriesRequest, ListSkillsRequest, On,
+    PasteRequest, PrintedFile as File, TranscriptEndsRequest, WatchChangesRequest,
+    WatchLocalChangesRequest,
 };
 use luned::asks::{Asked, ReviewAsk, Step, Turn};
+use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::Filed;
 use luned::links::{self, At, Link, Pasted, Readied, Ready, Unready, Wanted, Work};
@@ -1830,6 +1833,39 @@ fn another_machine_s_repositories_are_listed_there() {
         assert!(listed.starts_with("far: ") && listed.ends_with(&format!(" -- {notes}\n")));
         let relative = daemon.list_contents(contents("notes")).await.unwrap_err();
         assert_eq!(relative.code(), Code::InvalidArgument, "{relative:?}");
+    });
+}
+
+#[test]
+fn another_machine_s_hardware_in_use_is_read_there() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let on = |destination: &str| {
+        Some(On {
+            destination: destination.to_owned(),
+        })
+    };
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        for on in [None, on("far")] {
+            let read = daemon.hardware(HardwareRequest { on }).await.unwrap();
+            let used = Use::parse_api(&read.into_inner()).unwrap();
+            assert_ne!(used.memory, UsedPermille::ZERO);
+        }
+        let nowhere = HardwareRequest { on: on("nowhere") };
+        let nowhere = daemon.hardware(nowhere).await.unwrap_err();
+        assert_eq!(nowhere.code(), Code::Unavailable, "{nowhere:?}");
     });
 }
 

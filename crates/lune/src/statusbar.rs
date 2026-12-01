@@ -7,6 +7,7 @@ use lune_protocol::github::Verdict;
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
 };
+use luned::hardware::Use;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -121,6 +122,7 @@ pub struct Snapshot {
     pub away: bool,
     pub tallies: CollapsedTallies,
     pub machine: Option<String>,
+    pub hardware: Option<Use>,
     pub project: Option<ProjectInfo>,
     pub worktree: Option<WorktreeInfo>,
     pub view: Option<ViewInfo>,
@@ -131,6 +133,7 @@ pub struct Snapshot {
 enum FitTier {
     Full,
     NoResets,
+    NoHardware,
     NoBranch,
     NoView,
     NoGitDetails,
@@ -142,7 +145,7 @@ enum FitTier {
 }
 
 impl FitTier {
-    const WHOLE: [Self; 3] = [Self::Full, Self::NoResets, Self::NoBranch];
+    const WHOLE: [Self; 4] = [Self::Full, Self::NoResets, Self::NoHardware, Self::NoBranch];
 
     const TIGHTEST_WHOLE: Self = Self::WHOLE[Self::WHOLE.len() - 1];
 
@@ -177,7 +180,7 @@ impl FitTier {
     }
 
     const fn show_branch(self) -> bool {
-        (self as u8) <= (Self::NoResets as u8)
+        (self as u8) <= (Self::NoHardware as u8)
     }
 
     const fn show_git_status(self) -> bool {
@@ -185,7 +188,7 @@ impl FitTier {
     }
 
     const fn show_changed(self) -> bool {
-        (self as u8) <= (Self::NoResets as u8)
+        (self as u8) <= (Self::NoHardware as u8)
     }
 
     const fn show_pr(self) -> bool {
@@ -193,7 +196,7 @@ impl FitTier {
     }
 
     const fn show_pr_marks(self) -> bool {
-        (self as u8) <= (Self::NoResets as u8)
+        (self as u8) <= (Self::NoHardware as u8)
     }
 
     const fn show_view(self) -> bool {
@@ -210,6 +213,10 @@ impl FitTier {
 
     const fn show_resets(self) -> bool {
         matches!(self, Self::Full)
+    }
+
+    const fn show_hardware(self) -> bool {
+        (self as u8) <= (Self::NoResets as u8)
     }
 }
 
@@ -403,6 +410,9 @@ fn build(
 
     let mut right: Vec<Span<'static>> = Vec::new();
     let mut cadence = Cadence::default();
+    if let Some(hardware) = build_hardware(snapshot, policy) {
+        push_segment(&mut right, hardware);
+    }
     if let Some(context) = build_context(snapshot, policy) {
         push_segment(&mut right, context);
     }
@@ -673,6 +683,26 @@ fn build_view(
         return None;
     }
     spans.push(Span::styled(shown, label_style));
+    Some(spans)
+}
+
+fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
+    if !policy.tier().show_hardware() {
+        return None;
+    }
+    let Use { cpu, memory } = snapshot.hardware?;
+    let mut spans = Vec::new();
+    for (index, (label, used)) in [("cpu", cpu), ("mem", memory)].into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(DOT_SEP, Style::new().fg(moonlight::MUTE)));
+        }
+        spans.push(Span::styled(label, Style::new().fg(moonlight::MUTE)));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            format_percent(used, false),
+            pressure_style(used),
+        ));
+    }
     Some(spans)
 }
 
@@ -979,6 +1009,7 @@ mod tests {
             away: false,
             tallies: CollapsedTallies::default(),
             machine: None,
+            hardware: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::BLUE,
@@ -1119,6 +1150,74 @@ mod tests {
         assert!(cut_label_widths > 0);
     }
 
+    fn in_use(cpu: u16, memory: u16) -> Use {
+        Use {
+            cpu: UsedPermille::try_new(cpu).unwrap(),
+            memory: UsedPermille::try_new(memory).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_machine_s_hardware_in_use_shows_with_the_other_gauges() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mut snapshot = full_snapshot(wall);
+        snapshot.machine = Some("vps".to_owned());
+        snapshot.hardware = Some(in_use(123, 870));
+        let area = Rect::new(0, 0, 200, 1);
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        assert!(row.contains(" › vps:lune › "), "{row}");
+        assert!(
+            row.contains("─ cpu 12% · mem 87% › 1.9%/1M › 5h 35% 2h10m"),
+            "{row}"
+        );
+        let style_at = |text: &str| {
+            let at = row.find(text).unwrap();
+            let column = u16::try_from(row[..at].width()).unwrap();
+            buffer[(column, 0)].style()
+        };
+        assert_eq!(style_at("12%").fg, Some(moonlight::GREEN));
+        assert_eq!(style_at("87%").fg, Some(moonlight::RED));
+        assert_eq!(style_at("cpu").fg, Some(moonlight::MUTE));
+
+        snapshot.hardware = None;
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        assert!(!row.contains("cpu"), "{row}");
+        assert!(row.contains("─ 1.9%/1M"), "{row}");
+    }
+
+    #[test]
+    fn the_hardware_in_use_goes_before_the_branch_and_before_a_label_is_cut() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mut snapshot = full_snapshot(wall);
+        snapshot.hardware = Some(in_use(500, 250));
+        snapshot.worktree.as_mut().unwrap().branch = Some("a-branch".to_owned());
+        let label = "Debug and fix the status line telemetry for Claude Code and Codex";
+        snapshot.view.as_mut().unwrap().label = label.to_owned();
+        let mut branch_alone = 0;
+        let mut both = 0;
+        for width in 0..260u16 {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&buffer, area);
+            let shown = row.contains("cpu 50% · mem 25%");
+            assert_eq!(shown, row.contains("cpu"), "width={width}: {row}");
+            if !shown {
+                branch_alone += usize::from(row.contains("(a-branch)"));
+                continue;
+            }
+            both += 1;
+            assert!(row.contains("(a-branch)"), "width={width}: {row}");
+            assert!(row.contains(label), "width={width}: {row}");
+        }
+        assert!(both > 0);
+        assert!(branch_alone > 0);
+    }
+
     #[test]
     fn a_window_that_has_reset_is_not_shown_and_the_bar_wakes_when_one_resets() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
@@ -1190,6 +1289,7 @@ mod tests {
                 busy: 3,
             },
             machine: Some("vps".to_owned()),
+            hardware: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::MAUVE,

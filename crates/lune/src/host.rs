@@ -66,6 +66,7 @@ use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
 use crate::embedded;
 use crate::folds::{self, Folds};
+use crate::hardware;
 use crate::home::{self, Home};
 use crate::images::{self, Went};
 use crate::input;
@@ -246,6 +247,10 @@ pub enum Event {
     Checks {
         menu: MenuId,
         checks: Result<checks::Failing, String>,
+    },
+    Hardware {
+        on: Machine,
+        used: Result<luned::hardware::Use, String>,
     },
     Rebased {
         menu: MenuId,
@@ -818,6 +823,7 @@ pub struct App {
     drawn_aloud: Spots<aloud::Button>,
     drawn_bar_links: Spots<pull::Link>,
     last_usage: Option<(agents::Harness, AgentUsage)>,
+    hardware: hardware::Poll,
     pointer: Option<Position>,
     pointer_shape: Option<embedded::PointerShape>,
     pending_graphics: Vec<u8>,
@@ -1266,6 +1272,7 @@ impl App {
             drawn_aloud: Spots::default(),
             drawn_bar_links: Spots::default(),
             last_usage: None,
+            hardware: hardware::Poll::default(),
             pointer: None,
             pointer_shape: None,
             pending_graphics: Vec::new(),
@@ -1759,6 +1766,7 @@ impl App {
                 self.follow(asked, now);
                 true
             }
+            Event::Hardware { on, used } => self.hardware.heard(&on, used, now.steady),
             Event::Rebased { menu, rebased } => {
                 let asked = self.sidebar.rebased(menu, rebased);
                 self.follow(asked, now);
@@ -1952,6 +1960,7 @@ impl App {
         self.sidebar.status_bar(
             &target,
             self.last_usage.as_ref(),
+            self.hardware.used(target.machine()),
             sidebar_focused,
             sidebar_collapsed,
             wall,
@@ -2034,6 +2043,7 @@ impl App {
         picker
             .into_iter()
             .chain(self.alerts.due())
+            .chain(self.hardware.due())
             .chain(shows)
             .chain(home)
             .min()
@@ -2204,6 +2214,15 @@ impl App {
             Some(Right::Worktree(right)) => right.ticked(),
             Some(Right::Home(_)) => self.ask_work(now),
             None => {}
+        }
+        self.ask_hardware(now);
+    }
+
+    fn ask_hardware(&mut self, now: Instant) {
+        let target = self.right_target();
+        let on = target.machine();
+        if self.hardware.ask(on, now) {
+            hardware::fetch(&self.luned, on, &self.events);
         }
     }
 
@@ -8404,7 +8423,9 @@ mod tests {
         )
         .unwrap();
         let wall = at(Duration::ZERO).system;
-        let bar = app.sidebar.status_bar(&on_agent, None, false, false, wall);
+        let bar = app
+            .sidebar
+            .status_bar(&on_agent, None, None, false, false, wall);
         let view = bar.view.as_ref().unwrap();
         assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
         let model = view.telemetry.as_ref().unwrap().model().unwrap();
@@ -8422,7 +8443,9 @@ mod tests {
         )
         .unwrap();
         let wall = at(later).system;
-        let bar = app.sidebar.status_bar(&on_agent, None, false, false, wall);
+        let bar = app
+            .sidebar
+            .status_bar(&on_agent, None, None, false, false, wall);
         assert!(bar.view.is_some());
         assert_eq!(
             labels(&bar),
@@ -8432,7 +8455,7 @@ mod tests {
         let on_welcome = on_view(viewed::FocusedView::Welcome);
         let bar = app
             .sidebar
-            .status_bar(&on_welcome, None, false, false, wall);
+            .status_bar(&on_welcome, None, None, false, false, wall);
         assert_eq!(
             labels(&bar),
             Some((agents::Harness::Antigravity, vec!["5h".to_owned()]))
@@ -8480,7 +8503,7 @@ mod tests {
         };
         let bar = app
             .sidebar
-            .status_bar(&on_welcome, None, false, false, wall);
+            .status_bar(&on_welcome, None, None, false, false, wall);
         let (harness, usage) = bar.fallback_usage.as_ref().unwrap();
         assert_eq!(*harness, agents::Harness::Antigravity);
         assert_eq!(usage.windows()[0].label.as_str(), "5h");

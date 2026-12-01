@@ -448,7 +448,8 @@ fn a_lune_whose_luned_is_stopped_as_it_starts_reaches_the_one_started_in_its_pla
         let stopped = eventually("lune starts a luned", || {
             fs::read_to_string(&spawned)
                 .ok()?
-                .trim()
+                .lines()
+                .next()?
                 .parse::<u32>()
                 .ok()
         });
@@ -1030,6 +1031,13 @@ impl Daemon for StandIn {
         _: Request<api::ListFlowsRequest>,
     ) -> Result<Response<api::ListFlowsResponse>, Status> {
         Err(Status::unimplemented("a stand-in lists no flows"))
+    }
+
+    async fn hardware(
+        &self,
+        _: Request<api::HardwareRequest>,
+    ) -> Result<Response<api::HardwareResponse>, Status> {
+        Err(Status::unimplemented("a stand-in reads no hardware"))
     }
 
     type PrunesStream = tokio_stream::Empty<Result<PrunesResponse, Status>>;
