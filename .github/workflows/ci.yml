@@ -381,10 +381,7 @@ jobs:
         run: |
           sudo pkill -f sample.sh || true
           echo "samples: $(wc -l < "$RUNNER_TEMP/inotify.log")"
-          echo "--- top 15 by total"
-          sort -t= -k2 -n -r "$RUNNER_TEMP/inotify.log" | head -15
-          echo "--- first 3"
-          head -3 "$RUNNER_TEMP/inotify.log"
+          cat "$RUNNER_TEMP/inotify.log"
 
       - *attic-push
 
