@@ -5874,6 +5874,13 @@ mod tests {
         written.borrow().len() > before
     }
 
+    fn painted_at(app: &App) -> Moment {
+        let Pacing::Drawn { painted, .. } = &app.pacing else {
+            panic!("the app has painted a frame");
+        };
+        painted.at
+    }
+
     #[test]
     fn an_idle_app_with_a_busy_agent_off_screen_draws_no_frames() {
         let (mut terminal, written) = test_terminal(80, 8);
@@ -7975,7 +7982,7 @@ mod tests {
 
         let resized = Rect::new(0, 0, 92, 14);
         let (mut resized_terminal, resized_written) = test_terminal(resized.width, resized.height);
-        let later = Moment::now() + sidebar::SPIN;
+        let later = painted_at(&app) + sidebar::SPIN;
         app.tick(later);
         assert!(drew(
             &mut app,
@@ -8020,7 +8027,6 @@ mod tests {
     fn public_paint_syncs_aloud_state_before_drawing() {
         let (mut terminal, _written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
-        let now = Moment::now();
 
         assert!(app.sidebar.aloud(Some(aloud::Shown::Fetching {
             got: 0,
@@ -8032,7 +8038,9 @@ mod tests {
         assert_eq!(app.sidebar.aloud_buttons(), &crate::spots::Spots::default());
 
         app.pacing.mark_dirty();
-        app.draw_due(&mut terminal, now + FRAME_INTERVAL).unwrap();
+        let painted = painted_at(&app);
+        app.draw_due(&mut terminal, painted + FRAME_INTERVAL)
+            .unwrap();
     }
 
     #[test]
