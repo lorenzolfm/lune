@@ -206,7 +206,7 @@ struct File {
     status_since: SystemTime,
     proc_start: Option<process::Start>,
     entrypoint: Option<Said>,
-    name: Option<Name>,
+    name: Option<Said>,
     telemetry: Option<AgentTelemetry>,
 }
 
@@ -248,8 +248,7 @@ impl File {
         let name = raw
             .name
             .and_then(|text| Said::new(text.trim().to_owned()))
-            .filter(|text| text.len() <= NAME_BYTES_MAX)
-            .map(|text| Name { text, source: None });
+            .filter(|text| text.len() <= NAME_BYTES_MAX);
         let telemetry = raw.telemetry.as_ref().and_then(parse_telemetry);
         Ok(File {
             session_id: raw.session_id,
@@ -444,16 +443,12 @@ impl File {
 }
 
 fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> ReportedAgent {
-    if let Some(name) = &file.name {
-        assert_eq!(name.source, None, "pi names have no source");
-        assert!(name.given().is_some(), "a pi name is a given name");
-    }
     let update = file.update();
     let sighting = Sighting {
         session_id: Some(file.session_id),
         cwd: file.cwd,
         started_at: Some(process.started),
-        name: file.name,
+        name: file.name.map(|text| Name { text, source: None }),
         entrypoint: file.entrypoint,
         terminal: process.terminal,
     };
@@ -591,13 +586,12 @@ mod tests {
             serde_json::from_str(include_str!("statuses/fixtures/pi/extension.json")).unwrap();
         let name_of = |said: &serde_json::Value| {
             let file = File::parse(serde_json::from_value(said.clone()).unwrap()).unwrap();
-            file.name
-                .map(|name| (name.text.as_str().to_owned(), name.source))
+            file.name.map(|name| name.as_str().to_owned())
         };
         let steps = &recorded["steps"];
         assert_eq!(
             name_of(&steps["start"]),
-            Some(("lune recording".to_owned(), None)),
+            Some("lune recording".to_owned()),
             "pi started with --name"
         );
         assert_eq!(name_of(&steps["error"]), None, "pi started with no name");
@@ -610,7 +604,7 @@ mod tests {
         longest["name"] = format!(" {} ", "x".repeat(NAME_BYTES_MAX)).into();
         assert_eq!(
             name_of(&longest),
-            Some(("x".repeat(NAME_BYTES_MAX), None)),
+            Some("x".repeat(NAME_BYTES_MAX)),
             "the bound is on the trimmed name"
         );
         assert!(

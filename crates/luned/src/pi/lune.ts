@@ -320,10 +320,14 @@ type TelemetrySnapshot = {
   readonly costUsd?: number;
 };
 
+declare const piName: unique symbol;
+
+type PiName = string & { readonly [piName]: true };
+
 type Snapshot = {
   readonly phase: Phase;
   readonly promptOpen: boolean;
-  readonly name?: string;
+  readonly name?: PiName;
   readonly telemetry?: TelemetrySnapshot;
 };
 
@@ -370,7 +374,7 @@ type OutboundFile = OutboundReport & {
   readonly procStart?: string;
   readonly phase: PersistedPhase;
   readonly promptOpen: boolean;
-  readonly name?: string;
+  readonly name?: PiName;
   readonly telemetry?: TelemetrySnapshot;
 };
 
@@ -537,9 +541,6 @@ function serializeOutbound(
   since: number,
   started: string | undefined,
 ): OutboundFile {
-  if (snapshot.name !== undefined) {
-    invariant(snapshot.name === parseName(snapshot.name), "a written name is a parsed name");
-  }
   const report = serializeReport(currentReport(snapshot.phase, snapshot.promptOpen));
   return {
     sessionId: identity.sessionId,
@@ -812,14 +813,14 @@ function readSessionCost(ctx: Context): number | undefined {
   return found ? total : undefined;
 }
 
-function parseName(raw: unknown): string | undefined {
+function parseName(raw: unknown): PiName | undefined {
   if (typeof raw !== "string" || raw.length > NAME_RAW_CODE_UNITS_MAX) return undefined;
   const name = nonEmptyTrimmed(raw);
   if (name === undefined || !name.isWellFormed()) return undefined;
-  return Buffer.byteLength(name, "utf8") <= NAME_BYTES_MAX ? name : undefined;
+  return Buffer.byteLength(name, "utf8") <= NAME_BYTES_MAX ? (name as PiName) : undefined;
 }
 
-function readName(ctx: Context): string | undefined {
+function readName(ctx: Context): PiName | undefined {
   return parseName(quietly(() => ctx.sessionManager.getSessionName?.()));
 }
 
