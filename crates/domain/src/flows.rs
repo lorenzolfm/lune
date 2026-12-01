@@ -5787,6 +5787,17 @@ mod tests {
         };
         rejects(&|run| run["policy"]["step_timeout_secs"] = serde_json::json!(0));
         rejects(&|run| run["policy"]["step_idle_secs"] = serde_json::json!(0));
+        let mut before_idle_limit = saved.clone();
+        before_idle_limit["flows"][0]["policy"]
+            .as_object_mut()
+            .unwrap()
+            .remove("step_idle_secs")
+            .unwrap();
+        let loaded = serde_json::from_value::<FlowRegistry>(before_idle_limit).unwrap();
+        assert_eq!(
+            loaded.get(wt(14)).unwrap().policy.step_idle_secs,
+            STEP_IDLE_SECS_DEFAULT
+        );
         rejects(&|run| run["harness"] = serde_json::json!("opencode"));
         for harness in Harness::ALL {
             let mut raw = saved.clone();

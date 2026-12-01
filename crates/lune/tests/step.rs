@@ -338,7 +338,7 @@ fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap
         done\n";
     write_script(dir.path(), "claude", body);
     let mut child = step_command(dir.path(), "claude")
-        .args(["--idle-secs", "3", "--timeout-secs", "5"])
+        .args(["--idle-secs", "3", "--timeout-secs", "8"])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

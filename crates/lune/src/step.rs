@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -13,7 +14,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SessionId};
+use lune_domain::flows::{
+    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_TIMEOUT_SECS_DEFAULT,
+    STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN, SessionId,
+};
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::program::Alone;
 use rustix::process::Signal;
@@ -26,7 +30,7 @@ pub const TIMEOUT_SECS_DEFAULT: u64 = STEP_TIMEOUT_SECS_DEFAULT;
 
 pub const TIMEOUT_SECS_MIN: u64 = 1;
 
-pub const TIMEOUT_SECS_MAX: u64 = 4 * 3600;
+pub const TIMEOUT_SECS_MAX: u64 = STEP_TIMEOUT_SECS_MAX;
 
 pub const IDLE_SECS_DEFAULT: u64 = STEP_IDLE_SECS_DEFAULT;
 
@@ -111,6 +115,18 @@ const _: () = assert!(TIMEOUT_SECS_MIN <= TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(TIMEOUT_SECS_DEFAULT <= TIMEOUT_SECS_MAX);
 const _: () = assert!(IDLE_SECS_MIN <= IDLE_SECS_DEFAULT);
 const _: () = assert!(IDLE_SECS_DEFAULT <= IDLE_SECS_MAX);
+const _: () = assert!(
+    TIMEOUT_SECS_MIN <= STEP_TIMEOUT_SECS_MIN,
+    "_step accepts every step_timeout_secs a flow policy accepts"
+);
+const _: () = assert!(
+    IDLE_SECS_MIN <= STEP_IDLE_SECS_MIN,
+    "_step accepts every step_idle_secs a flow policy accepts"
+);
+const _: () = assert!(
+    STEP_IDLE_SECS_MAX <= IDLE_SECS_MAX,
+    "_step accepts every step_idle_secs a flow policy accepts"
+);
 const _: () = assert!(LINE_BYTES_MAX > 0);
 const _: () = assert!(LINE_QUEUE_MAX > 0);
 const _: () = assert!(LINE_QUEUE_MAX * LINE_BYTES_MAX <= QUEUED_BYTES_MAX);
@@ -289,8 +305,7 @@ pub fn run(args: &StepArgs) -> ExitCode {
     let timeout = match validate_secs(
         "timeout_secs",
         args.timeout_secs,
-        TIMEOUT_SECS_MIN,
-        TIMEOUT_SECS_MAX,
+        TIMEOUT_SECS_MIN..=TIMEOUT_SECS_MAX,
     ) {
         Ok(timeout) => timeout,
         Err(why) => {
@@ -298,8 +313,8 @@ pub fn run(args: &StepArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let idle = match validate_secs("idle_secs", args.idle_secs, IDLE_SECS_MIN, IDLE_SECS_MAX) {
-        Ok(idle) => idle,
+    let idle_max = match validate_secs("idle_secs", args.idle_secs, IDLE_SECS_MIN..=IDLE_SECS_MAX) {
+        Ok(idle_max) => idle_max,
         Err(why) => {
             eprintln!("lune _step: {why}");
             return ExitCode::FAILURE;
@@ -350,7 +365,7 @@ pub fn run(args: &StepArgs) -> ExitCode {
         pi_session: pi_session.as_ref(),
         session_out: args.session_out.as_deref(),
         deadline: Instant::now() + timeout,
-        idle,
+        idle_max,
     };
     let result = execute(&step, &stopping, &mut renderer);
     match result {
@@ -363,10 +378,14 @@ pub fn run(args: &StepArgs) -> ExitCode {
     }
 }
 
-fn validate_secs(name: &str, secs: u64, min: u64, max: u64) -> Result<Duration, String> {
-    assert!(min <= max, "{name} has a range");
-    if !(min..=max).contains(&secs) {
-        return Err(format!("{name} {secs} must be within {min}..={max}"));
+fn validate_secs(name: &str, secs: u64, range: RangeInclusive<u64>) -> Result<Duration, String> {
+    assert!(!range.is_empty(), "{name} has a range");
+    if !range.contains(&secs) {
+        return Err(format!(
+            "{name} {secs} must be within {}..={}",
+            range.start(),
+            range.end()
+        ));
     }
     Ok(Duration::from_secs(secs))
 }
@@ -423,7 +442,7 @@ struct StepPlan<'a> {
     pi_session: Option<&'a SessionId>,
     session_out: Option<&'a Path>,
     deadline: Instant,
-    idle: Duration,
+    idle_max: Duration,
 }
 
 fn execute(
@@ -433,6 +452,8 @@ fn execute(
 ) -> Result<(), String> {
     let harness = step.harness.into_harness();
     assert!(!step.stage.is_empty(), "stage label is non-empty");
+    assert!(step.idle_max >= Duration::from_secs(IDLE_SECS_MIN));
+    assert!(step.idle_max <= Duration::from_secs(IDLE_SECS_MAX));
     if let (Some(out_path), Some(session)) = (step.session_out, step.pi_session) {
         write_session_id(out_path, session)?;
     }
@@ -441,7 +462,7 @@ fn execute(
         session_out: step.session_out,
         record_stream_session: step.pi_session.is_none(),
         deadline: step.deadline,
-        idle: step.idle,
+        idle_max: step.idle_max,
     };
     renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
     renderer.raw(&osc_7501_working(harness, step.stage));
@@ -525,7 +546,7 @@ struct TurnPlan<'a> {
     session_out: Option<&'a Path>,
     record_stream_session: bool,
     deadline: Instant,
-    idle: Duration,
+    idle_max: Duration,
 }
 
 mod agy_tools {
@@ -695,22 +716,22 @@ fn run_turn(
             break;
         }
         let now = Instant::now();
-        let Some(remaining) = plan.deadline.checked_duration_since(now) else {
+        let Some(deadline_remaining) = plan.deadline.checked_duration_since(now) else {
             failure = Some(format!(
                 "{} ran past the step's deadline",
                 harness.program()
             ));
             break;
         };
-        let Some(patience) = (last_heard + plan.idle).checked_duration_since(now) else {
+        let Some(idle_remaining) = (last_heard + plan.idle_max).checked_duration_since(now) else {
             failure = Some(format!(
                 "{} was idle: it printed nothing for {}s",
                 harness.program(),
-                plan.idle.as_secs()
+                plan.idle_max.as_secs()
             ));
             break;
         };
-        match line_rx.recv_timeout(remaining.min(patience).min(STOP_POLL)) {
+        match line_rx.recv_timeout(deadline_remaining.min(idle_remaining).min(STOP_POLL)) {
             Ok(LineItem::Line(line)) => {
                 last_heard = Instant::now();
                 failure = heard_line(plan, &line, &mut heard, renderer).err();
