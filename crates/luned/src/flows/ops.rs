@@ -26,19 +26,26 @@ pub const STEP_FILES_TRANSIENT_MAX: usize = 5;
 
 const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-const FIXED_ON_GITHUB_LOOKS: u32 = 12;
-
 const FIXED_ON_GITHUB_PAUSE: Duration = Duration::from_secs(5);
 
 const FIXED_ON_GITHUB_WAIT: Duration = Duration::from_secs(90);
 
+const FIXED_ON_GITHUB_LOOKS_MAX: u64 = (FIXED_ON_GITHUB_WAIT.as_secs() - github::LIMIT.as_secs())
+    .div_euclid(FIXED_ON_GITHUB_PAUSE.as_secs())
+    + 1;
+
 const FIXED_ON_GITHUB_FAILURES_MAX: u32 = 3;
 
+const ALSO_FAILED_NAMED_MAX: usize = 4;
+
 const _: () = assert!(MERGE_LIMIT.as_secs() > 0);
-const _: () = assert!(FIXED_ON_GITHUB_LOOKS > 1);
-const _: () = assert!(FIXED_ON_GITHUB_PAUSE.as_secs() * FIXED_ON_GITHUB_LOOKS as u64 <= 120);
-const _: () = assert!(FIXED_ON_GITHUB_WAIT.as_secs() <= 120);
+const _: () = assert!(FIXED_ON_GITHUB_PAUSE.as_secs() > 0);
+const _: () = assert!(
+    FIXED_ON_GITHUB_WAIT.as_secs() >= github::LIMIT.as_secs() + FIXED_ON_GITHUB_PAUSE.as_secs()
+);
+const _: () = assert!(FIXED_ON_GITHUB_LOOKS_MAX > 1);
 const _: () = assert!(FIXED_ON_GITHUB_FAILURES_MAX > 0);
+const _: () = assert!(ALSO_FAILED_NAMED_MAX > 0);
 const _: () = assert!(DEFAULT_BRANCH_TIMEOUT.as_secs() > 0);
 
 const REVIEW_FOLLOWUP: &str = "Act on the recommended findings from your audit above. Make the \
@@ -175,16 +182,31 @@ pub fn check_fix_checks_post_conditions(
 
 fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
     let until = Instant::now() + FIXED_ON_GITHUB_WAIT;
-    let mut failures = 0;
-    for look in 0..FIXED_ON_GITHUB_LOOKS {
+    let mut failures: u32 = 0;
+    for look in 0..FIXED_ON_GITHUB_LOOKS_MAX {
+        assert!(failures < FIXED_ON_GITHUB_FAILURES_MAX);
         if look > 0 {
-            if Instant::now() + FIXED_ON_GITHUB_PAUSE >= until {
+            if Instant::now() + FIXED_ON_GITHUB_PAUSE + github::LIMIT > until {
                 return false;
             }
             thread::sleep(FIXED_ON_GITHUB_PAUSE);
         }
         match poll_pr(dir) {
-            Ok(Some(pr)) if pr.head_oid != *head || pr.state != PrState::Open => return false,
+            Ok(Some(pr)) if pr.state != PrState::Open => {
+                log::say(&format!(
+                    "flows {dir}: the pull request is {:?} as a CI fix made on GitHub is awaited",
+                    pr.state
+                ));
+                return false;
+            }
+            Ok(Some(pr)) if pr.head_oid != *head => {
+                log::say(&format!(
+                    "flows {dir}: the pull request moved to {} as a CI fix made on GitHub is \
+                     awaited",
+                    pr.head_oid
+                ));
+                return false;
+            }
             Ok(Some(pr)) if pr.failed_checks == 0 => return true,
             Ok(Some(_)) => {}
             Ok(None) => return false,
@@ -193,7 +215,7 @@ fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
                 log::say(&format!(
                     "flows {dir}: no telling whether a CI fix made on GitHub took: {why}"
                 ));
-                if failures >= FIXED_ON_GITHUB_FAILURES_MAX {
+                if failures == FIXED_ON_GITHUB_FAILURES_MAX {
                     return false;
                 }
             }
@@ -288,31 +310,52 @@ pub fn fetch_checks(page: &PullPage) -> Result<FetchedChecks, String> {
 }
 
 fn fetched_checks(failing: &Failing, pr_url: &str) -> FetchedChecks {
-    let never_started: Vec<String> = failing
-        .failed
-        .iter()
-        .filter_map(|check| match &check.log {
-            Log::NeverStarted(why) => Some(format!("{} never started: {why}", check.name)),
-            Log::Kept(_) | Log::Unkept(_) => None,
-        })
-        .collect();
+    assert!(
+        !failing.failed.is_empty(),
+        "only failing checks are fetched"
+    );
+    let mut never_started: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut ran: Vec<&str> = Vec::new();
+    for check in &failing.failed {
+        match &check.log {
+            Log::NeverStarted(why) => {
+                let same = never_started.iter_mut().find(|(said, _)| *said == why);
+                match same {
+                    Some((_, names)) => names.push(&check.name),
+                    None => never_started.push((why, vec![&check.name])),
+                }
+            }
+            Log::Kept(_) | Log::Unkept(_) => ran.push(&check.name),
+        }
+    }
+    let never_started_count: usize = never_started.iter().map(|(_, names)| names.len()).sum();
+    assert_eq!(never_started_count + ran.len(), failing.failed.len());
+    assert!(
+        never_started_count <= checks::LOGS_MAX,
+        "only a fetched log tells of a job that never started"
+    );
     if never_started.is_empty() {
         return FetchedChecks::Fixable {
             prompt: format_checks_prompt(failing, pr_url),
         };
     }
-    let ran: Vec<&str> = failing
-        .failed
+    let mut parts: Vec<String> = never_started
         .iter()
-        .filter(|check| !matches!(check.log, Log::NeverStarted(_)))
-        .map(|check| check.name.as_str())
+        .map(|(why, names)| format!("{} never started: {why}", names.join(", ")))
         .collect();
-    let detail = never_started.join("; ");
-    let detail = if ran.is_empty() {
-        detail
-    } else {
-        format!("{detail}; also failed: {}", ran.join(", "))
-    };
+    let (named, unnamed) = ran.split_at(ran.len().min(ALSO_FAILED_NAMED_MAX));
+    if !named.is_empty() {
+        let more = match unnamed.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        parts.push(format!("also failed: {}{more}", named.join(", ")));
+    }
+    let detail = parts.join("; ");
+    assert!(
+        !detail.is_empty(),
+        "a pause for a check that never started says why"
+    );
     FetchedChecks::NeverStarted { detail }
 }
 
@@ -621,8 +664,23 @@ mod tests {
         assert_eq!(
             fetched_checks(&mixed, url),
             FetchedChecks::NeverStarted {
-                detail: "ci / clippy never started: payments failed; ci / test never started: \
-                         payments failed; also failed: pr-title"
+                detail: "ci / clippy, ci / test never started: payments failed; also failed: \
+                         pr-title"
+                    .to_owned()
+            }
+        );
+        let mut many = vec![
+            failed("lint", Log::NeverStarted("payments failed".to_owned())),
+            failed("deploy", Log::NeverStarted("no runner".to_owned())),
+        ];
+        let ran = (1..=ALSO_FAILED_NAMED_MAX + 2)
+            .map(|n| failed(&format!("t{n}"), Log::Unkept(String::new())));
+        many.extend(ran);
+        assert_eq!(
+            fetched_checks(&failing(many), url),
+            FetchedChecks::NeverStarted {
+                detail: "lint never started: payments failed; deploy never started: no runner; \
+                         also failed: t1, t2, t3, t4 and 2 more"
                     .to_owned()
             }
         );

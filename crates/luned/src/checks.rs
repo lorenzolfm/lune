@@ -7,10 +7,11 @@ pub use lune_protocol::github::PullPage;
 
 use lune_protocol::github::Checks;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::panics::{self, ContainedIn, Panicked};
 use crate::printed::Kept;
-use crate::{folder, git, keeps, program};
+use crate::{folder, git, keeps, log, program};
 
 pub(crate) const FOLDER: &str = "checks";
 
@@ -26,7 +27,7 @@ const NO_STEPS: &str = "GitHub ran none of its steps";
 
 const TAIL: usize = 2000;
 
-const LOGS_MAX: usize = 8;
+pub(crate) const LOGS_MAX: usize = 8;
 
 const NO_JOB: &str = "it is no job of GitHub Actions, whose log gh fetches";
 const PANICKED: &str = "what fetched its log panicked";
@@ -220,15 +221,31 @@ enum Unfetched {
 #[derive(Deserialize)]
 struct JobRan {
     #[serde(default)]
-    conclusion: Option<String>,
+    conclusion: Option<Conclusion>,
     #[serde(default)]
     steps: Vec<serde::de::IgnoredAny>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Conclusion {
+    Failure,
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Deserialize)]
 struct Annotation {
-    annotation_level: String,
+    annotation_level: Level,
     message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Level {
+    Failure,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,45 +330,59 @@ fn fetch(job: &Job) -> Result<(Vec<u8>, u64), Unfetched> {
 }
 
 fn never_started(job: &Job) -> Option<String> {
-    let ran = asked(
-        job,
-        &format!("repos/{}/actions/jobs/{}", job.repository, job.id),
-    )
-    .ok()?;
-    let annotations = || {
-        let annotations = format!("repos/{}/check-runs/{}/annotations", job.repository, job.id);
-        asked(job, &annotations).ok()
-    };
-    never_started_said(&ran, annotations)
+    let ran = format!("repos/{}/actions/jobs/{}", job.repository, job.id);
+    let ran: JobRan = never_started_asked(job, &ran)?;
+    let annotations = format!("repos/{}/check-runs/{}/annotations", job.repository, job.id);
+    never_started_said(&ran, || never_started_asked(job, &annotations))
 }
 
-fn never_started_said(ran: &[u8], annotations: impl FnOnce() -> Option<Vec<u8>>) -> Option<String> {
-    let ran: JobRan = serde_json::from_slice(ran).ok()?;
-    if !ran.steps.is_empty() || ran.conclusion.as_deref() != Some("failure") {
+fn never_started_asked<T: DeserializeOwned>(job: &Job, path: &str) -> Option<T> {
+    let said = asked(job, path).and_then(|said| {
+        serde_json::from_slice(&said)
+            .map_err(|why| format!("gh api {path} said what does not read: {why}"))
+    });
+    match said {
+        Ok(said) => Some(said),
+        Err(why) => {
+            log::say(&format!(
+                "checks: no telling whether job {} of {} started: {why}",
+                job.id, job.repository
+            ));
+            None
+        }
+    }
+}
+
+fn never_started_said(
+    ran: &JobRan,
+    annotations: impl FnOnce() -> Option<Vec<Annotation>>,
+) -> Option<String> {
+    if !ran.steps.is_empty() {
+        return None;
+    }
+    if ran.conclusion != Some(Conclusion::Failure) {
         return None;
     }
     let said = annotations()
-        .and_then(|said| serde_json::from_slice::<Vec<Annotation>>(&said).ok())
         .and_then(|annotations| {
             annotations
                 .into_iter()
-                .find(|annotation| annotation.annotation_level == "failure")
+                .find(|annotation| annotation.annotation_level == Level::Failure)
         })
         .map(|annotation| annotation.message.trim().to_owned())
         .filter(|message| !message.is_empty());
-    let said = said.unwrap_or_else(|| NO_STEPS.to_owned());
-    Some(cut_at_char(said, NEVER_STARTED_BYTES_MAX))
+    let said = cut_at_char(
+        said.unwrap_or_else(|| NO_STEPS.to_owned()),
+        NEVER_STARTED_BYTES_MAX,
+    );
+    assert!(!said.is_empty(), "a job that never started says why");
+    Some(said)
 }
 
-fn cut_at_char(mut said: String, most: usize) -> String {
-    if said.len() > most {
-        let mut end = most;
-        while !said.is_char_boundary(end) {
-            end -= 1;
-        }
-        said.truncate(end);
-    }
-    assert!(said.len() <= most);
+fn cut_at_char(mut said: String, bytes_max: usize) -> String {
+    let end = said.floor_char_boundary(bytes_max);
+    said.truncate(end);
+    assert!(said.len() <= bytes_max);
     said
 }
 
@@ -850,29 +881,41 @@ mod tests {
             { "annotation_level": "warning", "message": "Node 16 is deprecated" },
             { "annotation_level": "failure", "message": billing },
         ]);
-        let annotations = serde_json::to_vec(&annotations).unwrap();
-        let unstarted = br#"{"status":"completed","conclusion":"failure","steps":[]}"#;
+        let annotations = || Some(serde_json::from_value(annotations.clone()).unwrap());
+        let job = |json: &str| -> JobRan { serde_json::from_str(json).unwrap() };
+        let unstarted = job(r#"{"status":"completed","conclusion":"failure","steps":[]}"#);
         assert_eq!(
-            never_started_said(unstarted, || Some(annotations.clone())),
+            never_started_said(&unstarted, annotations),
             Some(billing.to_owned())
         );
         assert_eq!(
-            never_started_said(unstarted, || None),
+            never_started_said(&unstarted, || None),
             Some(NO_STEPS.to_owned())
         );
-        let ran = br#"{"status":"completed","conclusion":"failure","steps":[{"number":1}]}"#;
-        let asked = || -> Option<Vec<u8>> { panic!("a job that ran has its own log to read") };
-        assert_eq!(never_started_said(ran, asked), None);
-        assert_eq!(never_started_said(b"not json", || None), None);
-        let cancelled = br#"{"status":"completed","conclusion":"cancelled","steps":[]}"#;
+        let ran = job(r#"{"status":"completed","conclusion":"failure","steps":[{"number":1}]}"#);
         let asked =
-            || -> Option<Vec<u8>> { panic!("a job cancelled before it ran was not failed") };
-        assert_eq!(never_started_said(cancelled, asked), None);
+            || -> Option<Vec<Annotation>> { panic!("a job that ran has its own log to read") };
+        assert_eq!(never_started_said(&ran, asked), None);
+        for conclusion in ["cancelled", "skipped"] {
+            let unfailed = job(&format!(
+                r#"{{"status":"completed","conclusion":"{conclusion}","steps":[]}}"#
+            ));
+            let asked = || -> Option<Vec<Annotation>> {
+                panic!("a job that ended {conclusion} before it ran was not failed")
+            };
+            assert_eq!(never_started_said(&unfailed, asked), None);
+        }
+        let notice = serde_json::json!([{ "annotation_level": "notice", "message": "hello" }]);
+        let notice = || Some(serde_json::from_value(notice).unwrap());
+        assert_eq!(
+            never_started_said(&unstarted, notice),
+            Some(NO_STEPS.to_owned())
+        );
 
         let long =
             serde_json::json!([{ "annotation_level": "failure", "message": "é".repeat(400) }]);
-        let long = serde_json::to_vec(&long).unwrap();
-        let said = never_started_said(unstarted, || Some(long)).unwrap();
+        let long = serde_json::from_value(long).unwrap();
+        let said = never_started_said(&unstarted, || Some(long)).unwrap();
         assert!(said.len() <= NEVER_STARTED_BYTES_MAX, "{}", said.len());
         assert!(said.len() > NEVER_STARTED_BYTES_MAX - 2);
     }

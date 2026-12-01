@@ -3939,12 +3939,15 @@ impl FlowRun {
         let (expected_head, place) = (expected_head.clone(), place.clone());
         match result {
             Ok(FetchedChecks::NeverStarted { detail }) => {
+                assert!(!detail.is_empty(), "a check that never started says why");
                 self.fix_checks_attempts -= 1;
+                assert!(self.fix_checks_attempts < self.policy.fix_checks_attempts_max);
                 let paused =
                     PauseState::bare(PauseReason::ChecksNeverStarted, detail, Resumes::Restart);
                 self.pause(paused, effects, true);
             }
             Ok(FetchedChecks::Fixable { prompt }) => {
+                assert!(!prompt.is_empty(), "a CI fix is asked for in words");
                 let view_name = fix_checks_view_name(self.fix_checks_attempts);
                 self.phase = FlowPhase::Landing(LandState::FixingChecks {
                     expected_head,
