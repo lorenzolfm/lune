@@ -5469,7 +5469,9 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use lune_mux::screen::{CursorShape as ScreenCursorShape, Ending, Glyph, Screen, Size};
+    use lune_mux::screen::{
+        CursorShape as ScreenCursorShape, Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size,
+    };
     use ratatui::{TerminalOptions, Viewport};
 
     use super::*;
@@ -5666,7 +5668,7 @@ mod tests {
             columns: cells(columns),
             rows: cells(rows),
         };
-        Screen::new(size, 0).unwrap()
+        Screen::new(size, SCROLLBACK_BYTES_NONE).unwrap()
     }
 
     fn row(screen: &mut Screen, row: usize) -> String {

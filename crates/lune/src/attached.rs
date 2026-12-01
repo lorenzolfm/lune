@@ -693,6 +693,14 @@ pub(crate) fn draw_rows(
     rows: &[Row],
     lit: impl Fn(At) -> Modifier,
 ) {
+    if area.is_empty() {
+        return;
+    }
+    assert_eq!(
+        buffer.area.intersection(area),
+        area,
+        "rows are drawn inside the buffer"
+    );
     for (row, line) in (0..area.height).zip(rows) {
         let mut column = 0;
         for glyph in line.glyphs() {

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use base64::Engine as _;
-use lune_mux::screen::{Ending, Glyph, Screen, Size, View};
+use lune_mux::screen::{Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size, View};
 use lune_waits::{Began, QUIET, Span, eventually, eventually_or_stalled, seen_within};
 use luned::api;
 use luned::api::projects::Held;
@@ -198,7 +198,7 @@ impl Window {
             columns: cells(120),
             rows: cells(40),
         };
-        let mut screen = Screen::new(size, 0).unwrap();
+        let mut screen = Screen::new(size, SCROLLBACK_BYTES_NONE).unwrap();
         screen.write(drawn(&said)).unwrap();
         assert!(!screen.syncs(), "a frame lune has not ended is not read");
         screen.drawn().unwrap().view().clone()

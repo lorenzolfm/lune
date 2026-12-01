@@ -701,13 +701,11 @@ enum Aimed {
 
 struct Shot {
     rows: Vec<attached::Row>,
-    first: usize,
-    end: usize,
 }
 
 impl fmt::Debug for Shot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Shot {{ lines: {}..{} }}", self.first, self.end)
+        write!(f, "Shot {{ rows: {} }}", self.rows.len())
     }
 }
 
@@ -722,16 +720,29 @@ impl Shot {
             .map_or(first, |last| last + 1);
         assert!(first <= end, "lines {first}..{end}");
         assert!(end <= lines.len(), "line {end} of {}", lines.len());
-        let rows = lines.into_iter().map(attached::Row::from).collect();
-        Ok(Shot { rows, first, end })
+        let first = first.max(end.saturating_sub(PEEK_LINES_MAX));
+        let rows: Vec<attached::Row> = lines
+            .into_iter()
+            .take(end)
+            .skip(first)
+            .map(attached::Row::from)
+            .collect();
+        assert_eq!(rows.len(), end - first);
+        assert!(rows.len() <= PEEK_LINES_MAX, "{} rows", rows.len());
+        Ok(Shot { rows })
     }
 
     fn is_blank(&self) -> bool {
-        self.first == self.end
+        self.rows.is_empty()
     }
 
     fn show(&self, buffer: &mut Buffer, area: Rect, top: usize) {
         screen::show(&self.rows, buffer, area, top);
+    }
+
+    fn show_bottom(&self, buffer: &mut Buffer, area: Rect) {
+        let top = self.rows.len().saturating_sub(usize::from(area.height));
+        self.show(buffer, area, top);
     }
 }
 
@@ -765,7 +776,7 @@ impl Contents {
             .filter(|line| !line.trim().is_empty())
             .collect();
         let shown = &entries[..entries.len().min(PEEK_LINES_MAX)];
-        let widest = shown.iter().map(|line| line.len()).max().unwrap_or(0);
+        let line_bytes_max = shown.iter().map(|line| line.len()).max().unwrap_or(0);
         let within = |cells: usize| {
             let cells = cells.clamp(1, usize::from(SIDE_MAX));
             u16::try_from(cells)
@@ -774,7 +785,7 @@ impl Contents {
                 .expect("a side clamped to 1..=SIDE_MAX")
         };
         let listing = Size {
-            columns: within(widest),
+            columns: within(line_bytes_max),
             rows: within(shown.len()),
         };
         match Shot::of(shown.join("\r\n").as_bytes(), listing) {
@@ -2824,12 +2835,7 @@ impl Picker {
         if let Some(Peek::Ready { shot, .. }) = peek
             && !shot.is_blank()
         {
-            let shown = under_caption(area);
-            let top = shot
-                .end
-                .saturating_sub(usize::from(shown.height))
-                .max(shot.first);
-            shot.show(buffer, shown, top);
+            shot.show_bottom(buffer, under_caption(area));
         }
         cadence
     }
@@ -2871,7 +2877,7 @@ impl Picker {
         if let Some(Contents::Ready { shot, .. }) = contents
             && !shot.is_blank()
         {
-            shot.show(buffer, under_caption(area), shot.first);
+            shot.show(buffer, under_caption(area), 0);
         }
     }
 
@@ -5066,6 +5072,27 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_keeps_only_the_last_rows_its_screen_uses() {
+        let dumped = (1..=300)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let peek = Peek::of(&dump(10, 400, &format!("\r\n{dumped}\r\n\r\n")));
+        let Peek::Ready { shot } = peek else {
+            panic!("the dump is read: {peek:?}");
+        };
+        assert_eq!(shot.rows.len(), PEEK_LINES_MAX);
+        let area = Rect::new(0, 0, 10, 1);
+        let mut buffer = Buffer::empty(area);
+        shot.show(&mut buffer, area, 0);
+        let row: String = (0..8).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert_eq!(row, format!("line {}", 300 - PEEK_LINES_MAX + 1));
+        shot.show_bottom(&mut buffer, area);
+        let row: String = (0..8).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert_eq!(row, "line 300");
+    }
+
+    #[test]
     fn a_preview_is_as_wide_as_the_terminal_whose_dump_steps_over_blanks() {
         let peek = Peek::of(&dump(12, 2, "x\x1b[10Cy"));
         let Peek::Ready { shot } = peek else {
@@ -5073,7 +5100,7 @@ mod tests {
         };
         let area = Rect::new(0, 0, 12, 2);
         let mut buffer = Buffer::empty(area);
-        shot.show(&mut buffer, area, shot.first);
+        shot.show(&mut buffer, area, 0);
         let row: String = (0..12).map(|x| buffer[(x, 0)].symbol()).collect();
         assert_eq!(row, format!("x{}y", " ".repeat(10)));
     }

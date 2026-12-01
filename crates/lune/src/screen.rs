@@ -1,6 +1,6 @@
 use std::fmt;
 
-use lune_mux::screen::{self as mux, Screen};
+use lune_mux::screen::{self as mux, SCROLLBACK_BYTES_NONE, Screen};
 use luned::mux::own::frames::{Glyph, Line, Shows, Size};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -14,7 +14,7 @@ pub fn read(bytes: &[u8], size: Size) -> Result<Vec<Line>, String> {
         columns: size.columns.cells(),
         rows: size.rows.cells(),
     };
-    let mut screen = Screen::new(cells, 0).map_err(|error| failed(&error))?;
+    let mut screen = Screen::new(cells, SCROLLBACK_BYTES_NONE).map_err(|error| failed(&error))?;
     screen.write(bytes).map_err(|error| failed(&error))?;
     let drawn = screen.drawn().map_err(|error| failed(&error))?;
     let lines = drawn
