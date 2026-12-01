@@ -398,13 +398,15 @@ pub(crate) fn rebasing(dir: &str) -> Result<Option<Said>, String> {
     Ok(None)
 }
 
+const REFS: &str = "refs/";
+
 const STASH_REF: &str = "refs/stash";
 
 fn counted(dir: &str, branch: &str, count: &mut Option<Changed>) -> (Option<String>, WantedRefs) {
     match head_changed(dir, branch) {
         Ok(Counted { lines, refs }) => {
             *count = lines;
-            (None, WantedRefs::Only(refs))
+            (None, refs)
         }
         Err(why) => {
             *count = None;
@@ -612,7 +614,7 @@ pub fn pointed(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Counted {
     pub(crate) lines: Option<Changed>,
-    refs: ReadRefs,
+    refs: WantedRefs,
 }
 
 pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Counted, String> {
@@ -1635,13 +1637,17 @@ fn refs_folder(place: &Place) -> AbsPath {
 struct ReadRefs(BTreeSet<String>);
 
 impl ReadRefs {
-    fn counting(branch: &str, upstream: Option<&str>, consulted: Vec<String>) -> ReadRefs {
+    fn counting(branch: &str, upstream: Option<&str>, consulted: Vec<String>) -> WantedRefs {
         let mut read = BTreeSet::from([format!("refs/heads/{branch}"), STASH_REF.to_owned()]);
         read.extend(upstream.map(str::to_owned));
         assert!(read.len() <= BRANCH_REFS_MAX);
         assert!(consulted.len() <= DEFAULTS_CONSULTED_MAX);
         read.extend(consulted);
-        ReadRefs::of(read)
+        if read.iter().all(|name| name.starts_with(REFS)) {
+            WantedRefs::Only(ReadRefs::of(read))
+        } else {
+            WantedRefs::All
+        }
     }
 
     fn detached() -> ReadRefs {
@@ -1650,7 +1656,7 @@ impl ReadRefs {
 
     fn of(read: BTreeSet<String>) -> ReadRefs {
         assert!(read.len() <= WANTED_REFS_MAX);
-        assert!(read.iter().all(|name| name.starts_with("refs/")));
+        assert!(read.iter().all(|name| name.starts_with(REFS)));
         ReadRefs(read)
     }
 }
@@ -4420,6 +4426,19 @@ impl Target {
             None => Target::Dir(dir.clone()),
         }
     }
+
+    fn read_in(&self, dir: &Dir) -> Dir {
+        match self {
+            Target::Tree(top) => top
+                .to_str()
+                .and_then(|top| Dir::parse(top).ok())
+                .unwrap_or_else(|| dir.clone()),
+            Target::Dir(own) => {
+                assert_eq!(own, dir);
+                own.clone()
+            }
+        }
+    }
 }
 
 struct Member {
@@ -4826,9 +4845,9 @@ impl Follow {
             } else if self.flights.len() < STATUS_WORKERS {
                 let (id, started) = (self.next_flight(), Instant::now());
                 let asking = Asking {
+                    dir: target.read_in(&dir),
                     target: target.clone(),
                     id,
-                    dir: dir.clone(),
                     kind: was.placed.kind(),
                     common,
                 };
@@ -5300,7 +5319,9 @@ mod tests {
         assert_eq!(lines(at, "main"), Ok(None));
         let read = |names: &[&str]| {
             let names = names.iter().copied().map(str::to_owned);
-            Ok(super::ReadRefs::of(names.collect()))
+            Ok(super::WantedRefs::Only(super::ReadRefs::of(
+                names.collect(),
+            )))
         };
         assert_eq!(
             head_changed(at, "main").map(|counted| counted.refs),
@@ -5361,6 +5382,25 @@ mod tests {
             "the count reads the upstream by its whole name, beside a branch of its short one"
         );
         assert!(git(&["branch", "-q", "-D", "origin/feature"]));
+        assert!(git(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:remotes/origin/*"
+        ]));
+        let outside = Ok(super::WantedRefs::All);
+        assert_eq!(
+            head_changed(at, "fold").map(|counted| counted.refs),
+            outside,
+            "an upstream git names outside refs/ widens the count to every ref"
+        );
+        assert!(git(&["config", "branch.fold.remote", "."]));
+        assert!(git(&["config", "branch.fold.merge", "nosuch"]));
+        assert_eq!(
+            head_changed(at, "fold").map(|counted| counted.refs),
+            outside,
+            "a local upstream git cannot resolve is named as written"
+        );
+        assert_eq!(lines(at, "fold"), Ok(Changed::new(1, 0)));
         for key in [
             "remote.origin.url",
             "remote.origin.fetch",
@@ -7565,6 +7605,56 @@ mod tests {
                 at.display()
             );
         }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_entered_leaves_its_worktree_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::canonical(dir.path()).unwrap();
+        let repo = root.join("repo");
+        let (shut, open) = (repo.join("a"), repo.join("b"));
+        for path in [&shut, &open] {
+            fs::create_dir_all(path.as_path()).unwrap();
+        }
+        assert!(git(repo.as_path(), &["init", "-q", "-b", "main"]));
+        assert!(git(
+            repo.as_path(),
+            &["commit", "-q", "--allow-empty", "-m", "init"]
+        ));
+        let core = core_following(&[&shut, &open]);
+        let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let (_quiet, quiet) = mpsc::sync_channel(1);
+        let mut follow = super::Follow::new(wake).unwrap();
+        follow.forget_stale(&dirs);
+        assert!(
+            follow
+                .dispatch(&quiet, Duration::from_hours(1))
+                .unwrap()
+                .is_empty()
+        );
+        land_all(&mut follow, &core);
+        assert_eq!(branch_in(&core, &open).as_deref(), Some("main"));
+
+        assert!(git(repo.as_path(), &["switch", "-q", "-c", "next"]));
+        let mode = |mode| {
+            fs::set_permissions(shut.as_path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o000);
+        for was in follow.asked.values_mut() {
+            was.last.as_mut().unwrap().took = Duration::ZERO;
+        }
+        let blocked = follow.dispatch(&quiet, Duration::ZERO).unwrap();
+        land_all(&mut follow, &core);
+        mode(0o755);
+        assert!(blocked.is_empty());
+        assert_eq!(
+            branch_in(&core, &open).as_deref(),
+            Some("next"),
+            "the worktree is read at its top, not in the folder that began the flight"
+        );
     }
 
     #[test]
