@@ -2079,12 +2079,9 @@ impl ViewRow {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "it lasts a key; a box would allocate on each"
-)]
 pub enum Did {
     Stays(Menu, Wants),
+    Pulls(Pulling),
     Closed(Done),
 }
 
@@ -2100,22 +2097,31 @@ pub enum PullWants {
     ResolveIssue { dir: Directory, number: NonZeroU32 },
 }
 
-impl PullWants {
-    pub fn of(wants: Wants) -> Result<PullWants, Wants> {
-        match wants {
-            Wants::Pull(work, wanted) => Ok(PullWants::Pull(work, wanted)),
-            Wants::ResolveIssue { dir, number } => Ok(PullWants::ResolveIssue { dir, number }),
-            other => Err(other),
-        }
-    }
+pub struct Pulling {
+    waiting: WaitingMenu,
+    first: PullWants,
+    of: String,
 }
 
-impl From<PullWants> for Wants {
-    fn from(wants: PullWants) -> Wants {
-        match wants {
-            PullWants::Pull(work, wanted) => Wants::Pull(work, wanted),
-            PullWants::ResolveIssue { dir, number } => Wants::ResolveIssue { dir, number },
-        }
+impl Pulling {
+    #[must_use]
+    pub fn number(&self) -> MenuId {
+        self.waiting.number
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &Context {
+        &self.waiting.context
+    }
+
+    #[must_use]
+    pub fn of(&self) -> &str {
+        &self.of
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (WaitingMenu, PullWants) {
+        (self.waiting, self.first)
     }
 }
 
@@ -2146,11 +2152,6 @@ pub enum Wants {
     Rebase {
         dir: Directory,
         branch: Said,
-    },
-    Pull(Work, Wanted),
-    ResolveIssue {
-        dir: Directory,
-        number: NonZeroU32,
     },
     Printed {
         session: Listed,
@@ -2838,11 +2839,12 @@ impl InteractiveMenu {
             }
             InteractiveStage::PullChoosing { work, agent, wrong } => {
                 match Pull::pressed(key, &work).map(|pull| Pulls::of(pull, agent)) {
-                    Some(Ok(pulls)) => {
-                        let (waiting, wants) =
-                            WaitingMenu::start_pull(number, context.clone(), work, pulls);
-                        Did::Stays(Menu::Waiting(waiting), wants.into())
-                    }
+                    Some(Ok(pulls)) => Did::Pulls(WaitingMenu::start_pull(
+                        number,
+                        context.clone(),
+                        work,
+                        pulls,
+                    )),
                     Some(Err(why)) => unstarted(&work, &why),
                     None => stays(
                         InteractiveStage::PullChoosing { work, agent, wrong },
@@ -3137,23 +3139,17 @@ impl InteractiveMenu {
 
 impl WaitingMenu {
     #[must_use]
-    pub fn start_pull(
-        number: MenuId,
-        context: Context,
-        work: Work,
-        pulls: Pulls,
-    ) -> (WaitingMenu, PullWants) {
+    pub fn start_pull(number: MenuId, context: Context, work: Work, pulls: Pulls) -> Pulling {
         let wanted = pulls.pull().wanted(Asks::of(&work));
-        let wants = PullWants::Pull(work.clone(), wanted);
+        let of = work.tab();
+        let first = PullWants::Pull(work.clone(), wanted);
         let stage = WaitingStage::Pulling { work, pulls };
-        (
-            WaitingMenu {
-                number,
-                context,
-                stage,
-            },
-            wants,
-        )
+        let waiting = WaitingMenu {
+            number,
+            context,
+            stage,
+        };
+        Pulling { waiting, first, of }
     }
 
     #[must_use]
@@ -3163,8 +3159,8 @@ impl WaitingMenu {
         dir: Directory,
         issue: NonZeroU32,
         pulls: Pulls,
-    ) -> (WaitingMenu, PullWants) {
-        let wants = PullWants::ResolveIssue {
+    ) -> Pulling {
+        let first = PullWants::ResolveIssue {
             dir: dir.clone(),
             number: issue,
         };
@@ -3173,14 +3169,13 @@ impl WaitingMenu {
             number: issue,
             pulls,
         };
-        (
-            WaitingMenu {
-                number,
-                context,
-                stage,
-            },
-            wants,
-        )
+        let waiting = WaitingMenu {
+            number,
+            context,
+            stage,
+        };
+        let of = format!("#{issue}");
+        Pulling { waiting, first, of }
     }
 
     #[must_use]
@@ -3255,21 +3250,6 @@ impl WaitingMenu {
             | WaitingStage::Rebasing { .. }
             | WaitingStage::ResolvingIssue { .. }
             | WaitingStage::OpeningPulled { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn makes(&self) -> Option<String> {
-        match &self.stage {
-            WaitingStage::Pulling { work, .. } | WaitingStage::OpeningPulled { work } => {
-                Some(work.tab())
-            }
-            WaitingStage::ResolvingIssue { number, .. } => Some(format!("#{number}")),
-            WaitingStage::Sweeping { .. }
-            | WaitingStage::Pruning { .. }
-            | WaitingStage::Reading { .. }
-            | WaitingStage::Fetching { .. }
-            | WaitingStage::Rebasing { .. } => None,
         }
     }
 
@@ -4978,6 +4958,7 @@ mod tests {
             Did::Stays(Menu::Waiting(_), wants) => {
                 panic!("the menu is waiting, wanting {wants:?}")
             }
+            Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
             Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
@@ -4988,6 +4969,15 @@ mod tests {
             Did::Stays(Menu::Interactive(_), wants) => {
                 panic!("the menu stayed interactive, wanting {wants:?}")
             }
+            Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
+            Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
+        }
+    }
+
+    fn pulls(did: Did) -> (WaitingMenu, PullWants) {
+        match did {
+            Did::Pulls(pulling) => pulling.into_parts(),
+            Did::Stays(_, wants) => panic!("the menu stays, wanting {wants:?}"),
             Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
@@ -4996,6 +4986,7 @@ mod tests {
         match did {
             Did::Closed(done) => done,
             Did::Stays(_, wants) => panic!("the menu stays open, wanting {wants:?}"),
+            Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
         }
     }
 
@@ -6951,13 +6942,13 @@ mod tests {
     }
 
     fn pulling_on(row: Context, key: char) -> WaitingMenu {
-        let (menu, wants) = waits(InteractiveMenu::pull(id(), row, link(), CLAUDE).key(&char(key)));
+        let (menu, wants) = pulls(InteractiveMenu::pull(id(), row, link(), CLAUDE).key(&char(key)));
         let wanted = if key == 'r' {
             Wanted::AtHead
         } else {
             Wanted::AsItIs
         };
-        assert_eq!(wants, Wants::Pull(link(), wanted));
+        assert_eq!(wants, PullWants::Pull(link(), wanted));
         assert!(menu.pulling());
         menu
     }
@@ -6998,14 +6989,14 @@ mod tests {
         let (menu, wants) = stays(menu.key(&char('x')));
         assert_eq!(wants, Wants::Nothing);
         let syncing = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
-        let (syncing, wants) = waits(syncing.key(&char('r')));
-        assert_eq!(wants, Wants::Pull(link(), Wanted::AtHead));
+        let (syncing, wants) = pulls(syncing.key(&char('r')));
+        assert_eq!(wants, PullWants::Pull(link(), Wanted::AtHead));
         assert_eq!(
             text(&syncing.lines(31, 9, SpinnerFrame::REST).0)[1],
             " ⠋ Syncing #2736…"
         );
-        let (menu, wants) = waits(menu.key(&char('w')));
-        assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
+        let (menu, wants) = pulls(menu.key(&char('w')));
+        assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
@@ -7095,7 +7086,7 @@ mod tests {
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[4],
             " \u{f03ff} pi  <TAB> another agent"
         );
-        let (menu, _) = waits(menu.key(&char('r')));
+        let (menu, _) = pulls(menu.key(&char('r')));
         let folder = "/w/cdk/feat-x".to_owned();
         let work = Readied::Link(pull_request());
         let branch = Said::new("feat/x".to_owned());
@@ -7135,8 +7126,8 @@ mod tests {
         );
         let (menu, wants) = stays(menu.key(&char('r')));
         assert_eq!(wants, Wants::Nothing);
-        let (menu, wants) = waits(menu.key(&char('t')));
-        assert_eq!(wants, Wants::Pull(issue, Wanted::AsItIs));
+        let (menu, wants) = pulls(menu.key(&char('t')));
+        assert_eq!(wants, PullWants::Pull(issue, Wanted::AsItIs));
         let folder = "/w/cdk/issue-2736".to_owned();
         let ready = Ready {
             at: At::Unopened,
@@ -7161,7 +7152,7 @@ mod tests {
         let link = Link::parse("https://github.com/cashubtc/cdk/issues/2736").expect("a link");
         let issue = Work::Link(link.clone());
         let (menu, _) =
-            waits(InteractiveMenu::pull(id(), view_row(), issue.clone(), CLAUDE).key(&char('t')));
+            pulls(InteractiveMenu::pull(id(), view_row(), issue.clone(), CLAUDE).key(&char('t')));
         let ready = Ready {
             at: At::Unopened,
             folder: directory("/w/cdk/issue-2736"),
@@ -7194,8 +7185,8 @@ mod tests {
         assert_eq!(wants, Wants::Nothing);
         assert_eq!(text(&menu.lines(31, 10, SpinnerFrame::REST).0), refused);
 
-        let (menu, wants) = waits(menu.key(&char('w')));
-        assert_eq!(wants, Wants::Pull(issue, Wanted::AsItIs));
+        let (menu, wants) = pulls(menu.key(&char('w')));
+        assert_eq!(wants, PullWants::Pull(issue, Wanted::AsItIs));
         assert!(menu.pulling());
     }
 
@@ -7226,8 +7217,8 @@ mod tests {
             ]
         );
 
-        let (menu, wants) = waits(menu.key(&char('w')));
-        assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
+        let (menu, wants) = pulls(menu.key(&char('w')));
+        assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
         let found = Ok(here(ready));
         let note = "#2736's worktree is on stacked, not the pull request's head branch";
         assert_eq!(menu.off_branch(&found).as_deref(), Some(note));
@@ -7254,8 +7245,8 @@ mod tests {
             work: Readied::Link(pull_request()),
         };
         let shipping = |agent| InteractiveMenu::pull(id(), view_row(), link(), agent);
-        let (menu, wants) = waits(shipping(Harness::Pi).key(&char('s')));
-        assert_eq!(wants, Wants::Pull(link(), Wanted::AsItIs));
+        let (menu, wants) = pulls(shipping(Harness::Pi).key(&char('s')));
+        assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
         let (_, wants) = waits(menu.pulled(Ok(here(ready(At::Unopened))), Watched::Shown));
         assert_eq!(
             wants,
@@ -7266,7 +7257,7 @@ mod tests {
                 prompt: None,
             }
         );
-        let (menu, _) = waits(shipping(Harness::Pi).key(&char('s')));
+        let (menu, _) = pulls(shipping(Harness::Pi).key(&char('s')));
         let there = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
         let done = closed(menu.pulled(Ok(here(ready(there))), Watched::Shown));
         let Done::StartFlow { harness, go, .. } = done else {
@@ -7274,7 +7265,7 @@ mod tests {
         };
         assert_eq!(harness, FlowHarness::Pi);
         assert_eq!(go, Some(Place::View(ViewPlace::new_in("cdk", 2, 1, 9))));
-        let (menu, _) = waits(shipping(Harness::Pi).key(&char('s')));
+        let (menu, _) = pulls(shipping(Harness::Pi).key(&char('s')));
         let there = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
         let (_, wants) = waits(menu.pulled(Ok(here(ready(there))), Watched::Behind));
         assert!(
@@ -7289,7 +7280,7 @@ mod tests {
             "nothing is pulled for a ship that cannot start"
         );
         for other in ['r', 'w'] {
-            let (menu, _) = waits(shipping(Harness::Codex).key(&char(other)));
+            let (menu, _) = pulls(shipping(Harness::Codex).key(&char(other)));
             assert!(menu.pulling(), "{other} asks no ship of Codex");
         }
     }
@@ -7314,8 +7305,8 @@ mod tests {
         );
         let (menu, wants) = stays(menu.key(&char('r')));
         assert_eq!(wants, Wants::Nothing);
-        let (menu, wants) = waits(menu.key(&char('t')));
-        assert_eq!(wants, Wants::Pull(file(), Wanted::AsItIs));
+        let (menu, wants) = pulls(menu.key(&char('t')));
+        assert_eq!(wants, PullWants::Pull(file(), Wanted::AsItIs));
         assert_eq!(
             text(&menu.lines(38, 9, SpinnerFrame::REST).0)[1],
             " ⠋ Making a worktree of sync-rework…"
@@ -7350,7 +7341,7 @@ mod tests {
         assert_eq!(wants, made(Some(argv(command))));
 
         let pressed = |key: char| {
-            waits(InteractiveMenu::pull(id(), view_row(), file(), CLAUDE).key(&char(key))).0
+            pulls(InteractiveMenu::pull(id(), view_row(), file(), CLAUDE).key(&char(key))).0
         };
         let (_, wants) = waits(pressed('w').pulled(Ok(here(ready())), Watched::Shown));
         assert_eq!(wants, made(None));

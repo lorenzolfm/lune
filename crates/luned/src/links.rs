@@ -760,7 +760,12 @@ pub struct Pasted {
     wanted: Wanted,
     worked: Vec<Worked>,
     reads_moved_off: bool,
-    tells_doing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Telling {
+    Quiet,
+    Doing,
 }
 
 impl Pasted {
@@ -771,13 +776,7 @@ impl Pasted {
             wanted: Wanted::AsItIs,
             worked,
             reads_moved_off: true,
-            tells_doing: false,
         }
-    }
-
-    #[must_use]
-    pub fn tells_doing(&self) -> bool {
-        self.tells_doing
     }
 
     pub fn wanting(self, wanted: Wanted) -> Result<Self, String> {
@@ -788,7 +787,7 @@ impl Pasted {
         Ok(Pasted { wanted, ..self })
     }
 
-    pub fn of(request: PasteRequest) -> Result<(Option<On>, Pasted), String> {
+    pub fn of(request: PasteRequest) -> Result<(Option<On>, Telling, Pasted), String> {
         let PasteRequest {
             on,
             work,
@@ -838,13 +837,17 @@ impl Pasted {
             wanted: Wanted::AsItIs,
             worked,
             reads_moved_off,
-            tells_doing,
         };
-        Ok((on, pasted.wanting(wanted)?))
+        let telling = if tells_doing {
+            Telling::Doing
+        } else {
+            Telling::Quiet
+        };
+        Ok((on, telling, pasted.wanting(wanted)?))
     }
 
     #[must_use]
-    pub fn asked(&self, on: Option<On>) -> PasteRequest {
+    pub fn asked(&self, on: Option<On>, telling: Telling) -> PasteRequest {
         let view = |Worked { dir, pull, here }: &Worked| AskedWorked {
             dir: dir.clone().into(),
             pull: pull.as_ref().map(Link::url),
@@ -868,7 +871,7 @@ impl Pasted {
             worked,
             at_head,
             reads_moved_off,
-            tells_doing: self.tells_doing,
+            tells_doing: telling == Telling::Doing,
         }
     }
 
@@ -902,12 +905,10 @@ impl Pasted {
         patience: crate::Answer,
         mut told: impl FnMut(Progress),
     ) -> Result<Ready<usize>, Unready> {
-        let request = PasteRequest {
-            tells_doing: true,
-            ..self.asked(on.map(|on| On {
-                destination: on.to_string(),
-            }))
-        };
+        let asked_on = on.map(|on| On {
+            destination: on.to_string(),
+        });
+        let request = self.asked(asked_on, Telling::Doing);
         let minutes = PATIENCE.as_secs() / 60;
         let in_doubt = |why: String| Err(Unready::InDoubt(remote::told_by(on, &why)));
         let mut answer = daemon
@@ -3187,14 +3188,16 @@ mod tests {
         let on = Some(On {
             destination: "nixos".to_owned(),
         });
-        assert_eq!(
-            Pasted::of(pasted.asked(on.clone())),
-            Ok((on, pasted.clone()))
-        );
+        for telling in [Telling::Quiet, Telling::Doing] {
+            assert_eq!(
+                Pasted::of(pasted.asked(on.clone(), telling)),
+                Ok((on.clone(), telling, pasted.clone()))
+            );
+        }
         let refused = |request: PasteRequest| Pasted::of(request).map(drop).unwrap_err();
         let asked = |worked: Vec<AskedWorked>| PasteRequest {
             worked,
-            ..pasted.asked(None)
+            ..pasted.asked(None, Telling::Quiet)
         };
         let link = paste_request::Work::Link("github.com/cashubtc".to_owned());
         let unlinked = PasteRequest {
@@ -3234,7 +3237,8 @@ mod tests {
         for from in [Some(directory("/w/cdk/main")), None] {
             let file = File::parse("~/notes/plan.md", from).unwrap();
             let pasted = Pasted::new(Work::File(file), Vec::new());
-            assert_eq!(Pasted::of(pasted.asked(None)), Ok((None, pasted)));
+            let asked = pasted.asked(None, Telling::Quiet);
+            assert_eq!(Pasted::of(asked), Ok((None, Telling::Quiet, pasted)));
         }
         let refused = |path: &str, from: Option<&str>| {
             let file = AskedFile {
@@ -3659,9 +3663,9 @@ mod tests {
         let pasted = |work: Work| Pasted::new(work, Vec::new());
         let at_head = |work: Work| PasteRequest {
             at_head: true,
-            ..pasted(work).asked(None)
+            ..pasted(work).asked(None, Telling::Quiet)
         };
-        let (on, asked) = Pasted::of(at_head(Work::Link(link()))).unwrap();
+        let (on, _, asked) = Pasted::of(at_head(Work::Link(link()))).unwrap();
         assert_eq!(on, None);
         assert_eq!(asked.wanted, Wanted::AtHead);
         let plan = File::parse("/w/plan.md", None).unwrap();

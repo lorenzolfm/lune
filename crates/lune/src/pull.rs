@@ -180,6 +180,7 @@ const UNASKED: &str = "luned says the key goes to a view lune did not ask of";
 mod tests {
     use std::cell::RefCell;
 
+    use luned::links::Telling;
     use luned::{Destination, Directory};
 
     use super::*;
@@ -300,7 +301,9 @@ mod tests {
                 Vec::new(),
                 others,
                 |on, it| {
-                    heard.borrow_mut().push(it.asked(None).at_head);
+                    heard
+                        .borrow_mut()
+                        .push(it.asked(None, Telling::Quiet).at_head);
                     if *on == Machine::Local {
                         nowhere()
                     } else {

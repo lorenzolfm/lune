@@ -74,6 +74,7 @@ use crate::input;
 use crate::issue::{self, Issue};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
+use crate::making::Shown;
 use crate::menu::{self, Choice, MenuId, Origin, Rename};
 use crate::models::Fetched;
 use crate::named;
@@ -2854,10 +2855,7 @@ impl App {
                 (Heeded::Quiet, ReviewAction::None, true)
             }
             Some(Right::Making(shown)) => {
-                let failed = self
-                    .sidebar
-                    .making(shown.menu)
-                    .is_some_and(|making| making.failed().is_some());
+                let failed = matches!(self.sidebar.making(shown.menu), Some(Shown::Unmade(_)));
                 let leaves = matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'));
                 if failed && leaves {
                     self.leave_view(now);
@@ -5093,13 +5091,7 @@ impl App {
             return false;
         }
         match menu {
-            Some(menu) if self.sidebar.making(menu).is_some() => {
-                self.sidebar.unmade(menu, said(NAMING));
-            }
-            Some(menu) => {
-                self.sidebar.notify(Level::Info, said(NAMING));
-                self.sidebar.drop_menu(menu);
-            }
+            Some(menu) => self.sidebar.unmade(menu, said(NAMING)),
             None => self.sidebar.notify(Level::Info, said(NAMING)),
         }
         true
@@ -5157,13 +5149,11 @@ impl App {
             Err(why) => return self.sidebar.unmade(menu, format!("menu: {why}")),
         };
         let watched = self.pane.right().and_then(Right::making) == Some(menu);
-        let of = self
-            .sidebar
-            .making(menu)
-            .map(|making| making.of().to_owned());
+        let making = self.sidebar.making(menu);
+        let of = making.expect("a pulled menu is a making").of().to_owned();
         self.sidebar.forget_making(menu);
         let Pulled { on, pulled } = made;
-        if let (Some(of), false) = (of, watched) {
+        if !watched {
             let (level, why) = match &pulled {
                 worktrees::Pulled::Unopened { why, .. } => (Level::Error, format!(": {why}")),
                 worktrees::Pulled::Went(_) | worktrees::Pulled::Opened { .. } => {

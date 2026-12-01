@@ -37,17 +37,22 @@ struct Step {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Outcome {
-    Going,
-    Failed(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Making {
     on: Machine,
     of: String,
     steps: Vec<Step>,
-    outcome: Outcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unmade {
+    making: Making,
+    why: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Shown<'a> {
+    Going(&'a Making),
+    Unmade(&'a Unmade),
 }
 
 impl Making {
@@ -62,7 +67,6 @@ impl Making {
             on,
             of,
             steps: vec![asking],
-            outcome: Outcome::Going,
         }
     }
 
@@ -76,14 +80,6 @@ impl Making {
         &self.of
     }
 
-    #[must_use]
-    pub fn failed(&self) -> Option<&str> {
-        match &self.outcome {
-            Outcome::Going => None,
-            Outcome::Failed(why) => Some(why),
-        }
-    }
-
     pub fn told(&mut self, told: Progress) -> bool {
         let (mut doing, mut stopped) = told.parts();
         assert!(
@@ -91,9 +87,6 @@ impl Making {
             "luned does a bounded number at once"
         );
         assert!(stopped.len() <= DOINGS_MAX, "luned stops a bounded number");
-        if self.failed().is_some() {
-            return false;
-        }
         let was = self.steps.clone();
         for step in &mut self.steps {
             let told_stopped = stopped.iter().position(|it| *it == step.said);
@@ -149,34 +142,20 @@ impl Making {
         let _changed = self.told(Progress::doing(said));
     }
 
-    pub fn fail(&mut self, why: String) {
-        assert!(
-            self.failed().is_none(),
-            "a making fails once, and why it failed is not said over"
-        );
+    #[must_use]
+    pub fn fail(self, why: String) -> Unmade {
         assert!(!why.trim().is_empty(), "a failed making says why");
-        self.outcome = Outcome::Failed(why);
+        Unmade { making: self, why }
     }
 
     pub fn draw(&self, buffer: &mut Buffer, area: Rect, frame: SpinnerFrame) -> Cadence {
         let mut cadence = Cadence::default();
-        if self.failed().is_none() {
-            cadence.spin();
-        }
-        let lines = self.lines(frame);
-        let inside = Rect {
-            x: area.x.saturating_add(2).min(area.right()),
-            y: area.y.saturating_add(1).min(area.bottom()),
-            width: area.width.saturating_sub(4),
-            height: area.height.saturating_sub(1),
-        };
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .render(inside, buffer);
+        cadence.spin();
+        drawn(self.lines(frame, None), buffer, area);
         cadence
     }
 
-    fn lines(&self, frame: SpinnerFrame) -> Vec<Line<'static>> {
+    fn lines(&self, frame: SpinnerFrame, failed: Option<&str>) -> Vec<Line<'static>> {
         let dim = Style::new().add_modifier(Modifier::DIM);
         let bold = Style::new()
             .fg(moonlight::TEXT)
@@ -185,20 +164,20 @@ impl Making {
             Machine::Local => String::new(),
             Machine::Remote(destination) => format!(" on {destination}"),
         };
-        let title = match self.outcome {
-            Outcome::Going => format!("Making a worktree of {}{at}", self.of),
-            Outcome::Failed(_) => format!("No worktree of {}{at} was made", self.of),
+        let title = match failed {
+            None => format!("Making a worktree of {}{at}", self.of),
+            Some(_) => format!("No worktree of {}{at} was made", self.of),
         };
         let mut lines = vec![Line::from(Span::styled(title, bold)), Line::default()];
-        if let Outcome::Failed(why) = &self.outcome {
+        if let Some(why) = failed {
             lines.push(Line::from(vec![
                 Span::styled(FAILED, Style::new().fg(ERROR)),
                 Span::raw(" "),
-                Span::styled(why.clone(), Style::new().fg(ERROR)),
+                Span::styled(why.to_owned(), Style::new().fg(ERROR)),
             ]));
             lines.push(Line::default());
         }
-        let going = self.failed().is_none();
+        let going = failed.is_none();
         for step in &self.steps {
             let (glyph, style, said) = match (step.stage, going) {
                 (Stage::Doing, true) => (
@@ -219,6 +198,60 @@ impl Making {
     }
 }
 
+impl Unmade {
+    #[must_use]
+    pub fn on(&self) -> &Machine {
+        self.making.on()
+    }
+
+    #[must_use]
+    pub fn of(&self) -> &str {
+        self.making.of()
+    }
+
+    pub fn draw(&self, buffer: &mut Buffer, area: Rect, frame: SpinnerFrame) -> Cadence {
+        drawn(self.making.lines(frame, Some(&self.why)), buffer, area);
+        Cadence::default()
+    }
+}
+
+impl Shown<'_> {
+    #[must_use]
+    pub fn on(&self) -> &Machine {
+        match self {
+            Shown::Going(making) => making.on(),
+            Shown::Unmade(unmade) => unmade.on(),
+        }
+    }
+
+    #[must_use]
+    pub fn of(&self) -> &str {
+        match self {
+            Shown::Going(making) => making.of(),
+            Shown::Unmade(unmade) => unmade.of(),
+        }
+    }
+
+    pub fn draw(&self, buffer: &mut Buffer, area: Rect, frame: SpinnerFrame) -> Cadence {
+        match self {
+            Shown::Going(making) => making.draw(buffer, area, frame),
+            Shown::Unmade(unmade) => unmade.draw(buffer, area, frame),
+        }
+    }
+}
+
+fn drawn(lines: Vec<Line<'static>>, buffer: &mut Buffer, area: Rect) {
+    let inside = Rect {
+        x: area.x.saturating_add(2).min(area.right()),
+        y: area.y.saturating_add(1).min(area.bottom()),
+        width: area.width.saturating_sub(4),
+        height: area.height.saturating_sub(1),
+    };
+    Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .render(inside, buffer);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,9 +269,13 @@ mod tests {
     }
 
     fn shown(making: &Making) -> Vec<String> {
+        drawn_lines(Shown::Going(making))
+    }
+
+    fn drawn_lines(shown: Shown<'_>) -> Vec<String> {
         let area = Rect::new(0, 0, 60, 12);
         let mut buffer = Buffer::empty(area);
-        let _ = making.draw(&mut buffer, area, SpinnerFrame::REST);
+        let _ = shown.draw(&mut buffer, area, SpinnerFrame::REST);
         (0..area.height)
             .map(|y| {
                 let line: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
@@ -279,11 +316,9 @@ mod tests {
         let mut making = Making::new(Machine::Remote("far".parse().unwrap()), "#7".to_owned());
         assert!(told(&mut making, &["fetching origin/main"]));
         assert!(told_stopped(&mut making, &[], &["fetching origin/main"]));
-        making.fail("git fetch: it failed".to_owned());
-        assert!(!told(&mut making, &["making the worktree"]));
-        assert_eq!(making.failed(), Some("git fetch: it failed"));
+        let unmade = making.fail("git fetch: it failed".to_owned());
         assert_eq!(
-            shown(&making)[..7],
+            drawn_lines(Shown::Unmade(&unmade))[..7],
             [
                 "",
                 "  No worktree of #7 on far was made",
@@ -333,9 +368,9 @@ mod tests {
         assert!(told(&mut making, &["far: looking for a clone of o/n"]));
         assert!(told(&mut making, &[]));
         making.begin("opening the worktree");
-        making.fail("luned: the worktree did not open".to_owned());
+        let unmade = making.fail("luned: the worktree did not open".to_owned());
         assert_eq!(
-            shown(&making)[5..9],
+            drawn_lines(Shown::Unmade(&unmade))[5..9],
             [
                 "  ✓ asking luned",
                 "  · looking for a clone of o/n",

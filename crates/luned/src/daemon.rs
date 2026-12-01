@@ -66,7 +66,7 @@ use crate::hardware;
 use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Filing, Remote, Unfiled};
 use crate::layouts::{self, Root, Rooted, Unrooted};
-use crate::links::{self, Branch, Doings, Of, Pasted, Unready};
+use crate::links::{self, Branch, Doings, Of, Pasted, Telling, Unready};
 use crate::mux::Failure;
 use crate::mux::own::api::{FromViewer, ToViewer};
 use crate::mux::own::viewer;
@@ -1064,26 +1064,31 @@ impl Daemon for Host {
         &self,
         request: Request<PasteRequest>,
     ) -> Result<Response<Self::PasteStream>, Status> {
-        let (on, pasted) = Pasted::of(request.into_inner()).map_err(Status::invalid_argument)?;
+        let (on, telling, pasted) =
+            Pasted::of(request.into_inner()).map_err(Status::invalid_argument)?;
         let unasked = |why: Status| Status::failed_precondition(why.message());
         if let Some(mut daemon) = self.bridged(on).await.map_err(unasked)? {
-            let answer = daemon.paste(pasted.asked(None)).await?.into_inner();
+            let answer = daemon
+                .paste(pasted.asked(None, telling))
+                .await?
+                .into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
         let holders = holders(&self.host_local().await?.into_local().projects)?;
-        if !pasted.tells_doing() {
-            let answer = late(move || pasted.answer(&holders, &Doings::quiet()).map_err(unready));
-            return Ok(Response::new(self.counted(answer)));
-        }
-        let answer = late_telling(move |tell| {
-            let doings = Doings::telling(move |doing| {
-                tell(PasteResponse {
-                    doing: Some(doing),
-                    ..PasteResponse::default()
+        let answer = match telling {
+            Telling::Quiet => {
+                late(move || pasted.answer(&holders, &Doings::quiet()).map_err(unready))
+            }
+            Telling::Doing => late_telling(move |tell| {
+                let doings = Doings::telling(move |doing| {
+                    tell(PasteResponse {
+                        doing: Some(doing),
+                        ..PasteResponse::default()
+                    });
                 });
-            });
-            pasted.answer(&holders, &doings).map_err(unready)
-        });
+                pasted.answer(&holders, &doings).map_err(unready)
+            }),
+        };
         Ok(Response::new(self.counted(answer)))
     }
 

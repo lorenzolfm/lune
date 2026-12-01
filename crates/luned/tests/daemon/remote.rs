@@ -28,7 +28,9 @@ use luned::asks::{Asked, ReviewAsk, Step, Turn};
 use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::Filed;
-use luned::links::{self, At, Link, Pasted, Progress, Readied, Ready, Unready, Wanted, Work};
+use luned::links::{
+    self, At, Link, Pasted, Progress, Readied, Ready, Telling, Unready, Wanted, Work,
+};
 use luned::transcripts::SessionId;
 use luned::{ALONE, Daemon, Directory, KEPT, SWEEP, release};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
@@ -2109,9 +2111,10 @@ fn a_daemon_that_starts_takes_away_the_files_past_their_day() {
 }
 
 async fn pasted_on(daemon: &mut Daemon, on: &str, pasted: &Pasted) -> Result<Ready<usize>, Status> {
-    let request = pasted.asked(Some(On {
+    let on = Some(On {
         destination: on.to_owned(),
-    }));
+    });
+    let request = pasted.asked(on, Telling::Quiet);
     let mut answer = daemon.paste(request).await?.into_inner();
     let ready = answer.message().await?.expect("an answer");
     assert_eq!(
@@ -2195,9 +2198,10 @@ fn a_link_pasted_on_another_machine_s_row_is_found_and_made_there() {
             "the clone zoxide knows, with no view in it"
         );
 
-        let mut relative = session.asked(Some(On {
+        let on = Some(On {
             destination: "far".to_owned(),
-        }));
+        });
+        let mut relative = session.asked(on, Telling::Quiet);
         relative.worked[1].dir = "n/main".to_owned();
         let relative = daemon.paste(relative).await.unwrap_err();
         assert_eq!(relative.code(), Code::InvalidArgument, "{relative:?}");
@@ -2578,7 +2582,7 @@ fn ssh_says_what_host_a_remote_names_and_is_asked_of_no_option() {
         ];
         for (dir, code, says) in answers {
             let view = view_in(dir);
-            let asked = Pasted::new(link.clone(), vec![view]).asked(None);
+            let asked = Pasted::new(link.clone(), vec![view]).asked(None, Telling::Quiet);
             let mut answer = daemon.paste(asked).await.unwrap().into_inner();
             let why = answer.message().await.unwrap_err();
             assert_eq!(why.code(), code, "{why:?}");
@@ -2668,7 +2672,10 @@ fn pasted_here(host: &Host, pasted: &Pasted) -> Result<Ready<usize>, Status> {
         .unwrap();
     runtime.block_on(async {
         let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
-        let mut answer = daemon.paste(pasted.asked(None)).await?.into_inner();
+        let mut answer = daemon
+            .paste(pasted.asked(None, Telling::Quiet))
+            .await?
+            .into_inner();
         let ready = answer.message().await?.expect("an answer");
         Ok(pasted.answered(ready).expect("an answer lune reads"))
     })
@@ -3529,7 +3536,7 @@ fn a_worktree_where_an_issue_s_would_go_is_said_to_have_moved_off_its_branch() {
         });
         let older = PasteRequest {
             reads_moved_off: false,
-            ..other.asked(on)
+            ..other.asked(on, Telling::Quiet)
         };
         let mut answer = daemon.paste(older).await.unwrap().into_inner();
         let refused = answer.message().await.unwrap_err();
@@ -3647,7 +3654,7 @@ fn a_worktree_where_a_pull_request_s_would_go_is_taken_off_its_head_branch() {
         });
         let older = PasteRequest {
             reads_moved_off: false,
-            ..w.asked(on)
+            ..w.asked(on, Telling::Quiet)
         };
         let mut answer = daemon.paste(older).await.unwrap().into_inner();
         let refused = answer.message().await.unwrap_err();
