@@ -1594,7 +1594,12 @@ mod tests {
 
     #[test]
     fn a_folder_off_its_branch_is_asked_again_after_the_short_rest() {
-        let rests = Rests::try_new(Duration::from_secs(15), Duration::from_mins(2)).unwrap();
+        let rests = Rests::try_new(
+            Duration::from_secs(15),
+            Duration::from_mins(2),
+            Duration::from_mins(10),
+        )
+        .unwrap();
         let first = answered(None, Ok(Answer::Moved), rests);
         assert_eq!((first.found(), first.failed), (None, 0));
         assert_eq!(first.rest, rests.pending());
