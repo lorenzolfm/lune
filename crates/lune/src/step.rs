@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write};
 use std::num::NonZeroU64;
@@ -293,9 +294,9 @@ impl Stopping {
         self.signalled.load(Ordering::SeqCst)
     }
 
-    fn requested(&self) -> Option<String> {
+    fn requested(&self) -> Option<Unfinished> {
         if self.signalled() {
-            return Some("the step was interrupted by a signal".to_owned());
+            return Some(StepFailure::said("the step was interrupted by a signal").into());
         }
         let file = self.file.as_ref()?;
         if !file.exists() {
@@ -304,12 +305,34 @@ impl Stopping {
         if let Err(error) = fs::remove_file(file)
             && error.kind() != io::ErrorKind::NotFound
         {
-            return Some(format!(
+            return Some(Unfinished::StoppedByFlow(format!(
                 "the flow stopped the step, and {} stays: {error}",
                 file.display()
-            ));
+            )));
         }
-        Some("the flow stopped the step".to_owned())
+        Some(Unfinished::StoppedByFlow(
+            "the flow stopped the step".to_owned(),
+        ))
+    }
+}
+
+enum Unfinished {
+    StoppedByFlow(String),
+    Failed(StepFailure),
+}
+
+impl From<StepFailure> for Unfinished {
+    fn from(failure: StepFailure) -> Unfinished {
+        Unfinished::Failed(failure)
+    }
+}
+
+impl fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unfinished::StoppedByFlow(why) => f.write_str(why),
+            Unfinished::Failed(failure) => failure.fmt(f),
+        }
     }
 }
 
@@ -330,9 +353,11 @@ pub fn run(args: &StepArgs) -> ExitCode {
     let result = execute(&step, &stopping, &mut renderer);
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(failure) => {
-            let why = failure.to_string();
-            leave_failure(args.failure_out.as_deref(), &failure);
+        Err(unfinished) => {
+            let why = unfinished.to_string();
+            if let Unfinished::Failed(failure) = &unfinished {
+                leave_failure(args.failure_out.as_deref(), failure);
+            }
             renderer.note(&format!("\nerror: {why}"));
             renderer.raw(&osc_7501_error(
                 args.harness.into_harness(),
@@ -447,7 +472,7 @@ fn execute(
     step: &StepPlan<'_>,
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
-) -> Result<(), StepFailure> {
+) -> Result<(), Unfinished> {
     let harness = step.harness.into_harness();
     assert!(!step.stage.is_empty(), "stage label is non-empty");
     let pi_session = step.pi_session.as_ref();
@@ -475,7 +500,8 @@ fn execute(
                 return Err(StepFailure::said(format!(
                     "{} emitted no session_id on turn 1; cannot resume for turn 2",
                     harness.program()
-                )));
+                ))
+                .into());
             };
             renderer.note(&format!("\n{ACTING_DIVIDER}"));
             renderer.raw(&osc_7501_working(harness, step.stage));
@@ -485,7 +511,7 @@ fn execute(
     };
     let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));
-    renderer.failure().map_err(StepFailure::said)
+    Ok(renderer.failure().map_err(StepFailure::said)?)
 }
 
 #[must_use]
@@ -661,7 +687,7 @@ fn run_turn(
     resume_handle: Option<&SessionId>,
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
-) -> Result<Turn, StepFailure> {
+) -> Result<Turn, Unfinished> {
     let harness = plan.harness.into_harness();
     let mut command = build_command(plan.harness, prompt, resume_handle);
     #[cfg(target_os = "linux")]
@@ -711,26 +737,32 @@ fn run_turn(
     };
     let mut ended = false;
     let mut exited_at: Option<Instant> = None;
-    let mut failure: Option<StepFailure> = None;
+    let mut failure: Option<Unfinished> = None;
     let mut last_heard = Instant::now();
     for _ in 0..LINES_PER_TURN_MAX + STOP_POLLS_PER_STEP_MAX {
-        if let Some(why) = stopping.requested() {
-            failure = Some(StepFailure::said(why));
+        if let Some(stopped) = stopping.requested() {
+            failure = Some(stopped);
             break;
         }
         let now = Instant::now();
         let Some(deadline_remaining) = plan.deadline.checked_duration_since(now) else {
-            failure = Some(StepFailure::TimedOut {
-                limit_secs: plan.limit_secs,
-            });
+            failure = Some(
+                StepFailure::TimedOut {
+                    limit_secs: plan.limit_secs,
+                }
+                .into(),
+            );
             break;
         };
         let Some(idle_remaining) = (last_heard + plan.idle_max).checked_duration_since(now) else {
-            failure = Some(StepFailure::said(format!(
-                "{} was idle: it printed nothing for {}s",
-                harness.program(),
-                plan.idle_max.as_secs()
-            )));
+            failure = Some(
+                StepFailure::said(format!(
+                    "{} was idle: it printed nothing for {}s",
+                    harness.program(),
+                    plan.idle_max.as_secs()
+                ))
+                .into(),
+            );
             break;
         };
         match line_rx.recv_timeout(deadline_remaining.min(idle_remaining).min(STOP_POLL)) {
@@ -738,7 +770,7 @@ fn run_turn(
                 last_heard = Instant::now();
                 failure = heard_line(plan, &line, &mut heard, renderer)
                     .err()
-                    .map(StepFailure::said);
+                    .map(|why| StepFailure::said(why).into());
                 if failure.is_some() {
                     break;
                 }
@@ -748,10 +780,10 @@ fn run_turn(
                 break;
             }
             Ok(LineItem::Error(error)) => {
-                failure = Some(StepFailure::said(format!(
-                    "{} stream error: {error}",
-                    harness.program()
-                )));
+                failure = Some(
+                    StepFailure::said(format!("{} stream error: {error}", harness.program()))
+                        .into(),
+                );
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -760,7 +792,7 @@ fn run_turn(
                         Ok(true) => exited_at = Some(Instant::now()),
                         Ok(false) => {}
                         Err(error) => {
-                            failure = Some(StepFailure::said(error));
+                            failure = Some(StepFailure::said(error).into());
                             break;
                         }
                     }
@@ -772,10 +804,13 @@ fn run_turn(
         }
     }
     if failure.is_none() && !ended {
-        failure = Some(StepFailure::said(format!(
-            "{} streamed past the turn's bound",
-            harness.program()
-        )));
+        failure = Some(
+            StepFailure::said(format!(
+                "{} streamed past the turn's bound",
+                harness.program()
+            ))
+            .into(),
+        );
     }
     if let Some(why) = failure {
         drop(line_rx);
@@ -795,7 +830,8 @@ fn run_turn(
             return Err(StepFailure::said(format!(
                 "{} stderr read error: {error}",
                 harness.program()
-            )));
+            ))
+            .into());
         }
         Err(_) => String::new(),
     };

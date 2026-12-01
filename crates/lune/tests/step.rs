@@ -515,10 +515,11 @@ fn a_step_whose_agent_fails_with_a_blank_stderr_names_the_exit_for_luned() {
 }
 
 #[test]
-fn a_stop_file_ends_the_agent_and_everything_it_started() {
+fn a_stop_file_ends_the_agent_and_everything_it_started_and_leaves_no_failure() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("tool.pid");
     let stop_file = dir.path().join("stop");
+    let failure_out = dir.path().join("failure.json");
     let body = format!(
         "#!/bin/sh\n\
          sleep 300 &\n\
@@ -531,6 +532,8 @@ fn a_stop_file_ends_the_agent_and_everything_it_started() {
     let mut child = step_command(dir.path(), "claude")
         .arg("--stop-file")
         .arg(&stop_file)
+        .arg("--failure-out")
+        .arg(&failure_out)
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -549,6 +552,10 @@ fn a_stop_file_ends_the_agent_and_everything_it_started() {
     assert!(
         !stop_file.exists(),
         "the runner clears the stop file it honoured"
+    );
+    assert!(
+        !failure_out.exists(),
+        "a step the flow stopped leaves no failure for a flow that has moved on"
     );
     lune_waits::eventually("the agent's tool ends with the step", || {
         (!process_alive(&tool_pid)).then_some(())
