@@ -1499,7 +1499,16 @@ impl Layouts {
             }
         }
         match self.known.get_mut(&terminal) {
-            None => self.made(terminal, key, at, Some(inner), remade),
+            None => {
+                self.made(terminal, key, at, Some(inner), remade);
+                if self.listed.contains_key(&key) {
+                    let known = self
+                        .known
+                        .get_mut(&terminal)
+                        .expect("a made terminal is known");
+                    known.heard = Heard::Seen;
+                }
+            }
             Some(known) if known.key == key => known.remade = remade,
             Some(known) => {
                 let first = known.key.id;
@@ -4906,6 +4915,9 @@ impl Layouts {
                 continue;
             };
             let terminal = held.id();
+            if self.awaiting.makes(terminal) {
+                continue;
+            }
             if found.contains_key(&terminal) {
                 let why = format!("two terminals are tagged {terminal}; the first is kept");
                 self.troubles.say(why);
