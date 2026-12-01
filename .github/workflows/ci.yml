@@ -354,6 +354,16 @@ jobs:
           | jq -er '.inputs | .. | objects | .path | strings'
           | xargs -r nix build --out-link "$RUNNER_TEMP/inputs"
 
+      - name: Give the Linux builder the inotify instances its luneds watch with side by side
+        if: runner.os == 'Linux'
+        run: |
+          instances=1280
+          found="$(sysctl -n fs.inotify.max_user_instances)"
+          echo "fs.inotify.max_user_instances is $found"
+          if (( found < instances )); then
+            sudo sysctl -w fs.inotify.max_user_instances="$instances"
+          fi
+
       - name: Build and test the daemon
         run: nix build -L ".#checks.${{ matrix.system }}.luned"
 
