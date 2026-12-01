@@ -201,8 +201,9 @@ pub fn start(
         Err(why) => log::say(&format!("flows could not clear old pi sessions: {why}")),
     }
     let restarted = !restart_effects.is_empty();
-    log_alerts(restart_effects);
     let mut actor = Actor::new(registry, store, loaded_config, core, layouts, wake_github);
+    actor.log_alerts(restart_effects);
+    actor.stages_said = actor.stages();
     actor.dirty = restarted;
     actor.load_warning = load_warning;
     actor.persist_blocked = persist_blocked;
@@ -285,12 +286,14 @@ impl Actor {
             session_files: BTreeMap::new(),
             delivered_sessions: BTreeMap::new(),
             step_files: BTreeMap::new(),
+            step_outputs: BTreeMap::new(),
             stop_files: BTreeMap::new(),
             step_openings: BTreeMap::new(),
             unclaimed_exits: BTreeMap::new(),
             pr_poll_in_flight: BTreeMap::new(),
             last_pr_poll: BTreeMap::new(),
             told_summaries: None,
+            stages_said: BTreeMap::new(),
             workers_active: Arc::new(AtomicUsize::new(0)),
             dirty: false,
             load_warning: None,
@@ -319,18 +322,21 @@ fn unknown_worktree(worktree: WorktreeId) -> String {
     format!("no worktree has the id {worktree}")
 }
 
-fn log_alerts(effects: Vec<FlowEffect>) {
-    for effect in effects {
-        let FlowEffect::Alert {
-            worktree,
-            title,
-            detail,
-            ..
-        } = effect
-        else {
-            unreachable!("this event only alerts: {effect:?}");
-        };
-        log::say(&format!("flow worktree {worktree}: {title} — {detail}"));
+fn flow_said(named: &str, what: &str) {
+    log::say(&format!("flow {named}: {what}"));
+}
+
+fn mode_word(mode: FlowMode) -> &'static str {
+    match mode {
+        FlowMode::Interactive => "interactive",
+        FlowMode::Unattended => "unattended",
+    }
+}
+
+fn entry_said(entry: &FlowEntry) -> &'static str {
+    match entry {
+        FlowEntry::Implement { .. } => "from a prompt",
+        FlowEntry::PullRequest => "on its pull request",
     }
 }
 
@@ -348,12 +354,14 @@ struct Actor {
     session_files: BTreeMap<WorktreeId, PathBuf>,
     delivered_sessions: BTreeMap<WorktreeId, SessionId>,
     step_files: BTreeMap<WorktreeId, Vec<PathBuf>>,
+    step_outputs: BTreeMap<WorktreeId, PathBuf>,
     stop_files: BTreeMap<WorktreeId, PathBuf>,
     step_openings: BTreeMap<WorktreeId, StepOpening>,
     unclaimed_exits: BTreeMap<ViewId, TerminalExit>,
     pr_poll_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
     told_summaries: Option<BTreeMap<WorktreeId, api::FlowSummary>>,
+    stages_said: BTreeMap<WorktreeId, String>,
     workers_active: Arc<AtomicUsize>,
     dirty: bool,
     load_warning: Option<String>,
@@ -417,6 +425,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
             last_sweep = Instant::now();
         }
         actor.flush_dirty();
+        actor.say_stages();
         actor.tell_core();
     }
 }
@@ -435,6 +444,70 @@ fn drain_workers(
 }
 
 impl Actor {
+    fn named(&self, worktree: WorktreeId) -> String {
+        match self.worktrees.folder(worktree) {
+            Some(dir) => dir.as_str().to_owned(),
+            None => format!("worktree {worktree}"),
+        }
+    }
+
+    fn say(&self, worktree: WorktreeId, what: &str) {
+        flow_said(&self.named(worktree), what);
+    }
+
+    fn log_alerts(&self, effects: Vec<FlowEffect>) {
+        for effect in effects {
+            let FlowEffect::Alert {
+                worktree,
+                title,
+                detail,
+                ..
+            } = effect
+            else {
+                unreachable!("this event only alerts: {effect:?}");
+            };
+            self.say(worktree, &format!("{title} — {detail}"));
+        }
+    }
+
+    fn stage_of(&self, worktree: WorktreeId) -> Option<String> {
+        let summary = self.registry.summary(worktree)?;
+        Some(format!(
+            "{}/{} {}",
+            summary.step_number, summary.step_total, summary.stage_label
+        ))
+    }
+
+    fn stages(&self) -> BTreeMap<WorktreeId, String> {
+        self.registry
+            .iter()
+            .filter_map(|(worktree, _)| Some((worktree, self.stage_of(worktree)?)))
+            .collect()
+    }
+
+    fn say_stage(&mut self, worktree: WorktreeId) {
+        let Some(stage) = self.stage_of(worktree) else {
+            self.stages_said.remove(&worktree);
+            return;
+        };
+        if self.stages_said.get(&worktree) == Some(&stage) {
+            return;
+        }
+        self.say(worktree, &format!("stage {stage}"));
+        self.stages_said.insert(worktree, stage);
+        assert!(self.stages_said.len() <= FLOWS_MAX);
+    }
+
+    fn say_stages(&mut self) {
+        let registry = &self.registry;
+        self.stages_said
+            .retain(|worktree, _| registry.get(*worktree).is_some());
+        let worktrees: Vec<WorktreeId> = self.registry.iter().map(|(id, _)| id).collect();
+        for worktree in worktrees {
+            self.say_stage(worktree);
+        }
+    }
+
     fn generation(&self, worktree: WorktreeId) -> Option<NonZeroU64> {
         self.generations.get(&worktree).copied()
     }
@@ -495,6 +568,7 @@ impl Actor {
 
     fn cleanup_step_files(&mut self, worktree: WorktreeId) {
         self.session_files.remove(&worktree);
+        self.step_outputs.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
         if let Some(files) = self.step_files.remove(&worktree) {
             store::remove_run_files(&files);
@@ -504,9 +578,7 @@ impl Actor {
     fn forget_flow_files(&mut self, worktree: WorktreeId) {
         self.cleanup_step_files(worktree);
         if let Err(why) = self.store.remove_pi_sessions_of(worktree) {
-            log::say(&format!(
-                "flow worktree {worktree}: pi sessions not removed: {why}"
-            ));
+            self.say(worktree, &format!("pi sessions not removed: {why}"));
         }
     }
 
@@ -557,7 +629,7 @@ impl Actor {
         }
         if let Err(error) = write_stop(&opening.stop) {
             let why = format!("the step still opening could not be told to stop ({error})");
-            log::say(&format!("flow worktree {worktree}: {why}"));
+            self.say(worktree, &why);
             self.control_failure = Some(why);
             return;
         }
@@ -597,7 +669,24 @@ impl Actor {
         let Some(spec) = self.config.get(name).cloned() else {
             return Err(format!("unknown flow {name:?}"));
         };
+        let stages: Vec<&str> = spec
+            .stages
+            .iter()
+            .map(|stage| stage.label.as_str())
+            .collect();
+        let started = format!(
+            "{name} starts {} {}, on {}, through {}; a step without you stops when it prints \
+             nothing for {}s, or after {}s",
+            mode_word(mode),
+            entry_said(&entry),
+            harness.program(),
+            stages.join(", "),
+            spec.policy.step_idle.secs(),
+            spec.policy.step_timeout.secs(),
+        );
         let effects = self.registry.start(worktree, spec, mode, harness, entry)?;
+        self.say(worktree, &started);
+        self.stages_said.remove(&worktree);
         self.bump_generation(worktree);
         self.forget_flow_files(worktree);
         self.dirty = true;
@@ -636,6 +725,11 @@ impl Actor {
         }
         let before = run.phase().clone();
         let effects = self.registry.control(worktree, control, unix_now_secs())?;
+        let now = match self.registry.summary(worktree) {
+            Some(summary) => summary.badge,
+            None => "the flow is gone".to_owned(),
+        };
+        self.say(worktree, &format!("{} — {now}", control.label()));
         self.dirty = true;
         let moved = self
             .registry
@@ -701,6 +795,9 @@ impl Actor {
                     entry,
                     worker_tx,
                 );
+                if let Err(why) = &result {
+                    self.say(worktree, &format!("does not start: {why}"));
+                }
                 let _ = answer.send(result);
             }
             Command::Control {
@@ -713,6 +810,9 @@ impl Actor {
                     Some(Seen::Gone) => Err(unknown_worktree(worktree)),
                     Some(Seen::Known) | None => self.control_flow(worktree, control, worker_tx),
                 };
+                if let Err(why) = &result {
+                    self.say(worktree, &format!("{} refused: {why}", control.label()));
+                }
                 let _ = answer.send(result);
             }
             Command::List { answer } => {
@@ -793,7 +893,7 @@ impl Actor {
                                 session_id: session_id.clone(),
                             },
                         );
-                        log_alerts(effects);
+                        self.log_alerts(effects);
                         self.dirty = true;
                     }
                 }
@@ -846,7 +946,7 @@ impl Actor {
         let event = match report {
             WorkerReport::StepEnded(terminal) => {
                 if let Err(why) = self.take_over_terminal(worktree, terminal) {
-                    log::say(&format!("flow takeover for {worktree} failed: {why}"));
+                    self.say(worktree, &format!("the takeover failed: {why}"));
                 }
                 return;
             }
@@ -874,10 +974,10 @@ impl Actor {
     fn abandoned(&mut self, worktree: WorktreeId, report: WorkerReport, told_to_stop: bool) {
         let (agent, view_name, view) = match report {
             WorkerReport::StepEnded(_) => {
-                log::say(&format!(
-                    "flow worktree {worktree}: the takeover did not open, as the flow moved on \
-                     while its step stopped"
-                ));
+                self.say(
+                    worktree,
+                    "the takeover did not open, as the flow moved on while its step stopped",
+                );
                 return;
             }
             WorkerReport::OpenStep {
@@ -895,10 +995,13 @@ impl Actor {
             && !told_to_stop
             && let Err(why) = write_stop(&stop)
         {
-            log::say(&format!(
-                "flow worktree {worktree}: the step in view {view} opened after the flow moved \
-                 on, and could not be told to stop: {why}"
-            ));
+            self.say(
+                worktree,
+                &format!(
+                    "the step in view {view} opened after the flow moved on, and could not be \
+                     told to stop: {why}"
+                ),
+            );
         }
         match self.registry.late_view_opened(worktree, view, &view_name) {
             LateView::HeldByPause => self.dirty = true,
@@ -914,6 +1017,14 @@ impl Actor {
         worker_tx: &SyncSender<WorkerDone>,
     ) {
         self.read_session_file_for(worktree);
+        let kept = match self.step_outputs.get(&worktree) {
+            Some(output) => format!("; {} keeps what it printed", output.display()),
+            None => String::new(),
+        };
+        self.say(
+            worktree,
+            &format!("the step in view {view} ended with {exit}{kept}"),
+        );
         let effects = self
             .registry
             .handle(worktree, FlowEvent::TerminalExited { view, exit });
@@ -949,9 +1060,7 @@ impl Actor {
             Ok(Some(id)) => id,
             Ok(None) => return,
             Err(why) => {
-                log::say(&format!(
-                    "flow worktree {worktree}: unreadable session file: {why}"
-                ));
+                self.say(worktree, &format!("unreadable session file: {why}"));
                 self.session_files.remove(&worktree);
                 return;
             }
@@ -976,7 +1085,7 @@ impl Actor {
                 session_id: session_id.as_str().to_owned(),
             },
         );
-        log_alerts(effects);
+        self.log_alerts(effects);
         self.dirty = true;
     }
 
@@ -993,6 +1102,7 @@ impl Actor {
             let Some(effect) = queue.pop_front() else {
                 break;
             };
+            self.say_stage(effect.worktree());
             let more = self.dispatch_one(effect, worker_tx);
             queue.extend(more);
         }
@@ -1014,7 +1124,7 @@ impl Actor {
                 detail,
                 ..
             } => {
-                log::say(&format!("flow worktree {worktree}: {title} — {detail}"));
+                self.say(worktree, &format!("{title} — {detail}"));
                 Vec::new()
             }
             FlowEffect::OpenInteractiveStage {
@@ -1024,6 +1134,13 @@ impl Actor {
                 stage,
                 replaces,
             } => {
+                self.say(
+                    worktree,
+                    &format!(
+                        "step {view_name} opens {} for you, with no time limit",
+                        harness.program()
+                    ),
+                );
                 let pr_url = self
                     .registry
                     .get(worktree)
@@ -1306,6 +1423,7 @@ impl Actor {
         self.pr_poll_in_flight.insert(worktree, generation);
         self.last_pr_poll.insert(worktree, Instant::now());
         let tx = worker_tx.clone();
+        let named = dir.clone();
         let spawned = thread::Builder::new()
             .name("flow-pr".to_owned())
             .spawn(move || {
@@ -1319,7 +1437,7 @@ impl Actor {
                     }),
                     Ok(None) => Some(FlowEvent::PrMissing),
                     Err(why) => {
-                        log::say(&format!("flow worktree {worktree}: PR poll failed: {why}"));
+                        flow_said(&named, &format!("PR poll failed: {why}"));
                         None
                     }
                 };
@@ -1331,16 +1449,15 @@ impl Actor {
                     })
                     .is_err()
                 {
-                    log::say(&format!(
-                        "flow worktree {worktree}: flows actor stopped before PR poll finished"
-                    ));
+                    flow_said(&named, "flows actor stopped before PR poll finished");
                 }
             });
         if let Err(error) = spawned {
             self.pr_poll_in_flight.remove(&worktree);
-            log::say(&format!(
-                "flow worktree {worktree}: could not spawn PR poll worker: {error}"
-            ));
+            self.say(
+                worktree,
+                &format!("could not spawn PR poll worker: {error}"),
+            );
         }
     }
 
@@ -1377,8 +1494,22 @@ impl Actor {
             pi_session,
             session_out: run_dir.join(format!("session-{stamp}.id")),
             stop: run_dir.join(format!("stop-{stamp}")),
+            output: run_dir.join(format!("output-{stamp}.txt")),
         };
+        self.say(
+            worktree,
+            &format!(
+                "step {} opens: lune _step runs {} until it prints nothing for {}s, for at \
+                 most {}s; {} keeps what it prints",
+                opening.view_name,
+                harness.program(),
+                limits.idle.secs(),
+                limits.timeout.secs(),
+                files.output.display()
+            ),
+        );
         self.step_files.insert(worktree, files.transient());
+        self.step_outputs.insert(worktree, files.output.clone());
         self.session_files
             .insert(worktree, files.session_out.clone());
         self.stop_files.insert(worktree, files.stop.clone());
@@ -1434,13 +1565,13 @@ impl Actor {
             let why = format!(
                 "the step in view {view} has no stop file luned knows; it runs until it ends"
             );
-            log::say(&format!("flow worktree {worktree}: {why}"));
+            self.say(worktree, &why);
             self.control_failure = Some(why);
             return;
         };
         if let Err(error) = write_stop(stop) {
             let why = format!("the step in view {view} could not be told to stop ({error})");
-            log::say(&format!("flow worktree {worktree}: {why}"));
+            self.say(worktree, &why);
             self.control_failure = Some(why);
         }
     }
@@ -1469,6 +1600,7 @@ impl Actor {
         let layouts = self.layouts.clone();
         let generation = self.current_generation(worktree);
         let tx = worker_tx.clone();
+        let named = self.named(worktree);
         let spawned = thread::Builder::new()
             .name("flow-takeover".to_owned())
             .spawn(move || {
@@ -1476,7 +1608,7 @@ impl Actor {
                 let waited = panics::contained(|| wait_for_step_end(&layouts, view))
                     .unwrap_or(Err("the wait for the step to end panicked".to_owned()));
                 if let Err(why) = waited {
-                    log::say(&format!("flow takeover for {worktree} failed: {why}"));
+                    flow_said(&named, &format!("the takeover failed: {why}"));
                     return;
                 }
                 let done = WorkerDone {
@@ -1485,9 +1617,7 @@ impl Actor {
                     report: WorkerReport::StepEnded(terminal),
                 };
                 if tx.send(done).is_err() {
-                    log::say(&format!(
-                        "flow worktree {worktree}: flows actor stopped before the takeover opened"
-                    ));
+                    flow_said(&named, "flows actor stopped before the takeover opened");
                 }
             });
         if let Err(error) = spawned {
@@ -1617,6 +1747,7 @@ impl Actor {
             );
         };
         let worker_tx = tx.clone();
+        let named = self.named(worktree);
         let spawned = thread::Builder::new()
             .name("flow-op".to_owned())
             .spawn(move || {
@@ -1635,9 +1766,7 @@ impl Actor {
                     })
                     .is_err()
                 {
-                    log::say(&format!(
-                        "flow worktree {worktree}: flows actor stopped before worker finished"
-                    ));
+                    flow_said(&named, "flows actor stopped before worker finished");
                 }
             });
         if let Err(error) = spawned {
@@ -2001,6 +2130,21 @@ mod tests {
             self.actor.handle_worker_done(done, &self.worker_tx);
             view
         }
+    }
+
+    #[test]
+    fn a_failed_step_s_output_stays_until_the_next_step_opens() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let output = h.actor.step_outputs.get(&wt(1)).cloned().unwrap();
+        fs::write(&output, "what the step printed").unwrap();
+        h.pause_with_a_session();
+        assert!(output.is_file(), "a paused flow keeps its step's output");
+        h.actor
+            .control_flow(wt(1), FlowControl::RetryStep, &h.worker_tx)
+            .unwrap();
+        assert!(!output.exists(), "the next step's files replace the last's");
     }
 
     #[test]

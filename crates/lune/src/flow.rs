@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -6,6 +7,7 @@ use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows;
 use lune_domain::projects::WorktreeId;
+use lune_domain::rows::Project;
 use luned::api::{
     self, ControlFlowRequest, FlowControl, FlowSummary, ListFlowsRequest, ListFlowsResponse,
 };
@@ -62,7 +64,7 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
         }
     };
     let result = match action {
-        Action::List => list(&tasks, &daemon),
+        Action::List => list(&tasks, &daemon, folder),
         Action::Status => status(&tasks, &daemon, folder, args.dir.as_deref()),
         Action::Start => start(&tasks, &daemon, folder, args),
         Action::Advance => control(
@@ -147,7 +149,11 @@ pub fn picked() -> Result<FlowHarness, String> {
     FlowHarness::of(Kept::shared(&state::Folder::of_user()).0.harness())
 }
 
-fn list(tasks: &tokio::runtime::Handle, daemon: &luned::Shared) -> Result<(), String> {
+fn list(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    folder: &Path,
+) -> Result<(), String> {
     let response = fetch_list(tasks, daemon)?;
     print_warnings(&response.config_warnings);
     if !response.defined_flows.is_empty() {
@@ -157,10 +163,44 @@ fn list(tasks: &tokio::runtime::Handle, daemon: &luned::Shared) -> Result<(), St
         println!("no active flows");
         return Ok(());
     }
+    let folders = Folders::kept(folder);
     for flow in &response.flows {
-        print_summary_line(flow);
+        print_summary_line(flow, &folders);
     }
     Ok(())
+}
+
+struct Folders(BTreeMap<WorktreeId, String>);
+
+impl Folders {
+    fn kept(folder: &Path) -> Folders {
+        match worktrees::kept(folder) {
+            Ok(projects) => Folders::of(&projects),
+            Err(why) => {
+                eprintln!("lune: worktrees are named by their ids, as {why}");
+                Folders(BTreeMap::new())
+            }
+        }
+    }
+
+    fn of(projects: &[Project]) -> Folders {
+        let folders = projects
+            .iter()
+            .flat_map(Project::worktrees)
+            .map(|worktree| (worktree.id, worktree.folder.as_str().to_owned()))
+            .collect();
+        Folders(folders)
+    }
+
+    fn named(&self, raw: u64) -> String {
+        let Some(worktree) = WorktreeId::of(raw) else {
+            return format!("worktree {raw}");
+        };
+        match self.0.get(&worktree) {
+            Some(folder) => folder.clone(),
+            None => format!("worktree {worktree}"),
+        }
+    }
 }
 
 fn status(
@@ -171,7 +211,9 @@ fn status(
 ) -> Result<(), String> {
     let response = fetch_list(tasks, daemon)?;
     print_warnings(&response.config_warnings);
-    let (target, found) = worktree_of(folder, dir)?;
+    let projects = worktrees::kept(folder)?;
+    let folders = Folders::of(&projects);
+    let (target, found) = worktree_of(&projects, dir)?;
     match (found, dir) {
         (Some(worktree), _) => {
             let found = response
@@ -179,8 +221,8 @@ fn status(
                 .iter()
                 .find(|flow| flow.worktree == worktree.get());
             match found {
-                Some(flow) => print_summary_detail(flow),
-                None => println!("no active flow on worktree {}", worktree.get()),
+                Some(flow) => print_summary_detail(flow, &folders),
+                None => println!("no active flow on {}", folders.named(worktree.get())),
             }
         }
         (None, None) => {
@@ -188,7 +230,7 @@ fn status(
                 println!("no active flows");
             }
             for flow in &response.flows {
-                print_summary_line(flow);
+                print_summary_line(flow, &folders);
             }
         }
         (None, Some(_)) => return Err(unkept(&target)),
@@ -202,7 +244,9 @@ fn start(
     folder: &Path,
     args: &Args,
 ) -> Result<(), String> {
-    let worktree = resolve_worktree(folder, args.dir.as_deref())?;
+    let projects = worktrees::kept(folder)?;
+    let worktree = resolve_worktree(&projects, args.dir.as_deref())?;
+    let folders = Folders::of(&projects);
     let harness = match args.harness {
         Some(named) => named.flow(),
         None => picked()?,
@@ -223,8 +267,8 @@ fn start(
         .block_on(daemon.start_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
     match response.flow {
-        Some(flow) => print_summary_detail(&flow),
-        None => println!("flow started on worktree {}", worktree.get()),
+        Some(flow) => print_summary_detail(&flow, &folders),
+        None => println!("flow started on {}", folders.named(worktree.get())),
     }
     Ok(())
 }
@@ -236,7 +280,9 @@ fn control(
     dir: Option<&Path>,
     control: FlowControl,
 ) -> Result<(), String> {
-    let worktree = resolve_worktree(folder, dir)?;
+    let projects = worktrees::kept(folder)?;
+    let worktree = resolve_worktree(&projects, dir)?;
+    let folders = Folders::of(&projects);
     let request = ControlFlowRequest {
         on: None,
         worktree: worktree.get(),
@@ -246,8 +292,8 @@ fn control(
         .block_on(daemon.control_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
     match response.flow {
-        Some(flow) => print_summary_detail(&flow),
-        None => println!("flow cleared on worktree {}", worktree.get()),
+        Some(flow) => print_summary_detail(&flow, &folders),
+        None => println!("flow cleared on {}", folders.named(worktree.get())),
     }
     Ok(())
 }
@@ -261,8 +307,8 @@ fn fetch_list(
         .map_err(|unasked| unasked.said(None))
 }
 
-fn resolve_worktree(folder: &Path, dir: Option<&Path>) -> Result<WorktreeId, String> {
-    let (target, found) = worktree_of(folder, dir)?;
+fn resolve_worktree(projects: &[Project], dir: Option<&Path>) -> Result<WorktreeId, String> {
+    let (target, found) = worktree_of(projects, dir)?;
     found.ok_or_else(|| unkept(&target))
 }
 
@@ -273,15 +319,17 @@ fn unkept(target: &Path) -> String {
     )
 }
 
-fn worktree_of(folder: &Path, dir: Option<&Path>) -> Result<(PathBuf, Option<WorktreeId>), String> {
+fn worktree_of(
+    projects: &[Project],
+    dir: Option<&Path>,
+) -> Result<(PathBuf, Option<WorktreeId>), String> {
     let target = match dir {
         Some(dir) => dir.to_path_buf(),
         None => env::current_dir().map_err(|error| format!("no working directory: {error}"))?,
     };
     let real = worktrees::real(&target)?;
-    let projects = worktrees::kept(folder)?;
     let mut best: Option<(usize, WorktreeId)> = None;
-    for project in &projects {
+    for project in projects {
         for worktree in project.worktrees() {
             let held = Path::new(worktree.folder.as_str());
             if real.starts_with(held) {
@@ -301,19 +349,21 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
-fn print_summary_line(flow: &FlowSummary) {
+fn print_summary_line(flow: &FlowSummary, folders: &Folders) {
     let mode = mode_label(flow.mode);
     println!(
-        "worktree {}  {} ({mode})  {}",
-        flow.worktree, flow.flow_name, flow.badge
+        "{}  {} ({mode})  {}",
+        folders.named(flow.worktree),
+        flow.flow_name,
+        flow.badge
     );
     if let Some(detail) = &flow.detail {
         println!("  {detail}");
     }
 }
 
-fn print_summary_detail(flow: &FlowSummary) {
-    println!("worktree: {}", flow.worktree);
+fn print_summary_detail(flow: &FlowSummary, folders: &Folders) {
+    println!("worktree: {}", folders.named(flow.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
     println!(
         "stage: {}/{} {}",

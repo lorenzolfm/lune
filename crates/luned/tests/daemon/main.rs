@@ -13,6 +13,8 @@ mod codex;
 #[cfg(test)]
 mod demand;
 #[cfg(test)]
+mod flows;
+#[cfg(test)]
 mod folder;
 #[cfg(test)]
 mod git;

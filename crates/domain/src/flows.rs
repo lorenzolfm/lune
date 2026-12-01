@@ -931,6 +931,30 @@ pub enum FlowEffect {
     },
 }
 
+impl FlowEffect {
+    #[must_use]
+    pub const fn worktree(&self) -> WorktreeId {
+        match self {
+            FlowEffect::OpenInteractiveStage { worktree, .. }
+            | FlowEffect::OpenUnattendedStage { worktree, .. }
+            | FlowEffect::OpenUnattendedHelper { worktree, .. }
+            | FlowEffect::CloseStepView { worktree, .. }
+            | FlowEffect::OpenTakeOver { worktree, .. }
+            | FlowEffect::CheckStagePostConditions { worktree, .. }
+            | FlowEffect::PushIfAhead { worktree }
+            | FlowEffect::PushForceWithLease { worktree, .. }
+            | FlowEffect::PollPr { worktree }
+            | FlowEffect::RunRebase { worktree }
+            | FlowEffect::CheckRebasePostConditions { worktree, .. }
+            | FlowEffect::KeepChecks { worktree, .. }
+            | FlowEffect::CheckFixChecksPostConditions { worktree, .. }
+            | FlowEffect::MergePr { worktree, .. }
+            | FlowEffect::StopStep { worktree, .. }
+            | FlowEffect::Alert { worktree, .. } => *worktree,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveStep {
     #[serde(with = "opt_view_id")]
