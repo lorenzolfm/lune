@@ -14,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lune_domain::mux::TerminalKey;
 use lune_waits::{Began, Gap, Span, eventually};
 use luned::api::agent::{Status as Reported, WaitingFor as Waits};
-use luned::api::{self, Agent, ListAgentsResponse, NameSource, Status, UnreadFile, WaitingFor};
+use luned::api::{
+    self, Agent, Harness, ListAgentsResponse, NameSource, Status, UnreadFile, WaitingFor,
+};
 use luned::mux::OwnMade;
 use luned::{SETTLE, SWEEP, TORN};
 use serde_json::json;
@@ -599,10 +601,12 @@ fn a_file_that_does_not_read_is_counted_at_once_where_its_process_runs() {
     let in_it = UnreadFile {
         pid: inside.pid(),
         terminal: Some(terminal(3)),
+        harness: Some(Harness::ClaudeCode.into()),
     };
     let elsewhere = UnreadFile {
         pid: outside.pid(),
         terminal: None,
+        harness: Some(Harness::ClaudeCode.into()),
     };
     let mut files = vec![in_it, elsewhere];
     files.sort_by_key(|file| file.pid);

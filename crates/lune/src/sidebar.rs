@@ -17741,7 +17741,15 @@ mod tests {
 
     #[test]
     fn a_close_asks_first_where_an_agent_s_session_file_does_not_read() {
-        for (view, asks) in [(1, true), (7, false)] {
+        let harnesses = [
+            (Harness::ClaudeCode, "Claude Code's session files"),
+            (Harness::Pi, "pi's status files"),
+        ];
+        let asking = [(1, true), (7, false)];
+        let cases = harnesses
+            .into_iter()
+            .flat_map(|harness| asking.map(|asks| (harness, asks)));
+        for ((harness, files), (view, asks)) in cases {
             let mut sidebar = two_sessions();
             sidebar.focus(Keys::Sidebar, test_wall());
             let host = sidebar
@@ -17751,6 +17759,7 @@ mod tests {
             let file = UnreadFile {
                 pid: 200,
                 terminal: Some(in_named("newer", view)),
+                harness: Some(harness.into()),
             };
             let unread_files = vec![file];
             sidebar.hear(Host {
@@ -17764,13 +17773,13 @@ mod tests {
             let went = sidebar.key(&char('d'), moment(160_000));
             let lines = screen(&mut sidebar, true, 120, 16);
             let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
-            let note = "luned cannot read 1 of Claude Code's session files";
-            assert!(lines.contains(&note), "{lines:#?}");
+            let note = format!("luned cannot read 1 of {files}");
+            assert!(lines.contains(&note.as_str()), "{lines:#?}");
             let asked = lines.contains(&"Close the view? 1 agent, 1 unknown");
             assert_eq!(
                 (went == close_here(act, 1), asked),
                 (!asks, asks),
-                "view {view}"
+                "{harness:?} in view {view}"
             );
         }
     }
@@ -17780,6 +17789,7 @@ mod tests {
         let in_own = UnreadFile {
             pid: 200,
             terminal: Some(key_in(1, 1)),
+            harness: Some(Harness::Pi.into()),
         };
         let in_other = UnreadFile {
             terminal: Some(key_in(10, 1)),

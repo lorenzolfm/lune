@@ -24,9 +24,10 @@ use prost::Message as _;
 use tokio::sync::oneshot;
 
 use crate::Directory;
+use crate::agent::Scan;
 use crate::agent::{Agent, SeenAgent, Unread};
 use crate::api;
-use crate::claude::{self, Scan};
+use crate::claude;
 use crate::claude_status::ClaudeTelemetry;
 use crate::git;
 use crate::github::Found;
@@ -231,7 +232,7 @@ pub enum GitStatusStored {
 
 pub enum Command {
     Agents(Scan),
-    PiAgents(Vec<ReportedAgent>),
+    PiAgents(Scan),
     AgyAgents(Vec<ReportedAgent>),
     CodexThreads(codex::Held),
     ClaudeTelemetry(Vec<ClaudeTelemetry>),
@@ -722,7 +723,7 @@ struct CachedProcess {
 
 struct Known {
     found: Scan,
-    pi: Vec<ReportedAgent>,
+    pi: Scan,
     agy: Vec<ReportedAgent>,
     codex: codex::Held,
     claude_telemetry: Vec<ClaudeTelemetry>,
@@ -770,7 +771,10 @@ impl Known {
                 agents: Vec::new(),
                 unread: Vec::new(),
             },
-            pi: Vec::new(),
+            pi: Scan {
+                agents: Vec::new(),
+                unread: Vec::new(),
+            },
             agy: Vec::new(),
             codex: codex::Held::new(),
             claude_telemetry: Vec::new(),
@@ -823,10 +827,17 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.settle_readers();
             }
             Command::PiAgents(now) => {
-                let pids: HashSet<AgentPid> =
-                    now.iter().map(|agent| agent.seen().id.pid()).collect();
-                assert_eq!(pids.len(), now.len(), "an agent's pid comes twice");
-                assert!(now.iter().all(|agent| agent.report().reads() == pi::READS));
+                let pids: HashSet<AgentPid> = now
+                    .agents
+                    .iter()
+                    .map(|agent| agent.seen().id.pid())
+                    .collect();
+                assert_eq!(pids.len(), now.agents.len(), "an agent's pid comes twice");
+                assert!(
+                    now.agents
+                        .iter()
+                        .all(|agent| agent.report().reads() == pi::READS)
+                );
                 known.pi = now;
                 known.settle_readers();
             }
@@ -1119,11 +1130,22 @@ impl Known {
     }
 
     fn readers(&self) -> impl Iterator<Item = &ReportedAgent> {
-        standing(&self.found.agents, &self.pi, &self.agy, &self.contested)
+        standing(
+            &self.found.agents,
+            &self.pi.agents,
+            &self.agy,
+            &self.contested,
+        )
     }
 
     fn settle_readers(&mut self) {
-        self.contested = contested(self.found.agents.iter().chain(&self.pi).chain(&self.agy));
+        self.contested = contested(
+            self.found
+                .agents
+                .iter()
+                .chain(&self.pi.agents)
+                .chain(&self.agy),
+        );
         for (agent, contest) in &self.contested {
             for harness in Harness::ALL {
                 if !contest.won_by(harness) {
@@ -1146,7 +1168,12 @@ impl Known {
     fn reconcile_osc_statuses(&mut self) {
         let mut by_terminal: HashMap<(TerminalKey, Harness), Vec<&SeenAgent>> = HashMap::new();
         let mut known_pids: HashSet<AgentPid> = HashSet::new();
-        for reported in standing(&self.found.agents, &self.pi, &self.agy, &self.contested) {
+        for reported in standing(
+            &self.found.agents,
+            &self.pi.agents,
+            &self.agy,
+            &self.contested,
+        ) {
             let seen = reported.seen();
             known_pids.insert(seen.id.pid());
             if let Some(terminal) = seen.terminal {
@@ -1312,8 +1339,13 @@ impl Known {
     }
 
     fn unread(&self) -> (u32, Vec<api::UnreadFile>) {
-        let mut files: Vec<api::UnreadFile> =
-            self.found.unread.iter().map(Unread::to_api).collect();
+        let mut files: Vec<api::UnreadFile> = self
+            .found
+            .unread
+            .iter()
+            .chain(&self.pi.unread)
+            .map(Unread::to_api)
+            .collect();
         files.sort_by_key(|file| file.pid);
         let count =
             u32::try_from(files.len()).expect("a folder listed in memory has under 2^32 files");
@@ -2541,11 +2573,17 @@ mod tests {
                 unread: Vec::new(),
             })
         };
+        let pi_said = |agents| {
+            Command::PiAgents(Scan {
+                agents,
+                unread: Vec::new(),
+            })
+        };
 
         core.send(Command::AgyAgents(vec![claim(agy::READS, Proof::Dated)]))
             .unwrap();
         assert_eq!(listed().len(), 1);
-        core.send(Command::PiAgents(vec![claim(pi::READS, Proof::Dated)]))
+        core.send(pi_said(vec![claim(pi::READS, Proof::Dated)]))
             .unwrap();
         assert_eq!(listed().len(), 0, "two dated claims prove neither");
 
@@ -2559,7 +2597,7 @@ mod tests {
         assert_eq!(settled[0].harness, Some(api::Harness::ClaudeCode.into()));
         assert_eq!(settled[0].status_rung, Some(api::StatusRung::Feed.into()));
 
-        core.send(Command::PiAgents(vec![claim(pi::READS, written(7))]))
+        core.send(pi_said(vec![claim(pi::READS, written(7))]))
             .unwrap();
         let execed = listed();
         assert_eq!(
@@ -2573,7 +2611,7 @@ mod tests {
             Some(api::StatusRung::Extension.into())
         );
 
-        core.send(Command::PiAgents(vec![claim(pi::READS, written(5))]))
+        core.send(pi_said(vec![claim(pi::READS, written(5))]))
             .unwrap();
         assert_eq!(
             listed().len(),
@@ -2581,13 +2619,13 @@ mod tests {
             "two started claims written at once prove neither"
         );
 
-        core.send(Command::PiAgents(vec![claim(pi::READS, Proof::Dated)]))
+        core.send(pi_said(vec![claim(pi::READS, Proof::Dated)]))
             .unwrap();
         assert_eq!(listed()[0].harness, Some(api::Harness::ClaudeCode.into()));
 
         core.send(claude_said(Vec::new())).unwrap();
         assert_eq!(listed().len(), 0, "two dated claims still prove neither");
-        core.send(Command::PiAgents(Vec::new())).unwrap();
+        core.send(pi_said(Vec::new())).unwrap();
         let left = listed();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].harness, Some(api::Harness::Antigravity.into()));
@@ -2647,12 +2685,10 @@ mod tests {
             unread: Vec::new(),
         }))
         .unwrap();
-        core.send(Command::PiAgents(vec![reported(
-            &pi_agent,
-            Harness::Pi,
-            "pi",
-            3,
-        )]))
+        core.send(Command::PiAgents(Scan {
+            agents: vec![reported(&pi_agent, Harness::Pi, "pi", 3)],
+            unread: Vec::new(),
+        }))
         .unwrap();
 
         let osc_terminal = |front: Option<AgentPid>| {

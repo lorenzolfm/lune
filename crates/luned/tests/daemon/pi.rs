@@ -9,11 +9,11 @@ use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::program_status::{MESSAGE_BYTES_MAX, Message};
 use lune_waits::eventually;
 use luned::api::agent::Status as Reported;
-use luned::api::{Agent, Harness, Name, Status};
+use luned::api::{Agent, Harness, Name, Status, UnreadFile};
 use serde_json::{Value, json};
 
 use crate::agents::{Host, MADE_NANOS, hidden, process, terminal};
-use crate::host::{Daemon, LUNED, Running, Vars, start, start_as};
+use crate::host::{Daemon, LUNE, LUNED, Running, Vars, start, start_as};
 
 const PI: &str = r#"
 import { createInterface } from "node:readline";
@@ -696,7 +696,56 @@ fn a_file_stands_only_for_the_process_that_wrote_it() {
         .map(|agent| agent.session_id.as_deref())
         .collect();
     assert_eq!(ids, [Some("running")]);
-    assert_eq!(found.unread, 0);
+    assert_eq!(found.unread, 10);
+    assert!(
+        found
+            .unread_files
+            .iter()
+            .all(|file| file.runs_in() == Harness::Pi),
+        "{:?}",
+        found.unread_files
+    );
+}
+
+#[test]
+fn a_file_that_does_not_read_is_counted_as_pi_s_while_its_process_runs() {
+    let host = Host::new();
+    let _daemon = start(host.vars()).unwrap();
+    let (inside, outside) = (process(Some(3)), process(None));
+    for running in [&inside, &outside] {
+        fs::write(file_of(&host, running.pid()), "{").unwrap();
+    }
+    let listed = eventually("both files are unread", || {
+        let listed = host.list();
+        (listed.unread == 2).then_some(listed)
+    });
+    let in_it = UnreadFile {
+        pid: inside.pid(),
+        terminal: Some(terminal(3)),
+        harness: Some(Harness::Pi.into()),
+    };
+    let elsewhere = UnreadFile {
+        pid: outside.pid(),
+        terminal: None,
+        harness: Some(Harness::Pi.into()),
+    };
+    let mut files = vec![in_it, elsewhere];
+    files.sort_by_key(|file| file.pid);
+    assert_eq!(listed.unread_files, files);
+    assert!(listed.agents.is_empty(), "{:?}", listed.agents);
+
+    let output = host.vars().command(&LUNE).arg("agents").output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("luned cannot read 2 of pi's status files, and its log says which"),
+        "{said}"
+    );
+
+    drop(inside);
+    eventually("the file of the process that ended is not counted", || {
+        let listed = host.list();
+        (listed.unread == 1).then_some(())
+    });
 }
 
 #[test]

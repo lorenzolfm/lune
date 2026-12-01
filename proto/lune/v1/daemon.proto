@@ -554,6 +554,7 @@ message ListAgentsResponse {
 message UnreadFile {
   uint32 pid = 1;
   TerminalKey terminal = 2;
+  optional Harness harness = 3;
 }
 
 message Agent {

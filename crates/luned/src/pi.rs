@@ -18,7 +18,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::{
-    Name, Sighting, absolute, moment, named_pid, nonempty, read_file_text, terminal_or_trouble,
+    Name, Scan, Sighting, Unread, absolute, moment, named_pid, nonempty, read_file_text,
+    terminal_or_trouble,
 };
 use crate::mux;
 use crate::process::{self, AgentId};
@@ -300,7 +301,7 @@ impl AgentFiles {
         &self.dir
     }
 
-    pub fn scan(&mut self) -> Vec<ReportedAgent> {
+    pub fn scan(&mut self) -> Scan {
         if let Some(pi) = self.pi.as_ref().filter(|pi| pi.is_dir())
             && let Err(error) = install(pi, &self.lune)
         {
@@ -326,6 +327,7 @@ impl AgentFiles {
         }
         let mut processes = HashMap::with_capacity(paths.len());
         let mut agents = Vec::with_capacity(paths.len());
+        let mut unread = Vec::new();
         for path in paths {
             let Some(pid) = named_pid(&path) else {
                 continue;
@@ -362,17 +364,28 @@ impl AgentFiles {
                     let why = format!("{}: no process of its pid wrote it", path.display());
                     self.troubles.say(why);
                 }
-                Err(error) => {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
                     processes.extend(cached.map(|it| (id, it)));
-                    if error.kind() != ErrorKind::NotFound {
-                        self.troubles.say(format!("{}: {error}", path.display()));
-                    }
+                }
+                Err(error) => {
+                    self.troubles.say(format!("{}: {error}", path.display()));
+                    let terminal = cached.map_or_else(
+                        || mux::terminal_of(&id.to_process_id()).ok().flatten(),
+                        |it| it.terminal,
+                    );
+                    processes.extend(cached.map(|it| (id, it)));
+                    unread.push(Unread {
+                        pid: pid.get(),
+                        terminal,
+                        harness: Harness::Pi.to_api(),
+                    });
                 }
             }
         }
         self.processes = processes;
         self.troubles.done();
-        agents
+        assert!(agents.len() + unread.len() <= SOURCE_AGENTS_MAX);
+        Scan { agents, unread }
     }
 }
 

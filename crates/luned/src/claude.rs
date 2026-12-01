@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use crate::Directory;
 use crate::agent::{
-    FILE_BYTES_MAX, Name, Sighting, Source, Unread, absolute, moment, named_pid, nonempty,
+    FILE_BYTES_MAX, Name, Scan, Sighting, Source, Unread, absolute, moment, named_pid, nonempty,
     read_file_text, terminal_or_trouble,
 };
 use crate::log;
@@ -176,22 +176,6 @@ enum Seen {
     Unread,
 }
 
-pub struct Scan {
-    pub agents: Vec<ReportedAgent>,
-    pub unread: Vec<Unread>,
-}
-
-impl Scan {
-    #[must_use]
-    pub fn pids(&self) -> Vec<u32> {
-        let Scan { agents, unread } = self;
-        let agents = agents.iter().map(|agent| agent.seen().id.pid().get());
-        agents
-            .chain(unread.iter().map(|unread| unread.pid))
-            .collect()
-    }
-}
-
 pub struct SessionFiles {
     dir: PathBuf,
     domain: process::Domain,
@@ -283,6 +267,7 @@ impl SessionFiles {
                         unread.push(Unread {
                             pid: pid.get(),
                             terminal,
+                            harness: Harness::ClaudeCode.to_api(),
                         });
                     }
                     continue;
