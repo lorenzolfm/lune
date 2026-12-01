@@ -5,16 +5,17 @@ use std::sync::mpsc::Receiver;
 
 pub const NO_VOICE: &str = "this lune was built without a voice: it neither hears nor reads aloud";
 
+#[derive(Clone, Copy, Debug)]
+pub enum Voiced {}
+
 pub enum Heard {}
 
 pub struct Ears {
-    missing: &'static str,
+    voiced: Voiced,
 }
 
-impl Default for Ears {
-    fn default() -> Ears {
-        Ears { missing: NO_VOICE }
-    }
+pub fn ears(voiced: Voiced) -> Ears {
+    Ears { voiced }
 }
 
 impl Ears {
@@ -24,7 +25,7 @@ impl Ears {
         _: &Receiver<()>,
         _: &dyn Fn(Heard),
     ) -> Result<String, String> {
-        Err(self.missing.to_owned())
+        match self.voiced {}
     }
 }
 
@@ -47,18 +48,16 @@ pub struct Files {
 }
 
 pub struct Mouth {
-    missing: &'static str,
+    voiced: Voiced,
 }
 
-impl Default for Mouth {
-    fn default() -> Mouth {
-        Mouth { missing: NO_VOICE }
-    }
+pub fn mouth(voiced: Voiced) -> Mouth {
+    Mouth { voiced }
 }
 
 impl Mouth {
     pub fn read(&mut self, _: &Files, _: &str, _: &Quiet) -> Result<(), String> {
-        Err(self.missing.to_owned())
+        match self.voiced {}
     }
 }
 

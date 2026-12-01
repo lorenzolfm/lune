@@ -7,6 +7,7 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyModifiers};
 use luned::api::say::Does;
 use luned::api::{Saying, Utterance};
+use luned::log;
 use luned::sayings::STALE;
 use luned::transcripts::one_line;
 use ratatui::buffer::Buffer;
@@ -22,6 +23,7 @@ use crate::models::Fetched;
 use crate::sidebar::{ACCENT, NAME, cut};
 use crate::spots::Spots;
 use crate::voice::{self, Reading, Voice};
+use crate::voiced;
 
 pub const KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('u'), KeyModifiers::ALT);
 
@@ -538,11 +540,19 @@ impl Aloud {
         if self.queue.now.is_some() || !self.queue.waits() {
             return;
         }
+        let voiced = match voiced::VOICE {
+            Ok(voiced) => voiced,
+            Err(why) => {
+                self.queue.stop();
+                log::say(why);
+                return;
+            }
+        };
         self.fetched = self.fetched || voice::fetched();
         if !self.fetched {
             if self.fetching.is_none() {
                 self.fetching = Some(Fetching {
-                    _asking: voice::fetch(&self.events),
+                    _asking: voice::fetch(voiced, &self.events),
                     got: 0,
                 });
             }
@@ -559,10 +569,10 @@ impl Aloud {
         let held = &self.held;
         let voice = self
             .voice
-            .get_or_insert_with(|| Voice::start(Arc::clone(held)));
+            .get_or_insert_with(|| Voice::start(voiced, Arc::clone(held)));
         self.queue.numbered += 1;
         let number = self.queue.numbered;
-        let reading = voice.read(number, spoken, &self.events);
+        let reading = voice.read(voiced, number, spoken, &self.events);
         let text = one_line(&text, SHOWN_CHARS);
         self.queue.now = Some(Now {
             number,

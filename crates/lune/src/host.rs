@@ -77,7 +77,7 @@ use crate::menu::{self, Choice, MenuId, Origin, Rename};
 use crate::models::Fetched;
 use crate::named;
 use crate::news::{self, News};
-use crate::peers;
+use crate::peers::{self, Unread};
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
 use crate::projected::{self, Projected};
@@ -96,6 +96,7 @@ use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
 use crate::viewed::{self, Across, CursorStyle, Heeded, Viewed};
+use crate::voiced;
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
 
@@ -2050,15 +2051,11 @@ impl App {
                 }
             }
             Event::ReadAloud { from, selected } => {
-                if let Err(aloud::NothingToRead) = self.aloud.key(Some(&selected)) {
-                    self.desktop.nothing_to_read(from);
-                }
+                self.read_for(from, |aloud| aloud.key(Some(&selected)));
                 false
             }
             Event::ReadBrief { from, brief } => {
-                if let Err(aloud::NothingToRead) = self.aloud.brief(&brief) {
-                    self.desktop.nothing_to_read(from);
-                }
+                self.read_for(from, |aloud| aloud.brief(&brief));
                 false
             }
             Event::StopAloud => {
@@ -4302,21 +4299,25 @@ impl App {
         );
         self.dictations += 1;
         let number = self.dictations;
-        let dictation = if speech::fetched() {
-            let skills = self.nameable(number, &under);
-            if let Skills::Failed(why) = &skills {
-                self.sidebar.notify(why.clone());
+        let dictation = match voiced::VOICE {
+            Err(why) => Dictation::wrong(number, why),
+            Ok(voiced) if speech::fetched() => {
+                let skills = self.nameable(number, &under);
+                if let Skills::Failed(why) = &skills {
+                    self.sidebar.notify(why.clone());
+                }
+                let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
+                let listening = speech.listen(voiced, number, &self.events);
+                Dictation::hearing(number, listening, skills, self.releases, now.steady)
             }
-            let speech = self.speech.get_or_insert_with(Speech::start);
-            let listening = speech.listen(number, &self.events);
-            Dictation::hearing(number, listening, skills, self.releases, now.steady)
-        } else {
-            let events = &self.events;
-            let fetching = || Fetch {
-                _asking: speech::fetch(events),
-                got: 0,
-            };
-            Dictation::fetching(number, self.fetching.get_or_insert_with(fetching).got)
+            Ok(voiced) => {
+                let events = &self.events;
+                let fetching = || Fetch {
+                    _asking: speech::fetch(voiced, events),
+                    got: 0,
+                };
+                Dictation::fetching(number, self.fetching.get_or_insert_with(fetching).got)
+            }
         };
         let over = Some(Over::Dictation(dictation, under));
         self.give(self.pane.side(), over, now.system);
@@ -4358,6 +4359,20 @@ impl App {
             }
         }
         dirty
+    }
+
+    fn read_for(
+        &mut self,
+        from: u64,
+        read: impl FnOnce(&mut Aloud) -> Result<(), aloud::NothingToRead>,
+    ) {
+        let unread = match voiced::VOICE {
+            Ok(_) => read(&mut self.aloud).err().map(|_| Unread::Nothing),
+            Err(_) => Some(Unread::Voiceless),
+        };
+        if let Some(unread) = unread {
+            self.desktop.unread(from, unread);
+        }
     }
 
     #[must_use]

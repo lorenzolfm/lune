@@ -7,7 +7,7 @@ use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events, ToLoop};
 use crate::models::{self, Pin};
-use crate::voiced::{self, Ears};
+use crate::voiced::{self, Ears, Voiced};
 
 const PINS: [Pin; 1] = [Pin {
     file: "parakeet-unified-en-0.6b-Q8_0.gguf",
@@ -29,10 +29,10 @@ pub enum Spoken {
 }
 
 pub fn fetched() -> bool {
-    voiced::MISSING.is_some() || models::fetched(&PINS)
+    models::fetched(&PINS)
 }
 
-pub fn fetch(events: &Events) -> Asking {
+pub fn fetch(_: Voiced, events: &Events) -> Asking {
     models::fetch(&PINS, events, Event::Fetched, || Ok(()))
 }
 
@@ -48,10 +48,10 @@ struct Job {
 }
 
 impl Speech {
-    pub fn start() -> Speech {
+    pub fn start(voiced: Voiced) -> Speech {
         let (jobs, taken) = mpsc::channel::<Job>();
         thread::spawn(move || {
-            let mut ears = Ears::default();
+            let mut ears = voiced::ears(voiced);
             for job in taken {
                 listen(&mut ears, job);
             }
@@ -59,7 +59,7 @@ impl Speech {
         Speech { jobs }
     }
 
-    pub fn listen(&mut self, number: u64, events: &Events) -> Listening {
+    pub fn listen(&mut self, voiced: Voiced, number: u64, events: &Events) -> Listening {
         let (listening, stop) = Listening::new();
         let ended = Due::new(events, move |ended| Event::Spoken {
             number,
@@ -73,7 +73,7 @@ impl Speech {
         };
         if let Err(SendError(job)) = self.jobs.send(job) {
             log::say("dictation's thread had ended: another listens");
-            *self = Speech::start();
+            *self = Speech::start(voiced);
             let sent = self
                 .jobs
                 .send(job)

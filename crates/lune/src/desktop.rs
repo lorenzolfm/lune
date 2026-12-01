@@ -9,7 +9,7 @@ use luned::links::Link;
 
 use crate::alerts::{Alert, Key, Sound};
 use crate::host::{Event, Events, ToLoop};
-use crate::peers::{self, Heard, NO_READER, Peers, Reaching};
+use crate::peers::{self, Heard, NO_READER, Peers, Reaching, Unread};
 use crate::voiced;
 
 pub fn elsewhere() -> bool {
@@ -211,14 +211,12 @@ impl Desktop {
     }
 
     pub fn reader(&self) -> Reader<'_> {
-        if let Some(missing) = voiced::MISSING {
-            return Reader::Nobody(missing);
-        }
-        match &self.role {
-            Role::Holder { .. } => Reader::This,
-            Role::Peer(reaching) => Reader::Another(reaching),
-            Role::Undecided => Reader::Nobody(NO_READER),
-            Role::Elsewhere => Reader::Nobody(NO_SPEAKERS),
+        match (voiced::VOICE, &self.role) {
+            (Err(why), _) => Reader::Nobody(why),
+            (Ok(_), Role::Holder { .. }) => Reader::This,
+            (Ok(_), Role::Peer(reaching)) => Reader::Another(reaching),
+            (Ok(_), Role::Undecided) => Reader::Nobody(NO_READER),
+            (Ok(_), Role::Elsewhere) => Reader::Nobody(NO_SPEAKERS),
         }
     }
 
@@ -276,9 +274,9 @@ impl Desktop {
         }
     }
 
-    pub fn nothing_to_read(&mut self, number: u64) {
+    pub fn unread(&mut self, number: u64, unread: Unread) {
         match &mut self.role {
-            Role::Holder { peers, .. } => peers.nothing_to_read(number),
+            Role::Holder { peers, .. } => peers.unread(number, unread),
             Role::Peer(_) | Role::Undecided | Role::Elsewhere => {
                 unreachable!("only the lune that holds the lock hears another window's keys")
             }

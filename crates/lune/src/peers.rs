@@ -39,6 +39,15 @@ const _: () =
 
 pub const NO_READER: &str = "this lune reads nothing aloud, and reaches no other that does";
 
+pub const VOICELESS_READER: &str =
+    "the lune that reads aloud for this one was built without a voice, so it reads nothing";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unread {
+    Nothing,
+    Voiceless,
+}
+
 pub enum Heard {
     Holding(File, Result<PathBuf, String>),
     Peering(PathBuf),
@@ -115,7 +124,7 @@ const WHOLE: &str = "-";
 enum FromHolder {
     Clicked(Key),
     Goes(Goes),
-    NothingToRead,
+    Unread(Unread),
 }
 
 const SELECTION: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -173,7 +182,8 @@ impl FromHolder {
         let line = match words.next()? {
             "clicked" => FromHolder::Clicked(key_of(words.next()?)?),
             "goes" => return Goes::parse(words).map(FromHolder::Goes),
-            "nothing-to-read" => FromHolder::NothingToRead,
+            "nothing-to-read" => FromHolder::Unread(Unread::Nothing),
+            "voiceless" => FromHolder::Unread(Unread::Voiceless),
             _ => return None,
         };
         words.next().is_none().then_some(line)
@@ -183,7 +193,8 @@ impl FromHolder {
         match self {
             FromHolder::Clicked(key) => clicked(key),
             FromHolder::Goes(going) => going.said(),
-            FromHolder::NothingToRead => "nothing-to-read\n".to_owned(),
+            FromHolder::Unread(Unread::Nothing) => "nothing-to-read\n".to_owned(),
+            FromHolder::Unread(Unread::Voiceless) => "voiceless\n".to_owned(),
         }
     }
 }
@@ -441,8 +452,8 @@ impl Peers {
         self.tell(number, line)
     }
 
-    pub fn nothing_to_read(&mut self, number: u64) {
-        self.tell(number, &FromHolder::NothingToRead);
+    pub fn unread(&mut self, number: u64, unread: Unread) {
+        self.tell(number, &FromHolder::Unread(unread));
     }
 
     fn tell(&mut self, number: u64, line: &FromHolder) -> bool {
@@ -562,7 +573,10 @@ fn talk(
                 let event = match line {
                     FromHolder::Clicked(key) => Event::Clicked(key),
                     FromHolder::Goes(going) => Event::Goes(going),
-                    FromHolder::NothingToRead => Event::Notice(NothingToRead.to_string()),
+                    FromHolder::Unread(Unread::Nothing) => Event::Notice(NothingToRead.to_string()),
+                    FromHolder::Unread(Unread::Voiceless) => {
+                        Event::Notice(VOICELESS_READER.to_owned())
+                    }
                 };
                 if events.send(event).is_err() {
                     break;
@@ -720,7 +734,8 @@ mod tests {
         let back = [
             FromHolder::Clicked(far(7)),
             FromHolder::Goes(going(Some(9), Some("me@my-vps"))),
-            FromHolder::NothingToRead,
+            FromHolder::Unread(Unread::Nothing),
+            FromHolder::Unread(Unread::Voiceless),
         ];
         for line in back {
             assert_eq!(
@@ -738,11 +753,14 @@ mod tests {
             FromHolder::Goes(going(None, None)).said(),
             ToHolder::Goes(going(None, None)).said()
         );
-        assert_eq!(ToHolder::parse(&FromHolder::NothingToRead.said()), None);
+        for unread in [Unread::Nothing, Unread::Voiceless] {
+            assert_eq!(ToHolder::parse(&FromHolder::Unread(unread).said()), None);
+        }
         for text in [
             ToHolder::Stopped.said().as_str(),
             "clicked",
             "nothing-to-read x",
+            "voiceless x",
         ] {
             assert_eq!(FromHolder::parse(text), None, "{text:?}");
         }
@@ -983,11 +1001,28 @@ mod tests {
 
         asker.selected("");
         assert_eq!(read_aloud(&heard), (asker_number, String::new()));
-        peers.nothing_to_read(asker_number);
+        peers.unread(asker_number, Unread::Nothing);
         assert_eq!(note(&asker_heard), NothingToRead.to_string());
         never("the other lune is told something", || {
             other_heard.try_recv().ok().map(drop)
         });
+    }
+
+    #[test]
+    fn a_lune_without_a_voice_that_holds_the_lock_tells_the_one_that_asked_why() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let socket = folder.path().join(SOCKET);
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("it listens");
+        let mut peers = Peers::default();
+        let (asker_events, asker_heard) = crate::host::events();
+        let asker = Reaching::to(socket, false, asker_events.to_loop());
+        let asker_number = came(&heard, &mut peers);
+
+        asker.selected("read this");
+        assert_eq!(read_aloud(&heard), (asker_number, "read this".to_owned()));
+        peers.unread(asker_number, Unread::Voiceless);
+        assert_eq!(note(&asker_heard), VOICELESS_READER);
     }
 
     fn relay(at: &Path, holder: PathBuf, stopped: Receiver<()>) {

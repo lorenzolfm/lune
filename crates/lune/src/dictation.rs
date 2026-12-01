@@ -185,6 +185,13 @@ impl Dictation {
         }
     }
 
+    pub fn wrong(number: u64, why: &str) -> Self {
+        Dictation {
+            number,
+            stage: Stage::Wrong(why.to_owned()),
+        }
+    }
+
     pub fn number(&self) -> u64 {
         self.number
     }

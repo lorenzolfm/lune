@@ -9,7 +9,7 @@ use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::models::{self, Pin};
-use crate::voiced::{self, Files, Mouth, Quiet};
+use crate::voiced::{self, Files, Quiet, Voiced};
 
 macro_rules! of_revision {
     ($file:literal) => {
@@ -54,10 +54,10 @@ const PINS: [Pin; 4] = [CONFIG, VOICE, TOKENIZER, WEIGHTS];
 pub const BYTES: u64 = models::bytes(&PINS);
 
 pub fn fetched() -> bool {
-    voiced::MISSING.is_some() || models::fetched(&PINS)
+    models::fetched(&PINS)
 }
 
-pub fn fetch(events: &Events) -> Asking {
+pub fn fetch(_: Voiced, events: &Events) -> Asking {
     models::fetch(&PINS, events, Event::VoiceFetched, voiced::speakers_there)
 }
 
@@ -73,10 +73,10 @@ struct Job {
 }
 
 impl Voice {
-    pub fn start(held: Arc<AtomicBool>) -> Voice {
+    pub fn start(voiced: Voiced, held: Arc<AtomicBool>) -> Voice {
         let (jobs, taken) = mpsc::channel::<Job>();
         thread::spawn(move || {
-            let mut mouth = Mouth::default();
+            let mut mouth = voiced::mouth(voiced);
             for job in taken {
                 let Job { text, quiet, ended } = job;
                 ended.pay(files().and_then(|model| mouth.read(&model, &text, &quiet)));
@@ -85,12 +85,12 @@ impl Voice {
         Voice { jobs, held }
     }
 
-    pub fn read(&mut self, number: u64, text: String, events: &Events) -> Reading {
+    pub fn read(&mut self, voiced: Voiced, number: u64, text: String, events: &Events) -> Reading {
         let (reading, quiet) = Reading::new(Arc::clone(&self.held));
         let ended = Due::new(events, move |ended| Event::Voiced { number, ended });
         if let Err(SendError(job)) = self.jobs.send(Job { text, quiet, ended }) {
             log::say("the voice's thread had ended: another reads");
-            *self = Voice::start(Arc::clone(&self.held));
+            *self = Voice::start(voiced, Arc::clone(&self.held));
             let sent = self
                 .jobs
                 .send(job)
