@@ -19,7 +19,7 @@ use luned::{SETTLE, WATCH, parked_watch};
 use prost::Message as _;
 use serde_json::json;
 
-use crate::host::{Daemon, Host, LUNE, start};
+use crate::host::{Daemon, Host, LUNE, shared_script, start};
 use crate::projects::{asked, project};
 
 fn number(pull_request: &api::PullRequest) -> u32 {
@@ -600,18 +600,27 @@ fn git_says_at_once_as_a_checkout_changes_that_keeps_its_refs_in_a_reftable() {
     says_at_once_as_a_checkout_changes("reftable");
 }
 
-#[test]
-fn git_says_at_once_as_a_repository_made_in_another_changes() {
-    let host = Host::new();
+fn src_committed(host: &Host) -> (Scratch, PathBuf, String, Daemon) {
     let tree = scratch();
     let (top, src) = (tree.path(), tree.path().join("src"));
     fs::create_dir(&src).unwrap();
     let cwd = src.display().to_string();
-    let mut daemon = start(host.vars()).unwrap();
-    assert_eq!(watched(&host, &cwd).1, cwd, "src is in no repository yet");
+    let daemon = start(host.vars()).unwrap();
+    assert_eq!(watched(host, &cwd).1, cwd, "src is in no repository yet");
+    fs::write(src.join("lib.rs"), "start\n").unwrap();
     assert!(git(top, &["init", "-q", "-b", "main"]));
-    commit(top, "src/lib.rs", "start\n");
-    eventually("git says how the tree stands", || checkout(&host, &cwd));
+    assert!(git(top, &["add", "src/lib.rs"]));
+    assert!(git(top, &["commit", "-q", "-m", "start"]));
+    eventually("git says src/lib.rs is committed", || {
+        checkout(host, &cwd).filter(|it| it.changes.unwrap_or_default() == Changes::default())
+    });
+    (tree, src, cwd, daemon)
+}
+
+#[test]
+fn git_says_at_once_as_a_repository_made_in_another_changes() {
+    let host = Host::new();
+    let (_tree, src, cwd, mut daemon) = src_committed(&host);
 
     let made = || assert!(git(&src, &["init", "-q", "-b", "inner"]));
     let mut at_once = AtOnce {
@@ -622,6 +631,50 @@ fn git_says_at_once_as_a_repository_made_in_another_changes() {
     at_once.shows("a work tree made in src", made, on_branch("inner"));
     let switched = || assert!(git(&src, &["switch", "-q", "-c", "other"]));
     at_once.shows("a branch checked out in it", switched, on_branch("other"));
+}
+
+#[test]
+fn a_repository_made_in_another_as_luned_asks_where_it_is_is_said_to_be_heard() {
+    let host = Host::new();
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("git"))
+        .find(|it| it.is_file())
+        .expect("git is on the PATH");
+    let (as_if_in, asked) = (host.bin().join("as-if-in"), host.bin().join("asked-where"));
+    let text = format!(
+        r#"if [ -f "{as_if_in}" ]; then
+    case " $* " in
+    *" --show-toplevel --git-dir --git-common-dir "*)
+        if [ -f "{asked}" ]; then
+            rm "{as_if_in}"
+            exec "{real}" "$@"
+        fi
+        : > "{asked}";;
+    esac
+    top=$(cat "{as_if_in}")
+    GIT_DIR="$top/.git" GIT_WORK_TREE="$top" exec "{real}" "$@"
+fi
+exec "{real}" "$@"
+"#,
+        as_if_in = as_if_in.display(),
+        asked = asked.display(),
+        real = real.display(),
+    );
+    shared_script(&host.bin().join("git"), &text);
+    let (tree, src, cwd, mut daemon) = src_committed(&host);
+
+    fs::write(&as_if_in, tree.path().display().to_string()).unwrap();
+    let made = || assert!(git(&src, &["init", "-q", "-b", "inner"]));
+    let mut at_once = AtOnce {
+        daemon: &mut daemon,
+        host: &host,
+        cwd: &cwd,
+    };
+    at_once.shows("a work tree made in src", made, on_branch("inner"));
+    assert!(
+        asked.exists() && !as_if_in.exists(),
+        "git answered from before src was made a repository"
+    );
 }
 
 #[test]

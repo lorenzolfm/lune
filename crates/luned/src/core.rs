@@ -894,9 +894,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.update_local();
                 assert!(known.statuses.contains_key(&dir));
                 assert!(known.statuses.len() <= FOLLOW_DIRS_MAX);
-                let log = why
-                    .filter(|_| changed)
-                    .and_then(|why| why.said(dir.as_str()));
+                let log = why.filter(|_| changed).map(|why| why.said(dir.as_str()));
                 let _ = answer.send(GitStatusStored::Published {
                     version: known.versions.local(),
                     log,

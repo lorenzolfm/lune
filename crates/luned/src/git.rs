@@ -3737,16 +3737,31 @@ impl Placed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     Heard,
-    Moved,
     Swept,
 }
 
 impl Why {
-    pub fn said(self, dir: &str) -> Option<String> {
+    pub fn said(self, dir: &str) -> String {
         match self {
-            Why::Heard => Some(format!("the watch on {dir} heard it change")),
-            Why::Swept => Some(format!("the sweep found {dir} changed")),
-            Why::Moved => None,
+            Why::Heard => format!("the watch on {dir} heard it change"),
+            Why::Swept => format!("the sweep found {dir} changed"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    Heard,
+    Swept,
+    Moved(Option<Why>),
+}
+
+impl Next {
+    fn why(self) -> Option<Why> {
+        match self {
+            Next::Heard => Some(Why::Heard),
+            Next::Swept => Some(Why::Swept),
+            Next::Moved(why) => why,
         }
     }
 }
@@ -3754,7 +3769,7 @@ impl Why {
 struct Asked {
     ended: Instant,
     took: Duration,
-    next: Why,
+    next: Next,
     placed: Placed,
     trouble: Option<String>,
 }
@@ -3762,8 +3777,8 @@ struct Asked {
 impl Asked {
     fn due(&self, sweep: Duration) -> Instant {
         let wait = match self.next {
-            Why::Heard | Why::Moved => self.took,
-            Why::Swept => self.took.max(sweep),
+            Next::Heard | Next::Moved(_) => self.took,
+            Next::Swept => self.took.max(sweep),
         };
         self.ended + wait
     }
@@ -4140,7 +4155,7 @@ impl Follow {
         let was = self.asked.remove(&dir);
         let why = match kind {
             QueryKind::Forced => None,
-            QueryKind::Scheduled => was.as_ref().map(|was| was.next),
+            QueryKind::Scheduled => was.as_ref().and_then(|was| was.next.why()),
         };
         let before = was.map(|was| was.placed);
         let (placed, said, moved) = ask(
@@ -4159,7 +4174,7 @@ impl Follow {
         if let Some(trouble) = &trouble {
             self.troubles.say(trouble.clone());
         }
-        let next = if moved { Why::Moved } else { Why::Swept };
+        let next = if moved { Next::Moved(why) } else { Next::Swept };
         self.asked.insert(
             dir.clone(),
             Asked {
@@ -4337,7 +4352,7 @@ impl Follow {
                         Placed::Unsaid => false,
                     };
                     if notified {
-                        was.next = Why::Heard;
+                        was.next = Next::Heard;
                     }
                 }
             }
@@ -5587,7 +5602,7 @@ mod tests {
             super::Asked {
                 ended: now,
                 took: Duration::ZERO,
-                next: super::Why::Swept,
+                next: super::Next::Swept,
                 placed,
                 trouble: None,
             },
