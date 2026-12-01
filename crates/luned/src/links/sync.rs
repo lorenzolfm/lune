@@ -16,6 +16,8 @@ const FETCH_RACES_MAX: u32 = 4;
 
 const FETCH_RACE_PAUSE_STEP: Duration = Duration::from_millis(250);
 
+const FETCH_LEAST: Duration = Duration::from_secs(5);
+
 const REF_RACE_LOST: &str = "cannot lock ref";
 
 const _: () = assert!(FETCH_RACES_MAX > 1);
@@ -25,6 +27,7 @@ const _: () = assert!(
         * ((FETCH_RACES_MAX as u128 - 1) * (FETCH_RACES_MAX as u128) / 2)
         < MAKING.as_millis() / 60
 );
+const _: () = assert!(FETCH_LEAST.as_millis() < MAKING.as_millis() / 2);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,39 +109,72 @@ pub(super) fn raced(
 ) -> Result<(), String> {
     assert!(!limit.is_zero(), "a fetch is given time to run");
     let until = Instant::now() + limit;
-    for fetches in 1..=FETCH_RACES_MAX {
-        let ran = fetch(until.saturating_duration_since(Instant::now()))?;
-        if lost_ref_race(&ran) {
-            if fetches == FETCH_RACES_MAX {
-                return Err(raced_out(ran, &format!("{fetches} times")));
-            }
-            let pause = FETCH_RACE_PAUSE_STEP * fetches;
-            if Instant::now() + pause < until {
-                thread::sleep(pause);
-            } else {
-                return Err(raced_out(ran, "with no time left to fetch again"));
-            }
-        } else {
-            return ran
-                .answer()
-                .map(drop)
-                .map_err(|why| format!("git fetch: {why}"));
-        }
+    let mut left = limit;
+    for races in 1..FETCH_RACES_MAX {
+        let why = match fetched(fetch(left)?) {
+            Fetched::Answered(answer) => return answer,
+            Fetched::Raced { why } => why,
+        };
+        let Some(after) = paused(until, FETCH_RACE_PAUSE_STEP * races) else {
+            return Err(raced_out(RacedOut::NoTimeLeft, &why));
+        };
+        left = after;
     }
-    unreachable!("the last fetch returns what git said");
+    match fetched(fetch(left)?) {
+        Fetched::Answered(answer) => answer,
+        Fetched::Raced { why } => Err(raced_out(RacedOut::EveryRace, &why)),
+    }
 }
 
-fn raced_out(ran: Ran, lost: &str) -> String {
-    assert!(lost_ref_race(&ran));
-    let why = ran.answer().expect_err("a lost race is a failed fetch");
-    format!("git fetch: lost the ref to another fetch {lost}: {why}")
+enum Fetched {
+    Answered(Result<(), String>),
+    Raced { why: String },
 }
 
-fn lost_ref_race(ran: &Ran) -> bool {
+enum RacedOut {
+    EveryRace,
+    NoTimeLeft,
+}
+
+fn fetched(ran: Ran) -> Fetched {
+    match locked_ref(&ran) {
+        Some(why) => Fetched::Raced { why },
+        None => Fetched::Answered(
+            ran.answer()
+                .map(drop)
+                .map_err(|why| format!("git fetch: {why}")),
+        ),
+    }
+}
+
+fn locked_ref(ran: &Ran) -> Option<String> {
     match ran {
-        Ran::Ended { status, .. } if status.success() => false,
-        Ran::Ended { stderr, .. } => String::from_utf8_lossy(stderr).contains(REF_RACE_LOST),
-        Ran::Stuck => false,
+        Ran::Ended { status, stderr, .. } if !status.success() => String::from_utf8_lossy(stderr)
+            .lines()
+            .map(str::trim)
+            .find(|line| line.contains(REF_RACE_LOST))
+            .map(str::to_owned),
+        Ran::Ended { .. } | Ran::Stuck => None,
+    }
+}
+
+fn paused(until: Instant, pause: Duration) -> Option<Duration> {
+    if until.saturating_duration_since(Instant::now()) < pause + FETCH_LEAST {
+        return None;
+    }
+    thread::sleep(pause);
+    let left = until.saturating_duration_since(Instant::now());
+    (left >= FETCH_LEAST).then_some(left)
+}
+
+fn raced_out(out: RacedOut, why: &str) -> String {
+    match out {
+        RacedOut::EveryRace => {
+            format!("git fetch: the ref stayed locked through {FETCH_RACES_MAX} fetches: {why}")
+        }
+        RacedOut::NoTimeLeft => {
+            format!("git fetch: the ref was locked, with no time left to fetch again: {why}")
+        }
     }
 }
 
@@ -228,7 +264,7 @@ mod tests {
             let ran = fetch_once(work, "origin", refspec, left);
             if fetches == 1 {
                 assert!(
-                    lost_ref_race(ran.as_ref().unwrap()),
+                    locked_ref(ran.as_ref().unwrap()).is_some(),
                     "the held lock loses the race"
                 );
                 fs::remove_file(&lock).unwrap();
@@ -259,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fetch_that_keeps_losing_its_ref_stops_after_the_last_race() {
+    fn a_ref_that_stays_locked_stops_the_fetch_after_the_last_race() {
         let raced_in = raced_repositories();
         let work = raced_in.work.to_str().unwrap();
         let lock = raced_in.work.join(".git/refs/remotes/origin/main.lock");
@@ -272,8 +308,46 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(fetches, FETCH_RACES_MAX, "{failed}");
-        let lost = format!("git fetch: lost the ref to another fetch {FETCH_RACES_MAX} times: ");
-        assert!(failed.starts_with(&lost), "{failed}");
+        let locked =
+            format!("git fetch: the ref stayed locked through {FETCH_RACES_MAX} fetches: ");
+        assert!(failed.starts_with(&locked), "{failed}");
         assert!(failed.contains(REF_RACE_LOST), "{failed}");
+    }
+
+    #[test]
+    fn a_locked_ref_with_too_little_time_left_is_not_fetched_again() {
+        let raced_in = raced_repositories();
+        let work = raced_in.work.to_str().unwrap();
+        let lock = raced_in.work.join(".git/refs/remotes/origin/main.lock");
+        fs::write(&lock, "").unwrap();
+        let refspec = "+refs/heads/main:refs/remotes/origin/main";
+        let mut fetches = 0;
+        let failed = raced(FETCH_LEAST, |left| {
+            fetches += 1;
+            fetch_once(work, "origin", refspec, left)
+        })
+        .unwrap_err();
+        assert_eq!(fetches, 1, "{failed}");
+        let locked = "git fetch: the ref was locked, with no time left to fetch again: ";
+        assert!(failed.starts_with(locked), "{failed}");
+        assert!(failed.contains(REF_RACE_LOST), "{failed}");
+    }
+
+    #[test]
+    fn a_locked_ref_is_told_by_the_line_that_says_so() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let said = "remote: a notice first\nerror: cannot lock ref 'refs/remotes/origin/main': is at a but expected b\n";
+        let ran = Ran::Ended {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: said.as_bytes().to_vec(),
+        };
+        let Fetched::Raced { why } = fetched(ran) else {
+            panic!("a locked ref is raced");
+        };
+        assert_eq!(
+            why,
+            "error: cannot lock ref 'refs/remotes/origin/main': is at a but expected b"
+        );
     }
 }
