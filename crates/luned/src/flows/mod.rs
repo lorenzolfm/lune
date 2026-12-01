@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
-    FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, SessionId, StepLimits,
-    TakeOverOpens, TerminalExit,
+    FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, SessionId, StepFailure,
+    StepLimits, TakeOverOpens, TerminalExit,
 };
 use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
 use lune_protocol::github::PullPage;
@@ -290,6 +290,7 @@ impl Actor {
             next_generation: NonZeroU64::MIN,
             steps_opened_count: 0,
             session_files: BTreeMap::new(),
+            failure_files: BTreeMap::new(),
             delivered_sessions: BTreeMap::new(),
             step_files: BTreeMap::new(),
             stop_files: BTreeMap::new(),
@@ -380,6 +381,7 @@ struct Actor {
     next_generation: NonZeroU64,
     steps_opened_count: u64,
     session_files: BTreeMap<WorktreeId, PathBuf>,
+    failure_files: BTreeMap<WorktreeId, PathBuf>,
     delivered_sessions: BTreeMap<WorktreeId, SessionId>,
     step_files: BTreeMap<WorktreeId, StepRunFiles>,
     stop_files: BTreeMap<WorktreeId, PathBuf>,
@@ -605,6 +607,7 @@ impl Actor {
 
     fn cleanup_step_files(&mut self, worktree: WorktreeId) {
         self.session_files.remove(&worktree);
+        self.failure_files.remove(&worktree);
         self.delivered_sessions.remove(&worktree);
         if let Some(files) = self.step_files.remove(&worktree) {
             store::remove_run_files(&files.files.transient());
@@ -918,6 +921,7 @@ impl Actor {
                 self.registry.retain_worktrees(|id| worktrees.holds(id));
                 self.generations.retain(|id, _| worktrees.holds(*id));
                 self.session_files.retain(|id, _| worktrees.holds(*id));
+                self.failure_files.retain(|id, _| worktrees.holds(*id));
                 self.last_pr_poll.retain(|id, _| worktrees.holds(*id));
                 self.pr_poll_in_flight.retain(|id, _| worktrees.holds(*id));
                 if self.registry.len() != before {
@@ -1111,9 +1115,20 @@ impl Actor {
             worktree,
             &format!("the step in view {view} ended with {exit}{kept}"),
         );
-        let effects = self
-            .registry
-            .handle(worktree, FlowEvent::TerminalExited { view, exit });
+        let step_view = self.registry.get(worktree).and_then(FlowRun::active_view);
+        let failure = if exit.is_success() || step_view != Some(view) {
+            None
+        } else {
+            self.read_failure_file_for(worktree)
+        };
+        let effects = self.registry.handle(
+            worktree,
+            FlowEvent::TerminalExited {
+                view,
+                exit,
+                failure,
+            },
+        );
         self.dirty = true;
         self.dispatch(effects, worker_tx);
     }
@@ -1175,6 +1190,19 @@ impl Actor {
         self.dirty = true;
     }
 
+    fn read_failure_file_for(&self, worktree: WorktreeId) -> Option<StepFailure> {
+        let path = self.failure_files.get(&worktree)?;
+        match store::read_step_failure(path) {
+            Ok(failure) => failure,
+            Err(why) => {
+                log::say(&format!(
+                    "flow worktree {worktree}: unreadable step failure: {why}"
+                ));
+                None
+            }
+        }
+    }
+
     fn worktree_dir(&self, worktree: WorktreeId) -> Result<String, String> {
         self.worktrees
             .folder(worktree)
@@ -1220,6 +1248,7 @@ impl Actor {
                 stage,
                 replaces,
             } => {
+                self.failure_files.remove(&worktree);
                 self.say(
                     worktree,
                     &format!(
@@ -1579,6 +1608,7 @@ impl Actor {
             followup: Some(run_dir.join(format!("followup-{stamp}.txt"))),
             pi_session,
             session_out: run_dir.join(format!("session-{stamp}.id")),
+            failure_out: run_dir.join(format!("failure-{stamp}.json")),
             stop: run_dir.join(format!("stop-{stamp}")),
             output: run_dir.join(format!("output-{stamp}.txt")),
         };
@@ -1598,9 +1628,15 @@ impl Actor {
             files: files.clone(),
             output_view: None,
         };
+        assert!(
+            files.transient().contains(&files.failure_out),
+            "the step's failure file goes when its step files go"
+        );
         assert!(self.step_files.insert(worktree, run_files).is_none());
         self.session_files
             .insert(worktree, files.session_out.clone());
+        self.failure_files
+            .insert(worktree, files.failure_out.clone());
         self.stop_files.insert(worktree, files.stop.clone());
         let lune_bin = ops::lune_binary();
         let generation = self.current_generation(worktree);
@@ -2897,6 +2933,41 @@ mod tests {
         };
         assert_eq!(paused.step.and_then(|step| step.view), Some(view(501)));
         h
+    }
+
+    #[test]
+    fn a_failed_step_pauses_with_the_failure_it_left_beside_its_other_files() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let step_view = h.open_the_step();
+        let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+        assert!(
+            h.actor.step_files[&wt(1)]
+                .files
+                .transient()
+                .contains(&failure)
+        );
+        fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        fs::write(
+            &failure,
+            StepFailure::TimedOut {
+                limit_secs: NonZeroU64::new(1800).unwrap(),
+            }
+            .encoded(),
+        )
+        .unwrap();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(1),
+            },
+            &h.worker_tx,
+        );
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("the failed step pauses the flow: {:?}", h.phase());
+        };
+        assert_eq!(paused.detail, "tigerstyle ran past its 30m limit");
     }
 
     #[test]

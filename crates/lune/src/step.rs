@@ -1,6 +1,8 @@
 use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -14,8 +16,9 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
-    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_TIMEOUT_SECS_DEFAULT,
-    STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN, SessionId,
+    STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN, STEP_SAID_NOTHING,
+    STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX, STEP_TIMEOUT_SECS_MIN, SessionId,
+    StepFailure,
 };
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::program::Alone;
@@ -114,6 +117,7 @@ const _: () = assert!(
     "a signalled step kills its agent's group in half the grace lune-mux gives the step"
 );
 
+const _: () = assert!(TIMEOUT_SECS_MIN > 0);
 const _: () = assert!(TIMEOUT_SECS_MIN <= TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(TIMEOUT_SECS_DEFAULT <= TIMEOUT_SECS_MAX);
 const _: () = assert!(IDLE_SECS_MIN <= IDLE_SECS_DEFAULT);
@@ -210,6 +214,8 @@ pub struct StepArgs {
     #[arg(long, value_name = "PATH")]
     pub session_out: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
+    pub failure_out: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
     pub stop_file: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     pub output_file: Option<PathBuf>,
@@ -289,9 +295,11 @@ impl Stopping {
         self.signalled.load(Ordering::SeqCst)
     }
 
-    fn requested(&self) -> Option<String> {
+    fn requested(&self) -> Option<Unfinished> {
         if self.signalled() {
-            return Some("the step was interrupted by a signal".to_owned());
+            return Some(Unfinished::Said(
+                "the step was interrupted by a signal".to_owned(),
+            ));
         }
         let file = self.file.as_ref()?;
         if !file.exists() {
@@ -300,80 +308,123 @@ impl Stopping {
         if let Err(error) = fs::remove_file(file)
             && error.kind() != io::ErrorKind::NotFound
         {
-            return Some(format!(
+            return Some(Unfinished::StoppedByFlow(format!(
                 "the flow stopped the step, and {} stays: {error}",
                 file.display()
-            ));
+            )));
         }
-        Some("the flow stopped the step".to_owned())
+        Some(Unfinished::StoppedByFlow(
+            "the flow stopped the step".to_owned(),
+        ))
+    }
+}
+
+enum Unfinished {
+    StoppedByFlow(String),
+    TimedOut(NonZeroU64),
+    Said(String),
+}
+
+impl Unfinished {
+    fn failure(&self) -> Option<StepFailure> {
+        match self {
+            Unfinished::StoppedByFlow(_) => None,
+            Unfinished::TimedOut(limit_secs) => Some(StepFailure::TimedOut {
+                limit_secs: *limit_secs,
+            }),
+            Unfinished::Said(why) => Some(StepFailure::said(why)),
+        }
+    }
+}
+
+impl fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unfinished::Said(why) if why.trim().is_empty() => f.write_str(STEP_SAID_NOTHING),
+            Unfinished::StoppedByFlow(why) | Unfinished::Said(why) => f.write_str(why),
+            Unfinished::TimedOut(limit_secs) => StepFailure::TimedOut {
+                limit_secs: *limit_secs,
+            }
+            .fmt(f),
+        }
     }
 }
 
 #[must_use]
 pub fn run(args: &StepArgs) -> ExitCode {
-    let stage = args.stage.trim();
-    if stage.is_empty() {
-        eprintln!("lune _step: stage name must not be empty");
-        return ExitCode::FAILURE;
-    }
-    let prompt = match read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref()) {
-        Ok(Some(text)) => text,
-        Ok(None) => {
-            eprintln!("lune _step: prompt must not be empty");
-            return ExitCode::FAILURE;
-        }
+    let (stopping, step) = match started(args) {
+        Ok(started) => started,
         Err(why) => {
             eprintln!("lune _step: {why}");
+            leave_failure(args.failure_out.as_deref(), &StepFailure::said(why));
             return ExitCode::FAILURE;
         }
-    };
-    let followup = match read_prompt(args.followup.as_deref(), args.followup_file.as_deref()) {
-        Ok(text) => text,
-        Err(why) => {
-            eprintln!("lune _step: {why}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let pi_session = match parse_pi_session(args.harness, args.pi_session.as_deref()) {
-        Ok(session) => session,
-        Err(why) => {
-            eprintln!("lune _step: {why}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let signalled = Arc::new(AtomicBool::new(false));
-    for signal in [SIGHUP, SIGINT, SIGTERM] {
-        if let Err(error) = signal_hook::flag::register(signal, Arc::clone(&signalled)) {
-            eprintln!("lune _step: signal {signal} could not be handled: {error}");
-            return ExitCode::FAILURE;
-        }
-    }
-    let stopping = Stopping {
-        file: args.stop_file.clone(),
-        signalled,
     };
     let mut renderer = Renderer::new(io::stdout().lock());
     if let Some(path) = &args.output_file {
         renderer.keep_in(path);
     }
-    let step = StepPlan {
-        harness: args.harness,
-        stage,
-        prompt: &prompt,
-        followup: followup.as_ref(),
-        pi_session: pi_session.as_ref(),
-        session_out: args.session_out.as_deref(),
-        deadline: Instant::now() + Duration::from_secs(args.timeout_secs),
-        idle_max: Duration::from_secs(args.idle_secs),
-    };
     let result = execute(&step, &stopping, &mut renderer);
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(why) => {
-            renderer.note(&format!("\nerror: {why}"));
-            renderer.raw(&osc_7501_error(args.harness.into_harness(), stage, &why));
+        Err(unfinished) => {
+            let failure = unfinished.failure();
+            if let Some(failure) = &failure {
+                leave_failure(args.failure_out.as_deref(), failure);
+            }
+            renderer.note(&format!("\nerror: {unfinished}"));
+            let status =
+                failure.map_or_else(|| unfinished.to_string(), |failure| failure.to_string());
+            renderer.raw(&osc_7501_error(
+                args.harness.into_harness(),
+                step.stage,
+                &status,
+            ));
             ExitCode::FAILURE
         }
+    }
+}
+
+fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
+    let stage = args.stage.trim();
+    if stage.is_empty() {
+        return Err("stage name must not be empty".to_owned());
+    }
+    let limit_secs = NonZeroU64::new(args.timeout_secs)
+        .ok_or_else(|| "timeout_secs must be above zero".to_owned())?;
+    let prompt = read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())?
+        .ok_or_else(|| "prompt must not be empty".to_owned())?;
+    let followup = read_prompt(args.followup.as_deref(), args.followup_file.as_deref())?;
+    let pi_session = parse_pi_session(args.harness, args.pi_session.as_deref())?;
+    let signalled = Arc::new(AtomicBool::new(false));
+    for signal in [SIGHUP, SIGINT, SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&signalled))
+            .map_err(|error| format!("signal {signal} could not be handled: {error}"))?;
+    }
+    let stopping = Stopping {
+        file: args.stop_file.clone(),
+        signalled,
+    };
+    let step = StepPlan {
+        harness: args.harness,
+        stage,
+        prompt,
+        followup,
+        pi_session,
+        session_out: args.session_out.as_deref(),
+        limit_secs,
+        deadline: Instant::now() + Duration::from_secs(limit_secs.get()),
+        idle_max: Duration::from_secs(args.idle_secs),
+    };
+    Ok((stopping, step))
+}
+
+fn leave_failure(path: Option<&Path>, failure: &StepFailure) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Err(why) = write_atomically(path, &failure.encoded()) {
+        eprintln!("lune _step: luned will not hear why the step failed: {why}");
     }
 }
 
@@ -424,10 +475,11 @@ fn read_file_bounded(path: &Path, limit: usize) -> Result<String, String> {
 struct StepPlan<'a> {
     harness: StepHarness,
     stage: &'a str,
-    prompt: &'a Prompt,
-    followup: Option<&'a Prompt>,
-    pi_session: Option<&'a SessionId>,
+    prompt: Prompt,
+    followup: Option<Prompt>,
+    pi_session: Option<SessionId>,
     session_out: Option<&'a Path>,
+    limit_secs: NonZeroU64,
     deadline: Instant,
     idle_max: Duration,
 }
@@ -436,43 +488,45 @@ fn execute(
     step: &StepPlan<'_>,
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
-) -> Result<(), String> {
+) -> Result<(), Unfinished> {
     let harness = step.harness.into_harness();
     assert!(!step.stage.is_empty(), "stage label is non-empty");
-    if let (Some(out_path), Some(session)) = (step.session_out, step.pi_session) {
-        write_session_id(out_path, session)?;
+    let pi_session = step.pi_session.as_ref();
+    if let (Some(out_path), Some(session)) = (step.session_out, pi_session) {
+        write_session_id(out_path, session).map_err(Unfinished::Said)?;
     }
     let turns = TurnPlan {
         harness: step.harness,
         session_out: step.session_out,
-        record_stream_session: step.pi_session.is_none(),
+        record_stream_session: pi_session.is_none(),
+        limit_secs: step.limit_secs,
         deadline: step.deadline,
         idle_max: step.idle_max,
     };
     renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
     renderer.raw(&osc_7501_working(harness, step.stage));
-    renderer.failure()?;
+    renderer.failure().map_err(Unfinished::Said)?;
 
-    let first = run_turn(&turns, step.prompt, step.pi_session, stopping, renderer)?;
-    let summary = match step.followup {
+    let first = run_turn(&turns, &step.prompt, pi_session, stopping, renderer)?;
+    let summary = match &step.followup {
         None => first.summary,
         Some(followup) => {
-            let resume = step.pi_session.or(first.session_id.as_ref());
+            let resume = pi_session.or(first.session_id.as_ref());
             let Some(handle) = resume else {
-                return Err(format!(
+                return Err(Unfinished::Said(format!(
                     "{} emitted no session_id on turn 1; cannot resume for turn 2",
                     harness.program()
-                ));
+                )));
             };
             renderer.note(&format!("\n{ACTING_DIVIDER}"));
             renderer.raw(&osc_7501_working(harness, step.stage));
-            renderer.failure()?;
+            renderer.failure().map_err(Unfinished::Said)?;
             run_turn(&turns, followup, Some(handle), stopping, renderer)?.summary
         }
     };
     let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));
-    renderer.failure()
+    renderer.failure().map_err(Unfinished::Said)
 }
 
 #[must_use]
@@ -530,6 +584,7 @@ struct TurnPlan<'a> {
     harness: StepHarness,
     session_out: Option<&'a Path>,
     record_stream_session: bool,
+    limit_secs: NonZeroU64,
     deadline: Instant,
     idle_max: Duration,
 }
@@ -647,13 +702,17 @@ fn run_turn(
     resume_handle: Option<&SessionId>,
     stopping: &Stopping,
     renderer: &mut Renderer<impl Write>,
-) -> Result<Turn, String> {
+) -> Result<Turn, Unfinished> {
     let harness = plan.harness.into_harness();
     let mut command = build_command(plan.harness, prompt, resume_handle);
     #[cfg(target_os = "linux")]
     luned::program::ends_with_its_starter(&mut command);
-    let mut agent = Alone::started(&mut command)
-        .map_err(|error| format!("{} could not be started: {error}", harness.program()))?;
+    let mut agent = Alone::started(&mut command).map_err(|error| {
+        Unfinished::Said(format!(
+            "{} could not be started: {error}",
+            harness.program()
+        ))
+    })?;
     let child = agent.child();
     let stdout = child.stdout.take().expect("spawned child has piped stdout");
     let stderr = child.stderr.take().expect("spawned child has piped stderr");
@@ -693,33 +752,32 @@ fn run_turn(
     };
     let mut ended = false;
     let mut exited_at: Option<Instant> = None;
-    let mut failure: Option<String> = None;
+    let mut failure: Option<Unfinished> = None;
     let mut last_heard = Instant::now();
     for _ in 0..LINES_PER_TURN_MAX + STOP_POLLS_PER_STEP_MAX {
-        if let Some(why) = stopping.requested() {
-            failure = Some(why);
+        if let Some(stopped) = stopping.requested() {
+            failure = Some(stopped);
             break;
         }
         let now = Instant::now();
         let Some(deadline_remaining) = plan.deadline.checked_duration_since(now) else {
-            failure = Some(format!(
-                "{} ran past the step's deadline",
-                harness.program()
-            ));
+            failure = Some(Unfinished::TimedOut(plan.limit_secs));
             break;
         };
         let Some(idle_remaining) = (last_heard + plan.idle_max).checked_duration_since(now) else {
-            failure = Some(format!(
+            failure = Some(Unfinished::Said(format!(
                 "{} was idle: it printed nothing for {}s",
                 harness.program(),
                 plan.idle_max.as_secs()
-            ));
+            )));
             break;
         };
         match line_rx.recv_timeout(deadline_remaining.min(idle_remaining).min(STOP_POLL)) {
             Ok(LineItem::Line(line)) => {
                 last_heard = Instant::now();
-                failure = heard_line(plan, &line, &mut heard, renderer).err();
+                failure = heard_line(plan, &line, &mut heard, renderer)
+                    .err()
+                    .map(Unfinished::Said);
                 if failure.is_some() {
                     break;
                 }
@@ -729,7 +787,10 @@ fn run_turn(
                 break;
             }
             Ok(LineItem::Error(error)) => {
-                failure = Some(format!("{} stream error: {error}", harness.program()));
+                failure = Some(Unfinished::Said(format!(
+                    "{} stream error: {error}",
+                    harness.program()
+                )));
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -738,50 +799,54 @@ fn run_turn(
                         Ok(true) => exited_at = Some(Instant::now()),
                         Ok(false) => {}
                         Err(error) => {
-                            failure = Some(error);
+                            failure = Some(Unfinished::Said(error));
                             break;
                         }
                     }
                 }
                 if exited_at.is_some_and(|at| at.elapsed() >= CHILD_WAIT_MAX) {
-                    signal_group(&agent, Signal::KILL)?;
+                    signal_group(&agent, Signal::KILL).map_err(Unfinished::Said)?;
                 }
             }
         }
     }
     if failure.is_none() && !ended {
-        failure = Some(format!(
+        failure = Some(Unfinished::Said(format!(
             "{} streamed past the turn's bound",
             harness.program()
-        ));
+        )));
     }
     if let Some(why) = failure {
         drop(line_rx);
         renderer.finish();
-        end_group(&mut agent, stopping)?;
+        end_group(&mut agent, stopping).map_err(Unfinished::Said)?;
         return Err(why);
     }
 
     renderer.finish();
     stdout_thread
         .join()
-        .map_err(|_| format!("{} stdout reader panicked", harness.program()))?;
-    let status = wait_child(&mut agent, plan.deadline, stopping)?;
+        .map_err(|_| Unfinished::Said(format!("{} stdout reader panicked", harness.program())))?;
+    let status = wait_child(&mut agent, plan.deadline, stopping).map_err(Unfinished::Said)?;
     let stderr_text = match stderr_rx.recv_timeout(CHILD_WAIT_MAX) {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => {
-            return Err(format!("{} stderr read error: {error}", harness.program()));
+            return Err(Unfinished::Said(format!(
+                "{} stderr read error: {error}",
+                harness.program()
+            )));
         }
         Err(_) => String::new(),
     };
-    renderer.failure()?;
+    renderer.failure().map_err(Unfinished::Said)?;
     let summary = interpret_turn(
         harness,
         status,
         heard.verdict,
         &stderr_text,
         heard.unparsed_lines,
-    )?;
+    )
+    .map_err(Unfinished::Said)?;
     Ok(Turn {
         session_id: heard.session_id,
         summary,
@@ -880,7 +945,7 @@ fn interpret_turn(
 ) -> Result<Option<String>, String> {
     let program = harness.program();
     let exited = || {
-        if stderr_text.is_empty() {
+        if stderr_text.trim().is_empty() {
             format!("{program} exited with {status}")
         } else {
             stderr_text.to_owned()
@@ -970,12 +1035,15 @@ fn end_group(agent: &mut Alone, stopping: &Stopping) -> Result<ExitStatus, Strin
 }
 
 fn write_session_id(path: &Path, id: &SessionId) -> Result<(), String> {
+    write_atomically(path, &format!("{}\n", id.as_str()))
+}
+
+fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }
     let staged = path.with_extension(format!("tmp.{}", std::process::id()));
-    let written =
-        fs::write(&staged, format!("{}\n", id.as_str())).and_then(|()| fs::rename(&staged, path));
+    let written = fs::write(&staged, contents).and_then(|()| fs::rename(&staged, path));
     if written.is_err()
         && let Err(error) = fs::remove_file(&staged)
         && error.kind() != io::ErrorKind::NotFound

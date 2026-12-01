@@ -21,7 +21,7 @@ use crate::rebases::{self, Came};
 
 const MERGE_LIMIT: Duration = Duration::from_mins(2);
 
-pub const STEP_FILES_TRANSIENT_MAX: usize = 4;
+pub const STEP_FILES_TRANSIENT_MAX: usize = 5;
 
 const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -400,6 +400,7 @@ pub struct StepFiles {
     pub followup: Option<PathBuf>,
     pub pi_session: Option<PathBuf>,
     pub session_out: PathBuf,
+    pub failure_out: PathBuf,
     pub stop: PathBuf,
     pub output: PathBuf,
 }
@@ -410,6 +411,7 @@ impl StepFiles {
         let mut files = vec![
             self.prompt.clone(),
             self.session_out.clone(),
+            self.failure_out.clone(),
             self.output.clone(),
         ];
         files.extend(self.followup.clone());
@@ -443,6 +445,8 @@ pub fn unattended_step_argv(
         path(&files.prompt)?,
         "--session-out".to_owned(),
         path(&files.session_out)?,
+        "--failure-out".to_owned(),
+        path(&files.failure_out)?,
         "--stop-file".to_owned(),
         path(&files.stop)?,
         "--output-file".to_owned(),

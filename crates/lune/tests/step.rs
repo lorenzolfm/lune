@@ -1,10 +1,17 @@
 use std::fs;
+use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use lune::step::ACTING_DIVIDER;
+use lune_domain::agent::FlowHarness;
+use lune_domain::flows::{
+    FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowRegistry, FlowSpec, PauseReason,
+    STEP_SAID_BYTES_MAX, StepFailure, TerminalExit,
+};
+use lune_domain::projects::{ViewId, WorktreeId};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, Signal, kill_process};
@@ -371,7 +378,7 @@ fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap
     std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
     assert!(stdout.contains("working"), "{stdout}");
     assert!(
-        stdout.contains("claude ran past the step's deadline"),
+        stdout.contains("error: the step ran past its 8s limit"),
         "{stdout}"
     );
     assert!(!stdout.contains("was idle"), "{stdout}");
@@ -400,10 +407,131 @@ fn a_step_whose_agent_prints_nothing_ends_at_its_idle_limit_and_says_so() {
 }
 
 #[test]
-fn a_stop_file_ends_the_agent_and_everything_it_started() {
+fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let failure_out = dir.path().join("failure.json");
+    write_script(dir.path(), "claude", "#!/bin/sh\nexec sleep 300\n");
+    let mut child = step_command(dir.path(), "claude")
+        .args(["--timeout-secs", "1", "--failure-out"])
+        .arg(&failure_out)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = lune_waits::ended("the step ends at its limit", &mut child);
+    assert!(!status.success());
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(
+        stdout.contains("error: the step ran past its 1s limit"),
+        "{stdout}"
+    );
+
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    assert_eq!(
+        failure,
+        Some(StepFailure::TimedOut {
+            limit_secs: NonZeroU64::MIN
+        })
+    );
+    let worktree = WorktreeId::of(1).unwrap();
+    let step_view = ViewId::of(7).unwrap();
+    let mut flows = FlowRegistry::default();
+    flows
+        .start(
+            worktree,
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view });
+    let alerts = flows.handle(
+        worktree,
+        FlowEvent::TerminalExited {
+            view: step_view,
+            exit: TerminalExit::Code(1),
+            failure,
+        },
+    );
+    let said =
+        "tigerstyle ran past its 1s limit; retry the step, or take over to see what went wrong";
+    let [FlowEffect::Alert { detail, .. }] = alerts.as_slice() else {
+        panic!("the paused flow alerts once: {alerts:?}");
+    };
+    assert_eq!(detail, said);
+    let summary = flows.summary(worktree).unwrap();
+    assert_eq!(summary.pause_reason, Some(PauseReason::StepFailed));
+    assert_eq!(summary.detail.as_deref(), Some(said));
+    assert_eq!(
+        summary.controls,
+        [
+            FlowControl::RetryStep,
+            FlowControl::Resume,
+            FlowControl::SkipStep,
+            FlowControl::TakeOver,
+            FlowControl::Abort,
+        ]
+    );
+}
+
+#[test]
+fn a_step_whose_agent_fails_shows_all_its_words_and_leaves_them_folded_for_luned() {
+    let dir = tempfile::tempdir().unwrap();
+    let failure_out = dir.path().join("failure.json");
+    let trace = "0".repeat(STEP_SAID_BYTES_MAX);
+    let stderr = format!("error: unknown option '--bogus'\n  try --help\n{trace}\n");
+    write_script(
+        dir.path(),
+        "claude",
+        &format!("#!/bin/sh\nprintf '%s' \"{stderr}\" >&2\nexit 2\n"),
+    );
+    let output = step_command(dir.path(), "claude")
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(shown.contains(&format!("error: {stderr}")), "{shown}");
+
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    assert_eq!(failure, Some(StepFailure::said(&stderr)));
+    let Some(StepFailure::Said(said)) = &failure else {
+        panic!("the step says why it failed: {failure:?}");
+    };
+    assert!(
+        said.as_str()
+            .starts_with("error: unknown option '--bogus' try --help 000"),
+        "{said:?}"
+    );
+    assert!(said.as_str().len() <= STEP_SAID_BYTES_MAX);
+}
+
+#[test]
+fn a_step_whose_agent_fails_with_a_blank_stderr_names_the_exit_for_luned() {
+    let dir = tempfile::tempdir().unwrap();
+    let failure_out = dir.path().join("failure.json");
+    write_script(dir.path(), "claude", "#!/bin/sh\necho >&2\nexit 2\n");
+    let output = step_command(dir.path(), "claude")
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    let Some(StepFailure::Said(said)) = &failure else {
+        panic!("the step says why it failed: {failure:?}");
+    };
+    assert!(said.as_str().starts_with("claude exited with "), "{said:?}");
+}
+
+#[test]
+fn a_stop_file_ends_the_agent_and_everything_it_started_and_leaves_no_failure() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("tool.pid");
     let stop_file = dir.path().join("stop");
+    let failure_out = dir.path().join("failure.json");
     let body = format!(
         "#!/bin/sh\n\
          sleep 300 &\n\
@@ -416,6 +544,8 @@ fn a_stop_file_ends_the_agent_and_everything_it_started() {
     let mut child = step_command(dir.path(), "claude")
         .arg("--stop-file")
         .arg(&stop_file)
+        .arg("--failure-out")
+        .arg(&failure_out)
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -434,6 +564,10 @@ fn a_stop_file_ends_the_agent_and_everything_it_started() {
     assert!(
         !stop_file.exists(),
         "the runner clears the stop file it honoured"
+    );
+    assert!(
+        !failure_out.exists(),
+        "a step the flow stopped leaves no failure for a flow that has moved on"
     );
     lune_waits::eventually("the agent's tool ends with the step", || {
         (!process_alive(&tool_pid)).then_some(())
