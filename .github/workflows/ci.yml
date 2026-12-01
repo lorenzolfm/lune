@@ -367,11 +367,11 @@ jobs:
               echo "$n $(stat -c %u /proc/$p 2>/dev/null) $(cat /proc/$p/comm 2>/dev/null)"
             done | awk -v ts="$ts" '{t+=$1; u[$2]+=$1; c[$2":"$3]+=$1; k[$2":"$3]++} END {printf "%s total=%d |", ts, t; for (x in u) printf " uid%s=%d", x, u[x]; printf " |"; for (x in c) printf " %s=%d/%d", x, c[x], k[x]; print ""}'
             sleep 0.2
-          done >> "$RUNNER_TEMP/inotify.log"
+          done >> "$1"
           SH
-          sudo nohup bash "$RUNNER_TEMP/sample.sh" > /dev/null 2>&1 &
+          sudo nohup bash "$RUNNER_TEMP/sample.sh" "$RUNNER_TEMP/inotify.log" > /dev/null 2>&1 &
           sleep 2
-          cat "$RUNNER_TEMP/inotify.log"
+          cat "$RUNNER_TEMP/inotify.log" || true
 
       - name: Build and test the daemon
         run: nix build -L ".#checks.${{ matrix.system }}.luned"
