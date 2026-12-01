@@ -898,7 +898,7 @@ impl Pasted {
         daemon: &crate::Shared,
         on: Option<&Destination>,
         patience: crate::Answer,
-        mut told: impl FnMut(Vec<String>),
+        mut told: impl FnMut(Vec<Said>),
     ) -> Result<Ready<usize>, Unready> {
         let request = PasteRequest {
             tells_doing: true,
@@ -915,15 +915,10 @@ impl Pasted {
         let until = tokio::time::Instant::now() + PATIENCE + patience.waits();
         loop {
             match timeout_at(until, answer.message()).await {
-                Ok(Ok(Some(mut response))) => match response.doing.take() {
-                    None => return self.answered(response).or_else(in_doubt),
-                    Some(doing) if response == PasteResponse::default() => {
-                        told(doing.now.into_iter().take(DOINGS_MAX).collect());
-                    }
-                    Some(_) => {
-                        let why = "luned told what it does and answered in one message";
-                        return in_doubt(why.to_owned());
-                    }
+                Ok(Ok(Some(response))) => match heard(response) {
+                    Ok(Heard::Doing(now)) => told(now),
+                    Ok(Heard::Answered(answer)) => return self.answered(answer).or_else(in_doubt),
+                    Err(why) => return in_doubt(why),
                 },
                 Ok(Ok(None)) => {
                     return in_doubt("luned's answer ended with nothing in it".to_owned());
@@ -987,6 +982,30 @@ impl Pasted {
             work,
         })
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum Heard {
+    Doing(Vec<Said>),
+    Answered(PasteResponse),
+}
+
+fn heard(mut response: PasteResponse) -> Result<Heard, String> {
+    let Some(doing) = response.doing.take() else {
+        return Ok(Heard::Answered(response));
+    };
+    if response != PasteResponse::default() {
+        return Err("luned told what it does and answered in one message".to_owned());
+    }
+    let count = doing.now.len();
+    if count > DOINGS_MAX {
+        return Err(format!(
+            "luned told of {count} things done at once, more than {DOINGS_MAX}"
+        ));
+    }
+    let now: Option<Vec<Said>> = doing.now.into_iter().map(Said::new).collect();
+    now.map(Heard::Doing)
+        .ok_or_else(|| "luned told of a thing it does without saying what".to_owned())
 }
 
 fn ready(
@@ -2136,6 +2155,46 @@ mod tests {
 
     fn link() -> Link {
         Link::parse("https://github.com/cashubtc/cdk/pull/2736").expect("a link")
+    }
+
+    fn telling(now: &[&str]) -> PasteResponse {
+        let now = now.iter().map(|said| (*said).to_owned()).collect();
+        PasteResponse {
+            doing: Some(paste_response::Doing { now }),
+            ..PasteResponse::default()
+        }
+    }
+
+    #[test]
+    fn what_luned_tells_is_either_what_it_does_or_its_answer() {
+        let said = |text: &str| Said::new(text.to_owned()).unwrap();
+        assert_eq!(
+            heard(telling(&["fetching origin/main"])),
+            Ok(Heard::Doing(vec![said("fetching origin/main")]))
+        );
+        assert_eq!(heard(telling(&[])), Ok(Heard::Doing(Vec::new())));
+        let answer = PasteResponse {
+            folder: "/w/cdk".to_owned(),
+            at: Some(paste_response::At::Unopened(())),
+            ..PasteResponse::default()
+        };
+        assert_eq!(heard(answer.clone()), Ok(Heard::Answered(answer.clone())));
+        let both = PasteResponse {
+            doing: telling(&["fetching origin/main"]).doing,
+            ..answer
+        };
+        assert_eq!(
+            heard(both),
+            Err("luned told what it does and answered in one message".to_owned())
+        );
+        let unsaid = heard(telling(&["fetching origin/main", ""]));
+        assert_eq!(
+            unsaid,
+            Err("luned told of a thing it does without saying what".to_owned())
+        );
+        let many: Vec<String> = (0..=DOINGS_MAX).map(|at| format!("step {at}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(heard(telling(&many)).is_err());
     }
 
     fn worked(dir: &str, pull: Option<&str>, here: bool) -> Worked {

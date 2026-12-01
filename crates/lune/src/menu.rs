@@ -2089,6 +2089,31 @@ pub enum Did {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum PullWants {
+    Pull(Work, Wanted),
+    ResolveIssue { dir: Directory, number: NonZeroU32 },
+}
+
+impl PullWants {
+    pub fn of(wants: Wants) -> Result<PullWants, Wants> {
+        match wants {
+            Wants::Pull(work, wanted) => Ok(PullWants::Pull(work, wanted)),
+            Wants::ResolveIssue { dir, number } => Ok(PullWants::ResolveIssue { dir, number }),
+            other => Err(other),
+        }
+    }
+}
+
+impl From<PullWants> for Wants {
+    fn from(wants: PullWants) -> Wants {
+        match wants {
+            PullWants::Pull(work, wanted) => Wants::Pull(work, wanted),
+            PullWants::ResolveIssue { dir, number } => Wants::ResolveIssue { dir, number },
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Wants {
     Nothing,
     Cloned(ProjectId),
@@ -2810,7 +2835,7 @@ impl InteractiveMenu {
                     Some(Ok(pulls)) => {
                         let (waiting, wants) =
                             WaitingMenu::start_pull(number, context.clone(), work, pulls);
-                        Did::Stays(Menu::Waiting(waiting), wants)
+                        Did::Stays(Menu::Waiting(waiting), wants.into())
                     }
                     Some(Err(why)) => unstarted(&work, &why),
                     None => stays(
@@ -3111,9 +3136,9 @@ impl WaitingMenu {
         context: Context,
         work: Work,
         pulls: Pulls,
-    ) -> (WaitingMenu, Wants) {
+    ) -> (WaitingMenu, PullWants) {
         let wanted = pulls.pull().wanted(Asks::of(&work));
-        let wants = Wants::Pull(work.clone(), wanted);
+        let wants = PullWants::Pull(work.clone(), wanted);
         let stage = WaitingStage::Pulling { work, pulls };
         (
             WaitingMenu {
@@ -3132,8 +3157,8 @@ impl WaitingMenu {
         dir: Directory,
         issue: NonZeroU32,
         pulls: Pulls,
-    ) -> (WaitingMenu, Wants) {
-        let wants = Wants::ResolveIssue {
+    ) -> (WaitingMenu, PullWants) {
+        let wants = PullWants::ResolveIssue {
             dir: dir.clone(),
             number: issue,
         };

@@ -247,7 +247,7 @@ impl Luned {
     pub fn paste(
         &mut self,
         pasted: &Pasted,
-        told: impl FnMut(Vec<String>),
+        told: impl FnMut(Vec<Said>),
     ) -> Result<Ready<usize>, Unready> {
         let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
         self.tasks

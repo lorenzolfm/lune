@@ -1,3 +1,4 @@
+use lune_protocol::said::Said;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -79,13 +80,13 @@ impl Making {
         }
     }
 
-    pub fn told(&mut self, mut doing: Vec<String>) -> bool {
+    pub fn told(&mut self, mut doing: Vec<Said>) -> bool {
         if self.failed().is_some() {
             return false;
         }
         let was = self.steps.clone();
         for step in &mut self.steps {
-            step.now = match doing.iter().position(|said| *said == step.said) {
+            step.now = match doing.iter().position(|said| said.as_str() == step.said) {
                 Some(at) => {
                     let _ = doing.remove(at);
                     Now::Doing
@@ -94,9 +95,8 @@ impl Making {
             };
         }
         let room = STEPS_MAX.saturating_sub(self.steps.len());
-        let new = doing.into_iter().filter(|said| !said.trim().is_empty());
-        let new = new.take(room).map(|said| Step {
-            said,
+        let new = doing.into_iter().take(room).map(|said| Step {
+            said: said.into(),
             now: Now::Doing,
         });
         self.steps.extend(new);
@@ -112,7 +112,8 @@ impl Making {
     }
 
     pub fn doing(&mut self, said: &str) {
-        let _ = self.told(vec![said.to_owned()]);
+        let said = Said::new(said.to_owned()).expect("what lune does is said in words");
+        let _ = self.told(vec![said]);
     }
 
     pub fn fail(&mut self, why: String) {
@@ -190,7 +191,10 @@ mod tests {
     use super::*;
 
     fn told(making: &mut Making, now: &[&str]) -> bool {
-        making.told(now.iter().map(|said| (*said).to_owned()).collect())
+        let now = now
+            .iter()
+            .map(|said| Said::new((*said).to_owned()).unwrap());
+        making.told(now.collect())
     }
 
     fn shown(making: &Making) -> Vec<String> {
@@ -256,7 +260,8 @@ mod tests {
     #[test]
     fn a_luned_that_says_too_much_is_heard_only_up_to_a_bound() {
         let mut making = Making::new(Machine::Local, "#1".to_owned());
-        let many: Vec<String> = (0..100).map(|at| format!("step {at}")).collect();
+        let many = (0..100).map(|at| Said::new(format!("step {at}")).unwrap());
+        let many: Vec<Said> = many.collect();
         assert!(making.told(many));
         assert_eq!(making.steps.len(), STEPS_MAX);
     }

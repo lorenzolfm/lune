@@ -2227,7 +2227,7 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
         .enable_all()
         .build()
         .unwrap();
-    let mut told: Vec<Vec<String>> = Vec::new();
+    let mut told: Vec<Vec<Said>> = Vec::new();
     let ready = runtime.block_on(async {
         let luned::Reached::Matched(daemon) = luned::reach(&folder).await.unwrap() else {
             panic!("the own build did not match");
@@ -2242,7 +2242,10 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
     let ready = ready.unwrap();
     assert_eq!(ready.at, At::Unopened);
     assert!(clone.join("issue-7").join(".git").is_file());
-    let begun = |said: &str| told.iter().position(|now| now.iter().any(|it| it == said));
+    let begun = |said: &str| {
+        told.iter()
+            .position(|now| now.iter().any(|it| it.as_str() == said))
+    };
     let looking = begun("looking for a clone of o/n").expect("it looked for the clone");
     let asking = begun("asking GitHub what #7 is").expect("it asked GitHub");
     let making = begun("making the worktree").expect("it made the worktree");

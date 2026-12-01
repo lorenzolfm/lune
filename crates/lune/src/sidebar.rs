@@ -72,8 +72,8 @@ use crate::machines::{self, Machine};
 use crate::making::Making;
 use crate::menu::{
     self, AllKeys, Begun, Briefed, Choice, Context, Cwd, Did, Done, Focus, Folder, Hint,
-    InteractiveMenu, Label, Menu, MenuId, Origin, ProjectTarget, PullTarget, Pulls, Ran, Rename,
-    Top, ViewKind, ViewRow, WaitingMenu, Wants, WorktreeRow,
+    InteractiveMenu, Label, Menu, MenuId, Origin, ProjectTarget, PullTarget, PullWants, Pulls, Ran,
+    Rename, Top, ViewKind, ViewRow, WaitingMenu, Wants, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
@@ -82,7 +82,7 @@ use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
 use crate::prune;
-use crate::pull::{Found, Link, Others, Wanted, Work, Worked};
+use crate::pull::{Asking, Found, Link, Others, Wanted, Work, Worked};
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
@@ -2252,10 +2252,21 @@ pub enum Asked {
     },
     Making {
         menu: MenuId,
-        then: Box<Asked>,
+        then: MakingFirst,
     },
     ShowMaking(MenuId),
     Quit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MakingFirst {
+    Nothing,
+    Pull(Asking),
+    ResolveIssue {
+        on: Machine,
+        dir: Directory,
+        number: NonZeroU32,
+    },
 }
 
 impl Asked {
@@ -3469,7 +3480,7 @@ impl Sidebar {
     }
 
     #[must_use]
-    pub fn told_doing(&mut self, menu: MenuId, doing: Vec<String>) -> bool {
+    pub fn told_doing(&mut self, menu: MenuId, doing: Vec<Said>) -> bool {
         self.edit_without_layout(|state| state.told_doing(menu, doing))
     }
 
@@ -6479,7 +6490,7 @@ impl SidebarState {
         self.begin_making(waiting, wants)
     }
 
-    fn begin_making(&mut self, waiting: WaitingMenu, wants: Wants) -> Asked {
+    fn begin_making(&mut self, waiting: WaitingMenu, wants: PullWants) -> Asked {
         let number = waiting.number();
         let on = waiting.context().machine().clone();
         let of = waiting
@@ -6490,28 +6501,43 @@ impl SidebarState {
             replaced.is_none_or(|was| was.failed().is_some()),
             "a menu makes one worktree at a time"
         );
-        let unworked = match &wants {
-            Wants::Pull(work, _) => self
-                .worked(&on)
-                .err()
-                .map(|why| format!("menu: {work}: {why}")),
-            _ => None,
+        let then = match wants {
+            PullWants::Pull(work, wanted) => match self.worked(&on) {
+                Ok(worked) => {
+                    let others = self.others(&on);
+                    MakingFirst::Pull(Asking {
+                        on,
+                        work,
+                        wanted,
+                        worked,
+                        others,
+                    })
+                }
+                Err(why) => {
+                    self.fail_in_view(number, format!("menu: {work}: {why}"));
+                    return Asked::Making {
+                        menu: number,
+                        then: MakingFirst::Nothing,
+                    };
+                }
+            },
+            PullWants::ResolveIssue { dir, number: issue } => MakingFirst::ResolveIssue {
+                on,
+                dir,
+                number: issue,
+            },
         };
-        let then = match unworked {
-            Some(why) => {
-                self.fail_in_view(number, why);
-                Asked::Nothing
-            }
-            None => self.menu_did_after(Taken::Kept, Did::Stays(Menu::Waiting(waiting), wants)),
-        };
-        assert!(
-            !matches!(then, Asked::Making { .. }),
-            "what a making asks next makes nothing more"
-        );
-        Asked::Making {
-            menu: number,
-            then: Box::new(then),
-        }
+        let kept = self.working.insert(number, waiting);
+        assert!(kept.is_none(), "a making's menu waits once");
+        Asked::Making { menu: number, then }
+    }
+
+    fn remakes(&self, waiting: &WaitingMenu) -> bool {
+        waiting.makes().is_some()
+            && self
+                .making
+                .get(&waiting.number())
+                .is_none_or(|making| making.failed().is_some())
     }
 
     fn making_did(&mut self, menu: MenuId, taken: Taken, did: Did) -> Asked {
@@ -6640,7 +6666,7 @@ impl SidebarState {
         true
     }
 
-    fn told_doing(&mut self, menu: MenuId, doing: Vec<String>) -> bool {
+    fn told_doing(&mut self, menu: MenuId, doing: Vec<Said>) -> bool {
         self.making
             .get_mut(&menu)
             .is_some_and(|making| making.told(doing))
@@ -6919,17 +6945,14 @@ impl SidebarState {
                 };
             }
         };
+        let (taken, menu, wants) = match (taken, menu, PullWants::of(wants)) {
+            (Taken::Open(_), Menu::Waiting(waiting), Ok(wants)) if self.remakes(&waiting) => {
+                return self.begin_making(waiting, wants);
+            }
+            (taken, menu, wants) => (taken, menu, wants.map_or_else(|wants| wants, Wants::from)),
+        };
         let (number, on) = (menu.number(), menu.context().machine().clone());
         match (taken, menu) {
-            (Taken::Open(_), Menu::Waiting(waiting))
-                if waiting.makes().is_some()
-                    && self
-                        .making
-                        .get(&number)
-                        .is_none_or(|making| making.failed().is_some()) =>
-            {
-                self.begin_making(waiting, wants)
-            }
             (Taken::Open(placed), menu) => {
                 self.put(menu, placed);
                 self.menu_wants(number, on, wants)
@@ -7166,7 +7189,11 @@ impl SidebarState {
             );
         }
         let (waiting, wants) = WaitingMenu::start_pull(number, context, work, pulls);
-        self.making_did(number, taken, Did::Stays(Menu::Waiting(waiting), wants))
+        self.making_did(
+            number,
+            taken,
+            Did::Stays(Menu::Waiting(waiting), wants.into()),
+        )
     }
 
     fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
@@ -10964,10 +10991,32 @@ mod tests {
     }
 
     fn making_then(asked: Asked) -> Asked {
-        let Asked::Making { then, .. } = asked else {
+        let Asked::Making { menu, then } = asked else {
             panic!("a pull makes a worktree: {asked:?}");
         };
-        *then
+        match then {
+            MakingFirst::Nothing => Asked::Nothing,
+            MakingFirst::Pull(Asking {
+                on,
+                work,
+                wanted,
+                worked,
+                others,
+            }) => Asked::Pull {
+                menu,
+                on,
+                work,
+                wanted,
+                worked,
+                others,
+            },
+            MakingFirst::ResolveIssue { on, dir, number } => Asked::ResolveIssue {
+                menu,
+                on,
+                dir,
+                number,
+            },
+        }
     }
 
     fn open_waiting(sidebar: &Sidebar) -> Option<&WaitingMenu> {
@@ -16595,7 +16644,7 @@ mod tests {
         let Asked::Making { menu, then } = &keyed else {
             panic!("the pull makes a worktree: {keyed:?}");
         };
-        assert!(matches!(**then, Asked::Pull { .. }), "{then:?}");
+        assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
         let mut picked = own_two_sessions();
         picked.focus(Keys::Sidebar, test_wall());
         let context = picked.row_context();
@@ -16640,7 +16689,7 @@ mod tests {
         let Asked::Making { menu, then } = second else {
             panic!("expected Making, got {second:?}");
         };
-        assert!(matches!(*then, Asked::ResolveIssue { .. }), "{then:?}");
+        assert!(matches!(then, MakingFirst::ResolveIssue { .. }), "{then:?}");
         assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
         assert_eq!(
             sidebar.issue_resolved(menu, Ok(link)),
@@ -19733,7 +19782,7 @@ mod tests {
         let Asked::Making { menu, then } = sidebar.key(&char('w'), moment(160_000)) else {
             panic!("the worktree is made behind its row");
         };
-        assert_eq!(*then, Asked::Nothing, "nothing is asked of luned");
+        assert_eq!(then, MakingFirst::Nothing, "nothing is asked of luned");
         assert!(sidebar.open().is_none());
         let failed = sidebar.making(menu).and_then(Making::failed);
         assert_eq!(

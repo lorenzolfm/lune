@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::thread;
 
+use lune_protocol::said::Said;
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
 pub use luned::links::{At, Kind, Link, Readied, Wanted, Work};
@@ -31,6 +32,7 @@ pub type Others = Vec<(Machine, Result<Vec<Worked>, String>)>;
 
 const THIS: &str = "this machine";
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Asking {
     pub on: Machine,
     pub work: Work,
@@ -43,7 +45,7 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
     let due = Due::new(events, move |found| Event::Pulled { menu, found });
     let telling = events.clone();
     let asked = move |on: &Machine, pasted: &Pasted| {
-        let told = |now: Vec<String>| {
+        let told = |now: Vec<Said>| {
             let doing = now.into_iter().map(|doing| said_on(on, doing)).collect();
             let _app_gone = telling.send(Event::Doing { menu, doing });
         };
@@ -85,17 +87,18 @@ fn issue_link(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link,
 fn asked(
     on: &Machine,
     pasted: &Pasted,
-    told: impl FnMut(Vec<String>),
+    told: impl FnMut(Vec<Said>),
 ) -> Result<links::Ready<usize>, Unready> {
     Luned::on(on, reach::ANSWER)
         .map_err(Unready::Failed)?
         .paste(pasted, told)
 }
 
-fn said_on(on: &Machine, doing: String) -> String {
+fn said_on(on: &Machine, doing: Said) -> Said {
     match on {
         Machine::Local => doing,
-        Machine::Remote(destination) => format!("{destination}: {doing}"),
+        Machine::Remote(destination) => Said::new(format!("{destination}: {doing}"))
+            .expect("what luned does stays said with its machine before it"),
     }
 }
 

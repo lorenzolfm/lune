@@ -28,6 +28,7 @@ use lune_domain::flows::{self, FlowBadgeKind, FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
+use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentUsage;
 use luned::api::{Host, Version};
 use luned::asks::Marked;
@@ -89,8 +90,8 @@ use crate::reach::{self, Luned};
 use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, Place, Reorder, RightTarget, Seat,
-    SeatedLayout, Sidebar, SidebarView, Sitting, SpinnerFrame, ViewKey,
+    self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, Place, Reorder, RightTarget,
+    Seat, SeatedLayout, Sidebar, SidebarView, Sitting, SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Speech, Spoken};
@@ -235,7 +236,7 @@ pub enum Event {
     },
     Doing {
         menu: MenuId,
-        doing: Vec<String>,
+        doing: Vec<Said>,
     },
     IssueResolved {
         menu: MenuId,
@@ -3639,21 +3640,6 @@ impl App {
     }
 
     fn follow(&mut self, asked: Asked, now: Moment) {
-        let asked = match asked {
-            Asked::Making { menu, then } => {
-                assert!(
-                    !matches!(*then, Asked::Making { .. }),
-                    "what a making asks next makes nothing more"
-                );
-                self.show_making(menu, now.system);
-                *then
-            }
-            asked => asked,
-        };
-        self.follow_one(asked, now);
-    }
-
-    fn follow_one(&mut self, asked: Asked, now: Moment) {
         let wall = now.system;
         match asked {
             Asked::Nothing => {}
@@ -3840,6 +3826,16 @@ impl App {
                 };
                 pull::prepare(menu, asking, &self.events);
             }
+            Asked::Making { menu, then } => {
+                self.show_making(menu, wall);
+                match then {
+                    MakingFirst::Nothing => {}
+                    MakingFirst::Pull(asking) => pull::prepare(menu, asking, &self.events),
+                    MakingFirst::ResolveIssue { on, dir, number } => {
+                        pull::resolve_issue(menu, on, dir, number, &self.events);
+                    }
+                }
+            }
             Asked::ResolveIssue {
                 menu,
                 on,
@@ -3897,9 +3893,6 @@ impl App {
                 printed::read(menu, on, terminal, ended, &self.events);
             }
             Asked::Checks { menu, on, page } => checks::fetch(menu, &on, page, &self.events),
-            Asked::Making { .. } => {
-                unreachable!("follow shows a making before what it asks next")
-            }
             Asked::ShowMaking(menu) => self.show_making(menu, wall),
             Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
             Asked::Brief(brief) => {
@@ -6734,18 +6727,9 @@ mod tests {
         let Asked::Making { menu, then } = app.sidebar.pull_in_menu(context, work, pulls) else {
             panic!("a pull makes a worktree");
         };
-        assert!(
-            matches!(*then, Asked::Pull { menu: of, .. } if of == menu),
-            "{then:?}"
-        );
-        let unasked = Box::new(Asked::Nothing);
-        app.follow(
-            Asked::Making {
-                menu,
-                then: unasked,
-            },
-            now,
-        );
+        assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
+        let then = MakingFirst::Nothing;
+        app.follow(Asked::Making { menu, then }, now);
         menu
     }
 
@@ -6894,7 +6878,7 @@ mod tests {
         assert!(row.contains("· being made"), "{row}");
         assert!(row.contains("▌"), "the row is where lune is: {row}");
 
-        let fetching = vec!["fetching origin/main".to_owned()];
+        let fetching = vec![Said::new("fetching origin/main".to_owned()).unwrap()];
         let now = next();
         app.handle_at(
             Event::Doing {
