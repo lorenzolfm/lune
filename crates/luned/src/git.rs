@@ -64,7 +64,7 @@ const REFRESHES_MAX: usize = 16;
 
 const STATUS_WORKERS: usize = 3;
 
-const BRANCH_REFS_MAX: usize = 4;
+const BRANCH_REFS_MAX: usize = 3;
 
 const DEFAULTS_CONSULTED_MAX: usize = DEFAULTS_COUNT + 1;
 
@@ -279,18 +279,25 @@ fn config_count(inherited: Option<&OsStr>) -> Option<usize> {
     }
 }
 
-struct Read {
-    said: Stood,
+struct Stands {
+    status: GitStatus,
+    uncounted: Option<String>,
     refs: WantedRefs,
 }
 
-fn status(dir: &Dir, kind: PlacedKind, common: Option<&AbsPath>) -> Read {
-    let mut refs = WantedRefs::All;
-    let said = stood(dir, kind, common, &mut refs);
-    Read { said, refs }
+impl Stands {
+    fn uncounted(status: GitStatus) -> Stands {
+        Stands {
+            status,
+            uncounted: None,
+            refs: WantedRefs::All,
+        }
+    }
 }
 
-fn stood(dir: &Dir, kind: PlacedKind, common: Option<&AbsPath>, refs: &mut WantedRefs) -> Stood {
+type Stood = Result<Stands, String>;
+
+fn status(dir: &Dir, kind: PlacedKind, common: Option<&AbsPath>) -> Stood {
     let dir = dir.as_str();
     let mut git = Git::at(dir, "status");
     git.args(git::STATUS);
@@ -307,50 +314,49 @@ fn stood(dir: &Dir, kind: PlacedKind, common: Option<&AbsPath>, refs: &mut Wante
         None => holder_of(dir)?,
     };
     let Some(repository) = repository else {
-        return Ok((GitStatus::Outside, None));
+        return Ok(Stands::uncounted(GitStatus::Outside));
     };
     match (said, kind) {
-        (Ok(stdout), _) => {
-            let stdout = String::from_utf8_lossy(&stdout);
-            GitStatus::parse(&stdout, repository)
-                .map(|mut status| {
-                    let GitStatus::Checkout { head, .. } = &mut status else {
-                        return (status, None);
-                    };
-                    let uncounted = match head {
+        (Ok(stdout), _) => GitStatus::parse(&String::from_utf8_lossy(&stdout), repository)
+            .map(|mut status| {
+                let (uncounted, refs) = match &mut status {
+                    GitStatus::Checkout { head, .. } => match head {
                         Head::Branch { name, changed, .. } | Head::Rebasing { name, changed } => {
-                            let upstream = upstream_named(&stdout);
-                            counted(dir, name.as_str(), upstream, changed, refs)
+                            counted(dir, name.as_str(), changed)
                         }
                         Head::Detached => match rebasing(dir) {
-                            Ok(None) => {
-                                *refs = WantedRefs::Only(BTreeSet::from([STASH_REF.to_owned()]));
-                                None
-                            }
+                            Ok(None) => (None, WantedRefs::Only(ReadRefs::detached())),
                             Ok(Some(name)) => {
                                 let mut changed = None;
-                                let uncounted =
-                                    counted(dir, name.as_str(), None, &mut changed, refs);
+                                let counted = counted(dir, name.as_str(), &mut changed);
                                 *head = Head::Rebasing { name, changed };
-                                uncounted
+                                counted
                             }
-                            Err(why) => Some(format!(
-                                "git in {dir} did not say which branch is being rebased: {why}"
-                            )),
+                            Err(why) => (
+                                Some(format!(
+                                    "git in {dir} did not say which branch is being rebased: {why}"
+                                )),
+                                WantedRefs::All,
+                            ),
                         },
-                    };
-                    (status, uncounted)
-                })
-                .map_err(|why| format!("git status in {dir} said {why}"))
+                    },
+                    GitStatus::Outside | GitStatus::NoCheckout { .. } => (None, WantedRefs::All),
+                };
+                Stands {
+                    status,
+                    uncounted,
+                    refs,
+                }
+            })
+            .map_err(|why| format!("git status in {dir} said {why}")),
+        (Err(_), PlacedKind::Outside) => {
+            Ok(Stands::uncounted(GitStatus::NoCheckout { repository }))
         }
-        (Err(_), PlacedKind::Outside) => Ok((GitStatus::NoCheckout { repository }, None)),
         (Err(why), PlacedKind::In | PlacedKind::Unsaid) => {
             Err(format!("git status in {dir} said {why}"))
         }
     }
 }
-
-type Stood = Result<(GitStatus, Option<String>), String>;
 
 const HEAD_NAMES: [&str; 2] = ["rebase-merge/head-name", "rebase-apply/head-name"];
 
@@ -394,40 +400,16 @@ pub(crate) fn rebasing(dir: &str) -> Result<Option<Said>, String> {
 
 const STASH_REF: &str = "refs/stash";
 
-fn upstream_named(status: &str) -> Option<&str> {
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("# branch.upstream "))
-        .filter(|upstream| !upstream.is_empty())
-}
-
-fn counted(
-    dir: &str,
-    branch: &str,
-    upstream: Option<&str>,
-    count: &mut Option<Changed>,
-    refs: &mut WantedRefs,
-) -> Option<String> {
+fn counted(dir: &str, branch: &str, count: &mut Option<Changed>) -> (Option<String>, WantedRefs) {
     match head_changed(dir, branch) {
-        Ok(Counted { lines, bases }) => {
+        Ok(Counted { lines, refs }) => {
             *count = lines;
-            let mut wanted = BTreeSet::from([format!("refs/heads/{branch}"), STASH_REF.to_owned()]);
-            if let Some(upstream) = upstream {
-                wanted.insert(format!("refs/remotes/{upstream}"));
-                wanted.insert(format!("refs/heads/{upstream}"));
-            }
-            assert!(wanted.len() <= BRANCH_REFS_MAX);
-            assert!(bases.len() <= DEFAULTS_CONSULTED_MAX);
-            wanted.extend(bases);
-            assert!(wanted.len() <= WANTED_REFS_MAX);
-            *refs = WantedRefs::Only(wanted);
-            None
+            (None, WantedRefs::Only(refs))
         }
         Err(why) => {
             *count = None;
-            Some(format!(
-                "git in {dir} did not count {branch}'s lines: {why}"
-            ))
+            let why = format!("git in {dir} did not count {branch}'s lines: {why}");
+            (Some(why), WantedRefs::All)
         }
     }
 }
@@ -630,7 +612,7 @@ pub fn pointed(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Counted {
     pub(crate) lines: Option<Changed>,
-    bases: Vec<String>,
+    refs: ReadRefs,
 }
 
 pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Counted, String> {
@@ -651,23 +633,25 @@ pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Counted, String> {
         .map_err(|why| format!("git for-each-ref said {why}"))?;
     let listed = String::from_utf8_lossy(&listed);
     let listed = refs(&listed);
-    let consulted = consulted(&bases, &listed);
-    let none = |bases| Ok(Counted { lines: None, bases });
-    if !listed.contains_key(tip.as_str()) {
-        return none(consulted);
-    }
-    let Some((base, target)) = first_default(&bases, &listed) else {
-        return none(consulted);
-    };
-    assert!(
-        consulted.iter().any(|name| name == target),
-        "the refs a count consulted hold the default it used"
+    let found = first_default(&bases, &listed);
+    let refs = ReadRefs::counting(
+        branch,
+        listed.get(tip.as_str()).and_then(|tip| tip.upstream),
+        consulted(&bases, found.as_ref()),
     );
+    if !listed.contains_key(tip.as_str()) {
+        return Ok(Counted { lines: None, refs });
+    }
+    let Some(Found { base, target, .. }) = found else {
+        return Ok(Counted { lines: None, refs });
+    };
     if DefaultBranch::of(target).is_some_and(|default| default.branch() == branch) {
-        return none(consulted);
+        return Ok(Counted { lines: None, refs });
     }
     let fork = match git("merge-base", &[], &["HEAD", base])? {
-        Ran::Ended { status, .. } if status.code() == Some(1) => return none(consulted),
+        Ran::Ended { status, .. } if status.code() == Some(1) => {
+            return Ok(Counted { lines: None, refs });
+        }
         ran => ran
             .answer()
             .map_err(|why| format!("git merge-base said {why}"))?,
@@ -695,7 +679,7 @@ pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Counted, String> {
     }
     Ok(Counted {
         lines: Changed::new(added, deleted),
-        bases: consulted,
+        refs,
     })
 }
 
@@ -762,11 +746,11 @@ fn patch_base(
         let listed = String::from_utf8_lossy(&listed);
         let listed = refs(&listed);
         if listed.contains_key(tip.as_str())
-            && let Some((base_oid, target)) = first_default(&bases, &listed)
-            && let Some(default) = DefaultBranch::of(target)
+            && let Some(found) = first_default(&bases, &listed)
+            && let Some(default) = DefaultBranch::of(found.target)
             && default.branch() != branch
         {
-            match git("merge-base", &[], &["HEAD", base_oid])? {
+            match git("merge-base", &[], &["HEAD", found.base])? {
                 Ran::Ended { status, .. } if status.code() == Some(1) => {}
                 ran => {
                     let fork = ran
@@ -925,7 +909,7 @@ const DEFAULT_NAMES: [&str; 2] = ["main", "master"];
 const DEFAULTS_COUNT: usize =
     DEFAULT_REMOTES.len() + DEFAULT_NAMES.len() * (DEFAULT_REMOTES.len() + 1);
 
-const LISTING: &str = "--format=%(refname) %(objectname) %(symref)";
+const LISTING: &str = "--format=%(refname) %(objectname) %(symref) %(upstream)";
 
 fn defaults() -> Vec<String> {
     let mut named = DEFAULT_REMOTES
@@ -939,50 +923,61 @@ fn defaults() -> Vec<String> {
     named
 }
 
-fn refs(listed: &str) -> HashMap<&str, (&str, &str)> {
+struct Listed<'a> {
+    oid: &'a str,
+    symref: Option<&'a str>,
+    upstream: Option<&'a str>,
+}
+
+fn refs(listed: &str) -> HashMap<&str, Listed<'_>> {
     listed
         .lines()
         .filter_map(|line| {
-            let mut fields = line.splitn(3, ' ');
-            Some((
-                fields.next()?,
-                (fields.next()?, fields.next().unwrap_or("")),
-            ))
+            let mut fields = line.splitn(4, ' ');
+            let name = fields.next()?;
+            let listed = Listed {
+                oid: fields.next()?,
+                symref: fields.next().filter(|symref| !symref.is_empty()),
+                upstream: fields.next().filter(|upstream| !upstream.is_empty()),
+            };
+            Some((name, listed))
         })
         .collect()
 }
 
-fn consulted(named: &[String], listed: &HashMap<&str, (&str, &str)>) -> Vec<String> {
-    let mut consulted = Vec::with_capacity(named.len() + 1);
-    for name in named {
-        consulted.push(name.clone());
-        if let Some(&(_, symref)) = listed.get(name.as_str()) {
-            if !symref.is_empty() {
-                consulted.push(symref.to_owned());
-            }
-            break;
-        }
-    }
-    assert!(consulted.len() <= named.len() + 1);
-    assert!(consulted.len() <= DEFAULTS_CONSULTED_MAX);
-    consulted
+struct Found<'a> {
+    at: usize,
+    base: &'a str,
+    target: &'a str,
 }
 
 fn first_default<'a>(
     named: &'a [String],
-    listed: &HashMap<&'a str, (&'a str, &'a str)>,
-) -> Option<(&'a str, &'a str)> {
-    named.iter().find_map(|name| {
-        let &(base, symref) = listed.get(name.as_str())?;
-        Some((
-            base,
-            if symref.is_empty() {
-                name.as_str()
-            } else {
-                symref
-            },
-        ))
+    listed: &HashMap<&'a str, Listed<'a>>,
+) -> Option<Found<'a>> {
+    named.iter().enumerate().find_map(|(at, name)| {
+        let listed = listed.get(name.as_str())?;
+        Some(Found {
+            at,
+            base: listed.oid,
+            target: listed.symref.unwrap_or(name.as_str()),
+        })
     })
+}
+
+fn consulted(named: &[String], found: Option<&Found<'_>>) -> Vec<String> {
+    let Some(found) = found else {
+        return named.to_vec();
+    };
+    let walked = named.iter().take(found.at + 1);
+    let pointed = (found.target != named[found.at]).then_some(found.target);
+    let consulted: Vec<String> = walked
+        .map(String::as_str)
+        .chain(pointed)
+        .map(str::to_owned)
+        .collect();
+    assert!(consulted.len() <= named.len() + 1);
+    consulted
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1044,7 +1039,7 @@ pub fn default_branch(dir: &str, limit: Duration) -> Result<DefaultBranch, Strin
     let listed = says_within(dir, "for-each-ref", &[LISTING], &named, limit)?;
     let listed = refs(&listed);
     let remotes = DEFAULT_REMOTES.join(", ");
-    let Some((_, target)) = first_default(&named, &listed) else {
+    let Some(Found { target, .. }) = first_default(&named, &listed) else {
         let none = "and no main or master of its own";
         return Err(format!("no HEAD, main or master of {remotes}, {none}"));
     };
@@ -1637,17 +1632,40 @@ fn refs_folder(place: &Place) -> AbsPath {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct ReadRefs(BTreeSet<String>);
+
+impl ReadRefs {
+    fn counting(branch: &str, upstream: Option<&str>, consulted: Vec<String>) -> ReadRefs {
+        let mut read = BTreeSet::from([format!("refs/heads/{branch}"), STASH_REF.to_owned()]);
+        read.extend(upstream.map(str::to_owned));
+        assert!(read.len() <= BRANCH_REFS_MAX);
+        assert!(consulted.len() <= DEFAULTS_CONSULTED_MAX);
+        read.extend(consulted);
+        ReadRefs::of(read)
+    }
+
+    fn detached() -> ReadRefs {
+        ReadRefs::of(BTreeSet::from([STASH_REF.to_owned()]))
+    }
+
+    fn of(read: BTreeSet<String>) -> ReadRefs {
+        assert!(read.len() <= WANTED_REFS_MAX);
+        assert!(read.iter().all(|name| name.starts_with("refs/")));
+        ReadRefs(read)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum WantedRefs {
     All,
-    Only(BTreeSet<String>),
+    Only(ReadRefs),
 }
 
 impl WantedRefs {
     fn has(&self, under_refs: &Path) -> bool {
-        let WantedRefs::Only(wanted) = self else {
+        let WantedRefs::Only(ReadRefs(wanted)) = self else {
             return true;
         };
-        assert!(wanted.len() <= WANTED_REFS_MAX);
         let Some(under_refs) = under_refs.to_str().filter(|under| !under.is_empty()) else {
             return true;
         };
@@ -3961,11 +3979,16 @@ impl Why {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Next {
-    Swept,
+enum Cause {
     Heard,
     Moved(Option<Why>),
     Forced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    Swept,
+    After { cause: Cause, since: Instant },
 }
 
 struct Last {
@@ -3980,7 +4003,6 @@ struct FlightId(u64);
 struct Asked {
     placed: Placed,
     next: Next,
-    fresh_since: Option<Instant>,
     last: Option<Last>,
     flight: Option<FlightId>,
 }
@@ -3989,33 +4011,45 @@ impl Asked {
     fn new() -> Asked {
         Asked {
             placed: Placed::Unsaid,
-            next: Next::Forced,
-            fresh_since: Some(Instant::now()),
+            next: Next::After {
+                cause: Cause::Forced,
+                since: Instant::now(),
+            },
             last: None,
             flight: None,
         }
     }
 
-    fn rerun(&mut self, next: Next, since: Instant) {
-        assert_ne!(next, Next::Swept);
-        if self.next == Next::Swept || next == Next::Forced {
-            self.next = next;
-        }
-        self.fresh_since = Some(self.fresh_since.map_or(since, |was| was.max(since)));
+    fn rerun(&mut self, cause: Cause, since: Instant) {
+        self.next = match self.next {
+            Next::Swept => Next::After { cause, since },
+            Next::After {
+                cause: was,
+                since: was_since,
+            } => Next::After {
+                cause: if cause == Cause::Forced { cause } else { was },
+                since: was_since.max(since),
+            },
+        };
     }
 
     fn fly(&mut self, flight: FlightId) {
         assert!(self.flight.is_none());
         self.flight = Some(flight);
         self.next = Next::Swept;
-        self.fresh_since = None;
     }
 
     fn due(&self, sweep: Duration) -> Option<Instant> {
         let last = self.last.as_ref()?;
         let wait = match self.next {
-            Next::Forced => return None,
-            Next::Heard | Next::Moved(_) => last.took,
+            Next::After {
+                cause: Cause::Forced,
+                ..
+            } => return None,
+            Next::After {
+                cause: Cause::Heard | Cause::Moved(_),
+                ..
+            } => last.took,
             Next::Swept => last.took.max(sweep),
         };
         Some(last.ended + wait)
@@ -4025,9 +4059,11 @@ impl Asked {
         self.last.as_ref()?;
         match self.next {
             Next::Swept => Some(Why::Swept),
-            Next::Heard => Some(Why::Heard),
-            Next::Moved(why) => why,
-            Next::Forced => None,
+            Next::After { cause, .. } => match cause {
+                Cause::Heard => Some(Why::Heard),
+                Cause::Moved(why) => why,
+                Cause::Forced => None,
+            },
         }
     }
 }
@@ -4398,8 +4434,11 @@ struct Flight {
 }
 
 impl Flight {
-    fn joinable(&self, fresh_since: Option<Instant>) -> bool {
-        fresh_since.is_none_or(|since| self.started >= since)
+    fn joinable(&self, next: Next) -> bool {
+        match next {
+            Next::Swept => true,
+            Next::After { since, .. } => self.started >= since,
+        }
     }
 }
 
@@ -4414,7 +4453,7 @@ struct Asking {
 struct Answered {
     target: Target,
     id: FlightId,
-    read: Read,
+    said: Stood,
     ended: Instant,
     took: Duration,
 }
@@ -4443,12 +4482,12 @@ impl Pool {
                             return;
                         };
                         let started = Instant::now();
-                        let read = status(&asking.dir, asking.kind, asking.common.as_ref());
+                        let said = status(&asking.dir, asking.kind, asking.common.as_ref());
                         let ended = Instant::now();
                         let answered = Answered {
                             target: asking.target,
                             id: asking.id,
-                            read,
+                            said,
                             ended,
                             took: ended.duration_since(started),
                         };
@@ -4595,7 +4634,7 @@ impl Follow {
                 Placed::Unsaid => false,
             };
             if notified {
-                was.rerun(Next::Heard, now);
+                was.rerun(Cause::Heard, now);
             }
         }
     }
@@ -4613,10 +4652,10 @@ impl Follow {
                 answered.ended.duration_since(flight.started) >= answered.took,
                 "a flight's status began after the flight started"
             );
-            let Read { said, refs } = answered.read;
-            let trouble = match &said {
-                Ok((_, uncounted)) => uncounted.clone(),
-                Err(why) => Some(why.clone()),
+            let said = answered.said;
+            let (trouble, refs) = match &said {
+                Ok(stands) => (stands.uncounted.clone(), stands.refs.clone()),
+                Err(why) => (Some(why.clone()), WantedRefs::All),
             };
             if let Some(trouble) = &trouble {
                 self.troubles.say(trouble.clone());
@@ -4642,10 +4681,10 @@ impl Follow {
                     trouble: trouble.clone(),
                 });
                 if member.moved {
-                    was.rerun(Next::Moved(member.why), answered.ended);
+                    was.rerun(Cause::Moved(member.why), answered.ended);
                 }
                 let result = match &said {
-                    Ok((status, _)) => publish(core, dir.clone(), status.clone(), member.why),
+                    Ok(stands) => publish(core, dir.clone(), stands.status.clone(), member.why),
                     Err(_) => QueryResult::Failed,
                 };
                 if result == QueryResult::CoreStopped {
@@ -4694,7 +4733,7 @@ impl Follow {
         assert_eq!(plans.len(), pending.len());
         for dir in &forced {
             let was = self.asked.get_mut(dir).expect("each followed dir is asked");
-            was.rerun(Next::Forced, begun);
+            was.rerun(Cause::Forced, begun);
         }
         for (request, plan) in pending.drain(..).zip(plans) {
             self.waiting.push(Waiting {
@@ -4753,11 +4792,11 @@ impl Follow {
         let mut blocked = BTreeSet::new();
         for (_, dir) in due {
             let mut was = self.asked.remove(&dir).expect("a due dir is asked");
-            let fresh_since = was.fresh_since;
+            let next = was.next;
             let before = Target::of(&dir, &was.placed);
             let room = self.flights.len() < STATUS_WORKERS;
             let open = match self.flights.get(&before) {
-                Some(flight) => flight.joinable(fresh_since),
+                Some(flight) => flight.joinable(next),
                 None => room,
             };
             if !open {
@@ -4778,7 +4817,7 @@ impl Follow {
             let target = Target::of(&dir, &was.placed);
             let member = Member { why, moved };
             if let Some(flight) = self.flights.get_mut(&target) {
-                if flight.joinable(fresh_since) {
+                if flight.joinable(next) {
                     flight.members.insert(dir.clone(), member);
                     was.fly(flight.id);
                 } else {
@@ -4808,7 +4847,7 @@ impl Follow {
                 blocked.insert(dir.clone());
             }
             if moved && was.flight.is_none() {
-                was.rerun(Next::Moved(why), Instant::now());
+                was.rerun(Cause::Moved(why), Instant::now());
             }
             self.asked.insert(dir, was);
             assert!(self.flights.len() <= STATUS_WORKERS);
@@ -5259,18 +5298,22 @@ mod tests {
 
         assert!(git(&["switch", "-q", "main"]));
         assert_eq!(lines(at, "main"), Ok(None));
-        let before_main = [
-            "refs/remotes/upstream/HEAD",
-            "refs/remotes/github/HEAD",
-            "refs/remotes/origin/HEAD",
-            "refs/remotes/upstream/main",
-            "refs/remotes/github/main",
-            "refs/remotes/origin/main",
-            "refs/heads/main",
-        ];
+        let read = |names: &[&str]| {
+            let names = names.iter().copied().map(str::to_owned);
+            Ok(super::ReadRefs::of(names.collect()))
+        };
         assert_eq!(
-            head_changed(at, "main").map(|counted| counted.bases),
-            Ok(before_main.map(str::to_owned).to_vec()),
+            head_changed(at, "main").map(|counted| counted.refs),
+            read(&[
+                "refs/remotes/upstream/HEAD",
+                "refs/remotes/github/HEAD",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/upstream/main",
+                "refs/remotes/github/main",
+                "refs/remotes/origin/main",
+                "refs/heads/main",
+                "refs/stash",
+            ]),
         );
         assert!(git(&["switch", "-q", "-c", "fresh"]));
         assert_eq!(lines(at, "fresh"), Ok(Changed::new(1, 0)));
@@ -5288,16 +5331,44 @@ mod tests {
         assert!(git(&["switch", "-q", "-c", "fold"]));
         commit("fold", "f\n");
         assert_eq!(lines(at, "fold"), Ok(Changed::new(1, 0)));
+        let fold = [
+            "refs/remotes/upstream/HEAD",
+            "refs/remotes/github/HEAD",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+            "refs/heads/fold",
+            "refs/stash",
+        ];
         assert_eq!(
-            head_changed(at, "fold").map(|counted| counted.bases),
-            Ok(vec![
-                "refs/remotes/upstream/HEAD".to_owned(),
-                "refs/remotes/github/HEAD".to_owned(),
-                "refs/remotes/origin/HEAD".to_owned(),
-                "refs/remotes/origin/trunk".to_owned(),
-            ]),
+            head_changed(at, "fold").map(|counted| counted.refs),
+            read(&fold),
             "the count reads the defaults up to the one it found, and where that one points"
         );
+        assert!(git(&["config", "remote.origin.url", "."]));
+        assert!(git(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*"
+        ]));
+        assert!(git(&["config", "branch.fold.remote", "origin"]));
+        assert!(git(&["config", "branch.fold.merge", "refs/heads/feature"]));
+        assert!(git(&["branch", "origin/feature"]));
+        let mut tracked = fold.to_vec();
+        tracked.push("refs/remotes/origin/feature");
+        assert_eq!(
+            head_changed(at, "fold").map(|counted| counted.refs),
+            read(&tracked),
+            "the count reads the upstream by its whole name, beside a branch of its short one"
+        );
+        assert!(git(&["branch", "-q", "-D", "origin/feature"]));
+        for key in [
+            "remote.origin.url",
+            "remote.origin.fetch",
+            "branch.fold.remote",
+            "branch.fold.merge",
+        ] {
+            assert!(git(&["config", "--unset", key]));
+        }
         assert_eq!(lines(at, "trunk"), Ok(None));
         assert!(git(&["update-ref", "refs/remotes/upstream/next", "HEAD"]));
         assert!(git(&[
@@ -5333,9 +5404,16 @@ mod tests {
         };
         let at = dir.path().to_str().unwrap();
         let folder = Dir::parse(at).unwrap();
-        let head = || match status(&folder, PlacedKind::Unsaid, None).said {
-            Ok((GitStatus::Checkout { head, .. }, None)) => head,
-            said => panic!("a checkout, counted: {said:?}"),
+        let head = || match status(&folder, PlacedKind::Unsaid, None) {
+            Ok(super::Stands {
+                status: GitStatus::Checkout { head, .. },
+                uncounted: None,
+                ..
+            }) => head,
+            Ok(super::Stands {
+                status, uncounted, ..
+            }) => panic!("a checkout, counted: {status:?}, {uncounted:?}"),
+            Err(why) => panic!("a checkout: {why}"),
         };
         let fix = || Said::new("fix".to_owned()).unwrap();
         assert!(git(&["init", "-q", "-b", "main"]));
@@ -7638,10 +7716,10 @@ mod tests {
             own: AbsPath::from_absolute(PathBuf::from("/r/repo/.git/worktrees/linked")).unwrap(),
             common: AbsPath::from_absolute(PathBuf::from("/r/repo/.git")).unwrap(),
         };
-        let wanted = super::WantedRefs::Only(BTreeSet::from([
+        let wanted = super::WantedRefs::Only(super::ReadRefs::of(BTreeSet::from([
             "refs/heads/feature".to_owned(),
             "refs/remotes/origin/feature/x".to_owned(),
-        ]));
+        ])));
         let linked = super::RefFilter::of(&place, wanted.clone());
         let main = super::RefFilter::of(
             &super::Place {
