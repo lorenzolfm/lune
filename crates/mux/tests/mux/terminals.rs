@@ -733,6 +733,48 @@ fn a_viewer_back_in_the_scrollback_stays_on_its_rows() {
 }
 
 #[test]
+fn a_viewer_back_at_the_bottom_sees_what_was_written_while_it_looked_back() {
+    run(async {
+        let server = Server::start().await;
+        let mut mux = server.client().await;
+        let lines = format!("{THIRTY_LINES}; echo more1; echo more2; echo more3; read x");
+        let key = new_terminal(
+            &mut mux,
+            script(&lines, api::Ends::Holds),
+            b"t",
+            size(20, 5),
+        )
+        .await;
+        let mut reading = Viewer::new(&mut mux).await;
+        let mut typing = Viewer::new(&mut mux).await;
+        reading.show(&[key]).await;
+        typing.show(&[key]).await;
+        reading.until_row(key.id, "line30").await;
+        scroll(&reading, key, 10).await;
+        reading.until_row(key.id, "line20").await;
+        typing.press_enter(key).await;
+        typing.until_row(key.id, "more3").await;
+        reading
+            .until("the program's three rows more", |viewer| {
+                viewer.frame_of(key.id).unwrap().scrolled_back >= 13
+            })
+            .await;
+        let back = reading.frame_of(key.id).unwrap().scrolled_back;
+        scroll(&reading, key, -i32::try_from(back).unwrap()).await;
+        reading
+            .until("the bottom of the screen", |viewer| {
+                viewer.frame_of(key.id).unwrap().scrolled_back == 0
+            })
+            .await;
+        assert_eq!(reading.rows_of(key.id), typing.rows_of(key.id));
+        assert_eq!(
+            reading.frame_of(key.id).unwrap().cursor,
+            typing.frame_of(key.id).unwrap().cursor
+        );
+    });
+}
+
+#[test]
 fn rapid_title_changes_before_exit_still_list_the_last_title() {
     run(async {
         let server = Server::start().await;
