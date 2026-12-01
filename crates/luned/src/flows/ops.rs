@@ -170,10 +170,11 @@ pub fn poll_pr(dir: &str) -> Result<Option<PrSnapshot>, String> {
         Common::Unsaid(why) => return Err(why),
     };
     let pulled = github::Asker::default().pull_of(dir, &repository, &branch)?;
-    pulled.map(snapshot_of_pulled).transpose()
+    Ok(pulled.map(snapshot_of_pulled))
 }
 
-pub fn snapshot_of_pulled(pulled: Pulled) -> Result<PrSnapshot, String> {
+#[must_use]
+pub fn snapshot_of_pulled(pulled: Pulled) -> PrSnapshot {
     let (state, checks) = match pulled.pull_request.state {
         State::Open {
             draft: false,
@@ -189,19 +190,17 @@ pub fn snapshot_of_pulled(pulled: Pulled) -> Result<PrSnapshot, String> {
         State::Closed => (PrState::Closed, None),
     };
     let (pending, failed, passed) = checks.map_or((0, 0, 0), |c| (c.pending, c.failed, c.passed));
-    let head_oid = GitOid::parse(&pulled.head)
-        .map_err(|why| format!("{}: head {why}", pulled.pull_request.page.url()))?;
-    Ok(PrSnapshot {
+    PrSnapshot {
         url: pulled.pull_request.page,
         state,
-        head_oid,
+        head_oid: pulled.head,
         base_name: pulled.base_name,
         mergeable: pulled.mergeable,
         merge_state: pulled.merge_state,
         pending_checks: pending,
         failed_checks: failed,
         passed_checks: passed,
-    })
+    }
 }
 
 #[must_use]

@@ -7,16 +7,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_protocol::github::{
     Issue, IssuePage, IssueState, Mergeability, NameWithOwner, Others, PullPage, PullRequest,
     State, Verdict,
 };
+use lune_protocol::said;
 use serde::Deserialize;
 
 use crate::checks;
 use crate::core;
 use crate::directory::Directory;
+use crate::fetches;
 use crate::git::{self, NamedHead};
 use crate::links::{self, Remotes};
 use crate::log;
@@ -32,7 +35,7 @@ use streams::{Streams, Wanted};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
-const ASKS_AT_ONCE: usize = 4;
+pub(crate) const ASKS_AT_ONCE: usize = 4;
 
 const NONE: [&str; 2] = [
     "no pull requests found",
@@ -97,7 +100,7 @@ struct Viewed {
     url: String,
     base_ref_name: String,
     head_ref_name: String,
-    head_ref_oid: String,
+    head_ref_oid: GitOid,
     author: Option<Owner>,
     head_repository: Option<HeadRepository>,
     head_repository_owner: Option<Owner>,
@@ -177,7 +180,7 @@ pub struct Pulled {
     pub pull_request: PullRequest,
     pub base_name: String,
     pub head_name: String,
-    pub head: String,
+    pub head: GitOid,
     pub author: Option<String>,
     pub head_repository: Option<RepositoryName>,
     pub mergeable: lune_domain::flows::Mergeable,
@@ -445,8 +448,8 @@ fn in_parent(
     Ok(find(dir, Some(&fork.parent.to_string()))?.filter(|found| !stale(found)))
 }
 
-fn view(dir: &str, (repository, branch): &Branch, forks: &Forks) -> Result<Answer, String> {
-    if git::branch(dir)?.as_deref() != Some(branch.as_str()) {
+fn view(dir: &str, repository: &Directory, branch: &str, forks: &Forks) -> Result<Answer, String> {
+    if git::branch(dir)?.as_deref() != Some(branch) {
         return Ok(Answer::Moved);
     }
     let own = find(dir, None)?;
@@ -458,7 +461,7 @@ fn view(dir: &str, (repository, branch): &Branch, forks: &Forks) -> Result<Answe
     } else {
         in_parent(dir, repository, branch, forks)
     };
-    if git::branch(dir)?.as_deref() != Some(branch.as_str()) {
+    if git::branch(dir)?.as_deref() != Some(branch) {
         return Ok(Answer::Moved);
     }
     Ok(match beyond {
@@ -474,7 +477,7 @@ fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRe
     }
 }
 
-type Branch = (Directory, String);
+type Branch = (Directory, said::Said);
 
 #[derive(Default)]
 pub struct Asker {
@@ -488,8 +491,7 @@ impl Asker {
         repository: &Directory,
         branch: &str,
     ) -> Result<Option<Pulled>, String> {
-        let asked = (repository.clone(), branch.to_owned());
-        match view(dir, &asked, &self.forks)? {
+        match view(dir, repository, branch, &self.forks)? {
             Answer::Stayed(found) => Ok(found),
             Answer::Partly { why, .. } => Err(why),
             Answer::Moved => Err(format!("{dir} is not on {branch}")),
@@ -945,8 +947,29 @@ impl Rests {
 
 struct Said {
     at: Instant,
-    found: Option<PullRequest>,
+    found: Option<PullRequestAt>,
     statuses_pending: bool,
+}
+
+impl Said {
+    fn pull_request(&self) -> Option<&PullRequest> {
+        self.found.as_ref().map(|found| &found.pull_request)
+    }
+}
+
+#[derive(Clone)]
+struct PullRequestAt {
+    pull_request: PullRequest,
+    head: GitOid,
+}
+
+impl PullRequestAt {
+    fn of(pulled: Pulled) -> PullRequestAt {
+        PullRequestAt {
+            pull_request: pulled.pull_request,
+            head: pulled.head,
+        }
+    }
 }
 
 struct Asked {
@@ -959,15 +982,19 @@ struct Asked {
 
 impl Asked {
     fn found(&self) -> Option<PullRequest> {
-        let found = self.said.as_ref()?.found.clone()?;
+        let found = self.said.as_ref()?.found.as_ref()?.pull_request.clone();
         Some(PullRequest {
             stale: self.failed > 0,
             ..found
         })
     }
 
+    fn head(&self) -> Option<&GitOid> {
+        Some(&self.said.as_ref()?.found.as_ref()?.head)
+    }
+
     fn page(&self) -> Option<&PullPage> {
-        let found = self.said.as_ref()?.found.as_ref()?;
+        let found = self.said.as_ref()?.pull_request()?;
         Some(&found.page)
     }
 
@@ -982,7 +1009,7 @@ impl Asked {
             return false;
         }
         let settled = |found: &PullRequest| found.verdict().is_some() && !found.is_pending();
-        said.found.as_ref().is_some_and(settled)
+        said.pull_request().is_some_and(settled)
     }
 
     fn next(&self, listening: bool, rests: Rests) -> Instant {
@@ -1066,12 +1093,15 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         let statuses_pending = pulled
             .as_ref()
             .is_some_and(|pulled| pulled.statuses_pending);
-        let found = pulled.map(|pulled| pulled.pull_request);
-        let change = |was| checks_changed(was, found.as_ref(), failed, now);
+        let found = pulled.map(PullRequestAt::of);
+        let pull_request = found.as_ref().map(|found| &found.pull_request);
+        let change = |was| checks_changed(was, pull_request, failed, now);
         if let Some(change) = before.as_ref().and_then(change) {
             log::say(&change);
         }
-        let new = before.as_ref().is_none_or(|was| was.found != found);
+        let new = before
+            .as_ref()
+            .is_none_or(|was| was.pull_request() != pull_request);
         let said = Said {
             at: now,
             found,
@@ -1083,9 +1113,9 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         Ok(Answer::Stayed(found)) => fresh(found, None),
         Ok(Answer::Moved) => (before, None, failed, false),
         Ok(Answer::Partly { own, why }) => {
-            let was = before.as_ref().and_then(|was| was.found.clone());
-            let own_request = own.as_ref().map(|found| found.pull_request.clone());
-            if standing(was, own_request.clone()) == own_request {
+            let pull_request = own.as_ref().map(|found| found.pull_request.clone());
+            let was = before.as_ref().and_then(Said::pull_request).cloned();
+            if standing(was, pull_request.clone()) == pull_request {
                 fresh(own, Some(why))
             } else {
                 (before, Some(why), failed.saturating_add(1), false)
@@ -1095,7 +1125,7 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
     };
     let pending = said
         .as_ref()
-        .and_then(|said| said.found.as_ref())
+        .and_then(Said::pull_request)
         .is_some_and(PullRequest::is_pending);
     let rest = match rested {
         _ if moved => rests.pending(),
@@ -1120,13 +1150,58 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
     }
 }
 
+fn head_said(said: &Result<Answer, String>) -> Option<&GitOid> {
+    let pulled = match said {
+        Ok(Answer::Stayed(pulled) | Answer::Partly { own: pulled, .. }) => pulled.as_ref(),
+        Ok(Answer::Moved) | Err(_) => None,
+    };
+    pulled.map(|pulled| &pulled.head)
+}
+
+#[derive(Clone, Copy)]
+struct Heads<'a> {
+    was: Option<&'a GitOid>,
+    said: Option<&'a GitOid>,
+}
+
+fn moved_past_tracking(dir: &Dir, branch: &said::Said, heads: Heads<'_>) -> Result<bool, String> {
+    let Some(head) = heads.said else {
+        return Ok(false);
+    };
+    if heads.was == Some(head) {
+        return Ok(false);
+    }
+    let tracked = git::upstream_oid(dir.as_str(), branch.as_str())?;
+    Ok(tracked.as_ref() != Some(head))
+}
+
+fn wake_fetches(fetches: &fetches::Wake, dir: &Dir, name: &said::Said, heads: Heads<'_>) {
+    let moved = || moved_past_tracking(dir, name, heads);
+    let moved =
+        panics::contained(moved).unwrap_or_else(|Panicked| Err("the check panicked".to_owned()));
+    let fetch_now = moved.unwrap_or_else(|why| {
+        log::say(&format!(
+            "luned could not tell whether gh's head of {name} in {dir} moved past its \
+             remote-tracking ref, so it fetches: {why}",
+            dir = dir.as_str()
+        ));
+        true
+    });
+    if fetch_now && panics::contained(|| fetches.head_moved(dir, name)).is_err() {
+        log::say(&format!(
+            "luned's wake of the fetches for {name} in {dir} panicked: the sweep fetches it",
+            dir = dir.as_str()
+        ));
+    }
+}
+
 fn checks_changed(
     was: &Said,
     now: Option<&PullRequest>,
     failed: u32,
     at: Instant,
 ) -> Option<String> {
-    let (said, was, now) = (was.at, was.found.as_ref()?, now?);
+    let (said, was, now) = (was.at, was.pull_request()?, now?);
     if was.page != now.page || !was.is_open() || !now.is_open() {
         return None;
     }
@@ -1156,9 +1231,9 @@ fn checks_changed(
 
 pub fn follow(
     core: SyncSender<core::Command>,
-    wake: SyncSender<()>,
-    woken: Receiver<()>,
+    (wake, woken): (SyncSender<()>, Receiver<()>),
     rests: Rests,
+    fetches: fetches::Wake,
 ) -> io::Result<Listeners> {
     let (answer, answers) = mpsc::channel();
     let mut streams = Streams::new(answer.clone(), wake.clone());
@@ -1232,22 +1307,32 @@ pub fn follow(
                 let due: Vec<Branch> = due.into_iter().take(free(&asked)).cloned().collect();
                 for branch in due {
                     nudged.remove(&branch);
-                    let dir = on[&branch][0].as_str().to_owned();
+                    let dir = on[&branch][0].clone();
                     let (of, forks) = (branch.clone(), Arc::clone(&forks));
                     let (answer, wake) = (answer.clone(), wake.clone());
+                    let was = asked.remove(&branch).and_then(Ask::into_asked);
+                    let head_was = was.as_ref().and_then(Asked::head).cloned();
+                    let fetches = fetches.clone();
                     let asks = thread::Builder::new()
                         .name("gh ask".to_owned())
                         .spawn(move || {
-                            let said = panics::contained(|| view(&dir, &of, &forks))
-                                .unwrap_or_else(|Panicked| {
-                                    Err(format!("gh's ask about {} panicked", of.1))
-                                });
+                            let said = panics::contained(|| {
+                                view(dir.as_str(), &of.0, of.1.as_str(), &forks)
+                            })
+                            .unwrap_or_else(|Panicked| {
+                                Err(format!("gh's ask about {} panicked", of.1))
+                            });
+                            let (name, head_now) = (of.1.clone(), head_said(&said).cloned());
                             let told = Answered::Pull { branch: of, said };
                             if answer.send(told).is_ok() {
                                 let _ = wake.try_send(());
                             }
+                            let heads = Heads {
+                                was: head_was.as_ref(),
+                                said: head_now.as_ref(),
+                            };
+                            wake_fetches(&fetches, &dir, &name, heads);
                         });
-                    let was = asked.remove(&branch).and_then(Ask::into_asked);
                     let ask = match asks {
                         Ok(_) => Ask::Asking(was),
                         Err(error) => {
@@ -1383,7 +1468,7 @@ fn ask_issues(
         let asks = thread::Builder::new()
             .name("gh issue".to_owned())
             .spawn(move || {
-                let heard = panics::contained(|| issued(&dir, &of.1, &closes, was, rests))
+                let heard = panics::contained(|| issued(&dir, of.1.as_str(), &closes, was, rests))
                     .unwrap_or_else(|Panicked| {
                         let why = format!("gh's ask about the issue of {} panicked", of.1);
                         IssueHeard::failed(why, Instant::now(), rests)
@@ -1405,7 +1490,7 @@ fn ask_issues(
     }
 }
 
-fn located(branches: &BTreeMap<Dir, String>) -> BTreeMap<Branch, Vec<Dir>> {
+fn located(branches: &BTreeMap<Dir, said::Said>) -> BTreeMap<Branch, Vec<Dir>> {
     let mut on: BTreeMap<Branch, Vec<Dir>> = BTreeMap::new();
     for (dir, branch) in branches {
         if let git::Common::Of(repository) = git::common(dir.as_str()) {
@@ -1430,7 +1515,7 @@ fn tell(
             .and_then(Ask::asked)
             .and_then(Asked::found);
         let issue = issues.get(branch).and_then(|ask| ask.heard.issue());
-        let Some(of) = Found::of(branch.1.clone(), pull_request, issue) else {
+        let Some(of) = Found::of(branch.1.clone().into(), pull_request, issue) else {
             continue;
         };
         found.extend(dirs.iter().map(|dir| (dir.clone(), of.clone())));
@@ -1444,15 +1529,19 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
+    use lune_domain::flows::GitOid;
+    use lune_domain::projects::Dir;
     use lune_protocol::github::{Checks, Mergeability, PullPage, PullRequest, State};
+    use lune_protocol::said;
 
     use lune_protocol::github::{IssuePage, IssueState};
 
     use super::{
-        Answer, Asked, CLOSES_MAX, Closes, IssueAsking, IssueHeard, IssueStep, Issued, Lineage,
-        Others, Pulled, RepositoryName, Rests, Said, answered, checks_changed, closes_of,
-        closes_wanted, fork_of, issue_step, issue_viewed, next_of, parse, remember_issue, shown,
-        standing, stored_issue, unpoisoned,
+        Answer, Asked, CLOSES_MAX, Closes, Heads, IssueAsking, IssueHeard, IssueStep, Issued,
+        Lineage, Others, PullRequestAt, Pulled, RepositoryName, Rests, Said, answered,
+        checks_changed, closes_of, closes_wanted, fork_of, head_said, issue_step, issue_viewed,
+        moved_past_tracking, next_of, parse, remember_issue, shown, standing, stored_issue,
+        unpoisoned,
     };
     use crate::git;
 
@@ -1515,7 +1604,7 @@ mod tests {
             pull_request,
             base_name: "main".to_owned(),
             head_name: "fix".to_owned(),
-            head: "abc".to_owned(),
+            head: GitOid::parse("abcabcabcabcabcabcabcabcabcabcabcabcabca").unwrap(),
             author: None,
             head_repository: None,
             mergeable: lune_domain::flows::Mergeable::Unknown,
@@ -1545,7 +1634,7 @@ mod tests {
             rest: rests.pending(),
             said: Some(Said {
                 at,
-                found: Some(found.clone()),
+                found: Some(PullRequestAt::of(pulled(found.clone()))),
                 statuses_pending: false,
             }),
             failed: 1,
@@ -1737,7 +1826,7 @@ mod tests {
         let at = Instant::now();
         let said = |found: Option<PullRequest>| Said {
             at: at.checked_sub(Duration::from_secs(62)).unwrap(),
-            found,
+            found: found.map(|found| PullRequestAt::of(pulled(found))),
             statuses_pending: false,
         };
         let changed = |was: &PullRequest, now: &PullRequest, failed| {
@@ -1830,7 +1919,7 @@ mod tests {
         let viewed = |author: &str, repository: &str, owner: &str| {
             let said = format!(
                 r#"{{"isDraft":false,"state":"MERGED","baseRefName":"main","headRefName":"fix",
-                "headRefOid":"abc","author":{author},"headRepository":{repository},
+                "headRefOid":"abcabcabcabcabcabcabcabcabcabcabcabcabca","author":{author},"headRepository":{repository},
                 "headRepositoryOwner":{owner},"url":"https://git.example.com/up/repo/pull/1"}}"#
             );
             parse(said.as_bytes()).unwrap()
@@ -1844,7 +1933,10 @@ mod tests {
             head_repository,
             ..
         } = viewed(me, repository, me);
-        assert_eq!((head_name.as_str(), head.as_str()), ("fix", "abc"));
+        assert_eq!(
+            (head_name.as_str(), head.as_str()),
+            ("fix", "abcabcabcabcabcabcabcabcabcabcabcabcabca")
+        );
         assert_eq!(author.as_deref(), Some("me"));
         let name = |host: &str, owner: &str, name: &str| RepositoryName {
             host: host.to_owned(),
@@ -1860,7 +1952,7 @@ mod tests {
 
     #[test]
     fn a_pull_request_says_whether_a_commit_status_is_pending() {
-        let head = r#""baseRefName":"main","headRefName":"fold","headRefOid":"abc""#;
+        let head = r#""baseRefName":"main","headRefName":"fold","headRefOid":"abcabcabcabcabcabcabcabcabcabcabcabcabca""#;
         let url = "https://github.com/owner/repo/pull/126";
         let rolled = |rollup: &str| {
             let said = format!(
@@ -1882,7 +1974,7 @@ mod tests {
         let read = |said: &str| parse(said.as_bytes()).map(|pulled| pulled.pull_request);
         let state = |said: &str| read(said).map(|pull_request| pull_request.state);
         let url = "https://github.com/owner/repo/pull/126";
-        let head = r#""baseRefName":"main","headRefName":"fold","headRefOid":"abc""#;
+        let head = r#""baseRefName":"main","headRefName":"fold","headRefOid":"abcabcabcabcabcabcabcabcabcabcabcabcabca""#;
         let open = format!(r#""isDraft":false,"state":"OPEN",{head}"#);
         assert_eq!(
             read(&format!(r#"{{{open},"url":"{url}"}}"#)),
@@ -1976,7 +2068,7 @@ mod tests {
         let sample = |mergeable: &str, merge_state: &str| {
             format!(
                 r#"{{"isDraft":false,"state":"OPEN","baseRefName":"main","headRefName":"feat",
-                "headRefOid":"deadbeef","url":"https://github.com/owner/repo/pull/9",
+                "headRefOid":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef","url":"https://github.com/owner/repo/pull/9",
                 "mergeable":"{mergeable}","mergeStateStatus":"{merge_state}"}}"#
             )
         };
@@ -2012,7 +2104,7 @@ mod tests {
         let blocked = |review: &str| {
             let said = format!(
                 r#"{{"isDraft":false,"state":"OPEN","baseRefName":"main","headRefName":"feat",
-                "headRefOid":"deadbeef","url":"https://github.com/owner/repo/pull/9",
+                "headRefOid":"deadbeefdeadbeefdeadbeefdeadbeefdeadbeef","url":"https://github.com/owner/repo/pull/9",
                 "mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","reviewDecision":{review}}}"#
             );
             parse(said.as_bytes()).unwrap().merge_state
@@ -2082,7 +2174,7 @@ mod tests {
     #[test]
     fn gh_says_which_issues_a_pull_request_closes() {
         let said = r#"{"isDraft":false,"state":"OPEN","baseRefName":"main","headRefName":"fix",
-            "headRefOid":"abc","url":"https://github.com/owner/repo/pull/328",
+            "headRefOid":"abcabcabcabcabcabcabcabcabcabcabcabcabca","url":"https://github.com/owner/repo/pull/328",
             "closingIssuesReferences":[
                 {"id":"I_1","number":299,"url":"https://github.com/owner/repo/issues/299",
                  "repository":{"id":"R","name":"repo","owner":{"id":"U","login":"owner"}}},
@@ -2208,6 +2300,77 @@ mod tests {
             issue(300).url(),
             "one issue, whatever was kept"
         );
+    }
+
+    #[test]
+    fn only_a_head_that_moved_past_the_remote_tracking_ref_wakes_the_fetches() {
+        let dirs = tempfile::tempdir().unwrap();
+        let at = |name: &str| dirs.path().join(name).to_str().unwrap().to_owned();
+        let (origin, tree, elsewhere) = (at("origin.git"), at("tree"), at("elsewhere"));
+        let top = dirs.path().to_str().unwrap();
+        git::scratch(top, &["init", "-q", "--bare", "-b", "main", &origin]).unwrap();
+        git::scratch(top, &["clone", "-q", &origin, &elsewhere]).unwrap();
+        let commit = |dir: &str, message: &str| {
+            git::scratch(dir, &["commit", "-q", "--allow-empty", "-m", message]).unwrap();
+            git::scratch(dir, &["push", "-q", "origin", "HEAD:main"]).unwrap();
+            git::head_oid(dir).unwrap()
+        };
+        let first = commit(&elsewhere, "first");
+        git::scratch(top, &["clone", "-q", &origin, &tree]).unwrap();
+        let headed = |head: &GitOid| {
+            let pull_request = pull("owner/repo", 7, open_state(None, None));
+            let head = head.clone();
+            Ok(Answer::Stayed(Some(Pulled {
+                head,
+                ..pulled(pull_request)
+            })))
+        };
+        let tree = Dir::parse(&tree).unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let moved = |was: Option<&GitOid>, said: Result<Answer, String>| {
+            let heads = Heads {
+                was,
+                said: head_said(&said),
+            };
+            moved_past_tracking(&tree, &main, heads).unwrap()
+        };
+
+        let theirs = commit(&elsewhere, "pushed from elsewhere");
+        assert!(
+            moved(Some(&first), headed(&theirs)),
+            "pushed from elsewhere"
+        );
+        assert!(
+            moved(None, headed(&theirs)),
+            "first heard of, or opened, from elsewhere"
+        );
+        assert!(!moved(Some(&theirs), headed(&theirs)), "unmoved");
+        assert!(!moved(Some(&first), Ok(Answer::Moved)), "switched off");
+        let failed = Err("gh failed".to_owned());
+        assert!(!moved(Some(&first), failed), "gh failed");
+        let partly = |head: &GitOid| match headed(head) {
+            Ok(Answer::Stayed(own)) => Ok(Answer::Partly {
+                own,
+                why: "the parent did not say".to_owned(),
+            }),
+            _ => unreachable!("a head is heard as stayed"),
+        };
+        assert!(moved(Some(&first), partly(&theirs)), "heard of on its own");
+
+        git::scratch(tree.as_str(), &["pull", "-q", "--ff-only"]).unwrap();
+        let ours = commit(tree.as_str(), "pushed from here");
+        assert!(!moved(Some(&theirs), headed(&ours)), "pushed from here");
+        assert!(
+            !moved(None, headed(&ours)),
+            "first heard of, or opened, from here"
+        );
+        let gone = Dir::parse(&at("gone")).unwrap();
+        let heads = Heads {
+            was: Some(&first),
+            said: Some(&theirs),
+        };
+        let unread = moved_past_tracking(&gone, &main, heads);
+        assert!(unread.is_err(), "a worktree gone has no ref to read");
     }
 
     fn issue_rests() -> Rests {

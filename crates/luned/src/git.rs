@@ -1184,7 +1184,7 @@ pub fn rebase_in_progress(dir: &str) -> Result<bool, String> {
     Ok(false)
 }
 
-fn upstream_oid(dir: &str, branch: &str) -> Result<Option<String>, String> {
+pub(crate) fn upstream_oid(dir: &str, branch: &str) -> Result<Option<GitOid>, String> {
     assert!(!dir.is_empty(), "worktree directory is non-empty");
     assert!(!branch.is_empty(), "branch name is non-empty");
     let local = format!("refs/heads/{branch}");
@@ -1202,7 +1202,9 @@ fn upstream_oid(dir: &str, branch: &str) -> Result<Option<String>, String> {
         .map_err(|error| format!("git rev-parse {upstream} in {dir} could not be run: {error}"))?;
     match ran {
         Ran::Ended { status, stdout, .. } if status.success() => match one_line(stdout) {
-            Some(oid) => Ok(Some(oid)),
+            Some(oid) => GitOid::parse(&oid)
+                .map(Some)
+                .map_err(|why| format!("git rev-parse {upstream} in {dir}: {why}")),
             None => Err(format!("git rev-parse {upstream} in {dir} said no oid")),
         },
         Ran::Ended { status, .. } if status.code() == Some(1) => Ok(None),
@@ -1288,7 +1290,7 @@ pub fn push_force_with_lease(dir: &str, expected_head: &GitOid) -> Result<(), St
     let refspec = pushed_refspec(expected_head, &branch);
     let mut git = Git::at(dir, "push");
     let upstream = upstream_oid(dir, &branch)?;
-    git.leased(&branch, upstream.as_deref().unwrap_or(""));
+    git.leased(&branch, upstream.as_ref().map_or("", GitOid::as_str));
     let ran = git
         .named([remote.as_str(), refspec.as_str()])
         .run_alone(PUSH_LIMIT)
@@ -6956,8 +6958,8 @@ mod tests {
         let pushed = push_if_ahead(work_str).unwrap();
         assert_eq!(pushed, feat_oid);
         assert_eq!(
-            upstream_oid(work_str, "feat").unwrap().as_deref(),
-            Some(feat_oid.as_str()),
+            upstream_oid(work_str, "feat").unwrap().as_ref(),
+            Some(&feat_oid),
             "a first push tracks the branch it made"
         );
         let pushed_again = push_if_ahead(work_str).unwrap();

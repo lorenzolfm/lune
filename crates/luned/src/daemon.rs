@@ -280,9 +280,14 @@ pub async fn serve(
         SWEEP,
     )?;
     let git_refresher = git::follow(core.clone(), wake_git, git_woken, GIT_STATUS_SWEEP)?;
-    fetches::follow(core.clone(), FETCH_SWEEP)?;
+    let wake_fetches = fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
-    let listeners = github::follow(core.clone(), wake_github, github_woken, PULL_REQUEST_RESTS)?;
+    let listeners = github::follow(
+        core.clone(),
+        (wake_github, github_woken),
+        PULL_REQUEST_RESTS,
+        wake_fetches,
+    )?;
     let flows = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
     core.send(Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("core stopped before attaching flows"))?;
