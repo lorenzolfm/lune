@@ -708,9 +708,26 @@ impl Shown {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Dump {
-    pub size: Size,
-    pub text: String,
+pub struct ScreenDump {
+    size: Size,
+    vt: String,
+}
+
+impl ScreenDump {
+    #[must_use]
+    pub fn new(size: Size, vt: String) -> ScreenDump {
+        ScreenDump { size, vt }
+    }
+
+    #[must_use]
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    #[must_use]
+    pub fn vt(&self) -> &str {
+        &self.vt
+    }
 }
 
 #[derive(Debug)]
@@ -1260,15 +1277,23 @@ impl Terminals {
         asked.await.map(drop).map_err(|status| refused(&status))
     }
 
-    pub fn dumped(&self, key: TerminalKey, dumped: api::Dumped) -> Result<Dump, Failure> {
+    pub fn screen(&self, key: TerminalKey) -> Result<ScreenDump, Failure> {
+        let api::DumpResponse { text, size } = Self::dump(key, api::Dumped::Screen)?;
+        let size = size_heard("a dump of a screen", size).map_err(Failure::Own)?;
+        Ok(ScreenDump::new(size, text))
+    }
+
+    pub fn text(&self, key: TerminalKey) -> Result<String, Failure> {
+        Ok(Self::dump(key, api::Dumped::Text)?.text)
+    }
+
+    fn dump(key: TerminalKey, dumped: api::Dumped) -> Result<api::DumpResponse, Failure> {
         let request = api::DumpRequest {
             dumped: dumped.into(),
             terminal: Some(key.said()),
         };
         let asked = server_blocking()?.ask(|mut client| async move { client.dump(request).await });
-        let api::DumpResponse { text, size } = asked.map_err(|status| refused(&status))?;
-        let size = size_heard("a dump", size).map_err(Failure::Own)?;
-        Ok(Dump { size, text })
+        asked.map_err(|status| refused(&status))
     }
 
     pub fn looked(&self, key: TerminalKey) -> Result<Looked, Failure> {

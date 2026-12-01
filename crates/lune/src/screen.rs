@@ -52,9 +52,8 @@ fn shows(glyph: &Glyph) -> bool {
     drawn || marked.contains(&true)
 }
 
-pub fn show(rows: &[Row], buffer: &mut Buffer, area: Rect, top: usize) {
-    assert!(top <= rows.len(), "row {top} of {}", rows.len());
-    attached::draw_rows(buffer, area, &rows[top..], |_| Modifier::empty());
+pub fn show(rows: &[Row], buffer: &mut Buffer, area: Rect) {
+    attached::draw_rows(buffer, area, rows, |_| Modifier::empty());
 }
 
 #[cfg(test)]
@@ -80,7 +79,7 @@ mod tests {
     fn drawn(columns: u16, lines: u16, bytes: &[u8]) -> Buffer {
         let rows = rows(bytes, columns, lines);
         let mut buffer = Buffer::empty(Rect::new(0, 0, columns + 4, lines + 2));
-        show(&rows, &mut buffer, Rect::new(2, 1, columns, lines), 0);
+        show(&rows, &mut buffer, Rect::new(2, 1, columns, lines));
         buffer
     }
 
@@ -139,7 +138,7 @@ mod tests {
         let rows = rows(b"one\r\ntwo\r\nsix", 3, 3);
         let area = Rect::new(0, 0, 3, 2);
         let mut buffer = Buffer::empty(area);
-        show(&rows, &mut buffer, area, 1);
+        show(&rows[1..], &mut buffer, area);
         assert_eq!(line(&buffer, 0), "two");
         assert_eq!(line(&buffer, 1), "six");
     }

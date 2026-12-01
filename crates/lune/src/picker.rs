@@ -19,7 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use luned::links::{Branch, Work};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::repositories::{self, Repository};
-use luned::screens::{self, Dump};
+use luned::screens::{self, ScreenDump};
 use luned::transcripts::SessionId;
 use luned::{Destination, Directory};
 
@@ -384,7 +384,7 @@ pub enum Heard {
         on: Machine,
         session: Listed,
         asked: Option<TerminalKey>,
-        peek: Result<(u32, Dump), String>,
+        peek: Result<(u32, ScreenDump), String>,
     },
     Repositories {
         on: Machine,
@@ -710,16 +710,19 @@ impl fmt::Debug for Shot {
 }
 
 impl Shot {
-    fn of(bytes: &[u8], size: Size) -> Result<Shot, String> {
+    fn of(bytes: &[u8], size: Size) -> Result<Option<Shot>, String> {
         let lines = screen::read(bytes, size)?;
         let used: Vec<bool> = lines.iter().map(screen::used).collect();
-        let first = used.iter().position(|used| *used).unwrap_or(0);
-        let end = used
+        let Some(first) = used.iter().position(|used| *used) else {
+            return Ok(None);
+        };
+        let last = used
             .iter()
             .rposition(|used| *used)
-            .map_or(first, |last| last + 1);
-        assert!(first <= end, "lines {first}..{end}");
-        assert!(end <= lines.len(), "line {end} of {}", lines.len());
+            .expect("a screen with a used line has a last used line");
+        assert!(first <= last, "lines {first}..={last}");
+        assert!(last < lines.len(), "line {last} of {}", lines.len());
+        let end = last + 1;
         let first = first.max(end.saturating_sub(PEEK_LINES_MAX));
         let rows: Vec<attached::Row> = lines
             .into_iter()
@@ -728,21 +731,18 @@ impl Shot {
             .map(attached::Row::from)
             .collect();
         assert_eq!(rows.len(), end - first);
+        assert!(!rows.is_empty(), "a shot has a row");
         assert!(rows.len() <= PEEK_LINES_MAX, "{} rows", rows.len());
-        Ok(Shot { rows })
+        Ok(Some(Shot { rows }))
     }
 
-    fn is_blank(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    fn show(&self, buffer: &mut Buffer, area: Rect, top: usize) {
-        screen::show(&self.rows, buffer, area, top);
+    fn show_top(&self, buffer: &mut Buffer, area: Rect) {
+        screen::show(&self.rows, buffer, area);
     }
 
     fn show_bottom(&self, buffer: &mut Buffer, area: Rect) {
         let top = self.rows.len().saturating_sub(usize::from(area.height));
-        self.show(buffer, area, top);
+        screen::show(&self.rows[top..], buffer, area);
     }
 }
 
@@ -750,13 +750,15 @@ impl Shot {
 enum Peek {
     Reading,
     Ready { shot: Shot },
+    Blank,
     Failed(String),
 }
 
 impl Peek {
-    fn of(dump: &Dump) -> Peek {
-        match Shot::of(dump.text.as_bytes(), dump.size) {
-            Ok(shot) => Peek::Ready { shot },
+    fn of(dump: &ScreenDump) -> Peek {
+        match Shot::of(dump.vt().as_bytes(), dump.size()) {
+            Ok(Some(shot)) => Peek::Ready { shot },
+            Ok(None) => Peek::Blank,
             Err(why) => Peek::Failed(why),
         }
     }
@@ -766,6 +768,7 @@ impl Peek {
 enum Contents {
     Reading,
     Ready { total: usize, shot: Shot },
+    Empty,
     Failed(String),
 }
 
@@ -789,10 +792,11 @@ impl Contents {
             rows: within(shown.len()),
         };
         match Shot::of(shown.join("\r\n").as_bytes(), listing) {
-            Ok(shot) => Contents::Ready {
+            Ok(Some(shot)) => Contents::Ready {
                 total: entries.len(),
                 shot,
             },
+            Ok(None) => Contents::Empty,
             Err(why) => Contents::Failed(why),
         }
     }
@@ -2826,15 +2830,11 @@ impl Picker {
             Some(Peek::Failed(why)) => {
                 lines.extend(menu::wrap(why, inner, Style::new().fg(ERROR)));
             }
-            Some(Peek::Ready { shot, .. }) if shot.is_blank() => {
-                lines.push(Line::styled(" nothing on this screen", grey));
-            }
+            Some(Peek::Blank) => lines.push(Line::styled(" nothing on this screen", grey)),
             Some(Peek::Ready { .. }) => {}
         }
         framed(buffer, area, &title, &right, lines);
-        if let Some(Peek::Ready { shot, .. }) = peek
-            && !shot.is_blank()
-        {
+        if let Some(Peek::Ready { shot }) = peek {
             shot.show_bottom(buffer, under_caption(area));
         }
         cadence
@@ -2868,16 +2868,12 @@ impl Picker {
                 } else {
                     format!("{total} items")
                 };
-                if *total == 0 {
-                    lines.push(Line::styled(" empty", grey));
-                }
             }
+            Some(Contents::Empty) => lines.push(Line::styled(" empty", grey)),
         }
         framed(buffer, area, name, &right, lines);
-        if let Some(Contents::Ready { shot, .. }) = contents
-            && !shot.is_blank()
-        {
-            shot.show(buffer, under_caption(area), 0);
+        if let Some(Contents::Ready { shot, .. }) = contents {
+            shot.show_top(buffer, under_caption(area));
         }
     }
 
@@ -3560,15 +3556,12 @@ mod tests {
         ViewKey::terminal(id).terminal_key().unwrap()
     }
 
-    fn dump(columns: u16, rows: u16, text: &str) -> Dump {
+    fn dump(columns: u16, rows: u16, text: &str) -> ScreenDump {
         let size = Size {
             columns: Side::new(columns).unwrap(),
             rows: Side::new(rows).unwrap(),
         };
-        Dump {
-            size,
-            text: text.to_owned(),
-        }
+        ScreenDump::new(size, text.to_owned())
     }
 
     fn seated(name: &str, started: u64, view: u32, label: &str, mark: Mark) -> Seated {
@@ -5084,12 +5077,26 @@ mod tests {
         assert_eq!(shot.rows.len(), PEEK_LINES_MAX);
         let area = Rect::new(0, 0, 10, 1);
         let mut buffer = Buffer::empty(area);
-        shot.show(&mut buffer, area, 0);
+        shot.show_top(&mut buffer, area);
         let row: String = (0..8).map(|x| buffer[(x, 0)].symbol()).collect();
         assert_eq!(row, format!("line {}", 300 - PEEK_LINES_MAX + 1));
         shot.show_bottom(&mut buffer, area);
         let row: String = (0..8).map(|x| buffer[(x, 0)].symbol()).collect();
         assert_eq!(row, "line 300");
+    }
+
+    #[test]
+    fn a_screen_that_shows_nothing_is_a_blank_peek() {
+        let peek = Peek::of(&dump(10, 3, "\r\n  \r\n"));
+        assert!(matches!(peek, Peek::Blank), "{peek:?}");
+    }
+
+    #[test]
+    fn a_listing_whose_lines_show_nothing_is_empty() {
+        for listed in ["", "\x1b[0m\n\x1b[31m\n"] {
+            let contents = Contents::of(listed);
+            assert!(matches!(contents, Contents::Empty), "{contents:?}");
+        }
     }
 
     #[test]
@@ -5100,7 +5107,7 @@ mod tests {
         };
         let area = Rect::new(0, 0, 12, 2);
         let mut buffer = Buffer::empty(area);
-        shot.show(&mut buffer, area, 0);
+        shot.show_top(&mut buffer, area);
         let row: String = (0..12).map(|x| buffer[(x, 0)].symbol()).collect();
         assert_eq!(row, format!("x{}y", " ".repeat(10)));
     }

@@ -6,7 +6,6 @@ use lune_protocol::said::Said;
 
 use crate::api::keep_printed_response::{self, Printed as Told};
 use crate::api::{KeepPrintedRequest, KeepPrintedResponse, On, PrintedFile};
-use crate::mux::own::api::Dumped;
 use crate::mux::own::server::Terminals;
 use crate::{folder, keeps};
 
@@ -125,7 +124,7 @@ impl Printed {
 }
 
 pub(crate) fn kept_in(terminal: TerminalKey, typed: &Said) -> Result<Printed, String> {
-    kept(&Terminals.dumped(terminal, Dumped::Text)?.text, typed)
+    kept(&Terminals.text(terminal)?, typed)
 }
 
 fn kept(dump: &str, typed: &Said) -> Result<Printed, String> {
