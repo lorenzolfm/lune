@@ -392,15 +392,18 @@ mod tests {
             ReportedAgent::new(reads, id, sighting, working, Proof::Started { written: at })
         };
 
-        core.send(Command::Agents(claude::Scan {
+        core.send(Command::Agents(crate::agent::Scan {
             agents: vec![report(101, claude::READS, 1)],
             unread: Vec::new(),
         }))
         .unwrap();
         core.send(Command::AgyAgents(vec![report(102, agy::READS, 2)]))
             .unwrap();
-        core.send(Command::PiAgents(vec![report(103, pi::READS, 3)]))
-            .unwrap();
+        core.send(Command::PiAgents(crate::agent::Scan {
+            agents: vec![report(103, pi::READS, 3)],
+            unread: Vec::new(),
+        }))
+        .unwrap();
 
         let session = SessionId::parse(SESSION_ID).unwrap();
         let claude_topic = Said::new("Claude work".to_owned()).unwrap();

@@ -12,7 +12,7 @@ use serde::Deserialize as _;
 use crate::Directory;
 use crate::api;
 use crate::process::{AgentId, AgentPid};
-use crate::statuses::{ActiveStatus, Decided, Subagent};
+use crate::statuses::{ActiveStatus, Decided, ReportedAgent, Subagent};
 use crate::watch::Troubles;
 
 pub const FILE_BYTES_MAX: u64 = 64 * 1024;
@@ -175,6 +175,22 @@ pub struct Unread {
     pub terminal: Option<TerminalKey>,
 }
 
+pub struct Scan {
+    pub agents: Vec<ReportedAgent>,
+    pub unread: Vec<Unread>,
+}
+
+impl Scan {
+    #[must_use]
+    pub fn pids(&self) -> Vec<u32> {
+        let Scan { agents, unread } = self;
+        let agents = agents.iter().map(|agent| agent.seen().id.pid().get());
+        agents
+            .chain(unread.iter().map(|unread| unread.pid))
+            .collect()
+    }
+}
+
 pub fn named_pid(path: &Path) -> Option<AgentPid> {
     if path.extension()? != "json" {
         return None;
@@ -286,10 +302,11 @@ impl Agent {
 
 impl Unread {
     #[must_use]
-    pub fn to_api(&self) -> api::UnreadFile {
+    pub fn to_api(&self, harness: Harness) -> api::UnreadFile {
         api::UnreadFile {
             pid: self.pid,
             terminal: self.terminal.map(Into::into),
+            harness: Some(harness.to_api().into()),
         }
     }
 }

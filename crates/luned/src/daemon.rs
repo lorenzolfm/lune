@@ -80,8 +80,8 @@ use crate::sayings::ToSay;
 use crate::statuses::ReportedAgent;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agy, changes, checks, claude, claude_status, client, codex, devices, eza, fetches, flows, git,
-    github, keeps, log, machine, owns, pi, printed, program, projects, release, remote,
+    agent, agy, changes, checks, claude, claude_status, client, codex, devices, eza, fetches,
+    flows, git, github, keeps, log, machine, owns, pi, printed, program, projects, release, remote,
     repositories, skills, state, tailnet, topics, watch, work,
 };
 
@@ -480,7 +480,7 @@ fn follow(
                 any,
                 SWEEP,
                 read,
-                claude::Scan::pids,
+                agent::Scan::pids,
                 tell,
             )?;
         }
@@ -524,7 +524,7 @@ fn follow(
             .map(|agent| agent.seen().id.pid().get())
             .collect()
     };
-    watch::watch_ending("pi", dir, mode, any, SWEEP, read, pids, tell)?;
+    watch::watch_ending("pi", dir, mode, any, SWEEP, read, agent::Scan::pids, tell)?;
     let mut files = agy::AgentFiles::new(folder, agy_folder);
     let dir = files.dir().to_owned();
     let read = move || files.scan();

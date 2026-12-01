@@ -210,18 +210,23 @@ impl Occupied {
         let held_views = local.held_views.as_ref().map_err(|why| {
             format!("luned keeps no layouts, and may leave out a terminal: {why}")
         })?;
-        for seats::Unread { pid, terminal } in unread {
+        for seats::Unread {
+            pid,
+            terminal,
+            harness,
+        } in unread
+        {
+            let file = lune_protocol::unread::file_of(harness);
             match terminal {
                 None => {
                     return Err(format!(
-                        "luned cannot read the session file of agent {pid}, which runs in no \
-                         terminal"
+                        "luned cannot read {file} of agent {pid}, which runs in no terminal"
                     ));
                 }
                 Some(key) if !held_views.iter().any(|it| it.terminal == Some(key)) => {
                     return Err(format!(
-                        "luned cannot read the session file of agent {pid}, which runs in a \
-                         terminal no layout holds"
+                        "luned cannot read {file} of agent {pid}, which runs in a terminal no \
+                         layout holds"
                     ));
                 }
                 Some(_) => {}
@@ -1076,6 +1081,7 @@ pub fn told(on: Option<On>, dir: &Directory, agreed: &BTreeSet<Deleting>) -> Pru
 #[cfg(test)]
 mod tests {
 
+    use lune_domain::agent::Harness;
     use lune_protocol::github::{PullPage, PullRequest};
 
     use crate::github::RepositoryName;
@@ -1282,22 +1288,32 @@ mod tests {
 
     #[test]
     fn a_file_unread_in_a_terminal_no_layout_holds_could_be_anywhere() {
-        let terminal = Some(terminal_key(4));
-        let file = crate::api::UnreadFile { pid: 9, terminal };
-        let local = |views| core::Local {
-            unread: 1,
-            unread_files: vec![file],
-            ..viewed(Ok(views))
-        };
-        let found = local(vec![held_view("/w/a", Some(4))]);
-        assert!(Occupied::of(&found, Lunes::none()).is_ok());
-        let unheld = "luned cannot read the session file of agent 9, which runs in a terminal no \
-                      layout holds";
-        for views in [vec![], vec![held_view("/w/a", Some(5))]] {
-            assert_eq!(
-                Occupied::of(&local(views), Lunes::none()),
-                Err(unheld.to_owned())
+        let harnesses = [
+            (Harness::ClaudeCode, "Claude Code's session file"),
+            (Harness::Pi, "pi's status file"),
+        ];
+        for (harness, named) in harnesses {
+            let file = crate::api::UnreadFile {
+                pid: 9,
+                terminal: Some(terminal_key(4)),
+                harness: Some(harness.to_api().into()),
+            };
+            let local = |views| core::Local {
+                unread: 1,
+                unread_files: vec![file],
+                ..viewed(Ok(views))
+            };
+            let found = local(vec![held_view("/w/a", Some(4))]);
+            assert!(Occupied::of(&found, Lunes::none()).is_ok());
+            let unheld = format!(
+                "luned cannot read {named} of agent 9, which runs in a terminal no layout holds"
             );
+            for views in [vec![], vec![held_view("/w/a", Some(5))]] {
+                assert_eq!(
+                    Occupied::of(&local(views), Lunes::none()),
+                    Err(unheld.clone())
+                );
+            }
         }
     }
 
@@ -1312,6 +1328,7 @@ mod tests {
         let file = || crate::api::UnreadFile {
             pid: 9,
             terminal: None,
+            harness: Some(Harness::Pi.to_api().into()),
         };
         let unplaced = "luned cannot read 1 of Claude Code's session files, nor tell where its \
                         agent runs";
@@ -1319,6 +1336,7 @@ mod tests {
             Occupied::of(&files(1, vec![]), Lunes::none()),
             Err(unplaced.to_owned())
         );
+        let unplaced = "luned cannot read 1 of pi's status files, nor tell where its agent runs";
         let zero = crate::api::TerminalKey {
             id: 0,
             made_at: Some(prost_types::Timestamp::default()),
@@ -1329,7 +1347,7 @@ mod tests {
         };
         let unkeyed = Occupied::of(&files(1, vec![unkeyed]), Lunes::none());
         assert_eq!(unkeyed, Err(unplaced.to_owned()));
-        let unseated = "luned cannot read the session file of agent 9, which runs in no terminal";
+        let unseated = "luned cannot read pi's status file of agent 9, which runs in no terminal";
         assert_eq!(
             Occupied::of(&files(1, vec![file()]), Lunes::none()),
             Err(unseated.to_owned())
