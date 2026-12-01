@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read};
+use std::mem;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, SyncSender};
@@ -62,7 +63,7 @@ pub(super) type Id = u64;
 pub(super) enum Heard {
     Listening,
     Event,
-    Ended { said: Vec<String> },
+    Ended(Failure),
 }
 
 pub(super) struct Wanted {
@@ -70,22 +71,49 @@ pub(super) struct Wanted {
     pub(super) pending: bool,
 }
 
-#[derive(Default)]
-struct Children {
-    ended: bool,
-    running: HashMap<Id, Alone>,
+enum Children {
+    Running(HashMap<String, Live>),
+    Ended,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Listeners(Arc<Mutex<Children>>);
+
+impl Default for Listeners {
+    fn default() -> Listeners {
+        Listeners(Arc::new(Mutex::new(Children::Running(HashMap::new()))))
+    }
+}
 
 impl Listeners {
     pub fn end(&self) {
-        let mut children = locked(&self.0);
-        children.ended = true;
-        for (_, alone) in children.running.drain() {
-            stop(alone);
+        let ended = mem::replace(&mut *locked(&self.0), Children::Ended);
+        if let Children::Running(live) = ended {
+            for (_, live) in live {
+                stop(live.alone);
+            }
         }
+    }
+
+    fn live<T>(&self, each: impl FnOnce(&mut HashMap<String, Live>) -> T) -> Option<T> {
+        match &mut *locked(&self.0) {
+            Children::Running(live) => Some(each(live)),
+            Children::Ended => None,
+        }
+    }
+
+    fn of<T>(&self, id: Id, each: impl FnOnce(&mut Live) -> T) -> Option<T> {
+        let found =
+            |live: &mut HashMap<String, Live>| live.values_mut().find(|it| it.id == id).map(each);
+        self.live(found).flatten()
+    }
+
+    fn remove(&self, id: Id) -> Option<Live> {
+        let removed = |live: &mut HashMap<String, Live>| {
+            let url = live.iter().find(|(_, it)| it.id == id)?.0.clone();
+            live.remove(&url)
+        };
+        self.live(removed).flatten()
     }
 }
 
@@ -100,6 +128,7 @@ struct Live {
     page: PullPage,
     listening: bool,
     in_flight: Arc<InFlight>,
+    alone: Alone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,10 +145,12 @@ struct Off {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Failure {
+pub(super) enum Failure {
     Lapsed,
     Refused(String),
     Broke(String),
+    Silent,
+    Unread(String),
 }
 
 pub(super) struct Streams {
@@ -127,7 +158,6 @@ pub(super) struct Streams {
     tell: Sender<Answered>,
     wake: SyncSender<()>,
     ids: Id,
-    live: HashMap<String, Live>,
     retries: HashMap<String, Retry>,
     off: Option<Off>,
 }
@@ -139,7 +169,6 @@ impl Streams {
             tell,
             wake,
             ids: 0,
-            live: HashMap::new(),
             retries: HashMap::new(),
             off: None,
         }
@@ -150,20 +179,23 @@ impl Streams {
     }
 
     pub(super) fn listening(&self, page: &PullPage) -> bool {
-        self.live.get(page.url()).is_some_and(|live| live.listening)
+        let listening = |live: &mut HashMap<String, Live>| {
+            live.get(page.url()).is_some_and(|live| live.listening)
+        };
+        self.children.live(listening) == Some(true)
     }
 
     pub(super) fn want(&mut self, wanted: &[Wanted], now: Instant) {
         let is_wanted = |url: &str| wanted.iter().any(|it| it.page.url() == url);
-        let unwanted: Vec<String> = self
-            .live
-            .keys()
-            .filter(|url| !is_wanted(url))
-            .cloned()
-            .collect();
-        for url in unwanted {
-            let live = self.live.remove(&url).expect("an unwanted stream is live");
-            self.stop_if_running(live.id);
+        let unwanted = |live: &mut HashMap<String, Live>| {
+            let unwanted: Vec<Live> = live
+                .extract_if(|url, _| !is_wanted(url))
+                .map(|(_, it)| it)
+                .collect();
+            unwanted
+        };
+        for live in self.children.live(unwanted).unwrap_or_default() {
+            stop(live.alone);
         }
         self.retries.retain(|url, _| is_wanted(url));
         let most = match &self.off {
@@ -180,42 +212,45 @@ impl Streams {
         let mut fresh: Vec<(&PullPage, bool)> = fresh.into_values().collect();
         fresh.sort_by_key(|&(_, pending)| Reverse(pending));
         for (page, _) in fresh {
-            if self.live.len() >= most {
+            let room = |live: &mut HashMap<String, Live>| live.len() < most;
+            if self.children.live(room) != Some(true) {
                 break;
             }
             self.start(page, now);
         }
-        assert!(self.live.len() <= STREAMS_MAX, "streams are bounded");
-        assert!(
-            self.live.keys().all(|url| is_wanted(url)),
-            "only a wanted pull request is listened to"
-        );
-        self.assert_running();
+        self.children.live(|live| {
+            assert!(live.len() <= STREAMS_MAX, "streams are bounded");
+            assert!(
+                live.keys().all(|url| is_wanted(url)),
+                "only a wanted pull request is listened to"
+            );
+        });
     }
 
     pub(super) fn heard(&mut self, id: Id, heard: Heard, now: Instant) -> Option<PullPage> {
-        let live = self.live.values_mut().find(|live| live.id == id)?;
-        let page = live.page.clone();
         match heard {
             Heard::Listening => {
-                live.listening = true;
-                live.in_flight.listening.store(false, Ordering::Release);
+                let page = self.children.of(id, |live| {
+                    live.listening = true;
+                    live.in_flight.listening.store(false, Ordering::Release);
+                    live.page.clone()
+                })?;
                 self.retries.remove(page.url());
                 self.off = None;
+                Some(page)
             }
-            Heard::Event => {
+            Heard::Event => self.children.of(id, |live| {
                 live.in_flight.event.store(false, Ordering::Release);
-            }
-            Heard::Ended { said } => {
-                self.live.remove(page.url());
-                if self.stop_if_running(id) {
-                    self.failed(&page, &said, now);
+                live.page.clone()
+            }),
+            Heard::Ended(failure) => {
+                if let Some(ended) = self.children.remove(id) {
+                    stop(ended.alone);
+                    self.failed(&ended.page, failure, now);
                 }
-                self.assert_running();
-                return None;
+                None
             }
         }
-        Some(page)
     }
 
     pub(super) fn troubles(&self) -> impl Iterator<Item = &str> {
@@ -237,7 +272,8 @@ impl Streams {
         if !page.is_on_github() {
             return false;
         }
-        if self.live.contains_key(page.url()) {
+        let live = |live: &mut HashMap<String, Live>| live.contains_key(page.url());
+        if self.children.live(live) != Some(false) {
             return false;
         }
         self.retries
@@ -245,69 +281,38 @@ impl Streams {
             .is_none_or(|retry| retry.at <= now)
     }
 
-    fn assert_running(&self) {
-        let children = locked(&self.children.0);
-        if children.ended {
-            return;
-        }
-        assert_eq!(
-            children.running.len(),
-            self.live.len(),
-            "each live stream has one gh running"
-        );
-        for live in self.live.values() {
-            assert!(
-                children.running.contains_key(&live.id),
-                "the gh of a live stream runs"
-            );
-        }
-    }
-
-    fn failed(&mut self, page: &PullPage, said: &[String], now: Instant) {
+    fn failed(&mut self, page: &PullPage, failure: Failure, now: Instant) {
         let url = page.url();
-        match failure(said) {
-            Failure::Lapsed => {}
+        let ended = match failure {
+            Failure::Lapsed => return,
             Failure::Refused(why) => {
                 let why = format!("gh event listen said {why:?}, so pull requests are polled");
                 self.off = Some(Off {
                     until: now + OFF,
                     why,
                 });
+                return;
             }
-            Failure::Broke(why) => {
-                let longer = |retry: &Retry| retry.wait.saturating_mul(2).min(RETRY_MAX);
-                let wait = self.retries.get(url).map_or(RETRY_FIRST, longer);
-                assert!(RETRY_FIRST <= wait, "a retry waits at least its first wait");
-                assert!(wait <= RETRY_MAX, "a retry waits at most its longest wait");
-                let why = format!(
-                    "gh event listen on {url} said {why:?}, so it is polled until it listens again"
-                );
-                let retry = Retry {
-                    at: now + wait,
-                    wait,
-                    why,
-                };
-                self.retries.insert(url.to_owned(), retry);
-            }
-        }
-    }
-
-    fn stop_if_running(&self, id: Id) -> bool {
-        let alone = locked(&self.children.0).running.remove(&id);
-        let running = alone.is_some();
-        if let Some(alone) = alone {
-            stop(alone);
-        }
-        running
+            Failure::Broke(why) => format!("said {why:?}"),
+            Failure::Silent => "ended saying nothing".to_owned(),
+            Failure::Unread(error) => format!("could not be read: {error}"),
+        };
+        let longer = |retry: &Retry| retry.wait.saturating_mul(2).min(RETRY_MAX);
+        let wait = self.retries.get(url).map_or(RETRY_FIRST, longer);
+        assert!(RETRY_FIRST <= wait, "a retry waits at least its first wait");
+        assert!(wait <= RETRY_MAX, "a retry waits at most its longest wait");
+        let why =
+            format!("gh event listen on {url} {ended}, so it is polled until it listens again");
+        let retry = Retry {
+            at: now + wait,
+            wait,
+            why,
+        };
+        self.retries.insert(url.to_owned(), retry);
     }
 
     fn start(&mut self, page: &PullPage, now: Instant) {
         assert!(page.is_on_github(), "only github.com sends events");
-        assert!(
-            !self.live.contains_key(page.url()),
-            "a pull request has one stream"
-        );
-        assert!(self.live.len() < STREAMS_MAX, "streams are bounded");
         let url = page.url();
         let lasts = format!("{}s", LASTS.as_secs());
         let events = EVENTS.join(",");
@@ -323,9 +328,11 @@ impl Streams {
         self.ids = self.ids.checked_add(1).expect("stream ids fit a u64");
         let in_flight = Arc::new(InFlight::default());
         let mut children = locked(&self.children.0);
-        if children.ended {
+        let Children::Running(live) = &mut *children else {
             return;
-        }
+        };
+        assert!(!live.contains_key(url), "a pull request has one stream");
+        assert!(live.len() < STREAMS_MAX, "streams are bounded");
         let mut alone = match Alone::started(&mut gh) {
             Ok(alone) => alone,
             Err(error) => {
@@ -349,20 +356,17 @@ impl Streams {
         if let Err(error) = said {
             drop(children);
             stop(alone);
-            let said = [format!("its output could not be read: {error}")];
-            self.failed(page, &said, now);
+            self.failed(page, Failure::Unread(error.to_string()), now);
             return;
         }
-        let replaced = children.running.insert(id, alone);
-        assert!(replaced.is_none(), "stream ids are never reused");
-        drop(children);
-        let live = Live {
+        let started = Live {
             id,
             page: page.clone(),
             listening: false,
             in_flight,
+            alone,
         };
-        self.live.insert(url.to_owned(), live);
+        live.insert(url.to_owned(), started);
     }
 }
 
@@ -377,7 +381,7 @@ fn failure(said: &[String]) -> Failure {
         return Failure::Lapsed;
     }
     let Some(first) = said.first() else {
-        return Failure::Broke("nothing".to_owned());
+        return Failure::Silent;
     };
     let refused = REFUSED.iter().any(|code| first.contains(code));
     if first.starts_with(UNSUPPORTED) || refused {
@@ -440,8 +444,7 @@ fn read_events(
                 send_once(&in_flight.event, &teller, Heard::Event)
             });
             if let Err(error) = read {
-                let said = vec![format!("its events could not be read: {error}")];
-                send_heard(&teller, Heard::Ended { said });
+                send_heard(&teller, Heard::Ended(Failure::Unread(error.to_string())));
             }
         })?;
     Ok(())
@@ -473,14 +476,12 @@ fn read_said(
                 }
                 true
             });
-            if let Err(error) = read {
-                if said.len() == SAID_LINES_MAX {
-                    said.pop();
-                }
-                said.push(format!("its output could not be read: {error}"));
-            }
             assert!(said.len() <= SAID_LINES_MAX, "what gh said is bounded");
-            send_heard(&teller, Heard::Ended { said });
+            let ended = match read {
+                Err(error) if said.is_empty() => Failure::Unread(error.to_string()),
+                Ok(()) | Err(_) => failure(&said),
+            };
+            send_heard(&teller, Heard::Ended(ended));
         })?;
     Ok(())
 }
@@ -551,7 +552,7 @@ mod tests {
             failure(&lost),
             Failure::Broke("connection reset by peer".to_owned())
         );
-        assert_eq!(failure(&[]), Failure::Broke("nothing".to_owned()));
+        assert_eq!(failure(&[]), Failure::Silent);
         let lapsed = said(&["Timed out waiting for events."]);
         assert_eq!(failure(&lapsed), Failure::Lapsed);
     }
