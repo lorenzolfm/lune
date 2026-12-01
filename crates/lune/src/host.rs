@@ -638,6 +638,16 @@ impl Inbox {
         }
     }
 
+    fn looped<A, T>(&mut self, mut app: A, run: impl FnOnce(&mut A, &mut Inbox) -> T) -> (A, T) {
+        match panic::catch_unwind(AssertUnwindSafe(|| run(&mut app, self))) {
+            Ok(ran) => (app, ran),
+            Err(panicked) => {
+                self.drained_while(|| drop(app));
+                panic::resume_unwind(panicked)
+            }
+        }
+    }
+
     fn drained_while<T>(&mut self, during: impl FnOnce() -> T) -> T {
         let done = AtomicBool::new(false);
         thread::scope(|scope| {
@@ -1158,8 +1168,8 @@ fn run_in(
         columns,
         rows,
     };
-    let mut app = App::opened(launch, &state::Folder::of_user(), arriving, events);
-    let ran = run_loop(terminal, &mut app, inbox);
+    let app = App::opened(launch, &state::Folder::of_user(), arriving, events);
+    let (app, ran) = inbox.looped(app, |app, inbox| run_loop(terminal, app, inbox));
     inbox.drained_while(|| put_away(terminal, app, ran, sent))
 }
 
@@ -7045,6 +7055,50 @@ mod tests {
         });
         assert!(ended.join().unwrap());
         drop(events);
+    }
+
+    struct JoinedWhenDropped(Option<JoinHandle<()>>);
+
+    impl Drop for JoinedWhenDropped {
+        fn drop(&mut self) {
+            if let Some(worker) = self.0.take() {
+                assert!(worker.join().is_ok(), "the worker ends once it is heard");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_loop_still_ends_lune_while_what_it_drops_waits_on_a_full_queue() {
+        let (events, heard) = events();
+        let sender = events.to_loop();
+        let worker = thread::spawn(move || {
+            for number in 0..=EVENTS_MAX {
+                sender.send(Event::Notice(number.to_string())).unwrap();
+            }
+        });
+        let ended = thread::spawn(move || {
+            let mut inbox = Inbox::new(heard);
+            let app = JoinedWhenDropped(Some(worker));
+            let looped = || inbox.looped(app, |_, _| panic!("lune's loop panicked"));
+            panic::catch_unwind(AssertUnwindSafe(looped)).is_err()
+        });
+
+        lune_waits::eventually("the panic ends lune once what it drops is heard", || {
+            ended.is_finished().then_some(())
+        });
+        assert!(ended.join().unwrap());
+        drop(events);
+    }
+
+    #[test]
+    fn a_loop_that_ends_gives_back_what_it_ran_on() {
+        let (_events, heard) = events();
+        let mut inbox = Inbox::new(heard);
+        let (app, ran) = inbox.looped(7, |app, _| {
+            *app += 1;
+            "ended"
+        });
+        assert_eq!((app, ran), (8, "ended"));
     }
 
     fn drain_copies(app: &mut App, terminal: &mut TestTerminal, now: Moment) {
