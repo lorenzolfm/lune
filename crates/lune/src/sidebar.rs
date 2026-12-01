@@ -35,6 +35,7 @@ use luned::api::remote::unreached::Stopped;
 use luned::api::remote::{self, Reached};
 use luned::api::{self, Agent, Host, Saying, UnreadFile};
 use luned::changes::Unchanged;
+use luned::hardware::Use;
 use luned::issues::{Filed, Unfiled};
 use luned::links::{self, Branch};
 use luned::prunes;
@@ -3104,12 +3105,19 @@ impl Sidebar {
         &self,
         target: &RightTarget,
         last_usage: Option<&(agents::Harness, AgentUsage)>,
+        hardware: Option<Use>,
         sidebar_focused: bool,
         sidebar_collapsed: bool,
         wall: SystemTime,
     ) -> statusbar::Snapshot {
-        self.state()
-            .status_bar(target, last_usage, sidebar_focused, sidebar_collapsed, wall)
+        self.state().status_bar(
+            target,
+            last_usage,
+            hardware,
+            sidebar_focused,
+            sidebar_collapsed,
+            wall,
+        )
     }
 
     #[must_use]
@@ -4289,6 +4297,7 @@ impl SidebarState {
         &self,
         target: &RightTarget,
         last_usage: Option<&(agents::Harness, AgentUsage)>,
+        hardware: Option<Use>,
         sidebar_focused: bool,
         sidebar_collapsed: bool,
         wall: SystemTime,
@@ -4368,7 +4377,7 @@ impl SidebarState {
             away,
             tallies,
             machine,
-            hardware: None,
+            hardware,
             project,
             worktree,
             view,

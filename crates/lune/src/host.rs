@@ -1957,15 +1957,14 @@ impl App {
         let target = self.right_target();
         let sidebar_focused = self.pane.side() == SplitSide::Sidebar;
         let sidebar_collapsed = self.pane.collapsed();
-        let mut snapshot = self.sidebar.status_bar(
+        self.sidebar.status_bar(
             &target,
             self.last_usage.as_ref(),
+            self.hardware.used(target.machine()),
             sidebar_focused,
             sidebar_collapsed,
             wall,
-        );
-        snapshot.hardware = self.hardware.used(target.machine());
-        snapshot
+        )
     }
 
     fn sidebar_changed(&self) -> bool {
@@ -8424,7 +8423,9 @@ mod tests {
         )
         .unwrap();
         let wall = at(Duration::ZERO).system;
-        let bar = app.sidebar.status_bar(&on_agent, None, false, false, wall);
+        let bar = app
+            .sidebar
+            .status_bar(&on_agent, None, None, false, false, wall);
         let view = bar.view.as_ref().unwrap();
         assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
         let model = view.telemetry.as_ref().unwrap().model().unwrap();
@@ -8442,7 +8443,9 @@ mod tests {
         )
         .unwrap();
         let wall = at(later).system;
-        let bar = app.sidebar.status_bar(&on_agent, None, false, false, wall);
+        let bar = app
+            .sidebar
+            .status_bar(&on_agent, None, None, false, false, wall);
         assert!(bar.view.is_some());
         assert_eq!(
             labels(&bar),
@@ -8452,7 +8455,7 @@ mod tests {
         let on_welcome = on_view(viewed::FocusedView::Welcome);
         let bar = app
             .sidebar
-            .status_bar(&on_welcome, None, false, false, wall);
+            .status_bar(&on_welcome, None, None, false, false, wall);
         assert_eq!(
             labels(&bar),
             Some((agents::Harness::Antigravity, vec!["5h".to_owned()]))
@@ -8500,7 +8503,7 @@ mod tests {
         };
         let bar = app
             .sidebar
-            .status_bar(&on_welcome, None, false, false, wall);
+            .status_bar(&on_welcome, None, None, false, false, wall);
         let (harness, usage) = bar.fallback_usage.as_ref().unwrap();
         assert_eq!(*harness, agents::Harness::Antigravity);
         assert_eq!(usage.windows()[0].label.as_str(), "5h");

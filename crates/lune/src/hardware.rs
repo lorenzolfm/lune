@@ -18,10 +18,38 @@ const _: () = assert!(EVERY.as_secs() >= 1);
 #[derive(Debug, Default)]
 pub struct Poll {
     on: Machine,
-    used: Option<Use>,
-    unread: Option<String>,
+    heard: Heard,
     asking: bool,
-    next: Option<Instant>,
+    logged: Option<String>,
+}
+
+#[derive(Debug, Default)]
+enum Heard {
+    #[default]
+    Nothing,
+    Read {
+        used: Use,
+        next: Instant,
+    },
+    Unread {
+        next: Instant,
+    },
+}
+
+impl Heard {
+    fn next(&self) -> Option<Instant> {
+        match self {
+            Heard::Nothing => None,
+            Heard::Read { next, .. } | Heard::Unread { next } => Some(*next),
+        }
+    }
+
+    fn used(&self) -> Option<Use> {
+        match self {
+            Heard::Read { used, .. } => Some(*used),
+            Heard::Nothing | Heard::Unread { .. } => None,
+        }
+    }
 }
 
 impl Poll {
@@ -29,13 +57,12 @@ impl Poll {
     pub fn ask(&mut self, on: &Machine, now: Instant) -> bool {
         if self.on != *on {
             self.on = on.clone();
-            self.used = None;
-            self.next = None;
+            self.heard = Heard::Nothing;
         }
         if self.asking {
             return false;
         }
-        if self.next.is_some_and(|next| now < next) {
+        if self.heard.next().is_some_and(|next| now < next) {
             return false;
         }
         self.asking = true;
@@ -49,38 +76,32 @@ impl Poll {
         if self.on != *on {
             return false;
         }
-        self.next = Some(now + EVERY);
-        let before = self.used;
-        match read {
+        let before = self.heard.used();
+        let next = now + EVERY;
+        self.heard = match read {
             Ok(used) => {
-                self.used = Some(used);
-                self.unread = None;
+                self.logged = None;
+                Heard::Read { used, next }
             }
             Err(why) => {
-                if self.unread.as_ref() != Some(&why) {
+                if self.logged.as_ref() != Some(&why) {
                     log::say(&format!("the hardware in use is unread: {why}"));
                 }
-                self.used = None;
-                self.unread = Some(why);
+                self.logged = Some(why);
+                Heard::Unread { next }
             }
-        }
-        before != self.used
+        };
+        before != self.heard.used()
     }
 
     #[must_use]
     pub fn due(&self) -> Option<Instant> {
-        if self.used.is_some() {
-            assert!(
-                self.next.is_some(),
-                "a reading heard sets when to ask again"
-            );
-        }
-        if self.asking { None } else { self.next }
+        if self.asking { None } else { self.heard.next() }
     }
 
     #[must_use]
     pub fn used(&self, on: &Machine) -> Option<Use> {
-        self.used.filter(|_| self.on == *on)
+        self.heard.used().filter(|_| self.on == *on)
     }
 }
 

@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,9 +29,7 @@ impl Use {
 
     pub fn parse_api(said: &api::HardwareResponse) -> Result<Use, String> {
         let permille = |what: &str, said: u32| {
-            u16::try_from(said)
-                .ok()
-                .and_then(UsedPermille::try_new)
+            UsedPermille::of_api(said)
                 .ok_or_else(|| format!("its {what} use, {said}‰, is over 1000‰"))
         };
         Ok(Use {
@@ -44,14 +43,19 @@ pub struct Gauge(Mutex<Measured>);
 
 struct Measured {
     system: System,
-    last: Option<(Instant, Use)>,
+    refreshed: Option<Refreshed>,
+}
+
+struct Refreshed {
+    at: Instant,
+    read: Result<Use, String>,
 }
 
 impl Default for Gauge {
     fn default() -> Gauge {
         Gauge(Mutex::new(Measured {
             system: System::new(),
-            last: None,
+            refreshed: None,
         }))
     }
 }
@@ -59,16 +63,15 @@ impl Default for Gauge {
 impl Gauge {
     pub fn read(&self) -> Result<Use, String> {
         let mut measured = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let Measured { system, last } = &mut *measured;
-        let since = last.map(|(at, _)| at.elapsed());
-        match plan(since) {
-            Plan::RepeatLast => {
-                let (_, used) = last.expect("only a reading made can be repeated");
-                return Ok(used);
-            }
+        let Measured { system, refreshed } = &mut *measured;
+        let last = refreshed
+            .as_ref()
+            .map(|last| (last.at.elapsed(), &last.read));
+        match plan(last) {
+            Plan::RepeatLast(read) => return read.clone(),
             Plan::CompareWithLast => {
                 assert!(
-                    since.is_some_and(|since| since >= MINIMUM_CPU_UPDATE_INTERVAL),
+                    last.is_some_and(|(since, _)| since >= MINIMUM_CPU_UPDATE_INTERVAL),
                     "sysinfo compares two cpu reads at least its minimum apart"
                 );
             }
@@ -77,49 +80,45 @@ impl Gauge {
                 thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
             }
         }
-        system.refresh_cpu_usage();
-        system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-        let busy = system.global_cpu_usage();
-        let cpu = UsedPermille::of_percent(f64::from(busy))
-            .ok_or_else(|| format!("the cpu use read, {busy}, is no number"))?;
-        let memory = memory_used(system.used_memory(), system.total_memory())
-            .ok_or("the machine has no memory to read")?;
-        let used = Use { cpu, memory };
-        *last = Some((Instant::now(), used));
-        Ok(used)
+        let read = measure(system);
+        *refreshed = Some(Refreshed {
+            at: Instant::now(),
+            read: read.clone(),
+        });
+        read
     }
 }
 
+fn measure(system: &mut System) -> Result<Use, String> {
+    system.refresh_cpu_usage();
+    system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+    let busy = system.global_cpu_usage();
+    let cpu = UsedPermille::of_percent(f64::from(busy))
+        .ok_or_else(|| format!("the cpu use read, {busy}, is no number"))?;
+    let memory = NonZeroU64::new(system.total_memory())
+        .map(|total| UsedPermille::of_ratio(system.used_memory(), total))
+        .ok_or("the machine has no memory to read")?;
+    Ok(Use { cpu, memory })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Plan {
-    RepeatLast,
+enum Plan<Last> {
+    RepeatLast(Last),
     CompareWithLast,
     StartOver,
 }
 
-fn plan(since: Option<Duration>) -> Plan {
-    let Some(since) = since else {
+fn plan<Last>(last: Option<(Duration, Last)>) -> Plan<Last> {
+    let Some((since, last)) = last else {
         return Plan::StartOver;
     };
     if since < MINIMUM_CPU_UPDATE_INTERVAL {
-        Plan::RepeatLast
+        Plan::RepeatLast(last)
     } else if since <= SPAN_MAX {
         Plan::CompareWithLast
     } else {
         Plan::StartOver
     }
-}
-
-fn memory_used(used: u64, total: u64) -> Option<UsedPermille> {
-    if total == 0 {
-        return None;
-    }
-    let total = u128::from(total);
-    let used = u128::from(used).min(total);
-    let rounded = (used * 1000 + total / 2) / total;
-    let permille = u16::try_from(rounded).expect("a share of the total is at most 1000‰");
-    let used = UsedPermille::try_new(permille).expect("a share of the total is at most 1000‰");
-    Some(used)
 }
 
 #[cfg(test)]
@@ -128,17 +127,6 @@ mod tests {
 
     fn permille(value: u16) -> UsedPermille {
         UsedPermille::try_new(value).unwrap()
-    }
-
-    #[test]
-    fn memory_in_use_is_a_share_of_the_total_to_the_nearest_permille_and_none_when_there_is_none() {
-        assert_eq!(memory_used(0, 0), None);
-        assert_eq!(memory_used(0, 16), Some(permille(0)));
-        assert_eq!(memory_used(4, 16), Some(permille(250)));
-        assert_eq!(memory_used(1, 1999), Some(permille(1)));
-        assert_eq!(memory_used(1, 2001), Some(permille(0)));
-        assert_eq!(memory_used(u64::MAX, u64::MAX), Some(permille(1000)));
-        assert_eq!(memory_used(17, 16), Some(permille(1000)));
     }
 
     #[test]
@@ -159,15 +147,20 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_waits_only_when_there_is_no_recent_one_to_compare_with() {
+    fn a_reading_waits_only_when_no_sample_is_recent_and_a_recent_failure_is_repeated() {
         let minimum = MINIMUM_CPU_UPDATE_INTERVAL;
         let nanosecond = Duration::from_nanos(1);
-        assert_eq!(plan(None), Plan::StartOver);
-        assert_eq!(plan(Some(Duration::ZERO)), Plan::RepeatLast);
-        assert_eq!(plan(minimum.checked_sub(nanosecond)), Plan::RepeatLast);
-        assert_eq!(plan(Some(minimum)), Plan::CompareWithLast);
-        assert_eq!(plan(Some(SPAN_MAX)), Plan::CompareWithLast);
-        assert_eq!(plan(Some(SPAN_MAX + nanosecond)), Plan::StartOver);
+        let failed = Err::<Use, _>("the cpu use read, NaN, is no number".to_owned());
+        let after = |since: Duration| Some((since, &failed));
+        assert_eq!(plan::<&Result<Use, String>>(None), Plan::StartOver);
+        assert_eq!(plan(after(Duration::ZERO)), Plan::RepeatLast(&failed));
+        assert_eq!(
+            plan(after(minimum.checked_sub(nanosecond).unwrap())),
+            Plan::RepeatLast(&failed)
+        );
+        assert_eq!(plan(after(minimum)), Plan::CompareWithLast);
+        assert_eq!(plan(after(SPAN_MAX)), Plan::CompareWithLast);
+        assert_eq!(plan(after(SPAN_MAX + nanosecond)), Plan::StartOver);
     }
 
     #[test]
