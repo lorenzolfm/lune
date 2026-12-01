@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::{
-    Sighting, absolute, moment, named_pid, nonempty, read_file_text, terminal_or_trouble,
+    Name, Sighting, absolute, moment, named_pid, nonempty, read_file_text, terminal_or_trouble,
 };
 use crate::mux;
 use crate::process::{self, AgentId};
@@ -62,6 +62,7 @@ struct RawFile {
     mode: Option<String>,
     phase: Option<RawPhase>,
     prompt_open: Option<bool>,
+    name: Option<String>,
     telemetry: Option<Value>,
 }
 
@@ -203,6 +204,7 @@ struct File {
     status_since: SystemTime,
     proc_start: Option<process::Start>,
     entrypoint: Option<Said>,
+    name: Option<Name>,
     telemetry: Option<AgentTelemetry>,
 }
 
@@ -241,6 +243,10 @@ impl File {
             })
             .transpose()?;
         let entrypoint = raw.mode.and_then(|mode| Said::new(mode.trim().to_owned()));
+        let name = raw
+            .name
+            .and_then(|text| Said::new(text.trim().to_owned()))
+            .map(|text| Name { text, source: None });
         let telemetry = raw.telemetry.as_ref().and_then(parse_telemetry);
         Ok(File {
             session_id: raw.session_id,
@@ -249,6 +255,7 @@ impl File {
             status_since: moment(raw.status_since),
             proc_start,
             entrypoint,
+            name,
             telemetry,
         })
     }
@@ -439,7 +446,7 @@ fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> Reported
         session_id: Some(file.session_id),
         cwd: file.cwd,
         started_at: Some(process.started),
-        name: None,
+        name: file.name,
         entrypoint: file.entrypoint,
         terminal: process.terminal,
     };
@@ -525,6 +532,7 @@ mod tests {
             mode: Some("tui".to_owned()),
             phase: None,
             prompt_open: None,
+            name: None,
             telemetry: None,
         };
         assert!(File::parse(base("stopped", Some("42"))).is_ok());
@@ -565,6 +573,28 @@ mod tests {
         });
         bad_outcome.prompt_open = Some(false);
         assert!(File::parse(bad_outcome).is_err());
+    }
+
+    #[test]
+    fn pi_file_names_its_agent_only_when_the_session_has_a_name() {
+        let recorded: serde_json::Value =
+            serde_json::from_str(include_str!("statuses/fixtures/pi/extension.json")).unwrap();
+        let name_of = |said: &serde_json::Value| {
+            let file = File::parse(serde_json::from_value(said.clone()).unwrap()).unwrap();
+            file.name
+                .map(|name| (name.text.as_str().to_owned(), name.source))
+        };
+        let steps = &recorded["steps"];
+        assert_eq!(
+            name_of(&steps["start"]),
+            Some(("lune recording".to_owned(), None)),
+            "pi started with --name"
+        );
+        assert_eq!(name_of(&steps["error"]), None, "pi started with no name");
+
+        let mut blank = steps["start"].clone();
+        blank["name"] = "   ".into();
+        assert_eq!(name_of(&blank), None);
     }
 
     #[test]
