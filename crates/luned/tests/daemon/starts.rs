@@ -800,27 +800,25 @@ fn a_luned_that_does_not_start_is_started_once_a_second_at_the_most() {
     let program = elsewhere.path().join("lune").display().to_string();
 
     let dir = work_in(&owned, "work");
-    let command = lune_at(&program, owned.host.vars(), &dir.path);
-    let mut began = None;
-    let ended = on_terminal_with(command, |lune| {
-        eventually("lune shows work", || shown(&owned, &dir.path));
-        owned.stop_daemon();
-        began = Some(Began::now());
-        let starts = || {
-            fs::read_to_string(&started)
-                .unwrap_or_default()
-                .lines()
-                .count()
-        };
-        eventually_or_stalled(
-            "lune starts luned again and again",
-            || (starts() >= 3).then_some(()),
-            || stalled(&owned.host, elsewhere.path(), starts()),
-        );
-        stop(lune.pid());
-    });
-    let lasted = began.unwrap().lasted();
-    assert_eq!(ended.status.code(), Some(1), "{}", ended.said);
+    let mut window = Window::running(lune_at(&program, owned.host.vars(), &dir.path));
+    eventually("lune shows work", || shown(&owned, &dir.path));
+    owned.stop_daemon();
+    let began = Began::now();
+    let starts = || {
+        fs::read_to_string(&started)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    eventually_or_stalled(
+        "lune starts luned again and again",
+        || (starts() >= 3).then_some(()),
+        || stalled(&owned.host, elsewhere.path(), starts()),
+    );
+    stop(window.lune.pid());
+    let status = window.lune.ended("lune ends");
+    let lasted = began.lasted();
+    assert_eq!(status.code(), Some(1), "{}", window.screen().join("\n"));
     let starts = fs::read_to_string(&started).unwrap().lines().count();
     lasted.at_most_once_a_second(starts, "lune starts luned");
 }
