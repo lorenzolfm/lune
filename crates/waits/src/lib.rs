@@ -20,6 +20,13 @@ pub const OUTLASTING: Duration = PATIENCE.saturating_mul(2);
 
 const LOOK: Duration = Duration::from_millis(20);
 
+const STALLING: Duration = Duration::from_secs(20);
+
+const _: () = assert!(
+    STALLING.as_millis() < PATIENCE.as_millis(),
+    "a wait says where it stalled before it runs out"
+);
+
 const _: () = assert!(
     LOOK.as_millis() < QUIET.as_millis(),
     "a quiet window is looked at more than once"
@@ -197,6 +204,23 @@ pub fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         || check().ok_or(()),
         |()| panic!("never came to be in {PATIENCE:?}: {what}"),
     )
+}
+
+pub fn eventually_or_stalled<T>(
+    what: &str,
+    mut check: impl FnMut() -> Option<T>,
+    stalled: impl FnOnce() -> String,
+) -> T {
+    if let Some(found) = seen_within(Span(STALLING), &mut check) {
+        return found;
+    }
+    let seen = stalled();
+    match seen_within(Span(PATIENCE.saturating_sub(STALLING)), check) {
+        Some(found) => found,
+        None => panic!(
+            "never came to be in {PATIENCE:?}: {what}, and {STALLING:?} in it stood so:\n{seen}"
+        ),
+    }
 }
 
 pub fn eventually_showing<T, E: Debug>(what: &str, check: impl FnMut() -> Result<T, E>) -> T {

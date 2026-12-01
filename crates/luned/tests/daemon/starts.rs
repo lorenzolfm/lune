@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -13,10 +14,11 @@ use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 use base64::Engine as _;
-use lune_waits::{Began, eventually};
+use lune_waits::{Began, eventually, eventually_or_stalled};
 use luned::api;
 use luned::api::projects::Held;
 use luned::api::terminal::Found;
+use luned::folder;
 use luned::program::alone;
 use luned::shells;
 use rustix::fs::{Mode, OFlags};
@@ -27,7 +29,7 @@ use rustix::termios::{self, Winsize};
 use tempfile::TempDir;
 
 use crate::demand::{Detached, answering, moved, stop};
-use crate::host::{Host, LUNE, Running, Vars, script};
+use crate::host::{Host, LUNE, Running, Vars, folder_in, script};
 use crate::own::Owned;
 use crate::projects::{project, worktree};
 use crate::worktree::{cloned_as_wt, git, worktree_added};
@@ -780,15 +782,133 @@ fn a_luned_that_does_not_start_is_started_once_a_second_at_the_most() {
                 .lines()
                 .count()
         };
-        eventually("lune starts luned again and again", || {
-            (starts() >= 3).then_some(())
-        });
+        eventually_or_stalled(
+            "lune starts luned again and again",
+            || (starts() >= 3).then_some(()),
+            || stalled(&owned.host, elsewhere.path(), starts()),
+        );
         stop(lune.pid());
     });
     let lasted = began.unwrap().lasted();
     assert_eq!(ended.status.code(), Some(1), "{}", ended.said);
     let starts = fs::read_to_string(&started).unwrap().lines().count();
     lasted.at_most_once_a_second(starts, "lune starts luned");
+}
+
+const SAID_LINES_MAX: usize = 200;
+
+fn stalled(host: &Host, elsewhere: &Path, starts: usize) -> String {
+    let lune = host.home.path().join(".local/state/lune/lune.log");
+    let folder = host.folder();
+    let held = folder_in(host.runtime.path())
+        .map(|found| folder::held(&found).map_err(|refusal| refusal.to_string()));
+    let listed = match fs::read_dir(&folder) {
+        Ok(entries) => entries
+            .map(|entry| match entry {
+                Ok(entry) => {
+                    let kind = entry.file_type().map_or("unread", |kind| {
+                        if kind.is_socket() {
+                            "socket"
+                        } else if kind.is_dir() {
+                            "folder"
+                        } else {
+                            "file"
+                        }
+                    });
+                    format!("{} ({kind})", entry.file_name().display())
+                }
+                Err(error) => error.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(error) => error.to_string(),
+    };
+    let (ps, pids) = ours(&[&folder, elsewhere]);
+    let lsof = if pids.is_empty() {
+        "no process of this test runs".to_owned()
+    } else {
+        let pids = pids.join(",");
+        said(
+            &["lsof", "/usr/sbin/lsof"],
+            &["-nP", "-a", "-U", "-p", &pids],
+        )
+    };
+    format!(
+        "lune started luned {starts} times\n\
+         --- {} (held: {held:?})\n{listed}\n\
+         --- lune.log\n{}\n\
+         --- luned.log\n{}\n\
+         --- ps\n{ps}\n\
+         --- lsof\n{lsof}",
+        folder.display(),
+        last_lines(&lune),
+        last_lines(&folder.join(folder::LOG)),
+    )
+}
+
+fn ours(named: &[&Path]) -> (String, Vec<String>) {
+    let listed = said(&["ps"], &["-A", "-o", "pid=,ppid=,stat=,etime=,args="]);
+    let processes: Vec<(&str, &str, &str)> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some((fields.next()?, fields.next()?, line))
+        })
+        .collect();
+    let me = std::process::id().to_string();
+    let mut picked: Vec<&str> = processes
+        .iter()
+        .filter(|(pid, _, line)| {
+            *pid == me
+                || named
+                    .iter()
+                    .any(|path| line.contains(&*path.to_string_lossy()))
+        })
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    for _ in 0..processes.len() {
+        let children: Vec<&str> = processes
+            .iter()
+            .filter(|(pid, parent, _)| picked.contains(parent) && !picked.contains(pid))
+            .map(|(pid, _, _)| *pid)
+            .collect();
+        if children.is_empty() {
+            break;
+        }
+        picked.extend(children);
+    }
+    let lines = processes
+        .iter()
+        .filter(|(pid, _, _)| picked.contains(pid))
+        .map(|(_, _, line)| *line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (lines, picked.into_iter().map(str::to_owned).collect())
+}
+
+fn last_lines(file: &Path) -> String {
+    match fs::read_to_string(file) {
+        Ok(read) => {
+            let lines: Vec<&str> = read.lines().collect();
+            lines[lines.len().saturating_sub(SAID_LINES_MAX)..].join("\n")
+        }
+        Err(error) => format!("{}: {error}", file.display()),
+    }
+}
+
+fn said(programs: &[&str], args: &[&str]) -> String {
+    let mut failed = Vec::new();
+    for program in programs {
+        match Command::new(program).args(args).output() {
+            Ok(output) => {
+                let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+                said.push_str(&String::from_utf8_lossy(&output.stderr));
+                return said;
+            }
+            Err(error) => failed.push(format!("{program}: {error}")),
+        }
+    }
+    failed.join("\n")
 }
 
 const REVIVE: &str = "\x1b[116;10u";

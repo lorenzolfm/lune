@@ -30,7 +30,7 @@ use tower::{BoxError, Service, service_fn};
 use crate::api;
 use crate::api::daemon_client::DaemonClient;
 use crate::daemon::{ANSWERING_MAX, QUESTIONS_MAX};
-use crate::folder::Folder;
+use crate::folder::{self, Folder};
 use crate::{release, remote, tasks};
 
 const CONNECT: Duration = Duration::from_secs(1);
@@ -1150,7 +1150,12 @@ fn lock_kept() -> MutexGuard<'static, BTreeMap<PathBuf, Kept>> {
 
 #[must_use]
 pub fn kept(folder: &Folder) -> Option<Shared> {
-    kept_at(&folder.socket())
+    let shared = kept_at(&folder.socket())?;
+    if matches!(folder::held(folder), Ok(false)) {
+        shared.gone.mark();
+        return None;
+    }
+    Some(shared)
 }
 
 fn kept_at(socket: &Path) -> Option<Shared> {
@@ -1260,12 +1265,12 @@ enum Connected {
 
 pub async fn reach(folder: &Folder) -> Result<Reached, Unreached> {
     let socket = folder.socket();
-    if let Some(shared) = kept_at(&socket) {
+    if let Some(shared) = kept(folder) {
         return Ok(Reached::Matched(shared));
     }
     let mut connecting = CONNECTING.try_acquire().ok_or(Unreached::Busy)?;
     for _ in 0..REACH_ATTEMPTS_MAX {
-        if let Some(shared) = kept_at(&socket) {
+        if let Some(shared) = kept(folder) {
             return Ok(Reached::Matched(shared));
         }
         let at = socket.clone();
@@ -1818,6 +1823,13 @@ mod tests {
 
         fn serve(&self, folder: &Folder) -> Served {
             let tasks = tasks::shared();
+            let held = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(folder.path().join(folder::LOCK))
+                .unwrap();
+            held.lock_shared().unwrap();
             let socket = folder.socket();
             let _ = std::fs::remove_file(&socket);
             let std_listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -1845,6 +1857,7 @@ mod tests {
             });
             Served {
                 accepted,
+                held: Some(held),
                 stop: Some(stop),
                 handle,
             }
@@ -1853,6 +1866,7 @@ mod tests {
 
     struct Served {
         accepted: Arc<AtomicUsize>,
+        held: Option<std::fs::File>,
         stop: Option<oneshot::Sender<()>>,
         handle: tokio::task::JoinHandle<()>,
     }
@@ -1860,6 +1874,14 @@ mod tests {
     impl Served {
         fn accepted(&self) -> usize {
             self.accepted.load(Ordering::Relaxed)
+        }
+
+        fn lets_go_of_its_folder(&mut self) {
+            let held = self.held.take();
+            assert!(
+                held.is_some(),
+                "a served stub holds its folder until it lets go"
+            );
         }
 
         async fn stop(mut self) {
@@ -2310,6 +2332,44 @@ mod tests {
             again.list_agents(ANSWER).await.unwrap();
             assert_eq!(fresh.accepted(), 1);
             assert_eq!(stub.infos.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    #[test]
+    fn a_kept_channel_to_a_folder_no_luned_holds_is_gone_though_its_connection_stays_open() {
+        let (_dir, folder) = temp_folder();
+        let stub = Stub::own();
+        let mut served = stub.serve(&folder);
+
+        let tasks = tasks::shared();
+        tasks.block_on(async {
+            let Reached::Matched(first) = reach(&folder).await.unwrap() else {
+                panic!("the own build did not match");
+            };
+            first.list_agents(ANSWER).await.unwrap();
+            assert!(kept(&folder).is_some(), "a held folder keeps its channel");
+
+            served.lets_go_of_its_folder();
+            assert!(
+                kept(&folder).is_none(),
+                "a folder no luned holds keeps no channel"
+            );
+            assert!(first.gone.is(), "its channel is gone, open as it is");
+            let gone = first.list_agents(ANSWER).await.unwrap_err();
+            assert!(
+                matches!(gone, Unasked::Unsent(Unsent::ChannelGone)),
+                "a gone channel refuses before sending: {gone:?}"
+            );
+            assert_eq!(served.accepted(), 1);
+        });
+
+        let fresh = stub.serve(&folder);
+        tasks.block_on(async {
+            let Reached::Matched(again) = reach(&folder).await.unwrap() else {
+                panic!("a fresh luned did not match");
+            };
+            again.list_agents(ANSWER).await.unwrap();
+            assert_eq!(fresh.accepted(), 1, "lune connects afresh");
         });
     }
 
