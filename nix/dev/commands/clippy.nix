@@ -11,7 +11,7 @@
 {
   name = "clippy";
   usage = "[args...]";
-  help = "cargo clippy over every target, for Linux and the Mac from either, warnings denied";
+  help = "cargo clippy over every target, for Linux and the Mac from either, with lune's voice and without, warnings denied";
   tools = [ cross.toolchain ] ++ buildTools ++ [ pkgs.git ];
   text = ''
     ${compileEnv}
@@ -24,8 +24,10 @@
         *" --fix "*) set -- --allow-dirty "$@" ;;
       esac
     fi
+    cargo clippy --locked ${clippyRun} --no-default-features "$@" -- -D warnings || status=$?
     echo "dev clippy: linting for ${cross.target}" >&2
     cargo clippy --config ${cross.buildScriptsSkipped} --locked ${clippyRun} --target ${cross.target} "$@" -- -D warnings || status=$?
+    cargo clippy --config ${cross.buildScriptsSkipped} --locked ${clippyRun} --no-default-features --target ${cross.target} "$@" -- -D warnings || status=$?
     cargo clippy --config ${cross.buildScriptsSkipped} --locked ${daemonPackages} --target ${cross.target} --release -- -D warnings || status=$?
     exit "$status"
   '';

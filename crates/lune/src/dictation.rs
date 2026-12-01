@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -102,7 +103,7 @@ pub enum Keyed {
 
 #[derive(Debug)]
 pub struct Dictation {
-    number: u64,
+    number: NonZeroU64,
     stage: Stage,
 }
 
@@ -153,7 +154,7 @@ enum Model {
 
 impl Dictation {
     pub fn hearing(
-        number: u64,
+        number: NonZeroU64,
         listening: Listening,
         skills: Skills,
         releases: bool,
@@ -178,15 +179,27 @@ impl Dictation {
         }
     }
 
-    pub fn fetching(number: u64, got: u64) -> Self {
+    pub fn fetching(number: NonZeroU64, got: u64) -> Self {
         Dictation {
             number,
             stage: Stage::Fetching(got),
         }
     }
 
-    pub fn number(&self) -> u64 {
+    pub fn wrong(number: NonZeroU64, why: &str) -> Self {
+        assert!(!why.trim().is_empty(), "a wrong dictation says why");
+        Dictation {
+            number,
+            stage: Stage::Wrong(why.to_owned()),
+        }
+    }
+
+    pub fn number(&self) -> NonZeroU64 {
         self.number
+    }
+
+    pub fn hearing_now(&self) -> bool {
+        matches!(self.stage, Stage::Hearing(_))
     }
 
     pub fn key(&mut self, key: &KeyEvent, now: Instant) -> Keyed {
@@ -521,7 +534,10 @@ mod tests {
 
     fn hearing_of(skills: Skills, releases: bool, at: Instant) -> (Dictation, Receiver<()>) {
         let (listening, stop) = Listening::new();
-        (Dictation::hearing(1, listening, skills, releases, at), stop)
+        (
+            Dictation::hearing(NonZeroU64::MIN, listening, skills, releases, at),
+            stop,
+        )
     }
 
     fn skills(names: &[&str]) -> Vec<Skill> {
@@ -684,7 +700,10 @@ mod tests {
         let at = Instant::now();
         let (mut dictation, _stop) = hearing(true, at);
         assert_eq!(
-            dictation.spoken(Spoken::Ended(Err(speech::UNHEARD.to_owned())), at),
+            dictation.spoken(
+                Spoken::Ended(Err("the microphone heard nothing: is it muted?".to_owned())),
+                at
+            ),
             None
         );
         assert!(!dictation.turning());
@@ -699,7 +718,7 @@ mod tests {
     #[test]
     fn the_key_on_a_box_that_says_something_dictates() {
         let at = Instant::now();
-        let mut dictation = Dictation::fetching(1, 0);
+        let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0);
         dictation.fetched(&Fetched::Ended(Ok(())));
         assert_eq!(
             dictation.key(&alt_r(KeyEventKind::Release), at),
@@ -912,7 +931,7 @@ mod tests {
 
     #[test]
     fn the_box_says_how_the_fetch_goes() {
-        let mut dictation = Dictation::fetching(1, 0);
+        let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0);
         dictation.fetched(&Fetched::Got(speech::BYTES / 4));
         assert_eq!(
             shown(&dictation, 60, 12, Instant::now()),
@@ -930,6 +949,28 @@ mod tests {
                 "└──────────────────────────────────────────────────────────┘",
                 Z,
             ]
+        );
+    }
+
+    #[test]
+    fn a_wrong_dictation_says_why_and_closes_on_a_key() {
+        let mut dictation = Dictation::wrong(NonZeroU64::MIN, "no voice");
+        assert_eq!(dictation.number(), NonZeroU64::MIN);
+        assert!(!dictation.turning());
+        assert!(!dictation.hearing_now());
+        let lines = shown(&dictation, 40, 10, Instant::now());
+        assert!(
+            lines.iter().any(|line| line.contains("no voice")),
+            "{lines:?}"
+        );
+        let at = Instant::now();
+        assert_eq!(
+            dictation.key(&KeyEvent::new(KEY.0, KEY.1), at),
+            Keyed::Dictate
+        );
+        assert_eq!(
+            dictation.key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), at),
+            Keyed::Close
         );
     }
 }

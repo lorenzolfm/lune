@@ -315,6 +315,7 @@
                 "lune-mux"
                 "lune-phone"
                 "lune-waits"
+                "lune-voice"
               ];
               crateNames = map (
                 dir: (builtins.fromTOML (builtins.readFile (./crates + "/${dir}/Cargo.toml"))).package.name
@@ -491,6 +492,7 @@
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
                   --test-threads "$test_threads"
                 cargoWithProfile test --doc --locked ${devPackages}
+                cargoWithProfile test --locked --package lune --lib --no-default-features -- --test-threads "$test_threads"
               '';
             }
           );
@@ -507,6 +509,13 @@
               cargoClippyExtraArgs = "${vendoredClippyRun} -- -D warnings";
               postBuild = ''
                 cargoWithProfile clippy --locked ${devPackages} -- -D warnings
+                cargoWithProfile clippy --locked ${devPackages} --no-default-features -- -D warnings
+                cargoWithProfile clippy --locked --all-targets ${devPackages} --no-default-features -- -D warnings
+                voiceless="$(cargo tree --locked --offline -p lune --no-default-features --target all --edges normal,build --prefix none)"
+                if grep -E '^(alsa|cpal|lune-voice|ptts|transcribe-cpp|xn) ' <<<"$voiceless"; then
+                  echo "lune without its voice feature still links the crates above" >&2
+                  exit 1
+                fi
               '';
               doCheck = false;
               doInstallCargoArtifacts = false;
@@ -576,6 +585,8 @@
               cargoClippyExtraArgs = "${vendoredClippyRun} -- -D warnings";
               postBuild = ''
                 cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} ${devPackages} -- -D warnings
+                cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} ${devPackages} --no-default-features -- -D warnings
+                cargoWithProfile clippy ${clippyCrossArgs.cargoExtraArgs} --all-targets ${devPackages} --no-default-features -- -D warnings
               '';
               doInstallCargoArtifacts = false;
               allowedReferences = [ ];

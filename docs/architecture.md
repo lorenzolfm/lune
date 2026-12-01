@@ -73,6 +73,7 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 | `<tailnet address>:7473` | luned | `lune.v1.Daemon`, narrowed (`luned/src/daemon/over_tailnet.rs`) | the phone |
 | `mux.sock` | lune-mux | `lune.mux.v1.Mux` (`proto/lune/mux/v1/mux.proto`) | luned; lune, for the frames of a terminal on this machine |
 | `alerts.sock` | the lune holding `alerts.lock` | none: lines of text | the other lunes open on this machine, and `lune tray`, to say where to go (`lune/src/peers.rs`) |
+| `voice.sock` | the voiced lune holding `voice.lock` | none: lines of text | the other voiced lunes open on this machine, to read aloud and hold playback while dictating (`lune/src/peers.rs`) |
 
 ## The crates
 
@@ -85,6 +86,7 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 | `lune-protocol` | `protocol/` | The code generated from `proto/`, and what every side reads the same way: agent and program statuses, git's status, the ask box's turns, the limits on the wire. |
 | `lune-phone` | `phone/` | The phone's core: a luned client that keeps a model of the hosts it watches, called from Swift through UniFFI. |
 | `lune-phone-bindgen` | `phone-bindgen/` | UniFFI's Swift generator, pinned to the version lune-phone builds with. |
+| `lune-voice` | `voice/` | Dictation and reading aloud: the microphone and the speakers through cpal, words made out by a speech model through transcribe-cpp, and words read by a voice model through ptts, from the model files lune fetches. lune links it under its `voice` feature, on by default; a lune built without it says so on the keys that dictate or read aloud. |
 | `lune-waits` | `waits/` | The one way the tests wait: on an event, never on the clock. |
 
 `skills/lune/SKILL.md` is built into luned, as what an agent in lune's ask box
@@ -248,6 +250,6 @@ model:
 
 | Folder | Holds |
 | --- | --- |
-| `$XDG_RUNTIME_DIR/lune`, else `/tmp/lune-<uid>` (the user's temp folder on macOS) | `luned.sock`, `luned.lock`, `luned.log`, `mux.sock`, `mux.lock`, `alerts.sock`, ssh's control sockets |
+| `$XDG_RUNTIME_DIR/lune`, else `/tmp/lune-<uid>` (the user's temp folder on macOS) | `luned.sock`, `luned.lock`, `luned.log`, `mux.sock`, `mux.lock`, `alerts.lock`, `alerts.sock`, `voice.lock`, `voice.sock`, ssh's control sockets |
 | `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
 | `~/lune` | clones lune made, always listed beside what zoxide knows |

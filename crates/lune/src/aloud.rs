@@ -22,6 +22,7 @@ use crate::models::Fetched;
 use crate::sidebar::{ACCENT, NAME, cut};
 use crate::spots::Spots;
 use crate::voice::{self, Reading, Voice};
+use crate::voiced::Voiced;
 
 pub const KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('u'), KeyModifiers::ALT);
 
@@ -410,6 +411,7 @@ fn sentences(written: &str) -> String {
 }
 
 pub struct Aloud {
+    voiced: Voiced,
     queue: Queue,
     voice: Option<Voice>,
     fetching: Option<Fetching>,
@@ -425,8 +427,9 @@ struct Fetching {
 }
 
 impl Aloud {
-    pub fn new(events: Events) -> Aloud {
+    pub fn new(voiced: Voiced, events: Events) -> Aloud {
         Aloud {
+            voiced,
             queue: Queue::default(),
             voice: None,
             fetching: None,
@@ -538,11 +541,12 @@ impl Aloud {
         if self.queue.now.is_some() || !self.queue.waits() {
             return;
         }
+        let voiced = self.voiced;
         self.fetched = self.fetched || voice::fetched();
         if !self.fetched {
             if self.fetching.is_none() {
                 self.fetching = Some(Fetching {
-                    _asking: voice::fetch(&self.events),
+                    _asking: voice::fetch(voiced, &self.events),
                     got: 0,
                 });
             }
@@ -559,7 +563,7 @@ impl Aloud {
         let held = &self.held;
         let voice = self
             .voice
-            .get_or_insert_with(|| Voice::start(Arc::clone(held)));
+            .get_or_insert_with(|| Voice::start(voiced, Arc::clone(held)));
         self.queue.numbered += 1;
         let number = self.queue.numbered;
         let reading = voice.read(number, spoken, &self.events);
@@ -600,7 +604,7 @@ mod tests {
 
     use super::*;
     use crate::sidebar::COLUMNS;
-    use crate::speaker::Quiet;
+    use crate::voiced::Quiet;
 
     const PID: u32 = 7;
 
@@ -854,8 +858,14 @@ mod tests {
         assert!(!queue.busy());
     }
 
+    #[cfg(feature = "voice")]
+    fn voiced() -> Voiced {
+        crate::voiced::VOICE.expect("voice feature is enabled")
+    }
+
+    #[cfg(feature = "voice")]
     fn aloud_reading() -> (Aloud, Quiet) {
-        let mut aloud = Aloud::new(crate::host::events().0);
+        let mut aloud = Aloud::new(voiced(), crate::host::events().0);
         let (reading, quiet) = Reading::new(Arc::clone(&aloud.held));
         let whose = Whose::Selection;
         aloud.queue.now = Some(Now {
@@ -867,6 +877,7 @@ mod tests {
         (aloud, quiet)
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn the_key_pauses_what_plays_and_has_it_go_on() {
         let (mut aloud, quiet) = aloud_reading();
@@ -886,6 +897,7 @@ mod tests {
         assert!(!aloud.queue.waits());
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn a_pause_and_dictating_each_hold_what_plays_until_both_are_over() {
         let (mut aloud, quiet) = aloud_reading();
@@ -901,6 +913,7 @@ mod tests {
         assert!(!held());
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn a_pause_ends_with_what_it_paused() {
         let ended: [fn(&mut Aloud); 3] = [
@@ -922,9 +935,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn a_button_with_nothing_left_to_do_does_nothing() {
-        let mut aloud = Aloud::new(crate::host::events().0);
+        let mut aloud = Aloud::new(voiced(), crate::host::events().0);
         for button in [Button::Pause, Button::GoOn] {
             aloud.press(button);
             assert!(!aloud.queue.paused);
@@ -932,6 +946,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn a_button_drawn_before_a_change_does_what_it_shows_or_nothing() {
         let (mut aloud, quiet) = aloud_reading();
@@ -1212,6 +1227,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn a_brief_waits_its_turn_behind_what_plays_and_pauses_nothing() {
         let (mut aloud, quiet) = aloud_reading();
@@ -1229,6 +1245,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "voice")]
     #[test]
     fn a_brief_asked_while_reading_is_paused_goes_on_and_plays_after_it() {
         let (mut aloud, quiet) = aloud_reading();

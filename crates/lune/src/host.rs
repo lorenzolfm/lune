@@ -96,6 +96,7 @@ use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
 use crate::viewed::{self, Across, CursorStyle, Heeded, Viewed};
+use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
 
@@ -279,11 +280,11 @@ pub enum Event {
         heard: picker::Heard,
     },
     Spoken {
-        number: u64,
+        number: NonZeroU64,
         spoken: Spoken,
     },
     Nameable {
-        number: u64,
+        number: NonZeroU64,
         skills: Result<Vec<Skill>, String>,
     },
     Fetched(Fetched),
@@ -293,14 +294,16 @@ pub enum Event {
     },
     VoiceFetched(Fetched),
     ReadAloud {
+        voiced: Voiced,
         from: u64,
         selected: String,
     },
     ReadBrief {
+        voiced: Voiced,
         from: u64,
         brief: String,
     },
-    StopAloud,
+    StopAloud(Voiced),
     Folds,
     News,
     Agent,
@@ -320,6 +323,7 @@ pub enum Event {
     #[cfg(not(target_os = "macos"))]
     IssueClicked(desktop::Came),
     Peers(peers::Heard),
+    VoicePeers(peers::VoiceHeard),
 }
 
 const TICK: Duration = Duration::from_secs(1);
@@ -950,11 +954,11 @@ pub struct App {
     unfiled: issue::Kept,
     pickers: u64,
     inputs: u64,
-    dictations: u64,
+    dictations: Option<NonZeroU64>,
     image: images::Going,
     repeats: dictation::Repeats,
     aloud_repeats: dictation::Repeats,
-    aloud: Aloud,
+    aloud: Option<Aloud>,
     copies: Copies,
     browser: Browser,
     speech: Option<Speech>,
@@ -1414,11 +1418,13 @@ impl App {
             unfiled: issue::Kept::default(),
             pickers: 0,
             inputs: 0,
-            dictations: 0,
+            dictations: None,
             image: images::Going::default(),
             repeats: dictation::Repeats::of(dictation::KEY),
             aloud_repeats: dictation::Repeats::of(aloud::KEY),
-            aloud: Aloud::new(events.clone()),
+            aloud: voiced::VOICE
+                .ok()
+                .map(|voiced| Aloud::new(voiced, events.clone())),
             copies: Copies::default(),
             browser: Browser::default(),
             speech: None,
@@ -1812,8 +1818,10 @@ impl App {
                     let acts = self.alerts.heard(machines, now.steady);
                     self.alert(acts);
                 }
-                if let Some(sayings) = self.sidebar.sayings() {
-                    self.aloud.hear(sayings, self.desktop.reads_aloud());
+                if let Some(sayings) = self.sidebar.sayings()
+                    && let Some(aloud) = &mut self.aloud
+                {
+                    aloud.hear(sayings, self.desktop.reads_aloud());
                 }
                 changed
                     || matches!(self.over, Some(Over::Picker(_)))
@@ -1882,6 +1890,14 @@ impl App {
                     self.alert(acts);
                 }
                 self.focus_alerts();
+                dirty
+            }
+            Event::VoicePeers(heard) => {
+                let mut dirty = false;
+                if let Some(problem) = self.desktop.heard_voice(heard) {
+                    self.sidebar.notify(problem);
+                    dirty = true;
+                }
                 dirty |= self.sidebar.unsay(peers::NO_READER);
                 self.hold_aloud();
                 dirty
@@ -2010,6 +2026,8 @@ impl App {
                 {
                     if let Some(dictated) = dictation.spoken(spoken, now.steady) {
                         self.undictate(Some(dictated), now.system);
+                    } else {
+                        self.hold_aloud();
                     }
                     true
                 } else {
@@ -2034,7 +2052,11 @@ impl App {
             }
             Event::Fetched(fetched) => self.fetched(&fetched),
             Event::Voiced { number, ended } => {
-                if let Some(why) = self.aloud.ended(number, ended) {
+                if let Some(why) = self
+                    .aloud
+                    .as_mut()
+                    .and_then(|aloud| aloud.ended(number, ended))
+                {
                     self.sidebar.notify(why);
                     true
                 } else {
@@ -2042,27 +2064,39 @@ impl App {
                 }
             }
             Event::VoiceFetched(fetched) => {
-                if let Some(why) = self.aloud.fetch_went(fetched) {
+                if let Some(why) = self
+                    .aloud
+                    .as_mut()
+                    .and_then(|aloud| aloud.fetch_went(fetched))
+                {
                     self.sidebar.notify(why);
                     true
                 } else {
                     false
                 }
             }
-            Event::ReadAloud { from, selected } => {
-                if let Err(aloud::NothingToRead) = self.aloud.key(Some(&selected)) {
-                    self.desktop.nothing_to_read(from);
-                }
+            Event::ReadAloud {
+                voiced,
+                from,
+                selected,
+            } => {
+                self.read_for(voiced, from, |aloud| aloud.key(Some(&selected)));
                 false
             }
-            Event::ReadBrief { from, brief } => {
-                if let Err(aloud::NothingToRead) = self.aloud.brief(&brief) {
-                    self.desktop.nothing_to_read(from);
-                }
+            Event::ReadBrief {
+                voiced,
+                from,
+                brief,
+            } => {
+                self.read_for(voiced, from, |aloud| aloud.brief(&brief));
                 false
             }
-            Event::StopAloud => {
-                self.aloud.press(aloud::Button::Stop);
+            Event::StopAloud(voiced) => {
+                assert!(
+                    self.desktop.reads_aloud(),
+                    "only the lune that holds the voice lock stops reading for another window"
+                );
+                self.aloud(voiced).press(aloud::Button::Stop);
                 false
             }
             Event::News => self.sidebar.reread(now.system) && self.sidebar_changed(),
@@ -2216,7 +2250,7 @@ impl App {
 
     #[must_use]
     fn sync_aloud(&mut self) -> bool {
-        self.sidebar.aloud(self.aloud.shown())
+        self.sidebar.aloud(self.aloud_shown())
     }
 
     #[must_use]
@@ -3293,7 +3327,11 @@ impl App {
                 self.follow(asked, now);
             }
             Hit::Menu(..) => {}
-            Hit::Aloud(button) => self.aloud.press(button),
+            Hit::Aloud(button) => {
+                if let Some(aloud) = &mut self.aloud {
+                    aloud.press(button);
+                }
+            }
         }
     }
 
@@ -4300,30 +4338,52 @@ impl App {
             !self.sidebar.floating_waits(),
             "no waiting floating menu remains open once dictation starts"
         );
-        self.dictations += 1;
-        let number = self.dictations;
-        let dictation = if speech::fetched() {
-            let skills = self.nameable(number, &under);
-            if let Skills::Failed(why) = &skills {
-                self.sidebar.notify(why.clone());
+        let number = self.next_dictation();
+        let dictation = match voiced::VOICE {
+            Err(why) => Dictation::wrong(number, why),
+            Ok(voiced) if speech::fetched() => {
+                let skills = self.nameable(number, &under);
+                if let Skills::Failed(why) = &skills {
+                    self.sidebar.notify(why.clone());
+                }
+                let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
+                let listening = speech.listen(number, &self.events);
+                Dictation::hearing(number, listening, skills, self.releases, now.steady)
             }
-            let speech = self.speech.get_or_insert_with(Speech::start);
-            let listening = speech.listen(number, &self.events);
-            Dictation::hearing(number, listening, skills, self.releases, now.steady)
-        } else {
-            let events = &self.events;
-            let fetching = || Fetch {
-                _asking: speech::fetch(events),
-                got: 0,
-            };
-            Dictation::fetching(number, self.fetching.get_or_insert_with(fetching).got)
+            Ok(voiced) => {
+                let events = &self.events;
+                let fetching = || Fetch {
+                    _asking: speech::fetch(voiced, events),
+                    got: 0,
+                };
+                Dictation::fetching(number, self.fetching.get_or_insert_with(fetching).got)
+            }
         };
         let over = Some(Over::Dictation(dictation, under));
         self.give(self.pane.side(), over, now.system);
         true
     }
 
-    fn nameable(&self, number: u64, under: &Where) -> Skills {
+    fn next_dictation(&mut self) -> NonZeroU64 {
+        let next = match self.dictations {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev.checked_add(1).expect("dictation numbers do not wrap"),
+        };
+        self.dictations = Some(next);
+        next
+    }
+
+    fn aloud(&mut self, voiced: Voiced) -> &mut Aloud {
+        let events = &self.events;
+        self.aloud
+            .get_or_insert_with(|| Aloud::new(voiced, events.clone()))
+    }
+
+    fn aloud_shown(&self) -> Option<aloud::Shown> {
+        self.aloud.as_ref().and_then(Aloud::shown)
+    }
+
+    fn nameable(&self, number: NonZeroU64, under: &Where) -> Skills {
         let Where::Session(Some(agent)) = under else {
             return Skills::Found(Vec::new());
         };
@@ -4344,28 +4404,51 @@ impl App {
             }
         }
         let mut dirty = false;
-        match self.desktop.reader() {
-            Reader::This => {
-                if let Err(nothing) = self.aloud.key(self.copies.excerpt()) {
-                    self.sidebar.notify(nothing.to_string());
-                    dirty = true;
-                }
+        let voiced = match self.desktop.reader() {
+            Reader::This(voiced) => Some(voiced),
+            Reader::Another(holder) => {
+                holder.selected(self.copies.excerpt().unwrap_or_default());
+                None
             }
-            Reader::Another(holder) => holder.selected(self.copies.excerpt().unwrap_or_default()),
             Reader::Nobody(why) => {
                 self.sidebar.notify(why.to_owned());
+                dirty = true;
+                None
+            }
+        };
+        if let Some(voiced) = voiced {
+            let aloud = self
+                .aloud
+                .get_or_insert_with(|| Aloud::new(voiced, self.events.clone()));
+            if let Err(nothing) = aloud.key(self.copies.excerpt()) {
+                self.sidebar.notify(nothing.to_string());
                 dirty = true;
             }
         }
         dirty
     }
 
+    fn read_for(
+        &mut self,
+        voiced: Voiced,
+        from: u64,
+        read: impl FnOnce(&mut Aloud) -> Result<(), aloud::NothingToRead>,
+    ) {
+        assert!(
+            self.desktop.reads_aloud(),
+            "only the lune that holds the voice lock reads for another window"
+        );
+        if read(self.aloud(voiced)).is_err() {
+            self.desktop.nothing_to_read(from);
+        }
+    }
+
     #[must_use]
     fn read_brief(&mut self, brief: &str) -> bool {
         let mut dirty = false;
         match self.desktop.reader() {
-            Reader::This => {
-                if let Err(nothing) = self.aloud.brief(brief) {
+            Reader::This(voiced) => {
+                if let Err(nothing) = self.aloud(voiced).brief(brief) {
                     self.sidebar.notify(nothing.to_string());
                     dirty = true;
                 }
@@ -4383,7 +4466,7 @@ impl App {
     fn stop_aloud(&mut self) -> bool {
         let mut dirty = false;
         match self.desktop.reader() {
-            Reader::This => self.aloud.press(aloud::Button::Stop),
+            Reader::This(voiced) => self.aloud(voiced).press(aloud::Button::Stop),
             Reader::Another(holder) => holder.stopped(),
             Reader::Nobody(why) => {
                 self.sidebar.notify(why.to_owned());
@@ -4394,9 +4477,14 @@ impl App {
     }
 
     fn hold_aloud(&mut self) {
-        let here = matches!(self.over, Some(Over::Dictation(..)));
+        let here = matches!(
+            &self.over,
+            Some(Over::Dictation(dictation, _)) if dictation.hearing_now()
+        );
         self.desktop.dictating(here);
-        self.aloud.hold(here || self.desktop.another_dictates());
+        if let Some(aloud) = &mut self.aloud {
+            aloud.hold(here || self.desktop.another_dictates());
+        }
     }
 
     fn undictate(&mut self, dictated: Option<Dictated>, now: SystemTime) {
@@ -5124,7 +5212,7 @@ impl App {
         now: Moment,
     ) -> io::Result<Painted> {
         assert!(
-            !self.sidebar.aloud(self.aloud.shown()),
+            !self.sidebar.aloud(self.aloud_shown()),
             "aloud state is synced before drawing"
         );
         whole(terminal, |terminal| self.frame_at(terminal, now))
@@ -6231,8 +6319,13 @@ mod tests {
 
         let (listening, _stop) = speech::Listening::new();
         let now = at(Duration::from_secs(step));
-        let dictation =
-            Dictation::hearing(1, listening, Skills::Found(Vec::new()), true, now.steady);
+        let dictation = Dictation::hearing(
+            NonZeroU64::MIN,
+            listening,
+            Skills::Found(Vec::new()),
+            true,
+            now.steady,
+        );
         app.over = Some(Over::Dictation(dictation, Where::Session(None)));
         app.pacing.mark_dirty();
         assert!(drew(&mut app, &mut terminal, &written, now));
@@ -8929,5 +9022,146 @@ mod tests {
             .unwrap();
         assert_eq!(app.unheard_goes, None);
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn only_hearing_dictation_holds_aloud_and_releases_when_it_ends_wrong() {
+        let (mut terminal, _written) = test_terminal(80, 20);
+        let (mut app, _inbox, state) = test_app(80, 20);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        let mut peers = peers::VoicePeers::default();
+
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+
+        let drain_peer = |peers: &mut peers::VoicePeers| {
+            while let Ok(event) = holder_heard.try_recv() {
+                if let Event::VoicePeers(peers::VoiceHeard::Peer(_, number, peered)) = event {
+                    peers.heard(number, peered);
+                }
+            }
+        };
+
+        lune_waits::eventually("peer connects to voice holder", || {
+            let event = holder_heard.try_recv().ok()?;
+            if let Event::VoicePeers(peers::VoiceHeard::Peer(_, number, peered)) = event {
+                let came = matches!(peered, peers::VoicePeered::Came(_));
+                peers.heard(number, peered);
+                return came.then_some(());
+            }
+            None
+        });
+
+        app.give(
+            SplitSide::Session,
+            Some(Over::Dictation(
+                Dictation::fetching(NonZeroU64::MIN, 0),
+                Where::Session(None),
+            )),
+            now.system,
+        );
+        app.give(
+            SplitSide::Session,
+            Some(Over::Dictation(
+                Dictation::wrong(NonZeroU64::MIN, "no mic"),
+                Where::Session(None),
+            )),
+            now.system,
+        );
+        lune_waits::never("non-hearing dictation holds playback", || {
+            drain_peer(&mut peers);
+            peers.dictating().then_some(())
+        });
+
+        let (listening, _stop) = speech::Listening::new();
+        let hearing = Dictation::hearing(
+            NonZeroU64::MIN,
+            listening,
+            Skills::Found(Vec::new()),
+            false,
+            now.steady,
+        );
+        app.give(
+            SplitSide::Session,
+            Some(Over::Dictation(hearing, Where::Session(None))),
+            now.system,
+        );
+        lune_waits::eventually("holder learns peer is dictating", || {
+            drain_peer(&mut peers);
+            peers.dictating().then_some(())
+        });
+
+        app.handle_at(
+            Event::Spoken {
+                number: NonZeroU64::MIN,
+                spoken: Spoken::Ended(Err("no microphone".to_owned())),
+            },
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        let Some(Over::Dictation(dictation, _)) = &app.over else {
+            panic!("wrong dictation box should remain open");
+        };
+        assert!(!dictation.hearing_now());
+        lune_waits::eventually("holder learns peer stopped dictating", || {
+            drain_peer(&mut peers);
+            (!peers.dictating()).then_some(())
+        });
+    }
+
+    #[cfg(not(feature = "voice"))]
+    #[test]
+    fn a_voiceless_lune_opens_dictation_wrong_and_leaves_voice_unclaimed() {
+        let (mut terminal, _written) = test_terminal(80, 20);
+        let (mut app, _inbox, state) = test_app(80, 20);
+        let now = Moment::now();
+
+        let going = peers::Goes {
+            on: Machine::Local,
+            project: lune_domain::projects::ProjectId::of(1).unwrap(),
+            worktree: WorktreeId::of(100).unwrap(),
+            view: None,
+        };
+        app.handle_at(Event::Goes(going), &mut terminal, now)
+            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), &mut terminal, now)
+            .unwrap();
+        app.give(SplitSide::Session, None, now.system);
+        assert!(app.dictate(now));
+        let Some(Over::Dictation(dictation, _)) = &app.over else {
+            panic!("dictation box did not open");
+        };
+        assert_eq!(dictation.number(), NonZeroU64::MIN);
+        assert!(!dictation.turning());
+        assert!(!dictation.hearing_now());
+        assert!(app.speech.is_none());
+        assert!(app.fetching.is_none());
+        assert!(app.aloud.is_none());
+
+        let lock = std::fs::File::create(state.path().join("lock")).unwrap();
+        let socket = state.path().join("alerts.sock");
+        app.handle_at(
+            Event::Peers(peers::Heard::Holding(lock, Ok(socket))),
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        assert!(app.desktop.holds_lock());
+        assert!(!app.desktop.reads_aloud());
+        assert!(!app.desktop.reads());
+        assert_eq!(app.aloud_shown(), None);
+        assert!(app.read_aloud());
+        assert!(app.stop_aloud());
     }
 }

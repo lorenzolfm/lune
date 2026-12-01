@@ -35,11 +35,11 @@ pub struct Speaker {
     rate: u64,
 }
 
-impl Speaker {
-    pub fn there() -> Result<(), String> {
-        by_default(&default_output()?).map(drop)
-    }
+pub fn speakers_there() -> Result<(), String> {
+    by_default(&default_output()?).map(drop)
+}
 
+impl Speaker {
     pub fn open(rate: u32, quiet: Quiet) -> Result<Speaker, String> {
         let device = default_output()?;
         let config = chosen(&device, rate)?;
