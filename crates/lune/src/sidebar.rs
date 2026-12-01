@@ -2463,7 +2463,7 @@ pub struct SidebarState {
     seat_name: Option<String>,
     folds: Folds,
     news: News,
-    live: Live,
+    live_lists: Live,
     agent: Kept,
     shelves: Vec<Shelf>,
     unheard: Vec<Unheard>,
@@ -3356,7 +3356,7 @@ impl SidebarState {
             seat_name: None,
             folds,
             news,
-            live: Live::Unlisted,
+            live_lists: Live::Unlisted,
             agent,
             shelves: Vec::new(),
             unheard: Vec::new(),
@@ -3462,7 +3462,7 @@ impl SidebarState {
     }
 
     fn shelve(&mut self, host: &Host) {
-        self.live = Live::Unlisted;
+        self.live_lists = Live::Unlisted;
         self.shelves = shelves(host);
         let shelves = &mut self.shelves;
         self.unheard.retain(|unheard| {
@@ -3579,14 +3579,18 @@ impl SidebarState {
             changed = true;
         }
         changed |= lost;
-        let heard = matches!(self.live, Live::Unlisted);
-        if heard {
-            self.live = Live::Listed(self.live());
+        let unlisted = matches!(self.live_lists, Live::Unlisted);
+        if unlisted {
+            self.live_lists = Live::Listed(self.live());
         }
-        if heard || self.news.relists(now.steady) {
-            let Live::Listed(live) = &self.live else {
-                unreachable!("the live lists are listed above");
-            };
+        let Live::Listed(live) = &self.live_lists else {
+            unreachable!("the live lists are listed above");
+        };
+        debug_assert!(
+            *live == self.live(),
+            "the live lists are listed again whenever the host, its shelves or luned's reach change"
+        );
+        if unlisted || self.news.relists(now.steady) {
             changed |= self.news.listed(live.as_ref(), now.steady);
         }
         changed
@@ -3654,7 +3658,7 @@ impl SidebarState {
         }
         log::say(&format!("luned: {why}"));
         self.away = Some(why);
-        self.live = Live::Unlisted;
+        self.live_lists = Live::Unlisted;
         true
     }
 
@@ -7725,7 +7729,7 @@ impl SidebarState {
         let mut numbers = Vec::new();
         let mut cuts = Vec::new();
         let mut marks = Vec::with_capacity(count);
-        let mut line = 0;
+        let mut end = 0;
         for index in 0..count {
             let at = landed.as_ref().map_or(index, |order| order[index]);
             let row = &self.rows[at];
@@ -7739,9 +7743,12 @@ impl SidebarState {
                 row.height(),
                 "each rendered row matches its laid-out height"
             );
-            let first = line + row.gap();
-            line = first + row.own();
-            if line <= shown.start || first >= shown.end {
+            let first = end + row.gap();
+            end = first + row.own();
+            if end <= shown.start {
+                continue;
+            }
+            if first >= shown.end {
                 continue;
             }
             let lights = |(rows, home, _): &&(Range<usize>, Option<usize>, Color)| {
@@ -7794,7 +7801,7 @@ impl SidebarState {
         }
         assert_eq!(
             top,
-            top.min(line.saturating_sub(1)),
+            top.min(end.saturating_sub(1)),
             "the scroll offset is clamped before drawing"
         );
         assert_eq!(

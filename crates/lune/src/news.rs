@@ -27,7 +27,7 @@ pub struct News {
     dwelling: Option<(Key, SystemTime, Instant)>,
     projects_missing: Missing<Session>,
     views_missing: Missing<Key>,
-    listed: Option<[u64; 3]>,
+    listed_revisions: Option<[u64; 3]>,
 }
 
 impl News {
@@ -147,7 +147,8 @@ impl News {
 
     pub fn relists(&self, at: Instant) -> bool {
         let due = [self.projects_missing.due(), self.views_missing.due()];
-        self.listed != Some(self.revisions()) || due.into_iter().flatten().any(|due| due <= at)
+        self.listed_revisions != Some(self.revisions())
+            || due.into_iter().flatten().any(|due| due <= at)
     }
 
     pub fn listed(&mut self, live: Option<&Lists>, at: Instant) -> bool {
@@ -159,15 +160,16 @@ impl News {
         let gone = self.views_missing.gone(&kept, live, at);
         lost |= self.seen.forget(&gone);
         lost |= self.unread.forget(&gone);
-        self.listed = Some(self.revisions());
+        self.listed_revisions = Some(self.revisions());
+        assert!(!self.relists(at), "the news lists nothing again at once");
         lost
     }
 
     fn revisions(&self) -> [u64; 3] {
         [
-            self.seen.revision(),
-            self.stayed.revision(),
-            self.unread.revision(),
+            self.seen.kept_revision(),
+            self.stayed.kept_revision(),
+            self.unread.kept_revision(),
         ]
     }
 
@@ -388,7 +390,8 @@ mod tests {
         assert!(!news.relists(before));
         assert!(news.relists(start + GONE), "a missing mark is due");
         news.listed(Some(&live), start + GONE);
-        assert!(!news.is_unread(view(2)) && news.is_unread(view(1)));
+        assert!(!news.is_unread(view(2)));
+        assert!(news.is_unread(view(1)));
         assert!(!news.relists(start + GONE * 3));
     }
 

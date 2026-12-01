@@ -120,7 +120,7 @@ pub struct Ledger<M> {
     leftovers: BTreeSet<M>,
     shared: Shared,
     unfinished: String,
-    revision: u64,
+    kept_revision: u64,
 }
 
 impl<M> Default for Ledger<M> {
@@ -130,7 +130,7 @@ impl<M> Default for Ledger<M> {
             leftovers: BTreeSet::new(),
             shared: Shared::Alone,
             unfinished: state::unfinished(),
-            revision: 0,
+            kept_revision: 0,
         }
     }
 }
@@ -181,15 +181,15 @@ impl<M: Mark> Ledger<M> {
         self.moments.keys().chain(&self.leftovers).copied()
     }
 
-    pub fn revision(&self) -> u64 {
-        self.revision
+    pub fn kept_revision(&self) -> u64 {
+        self.kept_revision
     }
 
-    fn moved(&mut self) {
-        self.revision = self
-            .revision
+    fn kept_changed(&mut self) {
+        self.kept_revision = self
+            .kept_revision
             .checked_add(1)
-            .expect("a ledger's revision does not run out");
+            .expect("a ledger's kept revision does not run out");
     }
 
     pub fn set(&mut self, mark: M, moment: Option<SystemTime>) -> bool {
@@ -200,12 +200,12 @@ impl<M: Mark> Ledger<M> {
             self.shared = Shared::Lost(why);
             lost = true;
         }
-        let moved = match moment {
+        let kept_changed = match moment {
             Some(moment) => self.moments.insert(mark, moment).is_none(),
             None => self.moments.remove(&mark).is_some(),
         };
-        if moved {
-            self.moved();
+        if kept_changed {
+            self.kept_changed();
         }
         lost
     }
@@ -239,8 +239,9 @@ impl<M: Mark> Ledger<M> {
                 None => leftovers.extend(of_file::<M>(name)),
             }
         }
-        if leftovers != self.leftovers || !moments.keys().eq(self.moments.keys()) {
-            self.moved();
+        let kept_same = self.kept().eq(moments.keys().chain(&leftovers).copied());
+        if !kept_same {
+            self.kept_changed();
         }
         self.leftovers = leftovers;
         if moments == self.moments {
@@ -263,7 +264,7 @@ impl<M: Mark> Ledger<M> {
         let leftovers = self.leftovers.len();
         self.leftovers.retain(|mark| !gone.contains(mark));
         if self.leftovers.len() < leftovers {
-            self.moved();
+            self.kept_changed();
         }
         assert!(
             self.kept().all(|mark| !gone.contains(&mark)),
