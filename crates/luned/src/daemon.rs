@@ -45,16 +45,16 @@ use crate::api::make_worktree_response::Landed;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, ControlFlowRequest, FileIssueRequest, FileIssueResponse,
-    FlowStateResponse, FramesRequest, InfoResponse, IssueRepositoriesRequest,
-    IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
-    KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
-    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
-    MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
-    PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest, ShowResponse,
-    StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
+    FlowStateResponse, FramesRequest, HardwareRequest, HardwareResponse, InfoResponse,
+    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse,
+    KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
+    ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
+    ListFlowsResponse, ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest,
+    ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse,
+    MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest,
+    PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest,
+    ShowResponse, StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
     WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
@@ -62,6 +62,7 @@ use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
 use crate::directory::Directory;
 use crate::folder::{self, LOCK, Refusal, SOCKET};
+use crate::hardware;
 use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Filing, Remote, Unfiled};
 use crate::layouts::{self, Root, Rooted, Unrooted};
@@ -323,6 +324,7 @@ pub async fn serve(
         listings,
         git_refresher,
         ask_sessions,
+        hardware: Arc::default(),
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -682,6 +684,7 @@ struct Host {
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
     ask_sessions: Arc<SessionModes>,
+    hardware: Arc<hardware::Gauge>,
 }
 
 #[tonic::async_trait]
@@ -1700,6 +1703,21 @@ impl Daemon for Host {
         let response = listed.map_err(Status::unavailable)?;
         Ok(Response::new(response))
     }
+
+    async fn hardware(
+        &self,
+        request: Request<HardwareRequest>,
+    ) -> Result<Response<HardwareResponse>, Status> {
+        let HardwareRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.hardware(HardwareRequest { on: None }).await;
+        }
+        let gauge = Arc::clone(&self.hardware);
+        let read = task::spawn_blocking(move || gauge.read()).await;
+        let used = read.map_err(|error| unfinished(&error))?;
+        let used = used.map_err(Status::unavailable)?;
+        Ok(Response::new(used.to_api()))
+    }
 }
 
 fn kept_image(
@@ -2545,6 +2563,7 @@ mod tests {
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(SessionModes::in_memory()),
+                hardware: Arc::default(),
             }
         };
         let runtime = tokio::runtime::Builder::new_current_thread()

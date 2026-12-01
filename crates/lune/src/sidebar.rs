@@ -489,6 +489,16 @@ pub enum RightTarget {
     },
 }
 
+impl RightTarget {
+    #[must_use]
+    pub fn machine(&self) -> &Machine {
+        match self {
+            RightTarget::None => &Machine::Local,
+            RightTarget::Home { on, .. } | RightTarget::Worktree { on, .. } => on,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HereAgent {
     pub on: Machine,
@@ -4358,6 +4368,7 @@ impl SidebarState {
             away,
             tallies,
             machine,
+            hardware: None,
             project,
             worktree,
             view,

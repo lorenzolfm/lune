@@ -21,6 +21,7 @@ pub mod flows;
 pub mod folder;
 mod git;
 mod github;
+pub mod hardware;
 pub mod headless;
 pub mod helper;
 pub mod images;

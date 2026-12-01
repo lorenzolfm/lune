@@ -9,14 +9,14 @@ use crate::api::daemon_server::Daemon;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, ControlFlowRequest, FileIssueRequest, FlowStateResponse, FramesRequest,
-    InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest,
-    KeepImageRequest, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
-    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, PasteRequest,
-    PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest,
-    ReloadResumeResponse, SayRequest, ShowRequest, StartFlowRequest, TranscriptEndsRequest,
-    TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+    HardwareRequest, HardwareResponse, InfoResponse, IssueRepositoriesRequest,
+    IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest, KeepPrintedRequest,
+    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
+    ListFlowsRequest, ListFlowsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+    MakeWorktreeRequest, PasteRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
+    ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest, StartFlowRequest,
+    TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest, WaitingResponse,
 };
 use crate::mux::own::api::FromViewer;
 
@@ -327,6 +327,13 @@ impl Daemon for OverTailnet {
     ) -> Result<Response<ListFlowsResponse>, Status> {
         Daemon::list_flows(&*self.0, request).await
     }
+
+    async fn hardware(
+        &self,
+        _: Request<HardwareRequest>,
+    ) -> Result<Response<HardwareResponse>, Status> {
+        Err(unserved("Hardware"))
+    }
 }
 
 #[cfg(test)]
@@ -518,6 +525,7 @@ mod tests {
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
+                hardware: Arc::default(),
             };
             let incoming = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
             let served =
@@ -566,6 +574,13 @@ mod tests {
                     "ListContents",
                     device
                         .list_contents(api::ListContentsRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "Hardware",
+                    device
+                        .hardware(api::HardwareRequest::default())
                         .await
                         .map(drop),
                 ),

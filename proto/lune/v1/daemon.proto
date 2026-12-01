@@ -42,6 +42,7 @@ service Daemon {
   rpc StartFlow(StartFlowRequest) returns (FlowStateResponse);
   rpc ControlFlow(ControlFlowRequest) returns (FlowStateResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
+  rpc Hardware(HardwareRequest) returns (HardwareResponse);
 }
 
 message On {
@@ -1644,4 +1645,13 @@ message ListFlowsResponse {
   repeated FlowSummary flows = 1;
   repeated string defined_flows = 2;
   repeated string config_warnings = 3;
+}
+
+message HardwareRequest {
+  On on = 1;
+}
+
+message HardwareResponse {
+  uint32 cpu_permille = 1;
+  uint32 memory_permille = 2;
 }

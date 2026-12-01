@@ -1425,6 +1425,13 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn hardware(
+            &self,
+            _: Request<api::HardwareRequest>,
+        ) -> Result<Response<api::HardwareResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         type AskStream = tokio_stream::Empty<Result<AskResponse, Status>>;
 
         async fn ask(&self, _: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {

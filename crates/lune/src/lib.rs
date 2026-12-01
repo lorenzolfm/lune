@@ -25,6 +25,7 @@ mod embedded;
 mod flow;
 mod folds;
 mod fuzzy;
+mod hardware;
 mod home;
 mod host;
 mod hush;

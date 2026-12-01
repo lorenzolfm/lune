@@ -1032,6 +1032,13 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in lists no flows"))
     }
 
+    async fn hardware(
+        &self,
+        _: Request<api::HardwareRequest>,
+    ) -> Result<Response<api::HardwareResponse>, Status> {
+        Err(Status::unimplemented("a stand-in reads no hardware"))
+    }
+
     type PrunesStream = tokio_stream::Empty<Result<PrunesResponse, Status>>;
 
     async fn prunes(

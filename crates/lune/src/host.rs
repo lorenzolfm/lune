@@ -66,6 +66,7 @@ use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
 use crate::embedded;
 use crate::folds::{self, Folds};
+use crate::hardware;
 use crate::home::{self, Home};
 use crate::images::{self, Went};
 use crate::input;
@@ -246,6 +247,10 @@ pub enum Event {
     Checks {
         menu: MenuId,
         checks: Result<checks::Failing, String>,
+    },
+    Hardware {
+        on: Machine,
+        used: Result<luned::hardware::Use, String>,
     },
     Rebased {
         menu: MenuId,
@@ -818,6 +823,7 @@ pub struct App {
     drawn_aloud: Spots<aloud::Button>,
     drawn_bar_links: Spots<pull::Link>,
     last_usage: Option<(agents::Harness, AgentUsage)>,
+    hardware: hardware::Gauge,
     pointer: Option<Position>,
     pointer_shape: Option<embedded::PointerShape>,
     pending_graphics: Vec<u8>,
@@ -1266,6 +1272,7 @@ impl App {
             drawn_aloud: Spots::default(),
             drawn_bar_links: Spots::default(),
             last_usage: None,
+            hardware: hardware::Gauge::default(),
             pointer: None,
             pointer_shape: None,
             pending_graphics: Vec::new(),
@@ -1759,6 +1766,7 @@ impl App {
                 self.follow(asked, now);
                 true
             }
+            Event::Hardware { on, used } => self.hardware.heard(&on, used, now.steady),
             Event::Rebased { menu, rebased } => {
                 let asked = self.sidebar.rebased(menu, rebased);
                 self.follow(asked, now);
@@ -1949,13 +1957,15 @@ impl App {
         let target = self.right_target();
         let sidebar_focused = self.pane.side() == SplitSide::Sidebar;
         let sidebar_collapsed = self.pane.collapsed();
-        self.sidebar.status_bar(
+        let mut snapshot = self.sidebar.status_bar(
             &target,
             self.last_usage.as_ref(),
             sidebar_focused,
             sidebar_collapsed,
             wall,
-        )
+        );
+        snapshot.hardware = self.hardware.used(target.machine());
+        snapshot
     }
 
     fn sidebar_changed(&self) -> bool {
@@ -2034,6 +2044,7 @@ impl App {
         picker
             .into_iter()
             .chain(self.alerts.due())
+            .chain(self.hardware.due())
             .chain(shows)
             .chain(home)
             .min()
@@ -2204,6 +2215,15 @@ impl App {
             Some(Right::Worktree(right)) => right.ticked(),
             Some(Right::Home(_)) => self.ask_work(now),
             None => {}
+        }
+        self.ask_hardware(now);
+    }
+
+    fn ask_hardware(&mut self, now: Instant) {
+        let target = self.right_target();
+        let on = target.machine();
+        if self.hardware.ask(on, now) {
+            hardware::fetch(&self.luned, on, &self.events);
         }
     }
 

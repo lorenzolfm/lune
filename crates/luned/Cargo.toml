@@ -23,6 +23,7 @@ prost-types = "0.14.4"
 rustix = { version = "1.1.4", features = ["event", "fs", "param", "process", "pty", "stdio", "system", "termios", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["io-util", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
@@ -35,7 +36,6 @@ wt = { git = "https://github.com/lorenzolfm/wt", rev = "b73f7d36d8f6f6c9301da956
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.189"
-sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14.6"
