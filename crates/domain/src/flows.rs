@@ -42,6 +42,10 @@ pub const MERGE_RACE_REPOLL_MAX: u32 = 1;
 
 pub const PR_INDEX_SECS_MAX: u64 = 600;
 
+pub const PR_UNKNOWN_SNAPSHOTS_MIN: u32 = 6;
+
+pub const PR_UNKNOWN_GAP_SECS_MAX: u64 = PR_INDEX_SECS_MAX / PR_UNKNOWN_SNAPSHOTS_MIN as u64;
+
 pub const CHECKS_WAIT_SECS_MAX: u64 = STEP_TIMEOUT_SECS_MAX;
 
 pub const NAME_BYTES_MAX: usize = 64;
@@ -83,6 +87,9 @@ const _: () = assert!(CI_SETTLE_SECS_DEFAULT <= CI_SETTLE_SECS_MAX);
 const _: () = assert!(MERGE_RACE_REPOLL_MAX > 0);
 const _: () = assert!(CI_SETTLE_SECS_MAX < PR_INDEX_SECS_MAX);
 const _: () = assert!(PR_INDEX_SECS_MAX < CHECKS_WAIT_SECS_MAX);
+const _: () = assert!(PR_UNKNOWN_SNAPSHOTS_MIN > 1);
+const _: () = assert!(PR_UNKNOWN_GAP_SECS_MAX > 0);
+const _: () = assert!(PR_UNKNOWN_GAP_SECS_MAX < PR_INDEX_SECS_MAX);
 const _: () = assert!(NAME_BYTES_MAX > 0);
 const _: () = assert!(PROMPT_BYTES_MAX > 0);
 const _: () = assert!(REASON_BYTES_MAX > 0);
@@ -1211,7 +1218,7 @@ pub enum LandState {
         expected_head: GitOid,
         pushed_at_secs: u64,
         settle_skipped: bool,
-        unknown_since_secs: Option<u64>,
+        unknown_streak: Option<UnknownStreak>,
         turn: WaitTurn,
     },
     WaitingTurn {
@@ -1259,6 +1266,84 @@ pub enum LandState {
 enum TurnAccess {
     Free,
     Taken,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "UnknownStreakOnDisk")]
+pub struct UnknownStreak {
+    since_secs: u64,
+    heard_secs: u64,
+    snapshots: u32,
+}
+
+#[derive(Deserialize)]
+struct UnknownStreakOnDisk {
+    since_secs: u64,
+    heard_secs: u64,
+    snapshots: u32,
+}
+
+impl TryFrom<UnknownStreakOnDisk> for UnknownStreak {
+    type Error = String;
+
+    fn try_from(said: UnknownStreakOnDisk) -> Result<UnknownStreak, String> {
+        if said.snapshots == 0 {
+            return Err("an unknown merge state streak counts no snapshot".to_owned());
+        }
+        if said.snapshots > PR_UNKNOWN_SNAPSHOTS_MIN {
+            return Err(format!(
+                "an unknown merge state streak counts {} snapshots, more than {PR_UNKNOWN_SNAPSHOTS_MIN}",
+                said.snapshots
+            ));
+        }
+        if said.heard_secs < said.since_secs {
+            return Err(format!(
+                "an unknown merge state streak was last heard at {}s, before it began at {}s",
+                said.heard_secs, said.since_secs
+            ));
+        }
+        if said.snapshots == 1 && said.heard_secs != said.since_secs {
+            return Err(
+                "an unknown merge state streak of one snapshot was heard after it began".to_owned(),
+            );
+        }
+        Ok(UnknownStreak {
+            since_secs: said.since_secs,
+            heard_secs: said.heard_secs,
+            snapshots: said.snapshots,
+        })
+    }
+}
+
+impl UnknownStreak {
+    fn heard(stored: Option<UnknownStreak>, now_secs: u64) -> (UnknownStreak, Option<u64>) {
+        let streak = match stored {
+            Some(streak)
+                if streak.heard_secs <= now_secs
+                    && now_secs - streak.heard_secs <= PR_UNKNOWN_GAP_SECS_MAX =>
+            {
+                assert!(streak.snapshots > 0);
+                assert!(streak.snapshots <= PR_UNKNOWN_SNAPSHOTS_MIN);
+                assert!(streak.since_secs <= streak.heard_secs);
+                UnknownStreak {
+                    since_secs: streak.since_secs,
+                    heard_secs: now_secs,
+                    snapshots: (streak.snapshots + 1).min(PR_UNKNOWN_SNAPSHOTS_MIN),
+                }
+            }
+            Some(_) | None => UnknownStreak {
+                since_secs: now_secs,
+                heard_secs: now_secs,
+                snapshots: 1,
+            },
+        };
+        assert!(streak.since_secs <= streak.heard_secs);
+        assert_eq!(streak.heard_secs, now_secs);
+        let unknown_secs = now_secs - streak.since_secs;
+        let timed_out =
+            streak.snapshots == PR_UNKNOWN_SNAPSHOTS_MIN && unknown_secs >= PR_INDEX_SECS_MAX;
+        (streak, timed_out.then_some(unknown_secs))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1822,7 +1907,7 @@ enum StructuredLandStateOnDisk {
         pushed_at_secs: u64,
         settle_skipped: bool,
         #[serde(default)]
-        unknown_since_secs: Option<u64>,
+        unknown_streak: Option<UnknownStreak>,
         #[serde(default)]
         turn: WaitTurn,
     },
@@ -1992,14 +2077,14 @@ impl FlowPhaseOnDisk {
                     expected_head,
                     pushed_at_secs,
                     settle_skipped,
-                    unknown_since_secs,
+                    unknown_streak,
                     turn,
                 } => Ok((
                     FlowPhase::Landing(LandState::WaitingPr {
                         expected_head,
                         pushed_at_secs,
                         settle_skipped,
-                        unknown_since_secs,
+                        unknown_streak,
                         turn,
                     }),
                     false,
@@ -3272,7 +3357,7 @@ impl FlowRun {
             expected_head,
             pushed_at_secs: now_secs,
             settle_skipped: false,
-            unknown_since_secs: None,
+            unknown_streak: None,
             turn,
         });
         effects.push(FlowEffect::PollPr {
@@ -3346,14 +3431,12 @@ impl FlowRun {
         );
     }
 
-    fn mark_unknown_since(&mut self, since_secs: Option<u64>) {
-        let FlowPhase::Landing(LandState::WaitingPr {
-            unknown_since_secs, ..
-        }) = &mut self.phase
+    fn mark_unknown_streak(&mut self, streak: Option<UnknownStreak>) {
+        let FlowPhase::Landing(LandState::WaitingPr { unknown_streak, .. }) = &mut self.phase
         else {
             unreachable!("only a PR wait hears whether GitHub knows the merge state");
         };
-        *unknown_since_secs = since_secs;
+        *unknown_streak = streak;
     }
 
     fn on_pr_ended_on_github(
@@ -3460,7 +3543,7 @@ impl FlowRun {
                     expected_head,
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
-                    unknown_since_secs: None,
+                    unknown_streak: None,
                     turn: WaitTurn::Held(TurnTicket {
                         pr: snapshot.url,
                         since_secs: turn.since_secs,
@@ -3483,7 +3566,7 @@ impl FlowRun {
                         expected_head,
                         pushed_at_secs: now_secs,
                         settle_skipped: true,
-                        unknown_since_secs: None,
+                        unknown_streak: None,
                         turn: WaitTurn::Held(ticket),
                     });
                 }
@@ -3492,7 +3575,7 @@ impl FlowRun {
                     expected_head,
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
-                    unknown_since_secs: None,
+                    unknown_streak: None,
                     turn: WaitTurn::InLine(TurnTicket {
                         pr: snapshot.url,
                         since_secs: now_secs,
@@ -3529,7 +3612,7 @@ impl FlowRun {
             expected_head,
             pushed_at_secs,
             settle_skipped,
-            unknown_since_secs,
+            unknown_streak,
             turn,
         }) = &self.phase
         else {
@@ -3537,11 +3620,11 @@ impl FlowRun {
                 "expects_pr_snapshots is true only for ConfirmingMerge, WaitingTurn and WaitingPr"
             );
         };
-        let (expected_head, pushed_at_secs, settle_skipped, unknown_since_secs, turn) = (
+        let (expected_head, pushed_at_secs, settle_skipped, unknown_streak_stored, turn) = (
             expected_head.clone(),
             *pushed_at_secs,
             *settle_skipped,
-            *unknown_since_secs,
+            *unknown_streak,
             turn.clone(),
         );
         let turn = match turn {
@@ -3599,13 +3682,12 @@ impl FlowRun {
             return;
         }
 
-        let unknown = snapshot.mergeable == Mergeable::Unknown
-            || snapshot.merge_state == MergeStateStatus::Unknown;
-        let unknown_since_secs = unknown.then(|| unknown_since_secs.unwrap_or(now_secs));
-        self.mark_unknown_since(unknown_since_secs);
-        if let Some(since_secs) = unknown_since_secs {
-            let unknown_secs = now_secs.saturating_sub(since_secs);
-            if unknown_secs >= PR_INDEX_SECS_MAX {
+        if snapshot.mergeable == Mergeable::Unknown
+            || snapshot.merge_state == MergeStateStatus::Unknown
+        {
+            let (streak, timed_out_secs) = UnknownStreak::heard(unknown_streak_stored, now_secs);
+            self.mark_unknown_streak(Some(streak));
+            if let Some(unknown_secs) = timed_out_secs {
                 let detail = format!(
                     "GitHub has not said whether the pull request can merge for {unknown_secs}s"
                 );
@@ -3613,6 +3695,7 @@ impl FlowRun {
             }
             return;
         }
+        self.mark_unknown_streak(None);
 
         let stepped_turn = match turn {
             WaitTurn::InLine(ticket) => WaitTurn::Placed(ticket),
@@ -3927,7 +4010,7 @@ impl FlowRun {
                     expected_head,
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
-                    unknown_since_secs: None,
+                    unknown_streak: None,
                     turn: WaitTurn::Held(turn),
                 });
                 effects.push(FlowEffect::PollPr {
@@ -5299,11 +5382,8 @@ mod tests {
         });
         let mut saved = serde_json::to_value(&run).unwrap();
         let waiting = &mut saved["phase"]["Landing"]["WaitingPr"];
-        assert_eq!(waiting["unknown_since_secs"], serde_json::Value::Null);
-        waiting
-            .as_object_mut()
-            .unwrap()
-            .remove("unknown_since_secs");
+        assert_eq!(waiting["unknown_streak"], serde_json::Value::Null);
+        waiting.as_object_mut().unwrap().remove("unknown_streak");
         let loaded: FlowRun = serde_json::from_value(saved).unwrap();
         assert_eq!(loaded, run);
     }
@@ -6213,6 +6293,34 @@ mod tests {
                 } }
             });
         });
+        let streak_of = |since_secs: u64, heard_secs: u64, snapshots: u32| {
+            move |run: &mut serde_json::Value| {
+                run["stages"] = serde_json::json!([{ "label": "land", "kind": "Land" }]);
+                run["phase"] = serde_json::json!({
+                    "Landing": { "WaitingPr": {
+                        "expected_head": "1".repeat(40),
+                        "pushed_at_secs": 1,
+                        "settle_skipped": false,
+                        "unknown_streak": {
+                            "since_secs": since_secs,
+                            "heard_secs": heard_secs,
+                            "snapshots": snapshots
+                        }
+                    } }
+                });
+            }
+        };
+        for (since_secs, heard_secs, snapshots) in [(1, 1, 1), (1, 500, PR_UNKNOWN_SNAPSHOTS_MIN)] {
+            let mut raw = saved.clone();
+            streak_of(since_secs, heard_secs, snapshots)(&mut raw["flows"][0]);
+            let loaded = serde_json::from_value::<FlowRegistry>(raw).map_err(|why| why.to_string());
+            assert!(loaded.is_ok(), "a streak of {snapshots} loads: {loaded:?}");
+        }
+        for snapshots in [0, PR_UNKNOWN_SNAPSHOTS_MIN + 1] {
+            rejects(&streak_of(1, 500, snapshots));
+        }
+        rejects(&streak_of(500, 1, PR_UNKNOWN_SNAPSHOTS_MIN));
+        rejects(&streak_of(1, 2, 1));
         rejects(&|run| {
             run["stages"][0] = serde_json::json!({
                 "label": "implement",
@@ -7479,6 +7587,116 @@ mod tests {
         assert!(matches!(effects.as_slice(), [FlowEffect::MergePr { .. }]));
     }
 
+    fn waiting_on_unknown_merge_state() -> (FlowRun, PrSnapshot) {
+        let mut run = land_only(FlowMode::Unattended);
+        run.handle(FlowEvent::PushFinished {
+            result: Ok(oid('c')),
+            now_secs: 1000,
+        });
+        let unknown = pr(
+            'c',
+            PrState::Open,
+            Mergeable::Unknown,
+            MergeStateStatus::Unknown,
+            0,
+            0,
+            0,
+        );
+        (run, unknown)
+    }
+
+    fn hear_unknown(run: &mut FlowRun, unknown: &PrSnapshot, now_secs: u64) -> Option<PauseReason> {
+        run.handle(FlowEvent::PrSnapshot {
+            snapshot: unknown.clone(),
+            now_secs,
+        });
+        run.summary().pause_reason
+    }
+
+    const POLL_SECS: u64 = 10;
+
+    fn hear_unknown_steadily(
+        run: &mut FlowRun,
+        unknown: &PrSnapshot,
+        from_secs: u64,
+        until_secs: u64,
+    ) {
+        assert!(from_secs < until_secs);
+        let mut now_secs = from_secs;
+        while now_secs < until_secs {
+            assert_eq!(
+                hear_unknown(run, unknown, now_secs),
+                None,
+                "unknown for under the limit at {now_secs}"
+            );
+            now_secs += POLL_SECS;
+        }
+    }
+
+    #[test]
+    fn unknown_merge_state_starts_over_after_a_gap_nobody_watched() {
+        let (mut run, unknown) = waiting_on_unknown_merge_state();
+        let before_gap = 2000;
+        let full_streak_secs = u64::from(PR_UNKNOWN_SNAPSHOTS_MIN) * POLL_SECS;
+        hear_unknown_steadily(
+            &mut run,
+            &unknown,
+            before_gap,
+            before_gap + full_streak_secs,
+        );
+        let after_gap = before_gap + 3600;
+        hear_unknown_steadily(&mut run, &unknown, after_gap, after_gap + PR_INDEX_SECS_MAX);
+        assert_eq!(
+            hear_unknown(&mut run, &unknown, after_gap + PR_INDEX_SECS_MAX - 1),
+            None
+        );
+        assert_eq!(
+            hear_unknown(&mut run, &unknown, after_gap + PR_INDEX_SECS_MAX),
+            Some(PauseReason::PullRequestStateUnknown)
+        );
+    }
+
+    #[test]
+    fn unknown_merge_state_keeps_its_streak_across_the_longest_gap_it_allows() {
+        let (waiting, unknown) = waiting_on_unknown_merge_state();
+        let since = 2000;
+        let gaps = PR_INDEX_SECS_MAX / PR_UNKNOWN_GAP_SECS_MAX;
+        assert!(gaps >= u64::from(PR_UNKNOWN_SNAPSHOTS_MIN));
+
+        let mut kept = waiting.clone();
+        for gap in 0..gaps {
+            let now_secs = since + gap * PR_UNKNOWN_GAP_SECS_MAX;
+            assert_eq!(hear_unknown(&mut kept, &unknown, now_secs), None);
+        }
+        assert_eq!(
+            hear_unknown(&mut kept, &unknown, since + gaps * PR_UNKNOWN_GAP_SECS_MAX),
+            Some(PauseReason::PullRequestStateUnknown)
+        );
+
+        let mut restarted = waiting;
+        for gap in 0..=gaps {
+            let now_secs = since + gap * (PR_UNKNOWN_GAP_SECS_MAX + 1);
+            assert_eq!(hear_unknown(&mut restarted, &unknown, now_secs), None);
+        }
+    }
+
+    #[test]
+    fn unknown_merge_state_restarts_its_streak_when_the_clock_goes_back() {
+        let (mut run, unknown) = waiting_on_unknown_merge_state();
+        let ahead = 5000;
+        let behind = 2000;
+        assert_eq!(hear_unknown(&mut run, &unknown, ahead), None);
+        hear_unknown_steadily(&mut run, &unknown, behind, behind + PR_INDEX_SECS_MAX);
+        assert_eq!(
+            hear_unknown(&mut run, &unknown, behind + PR_INDEX_SECS_MAX - 1),
+            None
+        );
+        assert_eq!(
+            hear_unknown(&mut run, &unknown, behind + PR_INDEX_SECS_MAX),
+            Some(PauseReason::PullRequestStateUnknown)
+        );
+    }
+
     #[test]
     fn waiting_for_the_pull_request_times_out_into_a_pause() {
         let mut run = land_only(FlowMode::Unattended);
@@ -7511,12 +7729,14 @@ mod tests {
         let unknown_state = open('c', Mergeable::Unknown, MergeStateStatus::Unknown, 0);
         let known_state = open('c', Mergeable::Mergeable, MergeStateStatus::Clean, 1);
         let mut unknown = run.clone();
-        for (snapshot, now_secs) in [
-            (unknown_state.clone(), early),
-            (known_state, early + 1),
-            (unknown_state.clone(), late),
-            (unknown_state.clone(), late + PR_INDEX_SECS_MAX - 1),
-        ] {
+        let mut heard = vec![(unknown_state.clone(), early), (known_state, early + 1)];
+        let mut polled_secs = late;
+        while polled_secs < late + PR_INDEX_SECS_MAX {
+            heard.push((unknown_state.clone(), polled_secs));
+            polled_secs += POLL_SECS;
+        }
+        heard.push((unknown_state.clone(), late + PR_INDEX_SECS_MAX - 1));
+        for (snapshot, now_secs) in heard {
             let effects = unknown.handle(FlowEvent::PrSnapshot { snapshot, now_secs });
             assert_eq!(
                 effects,
