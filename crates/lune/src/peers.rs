@@ -275,15 +275,15 @@ fn checked(path: &Path) -> Result<PathBuf, String> {
 pub fn wait(events: ToLoop, luned: Result<PathBuf, String>) {
     thread::spawn(move || {
         if let Err(why) = luned.and_then(|folder| take(&folder, &events)) {
-            let why = format!("no notifications, and nothing read aloud: {why}");
+            let why = format!("no notifications: {why}");
             let _ = events.send(Event::Notice(why));
         }
     });
 }
 
-pub fn wait_voice(voiced: Voiced, events: ToLoop, folder: PathBuf) {
+pub fn wait_voice(voiced: Voiced, events: ToLoop, luned: Result<PathBuf, String>) {
     thread::spawn(move || {
-        if let Err(why) = take_voice(voiced, &folder, &events) {
+        if let Err(why) = luned.and_then(|folder| take_voice(voiced, &folder, &events)) {
             let why = format!("nothing read aloud: {why}");
             let _ = events.send(Event::Notice(why));
         }

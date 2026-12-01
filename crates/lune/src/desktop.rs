@@ -150,9 +150,7 @@ impl Desktop {
         let worker = thread::spawn(move || serve(taken, &serving));
         let voice = match voiced::VOICE {
             Ok(voiced) => {
-                if let Ok(folder) = &luned {
-                    peers::wait_voice(voiced, events.to_loop(), folder.clone());
-                }
+                peers::wait_voice(voiced, events.to_loop(), luned.clone());
                 Voice::Undecided(voiced)
             }
             Err(why) => Voice::Unavailable(why),

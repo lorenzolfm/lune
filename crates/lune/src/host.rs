@@ -2092,6 +2092,10 @@ impl App {
                 false
             }
             Event::StopAloud(voiced) => {
+                assert!(
+                    self.desktop.reads_aloud(),
+                    "only the lune that holds the voice lock stops reading for another window"
+                );
                 self.aloud(voiced).press(aloud::Button::Stop);
                 false
             }
