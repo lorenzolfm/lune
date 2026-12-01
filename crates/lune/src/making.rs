@@ -89,11 +89,12 @@ impl Making {
         }
         let was = self.steps.clone();
         for step in &mut self.steps {
+            let told_stopped = stopped.iter().position(|it| *it == step.said);
+            let told_stopped = told_stopped.map(|at| stopped.remove(at)).is_some();
             step.now = if let Some(at) = doing.iter().position(|it| *it == step.said) {
                 let _ = doing.remove(at);
                 Now::Doing
-            } else if let Some(at) = stopped.iter().position(|it| *it == step.said) {
-                let _ = stopped.remove(at);
+            } else if told_stopped || step.now == Now::Stopped {
                 Now::Stopped
             } else {
                 Now::Done
@@ -292,10 +293,35 @@ mod tests {
             ]
         );
         assert!(told_stopped(&mut making, &[], &["opening it"]));
+        assert_eq!(shown(&making)[4], "  · fetching origin/main");
         assert_eq!(shown(&making)[6], "  · opening it");
         assert!(told(&mut making, &["fetching origin/main"]));
         assert!(told(&mut making, &[]));
         assert_eq!(shown(&making)[4], "  ✓ fetching origin/main");
+    }
+
+    #[test]
+    fn a_step_that_stopped_stays_stopped_while_another_machine_and_lune_go_on() {
+        let mut making = Making::new(Machine::Local, "#7".to_owned());
+        assert!(told(&mut making, &["looking for a clone of o/n"]));
+        assert!(told_stopped(
+            &mut making,
+            &[],
+            &["looking for a clone of o/n"]
+        ));
+        assert!(told(&mut making, &["far: looking for a clone of o/n"]));
+        assert!(told(&mut making, &[]));
+        making.doing("opening the worktree");
+        making.fail("luned: the worktree did not open".to_owned());
+        assert_eq!(
+            shown(&making)[5..9],
+            [
+                "  ✓ asking luned",
+                "  · looking for a clone of o/n",
+                "  ✓ far: looking for a clone of o/n",
+                "  · opening the worktree",
+            ]
+        );
     }
 
     #[test]
