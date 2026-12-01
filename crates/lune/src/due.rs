@@ -26,7 +26,7 @@ impl<T> Due<T> {
         self.send(answer);
     }
 
-    pub fn unpaid_here(mut self) {
+    pub fn unanswered_without_waiting(mut self) {
         if let Some(event) = self.event.take() {
             host::send_or_drop(&self.events, event(Err(UNANSWERED.to_owned())));
         }
@@ -34,6 +34,10 @@ impl<T> Due<T> {
 
     fn send(&mut self, answer: Result<T, String>) {
         if let Some(event) = self.event.take() {
+            assert!(
+                !host::on_the_loop(),
+                "lune's loop never waits on its own events to answer what is due"
+            );
             let _ = self.events.send(event(answer));
         }
     }

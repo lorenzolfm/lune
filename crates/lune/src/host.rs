@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::io::{self, Write as _};
@@ -337,9 +338,30 @@ pub(crate) const EVENTS_MAX: usize = 4 * FRAME_EVENTS_MAX;
 
 const _: () = assert!(FRAME_EVENTS_MAX <= EVENTS_MAX);
 
-const OWN_MAX: usize = 16;
-
 const DRAINING: Duration = Duration::from_millis(10);
+
+thread_local! {
+    static LOOPING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn on_the_loop() -> bool {
+    LOOPING.get()
+}
+
+struct Looping;
+
+impl Looping {
+    fn begun() -> Looping {
+        assert!(!LOOPING.replace(true), "lune runs one loop at a time");
+        Looping
+    }
+}
+
+impl Drop for Looping {
+    fn drop(&mut self) {
+        LOOPING.set(false);
+    }
+}
 
 #[must_use]
 pub(crate) fn events() -> (SyncSender<Event>, Receiver<Event>) {
@@ -587,7 +609,9 @@ impl Inbox {
 
     pub fn answer(&mut self, deadline: Instant) -> Option<Answer> {
         loop {
+            assert!(self.aside.len() <= EVENTS_MAX);
             if self.aside.len() == EVENTS_MAX {
+                log::say("the terminal's answers were not heard: lune set aside all it may");
                 return None;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -599,7 +623,6 @@ impl Inbox {
                 }
                 event => self.aside.push_back(event),
             }
-            assert!(self.aside.len() <= EVENTS_MAX);
         }
     }
 
@@ -607,25 +630,39 @@ impl Inbox {
         let done = AtomicBool::new(false);
         thread::scope(|scope| {
             let draining = scope.spawn(|| self.drain_until(&done));
-            let ran = during();
+            let ran = panic::catch_unwind(AssertUnwindSafe(during));
             done.store(true, Ordering::Release);
             if draining.join().is_err() {
                 log::say("the thread that drained lune's events panicked");
             }
-            ran
+            ran.unwrap_or_else(|panicked| panic::resume_unwind(panicked))
         })
     }
 
     fn drain_until(&mut self, done: &AtomicBool) {
         while !done.load(Ordering::Acquire) {
             match self.events.recv_timeout(DRAINING) {
-                Ok(filed @ Event::Filed { .. }) if self.aside.len() < EVENTS_MAX => {
-                    self.aside.push_back(filed);
-                }
-                Ok(Event::Filed { .. }) => log::say("an issue lune filed went unsaid at its end"),
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(event) => self.drain_until_kept(event),
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+        }
+        for _ in 0..EVENTS_MAX {
+            let Ok(event) = self.events.try_recv() else {
+                return;
+            };
+            self.drain_until_kept(event);
+        }
+    }
+
+    fn drain_until_kept(&mut self, event: Event) {
+        match event {
+            filed @ Event::Filed { .. } if self.aside.len() < EVENTS_MAX => {
+                self.aside.push_back(filed);
+                assert!(self.aside.len() <= EVENTS_MAX);
+            }
+            Event::Filed { .. } => log::say("an issue lune filed went unsaid at its end"),
+            _ => {}
         }
     }
 
@@ -880,7 +917,7 @@ pub struct App {
     pointer: Option<Position>,
     pointer_shape: Option<embedded::PointerShape>,
     pending_graphics: Vec<u8>,
-    own: VecDeque<Event>,
+    clip_pending: Option<Clip>,
     graphics: Graphics,
     exact_cell: Option<CellPixels>,
     cell: CellPixels,
@@ -1341,7 +1378,7 @@ impl App {
             pointer: None,
             pointer_shape: None,
             pending_graphics: Vec::new(),
-            own: VecDeque::new(),
+            clip_pending: None,
             graphics,
             exact_cell,
             cell,
@@ -1533,6 +1570,7 @@ fn run_loop<W: io::Write>(
         !app.quit_asked,
         "a new run loop starts before quit is asked"
     );
+    let _looping = Looping::begun();
     let now = Moment::now();
     app.tick(now);
     app.draw_due(terminal, now)?;
@@ -1610,18 +1648,19 @@ impl App {
         terminal: &mut Terminal<CrosstermBackend<W>>,
     ) -> io::Result<()> {
         self.handle_at(event, terminal, Moment::now())?;
-        while let Some(own) = self.own.pop_front() {
-            self.handle_at(own, terminal, Moment::now())?;
+        if let Some(clip) = self.clip_pending.take() {
+            self.handle_at(Event::Copy(clip), terminal, Moment::now())?;
+            assert!(self.clip_pending.is_none(), "copying copies nothing more");
         }
         Ok(())
     }
 
-    fn tell_own(&mut self, event: Event) {
+    fn clip_after(&mut self, clip: Clip) {
         assert!(
-            self.own.len() < OWN_MAX,
-            "an event lune handles tells itself at most {OWN_MAX} more"
+            self.clip_pending.is_none(),
+            "an event lune handles copies one thing at most"
         );
-        self.own.push_back(event);
+        self.clip_pending = Some(clip);
     }
 
     fn handle_at<W: io::Write>(
@@ -2851,7 +2890,7 @@ impl App {
     }
 
     fn copy_excerpt(&mut self, excerpt: Excerpt) {
-        self.tell_own(Event::Copy(Clip::Excerpt(excerpt)));
+        self.clip_after(Clip::Excerpt(excerpt));
     }
 
     fn dropped_home(&mut self, dropped: &Home) {
@@ -3275,7 +3314,7 @@ impl App {
             (MouseEventKind::Up(_), Held::WorktreeSelecting) => {
                 self.held = Held::Nothing;
                 if let Some(excerpt) = own.selected() {
-                    self.tell_own(Event::Copy(Clip::Excerpt(excerpt)));
+                    self.clip_after(Clip::Excerpt(excerpt));
                 }
                 true
             }
@@ -3363,10 +3402,10 @@ impl App {
             Asked::Take => self.give(SplitSide::Sidebar, None, wall),
             Asked::Leave => self.leave(wall),
             Asked::Copy(link) => {
-                self.tell_own(Event::Copy(Clip::Link(link)));
+                self.clip_after(Clip::Link(link));
             }
             Asked::CopyText(excerpt) => {
-                self.tell_own(Event::Copy(Clip::Excerpt(excerpt)));
+                self.clip_after(Clip::Excerpt(excerpt));
             }
             Asked::Browse(link) => {
                 let _ = self.browse_link(&link, now);
@@ -4667,7 +4706,7 @@ impl App {
             }
             Heeded::Copy(text) => {
                 if let Some(excerpt) = Excerpt::of(text) {
-                    self.tell_own(Event::Copy(Clip::Excerpt(excerpt)));
+                    self.clip_after(Clip::Excerpt(excerpt));
                 }
                 false
             }
@@ -6898,7 +6937,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(osc52_texts(&written), ["copied while full"]);
-        assert!(app.own.is_empty());
+        assert!(app.clip_pending.is_none());
         let kept: Vec<String> = (0..EVENTS_MAX).map(|number| number.to_string()).collect();
         assert_eq!(noticed(&mut inbox), kept);
     }
@@ -6949,10 +6988,25 @@ mod tests {
         assert!(inbox.try_next().is_none());
     }
 
+    #[test]
+    fn a_panic_at_the_end_still_ends_lune_while_its_queue_is_held_open() {
+        let (events, heard) = events();
+        let ended = thread::spawn(move || {
+            let mut inbox = Inbox::new(heard);
+            let put_away = || inbox.drained_while(|| panic!("putting lune away panicked"));
+            panic::catch_unwind(AssertUnwindSafe(put_away)).is_err()
+        });
+
+        lune_waits::eventually("the panic ends what drains the queue", || {
+            ended.is_finished().then_some(())
+        });
+        assert!(ended.join().unwrap());
+        drop(events);
+    }
+
     fn drain_copies(app: &mut App, terminal: &mut TestTerminal, now: Moment) {
-        while let Some(event) = app.own.pop_front() {
-            assert!(matches!(event, Event::Copy(_)));
-            app.handle_at(event, terminal, now).unwrap();
+        if let Some(clip) = app.clip_pending.take() {
+            app.handle_at(Event::Copy(clip), terminal, now).unwrap();
         }
     }
 

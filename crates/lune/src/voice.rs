@@ -99,7 +99,7 @@ impl Voice {
         let (reading, quiet) = Reading::new(Arc::clone(&self.held));
         let ended = Due::new(events, move |ended| Event::Voiced { number, ended });
         if let Err(SendError(job)) = self.jobs.send(Job { text, quiet, ended }) {
-            job.ended.unpaid_here();
+            job.ended.unanswered_without_waiting();
         }
         reading
     }

@@ -96,7 +96,7 @@ impl Speech {
             ended,
         };
         if let Err(SendError(job)) = self.jobs.send(job) {
-            job.ended.unpaid_here();
+            job.ended.unanswered_without_waiting();
         }
         listening
     }

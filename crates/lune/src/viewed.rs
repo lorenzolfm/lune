@@ -1421,6 +1421,7 @@ pub struct Viewed {
     watcher: Option<Watcher>,
     watchers: u64,
     watched_at: Option<Instant>,
+    unwatched_why: Option<String>,
     opened: BTreeMap<WorktreeId, WorktreeOpen>,
     steps: u64,
     events: SyncSender<Event>,
@@ -1455,6 +1456,7 @@ impl Viewed {
             window_focused: true,
             watcher: None,
             watchers: 0,
+            unwatched_why: None,
             watched_at: None,
             opened: BTreeMap::new(),
             steps: 0,
@@ -1803,12 +1805,20 @@ impl Viewed {
             None if wanted.is_empty() => {}
             None if self.watched_at.is_some_and(|at| at.elapsed() < AGAIN) => {}
             None => {
-                self.watchers += 1;
                 self.watched_at = Some(Instant::now());
-                let (number, watcher, events) = (self.number, self.watchers, self.events.clone());
-                let Ok(reach) = self.reach() else {
-                    return;
+                let reach = match self.reach() {
+                    Ok(reach) => reach,
+                    Err(why) => {
+                        if self.unwatched_why.as_ref() != Some(&why) {
+                            log::say(&format!("view {} watches nothing yet: {why}", self.number));
+                            self.unwatched_why = Some(why);
+                        }
+                        return;
+                    }
                 };
+                self.unwatched_why = None;
+                self.watchers += 1;
+                let (number, watcher, events) = (self.number, self.watchers, self.events.clone());
                 let greeting = self.greeting;
                 let told = move |seen| {
                     drop(events.send(Event::Seen {
