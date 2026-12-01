@@ -38,6 +38,8 @@ const FOLDER: &str = "pi";
 
 const DATED_LATE: Duration = Duration::from_secs(1);
 
+const NAME_BYTES_MAX: usize = 1024;
+
 pub(crate) const READS: Declared = Declared::of(Harness::Pi, Rung::Extension);
 
 #[must_use]
@@ -246,6 +248,7 @@ impl File {
         let name = raw
             .name
             .and_then(|text| Said::new(text.trim().to_owned()))
+            .filter(|text| text.len() <= NAME_BYTES_MAX)
             .map(|text| Name { text, source: None });
         let telemetry = raw.telemetry.as_ref().and_then(parse_telemetry);
         Ok(File {
@@ -441,6 +444,10 @@ impl File {
 }
 
 fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> ReportedAgent {
+    if let Some(name) = &file.name {
+        assert_eq!(name.source, None, "pi names have no source");
+        assert!(name.given().is_some(), "a pi name is a given name");
+    }
     let update = file.update();
     let sighting = Sighting {
         session_id: Some(file.session_id),
@@ -461,7 +468,10 @@ mod tests {
     use lune_protocol::said::Said;
     use lune_protocol::telemetry::TelemetryText;
 
-    use super::{DATED_LATE, File, PiStatus, RawFile, RawPhase, RawResting, dated_since};
+    use super::{
+        DATED_LATE, EXTENSION, File, NAME_BYTES_MAX, PiStatus, RawFile, RawPhase, RawResting,
+        dated_since,
+    };
     use crate::Directory;
     use crate::statuses::ActiveStatus;
 
@@ -595,6 +605,21 @@ mod tests {
         let mut blank = steps["start"].clone();
         blank["name"] = "   ".into();
         assert_eq!(name_of(&blank), None);
+
+        let mut longest = steps["start"].clone();
+        longest["name"] = format!(" {} ", "x".repeat(NAME_BYTES_MAX)).into();
+        assert_eq!(
+            name_of(&longest),
+            Some(("x".repeat(NAME_BYTES_MAX), None)),
+            "the bound is on the trimmed name"
+        );
+        assert!(
+            EXTENSION.contains(&format!("const NAME_BYTES_MAX = {NAME_BYTES_MAX};")),
+            "the extension leaves out what pi.rs leaves out"
+        );
+        let mut long = steps["start"].clone();
+        long["name"] = "x".repeat(NAME_BYTES_MAX + 1).into();
+        assert_eq!(name_of(&long), None, "a name over the bound is left out");
     }
 
     #[test]

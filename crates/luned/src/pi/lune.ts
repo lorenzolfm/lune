@@ -15,6 +15,7 @@ const FILE_BYTES_MAX = 64 * 1024;
 const MESSAGE_BYTES_MAX = 1024;
 const MESSAGE_RAW_CODE_UNITS_MAX = MESSAGE_BYTES_MAX * 4;
 const NAME_BYTES_MAX = 1024;
+const NAME_RAW_CODE_UNITS_MAX = NAME_BYTES_MAX * 4;
 const OSC7577_TOKEN_VAR = "OSC7577_TOKEN";
 const OSC7577_PAYLOAD_BYTES_MAX = 2048;
 const OSC7577_TOKEN_LEN_MIN = 22;
@@ -536,6 +537,9 @@ function serializeOutbound(
   since: number,
   started: string | undefined,
 ): OutboundFile {
+  if (snapshot.name !== undefined) {
+    invariant(snapshot.name === parseName(snapshot.name), "a written name is a parsed name");
+  }
   const report = serializeReport(currentReport(snapshot.phase, snapshot.promptOpen));
   return {
     sessionId: identity.sessionId,
@@ -809,6 +813,7 @@ function readSessionCost(ctx: Context): number | undefined {
 }
 
 function parseName(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || raw.length > NAME_RAW_CODE_UNITS_MAX) return undefined;
   const name = nonEmptyTrimmed(raw);
   if (name === undefined || !name.isWellFormed()) return undefined;
   return Buffer.byteLength(name, "utf8") <= NAME_BYTES_MAX ? name : undefined;

@@ -1,6 +1,6 @@
 use std::fs::{self, FileTimes, Permissions};
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Stdio};
 use std::time::SystemTime;
@@ -313,14 +313,15 @@ fn a_pi_agent_shows_the_name_its_session_has() {
     );
     assert_eq!(since_in(&file), since, "a new name is no new status");
 
+    let written = fs::metadata(&file).unwrap().ino();
     pi.says(&json!({ "type": "session_shutdown", "reason": "reload" }));
     pi.says(&json!({ "load": "first" }));
     pi.says(&json!({ "type": "session_start", "reason": "reload" }));
     named(&host, pid, Some("review"));
     assert_eq!(
-        since_in(&file),
-        since,
-        "a reload keeps the name and the status"
+        fs::metadata(&file).unwrap().ino(),
+        written,
+        "a reload reads the name back and writes nothing"
     );
 
     pi.says(&json!({ "setName": "x".repeat(1025) }));
