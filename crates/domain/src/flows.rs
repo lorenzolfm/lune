@@ -1265,58 +1265,59 @@ enum TurnAccess {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "UnknownStreakOnDisk")]
 pub struct UnknownStreak {
     since_secs: u64,
     snapshots: u32,
 }
 
-impl UnknownStreak {
-    fn started(now_secs: u64) -> Self {
-        Self {
-            since_secs: now_secs,
-            snapshots: 1,
-        }
-    }
+#[derive(Deserialize)]
+struct UnknownStreakOnDisk {
+    since_secs: u64,
+    snapshots: u32,
+}
 
-    fn heard(self, now_secs: u64) -> Self {
-        assert!(self.snapshots > 0);
-        assert!(self.snapshots <= PR_UNKNOWN_SNAPSHOTS_MIN);
-        if self.since_secs <= now_secs {
-            Self {
-                since_secs: self.since_secs,
-                snapshots: (self.snapshots + 1).min(PR_UNKNOWN_SNAPSHOTS_MIN),
-            }
-        } else {
-            Self::started(now_secs)
-        }
-    }
+impl TryFrom<UnknownStreakOnDisk> for UnknownStreak {
+    type Error = String;
 
-    fn timed_out_after_secs(self, now_secs: u64) -> Option<u64> {
-        assert!(
-            self.since_secs <= now_secs,
-            "a streak never starts after it is heard"
-        );
-        assert!(self.snapshots > 0);
-        assert!(self.snapshots <= PR_UNKNOWN_SNAPSHOTS_MIN);
-        let unknown_secs = now_secs - self.since_secs;
-        if self.snapshots == PR_UNKNOWN_SNAPSHOTS_MIN && unknown_secs >= PR_INDEX_SECS_MAX {
-            Some(unknown_secs)
-        } else {
-            None
-        }
-    }
-
-    fn validate(self) -> Result<(), String> {
-        if self.snapshots == 0 {
+    fn try_from(said: UnknownStreakOnDisk) -> Result<UnknownStreak, String> {
+        if said.snapshots == 0 {
             return Err("an unknown merge state streak counts no snapshot".to_owned());
         }
-        if self.snapshots > PR_UNKNOWN_SNAPSHOTS_MIN {
+        if said.snapshots > PR_UNKNOWN_SNAPSHOTS_MIN {
             return Err(format!(
                 "an unknown merge state streak counts {} snapshots, more than {PR_UNKNOWN_SNAPSHOTS_MIN}",
-                self.snapshots
+                said.snapshots
             ));
         }
-        Ok(())
+        Ok(UnknownStreak {
+            since_secs: said.since_secs,
+            snapshots: said.snapshots,
+        })
+    }
+}
+
+impl UnknownStreak {
+    fn heard(stored: Option<UnknownStreak>, now_secs: u64) -> (UnknownStreak, Option<u64>) {
+        let streak = match stored {
+            Some(streak) if streak.since_secs <= now_secs => {
+                assert!(streak.snapshots > 0);
+                assert!(streak.snapshots <= PR_UNKNOWN_SNAPSHOTS_MIN);
+                UnknownStreak {
+                    since_secs: streak.since_secs,
+                    snapshots: (streak.snapshots + 1).min(PR_UNKNOWN_SNAPSHOTS_MIN),
+                }
+            }
+            Some(_) | None => UnknownStreak {
+                since_secs: now_secs,
+                snapshots: 1,
+            },
+        };
+        assert!(streak.since_secs <= now_secs);
+        let unknown_secs = now_secs - streak.since_secs;
+        let timed_out =
+            streak.snapshots == PR_UNKNOWN_SNAPSHOTS_MIN && unknown_secs >= PR_INDEX_SECS_MAX;
+        (streak, timed_out.then_some(unknown_secs))
     }
 }
 
@@ -2484,10 +2485,9 @@ impl FlowRun {
 
     fn validate_land(&self, land: &LandState) -> Result<(), String> {
         match land {
-            LandState::WaitingPr { unknown_streak, .. } => {
-                unknown_streak.map_or(Ok(()), UnknownStreak::validate)
+            LandState::Pushing { .. } | LandState::WaitingPr { .. } | LandState::Merging { .. } => {
+                Ok(())
             }
-            LandState::Pushing { .. } | LandState::Merging { .. } => Ok(()),
             LandState::WaitingTurn { resumes, .. } => match resumes {
                 RebaseResume::ResolveRebase { onto, .. } => {
                     validate_onto(onto)?;
@@ -3657,15 +3657,12 @@ impl FlowRun {
             return;
         }
 
-        let merge_state_unknown = snapshot.mergeable == Mergeable::Unknown
-            || snapshot.merge_state == MergeStateStatus::Unknown;
-        let unknown_streak = merge_state_unknown.then(|| match unknown_streak_stored {
-            Some(streak) => streak.heard(now_secs),
-            None => UnknownStreak::started(now_secs),
-        });
-        self.mark_unknown_streak(unknown_streak);
-        if let Some(streak) = unknown_streak {
-            if let Some(unknown_secs) = streak.timed_out_after_secs(now_secs) {
+        if snapshot.mergeable == Mergeable::Unknown
+            || snapshot.merge_state == MergeStateStatus::Unknown
+        {
+            let (streak, timed_out_secs) = UnknownStreak::heard(unknown_streak_stored, now_secs);
+            self.mark_unknown_streak(Some(streak));
+            if let Some(unknown_secs) = timed_out_secs {
                 let detail = format!(
                     "GitHub has not said whether the pull request can merge for {unknown_secs}s"
                 );
@@ -3673,6 +3670,7 @@ impl FlowRun {
             }
             return;
         }
+        self.mark_unknown_streak(None);
 
         let stepped_turn = match turn {
             WaitTurn::InLine(ticket) => WaitTurn::Placed(ticket),
