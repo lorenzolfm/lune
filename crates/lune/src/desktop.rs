@@ -10,6 +10,7 @@ use luned::links::Link;
 use crate::alerts::{Alert, Key, Sound};
 use crate::host::{Event, Events, ToLoop};
 use crate::peers::{self, Heard, NO_READER, Peers, Reaching};
+use crate::voiced;
 
 pub fn elsewhere() -> bool {
     ["SSH_CONNECTION", "SSH_TTY"]
@@ -210,6 +211,9 @@ impl Desktop {
     }
 
     pub fn reader(&self) -> Reader<'_> {
+        if let Some(missing) = voiced::MISSING {
+            return Reader::Nobody(missing);
+        }
         match &self.role {
             Role::Holder { .. } => Reader::This,
             Role::Peer(reaching) => Reader::Another(reaching),

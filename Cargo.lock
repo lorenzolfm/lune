@@ -1510,10 +1510,8 @@ dependencies = [
 name = "lune"
 version = "0.3.0"
 dependencies = [
- "alsa",
  "base64 0.22.1",
  "clap",
- "cpal",
  "crossterm",
  "dispatch2",
  "frizbee",
@@ -1521,6 +1519,7 @@ dependencies = [
  "lune-domain",
  "lune-mux",
  "lune-protocol",
+ "lune-voice",
  "lune-waits",
  "luned",
  "notify",
@@ -1528,7 +1527,6 @@ dependencies = [
  "objc2-app-kit",
  "prost",
  "prost-types",
- "ptts",
  "ratatui",
  "rustix",
  "serde",
@@ -1538,11 +1536,9 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
- "transcribe-cpp",
  "tray-icon",
  "unicode-segmentation",
  "unicode-width",
- "xn",
  "zbus",
 ]
 
@@ -1616,6 +1612,17 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-types",
+]
+
+[[package]]
+name = "lune-voice"
+version = "0.3.0"
+dependencies = [
+ "alsa",
+ "cpal",
+ "ptts",
+ "transcribe-cpp",
+ "xn",
 ]
 
 [[package]]

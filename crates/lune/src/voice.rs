@@ -2,12 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SendError, Sender};
 use std::thread;
-use std::time::Duration;
-
-use ptts::checkpoint::read_config;
-use ptts::preprocess::Lang;
-use ptts::synth::{DeviceKind, Quant, Synth};
-use xn::threadpool::{PoolConfig, start_pool_with};
 
 use luned::log;
 
@@ -15,7 +9,7 @@ use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::models::{self, Pin};
-use crate::speaker::{Quiet, Speaker};
+use crate::voiced::{self, Files, Mouth, Quiet};
 
 macro_rules! of_revision {
     ($file:literal) => {
@@ -59,18 +53,12 @@ const PINS: [Pin; 4] = [CONFIG, VOICE, TOKENIZER, WEIGHTS];
 
 pub const BYTES: u64 = models::bytes(&PINS);
 
-const THREADS: usize = 2;
-
-const AHEAD: Duration = Duration::from_secs(2);
-
-const TAIL: Duration = Duration::from_millis(200);
-
 pub fn fetched() -> bool {
-    models::fetched(&PINS)
+    voiced::MISSING.is_some() || models::fetched(&PINS)
 }
 
 pub fn fetch(events: &Events) -> Asking {
-    models::fetch(&PINS, events, Event::VoiceFetched, Speaker::there)
+    models::fetch(&PINS, events, Event::VoiceFetched, voiced::speakers_there)
 }
 
 pub struct Voice {
@@ -88,10 +76,10 @@ impl Voice {
     pub fn start(held: Arc<AtomicBool>) -> Voice {
         let (jobs, taken) = mpsc::channel::<Job>();
         thread::spawn(move || {
-            let mut synth = None;
+            let mut mouth = Mouth::default();
             for job in taken {
                 let Job { text, quiet, ended } = job;
-                ended.pay(read(&mut synth, &text, &quiet));
+                ended.pay(files().and_then(|model| mouth.read(&model, &text, &quiet)));
             }
         });
         Voice { jobs, held }
@@ -139,45 +127,11 @@ impl Drop for Reading {
     }
 }
 
-fn read(synth: &mut Option<Synth>, text: &str, quiet: &Quiet) -> Result<(), String> {
-    if quiet.cut.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let synth = match synth {
-        Some(synth) => synth,
-        None => synth.insert(load()?),
-    };
-    let failed = |error: ptts::Error| format!("the voice failed: {error}");
-    let mut speaker = Speaker::open(synth.sample_rate(), quiet.clone())?;
-    for samples in synth.stream(text).map_err(failed)? {
-        speaker.play(&samples.map_err(failed)?);
-        if !speaker.wait(AHEAD)? {
-            return Ok(());
-        }
-    }
-    if speaker.wait(Duration::ZERO)? {
-        thread::sleep(TAIL);
-    }
-    Ok(())
-}
-
-fn load() -> Result<Synth, String> {
-    start_pool_with(
-        PoolConfig {
-            workers: THREADS - 1,
-            spin_budget: None,
-        },
-        |worker| {
-            thread::spawn(worker);
-        },
-    );
-    let unread = |error: ptts::Error| format!("the voice cannot be read in: {error}");
-    let config = read_config(CONFIG.path()?).map_err(unread)?;
-    let synth = Synth::builder(config, WEIGHTS.path()?, Lang::En)
-        .device(DeviceKind::Cpu)
-        .quant(Quant::Q80)
-        .tokenizer_file(TOKENIZER.path()?)
-        .add_voice("default", VOICE.path()?)
-        .build();
-    synth.map_err(unread)
+fn files() -> Result<Files, String> {
+    Ok(Files {
+        config: CONFIG.path()?,
+        tokenizer: TOKENIZER.path()?,
+        voice: VOICE.path()?,
+        weights: WEIGHTS.path()?,
+    })
 }

@@ -684,7 +684,10 @@ mod tests {
         let at = Instant::now();
         let (mut dictation, _stop) = hearing(true, at);
         assert_eq!(
-            dictation.spoken(Spoken::Ended(Err(speech::UNHEARD.to_owned())), at),
+            dictation.spoken(
+                Spoken::Ended(Err("the microphone heard nothing: is it muted?".to_owned())),
+                at
+            ),
             None
         );
         assert!(!dictation.turning());

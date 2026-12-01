@@ -600,7 +600,7 @@ mod tests {
 
     use super::*;
     use crate::sidebar::COLUMNS;
-    use crate::speaker::Quiet;
+    use crate::voiced::Quiet;
 
     const PID: u32 = 7;
 
