@@ -1116,3 +1116,42 @@ fn the_transcript_of_a_pi_with_its_own_agent_folder_is_read_from_the_file_it_nam
     assert_eq!(rewritten["status"], json!("busy"), "{rewritten}");
     assert_eq!(rewritten["sessionFile"], json!(away_session));
 }
+
+#[test]
+fn the_extension_keeps_a_session_file_exactly_when_luned_takes_it() {
+    let (host, _daemon) = with_pi();
+    let mut pi = Pi::start(&host, "tui");
+    pi.says(&json!({ "load": "01a2215a-a12d-70e9-af3a-ec1a4e09cb88" }));
+    pi.says(&json!({ "type": "session_start", "reason": "startup" }));
+    let bytes_max = lune_domain::projects::PATH_BYTES_MAX;
+    let longest = format!("/{}", "a".repeat(bytes_max - 1));
+    let widest = format!("/{}", "é".repeat((bytes_max - 1) / 2));
+    let named = [
+        "/s/a.jsonl".to_owned(),
+        "/".to_owned(),
+        "s/a.jsonl".to_owned(),
+        String::new(),
+        "/s/a\u{1f}.jsonl".to_owned(),
+        "/s/a\u{7f}.jsonl".to_owned(),
+        "/s/a\u{85}.jsonl".to_owned(),
+        "/s/a\u{9f}.jsonl".to_owned(),
+        "/s/a\u{a0}.jsonl".to_owned(),
+        longest.clone(),
+        format!("{longest}a"),
+        widest.clone(),
+        format!("{widest}é"),
+    ];
+    for (turn, name) in named.iter().enumerate() {
+        pi.says(&json!({ "sessionFile": name }));
+        pi.event(if turn % 2 == 0 {
+            "agent_start"
+        } else {
+            "agent_settled"
+        });
+        let said: Value =
+            serde_json::from_slice(&fs::read(file_of(&host, pi.process.pid())).unwrap()).unwrap();
+        let kept = luned::transcripts::TranscriptFile::parse(name).is_ok();
+        let expected = kept.then(|| json!(name));
+        assert_eq!(said.get("sessionFile"), expected.as_ref(), "{name:?}");
+    }
+}

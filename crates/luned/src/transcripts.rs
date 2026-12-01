@@ -144,24 +144,23 @@ impl Folders {
 pub struct TranscriptFile(PathBuf);
 
 impl TranscriptFile {
-    #[must_use]
-    pub fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Result<Self, &'static str> {
         if text.len() > PATH_BYTES_MAX {
-            return None;
+            return Err("is longer than PATH_BYTES_MAX bytes");
         }
         if text.chars().any(char::is_control) {
-            return None;
+            return Err("has a control character");
         }
         if text == "/" {
-            return None;
+            return Err("is the root folder");
         }
         let path = Path::new(text);
         if !path.is_absolute() {
-            return None;
+            return Err("is not absolute");
         }
         let transcript = TranscriptFile(path.to_owned());
         transcript.assert_bounded();
-        Some(transcript)
+        Ok(transcript)
     }
 
     fn assert_bounded(&self) {
@@ -2560,7 +2559,7 @@ mod tests {
         ] {
             assert_eq!(
                 RunsIn::of(&agents).transcript(TranscriptHarness::Pi, &id),
-                TranscriptFile::parse(path.to_str().unwrap()).as_ref(),
+                TranscriptFile::parse(path.to_str().unwrap()).ok().as_ref(),
                 "a session one agent names keeps its name"
             );
         }
@@ -2608,15 +2607,19 @@ mod tests {
 
     #[test]
     fn a_named_transcript_is_an_absolute_bounded_path_of_plain_characters() {
-        assert!(TranscriptFile::parse("/s/a.jsonl").is_some());
-        assert!(TranscriptFile::parse("s/a.jsonl").is_none());
-        assert!(TranscriptFile::parse("").is_none());
-        assert!(TranscriptFile::parse("/").is_none());
-        assert!(TranscriptFile::parse("/s/a\n.jsonl").is_none());
-        assert!(TranscriptFile::parse("/s/a\u{1b}.jsonl").is_none());
+        assert!(TranscriptFile::parse("/s/a.jsonl").is_ok());
+        assert_eq!(TranscriptFile::parse("s/a.jsonl"), Err("is not absolute"));
+        assert_eq!(TranscriptFile::parse(""), Err("is not absolute"));
+        assert_eq!(TranscriptFile::parse("/"), Err("is the root folder"));
+        let control = Err("has a control character");
+        assert_eq!(TranscriptFile::parse("/s/a\n.jsonl"), control);
+        assert_eq!(TranscriptFile::parse("/s/a\u{1b}.jsonl"), control);
         let longest = format!("/{}", "a".repeat(PATH_BYTES_MAX - 1));
-        assert!(TranscriptFile::parse(&longest).is_some());
-        assert!(TranscriptFile::parse(&format!("{longest}a")).is_none());
+        assert!(TranscriptFile::parse(&longest).is_ok());
+        assert_eq!(
+            TranscriptFile::parse(&format!("{longest}a")),
+            Err("is longer than PATH_BYTES_MAX bytes")
+        );
     }
 
     const TEST_LIMITS: TailLimits =
