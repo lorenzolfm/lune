@@ -69,9 +69,9 @@ use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::machines::{self, Machine};
 use crate::menu::{
-    self, AllKeys, Briefed, Choice, Context, Cwd, Did, Done, Focus, Folder, Hint, InteractiveMenu,
-    Label, Menu, MenuId, Origin, ProjectTarget, PullTarget, Pulls, Ran, Rename, Top, ViewKind,
-    ViewRow, WaitingMenu, Wants, WorktreeRow,
+    self, AllKeys, Begun, Briefed, Choice, Context, Cwd, Did, Done, Focus, Folder, Hint,
+    InteractiveMenu, Label, Menu, MenuId, Origin, ProjectTarget, PullTarget, Pulls, Ran, Rename,
+    Top, ViewKind, ViewRow, WaitingMenu, Wants, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
@@ -3314,7 +3314,7 @@ impl Sidebar {
         action: Action,
         agent: agents::Picked,
     ) -> Asked {
-        self.edit(|state| state.act_in_menu(context, action, agent))
+        self.edit(|state| state.act_in_menu(context, action, agent, Begun::Menu))
     }
 
     pub fn chained(&mut self, done: Done, origin: Origin) -> Asked {
@@ -5675,7 +5675,7 @@ impl SidebarState {
                     match self.lit_closable() {
                         Some((lit, context)) if armed.as_ref() == Some(&lit) => {
                             let agent = self.agent_for(&context);
-                            return self.act_in_menu(&context, lit.action(), agent);
+                            return self.act_in_menu(&context, lit.action(), agent, Begun::Chord);
                         }
                         Some((lit, _)) => self.pend(Pending::Chord(Lead::Close(lit), wait)),
                         None => {}
@@ -6282,14 +6282,20 @@ impl SidebarState {
         );
     }
 
-    fn act_in_menu(&mut self, context: &Context, action: Action, agent: agents::Picked) -> Asked {
+    fn act_in_menu(
+        &mut self,
+        context: &Context,
+        action: Action,
+        agent: agents::Picked,
+        begun: Begun,
+    ) -> Asked {
         self.end_mode();
         let origin = context.origin();
         if Command::of(action) == Some(Command::Quit) {
             Asked::Quit
         } else {
             let number = self.next_menu();
-            let did = Menu::acting(number, context, action, agent);
+            let did = Menu::acting(number, context, action, agent, begun);
             if origin == Origin::Views {
                 let _ = self.let_go();
             }
@@ -19374,6 +19380,39 @@ mod tests {
         assert!(sidebar.open().is_none());
         let why = "menu: lorenzolfm/lune#5: luned does not reach me@vps now";
         assert_eq!(sidebar.notices.newest(), Some(why));
+    }
+
+    #[test]
+    fn d_d_on_an_agent_at_work_asks_and_only_y_says_yes() {
+        let mut sidebar = fresh();
+        let mut host = machines();
+        let views = vec![view(1, 0, "/w/b", "claude"), view(2, 0, "/w/b", "fish")];
+        let agents = vec![agent("main", 1, Status::Waiting, Some("fix"))];
+        host.remotes[0] = remote("nixos", up(vec![session("main", 20, views)], agents));
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Remote(nixos(), view_of("main", 20, 1)));
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        let held =
+            KeyEvent::new_with_kind(KeyCode::Char('d'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        let keys = [(held, "a held second d"), (char('d'), "a third d")];
+        for (key, said) in keys {
+            assert_eq!(sidebar.key(&key, moment(160_000)), Asked::Nothing, "{said}");
+            let lines = screen(&mut sidebar, true, 120, 16);
+            let lines: Vec<&str> = lines.iter().map(|line| line.trim()).collect();
+            assert!(
+                lines.contains(&"Close the view? 1 agent, 1 waiting"),
+                "{said} leaves the question asked: {lines:#?}"
+            );
+        }
+        let there = Asked::Close {
+            on: Machine::Remote(nixos()),
+            act: Act::View(view_key(20, 1)),
+            ticket: 1,
+        };
+        assert_eq!(sidebar.key(&char('y'), moment(160_000)), there);
+        assert!(sidebar.open().is_none());
     }
 
     #[test]
