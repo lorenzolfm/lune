@@ -19,7 +19,7 @@ use luned::{SETTLE, WATCH, parked_watch};
 use prost::Message as _;
 use serde_json::json;
 
-use crate::host::{Daemon, Host, LUNE, start};
+use crate::host::{Daemon, Host, LUNE, shared_script, start};
 use crate::projects::{asked, project};
 
 fn number(pull_request: &api::PullRequest) -> u32 {
@@ -600,18 +600,27 @@ fn git_says_at_once_as_a_checkout_changes_that_keeps_its_refs_in_a_reftable() {
     says_at_once_as_a_checkout_changes("reftable");
 }
 
-#[test]
-fn git_says_at_once_as_a_repository_made_in_another_changes() {
-    let host = Host::new();
+fn src_committed(host: &Host) -> (Scratch, PathBuf, String, Daemon) {
     let tree = scratch();
     let (top, src) = (tree.path(), tree.path().join("src"));
     fs::create_dir(&src).unwrap();
     let cwd = src.display().to_string();
-    let mut daemon = start(host.vars()).unwrap();
-    assert_eq!(watched(&host, &cwd).1, cwd, "src is in no repository yet");
+    let daemon = start(host.vars()).unwrap();
+    assert_eq!(watched(host, &cwd).1, cwd, "src is in no repository yet");
+    fs::write(src.join("lib.rs"), "start\n").unwrap();
     assert!(git(top, &["init", "-q", "-b", "main"]));
-    commit(top, "src/lib.rs", "start\n");
-    eventually("git says how the tree stands", || checkout(&host, &cwd));
+    assert!(git(top, &["add", "src/lib.rs"]));
+    assert!(git(top, &["commit", "-q", "-m", "start"]));
+    eventually("git says src/lib.rs is committed", || {
+        checkout(host, &cwd).filter(|it| it.changes.unwrap_or_default() == Changes::default())
+    });
+    (tree, src, cwd, daemon)
+}
+
+#[test]
+fn git_says_at_once_as_a_repository_made_in_another_changes() {
+    let host = Host::new();
+    let (_tree, src, cwd, mut daemon) = src_committed(&host);
 
     let made = || assert!(git(&src, &["init", "-q", "-b", "inner"]));
     let mut at_once = AtOnce {
@@ -622,6 +631,50 @@ fn git_says_at_once_as_a_repository_made_in_another_changes() {
     at_once.shows("a work tree made in src", made, on_branch("inner"));
     let switched = || assert!(git(&src, &["switch", "-q", "-c", "other"]));
     at_once.shows("a branch checked out in it", switched, on_branch("other"));
+}
+
+#[test]
+fn a_repository_made_in_another_as_luned_asks_where_it_is_is_said_to_be_heard() {
+    let host = Host::new();
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("git"))
+        .find(|it| it.is_file())
+        .expect("git is on the PATH");
+    let (as_if_in, asked) = (host.bin().join("as-if-in"), host.bin().join("asked-where"));
+    let text = format!(
+        r#"if [ -f "{as_if_in}" ]; then
+    case " $* " in
+    *" --show-toplevel --git-dir --git-common-dir "*)
+        if [ -f "{asked}" ]; then
+            rm "{as_if_in}"
+            exec "{real}" "$@"
+        fi
+        : > "{asked}";;
+    esac
+    top=$(cat "{as_if_in}")
+    GIT_DIR="$top/.git" GIT_WORK_TREE="$top" exec "{real}" "$@"
+fi
+exec "{real}" "$@"
+"#,
+        as_if_in = as_if_in.display(),
+        asked = asked.display(),
+        real = real.display(),
+    );
+    shared_script(&host.bin().join("git"), &text);
+    let (tree, src, cwd, mut daemon) = src_committed(&host);
+
+    fs::write(&as_if_in, tree.path().display().to_string()).unwrap();
+    let made = || assert!(git(&src, &["init", "-q", "-b", "inner"]));
+    let mut at_once = AtOnce {
+        daemon: &mut daemon,
+        host: &host,
+        cwd: &cwd,
+    };
+    at_once.shows("a work tree made in src", made, on_branch("inner"));
+    assert!(
+        asked.exists() && !as_if_in.exists(),
+        "git answered from before src was made a repository"
+    );
 }
 
 #[test]
@@ -1133,6 +1186,78 @@ fn gh_is_asked_once_for_the_pull_request_of_each_branch() {
 }
 
 #[test]
+fn a_branch_stopped_mid_rebase_keeps_its_pull_request_and_counts_only_its_own_work() {
+    let host = Host::new();
+    let dir = scratch();
+    let tree = dir.path().to_path_buf();
+    assert!(git(&tree, &["init", "-q", "-b", "main"]));
+    commit(&tree, "base", "a\n");
+    assert!(git(&tree, &["switch", "-q", "-c", "fix"]));
+    commit(&tree, "extra", "e\n");
+    commit(&tree, "base", "fix\n");
+    assert!(git(&tree, &["switch", "-q", "main"]));
+    commit(&tree, "base", "main\n");
+    commit(&tree, "more", "m1\nm2\nm3\n");
+    assert!(git(&tree, &["switch", "-q", "fix"]));
+    host.gh.open(
+        "fix",
+        &json!({
+            "number": 9, "state": "OPEN", "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/9", "mergeable": "CONFLICTING",
+        }),
+    );
+    let cwd = tree.display().to_string();
+    let mut daemon = start(host.vars()).unwrap();
+    watched(&host, &cwd);
+    let stands = || {
+        let head = checkout(&host, &cwd).and_then(|it| it.head);
+        let pull_requests = host.host().pull_requests.into_iter();
+        let number = pull_requests
+            .filter(|it| it.dir == cwd)
+            .map(|it| number(&it))
+            .next();
+        (head, number)
+    };
+    let changed = |added, deleted| Some(api::Changed { added, deleted });
+    let on_fix = (
+        Some(Head::Branch(Branch {
+            name: "fix".to_owned(),
+            upstream: None,
+            changed: changed(2, 1),
+        })),
+        Some(9),
+    );
+    let rebasing = (
+        Some(Head::Rebasing(api::Rebasing {
+            name: "fix".to_owned(),
+            changed: changed(5, 0),
+        })),
+        Some(9),
+    );
+    let shows = |what: &str, wanted: &(Option<Head>, Option<u32>)| {
+        eventually(what, || (stands() == *wanted).then_some(()));
+    };
+    shows("fix shows its pull request and its lines", &on_fix);
+
+    assert!(!git(&tree, &["rebase", "main"]));
+    shows("fix mid-rebase keeps its pull request", &rebasing);
+    assert!(git(&tree, &["rebase", "--abort"]));
+    shows("fix shows as before once the rebase is let go", &on_fix);
+
+    assert!(!git(&tree, &["rebase", "main"]));
+    shows("fix mid-rebase again keeps its pull request", &rebasing);
+    fs::write(tree.join("base"), "fix\n").unwrap();
+    assert!(git(&tree, &["add", "base"]));
+    assert!(git(
+        &tree,
+        &["-c", "core.editor=true", "rebase", "--continue"]
+    ));
+    shows("fix shows as before once the rebase goes on", &on_fix);
+    never_says_from(&mut daemon, "gh says something", &[Tool::Gh]);
+    assert_eq!(host.gh.asked(), ["fix"]);
+}
+
+#[test]
 fn a_branch_shows_the_issue_it_was_made_for_or_the_one_its_pull_request_closes() {
     let host = Host::new();
     let dirs = scratch();
@@ -1304,6 +1429,299 @@ fn pending_checks_are_asked_about_again_soon_and_stand_stale_where_gh_fails() {
         (said.iter().filter(|line| changed(line)).count() != 1).then(|| said.to_vec())
     });
     assert_eq!(host.gh.asked(), ["main"; 3]);
+}
+
+const LISTENED: &str = "--follow --resource https://github.com/owner/repo/pull/7 --event \
+    com.github.pull_request.check_suite.status.changed.v1,\
+    com.github.pull_request.head.changed.v1,\
+    com.github.pull_request.merge_conflict.v1,\
+    com.github.pull_request.state.changed.v1 --timeout 3600s";
+
+fn shown_pull(host: &Host, dir: &str) -> Option<lune_protocol::github::PullRequest> {
+    let pull_requests = host.host().pull_requests.into_iter();
+    let shown = pull_requests.into_iter().find(|it| it.dir == dir)?;
+    Some(lune_protocol::github::PullRequest::of_api(&shown).expect("luned tells a pull request"))
+}
+
+fn alive(pid: u32) -> bool {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    rustix::process::test_kill_process(pid).is_ok()
+}
+
+fn listening(host: &Host, number: u32) -> Vec<u32> {
+    let listens = host.gh.listens().into_iter();
+    let of = listens.filter(|(listened, _)| *listened == number);
+    of.map(|(_, pid)| pid).filter(|pid| alive(*pid)).collect()
+}
+
+fn listens_alone(host: &Host, number: u32) -> u32 {
+    eventually(
+        "gh listens to the pull request's events",
+        || match listening(host, number).as_slice() {
+            [pid] => Some(*pid),
+            _ => None,
+        },
+    )
+}
+
+fn open_pull(number: u32, extra: &serde_json::Value) -> serde_json::Value {
+    let url = format!("https://github.com/owner/repo/pull/{number}");
+    let mut pull = json!({ "number": number, "state": "OPEN", "isDraft": false, "url": url });
+    for (key, value) in extra.as_object().unwrap() {
+        pull[key] = value.clone();
+    }
+    pull
+}
+
+fn asked_at_least(host: &Host, what: &str, count: usize) {
+    eventually(what, || (host.gh.asked().len() >= count).then_some(()));
+}
+
+#[test]
+fn a_pull_request_shows_what_its_events_tell_of_within_seconds() {
+    let host = Host::new();
+    host.gh.stream();
+    let tree = scratch();
+    assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
+    commit(tree.path(), "README", "start\n");
+    host.gh
+        .open("main", &open_pull(7, &json!({ "mergeable": "MERGEABLE" })));
+    let cwd = tree.path().display().to_string();
+    let _daemon = start(host.vars()).unwrap();
+    watched(&host, &cwd);
+    let shows = |what: &str, wanted: &dyn Fn(&lune_protocol::github::PullRequest) -> bool| {
+        eventually(what, || {
+            shown_pull(&host, &cwd).filter(|it| wanted(it)).map(|_| ())
+        });
+    };
+    shows("the pull request shows", &|it| it.is_open());
+    let listener = listens_alone(&host, 7);
+    assert_eq!(
+        host.gh.listened_with(),
+        [format!("event listen {LISTENED}")]
+    );
+    asked_at_least(&host, "gh is asked again once the stream listens", 2);
+
+    host.gh.open(
+        "main",
+        &open_pull(7, &json!({ "mergeable": "CONFLICTING" })),
+    );
+    host.gh
+        .tell(7, r#"{"type":"com.github.pull_request.merge_conflict.v1"}"#);
+    shows("the conflict an event told of shows", &|it| {
+        it.has_conflicts()
+    });
+
+    host.gh.open(
+        "main",
+        &open_pull(7, &json!({ "mergeable": "MERGEABLE", "isDraft": true })),
+    );
+    host.gh.tell(7, "reconnect");
+    shows("what changed as the stream reconnected shows", &|it| {
+        matches!(
+            it.state,
+            lune_protocol::github::State::Open { draft: true, .. }
+        )
+    });
+    assert_eq!(
+        listening(&host, 7),
+        [listener],
+        "one stream listened throughout"
+    );
+
+    let merged = json!({
+        "number": 7, "state": "MERGED", "isDraft": false,
+        "url": "https://github.com/owner/repo/pull/7",
+    });
+    host.gh.open("main", &merged);
+    host.gh
+        .tell(7, r#"{"type":"com.github.pull_request.state.changed.v1"}"#);
+    shows("the merge an event told of shows", &|it| it.is_merged());
+    eventually("the stream of a merged pull request ends", || {
+        (!alive(listener)).then_some(())
+    });
+}
+
+#[test]
+fn a_stream_ends_with_its_worktree_and_with_luned() {
+    let host = Host::new();
+    host.gh.stream();
+    let tree = scratch();
+    assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
+    commit(tree.path(), "README", "start\n");
+    host.gh.open("main", &open_pull(7, &json!({})));
+    let cwd = tree.path().display().to_string();
+    let mut daemon = start(host.vars()).unwrap();
+    let (id, _) = watched(&host, &cwd);
+    let first = listens_alone(&host, 7);
+
+    forgotten(&host, id);
+    eventually("the stream of a forgotten worktree ends", || {
+        (!alive(first)).then_some(())
+    });
+
+    watched(&host, &cwd);
+    let second = listens_alone(&host, 7);
+    assert_ne!(first, second);
+    fs::remove_file(host.folder().join("luned.sock")).unwrap();
+    daemon.ended("luned ends as its socket goes");
+    eventually("the stream ends with luned", || {
+        (!alive(second)).then_some(())
+    });
+    lune_waits::never("luned says the stream it ended broke", || {
+        let said = daemon.said();
+        let broke = said.iter().find(|line| line.contains("gh event listen"));
+        broke.cloned()
+    });
+}
+
+#[test]
+fn a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does() {
+    let host = Host::new();
+    host.gh.stream();
+    let tree = scratch();
+    assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
+    commit(tree.path(), "README", "start\n");
+    host.gh.open("main", &open_pull(7, &json!({})));
+    let cwd = tree.path().display().to_string();
+    let mut daemon = start(host.vars()).unwrap();
+    watched(&host, &cwd);
+    let first = listens_alone(&host, 7);
+    asked_at_least(&host, "gh is asked again once the stream listens", 2);
+    let asked = host.gh.asked().len();
+
+    host.gh.tell(7, "broke");
+    let broke = "gh event listen on https://github.com/owner/repo/pull/7 said \
+        \"stream error: connection reset by peer\", so it is polled until it listens again";
+    daemon.says("luned says the stream broke", |line| line.ends_with(broke));
+    eventually("the broken stream ends", || (!alive(first)).then_some(()));
+    let second = listens_alone(&host, 7);
+    assert_ne!(first, second);
+    asked_at_least(
+        &host,
+        "gh is asked once the stream listens again",
+        asked + 1,
+    );
+}
+
+#[test]
+fn pull_requests_are_polled_where_gh_does_not_listen() {
+    for refused in [
+        "unknown command \"event\" for \"gh\"",
+        "HTTP 403: Forbidden (https://api.github.com/event-subscriptions)",
+    ] {
+        let host = Host::new();
+        host.gh.stream();
+        host.gh.refuse_listens(refused);
+        let tree = scratch();
+        assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
+        commit(tree.path(), "README", "start\n");
+        let rollup =
+            json!([{ "__typename": "StatusContext", "context": "ci", "state": "PENDING" }]);
+        host.gh.open(
+            "main",
+            &open_pull(7, &json!({ "statusCheckRollup": rollup })),
+        );
+        let cwd = tree.path().display().to_string();
+        let mut daemon = start(host.vars()).unwrap();
+        watched(&host, &cwd);
+        let said = format!("gh event listen said {refused:?}, so pull requests are polled");
+        daemon.says("luned says gh does not listen", |line| {
+            line.ends_with(&said)
+        });
+
+        asked_at_least(&host, "gh is polled as before", 2);
+        assert!(shown_pull(&host, &cwd).is_some_and(|it| it.is_pending()));
+        let told = daemon
+            .said()
+            .iter()
+            .filter(|line| line.ends_with(&said))
+            .count();
+        assert_eq!(told, 1, "luned says it once: {:?}", daemon.said());
+        assert_eq!(
+            host.gh.listens().len(),
+            1,
+            "gh is not asked to listen again soon"
+        );
+    }
+}
+
+#[test]
+fn streams_are_bounded_and_none_listens_off_github_com() {
+    let host = Host::new();
+    host.gh.stream();
+    let dirs = scratch();
+    let numbers: Vec<u32> = (1..=9).collect();
+    let mut watching = Vec::new();
+    for number in &numbers {
+        let branch = format!("b{number}");
+        let dir = dirs.path().join(&branch);
+        fs::create_dir(&dir).unwrap();
+        assert!(git(&dir, &["init", "-q", "-b", &branch]));
+        commit(&dir, "README", "start\n");
+        host.gh.open(&branch, &open_pull(*number, &json!({})));
+        watching.push(dir.display().to_string());
+    }
+    let elsewhere = dirs.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    assert!(git(&elsewhere, &["init", "-q", "-b", "elsewhere"]));
+    commit(&elsewhere, "README", "start\n");
+    let page = "https://ghe.example.com/owner/repo/pull/10";
+    host.gh.open(
+        "elsewhere",
+        &json!({ "number": 10, "state": "OPEN", "isDraft": false, "url": page }),
+    );
+    let elsewhere = elsewhere.display().to_string();
+    watching.push(elsewhere.clone());
+    let _daemon = start(host.vars()).unwrap();
+    for dir in &watching {
+        watched(&host, dir);
+    }
+    eventually("the pull request off github.com shows", || {
+        shown_pull(&host, &elsewhere).map(|_| ())
+    });
+    let live = || -> Vec<u32> {
+        let listens = host.gh.listens().into_iter();
+        let mut live: Vec<u32> = listens
+            .filter(|(_, pid)| alive(*pid))
+            .map(|(number, _)| number)
+            .collect();
+        live.sort_unstable();
+        live
+    };
+    eventually("eight streams listen", || (live().len() == 8).then_some(()));
+    lune_waits::never("a ninth stream listens", || {
+        let live = live();
+        (live.len() != 8).then_some(live)
+    });
+    let unheard = numbers
+        .iter()
+        .copied()
+        .find(|number| !live().contains(number))
+        .unwrap();
+    let heard = live()[0];
+    let branch = format!("b{heard}");
+    eventually("gh is asked again once the stream listens", || {
+        let asked = host.gh.asked().into_iter().filter(|asked| *asked == branch);
+        (asked.count() >= 2).then_some(())
+    });
+    let merged = json!({
+        "number": heard, "state": "MERGED", "isDraft": false,
+        "url": format!("https://github.com/owner/repo/pull/{heard}"),
+    });
+    host.gh.open(&branch, &merged);
+    host.gh.tell(
+        heard,
+        r#"{"type":"com.github.pull_request.state.changed.v1"}"#,
+    );
+    eventually("the pull request left unheard is listened to", || {
+        let live = live();
+        (live.contains(&unheard) && !live.contains(&heard)).then_some(())
+    });
+    assert!(
+        !host.gh.listens().iter().any(|(number, _)| *number == 10),
+        "no stream listens off github.com"
+    );
 }
 
 const PARENT: &str = "github.com/upstream/repo";

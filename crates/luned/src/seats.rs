@@ -2,10 +2,16 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use lune_domain::mux::TerminalKey;
-use lune_protocol::unread::Unplaced;
+use lune_protocol::unread::{self, Unplaced};
 
-pub use crate::agent::Unread;
-use crate::api::{Agent, UnreadFile};
+use crate::api::{Agent, Harness, UnreadFile};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unread {
+    pub pid: u32,
+    pub terminal: Option<TerminalKey>,
+    pub harness: Harness,
+}
 
 #[must_use]
 pub fn seated(agents: &[Agent]) -> HashMap<TerminalKey, &Agent> {
@@ -32,14 +38,14 @@ pub fn seated(agents: &[Agent]) -> HashMap<TerminalKey, &Agent> {
 
 pub fn unread(told: u32, files: &[UnreadFile]) -> Result<Vec<Unread>, Unplaced> {
     let listed = u32::try_from(files.len()).unwrap_or(u32::MAX);
-    let unread_count = told.max(listed);
-    let mut unplaced = unread_count - listed;
+    let mut unplaced = told.saturating_sub(listed);
     let mut placed = Vec::with_capacity(files.len());
     for file in files {
         match file.terminal.as_ref().map(TerminalKey::of).transpose() {
             Ok(terminal) => placed.push(Unread {
                 pid: file.pid,
                 terminal,
+                harness: file.runs_in(),
             }),
             Err(_) => unplaced += 1,
         }
@@ -47,9 +53,9 @@ pub fn unread(told: u32, files: &[UnreadFile]) -> Result<Vec<Unread>, Unplaced> 
     let Some(unplaced) = NonZeroU32::new(unplaced) else {
         return Ok(placed);
     };
-    let unread_count =
-        NonZeroU32::new(unread_count).expect("a file it cannot place is one it cannot read");
-    Err(Unplaced::new(unread_count, unplaced))
+    let unread =
+        unread::Unread::of(told, files).expect("a file it cannot place is one it cannot read");
+    Err(Unplaced::new(unread, unplaced))
 }
 
 #[cfg(test)]
@@ -62,12 +68,13 @@ mod tests {
         UnreadFile {
             pid,
             terminal: None,
+            harness: Some(api::Harness::Pi.into()),
         }
     }
 
-    fn unplaced(unread: u32, unplaced: u32) -> Unplaced {
-        let count = |count| NonZeroU32::new(count).unwrap();
-        Unplaced::new(count(unread), count(unplaced))
+    fn unplaced(told: u32, files: &[UnreadFile], unplaced: u32) -> Unplaced {
+        let unread = unread::Unread::of(told, files).unwrap();
+        Unplaced::new(unread, NonZeroU32::new(unplaced).unwrap())
     }
 
     fn key(id: u32, made: u64) -> TerminalKey {
@@ -91,10 +98,12 @@ mod tests {
             Unread {
                 pid: 10,
                 terminal: Some(key(3, 60)),
+                harness: api::Harness::Pi,
             },
             Unread {
                 pid: 11,
                 terminal: None,
+                harness: api::Harness::Pi,
             },
         ];
         assert_eq!(unread(2, &placed), Ok(seats));
@@ -104,9 +113,21 @@ mod tests {
             terminal: Some(api::TerminalKey { id: 0, ..said }),
             ..file(10)
         }];
-        assert_eq!(unread(1, &lost), Err(unplaced(1, 1)));
-        assert_eq!(unread(3, &[]), Err(unplaced(3, 3)));
-        assert_eq!(unread(3, &lost), Err(unplaced(3, 3)));
+        assert_eq!(unread(1, &lost), Err(unplaced(1, &lost, 1)));
+        assert_eq!(unread(3, &[]), Err(unplaced(3, &[], 3)));
+        assert_eq!(unread(3, &lost), Err(unplaced(3, &lost, 3)));
+        let unsaid = UnreadFile {
+            harness: None,
+            ..file(12)
+        };
+        assert_eq!(
+            unread(1, std::slice::from_ref(&unsaid)),
+            Ok(vec![Unread {
+                pid: 12,
+                terminal: None,
+                harness: api::Harness::ClaudeCode,
+            }])
+        );
     }
 
     #[test]
@@ -121,7 +142,8 @@ mod tests {
             unread(1, &placed),
             Ok(vec![Unread {
                 pid: 10,
-                terminal: Some(key(7, 60))
+                terminal: Some(key(7, 60)),
+                harness: api::Harness::Pi,
             }])
         );
 
@@ -132,7 +154,11 @@ mod tests {
         });
         for unplaceable in [zero, unmade] {
             let files = std::slice::from_ref(&unplaceable);
-            assert_eq!(unread(1, files), Err(unplaced(1, 1)), "{unplaceable:?}");
+            assert_eq!(
+                unread(1, files),
+                Err(unplaced(1, files, 1)),
+                "{unplaceable:?}"
+            );
         }
     }
 

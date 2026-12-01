@@ -12,6 +12,7 @@ use crate::agent::{Agent, SeenAgent, Sighting};
 use crate::api;
 use crate::api::agent::{ReportedStatus, Status as LegacyStatus, WaitingFor as Waits};
 use crate::process::AgentId;
+use crate::transcripts::TranscriptFile;
 
 pub const SOURCE_AGENTS_MAX: usize = 1024;
 
@@ -248,6 +249,19 @@ impl ReportedAgent {
     #[must_use]
     pub fn with_telemetry(mut self, telemetry: Option<AgentTelemetry>) -> Self {
         self.seen.telemetry = telemetry;
+        self
+    }
+
+    #[must_use]
+    pub fn with_transcript(mut self, transcript: Option<TranscriptFile>) -> Self {
+        if transcript.is_some() {
+            assert_eq!(
+                self.seen.harness,
+                Harness::Pi,
+                "only pi names its transcript"
+            );
+        }
+        self.seen.transcript = transcript;
         self
     }
 
@@ -511,6 +525,7 @@ impl Statuses {
             name: seen.name.clone(),
             entrypoint: seen.entrypoint.clone(),
             terminal: seen.terminal,
+            transcript: seen.transcript.clone(),
         }
     }
 }

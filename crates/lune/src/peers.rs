@@ -15,7 +15,7 @@ use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
 
 use crate::alerts::Key;
 use crate::aloud::NothingToRead;
-use crate::host::Event;
+use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
 
 const LOCK: &str = "alerts.lock";
@@ -216,7 +216,7 @@ fn checked(path: &Path) -> Result<PathBuf, String> {
     Ok(folder.path().to_owned())
 }
 
-pub fn wait(events: Sender<Event>, luned: Result<PathBuf, String>) {
+pub fn wait(events: ToLoop, luned: Result<PathBuf, String>) {
     thread::spawn(move || {
         if let Err(why) = luned.and_then(|folder| take(&folder, &events)) {
             let why = format!("no notifications, and nothing read aloud: {why}");
@@ -225,7 +225,7 @@ pub fn wait(events: Sender<Event>, luned: Result<PathBuf, String>) {
     });
 }
 
-fn take(path: &Path, events: &Sender<Event>) -> Result<(), String> {
+fn take(path: &Path, events: &ToLoop) -> Result<(), String> {
     let folder = checked(path)?;
     let at = folder.join(LOCK);
     let lock = File::create(&at).map_err(|error| format!("{}: {error}", at.display()))?;
@@ -247,11 +247,11 @@ fn take(path: &Path, events: &Sender<Event>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn listening(socket: &Path, events: &Sender<Event>) -> Result<(), String> {
-    listen(socket, events.clone()).map_err(|error| format!("{}: {error}", socket.display()))
+pub fn listening(socket: &Path, events: &Events) -> Result<(), String> {
+    listen(socket, events.to_loop()).map_err(|error| format!("{}: {error}", socket.display()))
 }
 
-fn listen(socket: &Path, events: Sender<Event>) -> io::Result<()> {
+fn listen(socket: &Path, events: ToLoop) -> io::Result<()> {
     let _ = fs::remove_file(socket);
     let listener = UnixListener::bind(socket)?;
     thread::spawn(move || {
@@ -273,7 +273,7 @@ fn listen(socket: &Path, events: Sender<Event>) -> io::Result<()> {
     Ok(())
 }
 
-fn hear(number: u64, stream: UnixStream, events: &Sender<Event>) {
+fn hear(number: u64, stream: UnixStream, events: &ToLoop) {
     for line in lines(stream, ToHolder::parse) {
         let event = match line {
             ToHolder::Clicked(key) => Event::Clicked(key),
@@ -472,7 +472,7 @@ enum Tell {
 }
 
 impl Reaching {
-    pub fn to(socket: PathBuf, focused: bool, events: Sender<Event>) -> Reaching {
+    pub fn to(socket: PathBuf, focused: bool, events: ToLoop) -> Reaching {
         let (told, telling) = mpsc::channel();
         thread::spawn(move || reach(&socket, &telling, focused, &events));
         Reaching {
@@ -515,11 +515,11 @@ impl Reaching {
     }
 }
 
-fn unreached(events: &Sender<Event>) {
+fn unreached(events: &ToLoop) {
     let _ = events.send(Event::Notice(NO_READER.to_owned()));
 }
 
-fn reach(socket: &Path, telling: &Receiver<Tell>, mut focused: bool, events: &Sender<Event>) {
+fn reach(socket: &Path, telling: &Receiver<Tell>, mut focused: bool, events: &ToLoop) {
     let (mut looks, mut dictating) = (Vec::new(), false);
     loop {
         if let Ok(stream) = UnixStream::connect(socket)
@@ -551,7 +551,7 @@ fn talk(
     focused: &mut bool,
     looks: &mut Vec<Key>,
     dictating: &mut bool,
-    events: &Sender<Event>,
+    events: &ToLoop,
 ) -> bool {
     let _ = stream.set_write_timeout(Some(WRITES));
     let gone = Arc::new(AtomicBool::new(false));
@@ -789,11 +789,11 @@ mod tests {
     fn another_lune_tells_the_one_that_holds_the_lock_where_it_looks() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (clicks, heard_clicks) = mpsc::channel();
-        let mut reaching = Reaching::to(socket.clone(), true, clicks);
+        let (clicks, heard_clicks) = crate::host::events();
+        let mut reaching = Reaching::to(socket.clone(), true, clicks.to_loop());
         reaching.looks(&[key(41)]);
-        let (events, heard) = mpsc::channel();
-        listen(&socket, events).expect("it listens");
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("it listens");
 
         let mut peers = Peers::default();
         let (number, Peered::Came(stream)) = next(&heard) else {
@@ -864,8 +864,8 @@ mod tests {
     fn an_older_lune_s_window_is_not_taken_to_have_the_focus() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (events, heard) = mpsc::channel();
-        listen(&socket, events).expect("it listens");
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("it listens");
         let mut older = UnixStream::connect(&socket).expect("it reaches the one that listens");
         older.write_all(b"looks\nfocused\n").expect("it tells");
 
@@ -891,10 +891,10 @@ mod tests {
     fn the_key_that_stops_reaches_the_lune_that_holds_the_lock() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (events, heard) = mpsc::channel();
-        listen(&socket, events).expect("it listens");
-        let (clicks, _clicked) = mpsc::channel();
-        let reaching = Reaching::to(socket, false, clicks);
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("it listens");
+        let (clicks, _clicked) = crate::host::events();
+        let reaching = Reaching::to(socket, false, clicks.to_loop());
         reaching.stopped();
         let stops = |event| matches!(event, Event::StopAloud).then_some(());
         let () = Patience::begun().heard_first("the key that stops", &heard, stops);
@@ -904,10 +904,10 @@ mod tests {
     fn a_brief_to_read_reaches_the_lune_that_holds_the_lock() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (events, heard) = mpsc::channel();
-        listen(&socket, events).expect("it listens");
-        let (clicks, _clicked) = mpsc::channel();
-        let reaching = Reaching::to(socket, false, clicks);
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("it listens");
+        let (clicks, _clicked) = crate::host::events();
+        let reaching = Reaching::to(socket, false, clicks.to_loop());
         let brief = "You have 1 session open:\n- lune: done é";
         reaching.brief(brief);
         let briefs = |event| match event {
@@ -929,8 +929,8 @@ mod tests {
     fn a_key_of_what_is_read_aloud_that_reaches_no_lune_says_so() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (events, heard) = mpsc::channel();
-        let reaching = Reaching::to(socket.clone(), false, events);
+        let (events, heard) = crate::host::events();
+        let reaching = Reaching::to(socket.clone(), false, events.to_loop());
         reaching.stopped();
         assert_eq!(note(&heard), NO_READER);
         reaching.selected("words");
@@ -971,14 +971,14 @@ mod tests {
     fn the_lune_that_holds_the_lock_tells_only_the_one_that_asked_it_has_nothing_to_read() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (events, heard) = mpsc::channel();
-        listen(&socket, events).expect("it listens");
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("it listens");
         let mut peers = Peers::default();
-        let (asker_events, asker_heard) = mpsc::channel();
-        let asker = Reaching::to(socket.clone(), false, asker_events);
+        let (asker_events, asker_heard) = crate::host::events();
+        let asker = Reaching::to(socket.clone(), false, asker_events.to_loop());
         let asker_number = came(&heard, &mut peers);
-        let (other_events, other_heard) = mpsc::channel();
-        let _other = Reaching::to(socket, false, other_events);
+        let (other_events, other_heard) = crate::host::events();
+        let _other = Reaching::to(socket, false, other_events.to_loop());
         assert_ne!(came(&heard, &mut peers), asker_number);
 
         asker.selected("");
@@ -1011,13 +1011,13 @@ mod tests {
     fn a_lune_that_stopped_reading_until_a_line_to_it_failed_is_heard_again() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (events, heard) = mpsc::channel();
-        listen(&socket, events).expect("it listens");
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("it listens");
         let (stop, stopped) = mpsc::channel();
         let relayed = folder.path().join("relayed.sock");
         relay(&relayed, socket, stopped);
-        let (clicks, _clicked) = mpsc::channel();
-        let mut reaching = Reaching::to(relayed, true, clicks);
+        let (clicks, _clicked) = crate::host::events();
+        let mut reaching = Reaching::to(relayed, true, clicks.to_loop());
         reaching.looks(&[key(41)]);
         reaching.dictating(true);
 
@@ -1040,9 +1040,9 @@ mod tests {
     fn socket_after_waiting(path: &Path, change: impl FnOnce()) -> Result<PathBuf, String> {
         let another = File::create(checked(path).expect("a folder").join(LOCK)).expect("a lock");
         another.try_lock().expect("another holds it");
-        let (events, heard) = mpsc::channel();
+        let (events, heard) = crate::host::events();
         let taking = path.to_owned();
-        thread::spawn(move || take(&taking, &events));
+        thread::spawn(move || take(&taking, &events.to_loop()));
         let waits = lune_waits::heard("it finds the lock held", &heard);
         assert!(matches!(waits, Event::Peers(Heard::Peering(_))));
         change();
@@ -1076,11 +1076,11 @@ mod tests {
     fn the_lune_that_holds_the_lock_knows_you_dictate_in_another_until_it_goes() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (clicks, _clicked) = mpsc::channel();
-        let mut reaching = Reaching::to(socket.clone(), false, clicks);
+        let (clicks, _clicked) = crate::host::events();
+        let mut reaching = Reaching::to(socket.clone(), false, clicks.to_loop());
         reaching.dictating(true);
-        let (events, heard) = mpsc::channel();
-        listen(&socket, events).expect("it listens");
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("it listens");
 
         let mut peers = Peers::default();
         assert!(!peers.dictating());
@@ -1098,16 +1098,16 @@ mod tests {
     fn a_lune_that_comes_to_hold_the_lock_is_told_you_dictate_in_another() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (clicks, _clicked) = mpsc::channel();
-        let mut reaching = Reaching::to(socket.clone(), false, clicks);
+        let (clicks, _clicked) = crate::host::events();
+        let mut reaching = Reaching::to(socket.clone(), false, clicks.to_loop());
         let first = UnixListener::bind(&socket).expect("it listens");
         let (stream, _) = first.accept().expect("the other comes");
         reaching.dictating(true);
         assert!(lines(stream, ToHolder::parse).any(|line| line == ToHolder::Dictating(true)));
         drop(first);
 
-        let (events, heard) = mpsc::channel();
-        listen(&socket, events).expect("another listens");
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("another listens");
         let mut second = Peers::default();
         hear_until(&heard, &mut second, Peers::dictating);
     }
@@ -1116,8 +1116,8 @@ mod tests {
     fn the_tray_tells_the_holder_where_to_go() {
         let folder = tempfile::tempdir().expect("a folder");
         assert!(go(folder.path(), &going(None, None)).is_err());
-        let (events, heard) = mpsc::channel();
-        listen(&folder.path().join(SOCKET), events).expect("it listens");
+        let (events, heard) = crate::host::events();
+        listen(&folder.path().join(SOCKET), events.to_loop()).expect("it listens");
         let far = going(Some(9), Some("me@my-vps"));
         go(folder.path(), &far).expect("it is told");
         let gone = Patience::begun().heard_first("where to go", &heard, |event| match event {
@@ -1131,8 +1131,8 @@ mod tests {
     fn a_click_told_on_the_socket_is_the_click_of_its_agent() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(SOCKET);
-        let (events, heard) = mpsc::channel();
-        listen(&socket, events).expect("it listens");
+        let (events, heard) = crate::host::events();
+        listen(&socket, events.to_loop()).expect("it listens");
         assert!(tell(&socket, "lune-x").is_err());
         UnixStream::connect(&socket)
             .unwrap()

@@ -42,6 +42,7 @@ service Daemon {
   rpc StartFlow(StartFlowRequest) returns (FlowStateResponse);
   rpc ControlFlow(ControlFlowRequest) returns (FlowStateResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
+  rpc Hardware(HardwareRequest) returns (HardwareResponse);
 }
 
 message On {
@@ -445,6 +446,7 @@ message Checkout {
   oneof head {
     google.protobuf.Empty detached = 1;
     Branch branch = 2;
+    Rebasing rebasing = 6;
   }
   Changes changes = 3;
   uint32 stashes = 4;
@@ -455,6 +457,11 @@ message Branch {
   string name = 1;
   Upstream upstream = 2;
   Changed changed = 3;
+}
+
+message Rebasing {
+  string name = 1;
+  Changed changed = 2;
 }
 
 message Changed {
@@ -547,6 +554,7 @@ message ListAgentsResponse {
 message UnreadFile {
   uint32 pid = 1;
   TerminalKey terminal = 2;
+  optional Harness harness = 3;
 }
 
 message Agent {
@@ -1644,4 +1652,13 @@ message ListFlowsResponse {
   repeated FlowSummary flows = 1;
   repeated string defined_flows = 2;
   repeated string config_warnings = 3;
+}
+
+message HardwareRequest {
+  On on = 1;
+}
+
+message HardwareResponse {
+  uint32 cpu_permille = 1;
+  uint32 memory_permille = 2;
 }

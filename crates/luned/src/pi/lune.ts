@@ -14,6 +14,9 @@ const FOLDER = "LUNE_FOLDER";
 const FILE_BYTES_MAX = 64 * 1024;
 const MESSAGE_BYTES_MAX = 1024;
 const MESSAGE_RAW_CODE_UNITS_MAX = MESSAGE_BYTES_MAX * 4;
+const NAME_BYTES_MAX = 1024;
+const NAME_RAW_CODE_UNITS_MAX = NAME_BYTES_MAX * 4;
+const PATH_BYTES_MAX = 4096;
 const OSC7577_TOKEN_VAR = "OSC7577_TOKEN";
 const OSC7577_PAYLOAD_BYTES_MAX = 2048;
 const OSC7577_TOKEN_LEN_MIN = 22;
@@ -51,6 +54,8 @@ const PI_RESUME_FLAGS: Readonly<Record<string, ResumeFlagSpec>> = {
   "-r": { action: "drop", values: "none" },
   "--resume": { action: "drop", values: "none" },
   "--fork": { action: "drop", values: "one" },
+  "-n": { action: "drop", values: "one" },
+  "--name": { action: "drop", values: "one" },
   "--session": { action: "drop", values: "one" },
 };
 
@@ -287,6 +292,7 @@ type SessionIdentity = {
   readonly sessionId: string;
   readonly cwd: string;
   readonly mode?: string;
+  readonly sessionFile?: string;
 };
 
 type RestingReport =
@@ -316,9 +322,14 @@ type TelemetrySnapshot = {
   readonly costUsd?: number;
 };
 
+declare const piName: unique symbol;
+
+type PiName = string & { readonly [piName]: true };
+
 type Snapshot = {
   readonly phase: Phase;
   readonly promptOpen: boolean;
+  readonly name?: PiName;
   readonly telemetry?: TelemetrySnapshot;
 };
 
@@ -362,9 +373,11 @@ type OutboundFile = OutboundReport & {
   readonly cwd: string;
   readonly statusSince: number;
   readonly mode?: string;
+  readonly sessionFile?: string;
   readonly procStart?: string;
   readonly phase: PersistedPhase;
   readonly promptOpen: boolean;
+  readonly name?: PiName;
   readonly telemetry?: TelemetrySnapshot;
 };
 
@@ -395,6 +408,8 @@ type Context = {
   };
   sessionManager: {
     getSessionId(): string;
+    getSessionName?: () => string | undefined;
+    getSessionFile?: () => string | undefined;
     getEntries?: () => readonly unknown[];
   };
   getContextUsage?: () =>
@@ -426,6 +441,7 @@ type PiEvents = {
   model_select: Record<string, never>;
   thinking_level_select: Record<string, never>;
   session_compact: Record<string, never>;
+  session_info_changed: { readonly name?: string };
   agent_settled: { readonly aborted?: boolean };
   ui_prompt_start: Record<string, never>;
   ui_prompt_end: Record<string, never>;
@@ -456,18 +472,36 @@ function procStart(): string | undefined {
   return field !== undefined && field.length > 0 ? field : undefined;
 }
 
+function parseSessionFile(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  if (!raw.startsWith("/")) return undefined;
+  if (raw === "/") return undefined;
+  if (Buffer.byteLength(raw, "utf8") > PATH_BYTES_MAX) return undefined;
+  if (hasControlChar(raw)) return undefined;
+  return raw;
+}
+
 function parseIdentity(ctx: Context): SessionIdentity | undefined {
   const sessionId = quietly(() => ctx.sessionManager.getSessionId());
   if (typeof sessionId !== "string" || sessionId.trim().length === 0) return undefined;
   if (typeof ctx.cwd !== "string" || !ctx.cwd.startsWith("/")) return undefined;
   if (ctx.mode !== undefined && typeof ctx.mode !== "string") return undefined;
-  return ctx.mode !== undefined
-    ? { sessionId, cwd: ctx.cwd, mode: ctx.mode }
-    : { sessionId, cwd: ctx.cwd };
+  const sessionFile = parseSessionFile(quietly(() => ctx.sessionManager.getSessionFile?.()));
+  return {
+    sessionId,
+    cwd: ctx.cwd,
+    ...(ctx.mode !== undefined ? { mode: ctx.mode } : {}),
+    ...(sessionFile !== undefined ? { sessionFile } : {}),
+  };
 }
 
 function sameIdentity(a: SessionIdentity, b: SessionIdentity): boolean {
-  return a.sessionId === b.sessionId && a.cwd === b.cwd && a.mode === b.mode;
+  return (
+    a.sessionId === b.sessionId &&
+    a.cwd === b.cwd &&
+    a.mode === b.mode &&
+    a.sessionFile === b.sessionFile
+  );
 }
 
 function errorReport(raw: unknown): RestingReport {
@@ -536,9 +570,11 @@ function serializeOutbound(
     ...report,
     statusSince: since,
     ...(identity.mode !== undefined ? { mode: identity.mode } : {}),
+    ...(identity.sessionFile !== undefined ? { sessionFile: identity.sessionFile } : {}),
     ...(started !== undefined ? { procStart: started } : {}),
     phase: serializePhase(snapshot.phase),
     promptOpen: snapshot.promptOpen,
+    ...(snapshot.name !== undefined ? { name: snapshot.name } : {}),
     ...(snapshot.telemetry !== undefined ? { telemetry: snapshot.telemetry } : {}),
   };
 }
@@ -660,6 +696,7 @@ function sameTelemetry(
 function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
   return (
     a.promptOpen === b.promptOpen &&
+    a.name === b.name &&
     samePhase(a.phase, b.phase) &&
     sameTelemetry(a.telemetry, b.telemetry)
   );
@@ -799,6 +836,17 @@ function readSessionCost(ctx: Context): number | undefined {
   return found ? total : undefined;
 }
 
+function parseName(raw: unknown): PiName | undefined {
+  if (typeof raw !== "string" || raw.length > NAME_RAW_CODE_UNITS_MAX) return undefined;
+  const name = nonEmptyTrimmed(raw);
+  if (name === undefined || !name.isWellFormed()) return undefined;
+  return Buffer.byteLength(name, "utf8") <= NAME_BYTES_MAX ? (name as PiName) : undefined;
+}
+
+function readName(ctx: Context): PiName | undefined {
+  return parseName(quietly(() => ctx.sessionManager.getSessionName?.()));
+}
+
 function readTelemetry(
   pi: Pi,
   ctx: Context,
@@ -870,6 +918,9 @@ function snapshotInFile(ctx: Context, started: string | undefined): RestoredSnap
   if (started !== undefined ? parsed["procStart"] !== started : parsed["procStart"] !== undefined) {
     return undefined;
   }
+  const savedFile = parsed["sessionFile"];
+  if (savedFile !== undefined && savedFile !== identity.sessionFile) return undefined;
+  const savedFileCurrent = savedFile === identity.sessionFile;
   const since = parsed["statusSince"];
   if (typeof since !== "number" || !Number.isSafeInteger(since) || since < 0) return undefined;
   const report = parseReport(parsed["status"], parsed["statusMessage"]);
@@ -882,15 +933,20 @@ function snapshotInFile(ctx: Context, started: string | undefined): RestoredSnap
     const projected = currentReport(phase, promptOpen);
     if (!sameReport(report, projected)) return undefined;
     const persistedTelemetry = parsePersistedTelemetry(parsed["telemetry"]);
+    const name = parseName(parsed["name"]);
     const snapshot: Snapshot = {
       phase,
       promptOpen,
+      ...(name !== undefined ? { name } : {}),
       ...(persistedTelemetry.valid && persistedTelemetry.value !== undefined
         ? { telemetry: persistedTelemetry.value }
         : {}),
     };
     const kind =
-      persistedTelemetry.valid && isCanonicalReportFields(parsed, projected)
+      persistedTelemetry.valid &&
+      savedFileCurrent &&
+      parsed["name"] === name &&
+      isCanonicalReportFields(parsed, projected)
         ? "exact"
         : "needsRewrite";
     return { kind, identity, snapshot, since };
@@ -981,10 +1037,12 @@ export default function (pi: Pi): void {
     const identity = parseIdentity(ctx);
     if (identity === undefined) return;
     syncResume(identity);
+    const name = readName(ctx);
     const telemetry = readTelemetry(pi, ctx, sessionCostUsd);
     const next: Snapshot = {
       phase: state.phase,
       promptOpen: state.promptOpen,
+      ...(name !== undefined ? { name } : {}),
       ...(telemetry !== undefined ? { telemetry } : {}),
     };
     if (
@@ -1030,7 +1088,7 @@ export default function (pi: Pi): void {
     });
   }
 
-  function syncTelemetryIfReady(state: ActiveState, ctx: Context): void {
+  function syncIfWritten(state: ActiveState, ctx: Context): void {
     if (state.disk.kind === "unwritten") return;
     sync(state, ctx);
   }
@@ -1087,7 +1145,7 @@ export default function (pi: Pi): void {
       sessionCostUsd = (sessionCostUsd ?? 0) + messageCost;
     }
     if (lifecycle.phase.kind !== "running") {
-      syncTelemetryIfReady(lifecycle, ctx);
+      syncIfWritten(lifecycle, ctx);
       return;
     }
     const stop = parseStopReason(message.stopReason);
@@ -1113,22 +1171,27 @@ export default function (pi: Pi): void {
 
   pi.on("turn_end", (_event, ctx) => {
     if (lifecycle.kind !== "active") return;
-    syncTelemetryIfReady(lifecycle, ctx);
+    syncIfWritten(lifecycle, ctx);
   });
 
   pi.on("model_select", (_event, ctx) => {
     if (lifecycle.kind !== "active") return;
-    syncTelemetryIfReady(lifecycle, ctx);
+    syncIfWritten(lifecycle, ctx);
   });
 
   pi.on("thinking_level_select", (_event, ctx) => {
     if (lifecycle.kind !== "active") return;
-    syncTelemetryIfReady(lifecycle, ctx);
+    syncIfWritten(lifecycle, ctx);
   });
 
   pi.on("session_compact", (_event, ctx) => {
     if (lifecycle.kind !== "active") return;
-    syncTelemetryIfReady(lifecycle, ctx);
+    syncIfWritten(lifecycle, ctx);
+  });
+
+  pi.on("session_info_changed", (_event, ctx) => {
+    if (lifecycle.kind !== "active") return;
+    syncIfWritten(lifecycle, ctx);
   });
 
   pi.on("agent_settled", (event, ctx) => {

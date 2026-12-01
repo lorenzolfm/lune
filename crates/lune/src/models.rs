@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender, TrySendError};
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use luned::program::{self, Wanted};
 
 use crate::brief::Asking;
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pin {
@@ -85,12 +85,12 @@ pub const fn bytes(pins: &[Pin]) -> u64 {
 
 pub fn fetch(
     pins: &'static [Pin],
-    events: &Sender<Event>,
+    events: &Events,
     event: fn(Fetched) -> Event,
     useful: fn() -> Result<(), String>,
 ) -> Asking {
     let due = Due::new(events, move |ended| event(Fetched::Ended(ended)));
-    let events = Mutex::new(events.clone());
+    let events = Mutex::new(events.to_loop());
     Asking::on_thread(move |wanted| {
         let tell = |got: u64| {
             let _ = events
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn a_model_of_no_use_is_not_fetched() {
-        let (events, heard) = std::sync::mpsc::channel();
+        let (events, heard) = crate::host::events();
         let no_use = || Err("this machine has no speakers".to_owned());
         let _asking = fetch(&[PIN], &events, Event::VoiceFetched, no_use);
         let Event::VoiceFetched(fetched) = lune_waits::heard("how the fetch went", &heard) else {

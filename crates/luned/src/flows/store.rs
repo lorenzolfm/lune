@@ -2,7 +2,9 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use lune_domain::flows::{FLOWS_MAX, FlowRegistry, SESSION_ID_BYTES_MAX, SessionId};
+use lune_domain::flows::{
+    FLOWS_MAX, FlowRegistry, SESSION_ID_BYTES_MAX, STEP_FAILURE_BYTES_MAX, SessionId, StepFailure,
+};
 use lune_domain::projects::WorktreeId;
 
 use crate::log;
@@ -25,7 +27,7 @@ const FILE_BYTES_MAX: usize = 4 * 1024 * 1024;
 const RUN_FILES_MAX: usize = 4096;
 
 const _: () = assert!(FILE_BYTES_MAX > 0);
-const _: () = assert!(RUN_FILES_MAX >= FLOWS_MAX * 5);
+const _: () = assert!(RUN_FILES_MAX >= FLOWS_MAX * 6);
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 
 pub struct FlowStore {
@@ -257,23 +259,9 @@ pub fn forget() -> Result<(), String> {
 }
 
 pub fn read_session_out(path: &Path) -> Result<Option<SessionId>, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
+    let Some(text) = read_bounded(path, SESSION_ID_BYTES_MAX)? else {
+        return Ok(None);
     };
-    let limit = u64::try_from(SESSION_ID_BYTES_MAX).expect("usize fits u64");
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() > SESSION_ID_BYTES_MAX {
-        return Err(format!(
-            "{}: exceeds {SESSION_ID_BYTES_MAX} bytes",
-            path.display()
-        ));
-    }
-    let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -281,6 +269,34 @@ pub fn read_session_out(path: &Path) -> Result<Option<SessionId>, String> {
     SessionId::parse(trimmed)
         .map(Some)
         .map_err(|why| format!("{}: {why}", path.display()))
+}
+
+pub fn read_step_failure(path: &Path) -> Result<Option<StepFailure>, String> {
+    let Some(text) = read_bounded(path, STEP_FAILURE_BYTES_MAX)? else {
+        return Ok(None);
+    };
+    StepFailure::decode(&text)
+        .map(Some)
+        .map_err(|why| format!("{}: {why}", path.display()))
+}
+
+fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let limit = u64::try_from(bytes_max).expect("usize fits u64");
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if bytes.len() > bytes_max {
+        return Err(format!("{}: exceeds {bytes_max} bytes", path.display()));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    assert!(text.len() <= bytes_max);
+    Ok(Some(text))
 }
 
 pub fn remove_run_files(paths: &[PathBuf]) {

@@ -764,6 +764,17 @@ impl Shared {
         .await
     }
 
+    pub async fn hardware(
+        &self,
+        answer: Answer,
+        request: api::HardwareRequest,
+    ) -> Result<api::HardwareResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.hardware(request).await
+        })
+        .await
+    }
+
     pub async fn list_skills(
         &self,
         answer: Answer,
@@ -2256,6 +2267,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::ListFlowsRequest>,
         ) -> Result<GrpcResponse<api::ListFlowsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn hardware(
+            &self,
+            _: GrpcRequest<api::HardwareRequest>,
+        ) -> Result<GrpcResponse<api::HardwareResponse>, Status> {
             Err(unserved())
         }
     }

@@ -45,16 +45,16 @@ use crate::api::make_worktree_response::Landed;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, ControlFlowRequest, FileIssueRequest, FileIssueResponse,
-    FlowStateResponse, FramesRequest, InfoResponse, IssueRepositoriesRequest,
-    IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
-    KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
-    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
-    MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
-    PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest, ShowResponse,
-    StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
+    FlowStateResponse, FramesRequest, HardwareRequest, HardwareResponse, InfoResponse,
+    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse,
+    KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
+    ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
+    ListFlowsResponse, ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest,
+    ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse,
+    MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest,
+    PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest,
+    ShowResponse, StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
     WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
@@ -62,6 +62,7 @@ use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
 use crate::directory::Directory;
 use crate::folder::{self, LOCK, Refusal, SOCKET};
+use crate::hardware;
 use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Filing, Remote, Unfiled};
 use crate::layouts::{self, Root, Rooted, Unrooted};
@@ -79,8 +80,8 @@ use crate::sayings::ToSay;
 use crate::statuses::ReportedAgent;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agy, changes, checks, claude, claude_status, client, codex, devices, eza, fetches, flows, git,
-    github, keeps, log, machine, owns, pi, printed, program, projects, release, remote,
+    agent, agy, changes, checks, claude, claude_status, client, codex, devices, eza, fetches,
+    flows, git, github, keeps, log, machine, owns, pi, printed, program, projects, release, remote,
     repositories, skills, state, tailnet, topics, watch, work,
 };
 
@@ -104,9 +105,11 @@ const PULL_REQUEST_SWEEP: Duration = Duration::from_mins(2);
 
 const PENDING_CHECKS_SWEEP: Duration = Duration::from_secs(15);
 
+const STREAMED_SWEEP: Duration = Duration::from_mins(10);
+
 const PULL_REQUEST_RESTS: github::Rests =
-    github::Rests::try_new(PENDING_CHECKS_SWEEP, PULL_REQUEST_SWEEP)
-        .expect("pending rest cannot exceed settled rest");
+    github::Rests::try_new(PENDING_CHECKS_SWEEP, PULL_REQUEST_SWEEP, STREAMED_SWEEP)
+        .expect("pending rest cannot exceed settled rest, nor settled the streamed one");
 
 const KEEPS_SWEEP: Duration = Duration::from_hours(1);
 
@@ -279,7 +282,7 @@ pub async fn serve(
     let git_refresher = git::follow(core.clone(), wake_git, git_woken, GIT_STATUS_SWEEP)?;
     fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
-    github::follow(core.clone(), wake_github, github_woken, PULL_REQUEST_RESTS)?;
+    let listeners = github::follow(core.clone(), wake_github, github_woken, PULL_REQUEST_RESTS)?;
     let flows = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
     core.send(Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("core stopped before attaching flows"))?;
@@ -295,15 +298,13 @@ pub async fn serve(
         agy: agy_folder,
         pi: pi_folder,
     };
-    if folders.any() {
-        topics::follow(
-            core.clone(),
-            watchers.shown.subscribe(),
-            folders.clone(),
-            started,
-            SWEEP,
-        )?;
-    }
+    topics::follow(
+        core.clone(),
+        watchers.shown.subscribe(),
+        folders.clone(),
+        started,
+        SWEEP,
+    )?;
     tokio::spawn(sweep_keeps(claim.folder.clone()));
     let browser_bound = crate::terminal_socket::bind(&claim.folder);
     log::say(&format!("listening on {}", claim.socket.display()));
@@ -323,6 +324,7 @@ pub async fn serve(
         listings,
         git_refresher,
         ask_sessions,
+        hardware: Arc::default(),
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -337,6 +339,7 @@ pub async fn serve(
         if ending.await.is_err() {
             log::say("luned no longer follows what keeps it, and so it ends");
         }
+        listeners.end();
         if let Err(error) = bound.unbind() {
             log::say(&format!("{}: {error}", bound.socket().display()));
         }
@@ -478,7 +481,7 @@ fn follow(
                 any,
                 SWEEP,
                 read,
-                claude::Scan::pids,
+                agent::Scan::pids,
                 tell,
             )?;
         }
@@ -522,7 +525,7 @@ fn follow(
             .map(|agent| agent.seen().id.pid().get())
             .collect()
     };
-    watch::watch_ending("pi", dir, mode, any, SWEEP, read, pids, tell)?;
+    watch::watch_ending("pi", dir, mode, any, SWEEP, read, agent::Scan::pids, tell)?;
     let mut files = agy::AgentFiles::new(folder, agy_folder);
     let dir = files.dir().to_owned();
     let read = move || files.scan();
@@ -682,6 +685,7 @@ struct Host {
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
     ask_sessions: Arc<SessionModes>,
+    hardware: Arc<hardware::Gauge>,
 }
 
 #[tonic::async_trait]
@@ -970,10 +974,7 @@ impl Daemon for Host {
             return daemon.transcript_ends(reading.asked(None)).await;
         }
         let folders = self.folders.clone();
-        if !folders.any() {
-            return Ok(Response::new(TranscriptEndsResponse::default()));
-        }
-        let ListAgentsResponse { agents, .. } = self.ask(Command::List).await?;
+        let agents = self.ask(Command::AllAgents).await?;
         let runs_in = transcripts::RunsIn::of(&agents);
         let read = task::spawn_blocking(move || reading.ends(&folders, &runs_in)).await;
         let read = read.map_err(|error| unfinished(&error))?;
@@ -1699,6 +1700,21 @@ impl Daemon for Host {
         .map_err(|error| unfinished(&error))?;
         let response = listed.map_err(Status::unavailable)?;
         Ok(Response::new(response))
+    }
+
+    async fn hardware(
+        &self,
+        request: Request<HardwareRequest>,
+    ) -> Result<Response<HardwareResponse>, Status> {
+        let HardwareRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.hardware(HardwareRequest { on: None }).await;
+        }
+        let gauge = Arc::clone(&self.hardware);
+        let read = task::spawn_blocking(move || gauge.read()).await;
+        let used = read.map_err(|error| unfinished(&error))?;
+        let used = used.map_err(Status::unavailable)?;
+        Ok(Response::new(used.to_api()))
     }
 }
 
@@ -2545,6 +2561,7 @@ mod tests {
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(SessionModes::in_memory()),
+                hardware: Arc::default(),
             }
         };
         let runtime = tokio::runtime::Builder::new_current_thread()

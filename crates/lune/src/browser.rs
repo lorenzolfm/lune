@@ -1,13 +1,12 @@
 use std::io::ErrorKind;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::BrowserUrl;
 
 use crate::desktop;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::pull::Link;
 
 const OPENER: &str = if cfg!(target_os = "macos") {
@@ -24,25 +23,20 @@ pub struct Browser {
 }
 
 impl Browser {
-    pub fn open(
-        &mut self,
-        link: &Link,
-        events: &Sender<Event>,
-        now: Instant,
-    ) -> Result<(), String> {
+    pub fn open(&mut self, link: &Link, events: &Events, now: Instant) -> Result<(), String> {
         self.open_str(&link.url(), events, now)
     }
 
     pub fn open_url(
         &mut self,
         url: &BrowserUrl,
-        events: &Sender<Event>,
+        events: &Events,
         now: Instant,
     ) -> Result<(), String> {
         self.open_str(url.as_str(), events, now)
     }
 
-    fn open_str(&mut self, url: &str, events: &Sender<Event>, now: Instant) -> Result<(), String> {
+    fn open_str(&mut self, url: &str, events: &Events, now: Instant) -> Result<(), String> {
         if desktop::elsewhere() {
             let why = "lune runs over ssh, far from your browser: `y p` copies the link";
             return Err(why.to_owned());
@@ -54,7 +48,7 @@ impl Browser {
         &mut self,
         opener: Command,
         url: &str,
-        events: &Sender<Event>,
+        events: &Events,
         now: Instant,
     ) -> Result<(), String> {
         let held = self
@@ -69,7 +63,7 @@ impl Browser {
     }
 }
 
-fn open_by(mut opener: Command, url: &str, events: &Sender<Event>) -> Result<(), String> {
+fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String> {
     let program = opener.get_program().to_string_lossy().into_owned();
     opener
         .arg(url)
@@ -82,7 +76,7 @@ fn open_by(mut opener: Command, url: &str, events: &Sender<Event>) -> Result<(),
             ErrorKind::NotFound => format!("{program} is not on the PATH"),
             _ => format!("{program}: {error}"),
         })?;
-    let events = events.clone();
+    let events = events.to_loop();
     thread::spawn(move || {
         let why = match opening.wait() {
             Ok(status) if status.success() => return,
@@ -96,14 +90,13 @@ fn open_by(mut opener: Command, url: &str, events: &Sender<Event>) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::channel;
 
     use super::*;
 
     const URL: &str = "https://github.com/owner/repo/pull/249";
 
     fn said_by(opener: Command) -> (Result<(), String>, Vec<String>) {
-        let (events, heard) = channel();
+        let (events, heard) = crate::host::events();
         let started = open_by(opener, &Link::parse(URL).expect("a link").url(), &events);
         drop(events);
         let notice = |event| match event {
@@ -144,7 +137,7 @@ mod tests {
 
     #[test]
     fn a_key_held_opens_its_page_once() {
-        let (events, _heard) = channel();
+        let (events, _heard) = crate::host::events();
         let page = Link::parse(URL).expect("a link");
         let other = Link::parse("https://github.com/owner/repo/pull/250").expect("a link");
         let mut browser = Browser::default();

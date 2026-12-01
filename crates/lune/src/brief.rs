@@ -20,7 +20,7 @@ use ratatui::text::Line;
 use crate::aloud;
 use crate::cadence::Cadence;
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
@@ -447,7 +447,7 @@ impl Written {
     }
 }
 
-pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Sender<Event>) -> Briefing {
+pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Events) -> Briefing {
     let title = brief.title().to_owned();
     let due = Due::new(events, move |written: Result<Written, String>| {
         let unanswered = |why| Written {

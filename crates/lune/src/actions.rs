@@ -47,6 +47,7 @@ pub fn revives((code, modifiers): Chord) -> bool {
 pub const REVIEW: &str = "thermo-nuclear-review";
 
 pub const QUIT: char = 'q';
+pub const DISMISS: char = 'x';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Domain {
@@ -346,6 +347,7 @@ actions! {
     Unread,
     NeedsYou,
     Reorder,
+    Dismiss,
     PastedWorktree,
     PastedReview,
     PastedTackle,
@@ -365,6 +367,7 @@ pub enum Command {
     Unread,
     NeedsYou,
     Reorder,
+    Dismiss,
     Quit,
 }
 
@@ -376,6 +379,7 @@ impl Command {
             Action::Unread => Some(Command::Unread),
             Action::NeedsYou => Some(Command::NeedsYou),
             Action::Reorder => Some(Command::Reorder),
+            Action::Dismiss => Some(Command::Dismiss),
             Action::Quit => Some(Command::Quit),
             _ => None,
         }
@@ -796,6 +800,11 @@ impl Action {
                 Placement::Sidebar('n'),
             ),
             Action::Reorder => spec("Reorder", &["move", "select"], Placement::Sidebar('v')),
+            Action::Dismiss => spec(
+                "Dismiss notice",
+                &["warning", "error", "clear", "next"],
+                Placement::Sidebar(DISMISS),
+            ),
             Action::PastedWorktree => spec(
                 "Worktree",
                 &["checkout", "branch"],

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
@@ -15,7 +14,7 @@ use ratatui::text::Line;
 use crate::brief;
 use crate::cadence::Cadence;
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::reach::{self, Luned};
@@ -91,7 +90,7 @@ impl Issue {
         repository: Repository,
         harness: Harness,
         kept: &Kept,
-        events: &Sender<Event>,
+        events: &Events,
     ) -> Self {
         let due = Due::new(
             events,
@@ -246,11 +245,7 @@ impl Issue {
         self.typed.push_str(&text);
     }
 
-    pub fn send(
-        self,
-        events: &Sender<Event>,
-        kept: &mut Kept,
-    ) -> Option<(u64, OnGitHub, JoinHandle<()>)> {
+    pub fn send(self, events: &Events, kept: &mut Kept) -> Option<(u64, OnGitHub, JoinHandle<()>)> {
         let words = self.typed.trim().to_owned();
         let filing = self.picked().cloned().and_then(|to| {
             let filing = Filing::new(self.repository.dir.clone(), to.clone(), &words);
@@ -409,7 +404,6 @@ fn plain(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
 
     use super::*;
     use crate::moonlight;
@@ -670,7 +664,7 @@ mod tests {
 
     #[test]
     fn nothing_typed_sends_nothing() {
-        let (events, heard) = mpsc::channel();
+        let (events, heard) = crate::host::events();
         let issue = open(
             1,
             &repository(Machine::Local),
@@ -691,7 +685,7 @@ mod tests {
 
     #[test]
     fn the_words_of_an_issue_not_filed_stay_with_its_repository_until_sent() {
-        let (events, _heard) = mpsc::channel();
+        let (events, _heard) = crate::host::events();
         let here = repository(Machine::Local);
         let elsewhere = Repository {
             home: "/w/zed".to_owned(),

@@ -184,6 +184,42 @@ impl FakeGh {
         };
         fs::create_dir(&gh.pulls).unwrap();
         let text = r#"pulls="${0%/*}/pulls"
+if [ "$1 $2" = "event listen" ]; then
+    resource=
+    for arg; do
+        [ "$previous" = --resource ] && resource=$arg
+        previous=$arg
+    done
+    number=${resource##*/}
+    echo "$number $$ $*" >> "$pulls/listens"
+    if [ -f "$pulls/listens-refused" ]; then
+        cat "$pulls/listens-refused" >&2
+        exit 1
+    fi
+    events="$pulls/events"
+    if [ ! -d "$events" ]; then
+        while [ -d "$pulls" ]; do sleep 1; done
+        exit 0
+    fi
+    told=0
+    while [ -f "$events/$number.$((told + 1))" ]; do told=$((told + 1)); done
+    echo "Listening for events." >&2
+    echo "Changes made before this point are not reported; read the current state now." >&2
+    while [ -d "$events" ]; do
+        next="$events/$number.$((told + 1))"
+        if [ ! -f "$next" ]; then
+            sleep 0.05
+            continue
+        fi
+        told=$((told + 1))
+        case "$(cat "$next")" in
+        reconnect) echo "Listening for events on a new subscription." >&2 ;;
+        broke) echo "stream error: connection reset by peer" >&2; exit 1 ;;
+        *) cat "$next" ;;
+        esac
+    done
+    exit 0
+fi
 if [ "$1 $2" = "label list" ] || [ "$1 $2 $3 $4" = "issue list --author @me" ]; then
     echo "$(pwd -P) $*" >> "$pulls/listed"
     if [ -f "$pulls/lists-fail" ]; then
@@ -345,6 +381,57 @@ exec cat "$said"
             Ok(asked) => asked.lines().map(str::to_owned).collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
+    }
+
+    pub fn stream(&self) {
+        fs::create_dir(self.pulls.join("events")).unwrap();
+    }
+
+    pub fn refuse_listens(&self, why: &str) {
+        fs::write(self.pulls.join("listens-refused"), format!("{why}\n")).unwrap();
+    }
+
+    pub fn tell(&self, number: u32, event: &str) {
+        let events = self.pulls.join("events");
+        let told = fs::read_dir(&events)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.strip_prefix(&format!("{number}."))
+                    .is_some_and(|told| told.parse::<u32>().is_ok())
+            })
+            .count();
+        let path = events.join(format!("{number}.{}", told + 1));
+        let writing = events.join(format!("{number}.writing"));
+        fs::write(&writing, format!("{event}\n")).unwrap();
+        fs::rename(writing, path).unwrap();
+    }
+
+    pub fn listens(&self) -> Vec<(u32, u32)> {
+        match fs::read_to_string(self.pulls.join("listens")) {
+            Ok(listens) => listens
+                .lines()
+                .map(|line| {
+                    let mut words = line.split(' ');
+                    let number = words.next().unwrap().parse().unwrap();
+                    (number, words.next().unwrap().parse().unwrap())
+                })
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh listened to does not read: {error}"),
+        }
+    }
+
+    pub fn listened_with(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("listens")) {
+            Ok(listens) => listens
+                .lines()
+                .map(|line| line.splitn(3, ' ').nth(2).unwrap().to_owned())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh listened to does not read: {error}"),
         }
     }
 

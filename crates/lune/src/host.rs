@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::io::{self, Write as _};
@@ -8,7 +9,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -66,6 +68,7 @@ use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
 use crate::embedded;
 use crate::folds::{self, Folds};
+use crate::hardware;
 use crate::home::{self, Home};
 use crate::images::{self, Went};
 use crate::input;
@@ -247,6 +250,10 @@ pub enum Event {
         menu: MenuId,
         checks: Result<checks::Failing, String>,
     },
+    Hardware {
+        on: Machine,
+        used: Result<luned::hardware::Use, String>,
+    },
     Rebased {
         menu: MenuId,
         rebased: Result<Rebased, Unrebased>,
@@ -326,6 +333,61 @@ const _: () = assert!(FRAME_INTERVAL.as_millis() > 0);
 const _: () = assert!(FRAME_INTERVAL.as_millis() < sidebar::SCROLL.as_millis());
 
 const FRAME_EVENTS_MAX: usize = 256;
+
+pub(crate) const EVENTS_MAX: usize = 4 * FRAME_EVENTS_MAX;
+
+const _: () = assert!(FRAME_EVENTS_MAX <= EVENTS_MAX);
+
+const DRAINING: Duration = Duration::from_millis(10);
+
+thread_local! {
+    static LOOPING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn on_the_loop() -> bool {
+    LOOPING.get()
+}
+
+struct Looping;
+
+impl Looping {
+    fn begun() -> Looping {
+        assert!(!LOOPING.replace(true), "lune runs one loop at a time");
+        Looping
+    }
+}
+
+impl Drop for Looping {
+    fn drop(&mut self) {
+        LOOPING.set(false);
+    }
+}
+
+#[derive(Clone)]
+pub struct Events(SyncSender<Event>);
+
+impl Events {
+    #[must_use]
+    pub fn to_loop(&self) -> ToLoop {
+        ToLoop(self.0.clone())
+    }
+}
+
+#[derive(Clone)]
+pub struct ToLoop(SyncSender<Event>);
+
+impl ToLoop {
+    pub fn send(&self, event: Event) -> Result<(), SendError<Event>> {
+        assert!(!on_the_loop(), "lune's loop never waits on its own events");
+        self.0.send(event)
+    }
+}
+
+#[must_use]
+pub(crate) fn events() -> (Events, Receiver<Event>) {
+    let (events, heard) = mpsc::sync_channel(EVENTS_MAX);
+    (Events(events), heard)
+}
 
 const GROWS: [Chord; 4] = [
     GROW,
@@ -559,6 +621,11 @@ impl Inbox {
 
     pub fn answer(&mut self, deadline: Instant) -> Option<Answer> {
         loop {
+            assert!(self.aside.len() <= EVENTS_MAX);
+            if self.aside.len() == EVENTS_MAX {
+                log::say("the terminal's answers were not heard: lune set aside all it may");
+                return None;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left).ok()? {
                 Event::Answered(answer) => return Some(answer),
@@ -568,6 +635,56 @@ impl Inbox {
                 }
                 event => self.aside.push_back(event),
             }
+        }
+    }
+
+    fn looped<A, T>(&mut self, mut app: A, run: impl FnOnce(&mut A, &mut Inbox) -> T) -> (A, T) {
+        match panic::catch_unwind(AssertUnwindSafe(|| run(&mut app, self))) {
+            Ok(ran) => (app, ran),
+            Err(panicked) => {
+                self.drained_while(|| drop(app));
+                panic::resume_unwind(panicked)
+            }
+        }
+    }
+
+    fn drained_while<T>(&mut self, during: impl FnOnce() -> T) -> T {
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let draining = scope.spawn(|| self.drain_until(&done));
+            let ran = panic::catch_unwind(AssertUnwindSafe(during));
+            done.store(true, Ordering::Release);
+            if draining.join().is_err() {
+                log::say("the thread that drained lune's events panicked");
+            }
+            ran.unwrap_or_else(|panicked| panic::resume_unwind(panicked))
+        })
+    }
+
+    fn drain_until(&mut self, done: &AtomicBool) {
+        while !done.load(Ordering::Acquire) {
+            match self.events.recv_timeout(DRAINING) {
+                Ok(event) => self.drain_until_kept(event),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        for _ in 0..EVENTS_MAX {
+            let Ok(event) = self.events.try_recv() else {
+                return;
+            };
+            self.drain_until_kept(event);
+        }
+    }
+
+    fn drain_until_kept(&mut self, event: Event) {
+        match event {
+            filed @ Event::Filed { .. } if self.aside.len() < EVENTS_MAX => {
+                self.aside.push_back(filed);
+                assert!(self.aside.len() <= EVENTS_MAX);
+            }
+            Event::Filed { .. } => log::say("an issue lune filed went unsaid at its end"),
+            _ => {}
         }
     }
 
@@ -745,7 +862,7 @@ struct Hover {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImageKey {
     Unhandled,
-    Handled { dirty: bool },
+    Handled,
 }
 
 #[derive(Debug)]
@@ -818,9 +935,11 @@ pub struct App {
     drawn_aloud: Spots<aloud::Button>,
     drawn_bar_links: Spots<pull::Link>,
     last_usage: Option<(agents::Harness, AgentUsage)>,
+    hardware: hardware::Poll,
     pointer: Option<Position>,
     pointer_shape: Option<embedded::PointerShape>,
     pending_graphics: Vec<u8>,
+    clip_pending: Option<Clip>,
     graphics: Graphics,
     exact_cell: Option<CellPixels>,
     cell: CellPixels,
@@ -847,7 +966,7 @@ pub struct App {
     diff: DiffFetch,
     ribbons: Ribbons,
     daemon: Option<PathBuf>,
-    events: Sender<Event>,
+    events: Events,
     _watching: Vec<notify::RecommendedWatcher>,
     dir: PathBuf,
     gave_up: Option<String>,
@@ -906,9 +1025,9 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, String>) -> ExitCode {
         let _ = put_back(&mut io::stdout());
         restore(panic);
     }));
-    let (events, inbox) = mpsc::channel();
+    let (events, inbox) = events();
     let mut inbox = Inbox::new(inbox);
-    input::read(events.clone(), ends);
+    input::read(events.to_loop(), ends);
     let answers = answers::ask(&mut inbox);
     let mut sent = Vec::new();
     let ran = execute!(
@@ -961,9 +1080,11 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, String>) -> ExitCode {
         log::say(&format!("its terminal was not put back: {error}"));
     }
     let mut said = io::stderr();
-    wait_for(sent, SLOW_END, || {
-        log::say(WAITS);
-        let _ = writeln!(said, "lune: {WAITS}");
+    inbox.drained_while(|| {
+        wait_for(sent, SLOW_END, || {
+            log::say(WAITS);
+            let _ = writeln!(said, "lune: {WAITS}");
+        });
     });
     for event in iter::from_fn(|| inbox.try_next()) {
         if let Event::Filed {
@@ -1035,7 +1156,7 @@ fn run_in(
     terminal: &mut DefaultTerminal,
     (folder, dir): (Result<PathBuf, String>, &Path),
     arriving: Arriving,
-    events: Sender<Event>,
+    events: Events,
     inbox: &mut Inbox,
     sent: &mut Vec<JoinHandle<()>>,
 ) -> io::Result<Option<String>> {
@@ -1047,8 +1168,17 @@ fn run_in(
         columns,
         rows,
     };
-    let mut app = App::opened(launch, &state::Folder::of_user(), arriving, events);
-    let ran = run_loop(terminal, &mut app, inbox);
+    let app = App::opened(launch, &state::Folder::of_user(), arriving, events);
+    let (app, ran) = inbox.looped(app, |app, inbox| run_loop(terminal, app, inbox));
+    inbox.drained_while(|| put_away(terminal, app, ran, sent))
+}
+
+fn put_away(
+    terminal: &mut DefaultTerminal,
+    mut app: App,
+    ran: io::Result<()>,
+    sent: &mut Vec<JoinHandle<()>>,
+) -> io::Result<Option<String>> {
     let mut deletes = std::mem::take(&mut app.pending_graphics);
     if let Some(right) = app.viewed_mut() {
         deletes.extend(right.drain_all_deletes());
@@ -1097,7 +1227,7 @@ impl App {
             Ok(runtime) => News::within(runtime),
             Err(why) => News::unshared(why),
         };
-        let (events, inbox) = mpsc::channel();
+        let (events, inbox) = events();
         let arriving = Arriving {
             start: None,
             runs_in: None,
@@ -1121,7 +1251,7 @@ impl App {
         launch: Launch,
         state_folder: &state::Folder,
         arriving: Arriving,
-        events: Sender<Event>,
+        events: Events,
     ) -> App {
         let Launch {
             folder,
@@ -1145,13 +1275,13 @@ impl App {
         let folds = Folds::shared(state_folder);
         let folds_dirs = folds.dirs();
         let folds_watched = (!folds_dirs.is_empty())
-            .then(|| folds::watch(&folds_dirs, events.clone()))
+            .then(|| folds::watch(&folds_dirs, events.to_loop()))
             .transpose();
-        let news_watched = news::watch(&news, events.clone());
+        let news_watched = news::watch(&news, events.to_loop());
         let (agent, agent_unread) = Kept::shared(state_folder);
         let agent_watched = agent
             .file()
-            .map(|file| agents::watch(file, events.clone()))
+            .map(|file| agents::watch(file, events.to_loop()))
             .transpose();
         let wall = SystemTime::now();
         let frame = Rect::new(0, 0, columns, rows);
@@ -1220,7 +1350,7 @@ impl App {
         };
         let pane = match start {
             Some(start) => {
-                let viewed = Viewed::start(
+                let (viewed, shown) = Viewed::start(
                     1,
                     luned.clone(),
                     here,
@@ -1231,6 +1361,9 @@ impl App {
                     browser_config,
                     &events,
                 );
+                if let Err(why) = shown {
+                    sidebar.notify(lost_layout(&why));
+                }
                 Pane::Split {
                     right: Right::Worktree(viewed),
                     side: SplitSide::Session,
@@ -1266,9 +1399,11 @@ impl App {
             drawn_aloud: Spots::default(),
             drawn_bar_links: Spots::default(),
             last_usage: None,
+            hardware: hardware::Poll::default(),
             pointer: None,
             pointer_shape: None,
             pending_graphics: Vec::new(),
+            clip_pending: None,
             graphics,
             exact_cell,
             cell,
@@ -1365,17 +1500,21 @@ fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
     format!("menu: {}", unchanged.said("not renamed", &in_doubt))
 }
 
+fn lost_layout(why: &str) -> String {
+    format!("luned's layout: {why}")
+}
+
 fn gone(projected: &Projected, home: &Home) -> bool {
     home.known() && projected.lacks(home.machine(), home.project())
 }
 
-fn fetch_work(luned: &Path, events: &Sender<Event>, home: &Home) {
+fn fetch_work(luned: &Path, events: &Events, home: &Home) {
     assert!(
         home.fetching(),
         "a home is fetched for only once it asks, and so once at a time"
     );
     let (number, on, project) = (home.number(), home.machine().clone(), home.project());
-    let (luned, events) = (luned.to_owned(), events.clone());
+    let (luned, events) = (luned.to_owned(), events.to_loop());
     thread::spawn(move || {
         let listed = caught(WORK_PANICKED, || worktrees::work(&luned, &on, project));
         let _ = events.send(Event::Work { number, listed });
@@ -1395,9 +1534,9 @@ struct Mover {
 }
 
 impl Mover {
-    fn on(luned: &Path, on: &Machine, events: &Sender<Event>) -> Mover {
+    fn on(luned: &Path, on: &Machine, events: &Events) -> Mover {
         let (moves, asked) = mpsc::sync_channel::<Move>(sidebar::MOVES_MAX);
-        let (luned, on, events) = (luned.to_owned(), on.clone(), events.clone());
+        let (luned, on, events) = (luned.to_owned(), on.clone(), events.to_loop());
         let moving = thread::spawn(move || {
             let mut stopped = Stopped::default();
             for Move { ticket, order } in asked {
@@ -1460,6 +1599,7 @@ fn run_loop<W: io::Write>(
         !app.quit_asked,
         "a new run loop starts before quit is asked"
     );
+    let _looping = Looping::begun();
     let now = Moment::now();
     app.tick(now);
     app.draw_due(terminal, now)?;
@@ -1536,7 +1676,20 @@ impl App {
         event: Event,
         terminal: &mut Terminal<CrosstermBackend<W>>,
     ) -> io::Result<()> {
-        self.handle_at(event, terminal, Moment::now())
+        self.handle_at(event, terminal, Moment::now())?;
+        if let Some(clip) = self.clip_pending.take() {
+            self.handle_at(Event::Copy(clip), terminal, Moment::now())?;
+            assert!(self.clip_pending.is_none(), "copying copies nothing more");
+        }
+        Ok(())
+    }
+
+    fn clip_after(&mut self, clip: Clip) {
+        assert!(
+            self.clip_pending.is_none(),
+            "an event lune handles copies one thing at most"
+        );
+        self.clip_pending = Some(clip);
     }
 
     fn handle_at<W: io::Write>(
@@ -1721,12 +1874,18 @@ impl App {
                 false
             }
             Event::Peers(heard) => {
-                if self.desktop.heard(heard, self.focused) {
+                let mut dirty = false;
+                if let desktop::Taken::Holding { clicks } = self.desktop.heard(heard, self.focused)
+                {
+                    if let Err(why) = clicks {
+                        self.sidebar.notify(why);
+                        dirty = true;
+                    }
                     let acts = self.alerts.again();
                     self.alert(acts);
                 }
                 self.focus_alerts();
-                let dirty = self.sidebar.unsay(peers::NO_READER);
+                dirty |= self.sidebar.unsay(peers::NO_READER);
                 self.hold_aloud();
                 dirty
             }
@@ -1759,6 +1918,7 @@ impl App {
                 self.follow(asked, now);
                 true
             }
+            Event::Hardware { on, used } => self.hardware.heard(&on, used, now.steady),
             Event::Rebased { menu, rebased } => {
                 let asked = self.sidebar.rebased(menu, rebased);
                 self.follow(asked, now);
@@ -1952,6 +2112,7 @@ impl App {
         self.sidebar.status_bar(
             &target,
             self.last_usage.as_ref(),
+            self.hardware.used(target.machine()),
             sidebar_focused,
             sidebar_collapsed,
             wall,
@@ -2034,15 +2195,16 @@ impl App {
         picker
             .into_iter()
             .chain(self.alerts.due())
+            .chain(self.hardware.due())
             .chain(shows)
             .chain(home)
             .min()
     }
 
     fn tick(&mut self, now: Moment) {
-        self.ticked(now.steady);
+        let mut dirty = self.ticked(now.steady);
         self.alerting(now.steady);
-        let mut dirty = self.sidebar.ticked(now, self.focused);
+        dirty |= self.sidebar.ticked(now, self.focused);
         dirty |= self.sync_aloud();
         dirty |= self.sync_tabs();
         if let Some(painted) = self.pacing.clean()
@@ -2195,15 +2357,32 @@ impl App {
         true
     }
 
-    fn ticked(&mut self, now: Instant) {
+    #[must_use]
+    fn ticked(&mut self, now: Instant) -> bool {
         if let Some(Over::Picker(picker)) = &mut self.over {
             picker.ticked(now);
         }
         self.ask_picker();
+        let mut lost = false;
         match self.pane.right_mut() {
-            Some(Right::Worktree(right)) => right.ticked(),
+            Some(Right::Worktree(right)) => {
+                if let Err(why) = right.ticked() {
+                    self.sidebar.notify(lost_layout(&why));
+                    lost = true;
+                }
+            }
             Some(Right::Home(_)) => self.ask_work(now),
             None => {}
+        }
+        self.ask_hardware(now);
+        lost
+    }
+
+    fn ask_hardware(&mut self, now: Instant) {
+        let target = self.right_target();
+        let on = target.machine();
+        if self.hardware.ask(on, now) {
+            hardware::fetch(&self.luned, on, &self.events);
         }
     }
 
@@ -2226,7 +2405,7 @@ impl App {
 
     fn watch(&mut self) {
         if let Some(folder) = self.daemon.take() {
-            crate::watch::start(folder, self.events.clone(), luned::LocalWatch::Window);
+            crate::watch::start(folder, self.events.to_loop(), luned::LocalWatch::Window);
         }
     }
 
@@ -2368,7 +2547,6 @@ impl App {
             None => {}
         }
         let mut dirty = false;
-        let mut kept_notice = false;
         match self.sidebar.floating() {
             Some(Floating::Waiting(_)) => {
                 if key.kind == KeyEventKind::Repeat {
@@ -2386,7 +2564,6 @@ impl App {
                 }
                 let left = self.sidebar.leave_floating_waiting();
                 assert!(left.left(), "a waiting floating menu was left");
-                kept_notice = left.kept_notice();
                 dirty = true;
             }
             Some(Floating::Menu(_)) => {
@@ -2423,18 +2600,14 @@ impl App {
             Holder::Terminal if !self.sidebar.pressed() => {
                 if chord == images::KEY {
                     match self.key_for_image(key) {
-                        ImageKey::Handled { dirty: image_dirty } => return dirty || image_dirty,
+                        ImageKey::Handled => return dirty,
                         ImageKey::Unhandled => {}
                     }
                 }
                 self.key_to_session(key, now.system) | dirty
             }
             Holder::Terminal | Holder::Sidebar(_) => {
-                let asked = if kept_notice {
-                    self.sidebar.key_keeping_notice(key, now)
-                } else {
-                    self.sidebar.key(key, now)
-                };
+                let asked = self.sidebar.key(key, now);
                 self.follow(asked, now);
                 true
             }
@@ -2759,10 +2932,8 @@ impl App {
         }
     }
 
-    fn copy_excerpt(&self, excerpt: Excerpt) {
-        if let Err(error) = self.events.send(Event::Copy(Clip::Excerpt(excerpt))) {
-            log::say(&format!("copy event dropped on closed channel: {error}"));
-        }
+    fn copy_excerpt(&mut self, excerpt: Excerpt) {
+        self.clip_after(Clip::Excerpt(excerpt));
     }
 
     fn dropped_home(&mut self, dropped: &Home) {
@@ -2783,8 +2954,8 @@ impl App {
         if desktop::elsewhere() {
             return ImageKey::Unhandled;
         }
-        let dirty = self.image.send(on.clone(), *key, &self.events) && self.sidebar.clear_notice();
-        ImageKey::Handled { dirty }
+        self.image.send(on.clone(), *key, &self.events);
+        ImageKey::Handled
     }
 
     fn clip<W: io::Write>(
@@ -2832,16 +3003,11 @@ impl App {
     }
 
     fn notify_or_float(&mut self, note: String) {
-        assert!(!note.is_empty(), "notifications carry text");
         let replaces_note = matches!(self.sidebar.floating(), Some(Floating::Note(_)));
         match (self.holder(), self.pane.side()) {
-            (Holder::Terminal, SplitSide::Collapsed) => {
-                log::say(&note);
-                self.sidebar.float_note(note);
-            }
+            (Holder::Terminal, SplitSide::Collapsed) => self.sidebar.float_note(note),
             (Holder::Sidebar(Holding::Afloat), SplitSide::Collapsed) if replaces_note => {
                 self.sidebar.close_note();
-                log::say(&note);
                 self.sidebar.float_note(note);
             }
             (Holder::Terminal, SplitSide::Session | SplitSide::Sidebar)
@@ -2878,7 +3044,7 @@ impl App {
         );
         self.reviving = Reviving::Busy;
         let on = self.revive_machine();
-        let (luned, events) = (self.luned.clone(), self.events.clone());
+        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         self.keep_change(thread::spawn(move || {
             let revived = doubted(REVIVE_PANICKED, || worktrees::revive_view(&luned, &on));
             let _ = events.send(Event::Revived { on, revived });
@@ -2897,6 +3063,7 @@ impl App {
             "a view was revived only while revive_view was in flight"
         );
         self.reviving = Reviving::Idle;
+        let _ = self.sidebar.unsay(REVIVING);
         let revived = match revived {
             Ok(revived) => revived,
             Err(unchanged) => {
@@ -2905,10 +3072,6 @@ impl App {
                 return;
             }
         };
-        let _ = self.sidebar.clear_notice();
-        if matches!(self.sidebar.floating(), Some(Floating::Note(note)) if note == REVIVING) {
-            self.sidebar.close_note();
-        }
         self.go_worktree(on, revived.worktree, Some(revived.view), now);
         assert_eq!(
             self.viewed().map(Viewed::worktree),
@@ -3194,7 +3357,7 @@ impl App {
             (MouseEventKind::Up(_), Held::WorktreeSelecting) => {
                 self.held = Held::Nothing;
                 if let Some(excerpt) = own.selected() {
-                    let _ = self.events.send(Event::Copy(Clip::Excerpt(excerpt)));
+                    self.clip_after(Clip::Excerpt(excerpt));
                 }
                 true
             }
@@ -3282,10 +3445,10 @@ impl App {
             Asked::Take => self.give(SplitSide::Sidebar, None, wall),
             Asked::Leave => self.leave(wall),
             Asked::Copy(link) => {
-                let _ = self.events.send(Event::Copy(Clip::Link(link)));
+                self.clip_after(Clip::Link(link));
             }
             Asked::CopyText(excerpt) => {
-                let _ = self.events.send(Event::Copy(Clip::Excerpt(excerpt)));
+                self.clip_after(Clip::Excerpt(excerpt));
             }
             Asked::Browse(link) => {
                 let _ = self.browse_link(&link, now);
@@ -3393,7 +3556,7 @@ impl App {
                 if self.refuse_naming(Some(menu), busy) {
                     return;
                 }
-                let (luned, events) = (self.luned.clone(), self.events.clone());
+                let (luned, events) = (self.luned.clone(), self.events.to_loop());
                 self.naming_on(move || {
                     let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
                     let made = unmade_caught(PULL_PANICKED, said, || {
@@ -3580,7 +3743,7 @@ impl App {
     }
 
     fn rename(&mut self, on: Machine, rename: Rename) {
-        let events = self.events.clone();
+        let events = self.events.to_loop();
         self.keep_change(thread::spawn(move || {
             let asked = || match &rename {
                 Rename::Terminal(terminal, to) => {
@@ -3605,7 +3768,7 @@ impl App {
         harness: FlowHarness,
         prompt: Option<String>,
     ) {
-        let (luned, events) = (self.luned.clone(), self.events.clone());
+        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         let request = flows::start_request(worktree, mode, harness, None, prompt);
         self.keep_change(thread::spawn(move || {
             let result = caught(FLOW_PANICKED, || {
@@ -3618,7 +3781,7 @@ impl App {
     }
 
     fn control_flow(&mut self, on: Machine, worktree: WorktreeId, control: FlowControl) {
-        let (luned, events) = (self.luned.clone(), self.events.clone());
+        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         let api_control = control.to_api();
         self.keep_change(thread::spawn(move || {
             let result = caught(FLOW_PANICKED, || {
@@ -3694,7 +3857,7 @@ impl App {
     }
 
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
-        let (luned, events) = (self.luned.clone(), self.events.clone());
+        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         self.keep_change(thread::spawn(move || {
             let asked = || match &act {
                 Act::View(ViewKey::Terminal(key)) => worktrees::closed_view(&luned, &on, *key),
@@ -3907,7 +4070,7 @@ impl App {
             revision,
             refetch: false,
         };
-        let (luned, events) = (self.luned.clone(), self.events.clone());
+        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         thread::spawn(move || {
             let loaded = caught(DIFF_PANICKED, || {
                 worktrees::read_diff(&luned, &on, worktree)
@@ -4179,14 +4342,11 @@ impl App {
         {
             match briefing.read_aloud() {
                 ReadAloud::Now(brief) => return self.read_brief(&brief),
-                ReadAloud::OnceWritten => {
-                    let _ = self.sidebar.clear_notice();
-                    return true;
-                }
+                ReadAloud::OnceWritten => return true,
                 ReadAloud::AskedBefore => {}
             }
         }
-        let mut dirty = self.sidebar.clear_notice();
+        let mut dirty = false;
         match self.desktop.reader() {
             Reader::This => {
                 if let Err(nothing) = self.aloud.key(self.copies.excerpt()) {
@@ -4205,7 +4365,7 @@ impl App {
 
     #[must_use]
     fn read_brief(&mut self, brief: &str) -> bool {
-        let mut dirty = self.sidebar.clear_notice();
+        let mut dirty = false;
         match self.desktop.reader() {
             Reader::This => {
                 if let Err(nothing) = self.aloud.brief(brief) {
@@ -4224,7 +4384,7 @@ impl App {
 
     #[must_use]
     fn stop_aloud(&mut self) -> bool {
-        let mut dirty = self.sidebar.clear_notice();
+        let mut dirty = false;
         match self.desktop.reader() {
             Reader::This => self.aloud.press(aloud::Button::Stop),
             Reader::Another(holder) => holder.stopped(),
@@ -4439,9 +4599,10 @@ impl App {
         terminal: Option<ViewId>,
         now: SystemTime,
     ) {
-        if let Some(right) = self.viewed_mut() {
-            let deletes = right.go(on, worktree);
+        let shown = if let Some(right) = self.viewed_mut() {
+            let (deletes, shown) = right.go(on, worktree);
             self.pending_graphics.extend(deletes);
+            shown
         } else {
             self.unshow_right();
             let (size, greeting) = (layout_size(self.areas().1), greeting(self.colours));
@@ -4449,7 +4610,7 @@ impl App {
             let (number, on) = (self.shown_number_dropped + 1, on.clone());
             let runs_in = self.runs_in;
             let browser_config = self.browser_config();
-            let started = Viewed::start(
+            let (started, shown) = Viewed::start(
                 number,
                 folder,
                 on,
@@ -4461,6 +4622,10 @@ impl App {
                 events,
             );
             self.replace_right(Right::Worktree(started));
+            shown
+        };
+        if let Err(why) = shown {
+            self.sidebar.notify(lost_layout(&why));
         }
         let right = self.shown();
         assert_eq!(right.machine(), on, "lune shows the machine it went to");
@@ -4589,7 +4754,7 @@ impl App {
             }
             Heeded::Copy(text) => {
                 if let Some(excerpt) = Excerpt::of(text) {
-                    let _ = self.events.send(Event::Copy(Clip::Excerpt(excerpt)));
+                    self.clip_after(Clip::Excerpt(excerpt));
                 }
                 false
             }
@@ -4612,7 +4777,7 @@ impl App {
                 true
             }
             Heeded::Lost(why) => {
-                self.sidebar.notify(format!("luned's layout: {why}"));
+                self.sidebar.notify(lost_layout(&why));
                 true
             }
         };
@@ -4655,7 +4820,7 @@ impl App {
             "lune names one session at a time"
         );
         self.naming = Naming::Busy;
-        let events = self.events.clone();
+        let events = self.events.to_loop();
         self.keep_change(thread::spawn(move || {
             drop(events.send(Event::Named(made())));
         }));
@@ -5644,7 +5809,8 @@ mod tests {
             columns,
             rows,
         };
-        let (app, inbox) = App::open(launch, state.path());
+        let (mut app, inbox) = App::open(launch, state.path());
+        app.sidebar.dismiss_every_notice();
         (app, inbox, state)
     }
 
@@ -5706,6 +5872,13 @@ mod tests {
         let before = written.borrow().len();
         app.draw_due(terminal, now).unwrap();
         written.borrow().len() > before
+    }
+
+    fn painted_at(app: &App) -> Moment {
+        let Pacing::Drawn { painted, .. } = &app.pacing else {
+            panic!("the app has painted a frame");
+        };
+        painted.at
     }
 
     #[test]
@@ -5802,6 +5975,11 @@ mod tests {
             "a live topic update on the shown worktree redraws its view tab"
         );
         written.borrow_mut().clear();
+        assert!(
+            app.sidebar
+                .unsay(&lost_layout("luned has made no folder yet")),
+            "a view no luned serves says why at once"
+        );
 
         let mut screen = Term::new(Config::default(), &TermSize::new(80, 20), VoidListener);
         let mut parser: Processor<StdSyncHandler> = Processor::new();
@@ -6769,11 +6947,171 @@ mod tests {
         );
     }
 
-    fn drain_copies(app: &mut App, inbox: &mut Inbox, terminal: &mut TestTerminal, now: Moment) {
-        while let Some(event) = inbox.try_next() {
-            if matches!(event, Event::Copy(_)) {
-                app.handle_at(event, terminal, now).unwrap();
+    fn filled(events: &Events) {
+        for number in 0..EVENTS_MAX {
+            events
+                .0
+                .try_send(Event::Notice(number.to_string()))
+                .unwrap();
+        }
+        assert!(matches!(
+            events.0.try_send(Event::Folds),
+            Err(TrySendError::Full(Event::Folds))
+        ));
+    }
+
+    fn noticed(inbox: &mut Inbox) -> Vec<String> {
+        let notice = |event| match event {
+            Event::Notice(notice) => notice,
+            _ => panic!("only notices were sent"),
+        };
+        iter::from_fn(|| inbox.try_next()).map(notice).collect()
+    }
+
+    #[test]
+    fn a_worker_waits_on_a_full_queue_and_its_event_comes_after_the_rest() {
+        let (events, heard) = events();
+        let mut inbox = Inbox::new(heard);
+        filled(&events);
+        let worker = {
+            let events = events.to_loop();
+            thread::spawn(move || events.send(Event::Notice("waited".to_owned())).is_ok())
+        };
+        lune_waits::never("a worker sends into a full queue", || {
+            worker.is_finished().then_some(())
+        });
+
+        let first = inbox.try_next();
+        assert!(matches!(first, Some(Event::Notice(notice)) if notice == "0"));
+        assert!(worker.join().unwrap());
+        let rest = (1..EVENTS_MAX).map(|number| number.to_string());
+        let sent: Vec<String> = rest.chain(["waited".to_owned()]).collect();
+        assert_eq!(noticed(&mut inbox), sent);
+    }
+
+    #[test]
+    fn what_the_app_copies_while_its_queue_is_full_is_copied_and_the_queue_kept() {
+        let (mut terminal, written) = test_terminal(80, 8);
+        let (mut app, mut inbox, _state) = test_app(80, 8);
+        filled(&app.events);
+
+        let excerpt = Excerpt::of("copied while full".to_owned()).unwrap();
+        app.follow(Asked::CopyText(excerpt), Moment::now());
+        app.handle(Event::Notice("handled".to_owned()), &mut terminal)
+            .unwrap();
+
+        assert_eq!(osc52_texts(&written), ["copied while full"]);
+        assert!(app.clip_pending.is_none());
+        let kept: Vec<String> = (0..EVENTS_MAX).map(|number| number.to_string()).collect();
+        assert_eq!(noticed(&mut inbox), kept);
+    }
+
+    #[test]
+    fn the_end_drains_a_full_queue_so_its_workers_end_and_keeps_what_was_filed() {
+        let (events, heard) = events();
+        let mut inbox = Inbox::new(heard);
+        filled(&events);
+        let filed = Event::Filed {
+            number: 1,
+            repository: issue::Repository {
+                on: Machine::Local,
+                dir: luned::Directory::parse("/w/lune/main".to_owned()).unwrap(),
+                home: "/w/lune".to_owned(),
+                name: "lune".to_owned(),
+            },
+            to: OnGitHub::parse("lorenzolfm/lune").unwrap(),
+            words: "the words".to_owned(),
+            filed: Err(Unfiled::Refused("gh is not logged in".to_owned())),
+        };
+        let worker = {
+            let events = events.to_loop();
+            thread::spawn(move || {
+                for number in 0..EVENTS_MAX {
+                    events.send(Event::Notice(number.to_string())).unwrap();
+                }
+                events.send(filed).unwrap();
+            })
+        };
+
+        inbox.drained_while(|| worker.join().unwrap());
+
+        let kept = inbox.try_next();
+        assert!(matches!(kept, Some(Event::Filed { words, .. }) if words == "the words"));
+        assert!(inbox.try_next().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "lune's loop never waits on its own events")]
+    fn lune_s_loop_never_waits_to_send_itself_an_event() {
+        let (events, _heard) = events();
+        let worker = events.to_loop();
+        let _looping = Looping::begun();
+        let _ = worker.send(Event::Folds);
+    }
+
+    #[test]
+    fn a_panic_at_the_end_still_ends_lune_while_its_queue_is_held_open() {
+        let (events, heard) = events();
+        let ended = thread::spawn(move || {
+            let mut inbox = Inbox::new(heard);
+            let put_away = || inbox.drained_while(|| panic!("putting lune away panicked"));
+            panic::catch_unwind(AssertUnwindSafe(put_away)).is_err()
+        });
+
+        lune_waits::eventually("the panic ends what drains the queue", || {
+            ended.is_finished().then_some(())
+        });
+        assert!(ended.join().unwrap());
+        drop(events);
+    }
+
+    struct JoinedWhenDropped(Option<JoinHandle<()>>);
+
+    impl Drop for JoinedWhenDropped {
+        fn drop(&mut self) {
+            if let Some(worker) = self.0.take() {
+                assert!(worker.join().is_ok(), "the worker ends once it is heard");
             }
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_loop_still_ends_lune_while_what_it_drops_waits_on_a_full_queue() {
+        let (events, heard) = events();
+        let sender = events.to_loop();
+        let worker = thread::spawn(move || {
+            for number in 0..=EVENTS_MAX {
+                sender.send(Event::Notice(number.to_string())).unwrap();
+            }
+        });
+        let ended = thread::spawn(move || {
+            let mut inbox = Inbox::new(heard);
+            let app = JoinedWhenDropped(Some(worker));
+            let looped = || inbox.looped(app, |_, _| panic!("lune's loop panicked"));
+            panic::catch_unwind(AssertUnwindSafe(looped)).is_err()
+        });
+
+        lune_waits::eventually("the panic ends lune once what it drops is heard", || {
+            ended.is_finished().then_some(())
+        });
+        assert!(ended.join().unwrap());
+        drop(events);
+    }
+
+    #[test]
+    fn a_loop_that_ends_gives_back_what_it_ran_on() {
+        let (_events, heard) = events();
+        let mut inbox = Inbox::new(heard);
+        let (app, ran) = inbox.looped(7, |app, _| {
+            *app += 1;
+            "ended"
+        });
+        assert_eq!((app, ran), (8, "ended"));
+    }
+
+    fn drain_copies(app: &mut App, terminal: &mut TestTerminal, now: Moment) {
+        if let Some(clip) = app.clip_pending.take() {
+            app.handle_at(Event::Copy(clip), terminal, now).unwrap();
         }
     }
 
@@ -6839,7 +7177,7 @@ mod tests {
     #[test]
     fn dragging_in_the_overlay_ask_box_copies_via_osc52_and_focus_loss_cancels_active_drag() {
         let (mut terminal, written) = test_terminal(100, 24);
-        let (mut app, mut inbox, _state) = test_app(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
         let at = |ms| Moment {
@@ -6882,7 +7220,7 @@ mod tests {
             at(60),
         )
         .unwrap();
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(60));
+        drain_copies(&mut app, &mut terminal, at(60));
         app.draw_due(&mut terminal, at(80)).unwrap();
         let after_copy = painted_buffer(&mut app, 100, 24, at(80));
 
@@ -6927,7 +7265,7 @@ mod tests {
             at(200),
         )
         .unwrap();
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(200));
+        drain_copies(&mut app, &mut terminal, at(200));
         assert!(
             osc52_texts(&written).is_empty(),
             "a drag dropped by focus loss copies nothing"
@@ -6937,7 +7275,7 @@ mod tests {
     #[test]
     fn dragging_in_the_home_ask_box_copies_via_osc52_even_past_the_sidebar_edge() {
         let (mut terminal, written) = test_terminal(100, 24);
-        let (mut app, mut inbox, _state) = test_app(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
         let at = |ms| Moment {
@@ -7002,7 +7340,7 @@ mod tests {
             at(100),
         )
         .unwrap();
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(100));
+        drain_copies(&mut app, &mut terminal, at(100));
         app.draw_due(&mut terminal, at(120)).unwrap();
         let after_copy = painted_buffer(&mut app, 100, 24, at(120));
 
@@ -7056,7 +7394,7 @@ mod tests {
     #[test]
     fn home_ask_drag_stays_in_sync_across_resize_right_click_overlay_and_view_switch() {
         let (mut terminal, _written) = test_terminal(100, 24);
-        let (mut app, mut inbox, _state) = test_app(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
         let at = |ms| Moment {
@@ -7218,7 +7556,7 @@ mod tests {
             at(400),
         )
         .unwrap();
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(400));
+        drain_copies(&mut app, &mut terminal, at(400));
         let swept = painted_buffer(&mut app, 100, 24, at(420));
         assert!(swept[(x, y)].modifier.contains(Modifier::REVERSED));
 
@@ -7234,7 +7572,7 @@ mod tests {
     #[test]
     fn home_ask_drag_cancels_on_menu_note_sidebar_click_and_never_sets_held_session() {
         let (mut terminal, written) = test_terminal(100, 24);
-        let (mut app, mut inbox, _state) = test_app(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
         let at = |ms| Moment {
@@ -7408,7 +7746,7 @@ mod tests {
             Held::Nothing,
             "Up after burst hit releases Held::Taken even while Over::Ask is open"
         );
-        drain_copies(&mut app, &mut inbox, &mut terminal, at(340));
+        drain_copies(&mut app, &mut terminal, at(340));
         assert_eq!(osc52_texts(&written), Vec::<String>::new());
     }
 
@@ -7644,7 +7982,7 @@ mod tests {
 
         let resized = Rect::new(0, 0, 92, 14);
         let (mut resized_terminal, resized_written) = test_terminal(resized.width, resized.height);
-        let later = Moment::now() + sidebar::SPIN;
+        let later = painted_at(&app) + sidebar::SPIN;
         app.tick(later);
         assert!(drew(
             &mut app,
@@ -7689,7 +8027,6 @@ mod tests {
     fn public_paint_syncs_aloud_state_before_drawing() {
         let (mut terminal, _written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
-        let now = Moment::now();
 
         assert!(app.sidebar.aloud(Some(aloud::Shown::Fetching {
             got: 0,
@@ -7701,7 +8038,9 @@ mod tests {
         assert_eq!(app.sidebar.aloud_buttons(), &crate::spots::Spots::default());
 
         app.pacing.mark_dirty();
-        app.draw_due(&mut terminal, now + FRAME_INTERVAL).unwrap();
+        let painted = painted_at(&app);
+        app.draw_due(&mut terminal, painted + FRAME_INTERVAL)
+            .unwrap();
     }
 
     #[test]
@@ -7901,6 +8240,15 @@ mod tests {
         .unwrap();
         assert_eq!(app.reviving, Reviving::Idle);
         assert!(app.pane.right().is_none());
+        assert!(
+            !app.sidebar.unsay(REVIVING),
+            "the busy notice goes once the revive answers"
+        );
+        assert!(
+            app.sidebar
+                .unsay("no view revived: nothing closed to revive"),
+            "a refusal with the sidebar open is a sidebar notice"
+        );
 
         app.reviving = Reviving::Busy;
         app.handle_at(
@@ -7915,6 +8263,11 @@ mod tests {
         assert_eq!(app.reviving, Reviving::Idle);
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
         assert_eq!(app.pane.side(), SplitSide::Session);
+        assert!(
+            app.sidebar
+                .unsay(&lost_layout("luned has made no folder yet")),
+            "a view no luned serves says why at once"
+        );
 
         app.give(SplitSide::Collapsed, None, now.system);
         app.reviving = Reviving::Busy;
@@ -7941,8 +8294,17 @@ mod tests {
             "refusal replaces the collapsed busy floating note"
         );
         assert!(
-            !app.sidebar.clear_notice(),
-            "replacing a collapsed floating note leaves sidebar notice clean"
+            !app.sidebar.unsay(REVIVING),
+            "the busy note replaced afloat leaves the sidebar's notices too"
+        );
+        assert!(
+            app.sidebar
+                .unsay("no view revived: nothing closed to revive"),
+            "a refusal floated over a collapsed sidebar waits in its notices for x"
+        );
+        assert!(
+            app.sidebar.floating().is_none(),
+            "unsaying a floated notice closes its note"
         );
 
         app.give(SplitSide::Collapsed, None, now.system);
@@ -7965,6 +8327,10 @@ mod tests {
         assert!(
             app.sidebar.floating().is_none(),
             "successful revive dismisses the stale collapsed busy note"
+        );
+        assert!(
+            !app.sidebar.unsay(REVIVING),
+            "successful revive leaves no busy notice to dismiss"
         );
         assert!(
             matches!(app.holder(), Holder::Terminal),
@@ -8404,7 +8770,9 @@ mod tests {
         )
         .unwrap();
         let wall = at(Duration::ZERO).system;
-        let bar = app.sidebar.status_bar(&on_agent, None, false, false, wall);
+        let bar = app
+            .sidebar
+            .status_bar(&on_agent, None, None, false, false, wall);
         let view = bar.view.as_ref().unwrap();
         assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
         let model = view.telemetry.as_ref().unwrap().model().unwrap();
@@ -8422,7 +8790,9 @@ mod tests {
         )
         .unwrap();
         let wall = at(later).system;
-        let bar = app.sidebar.status_bar(&on_agent, None, false, false, wall);
+        let bar = app
+            .sidebar
+            .status_bar(&on_agent, None, None, false, false, wall);
         assert!(bar.view.is_some());
         assert_eq!(
             labels(&bar),
@@ -8432,7 +8802,7 @@ mod tests {
         let on_welcome = on_view(viewed::FocusedView::Welcome);
         let bar = app
             .sidebar
-            .status_bar(&on_welcome, None, false, false, wall);
+            .status_bar(&on_welcome, None, None, false, false, wall);
         assert_eq!(
             labels(&bar),
             Some((agents::Harness::Antigravity, vec!["5h".to_owned()]))
@@ -8480,7 +8850,7 @@ mod tests {
         };
         let bar = app
             .sidebar
-            .status_bar(&on_welcome, None, false, false, wall);
+            .status_bar(&on_welcome, None, None, false, false, wall);
         let (harness, usage) = bar.fallback_usage.as_ref().unwrap();
         assert_eq!(*harness, agents::Harness::Antigravity);
         assert_eq!(usage.windows()[0].label.as_str(), "5h");

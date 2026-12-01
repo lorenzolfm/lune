@@ -12,7 +12,8 @@ use serde::Deserialize as _;
 use crate::Directory;
 use crate::api;
 use crate::process::{AgentId, AgentPid};
-use crate::statuses::{ActiveStatus, Decided, Subagent};
+use crate::statuses::{ActiveStatus, Decided, ReportedAgent, Subagent};
+use crate::transcripts::TranscriptFile;
 use crate::watch::Troubles;
 
 pub const FILE_BYTES_MAX: u64 = 64 * 1024;
@@ -28,6 +29,7 @@ pub struct SeenAgent {
     pub entrypoint: Option<Said>,
     pub terminal: Option<TerminalKey>,
     pub telemetry: Option<AgentTelemetry>,
+    pub transcript: Option<TranscriptFile>,
 }
 
 fn is_at_prompt(harness: Harness, entrypoint: Option<&Said>) -> bool {
@@ -73,6 +75,7 @@ impl Sighting {
             entrypoint,
             terminal,
             telemetry: None,
+            transcript: None,
         }
     }
 }
@@ -88,6 +91,7 @@ pub struct Agent {
     pub name: Option<Name>,
     pub entrypoint: Option<Said>,
     pub terminal: Option<TerminalKey>,
+    pub transcript: Option<TranscriptFile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +177,22 @@ impl Source {
 pub struct Unread {
     pub pid: u32,
     pub terminal: Option<TerminalKey>,
+}
+
+pub struct Scan {
+    pub agents: Vec<ReportedAgent>,
+    pub unread: Vec<Unread>,
+}
+
+impl Scan {
+    #[must_use]
+    pub fn pids(&self) -> Vec<u32> {
+        let Scan { agents, unread } = self;
+        let agents = agents.iter().map(|agent| agent.seen().id.pid().get());
+        agents
+            .chain(unread.iter().map(|unread| unread.pid))
+            .collect()
+    }
 }
 
 pub fn named_pid(path: &Path) -> Option<AgentPid> {
@@ -286,10 +306,11 @@ impl Agent {
 
 impl Unread {
     #[must_use]
-    pub fn to_api(&self) -> api::UnreadFile {
+    pub fn to_api(&self, harness: Harness) -> api::UnreadFile {
         api::UnreadFile {
             pid: self.pid,
             terminal: self.terminal.map(Into::into),
+            harness: Some(harness.to_api().into()),
         }
     }
 }

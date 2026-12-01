@@ -1,12 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime};
 
 use luned::folder;
 use notify::RecommendedWatcher;
 
-use crate::host::Event;
+use crate::host::{Event, ToLoop};
 use crate::ledger::{Key, Ledger, Session};
 use crate::live::{Lists, Missing};
 use crate::state;
@@ -27,6 +26,7 @@ pub struct News {
     dwelling: Option<(Key, SystemTime, Instant)>,
     projects_missing: Missing<Session>,
     views_missing: Missing<Key>,
+    listed_revisions: Option<[u64; 3]>,
 }
 
 impl News {
@@ -144,7 +144,20 @@ impl News {
         Dwell { rows: true, lost }
     }
 
-    pub fn listed(&mut self, live: Option<&Lists>, at: Instant) -> bool {
+    pub fn list(&mut self, live_moved: bool, live: Option<&Lists>, at: Instant) -> bool {
+        if !live_moved && !self.relists(at) {
+            return false;
+        }
+        self.listed(live, at)
+    }
+
+    fn relists(&self, at: Instant) -> bool {
+        let due = [self.projects_missing.due(), self.views_missing.due()];
+        self.listed_revisions != Some(self.revisions())
+            || due.into_iter().flatten().any(|due| due <= at)
+    }
+
+    fn listed(&mut self, live: Option<&Lists>, at: Instant) -> bool {
         let mut lost = false;
         let kept: BTreeSet<Session> = self.stayed.kept().collect();
         let gone = self.projects_missing.gone(&kept, live, at);
@@ -153,7 +166,17 @@ impl News {
         let gone = self.views_missing.gone(&kept, live, at);
         lost |= self.seen.forget(&gone);
         lost |= self.unread.forget(&gone);
+        self.listed_revisions = Some(self.revisions());
+        assert!(!self.relists(at), "the news lists nothing again at once");
         lost
+    }
+
+    fn revisions(&self) -> [u64; 3] {
+        [
+            self.seen.kept_revision(),
+            self.stayed.kept_revision(),
+            self.unread.kept_revision(),
+        ]
     }
 
     fn dirs(&self) -> Vec<&Path> {
@@ -164,7 +187,7 @@ impl News {
     }
 }
 
-pub fn watch(news: &News, events: Sender<Event>) -> notify::Result<RecommendedWatcher> {
+pub fn watch(news: &News, events: ToLoop) -> notify::Result<RecommendedWatcher> {
     state::watch(&news.dirs(), events, || Event::News)
 }
 
@@ -175,6 +198,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
+    use crate::live::GONE;
     use crate::machines::Machine;
 
     fn at(secs: u64) -> SystemTime {
@@ -347,6 +371,54 @@ mod tests {
         assert_eq!(new(&news), [true, true]);
         assert!(!news.is_unread(view(2)));
         assert_eq!(news.last_seen(session(10)), None);
+    }
+
+    #[test]
+    fn the_news_lists_again_once_its_marks_move_or_a_missing_one_is_due() {
+        let mut news = News::default();
+        let start = steady(at(200));
+        assert!(news.relists(start), "news never listed lists");
+        let live = listing(session(10), &[1]);
+        news.listed(Some(&live), start);
+        assert!(!news.relists(start + GONE * 2));
+
+        news.mark_unread(view(1), at(201));
+        assert!(news.relists(start), "a new mark lists again");
+        news.listed(Some(&live), start);
+        news.mark_unread(view(1), at(202));
+        assert!(!news.relists(start), "a mark kept again moves nothing");
+
+        news.mark_unread(view(2), at(203));
+        news.listed(Some(&live), start);
+        let before = (start + GONE)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        assert!(!news.relists(before));
+        assert!(news.relists(start + GONE), "a missing mark is due");
+        news.listed(Some(&live), start + GONE);
+        assert!(!news.is_unread(view(2)));
+        assert!(news.is_unread(view(1)));
+        assert!(!news.relists(start + GONE * 3));
+    }
+
+    #[test]
+    fn the_news_lists_live_lists_that_moved_though_its_marks_stay() {
+        let mut news = News::default();
+        let start = steady(at(200));
+        news.mark_unread(view(1), at(201));
+        let live = listing(session(10), &[1]);
+        assert!(!news.list(false, Some(&live), start));
+        let closed = listing(session(10), &[]);
+        let _ = news.list(false, Some(&closed), start);
+        let _ = news.list(false, Some(&closed), start + GONE);
+        assert!(
+            news.is_unread(view(1)),
+            "lists that stayed are not listed again"
+        );
+
+        let _ = news.list(true, Some(&closed), start + GONE);
+        let _ = news.list(false, Some(&closed), start + GONE * 2);
+        assert!(!news.is_unread(view(1)), "lists that moved are listed");
     }
 
     #[test]

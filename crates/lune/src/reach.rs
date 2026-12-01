@@ -10,12 +10,13 @@ use lune_domain::projects::{self, OwnedFolder, WorktreeId};
 use lune_protocol::said::Said;
 use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
-    AskResponse, ControlFlowRequest, FlowControl, FlowSummary, IssueRepositoriesRequest,
-    KeepChecksRequest, ListContentsRequest, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListSkillsRequest, On, StartFlowRequest, TranscriptEndsResponse,
+    AskResponse, ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest,
+    IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListSkillsRequest, On, StartFlowRequest, TranscriptEndsResponse,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
+use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::{self, Filed, Filing, Remote, Unfiled};
 use luned::links::{Pasted, Ready, Unready};
@@ -117,6 +118,15 @@ impl Luned {
         let listed = self
             .ask(|daemon, patience| async move { daemon.list_contents(patience, request).await })?;
         Ok(listed.listed)
+    }
+
+    pub fn hardware(&mut self) -> Result<Use, String> {
+        let request = HardwareRequest {
+            on: self.asked_on(),
+        };
+        let said =
+            self.ask(|daemon, patience| async move { daemon.hardware(patience, request).await })?;
+        Use::parse_api(&said).map_err(|why| told_by(self.on.destination(), &why))
     }
 
     pub fn skills(&mut self, dir: &Directory, harness: Harness) -> Result<Vec<Skill>, String> {

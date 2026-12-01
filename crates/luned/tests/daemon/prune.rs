@@ -402,6 +402,37 @@ fn it_deletes_nothing_while_no_luned_says_where_the_views_are() {
 }
 
 #[test]
+fn it_deletes_nothing_while_a_pi_file_it_cannot_read_could_be_in_any_worktree() {
+    let host = Host::new();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let repository = Repository::new(&scratch);
+    let head = repository.pushed("one");
+    host.gh.open("one", &merged(1, &head, "me"));
+    let _serving = serving(&host, &repository.at("main"));
+    let pi = crate::agents::process(None);
+    let file = host
+        .runtime
+        .path()
+        .join(format!("lune/pi/{}.json", pi.pid()));
+    fs::write(&file, "{").unwrap();
+    eventually("the file is unread", || {
+        (host.host().unread == 1).then_some(())
+    });
+
+    let said = prune(&host, &scratch, &repository.at("main"), &[]);
+    let why = String::from_utf8_lossy(&said.stderr);
+    assert_eq!(said.status.code(), Some(1), "{why}");
+    let refused = format!(
+        "cannot tell where the views are, so it deletes nothing: luned cannot read pi's status \
+         file of agent {}, which runs in no terminal",
+        pi.pid()
+    );
+    assert!(why.contains(&refused), "{why}");
+    assert!(repository.at("one").exists());
+}
+
+#[test]
 fn a_directory_in_no_repository_says_so() {
     let host = Host::new();
     let scratch = tempfile::tempdir().unwrap();

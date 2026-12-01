@@ -6,7 +6,7 @@ use std::time::Duration;
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FixChecksGateFailure, FlowEntry, GitOid, MergeMethod, MergeOutcome, PrSnapshot,
-    PrState, RebaseOutcome, SessionId, StageGateFailure,
+    PrState, RebaseOutcome, SessionId, StageGateFailure, StepLimits,
 };
 use lune_domain::projects::Argv;
 use lune_protocol::github::{PullPage, State};
@@ -21,7 +21,7 @@ use crate::rebases::{self, Came};
 
 const MERGE_LIMIT: Duration = Duration::from_mins(2);
 
-pub const STEP_FILES_TRANSIENT_MAX: usize = 3;
+pub const STEP_FILES_TRANSIENT_MAX: usize = 5;
 
 const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -394,18 +394,26 @@ pub fn interactive_stage_argv(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepFiles {
     pub prompt: PathBuf,
     pub followup: Option<PathBuf>,
     pub pi_session: Option<PathBuf>,
     pub session_out: PathBuf,
+    pub failure_out: PathBuf,
     pub stop: PathBuf,
+    pub output: PathBuf,
 }
 
 impl StepFiles {
     #[must_use]
     pub fn transient(&self) -> Vec<PathBuf> {
-        let mut files = vec![self.prompt.clone(), self.session_out.clone()];
+        let mut files = vec![
+            self.prompt.clone(),
+            self.session_out.clone(),
+            self.failure_out.clone(),
+            self.output.clone(),
+        ];
         files.extend(self.followup.clone());
         assert!(files.len() <= STEP_FILES_TRANSIENT_MAX);
         files
@@ -417,7 +425,7 @@ pub fn unattended_step_argv(
     harness: FlowHarness,
     stage_label: &str,
     files: &StepFiles,
-    timeout_secs: u64,
+    limits: StepLimits,
 ) -> Result<Argv, String> {
     assert!(!lune_bin.is_empty(), "lune binary path is non-empty");
     assert!(!stage_label.trim().is_empty(), "stage label is non-empty");
@@ -437,10 +445,16 @@ pub fn unattended_step_argv(
         path(&files.prompt)?,
         "--session-out".to_owned(),
         path(&files.session_out)?,
+        "--failure-out".to_owned(),
+        path(&files.failure_out)?,
         "--stop-file".to_owned(),
         path(&files.stop)?,
+        "--output-file".to_owned(),
+        path(&files.output)?,
         "--timeout-secs".to_owned(),
-        timeout_secs.to_string(),
+        limits.timeout.secs().to_string(),
+        "--idle-secs".to_owned(),
+        limits.idle.secs().to_string(),
     ];
     if let Some(followup) = &files.followup {
         words.push("--followup-file".to_owned());

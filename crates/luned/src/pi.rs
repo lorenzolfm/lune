@@ -18,13 +18,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::{
-    Sighting, absolute, moment, named_pid, nonempty, read_file_text, terminal_or_trouble,
+    Name, Scan, Sighting, Unread, absolute, moment, named_pid, nonempty, read_file_text,
+    terminal_or_trouble,
 };
 use crate::mux;
 use crate::process::{self, AgentId};
 use crate::statuses::{
     ActiveStatus, BlockedReason, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX,
 };
+use crate::transcripts::TranscriptFile;
 use crate::watch::{self, Troubles};
 use crate::{Directory, log};
 
@@ -37,6 +39,8 @@ const EXTENSION_FILE: &str = "lune.ts";
 const FOLDER: &str = "pi";
 
 const DATED_LATE: Duration = Duration::from_secs(1);
+
+const NAME_BYTES_MAX: usize = 1024;
 
 pub(crate) const READS: Declared = Declared::of(Harness::Pi, Rung::Extension);
 
@@ -62,7 +66,9 @@ struct RawFile {
     mode: Option<String>,
     phase: Option<RawPhase>,
     prompt_open: Option<bool>,
+    name: Option<String>,
     telemetry: Option<Value>,
+    session_file: Option<String>,
 }
 
 fn parse_telemetry(raw: &Value) -> Option<AgentTelemetry> {
@@ -203,7 +209,35 @@ struct File {
     status_since: SystemTime,
     proc_start: Option<process::Start>,
     entrypoint: Option<Said>,
+    name: Option<Said>,
     telemetry: Option<AgentTelemetry>,
+    transcript: SessionFile,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionFile {
+    Named(TranscriptFile),
+    Unnamed,
+    Refused(&'static str),
+}
+
+impl SessionFile {
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(raw) = raw else {
+            return SessionFile::Unnamed;
+        };
+        match TranscriptFile::parse(raw) {
+            Ok(transcript) => SessionFile::Named(transcript),
+            Err(why) => SessionFile::Refused(why),
+        }
+    }
+
+    fn named(self) -> Option<TranscriptFile> {
+        match self {
+            SessionFile::Named(transcript) => Some(transcript),
+            SessionFile::Unnamed | SessionFile::Refused(_) => None,
+        }
+    }
 }
 
 impl File {
@@ -241,7 +275,12 @@ impl File {
             })
             .transpose()?;
         let entrypoint = raw.mode.and_then(|mode| Said::new(mode.trim().to_owned()));
+        let name = raw
+            .name
+            .and_then(|text| Said::new(text.trim().to_owned()))
+            .filter(|text| text.len() <= NAME_BYTES_MAX);
         let telemetry = raw.telemetry.as_ref().and_then(parse_telemetry);
+        let transcript = SessionFile::parse(raw.session_file.as_deref());
         Ok(File {
             session_id: raw.session_id,
             cwd: raw.cwd,
@@ -249,7 +288,9 @@ impl File {
             status_since: moment(raw.status_since),
             proc_start,
             entrypoint,
+            name,
             telemetry,
+            transcript,
         })
     }
 }
@@ -291,7 +332,7 @@ impl AgentFiles {
         &self.dir
     }
 
-    pub fn scan(&mut self) -> Vec<ReportedAgent> {
+    pub fn scan(&mut self) -> Scan {
         if let Some(pi) = self.pi.as_ref().filter(|pi| pi.is_dir())
             && let Err(error) = install(pi, &self.lune)
         {
@@ -317,6 +358,7 @@ impl AgentFiles {
         }
         let mut processes = HashMap::with_capacity(paths.len());
         let mut agents = Vec::with_capacity(paths.len());
+        let mut unread = Vec::new();
         for path in paths {
             let Some(pid) = named_pid(&path) else {
                 continue;
@@ -333,7 +375,11 @@ impl AgentFiles {
                 continue;
             };
             match read(&path, id.start(), started) {
-                Ok(Some((file, proof))) => {
+                Found::Read(file, proof) => {
+                    if let SessionFile::Refused(why) = &file.transcript {
+                        self.troubles
+                            .say(format!("{}: sessionFile {why}", path.display()));
+                    }
                     let terminal = cached.map_or_else(
                         || {
                             terminal_or_trouble(
@@ -349,21 +395,43 @@ impl AgentFiles {
                     processes.insert(id, found);
                     agents.push(built);
                 }
-                Ok(None) => {
-                    let why = format!("{}: no process of its pid wrote it", path.display());
+                Found::Stale(unread) => {
+                    let why = match unread {
+                        None => format!("{}: no process of its pid wrote it", path.display()),
+                        Some(error) => format!(
+                            "{}: no process of its pid wrote it, and it does not read: {error}",
+                            path.display()
+                        ),
+                    };
                     self.troubles.say(why);
                 }
-                Err(error) => {
+                Found::Gone => {
                     processes.extend(cached.map(|it| (id, it)));
-                    if error.kind() != ErrorKind::NotFound {
-                        self.troubles.say(format!("{}: {error}", path.display()));
-                    }
+                }
+                Found::Unread(error) => {
+                    self.troubles.say(format!("{}: {error}", path.display()));
+                    let terminal = cached.map_or_else(
+                        || {
+                            terminal_or_trouble(
+                                pid,
+                                mux::terminal_of(&id.to_process_id()),
+                                &mut self.troubles,
+                            )
+                        },
+                        |it| it.terminal,
+                    );
+                    processes.insert(id, Process { started, terminal });
+                    unread.push(Unread {
+                        pid: pid.get(),
+                        terminal,
+                    });
                 }
             }
         }
         self.processes = processes;
         self.troubles.done();
-        agents
+        assert!(agents.len() + unread.len() <= SOURCE_AGENTS_MAX);
+        Scan { agents, unread }
     }
 }
 
@@ -392,22 +460,50 @@ fn install(pi: &Path, lune: &Path) -> io::Result<()> {
     })
 }
 
-fn read(
-    path: &Path,
-    start: &process::Start,
-    started: SystemTime,
-) -> io::Result<Option<(File, Proof)>> {
-    let handle = fs::File::open(path)?;
-    let modified = handle.metadata()?.modified()?;
-    let bytes = read_file_text(handle)?;
-    let raw: RawFile = serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    let file = File::parse(raw)?;
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the scan matches it at once; a box would allocate for each file"
+)]
+enum Found {
+    Read(File, Proof),
+    Stale(Option<io::Error>),
+    Gone,
+    Unread(io::Error),
+}
+
+fn read(path: &Path, start: &process::Start, started: SystemTime) -> Found {
+    let handle = match fs::File::open(path) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Found::Gone,
+        Err(error) => {
+            return match fs::metadata(path).and_then(|metadata| metadata.modified()) {
+                Err(gone) if gone.kind() == ErrorKind::NotFound => Found::Gone,
+                Ok(modified) if !dated_since(modified, started) => Found::Stale(Some(error)),
+                Ok(_) | Err(_) => Found::Unread(error),
+            };
+        }
+    };
+    let modified = match handle.metadata().and_then(|metadata| metadata.modified()) {
+        Ok(modified) => modified,
+        Err(error) => return Found::Unread(error),
+    };
+    let file = match parsed(handle) {
+        Ok(file) => file,
+        Err(error) if !dated_since(modified, started) => return Found::Stale(Some(error)),
+        Err(error) => return Found::Unread(error),
+    };
     let proof = match &file.proc_start {
         Some(recorded) => (recorded == start).then_some(Proof::Started { written: modified }),
         None => dated_since(modified, started).then_some(Proof::Dated),
     };
-    Ok(proof.map(|proof| (file, proof)))
+    proof.map_or(Found::Stale(None), |proof| Found::Read(file, proof))
+}
+
+fn parsed(handle: fs::File) -> io::Result<File> {
+    let bytes = read_file_text(handle)?;
+    let raw: RawFile = serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    File::parse(raw)
 }
 
 fn dated_since(modified: SystemTime, started: SystemTime) -> bool {
@@ -439,11 +535,13 @@ fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> Reported
         session_id: Some(file.session_id),
         cwd: file.cwd,
         started_at: Some(process.started),
-        name: None,
+        name: file.name.map(|text| Name { text, source: None }),
         entrypoint: file.entrypoint,
         terminal: process.terminal,
     };
-    ReportedAgent::new(READS, id, sighting, update, proof).with_telemetry(file.telemetry)
+    ReportedAgent::new(READS, id, sighting, update, proof)
+        .with_telemetry(file.telemetry)
+        .with_transcript(file.transcript.named())
 }
 
 #[cfg(test)]
@@ -454,7 +552,10 @@ mod tests {
     use lune_protocol::said::Said;
     use lune_protocol::telemetry::TelemetryText;
 
-    use super::{DATED_LATE, File, PiStatus, RawFile, RawPhase, RawResting, dated_since};
+    use super::{
+        DATED_LATE, EXTENSION, File, NAME_BYTES_MAX, PiStatus, RawFile, RawPhase, RawResting,
+        dated_since,
+    };
     use crate::Directory;
     use crate::statuses::ActiveStatus;
 
@@ -514,6 +615,18 @@ mod tests {
     }
 
     #[test]
+    fn the_extension_bounds_a_session_file_as_luned_bounds_a_path() {
+        let bound = format!(
+            "const PATH_BYTES_MAX = {};",
+            lune_domain::projects::PATH_BYTES_MAX
+        );
+        assert!(
+            super::EXTENSION.lines().any(|line| line == bound),
+            "{bound}"
+        );
+    }
+
+    #[test]
     fn pi_file_validates_proc_start_status_and_phase_projection() {
         let base = |status: &str, proc_start: Option<&str>| RawFile {
             session_id: Said::new("s1".to_owned()).unwrap(),
@@ -525,12 +638,22 @@ mod tests {
             mode: Some("tui".to_owned()),
             phase: None,
             prompt_open: None,
+            name: None,
             telemetry: None,
+            session_file: None,
         };
         assert!(File::parse(base("stopped", Some("42"))).is_ok());
         assert!(File::parse(base("stopped", Some(""))).is_err());
         assert!(File::parse(base("stopped", Some("   "))).is_err());
         assert!(File::parse(base("   ", Some("42"))).is_err());
+
+        let mut relative = base("stopped", Some("42"));
+        relative.session_file = Some("sessions/a.jsonl".to_owned());
+        let relative = File::parse(relative).expect("a refused sessionFile keeps the status");
+        assert_eq!(
+            relative.transcript,
+            super::SessionFile::Refused("is not absolute")
+        );
 
         let mut consistent = base("waiting", Some("42"));
         consistent.phase = Some(RawPhase::Running {
@@ -565,6 +688,42 @@ mod tests {
         });
         bad_outcome.prompt_open = Some(false);
         assert!(File::parse(bad_outcome).is_err());
+    }
+
+    #[test]
+    fn pi_file_names_its_agent_only_when_the_session_has_a_name() {
+        let recorded: serde_json::Value =
+            serde_json::from_str(include_str!("statuses/fixtures/pi/extension.json")).unwrap();
+        let name_of = |said: &serde_json::Value| {
+            let file = File::parse(serde_json::from_value(said.clone()).unwrap()).unwrap();
+            file.name.map(|name| name.as_str().to_owned())
+        };
+        let steps = &recorded["steps"];
+        assert_eq!(
+            name_of(&steps["start"]),
+            Some("lune recording".to_owned()),
+            "pi started with --name"
+        );
+        assert_eq!(name_of(&steps["error"]), None, "pi started with no name");
+
+        let mut blank = steps["start"].clone();
+        blank["name"] = "   ".into();
+        assert_eq!(name_of(&blank), None);
+
+        let mut longest = steps["start"].clone();
+        longest["name"] = format!(" {} ", "x".repeat(NAME_BYTES_MAX)).into();
+        assert_eq!(
+            name_of(&longest),
+            Some("x".repeat(NAME_BYTES_MAX)),
+            "the bound is on the trimmed name"
+        );
+        assert!(
+            EXTENSION.contains(&format!("const NAME_BYTES_MAX = {NAME_BYTES_MAX};")),
+            "the extension leaves out what pi.rs leaves out"
+        );
+        let mut long = steps["start"].clone();
+        long["name"] = "x".repeat(NAME_BYTES_MAX + 1).into();
+        assert_eq!(name_of(&long), None, "a name over the bound is left out");
     }
 
     #[test]

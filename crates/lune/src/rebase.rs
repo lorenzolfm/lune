@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
 
 use lune_domain::projects::{Argv, Opens};
@@ -11,7 +10,7 @@ use luned::rebases::{self, Came, Rebased, Stopped, Unrebased};
 use crate::agents::Kept;
 use crate::agreed;
 use crate::due::Due;
-use crate::host::Event;
+use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::MenuId;
 use crate::reach::{self, Luned};
@@ -72,7 +71,7 @@ pub fn start(
     on: Machine,
     dir: Directory,
     branch: Said,
-    events: &Sender<Event>,
+    events: &Events,
 ) -> JoinHandle<()> {
     let due = Due::new(
         events,

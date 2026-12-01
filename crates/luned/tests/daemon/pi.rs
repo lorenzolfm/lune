@@ -1,6 +1,6 @@
 use std::fs::{self, FileTimes, Permissions};
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Stdio};
 use std::time::SystemTime;
@@ -9,11 +9,13 @@ use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::program_status::{MESSAGE_BYTES_MAX, Message};
 use lune_waits::eventually;
 use luned::api::agent::Status as Reported;
-use luned::api::{Agent, Harness, Status};
+use luned::api::{
+    Agent, Harness, Name, Status, TranscriptEndsRequest, TranscriptEndsResponse, UnreadFile,
+};
 use serde_json::{Value, json};
 
 use crate::agents::{Host, MADE_NANOS, hidden, process, terminal};
-use crate::host::{Daemon, LUNED, Running, Vars, start, start_as};
+use crate::host::{Daemon, LUNE, LUNED, PATIENT, Running, Vars, folder_in, start, start_as};
 
 const PI: &str = r#"
 import { createInterface } from "node:readline";
@@ -21,7 +23,7 @@ import { pathToFileURL } from "node:url";
 
 const [, extension, mode] = process.argv;
 const url = pathToFileURL(extension).href;
-let handlers, loads = 0, session = "first", thinking = undefined;
+let handlers, loads = 0, session = "first", thinking = undefined, name = undefined;
 async function load() {
   handlers = new Map();
   const { default: factory } = await import(`${url}?${loads++}`);
@@ -34,7 +36,7 @@ await load();
 const ctx = {
   cwd: "/home/you/work",
   ...(mode ? { mode } : {}),
-  sessionManager: { getSessionId: () => session },
+  sessionManager: { getSessionId: () => session, getSessionName: () => name },
 };
 for await (const line of createInterface({ input: process.stdin })) {
   const event = JSON.parse(line);
@@ -45,10 +47,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     ctx.isIdle = () => event.idle;
   } else if ("setModel" in event) {
     ctx.model = event.setModel;
+  } else if ("setName" in event) {
+    name = event.setName ?? undefined;
   } else if ("setThinking" in event) {
     thinking = event.setThinking;
   } else if ("setContext" in event) {
     ctx.getContextUsage = () => event.setContext;
+  } else if ("sessionFile" in event) {
+    ctx.sessionManager.getSessionFile = () => event.sessionFile;
   } else {
     await handlers.get(event.type)?.(event, ctx);
   }
@@ -122,6 +128,18 @@ fn as_status(host: &Host, pid: u32, status: Status) -> Agent {
         let listed = Some(Reported::KnownStatus(status.into()));
         agents.find(|agent| agent.pid == pid && agent.status == listed)
     })
+}
+
+fn named(host: &Host, pid: u32, name: Option<&str>) -> Agent {
+    eventually(&format!("the agent is named {name:?}"), || {
+        let mut agents = host.agents().into_iter();
+        agents.find(|agent| agent.pid == pid && agent.name.as_ref().and_then(Name::given) == name)
+    })
+}
+
+fn since_in(path: &Path) -> u64 {
+    let said: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    said["statusSince"].as_u64().unwrap()
 }
 
 fn file_of(host: &Host, pid: u32) -> PathBuf {
@@ -276,6 +294,52 @@ fn a_pi_agent_is_listed_by_what_its_extension_hears() {
     pi.event("agent_settled");
     let done = as_status(&host, pid, Status::Done);
     assert!(done.is_finished_turn());
+}
+
+#[test]
+fn a_pi_agent_shows_the_name_its_session_has() {
+    let (host, _daemon) = with_pi();
+    let mut pi = Pi::start(&host, "tui");
+    let pid = pi.process.pid();
+    let file = file_of(&host, pid);
+
+    pi.says(&json!({ "setName": "  refactor auth  " }));
+    pi.says(&json!({ "type": "session_start", "reason": "startup" }));
+    named(&host, pid, Some("refactor auth"));
+    let since = since_in(&file);
+
+    pi.says(&json!({ "setName": "review" }));
+    pi.says(&json!({ "type": "session_info_changed", "name": "review" }));
+    let renamed = named(&host, pid, Some("review"));
+    assert_eq!(
+        renamed.status,
+        Some(Reported::KnownStatus(Status::Stopped.into()))
+    );
+    assert_eq!(since_in(&file), since, "a new name is no new status");
+
+    let written = fs::metadata(&file).unwrap().ino();
+    pi.says(&json!({ "type": "session_shutdown", "reason": "reload" }));
+    pi.says(&json!({ "load": "first" }));
+    pi.says(&json!({ "type": "session_start", "reason": "reload" }));
+    named(&host, pid, Some("review"));
+    assert_eq!(
+        fs::metadata(&file).unwrap().ino(),
+        written,
+        "a reload reads the name back and writes nothing"
+    );
+
+    pi.says(&json!({ "setName": "x".repeat(1025) }));
+    pi.says(&json!({ "type": "session_info_changed" }));
+    named(&host, pid, None);
+
+    pi.says(&json!({ "setName": "back" }));
+    pi.says(&json!({ "type": "session_info_changed", "name": "back" }));
+    named(&host, pid, Some("back"));
+    pi.says(&json!({ "setName": null }));
+    pi.says(&json!({ "type": "session_info_changed" }));
+    named(&host, pid, None);
+    let said: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(said.get("name"), None, "a cleared name leaves the file");
 }
 
 #[test]
@@ -584,6 +648,19 @@ fn a_file_stands_only_for_the_process_that_wrote_it() {
     fs::write(file(reused.pid()), says("reused").to_string()).unwrap();
     backdate(&file(reused.pid()));
 
+    let reused_malformed = process(None);
+    fs::write(file(reused_malformed.pid()), "{").unwrap();
+    backdate(&file(reused_malformed.pid()));
+
+    let reused_unopenable = process(None);
+    fs::write(
+        file(reused_unopenable.pid()),
+        says("unopenable").to_string(),
+    )
+    .unwrap();
+    backdate(&file(reused_unopenable.pid()));
+    fs::set_permissions(file(reused_unopenable.pid()), Permissions::from_mode(0o000)).unwrap();
+
     let contained = process(None);
     let mut of_another = says("contained");
     of_another["procStart"] = json!("1");
@@ -636,7 +713,56 @@ fn a_file_stands_only_for_the_process_that_wrote_it() {
         .map(|agent| agent.session_id.as_deref())
         .collect();
     assert_eq!(ids, [Some("running")]);
-    assert_eq!(found.unread, 0);
+    assert_eq!(found.unread, 10);
+    assert!(
+        found
+            .unread_files
+            .iter()
+            .all(|file| file.runs_in() == Harness::Pi),
+        "{:?}",
+        found.unread_files
+    );
+}
+
+#[test]
+fn a_file_that_does_not_read_is_counted_as_pi_s_while_its_process_runs() {
+    let host = Host::new();
+    let _daemon = start(host.vars()).unwrap();
+    let (inside, outside) = (process(Some(3)), process(None));
+    for running in [&inside, &outside] {
+        fs::write(file_of(&host, running.pid()), "{").unwrap();
+    }
+    let listed = eventually("both files are unread", || {
+        let listed = host.list();
+        (listed.unread == 2).then_some(listed)
+    });
+    let in_it = UnreadFile {
+        pid: inside.pid(),
+        terminal: Some(terminal(3)),
+        harness: Some(Harness::Pi.into()),
+    };
+    let elsewhere = UnreadFile {
+        pid: outside.pid(),
+        terminal: None,
+        harness: Some(Harness::Pi.into()),
+    };
+    let mut files = vec![in_it, elsewhere];
+    files.sort_by_key(|file| file.pid);
+    assert_eq!(listed.unread_files, files);
+    assert!(listed.agents.is_empty(), "{:?}", listed.agents);
+
+    let output = host.vars().command(&LUNE).arg("agents").output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("luned cannot read 2 of pi's status files, and its log says which"),
+        "{said}"
+    );
+
+    drop(inside);
+    eventually("the file of the process that ended is not counted", || {
+        let listed = host.list();
+        (listed.unread == 1).then_some(())
+    });
 }
 
 #[test]
@@ -887,4 +1013,145 @@ fn reload_preserves_running_state_across_early_telemetry_events_and_syncs_teleme
     assert_eq!(status_in(&file), "busy");
     let cleared: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert!(cleared.get("telemetry").is_none(), "{cleared}");
+}
+
+fn transcript_ends(host: &Host, ids: &[&str]) -> TranscriptEndsResponse {
+    let folder = folder_in(host.runtime()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        let request = TranscriptEndsRequest {
+            on: None,
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            share: 8192,
+        };
+        daemon.transcript_ends(request).await.unwrap().into_inner()
+    })
+}
+
+fn session_said(path: &Path, words: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let record = json!({
+        "type": "message",
+        "id": "00000000",
+        "parentId": null,
+        "timestamp": "2026-11-29T10:00:00.000Z",
+        "message": {"role": "user", "content": [{"type": "text", "text": words}]}
+    });
+    fs::write(path, format!("{record}\n")).unwrap();
+}
+
+#[test]
+fn the_transcript_of_a_pi_with_its_own_agent_folder_is_read_from_the_file_it_names() {
+    let (host, _daemon) = with_pi();
+    let (away_id, home_id) = (
+        "01a2215a-a12d-70e9-af3a-ec1a4e09cb88",
+        "01a2215a-a12d-70e9-af3a-ec1a4e09cb89",
+    );
+    let elsewhere = tempfile::tempdir().unwrap();
+    let numes = elsewhere.path().join("numes/apps/pi/sessions/--w--");
+    let away_session = numes.join(format!("2026-11-29T10-00-00-000Z_{away_id}.jsonl"));
+    let home_session = host
+        .pi_folder()
+        .join("sessions/--w--")
+        .join(format!("2026-11-29T10-00-00-000Z_{home_id}.jsonl"));
+    session_said(&away_session, "read me from afar");
+    session_said(&home_session, "read me from home");
+
+    let mut away = Pi::start(&host, "tui");
+    away.says(&json!({ "load": away_id }));
+    away.says(&json!({ "sessionFile": away_session }));
+    away.says(&json!({ "type": "session_start", "reason": "startup" }));
+    let mut home = Pi::start(&host, "tui");
+    home.says(&json!({ "load": home_id }));
+    home.says(&json!({ "type": "session_start", "reason": "startup" }));
+    let said = |pi: &Pi| -> Value {
+        serde_json::from_slice(&fs::read(file_of(&host, pi.process.pid())).unwrap()).unwrap()
+    };
+    assert_eq!(said(&away)["sessionFile"], json!(away_session));
+    assert_eq!(said(&home).get("sessionFile"), None);
+    as_status(&host, away.process.pid(), Status::Stopped);
+    as_status(&host, home.process.pid(), Status::Stopped);
+
+    let read = eventually("both transcripts are read", || {
+        let read = transcript_ends(&host, &[away_id, home_id]);
+        (read.typed_ends.len() == 2).then_some(read)
+    });
+    assert_eq!(read.unread, std::collections::HashMap::new());
+    for (id, words) in [
+        (away_id, "read me from afar"),
+        (home_id, "read me from home"),
+    ] {
+        let end = &read.typed_ends[id];
+        assert_eq!(end.harness, i32::from(Harness::Pi));
+        assert!(end.lines.contains(words), "{}", end.lines);
+    }
+
+    away.says(&json!({ "sessionFile": numes }));
+    away.event("agent_start");
+    assert_eq!(said(&away)["sessionFile"], json!(numes));
+    eventually("a folder named as the session is not read", || {
+        let read = transcript_ends(&host, &[away_id, home_id]);
+        let gone = !read.typed_ends.contains_key(away_id) && read.typed_ends.contains_key(home_id);
+        gone.then_some(())
+    });
+
+    away.says(&json!({ "sessionFile": "sessions/--w--/relative.jsonl" }));
+    away.event("agent_settled");
+    assert_eq!(said(&away).get("sessionFile"), None);
+
+    away.says(&json!({ "sessionFile": away_session }));
+    away.event("agent_start");
+    let mut older = said(&away);
+    assert_eq!(older["sessionFile"], json!(away_session));
+    older.as_object_mut().unwrap().remove("sessionFile");
+    fs::write(file_of(&host, away.process.pid()), older.to_string()).unwrap();
+    away.says(&json!({ "type": "session_shutdown", "reason": "reload" }));
+    away.says(&json!({ "load": away_id }));
+    away.says(&json!({ "type": "session_start", "reason": "reload" }));
+    let rewritten = said(&away);
+    assert_eq!(rewritten["status"], json!("busy"), "{rewritten}");
+    assert_eq!(rewritten["sessionFile"], json!(away_session));
+}
+
+#[test]
+fn the_extension_keeps_a_session_file_exactly_when_luned_takes_it() {
+    let (host, _daemon) = with_pi();
+    let mut pi = Pi::start(&host, "tui");
+    pi.says(&json!({ "load": "01a2215a-a12d-70e9-af3a-ec1a4e09cb88" }));
+    pi.says(&json!({ "type": "session_start", "reason": "startup" }));
+    let bytes_max = lune_domain::projects::PATH_BYTES_MAX;
+    let longest = format!("/{}", "a".repeat(bytes_max - 1));
+    let widest = format!("/{}", "é".repeat((bytes_max - 1) / 2));
+    let named = [
+        "/s/a.jsonl".to_owned(),
+        "/".to_owned(),
+        "s/a.jsonl".to_owned(),
+        String::new(),
+        "/s/a\u{1f}.jsonl".to_owned(),
+        "/s/a\u{7f}.jsonl".to_owned(),
+        "/s/a\u{85}.jsonl".to_owned(),
+        "/s/a\u{9f}.jsonl".to_owned(),
+        "/s/a\u{a0}.jsonl".to_owned(),
+        longest.clone(),
+        format!("{longest}a"),
+        widest.clone(),
+        format!("{widest}é"),
+    ];
+    for (turn, name) in named.iter().enumerate() {
+        pi.says(&json!({ "sessionFile": name }));
+        pi.event(if turn % 2 == 0 {
+            "agent_start"
+        } else {
+            "agent_settled"
+        });
+        let said: Value =
+            serde_json::from_slice(&fs::read(file_of(&host, pi.process.pid())).unwrap()).unwrap();
+        let kept = luned::transcripts::TranscriptFile::parse(name).is_ok();
+        let expected = kept.then(|| json!(name));
+        assert_eq!(said.get("sessionFile"), expected.as_ref(), "{name:?}");
+    }
 }

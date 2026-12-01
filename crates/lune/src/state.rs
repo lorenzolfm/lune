@@ -1,12 +1,15 @@
 use std::ffi::OsStr;
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, TrySendError};
+use std::thread;
 
 pub use luned::state::Unset;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::host::Event;
+use luned::log;
+
+use crate::host::{Event, ToLoop};
 
 #[derive(Clone, Debug)]
 pub struct Folder(Result<PathBuf, Unset>);
@@ -47,7 +50,7 @@ pub fn unfinished() -> String {
 
 pub fn watch(
     dirs: &[&Path],
-    events: Sender<Event>,
+    events: ToLoop,
     event: fn() -> Event,
 ) -> notify::Result<RecommendedWatcher> {
     watching(dirs, |_| true, events, event)
@@ -55,7 +58,7 @@ pub fn watch(
 
 pub fn watch_file(
     file: &Path,
-    events: Sender<Event>,
+    events: ToLoop,
     event: fn() -> Event,
 ) -> notify::Result<RecommendedWatcher> {
     let dir = file
@@ -75,14 +78,27 @@ pub fn watch_file(
 fn watching(
     dirs: &[&Path],
     wanted: impl Fn(&notify::Event) -> bool + Send + 'static,
-    events: Sender<Event>,
+    events: ToLoop,
     event: fn() -> Event,
 ) -> notify::Result<RecommendedWatcher> {
+    let (nudge, nudged) = mpsc::sync_channel::<()>(1);
+    thread::spawn(move || {
+        for () in nudged {
+            if events.send(event()).is_err() {
+                return;
+            }
+        }
+    });
     let mut watcher = notify::recommended_watcher(move |change: notify::Result<notify::Event>| {
         if change.is_ok_and(|change| change.kind.is_access() || !wanted(&change)) {
             return;
         }
-        let _ = events.send(event());
+        match nudge.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => {}
+            Err(TrySendError::Disconnected(())) => {
+                log::say("a change was not heard: lune's events are gone");
+            }
+        }
     })?;
     for dir in dirs {
         watcher.watch(dir, RecursiveMode::NonRecursive)?;

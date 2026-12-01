@@ -151,7 +151,7 @@ private struct WorktreeHeader: View {
                         FlowBadge(flow: flow)
                     }
                 }
-                let caption = [worktree.branch, worktree.seen.words].compactMap { $0 }
+                let caption = [worktree.checkout?.words, worktree.seen.words].compactMap { $0 }
                 if !caption.isEmpty {
                     Text(caption.joined(separator: " · ")).font(.caption2).textCase(nil)
                 }

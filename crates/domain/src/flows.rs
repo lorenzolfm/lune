@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
 
 use lune_protocol::github::{PULL_PAGE_BYTES_MAX, PullPage};
 use lune_protocol::moonlight::{self, Rgb};
@@ -21,11 +22,17 @@ pub const FIX_CHECKS_ATTEMPTS_MAX_DEFAULT: u32 = 3;
 
 pub const RETRY_ATTEMPTS_MAX: u32 = 10;
 
-pub const STEP_TIMEOUT_SECS_DEFAULT: u64 = 1800;
+pub const STEP_TIMEOUT_SECS_DEFAULT: u64 = 3 * 3600;
 
 pub const STEP_TIMEOUT_SECS_MIN: u64 = 30;
 
 pub const STEP_TIMEOUT_SECS_MAX: u64 = 4 * 3600;
+
+pub const STEP_IDLE_SECS_DEFAULT: u64 = 20 * 60;
+
+pub const STEP_IDLE_SECS_MIN: u64 = 60;
+
+pub const STEP_IDLE_SECS_MAX: u64 = STEP_TIMEOUT_SECS_MAX;
 
 pub const CI_SETTLE_SECS_DEFAULT: u64 = 20;
 
@@ -45,6 +52,12 @@ pub const REASON_BYTES_MAX: usize = 512;
 
 pub const SESSION_ID_BYTES_MAX: usize = 512;
 
+pub const STEP_SAID_BYTES_MAX: usize = REASON_BYTES_MAX;
+
+pub const STEP_FAILURE_BYTES_MAX: usize = 8 * STEP_SAID_BYTES_MAX;
+
+pub const STEP_SAID_NOTHING: &str = "it gave no reason";
+
 pub const BADGE_BYTES_MAX: usize = NAME_BYTES_MAX + 32;
 
 pub const PAST_STEPS_MAX: usize = 16;
@@ -63,6 +76,9 @@ const _: () = assert!(REBASE_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
 const _: () = assert!(FIX_CHECKS_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
 const _: () = assert!(STEP_TIMEOUT_SECS_MIN <= STEP_TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(STEP_TIMEOUT_SECS_DEFAULT <= STEP_TIMEOUT_SECS_MAX);
+const _: () = assert!(STEP_IDLE_SECS_MIN <= STEP_IDLE_SECS_DEFAULT);
+const _: () = assert!(STEP_IDLE_SECS_DEFAULT <= STEP_IDLE_SECS_MAX);
+const _: () = assert!(STEP_IDLE_SECS_DEFAULT < STEP_TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(CI_SETTLE_SECS_DEFAULT <= CI_SETTLE_SECS_MAX);
 const _: () = assert!(MERGE_RACE_REPOLL_MAX > 0);
 const _: () = assert!(CI_SETTLE_SECS_MAX < PR_INDEX_SECS_MAX);
@@ -71,6 +87,9 @@ const _: () = assert!(NAME_BYTES_MAX > 0);
 const _: () = assert!(PROMPT_BYTES_MAX > 0);
 const _: () = assert!(REASON_BYTES_MAX > 0);
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
+const _: () = assert!(STEP_SAID_BYTES_MAX > ELLIPSIS.len());
+const _: () = assert!(STEP_SAID_BYTES_MAX >= STEP_SAID_NOTHING.len());
+const _: () = assert!(STEP_FAILURE_BYTES_MAX >= 6 * STEP_SAID_BYTES_MAX + 64);
 const _: () = assert!(BADGE_BYTES_MAX > NAME_BYTES_MAX);
 const _: () = assert!(REASON_BYTES_MAX > ELLIPSIS.len());
 const _: () = assert!(PAST_STEPS_MAX >= STAGES_MAX);
@@ -208,20 +227,114 @@ pub struct FlowPolicy {
     pub rebase_attempts_max: u32,
     pub fix_checks_attempts_max: u32,
     pub wait_for_all_checks: bool,
-    pub step_timeout_secs: u64,
+    #[serde(rename = "step_timeout_secs")]
+    pub step_timeout: StepTimeout,
+    #[serde(rename = "step_idle_secs", default = "StepIdle::default_limit")]
+    pub step_idle: StepIdle,
     pub ci_settle_secs: u64,
     pub interactive_land: InteractiveLandPolicy,
     pub merge_method: MergeMethod,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct StepTimeout(u64);
+
+impl StepTimeout {
+    pub const DEFAULT: StepTimeout = StepTimeout(STEP_TIMEOUT_SECS_DEFAULT);
+
+    pub fn of(secs: u64) -> Result<StepTimeout, String> {
+        if !(STEP_TIMEOUT_SECS_MIN..=STEP_TIMEOUT_SECS_MAX).contains(&secs) {
+            return Err(format!(
+                "step_timeout_secs {secs} must be in {STEP_TIMEOUT_SECS_MIN}..={STEP_TIMEOUT_SECS_MAX}"
+            ));
+        }
+        Ok(StepTimeout(secs))
+    }
+
+    #[must_use]
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for StepTimeout {
+    type Error = String;
+
+    fn try_from(secs: u64) -> Result<StepTimeout, String> {
+        StepTimeout::of(secs)
+    }
+}
+
+impl From<StepTimeout> for u64 {
+    fn from(limit: StepTimeout) -> u64 {
+        limit.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct StepIdle(u64);
+
+impl StepIdle {
+    pub const DEFAULT: StepIdle = StepIdle(STEP_IDLE_SECS_DEFAULT);
+
+    pub fn of(secs: u64) -> Result<StepIdle, String> {
+        if !(STEP_IDLE_SECS_MIN..=STEP_IDLE_SECS_MAX).contains(&secs) {
+            return Err(format!(
+                "step_idle_secs {secs} must be in {STEP_IDLE_SECS_MIN}..={STEP_IDLE_SECS_MAX}"
+            ));
+        }
+        Ok(StepIdle(secs))
+    }
+
+    #[must_use]
+    pub const fn secs(self) -> u64 {
+        self.0
+    }
+
+    const fn default_limit() -> StepIdle {
+        StepIdle::DEFAULT
+    }
+}
+
+impl TryFrom<u64> for StepIdle {
+    type Error = String;
+
+    fn try_from(secs: u64) -> Result<StepIdle, String> {
+        StepIdle::of(secs)
+    }
+}
+
+impl From<StepIdle> for u64 {
+    fn from(limit: StepIdle) -> u64 {
+        limit.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepLimits {
+    pub timeout: StepTimeout,
+    pub idle: StepIdle,
+}
+
 impl FlowPolicy {
+    #[must_use]
+    pub const fn step_limits(&self) -> StepLimits {
+        StepLimits {
+            timeout: self.step_timeout,
+            idle: self.step_idle,
+        }
+    }
+
     #[must_use]
     pub const fn default_policy() -> FlowPolicy {
         FlowPolicy {
             rebase_attempts_max: REBASE_ATTEMPTS_MAX_DEFAULT,
             fix_checks_attempts_max: FIX_CHECKS_ATTEMPTS_MAX_DEFAULT,
             wait_for_all_checks: true,
-            step_timeout_secs: STEP_TIMEOUT_SECS_DEFAULT,
+            step_timeout: StepTimeout::DEFAULT,
+            step_idle: StepIdle::DEFAULT,
             ci_settle_secs: CI_SETTLE_SECS_DEFAULT,
             interactive_land: InteractiveLandPolicy::CheckThenConfirmMerge,
             merge_method: MergeMethod::Squash,
@@ -239,12 +352,6 @@ impl FlowPolicy {
             return Err(format!(
                 "flow {flow_name}: fix_checks_attempts_max {} exceeds {RETRY_ATTEMPTS_MAX}",
                 self.fix_checks_attempts_max
-            ));
-        }
-        if !(STEP_TIMEOUT_SECS_MIN..=STEP_TIMEOUT_SECS_MAX).contains(&self.step_timeout_secs) {
-            return Err(format!(
-                "flow {flow_name}: step_timeout_secs {} must be in {STEP_TIMEOUT_SECS_MIN}..={STEP_TIMEOUT_SECS_MAX}",
-                self.step_timeout_secs
             ));
         }
         if self.ci_settle_secs > CI_SETTLE_SECS_MAX {
@@ -616,6 +723,128 @@ impl fmt::Display for TerminalExit {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepFailure {
+    TimedOut { limit_secs: NonZeroU64 },
+    Said(StepSaid),
+}
+
+impl StepFailure {
+    #[must_use]
+    pub fn said(why: impl AsRef<str>) -> StepFailure {
+        StepFailure::Said(StepSaid::folded(why.as_ref()))
+    }
+
+    #[must_use]
+    pub fn encoded(&self) -> String {
+        let encoded = serde_json::to_string(self).expect("a step failure encodes as JSON");
+        assert!(
+            encoded.len() <= STEP_FAILURE_BYTES_MAX,
+            "a step failure fits the file luned reads"
+        );
+        assert_eq!(
+            StepFailure::decode(&encoded).as_ref(),
+            Ok(self),
+            "luned reads back the step failure lune _step leaves"
+        );
+        encoded
+    }
+
+    pub fn decode(raw: &str) -> Result<StepFailure, String> {
+        if raw.len() > STEP_FAILURE_BYTES_MAX {
+            return Err(format!("exceeds {STEP_FAILURE_BYTES_MAX} bytes"));
+        }
+        serde_json::from_str(raw.trim()).map_err(|error| error.to_string())
+    }
+
+    #[must_use]
+    pub fn of_step(&self, step: &str) -> String {
+        assert!(!step.is_empty(), "a failure names the step it ended");
+        match self {
+            StepFailure::TimedOut { limit_secs } => {
+                format!("{step} ran past its {} limit", spoken_span(*limit_secs))
+            }
+            StepFailure::Said(why) => format!("{step} failed: {}", why.as_str()),
+        }
+    }
+}
+
+impl fmt::Display for StepFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StepFailure::TimedOut { limit_secs } => {
+                write!(
+                    f,
+                    "the step ran past its {} limit",
+                    spoken_span(*limit_secs)
+                )
+            }
+            StepFailure::Said(why) => f.write_str(why.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct StepSaid(String);
+
+impl StepSaid {
+    #[must_use]
+    pub fn folded(why: &str) -> StepSaid {
+        let words: Vec<&str> = why.split_whitespace().collect();
+        let joined: String = words
+            .join(" ")
+            .chars()
+            .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+            .collect();
+        let said = if joined.is_empty() {
+            STEP_SAID_NOTHING.to_owned()
+        } else {
+            clamp_bytes(&joined, STEP_SAID_BYTES_MAX)
+        };
+        assert_ne!(said, "");
+        assert!(said.len() <= STEP_SAID_BYTES_MAX);
+        StepSaid(said)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for StepSaid {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<StepSaid, String> {
+        if raw.trim().is_empty() {
+            return Err("says nothing".to_owned());
+        }
+        Ok(StepSaid::folded(&raw))
+    }
+}
+
+impl From<StepSaid> for String {
+    fn from(said: StepSaid) -> String {
+        said.0
+    }
+}
+
+fn spoken_span(secs: NonZeroU64) -> String {
+    let secs = secs.get();
+    let parts = [(secs / 3600, "h"), (secs / 60 % 60, "m"), (secs % 60, "s")];
+    let mut spoken = String::new();
+    for (count, unit) in parts {
+        if count > 0 {
+            spoken.push_str(&count.to_string());
+            spoken.push_str(unit);
+        }
+    }
+    assert_ne!(spoken, "");
+    spoken
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrState {
     Open,
@@ -714,6 +943,7 @@ pub enum FlowEvent {
     TerminalExited {
         view: ViewId,
         exit: TerminalExit,
+        failure: Option<StepFailure>,
     },
     StagePostConditionsChecked(Result<(), StageGateFailure>),
     PushFinished {
@@ -768,7 +998,7 @@ pub enum FlowEffect {
         view_name: String,
         harness: FlowHarness,
         stage: AgentStage,
-        timeout_secs: u64,
+        limits: StepLimits,
         replaces: Option<ViewId>,
     },
     OpenUnattendedHelper {
@@ -776,7 +1006,7 @@ pub enum FlowEffect {
         view_name: String,
         harness: FlowHarness,
         prompt: String,
-        timeout_secs: u64,
+        limits: StepLimits,
         replaces: Option<ViewId>,
     },
     CloseStepView {
@@ -832,6 +1062,30 @@ pub enum FlowEffect {
         detail: String,
         urgent: bool,
     },
+}
+
+impl FlowEffect {
+    #[must_use]
+    pub const fn worktree(&self) -> WorktreeId {
+        match self {
+            FlowEffect::OpenInteractiveStage { worktree, .. }
+            | FlowEffect::OpenUnattendedStage { worktree, .. }
+            | FlowEffect::OpenUnattendedHelper { worktree, .. }
+            | FlowEffect::CloseStepView { worktree, .. }
+            | FlowEffect::OpenTakeOver { worktree, .. }
+            | FlowEffect::CheckStagePostConditions { worktree, .. }
+            | FlowEffect::PushIfAhead { worktree }
+            | FlowEffect::PushForceWithLease { worktree, .. }
+            | FlowEffect::PollPr { worktree }
+            | FlowEffect::RunRebase { worktree }
+            | FlowEffect::CheckRebasePostConditions { worktree, .. }
+            | FlowEffect::KeepChecks { worktree, .. }
+            | FlowEffect::CheckFixChecksPostConditions { worktree, .. }
+            | FlowEffect::MergePr { worktree, .. }
+            | FlowEffect::StopStep { worktree, .. }
+            | FlowEffect::Alert { worktree, .. } => *worktree,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1475,14 +1729,50 @@ struct ShownStep {
     owned: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepAt {
+    number: u32,
+    total: u32,
+}
+
+impl StepAt {
+    pub fn of(number: u32, total: u32) -> Result<StepAt, String> {
+        let within = usize::try_from(total).is_ok_and(|total| total <= STAGES_MAX);
+        if total == 0 || !within {
+            return Err(format!(
+                "flow step_total {total} must be in 1..={STAGES_MAX}"
+            ));
+        }
+        if number == 0 || number > total {
+            return Err(format!("flow step_number {number} must be in 1..={total}"));
+        }
+        Ok(StepAt { number, total })
+    }
+
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        self.number
+    }
+
+    #[must_use]
+    pub const fn total(self) -> u32 {
+        self.total
+    }
+}
+
+impl fmt::Display for StepAt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.number, self.total)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowSummary {
     pub worktree: WorktreeId,
     pub flow_name: String,
     pub mode: FlowMode,
     pub harness: FlowHarness,
-    pub step_number: u32,
-    pub step_total: u32,
+    pub step: StepAt,
     pub stage_label: String,
     pub badge: String,
     pub badge_kind: FlowBadgeKind,
@@ -1898,7 +2188,7 @@ impl Entering<'_> {
                 view_name: stage.label.clone(),
                 harness: self.harness,
                 stage: agent.clone(),
-                timeout_secs: self.policy.step_timeout_secs,
+                limits: self.policy.step_limits(),
                 replaces: None,
             },
         };
@@ -2365,9 +2655,9 @@ impl FlowRun {
     #[must_use]
     fn summary(&self) -> FlowSummary {
         self.assert_invariants();
-        let step_number = self.stage_index + 1;
         let step_total = u32::try_from(self.stages.len()).expect("STAGES_MAX fits u32");
-        assert!(step_number <= step_total);
+        let step = StepAt::of(self.stage_index + 1, step_total)
+            .expect("a run's stage index is within its stages");
         let stage_label = self.current_stage().label.clone();
         let (badge, badge_kind, pause_reason, detail) = match &self.phase {
             FlowPhase::Done(FlowDone::Merged) => {
@@ -2377,7 +2667,7 @@ impl FlowRun {
                 ("ready".to_owned(), FlowBadgeKind::ReadyToMerge, None, None)
             }
             FlowPhase::ConfirmingMerge { turn, .. } => (
-                format!("{step_number}/{step_total} merge?"),
+                format!("{step} merge?"),
                 FlowBadgeKind::ConfirmMerge,
                 None,
                 Some(clamp_reason(&format!(
@@ -2392,13 +2682,13 @@ impl FlowRun {
                 Some(self.pause_said(paused)),
             ),
             FlowPhase::WaitingInteractive { .. } => (
-                format!("{step_number}/{step_total} {stage_label}"),
+                format!("{step} {stage_label}"),
                 FlowBadgeKind::WaitingInteractive,
                 None,
                 None,
             ),
             FlowPhase::RunningStage(_) | FlowPhase::CheckingStage(_) => (
-                format!("{step_number}/{step_total} {stage_label}"),
+                format!("{step} {stage_label}"),
                 FlowBadgeKind::Running,
                 None,
                 None,
@@ -2417,12 +2707,7 @@ impl FlowRun {
                     LandState::WaitingPr { turn, .. } if turn.awaits() => "in line",
                     LandState::Pushing { .. } | LandState::WaitingPr { .. } => "CI",
                 };
-                (
-                    format!("{step_number}/{step_total} {tag}"),
-                    FlowBadgeKind::Running,
-                    None,
-                    None,
-                )
+                (format!("{step} {tag}"), FlowBadgeKind::Running, None, None)
             }
         };
         assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
@@ -2431,8 +2716,7 @@ impl FlowRun {
             flow_name: self.flow_name.clone(),
             mode: self.mode,
             harness: self.harness,
-            step_number,
-            step_total,
+            step,
             stage_label,
             badge,
             badge_kind,
@@ -2459,8 +2743,12 @@ impl FlowRun {
             FlowEvent::SessionCaptured { view, session_id } => {
                 self.on_session_captured(view, &session_id, &mut effects);
             }
-            FlowEvent::TerminalExited { view, exit } => {
-                self.on_terminal_exited(view, exit, &mut effects);
+            FlowEvent::TerminalExited {
+                view,
+                exit,
+                failure,
+            } => {
+                self.on_terminal_exited(view, exit, failure.as_ref(), &mut effects);
             }
             FlowEvent::StagePostConditionsChecked(result) => {
                 self.on_stage_post_conditions(result, &mut effects);
@@ -2873,13 +3161,21 @@ impl FlowRun {
         &mut self,
         view: ViewId,
         exit: TerminalExit,
+        failure: Option<&StepFailure>,
         effects: &mut Vec<FlowEffect>,
     ) {
+        if exit.is_success() {
+            assert!(failure.is_none(), "a step that succeeded leaves no failure");
+        }
+        let failed = |step: &ActiveStep| match failure {
+            Some(failure) => failure.of_step(&step.view_name),
+            None => format!("{} ended with {exit}", step.view_name),
+        };
         match &self.phase {
             FlowPhase::RunningStage(step) if step.view == Some(view) => {
                 let step = step.clone();
                 if !exit.is_success() {
-                    let detail = format!("{} ended with {exit}", step.view_name);
+                    let detail = failed(&step);
                     let paused = step.paused(PauseReason::StepFailed, detail, Resumes::Restart);
                     self.pause(paused, effects, true);
                     return;
@@ -2891,7 +3187,7 @@ impl FlowRun {
             {
                 let (onto, step, turn) = (onto.clone(), step.clone(), turn.clone());
                 if !exit.is_success() {
-                    let detail = format!("{} ended with {exit}", step.view_name);
+                    let detail = failed(&step);
                     let resumes = Resumes::ResolveRebase { onto };
                     let paused = step.paused(PauseReason::StepFailed, detail, resumes);
                     self.pause(paused, effects, true);
@@ -2915,7 +3211,7 @@ impl FlowRun {
                 let (expected_head, step, place) =
                     (expected_head.clone(), step.clone(), place.clone());
                 if !exit.is_success() {
-                    let detail = format!("{} ended with {exit}", step.view_name);
+                    let detail = failed(&step);
                     let paused = step.paused(PauseReason::StepFailed, detail, Resumes::Restart);
                     self.pause(paused, effects, true);
                     return;
@@ -3480,7 +3776,7 @@ impl FlowRun {
                     view_name,
                     harness: self.harness,
                     prompt,
-                    timeout_secs: self.policy.step_timeout_secs,
+                    limits: self.policy.step_limits(),
                     replaces: None,
                 });
             }
@@ -3547,7 +3843,7 @@ impl FlowRun {
                     view_name,
                     harness: self.harness,
                     prompt,
-                    timeout_secs: self.policy.step_timeout_secs,
+                    limits: self.policy.step_limits(),
                     replaces: None,
                 });
             }
@@ -4617,6 +4913,7 @@ mod tests {
             let effects = run.handle(FlowEvent::TerminalExited {
                 view: view(vid),
                 exit: TerminalExit::Code(0),
+                failure: None,
             });
             assert_eq!(
                 effects,
@@ -4711,6 +5008,102 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_step_pauses_with_the_reason_it_gave_and_its_exit_only_without_one() {
+        let paused_by = |failure: Option<StepFailure>| {
+            let (mut run, _) = FlowRun::start(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+            run.handle(FlowEvent::ViewOpened { view: view(10) });
+            let effects = run.handle(FlowEvent::TerminalExited {
+                view: view(10),
+                exit: TerminalExit::Code(1),
+                failure,
+            });
+            let [FlowEffect::Alert { title, detail, .. }] = effects.as_slice() else {
+                panic!("a failed step alerts once: {effects:?}");
+            };
+            let summary = run.summary();
+            assert_eq!(summary.detail.as_deref(), Some(detail.as_str()));
+            assert_eq!(summary.pause_reason, Some(PauseReason::StepFailed));
+            assert_eq!(
+                summary.controls,
+                [
+                    FlowControl::RetryStep,
+                    FlowControl::Resume,
+                    FlowControl::SkipStep,
+                    FlowControl::TakeOver,
+                    FlowControl::Abort,
+                ]
+            );
+            (title.clone(), detail.clone())
+        };
+        let advice = "; retry the step, or take over to see what went wrong";
+
+        let rejected = StepFailure::said("error: unknown option '--bogus'\n  try --help");
+        let (title, detail) = paused_by(Some(rejected));
+        assert_eq!(title, "Flow paused: step failed");
+        assert_eq!(
+            detail,
+            format!("tigerstyle failed: error: unknown option '--bogus' try --help{advice}")
+        );
+
+        let (_, detail) = paused_by(None);
+        assert_eq!(detail, format!("tigerstyle ended with exit code 1{advice}"));
+    }
+
+    #[test]
+    fn a_step_failure_survives_its_file_and_speaks_its_limit() {
+        let limit = |secs| NonZeroU64::new(secs).expect("a limit spans some time");
+        for secs in [1, 90, 1800, 5400, 4 * 3600] {
+            let failure = StepFailure::TimedOut {
+                limit_secs: limit(secs),
+            };
+            assert_eq!(StepFailure::decode(&failure.encoded()), Ok(failure));
+        }
+        let spoken = |secs| {
+            StepFailure::TimedOut {
+                limit_secs: limit(secs),
+            }
+            .of_step("land")
+        };
+        assert_eq!(spoken(1), "land ran past its 1s limit");
+        assert_eq!(spoken(90), "land ran past its 1m30s limit");
+        assert_eq!(spoken(5400), "land ran past its 1h30m limit");
+        assert_eq!(spoken(4 * 3600), "land ran past its 4h limit");
+
+        let long = StepFailure::said(format!("\u{1b}[31m{}", "é".repeat(STEP_SAID_BYTES_MAX)));
+        let StepFailure::Said(said) = &long else {
+            panic!("words stay words");
+        };
+        let said = said.as_str();
+        assert!(said.len() <= STEP_SAID_BYTES_MAX);
+        assert!(said.starts_with("\u{FFFD}[31m"), "{said}");
+        assert!(said.ends_with(ELLIPSIS), "{said}");
+        assert_eq!(StepFailure::decode(&long.encoded()), Ok(long));
+
+        let blank = StepFailure::said(" \n\t ");
+        assert_eq!(
+            blank.of_step("land"),
+            format!("land failed: {STEP_SAID_NOTHING}")
+        );
+        assert_eq!(StepFailure::decode(&blank.encoded()), Ok(blank));
+        assert_eq!(
+            StepFailure::decode(r#"{"said":"error:\n  unknown"}"#),
+            Ok(StepFailure::said("error: unknown"))
+        );
+
+        assert!(StepFailure::decode(r#"{"timed_out":{"limit_secs":0}}"#).is_err());
+        assert!(StepFailure::decode(r#"{"said":"  "}"#).is_err());
+        assert!(StepFailure::decode("ran past").is_err());
+        assert!(StepFailure::decode(&"x".repeat(STEP_FAILURE_BYTES_MAX + 1)).is_err());
+    }
+
+    #[test]
     fn a_step_that_pauses_keeps_its_view_until_the_flow_moves_past_it() {
         let (mut run, _) = FlowRun::start(
             wt(1),
@@ -4729,6 +5122,7 @@ mod tests {
             let effects = run.handle(FlowEvent::TerminalExited {
                 view: view(vid),
                 exit: TerminalExit::Code(1),
+                failure: None,
             });
             assert!(
                 matches!(effects.as_slice(), [FlowEffect::Alert { .. }]),
@@ -4944,6 +5338,7 @@ mod tests {
         let effects = run.handle(FlowEvent::TerminalExited {
             view: view(20),
             exit: TerminalExit::Code(0),
+            failure: None,
         });
         assert_eq!(
             effects,
@@ -5234,6 +5629,7 @@ mod tests {
         let effects = run.handle(FlowEvent::TerminalExited {
             view: view(51),
             exit: TerminalExit::Code(0),
+            failure: None,
         });
         assert_eq!(
             effects,
@@ -5289,6 +5685,7 @@ mod tests {
         let effects = run.handle(FlowEvent::TerminalExited {
             view: view(52),
             exit: TerminalExit::Code(0),
+            failure: None,
         });
         assert_eq!(
             effects,
@@ -5620,6 +6017,7 @@ mod tests {
         checking.handle(FlowEvent::TerminalExited {
             view: view(100),
             exit: TerminalExit::Code(0),
+            failure: None,
         });
         assert!(matches!(checking.phase, FlowPhase::CheckingStage(_)));
         checking.handle(FlowEvent::WorkerFailed {
@@ -5750,6 +6148,18 @@ mod tests {
             );
         };
         rejects(&|run| run["policy"]["step_timeout_secs"] = serde_json::json!(0));
+        rejects(&|run| run["policy"]["step_idle_secs"] = serde_json::json!(0));
+        let mut before_idle_limit = saved.clone();
+        let policy = before_idle_limit["flows"][0]["policy"]
+            .as_object_mut()
+            .unwrap();
+        policy.remove("step_idle_secs").unwrap();
+        policy.insert("step_timeout_secs".to_owned(), serde_json::json!(600));
+        let loaded = serde_json::from_value::<FlowRegistry>(before_idle_limit).unwrap();
+        let policy = &loaded.get(wt(14)).unwrap().policy;
+        assert_eq!(policy.step_idle, StepIdle::DEFAULT);
+        assert_eq!(policy.step_timeout.secs(), 600);
+        assert!(policy.step_idle.secs() > policy.step_timeout.secs());
         rejects(&|run| run["harness"] = serde_json::json!("opencode"));
         for harness in Harness::ALL {
             let mut raw = saved.clone();
@@ -6202,6 +6612,7 @@ mod tests {
             FlowEvent::TerminalExited {
                 view: view(10),
                 exit: TerminalExit::Code(0),
+                failure: None,
             },
         );
         registry.handle(
@@ -6277,6 +6688,7 @@ mod tests {
             FlowEvent::TerminalExited {
                 view: view(30),
                 exit: TerminalExit::Code(0),
+                failure: None,
             },
         );
         registry.handle(

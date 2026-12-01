@@ -2598,7 +2598,10 @@ mod tests {
             git(&up, &["rev-parse", "HEAD"])
         );
         assert!(git(&clone, &["worktree", "add", "-q", &tree, "issue-1"]).is_some());
-        assert_eq!(git::changed(&tree, "issue-1"), Ok(None));
+        assert_eq!(
+            git::head_changed(&tree, "issue-1").map(|counted| counted.lines),
+            Ok(None)
+        );
         assert!(git(&up, &["branch", "-m", "main", "trunk"]).is_some());
         std::fs::write(Path::new(&up).join("f"), "a\n").unwrap();
         assert!(git(&up, &["commit", "-q", "-am", "three"]).is_some());
@@ -2608,7 +2611,10 @@ mod tests {
         assert_eq!(pointed, Ok(Some("trunk".to_owned())));
         let renamed = path("renamed");
         assert!(git(&clone, &["worktree", "add", "-q", &renamed, "issue-2"]).is_some());
-        assert_eq!(git::changed(&renamed, "issue-2"), Ok(None));
+        assert_eq!(
+            git::head_changed(&renamed, "issue-2").map(|counted| counted.lines),
+            Ok(None)
+        );
     }
 
     fn moved_clone(scratch: &Path) -> (String, String) {

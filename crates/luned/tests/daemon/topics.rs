@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lune_waits::{Span, eventually};
 use luned::SWEEP;
@@ -121,6 +121,10 @@ fn the_topics_a_window_has_named_hold_side_by_side() {
                 (
                     "this daemon names a pi agent's topic",
                     a_window_has_the_daemon_name_a_pi_agent_s_topic_on_each_new_prompt,
+                ),
+                (
+                    "this daemon names the topic of a pi that names its session file",
+                    a_window_has_the_daemon_name_the_topic_of_a_pi_that_names_its_session_file,
                 ),
             ])
         },
@@ -336,12 +340,13 @@ fn a_window_has_the_daemon_name_an_agy_agent_s_topic_on_each_new_prompt(_: Slot)
     assert_eq!(topic(&host.host().agents), Some("Tab order"));
 }
 
-fn pi_prompted(host: &Host, step: usize, words: &str) {
-    let path = host
-        .home
-        .path()
-        .join(".pi/agent/sessions/--w--")
-        .join(format!("2026-11-29T10-00-00-000Z_{ID}.jsonl"));
+fn pi_session(agent_folder: &Path) -> PathBuf {
+    agent_folder
+        .join("sessions/--w--")
+        .join(format!("2026-11-29T10-00-00-000Z_{ID}.jsonl"))
+}
+
+fn pi_prompted(path: &Path, step: usize, words: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut file = OpenOptions::new()
         .create(true)
@@ -359,7 +364,16 @@ fn pi_prompted(host: &Host, step: usize, words: &str) {
 }
 
 fn a_window_has_the_daemon_name_a_pi_agent_s_topic_on_each_new_prompt(_: Slot) {
+    pi_topic_is_named_on_each_new_prompt(".pi/agent", false);
+}
+
+fn a_window_has_the_daemon_name_the_topic_of_a_pi_that_names_its_session_file(_: Slot) {
+    pi_topic_is_named_on_each_new_prompt(".local/share/numes/apps/pi", true);
+}
+
+fn pi_topic_is_named_on_each_new_prompt(agent_folder: &str, names_its_file: bool) {
     let host = Host::new();
+    let session = pi_session(&host.home.path().join(agent_folder));
     claude_that_names_topics(&host);
     let pi_dir = host.home.path().join(".pi/agent");
     fs::create_dir_all(&pi_dir).unwrap();
@@ -372,6 +386,9 @@ fn a_window_has_the_daemon_name_a_pi_agent_s_topic_on_each_new_prompt(_: Slot) {
 
     let mut pi = Pi::start_from(host.vars(), &extension, "tui");
     pi.says(&json!({ "load": ID }));
+    if names_its_file {
+        pi.says(&json!({ "sessionFile": session }));
+    }
     pi.says(&json!({ "type": "session_start", "reason": "startup" }));
     eventually("the pi agent appears at its prompt", || {
         host.host().agents.into_iter().find(|agent| {
@@ -380,7 +397,7 @@ fn a_window_has_the_daemon_name_a_pi_agent_s_topic_on_each_new_prompt(_: Slot) {
                 && agent.at_a_prompt()
         })
     });
-    pi_prompted(&host, 0, "fold the sessions");
+    pi_prompted(&session, 0, "fold the sessions");
     pi.says(&json!({ "type": "agent_start" }));
 
     lune_waits::through(
@@ -402,7 +419,7 @@ fn a_window_has_the_daemon_name_a_pi_agent_s_topic_on_each_new_prompt(_: Slot) {
         "{first}"
     );
 
-    pi_prompted(&host, 1, "and now the tabs");
+    pi_prompted(&session, 1, "and now the tabs");
     pi.says(&json!({ "type": "agent_start" }));
     eventually("the pi topic moves with the next prompt", || {
         (topic(&seen(&host).agents) == Some("Tab order")).then_some(())

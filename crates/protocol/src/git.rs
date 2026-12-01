@@ -68,6 +68,10 @@ pub enum Head {
         upstream: Option<Upstream>,
         changed: Option<Changed>,
     },
+    Rebasing {
+        name: Said,
+        changed: Option<Changed>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +180,22 @@ impl Head {
         })
     }
 
+    #[must_use]
+    pub fn branch(&self) -> Option<&Said> {
+        match self {
+            Head::Branch { name, .. } | Head::Rebasing { name, .. } => Some(name),
+            Head::Detached => None,
+        }
+    }
+
+    #[must_use]
+    pub fn changed(&self) -> Option<Changed> {
+        match self {
+            Head::Branch { changed, .. } | Head::Rebasing { changed, .. } => *changed,
+            Head::Detached => None,
+        }
+    }
+
     fn of_api(head: &v1::checkout::Head) -> Option<Self> {
         match head {
             v1::checkout::Head::Detached(()) => Some(Head::Detached),
@@ -183,6 +203,10 @@ impl Head {
                 name: Said::new(branch.name.clone())?,
                 upstream: branch.upstream.map(Upstream::of_api),
                 changed: branch.changed.and_then(Changed::of_api),
+            }),
+            v1::checkout::Head::Rebasing(rebasing) => Some(Head::Rebasing {
+                name: Said::new(rebasing.name.clone())?,
+                changed: rebasing.changed.and_then(Changed::of_api),
             }),
         }
     }
@@ -197,6 +221,10 @@ impl Head {
             } => v1::checkout::Head::Branch(v1::Branch {
                 name: name.as_str().to_owned(),
                 upstream: upstream.map(Upstream::to_api),
+                changed: changed.map(Changed::to_api),
+            }),
+            Head::Rebasing { name, changed } => v1::checkout::Head::Rebasing(v1::Rebasing {
+                name: name.as_str().to_owned(),
                 changed: changed.map(Changed::to_api),
             }),
         }
@@ -410,7 +438,7 @@ mod tests {
         let name = Said::new("fold".to_owned()).unwrap();
         let changed = Changed::new(120, 34);
         let head = Head::Branch {
-            name,
+            name: name.clone(),
             upstream: None,
             changed,
         };
@@ -418,6 +446,15 @@ mod tests {
             repository: None,
             head,
             changes: Changes::default(),
+            stashes: 0,
+        });
+        statuses.push(GitStatus::Checkout {
+            repository: Some(repo()),
+            head: Head::Rebasing { name, changed },
+            changes: Changes {
+                conflicted: 1,
+                ..Changes::default()
+            },
             stashes: 0,
         });
         for status in statuses {
@@ -473,6 +510,13 @@ mod tests {
             checkout(None, Some(v1::Changes::default())),
             checkout(branch("main"), None),
             checkout(branch(""), Some(v1::Changes::default())),
+            checkout(
+                Some(v1::checkout::Head::Rebasing(v1::Rebasing {
+                    name: String::new(),
+                    changed: None,
+                })),
+                Some(v1::Changes::default()),
+            ),
             Some(v1::git_status::Stands::Checkout(v1::Checkout {
                 head: branch("main"),
                 changes: Some(v1::Changes::default()),

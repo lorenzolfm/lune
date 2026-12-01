@@ -8,7 +8,7 @@ use crate::machines::Machine;
 
 pub const GONE: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Lists {
     projects: HashMap<Session, (Machine, HashSet<ViewId>)>,
     unsure: HashSet<Machine>,
@@ -33,6 +33,10 @@ impl Lists {
     pub fn unreached(&mut self, machine: &Machine) {
         self.unsure.insert(machine.clone());
     }
+}
+
+fn gone_at(since: Instant) -> Instant {
+    since + GONE
 }
 
 pub trait Runs: Mark {
@@ -68,6 +72,10 @@ impl<R> Default for Missing<R> {
 }
 
 impl<R: Runs> Missing<R> {
+    pub fn due(&self) -> Option<Instant> {
+        self.since.values().min().copied().map(gone_at)
+    }
+
     pub fn gone(&mut self, kept: &BTreeSet<R>, live: Option<&Lists>, at: Instant) -> BTreeSet<R> {
         self.since.retain(|mark, _| kept.contains(mark));
         self.ran_on.retain(|mark, _| kept.contains(mark));
@@ -93,7 +101,7 @@ impl<R: Runs> Missing<R> {
                 continue;
             }
             let since = *self.since.entry(*mark).or_insert(at);
-            if at.duration_since(since) >= GONE {
+            if gone_at(since) <= at {
                 gone.insert(*mark);
             }
         }
@@ -101,6 +109,10 @@ impl<R: Runs> Missing<R> {
             self.since.remove(mark);
             self.ran_on.remove(mark);
         }
+        assert!(
+            self.due().is_none_or(|due| due > at),
+            "a missing mark that is due goes"
+        );
         gone
     }
 }

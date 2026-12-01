@@ -342,13 +342,14 @@ fn plan(harness: Harness) -> Result<Plan, String> {
                     ("phase.outcome.status", Kept::Said),
                     ("phase.outcome.message", Kept::As("recorded")),
                     ("promptOpen", Kept::Said),
+                    ("name", Kept::Said),
                 ],
                 files: vec![(Rung::Extension, lune_folder()?.join("pi"))],
                 runs: vec![
                     Run {
                         reaches_model: true,
                         model,
-                        args: vec![],
+                        args: vec!["--name", "lune recording"],
                         env: vec![],
                         moves,
                     },

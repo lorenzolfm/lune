@@ -636,7 +636,7 @@ fn write(file: &Path, projects: &Projects) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::mpsc::{self, Receiver};
 
@@ -724,7 +724,7 @@ mod tests {
 
     const LISTENS_IN: &str = "/run/user/1000/lune";
 
-    fn store_at(file: Result<PathBuf, Unset>, core: SyncSender<Command>) -> Store {
+    pub(crate) fn store_at(file: Result<PathBuf, Unset>, core: SyncSender<Command>) -> Store {
         let kept = take_at(file, Path::new(LISTENS_IN)).map_err(|unheld| match unheld {
             Unheld::Unkept(why) => why,
             Unheld::Elsewhere(elsewhere) => panic!("{elsewhere}"),

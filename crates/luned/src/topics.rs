@@ -13,8 +13,8 @@ use crate::core::{self, Command};
 use crate::headless::{self, AnswerWith, NonEmpty, OneAnswer};
 use crate::program;
 use crate::transcripts::{
-    self, Asked, Digest, Folders, SessionId, ShareBytes, StepsMax, TITLE_CHARS, Tail, TailLimits,
-    TranscriptHarness, one_line,
+    self, Asked, Digest, Folders, RunsIn, SessionId, ShareBytes, StepsMax, TITLE_CHARS, Tail,
+    TailLimits, TranscriptFile, TranscriptHarness, one_line,
 };
 use crate::watch::Troubles;
 
@@ -173,10 +173,25 @@ struct Kept {
     auto_title: Option<Said>,
     status_since: Option<SystemTime>,
     read_due: bool,
-    transcript: Option<Tail>,
+    transcript: Option<Opened>,
     due: Option<Digest>,
     left: Option<Instant>,
     behind: bool,
+}
+
+#[derive(Debug)]
+struct Opened {
+    tail: Tail,
+    named: Option<TranscriptFile>,
+}
+
+impl Opened {
+    fn moved(&self, now: Option<&TranscriptFile>) -> bool {
+        if self.named.as_ref() == now {
+            return false;
+        }
+        self.named.is_some() || now.is_some_and(TranscriptFile::answers)
+    }
 }
 
 impl Kept {
@@ -185,21 +200,35 @@ impl Kept {
         self.behind = true;
     }
 
-    fn grown(&mut self, folders: &Folders, key: &TopicKey) -> io::Result<Option<Digest>> {
-        let tail = if let Some(tail) = &mut self.transcript {
+    fn grown(
+        &mut self,
+        folders: &Folders,
+        key: &TopicKey,
+        runs_in: &RunsIn,
+    ) -> io::Result<Option<Digest>> {
+        let now = runs_in.transcript(key.harness(), key.id());
+        if self
+            .transcript
+            .as_ref()
+            .is_some_and(|opened| opened.moved(now))
+        {
+            self.transcript = None;
+        }
+        let tail = if let Some(opened) = &mut self.transcript {
             assert_eq!(
-                tail.harness(),
+                opened.tail.harness(),
                 key.harness(),
                 "cached tail matches topic harness"
             );
-            tail
+            &mut opened.tail
         } else {
-            let Some(path) = folders.find(key.harness(), key.id())? else {
+            let Some(path) = folders.find(key.harness(), key.id(), runs_in)? else {
                 return Ok(None);
             };
+            let named = now.filter(|named| named.path() == path).cloned();
             let tail = Tail::new(path, key.harness(), TAIL_LIMITS)
                 .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
-            self.transcript.insert(tail)
+            &mut self.transcript.insert(Opened { tail, named }).tail
         };
         let result = tail.grown();
         if let Err(error) = &result
@@ -255,6 +284,7 @@ impl Topics {
             self.kept.len() <= KEPT_MAX,
             "kept sessions stay within KEPT_MAX"
         );
+        let runs_in = RunsIn::of(agents);
         let named: Vec<(TopicKey, &Agent)> = agents
             .iter()
             .filter_map(|agent| Some((topical(agent)?, agent)))
@@ -271,7 +301,7 @@ impl Topics {
                 let mut kept = Kept::default();
                 kept.went_unread();
                 if agent.started_at.is_none_or(|started| started < self.began) {
-                    match kept.grown(folders, &key) {
+                    match kept.grown(folders, &key, &runs_in) {
                         Ok(Some(digest)) => kept.asked = digest.asked,
                         Ok(None) => {}
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -306,7 +336,7 @@ impl Topics {
             if !kept.read_due {
                 continue;
             }
-            let grown = match kept.grown(folders, &key) {
+            let grown = match kept.grown(folders, &key, &runs_in) {
                 Ok(grown) => grown,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -527,10 +557,6 @@ pub fn follow(
     began: SystemTime,
     sweep: Duration,
 ) -> io::Result<()> {
-    assert!(
-        folders.any(),
-        "topics follow starts only when a transcript folder is set"
-    );
     thread::Builder::new()
         .name("topics".to_owned())
         .spawn(move || {
@@ -574,7 +600,7 @@ mod tests {
     use std::io::Write as _;
     use std::num::NonZeroU32;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use lune_domain::mux::TerminalKey;
     use serde_json::json;
@@ -587,7 +613,7 @@ mod tests {
     use crate::process::AgentPid;
     use crate::statuses::tests::decided;
     use crate::statuses::{ActiveStatus, BlockedReason};
-    use crate::{Directory, agy, claude};
+    use crate::{Directory, agy, claude, pi};
 
     const ID: &str = "0b7c5e1a-2f3d-4c6b-9a8e-1d2c3b4a5f60";
 
@@ -621,6 +647,7 @@ mod tests {
                 id: NonZeroU32::MIN,
                 made: OwnMade::from_nanos(60),
             }),
+            transcript: None,
         }
     }
 
@@ -647,7 +674,58 @@ mod tests {
                 id: NonZeroU32::MIN,
                 made: OwnMade::from_nanos(60),
             }),
+            transcript: None,
         }
+    }
+
+    fn pi_agent(pid: u32, transcript: Option<&Path>) -> Agent {
+        Agent {
+            pid: AgentPid::new(pid).unwrap(),
+            harness: Harness::Pi,
+            session_id: Some(Said::new(ID.to_owned()).unwrap()),
+            cwd: Directory::parse("/w".to_owned()).unwrap(),
+            status: decided(
+                pi::READS,
+                ActiveStatus::Working,
+                Some(SystemTime::UNIX_EPOCH + Duration::from_mins(2)),
+            ),
+            started_at: Some(began() + Duration::from_secs(1)),
+            name: None,
+            entrypoint: Some(Said::new("tui".to_owned()).unwrap()),
+            terminal: Some(TerminalKey {
+                id: NonZeroU32::MIN,
+                made: OwnMade::from_nanos(60),
+            }),
+            transcript: transcript
+                .map(|path| TranscriptFile::parse(path.to_str().unwrap()).unwrap()),
+        }
+    }
+
+    fn pi_asked(path: &Path, text: &str) {
+        let line = json!({
+            "type": "message",
+            "id": "a1",
+            "parentId": null,
+            "timestamp": "2026-11-29T10:00:00.000Z",
+            "message": {"role": "user", "content": text}
+        });
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("{line}\n")).unwrap();
+    }
+
+    fn asks_after(topics: &mut Topics, agents: &[Agent], text: &str) {
+        let due = topics.look(agents, true);
+        let [Due { key, prompt }] = due.as_slice() else {
+            panic!("{text}: {due:?}");
+        };
+        assert!(
+            prompt.contains(&format!("last asked it: {text}")),
+            "{prompt}"
+        );
+        topics.wrote(Wrote {
+            key: key.clone(),
+            said: Ok(Said::new(format!("Topic of {text}")).unwrap()),
+        });
     }
 
     struct Projects(TempDir);
@@ -1257,6 +1335,59 @@ mod tests {
             mode(0o644);
             assert_eq!(topics.look(&agents, true).len(), 1);
         }
+    }
+
+    #[test]
+    fn a_pi_topic_reads_the_file_transcript_ends_reads_and_follows_it_when_it_changes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pi = scratch.path().join("pi");
+        let lesser = scratch.path().join("numes/a.jsonl");
+        let greater = scratch.path().join("numes/b.jsonl");
+        let in_folder = pi.join(format!(
+            "sessions/--w--/2026-11-29T10-00-00-000Z_{ID}.jsonl"
+        ));
+        pi_asked(&lesser, "from a");
+        pi_asked(&greater, "from b");
+        pi_asked(&in_folder, "from the folder");
+        let topics = || {
+            Topics::new(
+                Folders {
+                    claude: None,
+                    agy: None,
+                    pi: Some(pi.clone()),
+                },
+                began(),
+            )
+        };
+        let both =
+            |first: &Path, second: &Path| [pi_agent(2, Some(first)), pi_agent(3, Some(second))];
+
+        for agents in [both(&lesser, &greater), both(&greater, &lesser)] {
+            let runs_in = RunsIn::of(&agents);
+            assert_eq!(
+                runs_in
+                    .transcript(TranscriptHarness::Pi, &SessionId::parse(ID).unwrap())
+                    .map(TranscriptFile::path),
+                Some(lesser.as_path())
+            );
+            asks_after(&mut topics(), &agents, "from a");
+        }
+
+        let mut moving = topics();
+        asks_after(&mut moving, &[pi_agent(3, Some(&greater))], "from b");
+        asks_after(&mut moving, &both(&greater, &lesser), "from a");
+
+        let unwritten = scratch.path().join("numes/c.jsonl");
+        let mut waiting = topics();
+        let named = [pi_agent(2, Some(&unwritten))];
+        asks_after(&mut waiting, &named, "from the folder");
+        assert_eq!(
+            waiting.look(&named, true),
+            [],
+            "the named file is not there yet"
+        );
+        pi_asked(&unwritten, "from c");
+        asks_after(&mut waiting, &named, "from c");
     }
 
     #[test]
