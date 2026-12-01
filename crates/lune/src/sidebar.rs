@@ -2558,24 +2558,38 @@ enum ChordWait {
     Shown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Closes {
-    View,
-    Worktree,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Closable {
+    spot: Spot,
+    scope: Scope,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Closable {
+    fn of(spot: Spot, focus: &Focus) -> Option<Closable> {
+        let scope = match focus {
+            Focus::View { view, .. } => Scope::View(view.view()),
+            Focus::Worktree { worktree, .. } => Scope::Worktree(worktree.place.worktree),
+            Focus::Machine | Focus::Project(_) => return None,
+        };
+        Some(Closable { spot, scope })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Lead {
     Go,
-    Close(Closes),
+    Close(Closable),
 }
 
 impl Lead {
-    fn keys(self) -> (&'static str, &'static [(Label, &'static str)]) {
+    fn keys(&self) -> (&'static str, &'static [(Label, &'static str)]) {
         match self {
             Lead::Go => (GO, &GO_KEYS),
-            Lead::Close(Closes::View) => (CLOSE, &CLOSE_VIEW_KEYS),
-            Lead::Close(Closes::Worktree) => (CLOSE, &CLOSE_WORKTREE_KEYS),
+            Lead::Close(closable) => match closable.scope {
+                Scope::View(_) => (CLOSE, &CLOSE_VIEW_KEYS),
+                Scope::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
+                Scope::Project => unreachable!("a d waits only on a view's or worktree's row"),
+            },
         }
     }
 }
@@ -5640,12 +5654,15 @@ impl SidebarState {
                 }
                 Some(Top::First) => self.pend(Pending::Chord(Lead::Go, wait)),
                 Some(Top::Close) if key.kind == KeyEventKind::Repeat => {}
-                Some(Top::Close) if matches!(pending, Some(Pending::Chord(Lead::Close(_), _))) => {
-                    return self.close_lit();
-                }
                 Some(Top::Close) => {
-                    if let Some(closes) = self.closes_lit() {
-                        self.pend(Pending::Chord(Lead::Close(closes), wait));
+                    let armed = match pending {
+                        Some(Pending::Chord(Lead::Close(armed), _)) => Some(armed),
+                        Some(Pending::Chord(Lead::Go, _) | Pending::AllKeys(_)) | None => None,
+                    };
+                    match self.lit_closable() {
+                        Some(lit) if armed.as_ref() == Some(&lit) => return self.close_lit(&lit),
+                        Some(lit) => self.pend(Pending::Chord(Lead::Close(lit), wait)),
+                        None => {}
                     }
                 }
                 Some(Top::AllKeys) => self.pend(Pending::AllKeys(AllKeys::default())),
@@ -5977,25 +5994,21 @@ impl SidebarState {
         Movable::of(self.rows[at].spot())
     }
 
-    fn closes_lit(&self) -> Option<Closes> {
-        let spot = self.lit_spot()?;
-        self.row_of(spot)?;
-        match spot.place()? {
-            Place::View(_) => Some(Closes::View),
-            Place::Worktree(_) => Some(Closes::Worktree),
-            Place::Session(_) => None,
-        }
+    fn lit_closable(&self) -> Option<Closable> {
+        let spot = self.lit_spot()?.clone();
+        self.row_of(&spot)?;
+        Closable::of(spot, self.row_context().focus())
     }
 
-    fn close_lit(&mut self) -> Asked {
+    fn close_lit(&mut self, closable: &Closable) -> Asked {
+        let lit = "the second d closes the row its first d waited on";
+        assert_eq!(self.lit_spot(), Some(&closable.spot), "{lit}");
         let context = self.row_context();
-        let scope = match context.focus() {
-            Focus::View { view, .. } => Scope::View(view.view()),
-            Focus::Worktree { worktree, .. } => Scope::Worktree(worktree.place.worktree),
-            Focus::Machine | Focus::Project(_) => return Asked::Nothing,
-        };
+        let named = Closable::of(closable.spot.clone(), context.focus());
+        let hinted = "the row closes what the first d's hint named";
+        assert_eq!(named.as_ref(), Some(closable), "{hinted}");
         let agent = self.agent_for(&context);
-        self.act_in_menu(&context, scope.action(), agent)
+        self.act_in_menu(&context, closable.scope.action(), agent)
     }
 
     fn open_menu(&mut self) -> Asked {
@@ -10953,6 +10966,38 @@ mod tests {
         };
         let asked = sidebar.key(&char('d'), moment(160_000));
         assert_eq!(asked, close_here(act, 2));
+    }
+
+    #[test]
+    fn a_d_waits_on_its_row_and_a_moved_highlight_waits_again() {
+        let mut sidebar = two_worktrees();
+        let gone = Place::View(ViewPlace::new(lune_worktree(31), ViewKey::terminal(1)));
+        sidebar.light(Spot::Local(gone.clone()));
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Chord);
+        let fix = worktree_of(31, "fix", "/w/fix", &[2]);
+        let main = worktree_of(32, "main", "/w/main", &[3]);
+        sidebar.heard(
+            Host {
+                projects: Some(kept(vec![a_project(7, "lune", vec![fix, main])])),
+                ..host(Vec::new(), Vec::new())
+            },
+            SystemTime::UNIX_EPOCH,
+        );
+        let moved = lit_place(&sidebar).expect("the highlight stays on this machine");
+        assert_ne!(moved, gone, "the closed view's row is gone");
+        assert_eq!(sidebar.holding(), Holding::Chord, "the first d still waits");
+        assert_eq!(
+            sidebar.key(&char('d'), moment(160_000)),
+            Asked::Nothing,
+            "a d on a row the first d never saw closes nothing"
+        );
+        assert_eq!(sidebar.holding(), Holding::Chord, "it waits on the new row");
+        assert_eq!(lit_place(&sidebar), Some(moved));
+        assert!(matches!(
+            sidebar.key(&char('d'), moment(160_000)),
+            Asked::Close { .. }
+        ));
     }
 
     #[test]
