@@ -49,7 +49,7 @@ use crate::terminal_socket::{self, PaneInfo, PaneRef, SocketCommand, SplitAction
 use crate::watch::Troubles;
 use crate::{Directory, log, shells};
 
-use calls::{Answer, Call, CallId, Calls, Closed, Owned, Shut, Unclosed};
+use calls::{Answer, Call, CallId, Calls, Closed, RunsOwned, Shut};
 use errands::{Errands, Unrun};
 use homes::{Homes, LookTimeout, Spotted};
 
@@ -675,8 +675,6 @@ struct TerminalSnapshot {
 
 type Answering = oneshot::Sender<Result<Changed, Failed>>;
 
-type SeenProject = (Vec<WorktreeId>, Vec<TerminalViewId>, BTreeSet<ViewId>);
-
 #[must_use]
 struct Pending<T> {
     call: CallId,
@@ -746,12 +744,15 @@ enum Opener {
 }
 
 enum ChangeOpens {
-    First {
-        worktree: WorktreeId,
-        project: ProjectId,
-        made_with_it: bool,
-    },
+    First(FirstOpens),
     Found(WorktreeId),
+}
+
+#[derive(Clone, Copy)]
+struct FirstOpens {
+    worktree: WorktreeId,
+    project: ProjectId,
+    made_with_it: bool,
 }
 
 struct Restoring {
@@ -767,7 +768,7 @@ enum Restore {
 }
 
 impl Restore {
-    fn from(self, at: Instant) -> Restored {
+    fn restored_at(self, at: Instant) -> Restored {
         match self {
             Restore::Typing(line) => Restored::Typing {
                 line,
@@ -1039,6 +1040,11 @@ impl Attempts {
 fn run(mut layouts: Layouts, commands: &Receiver<Command>, sweep: Duration) {
     let mut swept = Instant::now();
     loop {
+        assert_eq!(
+            layouts.awaiting.len(),
+            layouts.calls.out(),
+            "each call out to lune-mux is awaited once"
+        );
         let restoring = !layouts.restore_round.is_empty() && layouts.calls.room();
         let wait = if restoring {
             Duration::ZERO
@@ -1144,6 +1150,7 @@ impl Layouts {
                     }
                     Err(why) => show_response::Event::Refused(why),
                 };
+                assert!(self.clients.contains_key(&client), "a client asked is held");
                 self.tell(client, event);
             }
             Command::Left(client) => {
@@ -1265,7 +1272,7 @@ impl Layouts {
             "each call to lune-mux is awaited once"
         );
         assert!(
-            self.awaiting.len() <= calls::CALLS_MAX,
+            self.awaiting.len() <= self.calls.out(),
             "no more calls are awaited than are out"
         );
     }
@@ -1306,7 +1313,7 @@ impl Layouts {
             }
             (Then::Adopt(lost), Answer::Tags(tags)) => self.adopt(lost, tags),
             (Then::Reap(key), Answer::Closed(closed)) => {
-                if let Some(Unclosed::Unlooked(why) | Unclosed::Unshut(why)) = closed.unclosed {
+                if let Closed::Unlooked(why) | Closed::Unshut { why, .. } = closed {
                     let id = key.id;
                     let stays = format!("terminal {id}, which no layout holds, stays in lune-mux");
                     self.troubles.say(format!("{stays}: {why}"));
@@ -1386,6 +1393,10 @@ impl Layouts {
         at: Instant,
         remade: Option<Remade>,
     ) -> Result<(), String> {
+        assert!(
+            !self.awaiting.values().any(|then| then.makes(terminal)),
+            "terminal {terminal} is made by the one call just answered"
+        );
         let key = key?;
         let held = |projects: &Projects| {
             projects
@@ -1413,16 +1424,17 @@ impl Layouts {
                 self.reap(key);
             }
         }
+        assert!(
+            self.known.contains_key(&terminal),
+            "terminal {terminal} is known once lune-mux has made it"
+        );
         Ok(())
     }
 
     fn reap(&mut self, key: TerminalKey) {
-        let Some(call) = self.calls.call(Call::Close(vec![Shut::Key(key)])) else {
-            let id = key.id;
-            let stays = format!("terminal {id}, which no layout holds, stays in lune-mux");
-            self.troubles.say(format!("{stays}: {}", calls::UNCALLED));
-            return;
-        };
+        assert!(self.calls.room(), "an answer frees the room its reap takes");
+        let call = self.calls.call(Call::Close(vec![Shut::Key(key)]));
+        let call = call.expect("a reap has room for its call");
         self.awaits(call, Then::Reap(key));
     }
 
@@ -1458,12 +1470,9 @@ impl Layouts {
                 };
                 self.answer_change(answer, Ok((Some(Made::Found(worktree)), Some(said))));
             }
-            Opener::Change(first, answer) => {
-                let ChangeOpens::First { worktree, .. } = first else {
-                    unreachable!("a found worktree's terminal is answered above");
-                };
+            Opener::Change(ChangeOpens::First(first), answer) => {
                 let changed = match made {
-                    Ok(()) => Ok((Some(Made::Worktree(worktree)), None)),
+                    Ok(()) => Ok((Some(Made::Worktree(first.worktree)), None)),
                     Err(why) => Err(Failed::Unopened(
                         self.first_unopened(&first, terminal, &why),
                     )),
@@ -1512,7 +1521,7 @@ impl Layouts {
         } = restoring;
         let remade = Remade {
             at,
-            restored: restore.map(|it| it.from(at)),
+            restored: restore.map(|it| it.restored_at(at)),
         };
         let made = self.heard_made(terminal, inner, key, at, Some(remade));
         if made.is_ok() {
@@ -2139,32 +2148,29 @@ impl Layouts {
             let inner = inner.expect("a layout lays out the terminal it holds");
             (project.id(), first.id(), first.folder().clone(), inner)
         };
-        let first = ChangeOpens::First {
+        let first = FirstOpens {
             worktree,
             project,
             made_with_it: !held.contains(&project),
         };
         let cwd = Directory::from(&folder);
         match self.spawned(terminal, &cwd, opens, inner) {
-            Ok(opening) => Ok((opening, first)),
+            Ok(opening) => Ok((opening, ChangeOpens::First(first))),
             Err(failure) => Err(self.first_unopened(&first, terminal, &failure)),
         }
     }
 
     fn first_unopened(
         &mut self,
-        first: &ChangeOpens,
+        first: &FirstOpens,
         terminal: TerminalViewId,
         failure: &str,
     ) -> String {
-        let &ChangeOpens::First {
+        let &FirstOpens {
             worktree,
             project,
             made_with_it,
-        } = first
-        else {
-            unreachable!("only a worktree's first terminal is unopened with it");
-        };
+        } = first;
         let unopened = unopened_in(worktree, failure);
         let projects = match self.kept() {
             Ok(projects) => projects,
@@ -2204,8 +2210,8 @@ impl Layouts {
         inner: Size,
     ) -> Result<Pending<Opening>, String> {
         let runs = match opens.argv() {
-            None => Owned::Shell(self.shell.clone()),
-            Some(argv) => Owned::Command {
+            None => RunsOwned::Shell(self.shell.clone()),
+            Some(argv) => RunsOwned::Command {
                 program: argv.program().to_owned(),
                 args: argv.args().to_vec(),
             },
@@ -2224,7 +2230,7 @@ impl Layouts {
         &mut self,
         terminal: TerminalViewId,
         cwd: Directory,
-        runs: Owned,
+        runs: RunsOwned,
         size: Size,
     ) -> Option<CallId> {
         assert!(
@@ -2294,14 +2300,7 @@ impl Layouts {
         seen: &BTreeSet<ViewId>,
         seen_browsers: Option<&BTreeSet<ViewId>>,
     ) -> Result<Changing, Failed> {
-        let (worktrees, terminals, browsers) =
-            self.seen_project(project, seen_worktrees, seen, seen_browsers)?;
-        let closing = ProjectClosing {
-            project,
-            worktrees,
-            terminals,
-            browsers,
-        };
+        let closing = self.seen_project(project, seen_worktrees, seen, seen_browsers)?;
         if closing.terminals.is_empty() {
             self.closed_project(closing, None)?;
             return Ok(Changing::Done(None, None));
@@ -2319,7 +2318,7 @@ impl Layouts {
         seen_worktrees: &BTreeSet<WorktreeId>,
         seen: &BTreeSet<ViewId>,
         seen_browsers: Option<&BTreeSet<ViewId>>,
-    ) -> Result<SeenProject, Failed> {
+    ) -> Result<ProjectClosing, Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unknown = || Failed::Refused(format!("no project has the id {project}"));
         let held = projects.project_of(project).ok_or_else(unknown)?;
@@ -2358,7 +2357,12 @@ impl Layouts {
             }
             Some(_) | None => {}
         }
-        Ok((worktrees, terminals, browsers))
+        Ok(ProjectClosing {
+            project,
+            worktrees,
+            terminals,
+            browsers,
+        })
     }
 
     fn closed_project(
@@ -2609,22 +2613,25 @@ impl Layouts {
         rollback: CloseRollback,
         closed: Closed,
     ) -> Result<bool, Failed> {
-        let Closed { found, unclosed } = closed;
-        assert!(
-            found.len() <= terminals.len(),
-            "no more terminals close than were asked"
-        );
-        if let Some(unclosed) = unclosed {
-            self.unclose(&terminals[..found.len()], rollback);
-            let (Unclosed::Unlooked(why) | Unclosed::Unshut(why)) = unclosed;
-            return Err(Failed::Unclosed(why));
+        match closed {
+            Closed::All(found) => {
+                assert_eq!(
+                    found.len(),
+                    terminals.len(),
+                    "each terminal is closed in the mux, in order"
+                );
+                Ok(found.contains(&true))
+            }
+            Closed::Unlooked(why) => Err(Failed::Unclosed(why)),
+            Closed::Unshut { found, why } => {
+                assert!(
+                    found.len() < terminals.len(),
+                    "a close fails on a terminal that was asked"
+                );
+                self.unclose(&terminals[..found.len()], rollback);
+                Err(Failed::Unclosed(why))
+            }
         }
-        assert_eq!(
-            found.len(),
-            terminals.len(),
-            "each terminal is closed in the mux, in order"
-        );
-        Ok(found.contains(&true))
     }
 
     fn unclose(&mut self, closed: &[TerminalViewId], rollback: CloseRollback) {
@@ -3721,7 +3728,7 @@ impl Layouts {
         let cwd = Directory::from(folder);
         let mut reset_to_shell = false;
         let own_shell = self.shell.clone();
-        let shell = || Owned::Shell(own_shell.clone());
+        let shell = || RunsOwned::Shell(own_shell.clone());
         let (opened, restore) = match runs {
             Runs::Shell => (shell(), None),
             Runs::Command(line) | Runs::Unrun(line) => {
@@ -3759,7 +3766,10 @@ impl Layouts {
                     } else {
                         let args = vec![harness.resumes().to_owned(), session.as_str().to_owned()];
                         let program = harness.program().to_owned();
-                        (Owned::Command { program, args }, Some(Restore::Resuming))
+                        (
+                            RunsOwned::Command { program, args },
+                            Some(Restore::Resuming),
+                        )
                     }
                 } else {
                     let program = escape_for_display(harness.program());
@@ -3849,12 +3859,12 @@ impl Layouts {
         };
         let cwd = Directory::from(&spawn_folder);
         let opened = match opened {
-            SavedOpen::Shell => Owned::Shell(self.shell.clone()),
-            SavedOpen::Root(argv) => Owned::Command {
+            SavedOpen::Shell => RunsOwned::Shell(self.shell.clone()),
+            SavedOpen::Root(argv) => RunsOwned::Command {
                 program: argv.program().to_owned(),
                 args: argv.args().to_vec(),
             },
-            SavedOpen::InShell { kind, argv } => Owned::ResumeInShell {
+            SavedOpen::InShell { kind, argv } => RunsOwned::ResumeInShell {
                 shell: self.shell.clone(),
                 kind,
                 argv,
@@ -4018,15 +4028,17 @@ impl Layouts {
             recall,
             live,
         } = closing;
-        let Closed { found, unclosed } = closed;
-        match unclosed {
-            Some(Unclosed::Unlooked(why)) => {
+        let found = match closed {
+            Closed::All(found) => found,
+            Closed::Unlooked(why) => {
                 let unlooked = format!("terminal {view} is not looked for");
                 return Err(Failed::Unclosed(format!("{unlooked}: {why}")));
             }
-            Some(Unclosed::Unshut(why)) => return Err(Failed::Unclosed(why)),
-            None => {}
-        }
+            Closed::Unshut { found, why } => {
+                assert!(found.is_empty(), "the one terminal asked is unshut");
+                return Err(Failed::Unclosed(why));
+            }
+        };
         let [found] = found[..] else {
             unreachable!("one terminal is closed for one view");
         };
@@ -4048,6 +4060,12 @@ impl Layouts {
             CloseSource::Ended(None)
         };
         let closed = self.closed_as(view, source, recall);
+        if closed.is_ok() {
+            assert!(
+                !self.known.contains_key(&terminal),
+                "terminal {terminal} is known no more"
+            );
+        }
         if found {
             closed.map_err(half_closed(format!("terminal {view}")))
         } else {

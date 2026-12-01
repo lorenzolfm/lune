@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Instant;
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Size, ViewId};
+use lune_domain::projects::{Size, VIEWS_MAX, ViewId};
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
 
 use super::{Command, tagged};
@@ -23,7 +23,7 @@ pub struct CallId(u64);
 pub enum Call {
     Make {
         cwd: Directory,
-        runs: Owned,
+        runs: RunsOwned,
         tag: Vec<u8>,
         size: Size,
     },
@@ -31,7 +31,7 @@ pub enum Call {
     Tags,
 }
 
-pub enum Owned {
+pub enum RunsOwned {
     Shell(Shell),
     Command {
         program: String,
@@ -44,12 +44,12 @@ pub enum Owned {
     },
 }
 
-impl Owned {
+impl RunsOwned {
     fn runs(&self) -> Runs<'_> {
         match self {
-            Owned::Shell(shell) => Runs::Shell(shell),
-            Owned::Command { program, args } => Runs::Command { program, args },
-            Owned::ResumeInShell { shell, kind, argv } => Runs::ResumeInShell {
+            RunsOwned::Shell(shell) => Runs::Shell(shell),
+            RunsOwned::Command { program, args } => Runs::Command { program, args },
+            RunsOwned::ResumeInShell { shell, kind, argv } => Runs::ResumeInShell {
                 shell,
                 kind: *kind,
                 argv,
@@ -73,21 +73,17 @@ pub enum Answer {
     Tags(Result<Vec<(Vec<u8>, TerminalKey)>, String>),
 }
 
-pub struct Closed {
-    pub found: Vec<bool>,
-    pub unclosed: Option<Unclosed>,
-}
-
-pub enum Unclosed {
+pub enum Closed {
+    All(Vec<bool>),
     Unlooked(String),
-    Unshut(String),
+    Unshut { found: Vec<bool>, why: String },
 }
 
 pub struct Calls {
     sent: SyncSender<(CallId, Call)>,
     answers: Receiver<(CallId, Answer)>,
     called: u64,
-    out: usize,
+    answered: u64,
 }
 
 impl Calls {
@@ -100,20 +96,29 @@ impl Calls {
             sent,
             answers,
             called: 0,
-            out: 0,
+            answered: 0,
         })
     }
 
+    pub fn out(&self) -> usize {
+        assert!(
+            self.answered <= self.called,
+            "no call is answered before it is made"
+        );
+        let out = usize::try_from(self.called - self.answered).expect("calls out fit in usize");
+        assert!(out <= CALLS_MAX, "at most {CALLS_MAX} calls are out");
+        out
+    }
+
     pub fn room(&self) -> bool {
-        self.out < CALLS_MAX
+        self.out() < CALLS_MAX
     }
 
     pub fn call(&mut self, call: Call) -> Option<CallId> {
         if !self.room() {
             return None;
         }
-        self.called = self.called.checked_add(1).expect("calls fit in u64");
-        let id = CallId(self.called);
+        let id = CallId(self.called.checked_add(1).expect("calls fit in u64"));
         let sent = self.sent.try_send((id, call));
         assert!(
             !matches!(sent, Err(TrySendError::Disconnected(_))),
@@ -123,8 +128,8 @@ impl Calls {
             sent.is_ok(),
             "no more calls wait than are out, and fewer are out than fit"
         );
-        self.out += 1;
-        assert!(self.out <= CALLS_MAX, "at most {CALLS_MAX} calls are out");
+        self.called = id.0;
+        assert!(self.out() > 0, "a call just made is out");
         Some(id)
     }
 
@@ -134,11 +139,15 @@ impl Calls {
             !matches!(answered, Err(TryRecvError::Disconnected)),
             "lune-mux is called as long as layouts await an answer"
         );
-        let answered = answered.ok()?;
-        assert!(self.out > 0, "an answer is to a call that is out");
-        assert!(answered.0.0 <= self.called, "an answer is to a call made");
-        self.out -= 1;
-        Some(answered)
+        let (id, answer) = answered.ok()?;
+        assert!(self.out() > 0, "an answer is to a call that is out");
+        assert_eq!(
+            id.0,
+            self.answered + 1,
+            "lune-mux answers each call once, in the order asked"
+        );
+        self.answered = id.0;
+        Some((id, answer))
     }
 }
 
@@ -148,7 +157,7 @@ fn run(
     wake: &SyncSender<Command>,
 ) {
     for (id, call) in calls {
-        if answered.send((id, ran(call))).is_err() {
+        if answered.send((id, answer(call))).is_err() {
             return;
         }
         match wake.try_send(Command::Answered) {
@@ -157,7 +166,7 @@ fn run(
     }
 }
 
-fn ran(call: Call) -> Answer {
+fn answer(call: Call) -> Answer {
     match call {
         Call::Make {
             cwd,
@@ -177,16 +186,15 @@ fn ran(call: Call) -> Answer {
 }
 
 fn closed(shuts: &[Shut]) -> Closed {
+    assert!(
+        shuts.len() <= VIEWS_MAX,
+        "at most {VIEWS_MAX} views are kept"
+    );
     let looks = shuts.iter().any(|shut| matches!(shut, Shut::Tagged(_)));
     let tags = if looks {
         match Terminals.tags() {
             Ok(tags) => tags,
-            Err(failure) => {
-                return Closed {
-                    found: Vec::new(),
-                    unclosed: Some(Unclosed::Unlooked(failure.to_string())),
-                };
-            }
+            Err(failure) => return Closed::Unlooked(failure.to_string()),
         }
     } else {
         Vec::new()
@@ -203,10 +211,8 @@ fn closed(shuts: &[Shut]) -> Closed {
         if let Some(key) = key
             && let Err(failure) = Terminals.closed(key)
         {
-            return Closed {
-                found,
-                unclosed: Some(Unclosed::Unshut(failure.to_string())),
-            };
+            let why = failure.to_string();
+            return Closed::Unshut { found, why };
         }
         found.push(key.is_some());
     }
@@ -215,8 +221,5 @@ fn closed(shuts: &[Shut]) -> Closed {
         shuts.len(),
         "each terminal is closed, in order"
     );
-    Closed {
-        found,
-        unclosed: None,
-    }
+    Closed::All(found)
 }
