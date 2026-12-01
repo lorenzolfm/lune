@@ -14,6 +14,8 @@ const FOLDER = "LUNE_FOLDER";
 const FILE_BYTES_MAX = 64 * 1024;
 const MESSAGE_BYTES_MAX = 1024;
 const MESSAGE_RAW_CODE_UNITS_MAX = MESSAGE_BYTES_MAX * 4;
+const NAME_BYTES_MAX = 1024;
+const NAME_RAW_CODE_UNITS_MAX = NAME_BYTES_MAX * 4;
 const OSC7577_TOKEN_VAR = "OSC7577_TOKEN";
 const OSC7577_PAYLOAD_BYTES_MAX = 2048;
 const OSC7577_TOKEN_LEN_MIN = 22;
@@ -51,6 +53,8 @@ const PI_RESUME_FLAGS: Readonly<Record<string, ResumeFlagSpec>> = {
   "-r": { action: "drop", values: "none" },
   "--resume": { action: "drop", values: "none" },
   "--fork": { action: "drop", values: "one" },
+  "-n": { action: "drop", values: "one" },
+  "--name": { action: "drop", values: "one" },
   "--session": { action: "drop", values: "one" },
 };
 
@@ -316,9 +320,14 @@ type TelemetrySnapshot = {
   readonly costUsd?: number;
 };
 
+declare const piName: unique symbol;
+
+type PiName = string & { readonly [piName]: true };
+
 type Snapshot = {
   readonly phase: Phase;
   readonly promptOpen: boolean;
+  readonly name?: PiName;
   readonly telemetry?: TelemetrySnapshot;
 };
 
@@ -365,6 +374,7 @@ type OutboundFile = OutboundReport & {
   readonly procStart?: string;
   readonly phase: PersistedPhase;
   readonly promptOpen: boolean;
+  readonly name?: PiName;
   readonly telemetry?: TelemetrySnapshot;
 };
 
@@ -395,6 +405,7 @@ type Context = {
   };
   sessionManager: {
     getSessionId(): string;
+    getSessionName?: () => string | undefined;
     getEntries?: () => readonly unknown[];
   };
   getContextUsage?: () =>
@@ -426,6 +437,7 @@ type PiEvents = {
   model_select: Record<string, never>;
   thinking_level_select: Record<string, never>;
   session_compact: Record<string, never>;
+  session_info_changed: { readonly name?: string };
   agent_settled: { readonly aborted?: boolean };
   ui_prompt_start: Record<string, never>;
   ui_prompt_end: Record<string, never>;
@@ -539,6 +551,7 @@ function serializeOutbound(
     ...(started !== undefined ? { procStart: started } : {}),
     phase: serializePhase(snapshot.phase),
     promptOpen: snapshot.promptOpen,
+    ...(snapshot.name !== undefined ? { name: snapshot.name } : {}),
     ...(snapshot.telemetry !== undefined ? { telemetry: snapshot.telemetry } : {}),
   };
 }
@@ -660,6 +673,7 @@ function sameTelemetry(
 function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
   return (
     a.promptOpen === b.promptOpen &&
+    a.name === b.name &&
     samePhase(a.phase, b.phase) &&
     sameTelemetry(a.telemetry, b.telemetry)
   );
@@ -799,6 +813,17 @@ function readSessionCost(ctx: Context): number | undefined {
   return found ? total : undefined;
 }
 
+function parseName(raw: unknown): PiName | undefined {
+  if (typeof raw !== "string" || raw.length > NAME_RAW_CODE_UNITS_MAX) return undefined;
+  const name = nonEmptyTrimmed(raw);
+  if (name === undefined || !name.isWellFormed()) return undefined;
+  return Buffer.byteLength(name, "utf8") <= NAME_BYTES_MAX ? (name as PiName) : undefined;
+}
+
+function readName(ctx: Context): PiName | undefined {
+  return parseName(quietly(() => ctx.sessionManager.getSessionName?.()));
+}
+
 function readTelemetry(
   pi: Pi,
   ctx: Context,
@@ -882,15 +907,19 @@ function snapshotInFile(ctx: Context, started: string | undefined): RestoredSnap
     const projected = currentReport(phase, promptOpen);
     if (!sameReport(report, projected)) return undefined;
     const persistedTelemetry = parsePersistedTelemetry(parsed["telemetry"]);
+    const name = parseName(parsed["name"]);
     const snapshot: Snapshot = {
       phase,
       promptOpen,
+      ...(name !== undefined ? { name } : {}),
       ...(persistedTelemetry.valid && persistedTelemetry.value !== undefined
         ? { telemetry: persistedTelemetry.value }
         : {}),
     };
     const kind =
-      persistedTelemetry.valid && isCanonicalReportFields(parsed, projected)
+      persistedTelemetry.valid &&
+      parsed["name"] === name &&
+      isCanonicalReportFields(parsed, projected)
         ? "exact"
         : "needsRewrite";
     return { kind, identity, snapshot, since };
@@ -981,10 +1010,12 @@ export default function (pi: Pi): void {
     const identity = parseIdentity(ctx);
     if (identity === undefined) return;
     syncResume(identity);
+    const name = readName(ctx);
     const telemetry = readTelemetry(pi, ctx, sessionCostUsd);
     const next: Snapshot = {
       phase: state.phase,
       promptOpen: state.promptOpen,
+      ...(name !== undefined ? { name } : {}),
       ...(telemetry !== undefined ? { telemetry } : {}),
     };
     if (
@@ -1030,7 +1061,7 @@ export default function (pi: Pi): void {
     });
   }
 
-  function syncTelemetryIfReady(state: ActiveState, ctx: Context): void {
+  function syncIfWritten(state: ActiveState, ctx: Context): void {
     if (state.disk.kind === "unwritten") return;
     sync(state, ctx);
   }
@@ -1087,7 +1118,7 @@ export default function (pi: Pi): void {
       sessionCostUsd = (sessionCostUsd ?? 0) + messageCost;
     }
     if (lifecycle.phase.kind !== "running") {
-      syncTelemetryIfReady(lifecycle, ctx);
+      syncIfWritten(lifecycle, ctx);
       return;
     }
     const stop = parseStopReason(message.stopReason);
@@ -1113,22 +1144,27 @@ export default function (pi: Pi): void {
 
   pi.on("turn_end", (_event, ctx) => {
     if (lifecycle.kind !== "active") return;
-    syncTelemetryIfReady(lifecycle, ctx);
+    syncIfWritten(lifecycle, ctx);
   });
 
   pi.on("model_select", (_event, ctx) => {
     if (lifecycle.kind !== "active") return;
-    syncTelemetryIfReady(lifecycle, ctx);
+    syncIfWritten(lifecycle, ctx);
   });
 
   pi.on("thinking_level_select", (_event, ctx) => {
     if (lifecycle.kind !== "active") return;
-    syncTelemetryIfReady(lifecycle, ctx);
+    syncIfWritten(lifecycle, ctx);
   });
 
   pi.on("session_compact", (_event, ctx) => {
     if (lifecycle.kind !== "active") return;
-    syncTelemetryIfReady(lifecycle, ctx);
+    syncIfWritten(lifecycle, ctx);
+  });
+
+  pi.on("session_info_changed", (_event, ctx) => {
+    if (lifecycle.kind !== "active") return;
+    syncIfWritten(lifecycle, ctx);
   });
 
   pi.on("agent_settled", (event, ctx) => {

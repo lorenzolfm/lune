@@ -1,6 +1,6 @@
 use std::fs::{self, FileTimes, Permissions};
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Stdio};
 use std::time::SystemTime;
@@ -9,7 +9,7 @@ use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::program_status::{MESSAGE_BYTES_MAX, Message};
 use lune_waits::eventually;
 use luned::api::agent::Status as Reported;
-use luned::api::{Agent, Harness, Status};
+use luned::api::{Agent, Harness, Name, Status};
 use serde_json::{Value, json};
 
 use crate::agents::{Host, MADE_NANOS, hidden, process, terminal};
@@ -21,7 +21,7 @@ import { pathToFileURL } from "node:url";
 
 const [, extension, mode] = process.argv;
 const url = pathToFileURL(extension).href;
-let handlers, loads = 0, session = "first", thinking = undefined;
+let handlers, loads = 0, session = "first", thinking = undefined, name = undefined;
 async function load() {
   handlers = new Map();
   const { default: factory } = await import(`${url}?${loads++}`);
@@ -34,7 +34,7 @@ await load();
 const ctx = {
   cwd: "/home/you/work",
   ...(mode ? { mode } : {}),
-  sessionManager: { getSessionId: () => session },
+  sessionManager: { getSessionId: () => session, getSessionName: () => name },
 };
 for await (const line of createInterface({ input: process.stdin })) {
   const event = JSON.parse(line);
@@ -45,6 +45,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     ctx.isIdle = () => event.idle;
   } else if ("setModel" in event) {
     ctx.model = event.setModel;
+  } else if ("setName" in event) {
+    name = event.setName ?? undefined;
   } else if ("setThinking" in event) {
     thinking = event.setThinking;
   } else if ("setContext" in event) {
@@ -122,6 +124,18 @@ fn as_status(host: &Host, pid: u32, status: Status) -> Agent {
         let listed = Some(Reported::KnownStatus(status.into()));
         agents.find(|agent| agent.pid == pid && agent.status == listed)
     })
+}
+
+fn named(host: &Host, pid: u32, name: Option<&str>) -> Agent {
+    eventually(&format!("the agent is named {name:?}"), || {
+        let mut agents = host.agents().into_iter();
+        agents.find(|agent| agent.pid == pid && agent.name.as_ref().and_then(Name::given) == name)
+    })
+}
+
+fn since_in(path: &Path) -> u64 {
+    let said: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    said["statusSince"].as_u64().unwrap()
 }
 
 fn file_of(host: &Host, pid: u32) -> PathBuf {
@@ -276,6 +290,52 @@ fn a_pi_agent_is_listed_by_what_its_extension_hears() {
     pi.event("agent_settled");
     let done = as_status(&host, pid, Status::Done);
     assert!(done.is_finished_turn());
+}
+
+#[test]
+fn a_pi_agent_shows_the_name_its_session_has() {
+    let (host, _daemon) = with_pi();
+    let mut pi = Pi::start(&host, "tui");
+    let pid = pi.process.pid();
+    let file = file_of(&host, pid);
+
+    pi.says(&json!({ "setName": "  refactor auth  " }));
+    pi.says(&json!({ "type": "session_start", "reason": "startup" }));
+    named(&host, pid, Some("refactor auth"));
+    let since = since_in(&file);
+
+    pi.says(&json!({ "setName": "review" }));
+    pi.says(&json!({ "type": "session_info_changed", "name": "review" }));
+    let renamed = named(&host, pid, Some("review"));
+    assert_eq!(
+        renamed.status,
+        Some(Reported::KnownStatus(Status::Stopped.into()))
+    );
+    assert_eq!(since_in(&file), since, "a new name is no new status");
+
+    let written = fs::metadata(&file).unwrap().ino();
+    pi.says(&json!({ "type": "session_shutdown", "reason": "reload" }));
+    pi.says(&json!({ "load": "first" }));
+    pi.says(&json!({ "type": "session_start", "reason": "reload" }));
+    named(&host, pid, Some("review"));
+    assert_eq!(
+        fs::metadata(&file).unwrap().ino(),
+        written,
+        "a reload reads the name back and writes nothing"
+    );
+
+    pi.says(&json!({ "setName": "x".repeat(1025) }));
+    pi.says(&json!({ "type": "session_info_changed" }));
+    named(&host, pid, None);
+
+    pi.says(&json!({ "setName": "back" }));
+    pi.says(&json!({ "type": "session_info_changed", "name": "back" }));
+    named(&host, pid, Some("back"));
+    pi.says(&json!({ "setName": null }));
+    pi.says(&json!({ "type": "session_info_changed" }));
+    named(&host, pid, None);
+    let said: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(said.get("name"), None, "a cleared name leaves the file");
 }
 
 #[test]

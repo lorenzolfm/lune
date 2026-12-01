@@ -1,8 +1,8 @@
 {
   "recorded": {
-    "agent": "pi 1.6.1",
+    "agent": "pi 1.7.0",
     "by": "dev record-status",
-    "on": "2026-11-26"
+    "on": "2026-12-01"
   },
   "steps": {
     "error": {
@@ -20,12 +20,13 @@
       "sessionId": "recorded",
       "status": "error",
       "statusMessage": "recorded",
-      "statusSince": 1795685626544
+      "statusSince": 1796083796987
     },
     "exit": null,
     "finish": {
       "cwd": "/recorded",
       "mode": "tui",
+      "name": "lune recording",
       "phase": {
         "kind": "resting",
         "resting": {
@@ -36,11 +37,12 @@
       "promptOpen": false,
       "sessionId": "recorded",
       "status": "done",
-      "statusSince": 1795685598479
+      "statusSince": 1796083768234
     },
     "interrupt": {
       "cwd": "/recorded",
       "mode": "tui",
+      "name": "lune recording",
       "phase": {
         "kind": "resting",
         "resting": {
@@ -51,11 +53,12 @@
       "promptOpen": false,
       "sessionId": "recorded",
       "status": "stopped",
-      "statusSince": 1795685606870
+      "statusSince": 1796083776639
     },
     "prompt": {
       "cwd": "/recorded",
       "mode": "tui",
+      "name": "lune recording",
       "phase": {
         "kind": "running",
         "outcome": {
@@ -66,11 +69,12 @@
       "promptOpen": false,
       "sessionId": "recorded",
       "status": "busy",
-      "statusSince": 1795685569524
+      "statusSince": 1796083735917
     },
     "start": {
       "cwd": "/recorded",
       "mode": "tui",
+      "name": "lune recording",
       "phase": {
         "kind": "resting",
         "resting": {
@@ -81,7 +85,7 @@
       "promptOpen": false,
       "sessionId": "recorded",
       "status": "stopped",
-      "statusSince": 1795685567388
+      "statusSince": 1796083733740
     }
   }
 }
