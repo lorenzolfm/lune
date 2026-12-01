@@ -740,6 +740,26 @@ impl Actor {
         control: FlowControl,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<Option<api::FlowSummary>, String> {
+        let summary = match self.applied_control(worktree, control, worker_tx) {
+            Ok(summary) => summary,
+            Err(why) => {
+                self.say(worktree, &format!("{} refused: {why}", control.label()));
+                return Err(why);
+            }
+        };
+        if let Some(why) = self.control_failure.take() {
+            self.say(worktree, &format!("{}: {why}", control.label()));
+            return Err(why);
+        }
+        Ok(summary)
+    }
+
+    fn applied_control(
+        &mut self,
+        worktree: WorktreeId,
+        control: FlowControl,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<Option<api::FlowSummary>, String> {
         self.read_session_file_for(worktree);
         let Some(run) = self.registry.get(worktree) else {
             return Err("worktree has no active flow".to_owned());
@@ -781,9 +801,6 @@ impl Actor {
         self.dispatch(effects, worker_tx);
         self.settle_ended(worktree);
         self.flush_dirty();
-        if let Some(why) = self.control_failure.take() {
-            return Err(why);
-        }
         Ok(self
             .registry
             .summary(worktree)
@@ -841,12 +858,13 @@ impl Actor {
                 answer,
             } => {
                 let result = match folder.map(|folder| self.saw(worktree, folder)) {
-                    Some(Seen::Gone) => Err(unknown_worktree(worktree)),
+                    Some(Seen::Gone) => {
+                        let why = unknown_worktree(worktree);
+                        self.say(worktree, &format!("{} refused: {why}", control.label()));
+                        Err(why)
+                    }
                     Some(Seen::Known) | None => self.control_flow(worktree, control, worker_tx),
                 };
-                if let Err(why) = &result {
-                    self.say(worktree, &format!("{} refused: {why}", control.label()));
-                }
                 let _ = answer.send(result);
             }
             Command::List { answer } => {
@@ -983,11 +1001,8 @@ impl Actor {
             event: FlowEvent::ViewOpened { view },
             ..
         } = &report
-            && let Some(run) = self.step_files.get_mut(&worktree)
         {
-            assert_eq!(&run.files.stop, stop, "the files are the opened step's");
-            assert!(run.output_view.is_none(), "a step's output is one view's");
-            run.output_view = Some(*view);
+            self.output_opened_in(worktree, stop, *view);
         }
         let event = match report {
             WorkerReport::StepEnded(terminal) => {
@@ -1037,9 +1052,9 @@ impl Actor {
                 return;
             }
         };
-        if let StepAgent::Unattended { stop } = agent
+        if let StepAgent::Unattended { stop } = &agent
             && !told_to_stop
-            && let Err(why) = write_stop(&stop)
+            && let Err(why) = write_stop(stop)
         {
             self.say(
                 worktree,
@@ -1050,9 +1065,34 @@ impl Actor {
             );
         }
         match self.registry.late_view_opened(worktree, view, &view_name) {
-            LateView::HeldByPause => self.dirty = true,
+            LateView::HeldByPause => {
+                self.dirty = true;
+                if let StepAgent::Unattended { stop } = &agent
+                    && self
+                        .step_files
+                        .get(&worktree)
+                        .is_some_and(|run| run.files.stop == *stop)
+                {
+                    self.output_opened_in(worktree, stop, view);
+                }
+            }
             LateView::Unheld => self.close_step_view(Some(view)),
         }
+    }
+
+    fn output_opened_in(&mut self, worktree: WorktreeId, stop: &Path, view: ViewId) {
+        let Some(run) = self.step_files.get_mut(&worktree) else {
+            return;
+        };
+        assert_eq!(run.files.stop, stop, "the files are the opened step's");
+        assert!(run.output_view.is_none(), "a step's output is one view's");
+        run.output_view = Some(view);
+    }
+
+    fn kept_output(&self, worktree: WorktreeId, view: ViewId) -> Option<&Path> {
+        let run = self.step_files.get(&worktree)?;
+        let output = run.files.output.as_path();
+        (run.output_view == Some(view) && output.is_file()).then_some(output)
     }
 
     fn exited(
@@ -1063,11 +1103,9 @@ impl Actor {
         worker_tx: &SyncSender<WorkerDone>,
     ) {
         self.read_session_file_for(worktree);
-        let kept = match self.step_files.get(&worktree) {
-            Some(files) if files.output_view == Some(view) => {
-                format!("; {} keeps what it printed", files.files.output.display())
-            }
-            Some(_) | None => String::new(),
+        let kept = match self.kept_output(worktree, view) {
+            Some(output) => format!("; {} keeps what it printed", output.display()),
+            None => String::new(),
         };
         self.say(
             worktree,
@@ -2192,6 +2230,36 @@ mod tests {
         let opened = h.actor.step_files.get(&wt(1)).cloned().unwrap();
         assert_eq!(opened.output_view, Some(step_view));
         assert_eq!(opened.files, opening.files);
+        assert_eq!(
+            h.actor.kept_output(wt(1), step_view),
+            None,
+            "a step that kept nothing names no file"
+        );
+        fs::write(&opened.files.output, "what the step printed").unwrap();
+        assert_eq!(
+            h.actor.kept_output(wt(1), step_view),
+            Some(opened.files.output.as_path())
+        );
+        let other_view = ViewId::of(step_view.get() + 1).unwrap();
+        assert_eq!(h.actor.kept_output(wt(1), other_view), None);
+    }
+
+    #[test]
+    fn a_step_held_by_its_pause_keeps_its_output_s_view() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let files = h.actor.step_files.get(&wt(1)).cloned().unwrap().files;
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        fs::remove_file(&files.stop).unwrap();
+        let (view, opened) = h.next_view_opened();
+        h.actor.handle_worker_done(opened, &h.worker_tx);
+        assert!(matches!(h.phase(), FlowPhase::Paused(_)));
+        let held = h.actor.step_files.get(&wt(1)).cloned().unwrap();
+        assert_eq!(held.files, files);
+        assert_eq!(held.output_view, Some(view));
     }
 
     #[test]
