@@ -328,6 +328,55 @@ fn a_timed_out_step_ends_even_when_its_agent_floods_the_terminal() {
 }
 
 #[test]
+fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "#!/bin/sh\n\
+        printf '%s\\n' '{\"type\":\"system\",\"session_id\":\"s-1\"}'\n\
+        while :; do\n\
+          printf '%s\\n' '{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"working \"}}}'\n\
+          sleep 0.1\n\
+        done\n";
+    write_script(dir.path(), "claude", body);
+    let mut child = step_command(dir.path(), "claude")
+        .args(["--idle-secs", "3", "--timeout-secs", "5"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = lune_waits::ended("the printing step ends at its cap", &mut child);
+    assert!(!status.success());
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(stdout.contains("working"), "{stdout}");
+    assert!(
+        stdout.contains("claude ran past the step's deadline"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("was idle"), "{stdout}");
+}
+
+#[test]
+fn a_step_whose_agent_prints_nothing_ends_at_its_idle_limit_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "#!/bin/sh\n\
+        printf '%s\\n' '{\"type\":\"system\",\"session_id\":\"s-1\"}'\n\
+        exec sleep 300\n";
+    write_script(dir.path(), "claude", body);
+    let mut child = step_command(dir.path(), "claude")
+        .args(["--idle-secs", "1"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = lune_waits::ended("the silent step ends at its idle limit", &mut child);
+    assert!(!status.success());
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(
+        stdout.contains("claude was idle: it printed nothing for 1s"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn a_stop_file_ends_the_agent_and_everything_it_started() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("tool.pid");

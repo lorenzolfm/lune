@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use lune_domain::flows::{
     CI_SETTLE_SECS_DEFAULT, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FlowPolicy,
     FlowSpec, InteractiveLandPolicy, MergeMethod, REBASE_ATTEMPTS_MAX_DEFAULT, STAGES_MAX,
-    STEP_TIMEOUT_SECS_DEFAULT, StageKind, StageSpec,
+    STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, StageKind, StageSpec,
 };
 use toml::Value;
 
@@ -163,6 +163,7 @@ fn parse_flow_spec(name: &str, value: &Value) -> Result<FlowSpec, String> {
     )?;
     let wait_for_all_checks = read_bool(table, "wait_for_all_checks", true)?;
     let step_timeout_secs = read_u64(table, "step_timeout_secs", STEP_TIMEOUT_SECS_DEFAULT)?;
+    let step_idle_secs = read_u64(table, "step_idle_secs", STEP_IDLE_SECS_DEFAULT)?;
     let ci_settle_secs = read_u64(table, "ci_settle_secs", CI_SETTLE_SECS_DEFAULT)?;
     let interactive_land = match table.get("interactive_land") {
         None => InteractiveLandPolicy::CheckThenConfirmMerge,
@@ -193,6 +194,7 @@ fn parse_flow_spec(name: &str, value: &Value) -> Result<FlowSpec, String> {
             fix_checks_attempts_max,
             wait_for_all_checks,
             step_timeout_secs,
+            step_idle_secs,
             ci_settle_secs,
             interactive_land,
             merge_method,
@@ -366,6 +368,7 @@ rebase_attempts_max = 2
 fix_checks_attempts_max = 1
 wait_for_all_checks = false
 step_timeout_secs = 600
+step_idle_secs = 300
 ci_settle_secs = 15
 interactive_land = "stop"
 "#;
@@ -379,6 +382,7 @@ interactive_land = "stop"
         assert_eq!(fast.policy.fix_checks_attempts_max, 1);
         assert!(!fast.policy.wait_for_all_checks);
         assert_eq!(fast.policy.step_timeout_secs, 600);
+        assert_eq!(fast.policy.step_idle_secs, 300);
         assert_eq!(fast.policy.ci_settle_secs, 15);
         assert_eq!(
             fast.policy.interactive_land,

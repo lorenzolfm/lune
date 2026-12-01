@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
-    FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, SessionId, TakeOverOpens,
-    TerminalExit,
+    FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, SessionId, StepLimits,
+    TakeOverOpens, TerminalExit,
 };
 use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
 use lune_protocol::github::PullPage;
@@ -1060,7 +1060,7 @@ impl Actor {
                 view_name,
                 harness,
                 stage,
-                timeout_secs,
+                limits,
                 replaces,
             } => {
                 let pr_url = self
@@ -1082,21 +1082,14 @@ impl Actor {
                     view_name,
                     replaces,
                 };
-                self.open_unattended_step(
-                    worktree,
-                    opening,
-                    harness,
-                    prompt,
-                    timeout_secs,
-                    worker_tx,
-                )
+                self.open_unattended_step(worktree, opening, harness, prompt, limits, worker_tx)
             }
             FlowEffect::OpenUnattendedHelper {
                 worktree,
                 view_name,
                 harness,
                 prompt,
-                timeout_secs,
+                limits,
                 replaces,
             } => self.open_unattended_step(
                 worktree,
@@ -1106,7 +1099,7 @@ impl Actor {
                 },
                 harness,
                 StepPrompt::Helper(prompt),
-                timeout_secs,
+                limits,
                 worker_tx,
             ),
             FlowEffect::CloseStepView { view, .. } => {
@@ -1357,7 +1350,7 @@ impl Actor {
         opening: Opening,
         harness: FlowHarness,
         prompt: StepPrompt,
-        timeout_secs: u64,
+        limits: StepLimits,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
         self.cleanup_step_files(worktree);
@@ -1410,7 +1403,7 @@ impl Actor {
                 followup: followup_file,
                 ..files
             };
-            ops::unattended_step_argv(&lune_bin, harness, &stage_label, &files, timeout_secs)
+            ops::unattended_step_argv(&lune_bin, harness, &stage_label, &files, limits)
         };
         let view_name = opening.view_name.clone();
         let opens_step = Some(stop.clone());

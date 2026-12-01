@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::SessionId;
+use lune_domain::flows::{STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SessionId};
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::program::Alone;
 use rustix::process::Signal;
@@ -22,11 +22,17 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
-pub const TIMEOUT_SECS_DEFAULT: u64 = 1800;
+pub const TIMEOUT_SECS_DEFAULT: u64 = STEP_TIMEOUT_SECS_DEFAULT;
 
 pub const TIMEOUT_SECS_MIN: u64 = 1;
 
 pub const TIMEOUT_SECS_MAX: u64 = 4 * 3600;
+
+pub const IDLE_SECS_DEFAULT: u64 = STEP_IDLE_SECS_DEFAULT;
+
+pub const IDLE_SECS_MIN: u64 = 1;
+
+pub const IDLE_SECS_MAX: u64 = TIMEOUT_SECS_MAX;
 
 pub const ACTING_DIVIDER: &str = "─── Acting on findings ───";
 
@@ -103,6 +109,8 @@ const _: () = assert!(
 
 const _: () = assert!(TIMEOUT_SECS_MIN <= TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(TIMEOUT_SECS_DEFAULT <= TIMEOUT_SECS_MAX);
+const _: () = assert!(IDLE_SECS_MIN <= IDLE_SECS_DEFAULT);
+const _: () = assert!(IDLE_SECS_DEFAULT <= IDLE_SECS_MAX);
 const _: () = assert!(LINE_BYTES_MAX > 0);
 const _: () = assert!(LINE_QUEUE_MAX > 0);
 const _: () = assert!(LINE_QUEUE_MAX * LINE_BYTES_MAX <= QUEUED_BYTES_MAX);
@@ -185,6 +193,8 @@ pub struct StepArgs {
     pub stop_file: Option<PathBuf>,
     #[arg(long, default_value_t = TIMEOUT_SECS_DEFAULT)]
     pub timeout_secs: u64,
+    #[arg(long, default_value_t = IDLE_SECS_DEFAULT)]
+    pub idle_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,8 +286,20 @@ pub fn run(args: &StepArgs) -> ExitCode {
         eprintln!("lune _step: stage name must not be empty");
         return ExitCode::FAILURE;
     }
-    let timeout = match validate_timeout(args.timeout_secs) {
+    let timeout = match validate_secs(
+        "timeout_secs",
+        args.timeout_secs,
+        TIMEOUT_SECS_MIN,
+        TIMEOUT_SECS_MAX,
+    ) {
         Ok(timeout) => timeout,
+        Err(why) => {
+            eprintln!("lune _step: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let idle = match validate_secs("idle_secs", args.idle_secs, IDLE_SECS_MIN, IDLE_SECS_MAX) {
+        Ok(idle) => idle,
         Err(why) => {
             eprintln!("lune _step: {why}");
             return ExitCode::FAILURE;
@@ -328,6 +350,7 @@ pub fn run(args: &StepArgs) -> ExitCode {
         pi_session: pi_session.as_ref(),
         session_out: args.session_out.as_deref(),
         deadline: Instant::now() + timeout,
+        idle,
     };
     let result = execute(&step, &stopping, &mut renderer);
     match result {
@@ -340,11 +363,10 @@ pub fn run(args: &StepArgs) -> ExitCode {
     }
 }
 
-fn validate_timeout(secs: u64) -> Result<Duration, String> {
-    if !(TIMEOUT_SECS_MIN..=TIMEOUT_SECS_MAX).contains(&secs) {
-        return Err(format!(
-            "timeout_secs {secs} must be within {TIMEOUT_SECS_MIN}..={TIMEOUT_SECS_MAX}"
-        ));
+fn validate_secs(name: &str, secs: u64, min: u64, max: u64) -> Result<Duration, String> {
+    assert!(min <= max, "{name} has a range");
+    if !(min..=max).contains(&secs) {
+        return Err(format!("{name} {secs} must be within {min}..={max}"));
     }
     Ok(Duration::from_secs(secs))
 }
@@ -401,6 +423,7 @@ struct StepPlan<'a> {
     pi_session: Option<&'a SessionId>,
     session_out: Option<&'a Path>,
     deadline: Instant,
+    idle: Duration,
 }
 
 fn execute(
@@ -418,6 +441,7 @@ fn execute(
         session_out: step.session_out,
         record_stream_session: step.pi_session.is_none(),
         deadline: step.deadline,
+        idle: step.idle,
     };
     renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
     renderer.raw(&osc_7501_working(harness, step.stage));
@@ -501,6 +525,7 @@ struct TurnPlan<'a> {
     session_out: Option<&'a Path>,
     record_stream_session: bool,
     deadline: Instant,
+    idle: Duration,
 }
 
 mod agy_tools {
@@ -663,20 +688,31 @@ fn run_turn(
     let mut ended = false;
     let mut exited_at: Option<Instant> = None;
     let mut failure: Option<String> = None;
+    let mut last_heard = Instant::now();
     for _ in 0..LINES_PER_TURN_MAX + STOP_POLLS_PER_STEP_MAX {
         if let Some(why) = stopping.requested() {
             failure = Some(why);
             break;
         }
-        let Some(remaining) = plan.deadline.checked_duration_since(Instant::now()) else {
+        let now = Instant::now();
+        let Some(remaining) = plan.deadline.checked_duration_since(now) else {
             failure = Some(format!(
                 "{} ran past the step's deadline",
                 harness.program()
             ));
             break;
         };
-        match line_rx.recv_timeout(remaining.min(STOP_POLL)) {
+        let Some(patience) = (last_heard + plan.idle).checked_duration_since(now) else {
+            failure = Some(format!(
+                "{} was idle: it printed nothing for {}s",
+                harness.program(),
+                plan.idle.as_secs()
+            ));
+            break;
+        };
+        match line_rx.recv_timeout(remaining.min(patience).min(STOP_POLL)) {
             Ok(LineItem::Line(line)) => {
+                last_heard = Instant::now();
                 failure = heard_line(plan, &line, &mut heard, renderer).err();
                 if failure.is_some() {
                     break;

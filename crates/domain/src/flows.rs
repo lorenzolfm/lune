@@ -21,11 +21,17 @@ pub const FIX_CHECKS_ATTEMPTS_MAX_DEFAULT: u32 = 3;
 
 pub const RETRY_ATTEMPTS_MAX: u32 = 10;
 
-pub const STEP_TIMEOUT_SECS_DEFAULT: u64 = 1800;
+pub const STEP_TIMEOUT_SECS_DEFAULT: u64 = 3 * 3600;
 
 pub const STEP_TIMEOUT_SECS_MIN: u64 = 30;
 
 pub const STEP_TIMEOUT_SECS_MAX: u64 = 4 * 3600;
+
+pub const STEP_IDLE_SECS_DEFAULT: u64 = 20 * 60;
+
+pub const STEP_IDLE_SECS_MIN: u64 = 60;
+
+pub const STEP_IDLE_SECS_MAX: u64 = STEP_TIMEOUT_SECS_MAX;
 
 pub const CI_SETTLE_SECS_DEFAULT: u64 = 20;
 
@@ -63,6 +69,9 @@ const _: () = assert!(REBASE_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
 const _: () = assert!(FIX_CHECKS_ATTEMPTS_MAX_DEFAULT <= RETRY_ATTEMPTS_MAX);
 const _: () = assert!(STEP_TIMEOUT_SECS_MIN <= STEP_TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(STEP_TIMEOUT_SECS_DEFAULT <= STEP_TIMEOUT_SECS_MAX);
+const _: () = assert!(STEP_IDLE_SECS_MIN <= STEP_IDLE_SECS_DEFAULT);
+const _: () = assert!(STEP_IDLE_SECS_DEFAULT <= STEP_IDLE_SECS_MAX);
+const _: () = assert!(STEP_IDLE_SECS_DEFAULT < STEP_TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(CI_SETTLE_SECS_DEFAULT <= CI_SETTLE_SECS_MAX);
 const _: () = assert!(MERGE_RACE_REPOLL_MAX > 0);
 const _: () = assert!(CI_SETTLE_SECS_MAX < PR_INDEX_SECS_MAX);
@@ -209,12 +218,32 @@ pub struct FlowPolicy {
     pub fix_checks_attempts_max: u32,
     pub wait_for_all_checks: bool,
     pub step_timeout_secs: u64,
+    #[serde(default = "step_idle_secs_default")]
+    pub step_idle_secs: u64,
     pub ci_settle_secs: u64,
     pub interactive_land: InteractiveLandPolicy,
     pub merge_method: MergeMethod,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepLimits {
+    pub timeout_secs: u64,
+    pub idle_secs: u64,
+}
+
+const fn step_idle_secs_default() -> u64 {
+    STEP_IDLE_SECS_DEFAULT
+}
+
 impl FlowPolicy {
+    #[must_use]
+    pub const fn step_limits(&self) -> StepLimits {
+        StepLimits {
+            timeout_secs: self.step_timeout_secs,
+            idle_secs: self.step_idle_secs,
+        }
+    }
+
     #[must_use]
     pub const fn default_policy() -> FlowPolicy {
         FlowPolicy {
@@ -222,6 +251,7 @@ impl FlowPolicy {
             fix_checks_attempts_max: FIX_CHECKS_ATTEMPTS_MAX_DEFAULT,
             wait_for_all_checks: true,
             step_timeout_secs: STEP_TIMEOUT_SECS_DEFAULT,
+            step_idle_secs: STEP_IDLE_SECS_DEFAULT,
             ci_settle_secs: CI_SETTLE_SECS_DEFAULT,
             interactive_land: InteractiveLandPolicy::CheckThenConfirmMerge,
             merge_method: MergeMethod::Squash,
@@ -245,6 +275,12 @@ impl FlowPolicy {
             return Err(format!(
                 "flow {flow_name}: step_timeout_secs {} must be in {STEP_TIMEOUT_SECS_MIN}..={STEP_TIMEOUT_SECS_MAX}",
                 self.step_timeout_secs
+            ));
+        }
+        if !(STEP_IDLE_SECS_MIN..=STEP_IDLE_SECS_MAX).contains(&self.step_idle_secs) {
+            return Err(format!(
+                "flow {flow_name}: step_idle_secs {} must be in {STEP_IDLE_SECS_MIN}..={STEP_IDLE_SECS_MAX}",
+                self.step_idle_secs
             ));
         }
         if self.ci_settle_secs > CI_SETTLE_SECS_MAX {
@@ -768,7 +804,7 @@ pub enum FlowEffect {
         view_name: String,
         harness: FlowHarness,
         stage: AgentStage,
-        timeout_secs: u64,
+        limits: StepLimits,
         replaces: Option<ViewId>,
     },
     OpenUnattendedHelper {
@@ -776,7 +812,7 @@ pub enum FlowEffect {
         view_name: String,
         harness: FlowHarness,
         prompt: String,
-        timeout_secs: u64,
+        limits: StepLimits,
         replaces: Option<ViewId>,
     },
     CloseStepView {
@@ -1898,7 +1934,7 @@ impl Entering<'_> {
                 view_name: stage.label.clone(),
                 harness: self.harness,
                 stage: agent.clone(),
-                timeout_secs: self.policy.step_timeout_secs,
+                limits: self.policy.step_limits(),
                 replaces: None,
             },
         };
@@ -3480,7 +3516,7 @@ impl FlowRun {
                     view_name,
                     harness: self.harness,
                     prompt,
-                    timeout_secs: self.policy.step_timeout_secs,
+                    limits: self.policy.step_limits(),
                     replaces: None,
                 });
             }
@@ -3547,7 +3583,7 @@ impl FlowRun {
                     view_name,
                     harness: self.harness,
                     prompt,
-                    timeout_secs: self.policy.step_timeout_secs,
+                    limits: self.policy.step_limits(),
                     replaces: None,
                 });
             }
@@ -5750,6 +5786,7 @@ mod tests {
             );
         };
         rejects(&|run| run["policy"]["step_timeout_secs"] = serde_json::json!(0));
+        rejects(&|run| run["policy"]["step_idle_secs"] = serde_json::json!(0));
         rejects(&|run| run["harness"] = serde_json::json!("opencode"));
         for harness in Harness::ALL {
             let mut raw = saved.clone();
