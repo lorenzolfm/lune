@@ -1,4 +1,5 @@
 use lune_protocol::said::Said;
+use luned::links::Progress;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -24,16 +25,17 @@ const STEPS_MAX: usize = 32;
 enum Now {
     Doing,
     Done,
+    Stopped,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Step {
-    said: String,
+    said: Said,
     now: Now,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Ending {
+enum Outcome {
     Going,
     Failed(String),
 }
@@ -43,7 +45,7 @@ pub struct Making {
     on: Machine,
     of: String,
     steps: Vec<Step>,
-    ending: Ending,
+    outcome: Outcome,
 }
 
 impl Making {
@@ -51,14 +53,14 @@ impl Making {
     pub fn new(on: Machine, of: String) -> Making {
         assert!(!of.trim().is_empty(), "a making names what it makes");
         let asking = Step {
-            said: ASKING.to_owned(),
+            said: Said::new(ASKING.to_owned()).expect("asking luned is said in words"),
             now: Now::Doing,
         };
         Making {
             on,
             of,
             steps: vec![asking],
-            ending: Ending::Going,
+            outcome: Outcome::Going,
         }
     }
 
@@ -74,32 +76,39 @@ impl Making {
 
     #[must_use]
     pub fn failed(&self) -> Option<&str> {
-        match &self.ending {
-            Ending::Going => None,
-            Ending::Failed(why) => Some(why),
+        match &self.outcome {
+            Outcome::Going => None,
+            Outcome::Failed(why) => Some(why),
         }
     }
 
-    pub fn told(&mut self, mut doing: Vec<Said>) -> bool {
+    pub fn told(&mut self, told: Progress) -> bool {
+        let (mut doing, mut stopped) = told.parts();
         if self.failed().is_some() {
             return false;
         }
         let was = self.steps.clone();
         for step in &mut self.steps {
-            step.now = match doing.iter().position(|said| said.as_str() == step.said) {
-                Some(at) => {
-                    let _ = doing.remove(at);
-                    Now::Doing
-                }
-                None => Now::Done,
+            step.now = if let Some(at) = doing.iter().position(|it| *it == step.said) {
+                let _ = doing.remove(at);
+                Now::Doing
+            } else if let Some(at) = stopped.iter().position(|it| *it == step.said) {
+                let _ = stopped.remove(at);
+                Now::Stopped
+            } else {
+                Now::Done
             };
         }
-        let room = STEPS_MAX.saturating_sub(self.steps.len());
-        let new = doing.into_iter().take(room).map(|said| Step {
-            said: said.into(),
+        let doing = doing.into_iter().map(|said| Step {
+            said,
             now: Now::Doing,
         });
-        self.steps.extend(new);
+        let stopped = stopped.into_iter().map(|said| Step {
+            said,
+            now: Now::Stopped,
+        });
+        let room = STEPS_MAX.saturating_sub(self.steps.len());
+        self.steps.extend(stopped.chain(doing).take(room));
         assert!(
             self.steps.len() <= STEPS_MAX,
             "a making lists a bounded number of steps"
@@ -113,7 +122,7 @@ impl Making {
 
     pub fn doing(&mut self, said: &str) {
         let said = Said::new(said.to_owned()).expect("what lune does is said in words");
-        let _ = self.told(vec![said]);
+        let _ = self.told(Progress::doing(said));
     }
 
     pub fn fail(&mut self, why: String) {
@@ -122,7 +131,7 @@ impl Making {
             "a making fails once, and why it failed is not said over"
         );
         assert!(!why.trim().is_empty(), "a failed making says why");
-        self.ending = Ending::Failed(why);
+        self.outcome = Outcome::Failed(why);
     }
 
     pub fn draw(&self, buffer: &mut Buffer, area: Rect, frame: SpinnerFrame) -> Cadence {
@@ -152,12 +161,12 @@ impl Making {
             Machine::Local => String::new(),
             Machine::Remote(destination) => format!(" on {destination}"),
         };
-        let title = match self.ending {
-            Ending::Going => format!("Making a worktree of {}{at}", self.of),
-            Ending::Failed(_) => format!("No worktree of {}{at} was made", self.of),
+        let title = match self.outcome {
+            Outcome::Going => format!("Making a worktree of {}{at}", self.of),
+            Outcome::Failed(_) => format!("No worktree of {}{at} was made", self.of),
         };
         let mut lines = vec![Line::from(Span::styled(title, bold)), Line::default()];
-        if let Ending::Failed(why) = &self.ending {
+        if let Outcome::Failed(why) = &self.outcome {
             lines.push(Line::from(vec![
                 Span::styled(FAILED, Style::new().fg(ERROR)),
                 Span::raw(" "),
@@ -173,13 +182,13 @@ impl Making {
                     Style::new().fg(ACCENT),
                     Style::new().fg(moonlight::TEXT),
                 ),
-                (Now::Doing, false) => (STOPPED, dim, dim),
+                (Now::Doing, false) | (Now::Stopped, _) => (STOPPED, dim, dim),
                 (Now::Done, _) => (DONE, Style::new().fg(moonlight::GREEN), dim),
             };
             lines.push(Line::from(vec![
                 Span::styled(glyph, style),
                 Span::raw(" "),
-                Span::styled(step.said.clone(), said),
+                Span::styled(step.said.as_str().to_owned(), said),
             ]));
         }
         lines
@@ -188,13 +197,20 @@ impl Making {
 
 #[cfg(test)]
 mod tests {
+    use luned::links::DOINGS_MAX;
+
     use super::*;
 
+    fn texts(said: &[&str]) -> Vec<String> {
+        said.iter().map(|it| (*it).to_owned()).collect()
+    }
+
     fn told(making: &mut Making, now: &[&str]) -> bool {
-        let now = now
-            .iter()
-            .map(|said| Said::new((*said).to_owned()).unwrap());
-        making.told(now.collect())
+        told_stopped(making, now, &[])
+    }
+
+    fn told_stopped(making: &mut Making, now: &[&str], stopped: &[&str]) -> bool {
+        making.told(Progress::heard(texts(now), texts(stopped)).unwrap())
     }
 
     fn shown(making: &Making) -> Vec<String> {
@@ -240,6 +256,7 @@ mod tests {
     fn a_failure_stops_what_was_going_and_says_why() {
         let mut making = Making::new(Machine::Remote("far".parse().unwrap()), "#7".to_owned());
         assert!(told(&mut making, &["fetching origin/main"]));
+        assert!(told_stopped(&mut making, &[], &["fetching origin/main"]));
         making.fail("git fetch: it failed".to_owned());
         assert!(!told(&mut making, &["making the worktree"]));
         assert_eq!(making.failed(), Some("git fetch: it failed"));
@@ -258,11 +275,39 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_stopped_is_not_ticked_and_ticks_once_it_goes_again_and_ends() {
+        let mut making = Making::new(Machine::Local, "#1".to_owned());
+        assert!(told(&mut making, &["fetching origin/main"]));
+        assert!(told_stopped(
+            &mut making,
+            &["asking origin"],
+            &["fetching origin/main"]
+        ));
+        assert_eq!(
+            shown(&making)[3..6],
+            [
+                "  ✓ asking luned",
+                "  · fetching origin/main",
+                "  ⠋ asking origin",
+            ]
+        );
+        assert!(told_stopped(&mut making, &[], &["opening it"]));
+        assert_eq!(shown(&making)[6], "  · opening it");
+        assert!(told(&mut making, &["fetching origin/main"]));
+        assert!(told(&mut making, &[]));
+        assert_eq!(shown(&making)[4], "  ✓ fetching origin/main");
+    }
+
+    #[test]
     fn a_luned_that_says_too_much_is_heard_only_up_to_a_bound() {
         let mut making = Making::new(Machine::Local, "#1".to_owned());
-        let many = (0..100).map(|at| Said::new(format!("step {at}")).unwrap());
-        let many: Vec<Said> = many.collect();
-        assert!(making.told(many));
+        for round in 0..STEPS_MAX {
+            let many: Vec<String> = (0..DOINGS_MAX)
+                .map(|at| format!("step {round}.{at}"))
+                .collect();
+            let many: Vec<&str> = many.iter().map(String::as_str).collect();
+            let _ = told(&mut making, &many);
+        }
         assert_eq!(making.steps.len(), STEPS_MAX);
     }
 }

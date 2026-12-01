@@ -28,7 +28,6 @@ use lune_domain::flows::{self, FlowBadgeKind, FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
-use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentUsage;
 use luned::api::{Host, Version};
 use luned::asks::Marked;
@@ -236,7 +235,7 @@ pub enum Event {
     },
     Doing {
         menu: MenuId,
-        doing: Vec<Said>,
+        told: pull::Progress,
     },
     IssueResolved {
         menu: MenuId,
@@ -1973,8 +1972,8 @@ impl App {
                 self.follow(asked, now);
                 true
             }
-            Event::Doing { menu, doing } => {
-                let told = self.sidebar.told_doing(menu, doing);
+            Event::Doing { menu, told } => {
+                let told = self.sidebar.told_doing(menu, told);
                 told && self.pane.right().and_then(Right::making) == Some(menu)
             }
             Event::IssueResolved { menu, resolved } => {
@@ -2993,8 +2992,11 @@ impl App {
     }
 
     fn leave_gone_making(&mut self, wall: SystemTime) -> bool {
-        let shown = self.pane.right().and_then(Right::making);
-        if shown.is_none_or(|menu| self.sidebar.making(menu).is_some()) {
+        let Some(Right::Making(shown)) = self.pane.right() else {
+            return false;
+        };
+        if let Some(making) = self.sidebar.making(shown.menu) {
+            assert_eq!(making.on(), &shown.on, "a making's view is on its machine");
             return false;
         }
         self.leave_view(wall);
@@ -3829,7 +3831,6 @@ impl App {
             Asked::Making { menu, then } => {
                 self.show_making(menu, wall);
                 match then {
-                    MakingFirst::Nothing => {}
                     MakingFirst::Pull(asking) => pull::prepare(menu, asking, &self.events),
                     MakingFirst::ResolveIssue { on, dir, number } => {
                         pull::resolve_issue(menu, on, dir, number, &self.events);
@@ -6728,8 +6729,7 @@ mod tests {
             panic!("a pull makes a worktree");
         };
         assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
-        let then = MakingFirst::Nothing;
-        app.follow(Asked::Making { menu, then }, now);
+        app.follow(Asked::ShowMaking(menu), now);
         menu
     }
 
@@ -6878,12 +6878,12 @@ mod tests {
         assert!(row.contains("· being made"), "{row}");
         assert!(row.contains("▌"), "the row is where lune is: {row}");
 
-        let fetching = vec![Said::new("fetching origin/main".to_owned()).unwrap()];
+        let fetching = lune_protocol::said::Said::new("fetching origin/main".to_owned()).unwrap();
         let now = next();
         app.handle_at(
             Event::Doing {
                 menu,
-                doing: fetching,
+                told: pull::Progress::doing(fetching),
             },
             &mut terminal,
             now,

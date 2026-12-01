@@ -254,6 +254,7 @@ message PasteResponse {
 
   message Doing {
     repeated string now = 1;
+    repeated string stopped = 2;
   }
 }
 

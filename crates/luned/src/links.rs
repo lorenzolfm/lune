@@ -56,6 +56,8 @@ const ORIGIN: &str = "origin";
 
 const MAKING_WORKTREE: &str = "making the worktree";
 
+const TELLS_MAX: u32 = 64;
+
 pub const WHY: &str = "luned: ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -898,7 +900,7 @@ impl Pasted {
         daemon: &crate::Shared,
         on: Option<&Destination>,
         patience: crate::Answer,
-        mut told: impl FnMut(Vec<Said>),
+        mut told: impl FnMut(Progress),
     ) -> Result<Ready<usize>, Unready> {
         let request = PasteRequest {
             tells_doing: true,
@@ -913,7 +915,7 @@ impl Pasted {
             .await
             .map_err(|unasked| Unready::of_asked(on, &unasked))?;
         let until = tokio::time::Instant::now() + PATIENCE + patience.waits();
-        loop {
+        for _ in 0..=TELLS_MAX {
             match timeout_at(until, answer.message()).await {
                 Ok(Ok(Some(response))) => match heard(response) {
                     Ok(Heard::Doing(now)) => told(now),
@@ -929,6 +931,9 @@ impl Pasted {
                 }
             }
         }
+        in_doubt(format!(
+            "luned told what it does more than {TELLS_MAX} times without answering"
+        ))
     }
 
     pub fn answered(&self, answer: PasteResponse) -> Result<Ready<usize>, String> {
@@ -984,9 +989,66 @@ impl Pasted {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    now: Vec<Said>,
+    stopped: Vec<Said>,
+}
+
+impl Progress {
+    pub fn heard(now: Vec<String>, stopped: Vec<String>) -> Result<Progress, String> {
+        let now = heard_steps(now, "done at once")?;
+        let stopped = heard_steps(stopped, "stopped")?;
+        if let Some(both) = stopped.iter().find(|it| now.contains(it)) {
+            return Err(format!("luned told that {both} goes on and stopped"));
+        }
+        let twice = stopped
+            .iter()
+            .enumerate()
+            .find(|(at, it)| stopped[..*at].contains(it));
+        if let Some((_, twice)) = twice {
+            return Err(format!("luned told twice that {twice} stopped"));
+        }
+        Ok(Progress { now, stopped })
+    }
+
+    #[must_use]
+    pub fn doing(said: Said) -> Progress {
+        Progress {
+            now: vec![said],
+            stopped: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn on(self, destination: &Destination) -> Progress {
+        let on = |said: Vec<Said>| -> Vec<Said> {
+            let on = said
+                .into_iter()
+                .map(|it| Said::new(format!("{destination}: {it}")));
+            on.collect::<Option<_>>()
+                .expect("what luned does stays said with its machine before it")
+        };
+        Progress {
+            now: on(self.now),
+            stopped: on(self.stopped),
+        }
+    }
+
+    #[must_use]
+    pub fn now(&self) -> &[Said] {
+        &self.now
+    }
+
+    #[must_use]
+    pub fn parts(self) -> (Vec<Said>, Vec<Said>) {
+        (self.now, self.stopped)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Heard {
-    Doing(Vec<Said>),
+    Doing(Progress),
     Answered(PasteResponse),
 }
 
@@ -997,15 +1059,24 @@ fn heard(mut response: PasteResponse) -> Result<Heard, String> {
     if response != PasteResponse::default() {
         return Err("luned told what it does and answered in one message".to_owned());
     }
-    let count = doing.now.len();
+    let paste_response::Doing { now, stopped } = doing;
+    Progress::heard(now, stopped).map(Heard::Doing)
+}
+
+fn heard_steps(steps: Vec<String>, how: &str) -> Result<Vec<Said>, String> {
+    let count = steps.len();
     if count > DOINGS_MAX {
         return Err(format!(
-            "luned told of {count} things done at once, more than {DOINGS_MAX}"
+            "luned told of {count} things {how}, more than {DOINGS_MAX}"
         ));
     }
-    let now: Option<Vec<Said>> = doing.now.into_iter().map(Said::new).collect();
-    now.map(Heard::Doing)
-        .ok_or_else(|| "luned told of a thing it does without saying what".to_owned())
+    let said = |text: String| {
+        (!text.trim().is_empty())
+            .then_some(text)
+            .and_then(Said::new)
+    };
+    let steps: Option<Vec<Said>> = steps.into_iter().map(said).collect();
+    steps.ok_or_else(|| "luned told of a thing it does without saying what".to_owned())
 }
 
 fn ready(
@@ -1033,7 +1104,7 @@ fn ready(
     };
     let (repository, root) = match found(link, worked, &mut repository_of) {
         Some(Found::There(at)) => {
-            drop(looking);
+            looking.finished();
             kind_holds(link, doings)?;
             let dir = &worked[at].dir;
             synced(dir.as_str(), link, wanted, None, doings)?;
@@ -1053,7 +1124,7 @@ fn ready(
             None => return Err(no_clone(link, &seen)),
         },
     };
-    drop(looking);
+    looking.finished();
     lands(&root, holders)?;
     let work = Readied::Link(link.clone());
     let remote = seen.get(&repository).and_then(Looked::remote);
@@ -1088,17 +1159,17 @@ fn ready(
         Kind::Pull => format!("fetching {} and making its worktree", link.tab()),
         Kind::Issue => MAKING_WORKTREE.to_owned(),
     });
-    let folder = match link.kind() {
-        Kind::Pull if reads_moved_off => match worktree_or_moved_off(&repository, &link.wt())? {
-            Taken::OnBranch(folder) => folder,
-            Taken::MovedOff(folder) => {
-                let on = branch_of(folder.as_str())?;
-                return Ok(MovedOff { folder, on }.ready(worked, work));
-            }
-        },
-        Kind::Pull | Kind::Issue => worktree(&repository, &link.wt())?,
+    let taken = making.ended(match link.kind() {
+        Kind::Pull if reads_moved_off => worktree_or_moved_off(&repository, &link.wt()),
+        Kind::Pull | Kind::Issue => worktree(&repository, &link.wt()).map(Taken::OnBranch),
+    })?;
+    let folder = match taken {
+        Taken::OnBranch(folder) => folder,
+        Taken::MovedOff(folder) => {
+            let on = branch_of(folder.as_str())?;
+            return Ok(MovedOff { folder, on }.ready(worked, work));
+        }
     };
-    drop(making);
     let ready = opened_worktree(folder, worked, work)?;
     remember(&ready, link);
     synced(ready.folder.as_str(), link, wanted, remote, doings)?;
@@ -1131,8 +1202,9 @@ fn synced(
     match wanted {
         Wanted::AsItIs => Ok(()),
         Wanted::AtHead => {
-            let _syncing = doings.doing(format!("syncing with {}'s head", link.tab()));
-            sync::to_head(dir, link, remote)
+            let syncing = doings.doing(format!("syncing with {}'s head", link.tab()));
+            syncing
+                .ended(sync::to_head(dir, link, remote))
                 .map_err(|why| Unready::InDoubt(format!("started no review in {dir}: {why}")))
         }
     }
@@ -1157,8 +1229,8 @@ fn lands(root: &Dir, holders: &Holders) -> Result<(), String> {
 
 fn kind_holds(link: &Link, doings: &Doings) -> Result<(), String> {
     if link.kind() == Kind::Issue {
-        let _asking = doings.doing(format!("asking GitHub what {} is", link.tab()));
-        let page = page(link)?;
+        let asking = doings.doing(format!("asking GitHub what {} is", link.tab()));
+        let page = asking.ended(page(link))?;
         if page.kind() == Kind::Pull {
             return Err(format!(
                 "it is a pull request on GitHub: paste {}",
@@ -1196,8 +1268,7 @@ fn ready_file(
     )?
     .map_or(Ok(()), branched)?;
     let making = doings.doing(MAKING_WORKTREE);
-    let folder = worktree(&repository, &Of::Branch(Branch(branch)))?;
-    drop(making);
+    let folder = making.ended(worktree(&repository, &Of::Branch(Branch(branch))))?;
     opened_worktree(folder, worked, work)
 }
 
@@ -1664,8 +1735,8 @@ fn asked<'a>(
         let refreshing = known.map(|known| {
             let tracked = tracking(remote, &known);
             scope.spawn(move || {
-                let _fetching = doings.doing(format!("fetching {remote}/{known}"));
-                match fetch_all_or_none(dir, &[remote, tracked.as_str()], limit) {
+                let fetching = doings.doing(format!("fetching {remote}/{known}"));
+                match fetching.ended(fetch_all_or_none(dir, &[remote, tracked.as_str()], limit)) {
                     Ok(()) => Some(known),
                     Err(_) => None,
                 }
@@ -1673,13 +1744,12 @@ fn asked<'a>(
         });
         let by_origin = (!from_origin).then(|| {
             scope.spawn(|| {
-                let _asking = doings.doing(format!("asking {ORIGIN} whether {branch} is pushed"));
-                advertised(dir, ORIGIN, &[&head], limit)
+                let asking = doings.doing(format!("asking {ORIGIN} whether {branch} is pushed"));
+                asking.ended(advertised(dir, ORIGIN, &[&head], limit))
             })
         });
         let asking = doings.doing(format!("asking {remote} for its default branch"));
-        let by_remote = advertised(dir, remote, &names, limit);
-        drop(asking);
+        let by_remote = asking.ended(advertised(dir, remote, &names, limit));
         let by_origin = by_origin.map(joined);
         let refreshed = refreshing.and_then(joined);
         (by_remote, by_origin, refreshed)
@@ -1763,25 +1833,28 @@ fn branched(asked: Asked<'_>) -> Result<(), String> {
         Base::Pushed {
             untracked: Some(default),
         } => {
-            let _fetching = doings.doing(format!("fetching {remote}/{default}"));
+            let fetching = doings.doing(format!("fetching {remote}/{default}"));
             let tracked = tracking(remote, &default);
-            return fetch_all_or_none(dir, &[remote, tracked.as_str()], basing_left(until)?);
+            let limit = basing_left(until)?;
+            return fetching.ended(fetch_all_or_none(dir, &[remote, tracked.as_str()], limit));
         }
         Base::Tracked { default, at } => (default, Some(at)),
         Base::Untracked { default } => (default, None),
     };
-    let _making = doings.doing(format!(
+    let making = doings.doing(format!(
         "making the branch {branch} from {remote}/{default}"
     ));
     if let Some(at) = at
         && (made_at(dir, remote, &default, &head, &at).is_ok() || branch_made(dir, &head))
     {
+        making.finished();
         return Ok(());
     }
     let tracked = tracking(remote, &default);
     let made = format!("refs/heads/{default}:{head}");
     let fetched = [remote, tracked.as_str(), made.as_str()];
-    fetch_all_or_none(dir, &fetched, basing_left(until)?)
+    let limit = basing_left(until)?;
+    making.ended(fetch_all_or_none(dir, &fetched, limit))
 }
 
 fn advertised(dir: &str, remote: &str, names: &[&str], limit: Duration) -> Result<String, String> {
@@ -2158,9 +2231,16 @@ mod tests {
     }
 
     fn telling(now: &[&str]) -> PasteResponse {
-        let now = now.iter().map(|said| (*said).to_owned()).collect();
+        telling_stopped(now, &[])
+    }
+
+    fn telling_stopped(now: &[&str], stopped: &[&str]) -> PasteResponse {
+        let texts = |said: &[&str]| said.iter().map(|it| (*it).to_owned()).collect();
         PasteResponse {
-            doing: Some(paste_response::Doing { now }),
+            doing: Some(paste_response::Doing {
+                now: texts(now),
+                stopped: texts(stopped),
+            }),
             ..PasteResponse::default()
         }
     }
@@ -2170,9 +2250,29 @@ mod tests {
         let said = |text: &str| Said::new(text.to_owned()).unwrap();
         assert_eq!(
             heard(telling(&["fetching origin/main"])),
-            Ok(Heard::Doing(vec![said("fetching origin/main")]))
+            Ok(Heard::Doing(Progress {
+                now: vec![said("fetching origin/main")],
+                stopped: Vec::new(),
+            }))
         );
-        assert_eq!(heard(telling(&[])), Ok(Heard::Doing(Vec::new())));
+        assert_eq!(heard(telling(&[])), Ok(Heard::Doing(Progress::default())));
+        assert_eq!(
+            heard(telling_stopped(
+                &["asking origin"],
+                &["fetching origin/main"]
+            )),
+            Ok(Heard::Doing(Progress {
+                now: vec![said("asking origin")],
+                stopped: vec![said("fetching origin/main")],
+            }))
+        );
+        assert_eq!(
+            heard(telling_stopped(
+                &["fetching origin/main"],
+                &["fetching origin/main"]
+            )),
+            Err("luned told that fetching origin/main goes on and stopped".to_owned())
+        );
         let answer = PasteResponse {
             folder: "/w/cdk".to_owned(),
             at: Some(paste_response::At::Unopened(())),
@@ -2187,14 +2287,17 @@ mod tests {
             heard(both),
             Err("luned told what it does and answered in one message".to_owned())
         );
-        let unsaid = heard(telling(&["fetching origin/main", ""]));
+        let unsaid = Err("luned told of a thing it does without saying what".to_owned());
+        assert_eq!(heard(telling(&["fetching origin/main", ""])), unsaid);
+        assert_eq!(heard(telling(&["fetching origin/main", "  "])), unsaid);
         assert_eq!(
-            unsaid,
-            Err("luned told of a thing it does without saying what".to_owned())
+            heard(telling_stopped(&[], &["asking origin", "asking origin"])),
+            Err("luned told twice that asking origin stopped".to_owned())
         );
         let many: Vec<String> = (0..=DOINGS_MAX).map(|at| format!("step {at}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert!(heard(telling(&many)).is_err());
+        assert!(heard(telling_stopped(&[], &many)).is_err());
     }
 
     fn worked(dir: &str, pull: Option<&str>, here: bool) -> Worked {

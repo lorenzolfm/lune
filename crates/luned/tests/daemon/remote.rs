@@ -28,7 +28,7 @@ use luned::asks::{Asked, ReviewAsk, Step, Turn};
 use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::Filed;
-use luned::links::{self, At, Link, Pasted, Readied, Ready, Unready, Wanted, Work};
+use luned::links::{self, At, Link, Pasted, Progress, Readied, Ready, Unready, Wanted, Work};
 use luned::transcripts::SessionId;
 use luned::{ALONE, Daemon, Directory, KEPT, SWEEP, release};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
@@ -2227,7 +2227,7 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
         .enable_all()
         .build()
         .unwrap();
-    let mut told: Vec<Vec<Said>> = Vec::new();
+    let mut told: Vec<Progress> = Vec::new();
     let ready = runtime.block_on(async {
         let luned::Reached::Matched(daemon) = luned::reach(&folder).await.unwrap() else {
             panic!("the own build did not match");
@@ -2244,7 +2244,7 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
     assert!(clone.join("issue-7").join(".git").is_file());
     let begun = |said: &str| {
         told.iter()
-            .position(|now| now.iter().any(|it| it.as_str() == said))
+            .position(|it| it.now().iter().any(|it| it.as_str() == said))
     };
     let looking = begun("looking for a clone of o/n").expect("it looked for the clone");
     let asking = begun("asking GitHub what #7 is").expect("it asked GitHub");
@@ -2252,10 +2252,14 @@ fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() 
     assert!(looking < asking && asking < making, "{told:?}");
     let branched = told
         .iter()
-        .flatten()
+        .flat_map(Progress::now)
         .any(|said| said.starts_with("making the branch issue-7 from "));
     assert!(branched, "{told:?}");
-    assert_eq!(told.last(), Some(&Vec::new()), "nothing is left being done");
+    assert_eq!(
+        told.last(),
+        Some(&Progress::default()),
+        "nothing is left being done, and nothing stopped"
+    );
 }
 
 #[test]

@@ -3235,11 +3235,6 @@ impl WaitingMenu {
     }
 
     #[must_use]
-    pub fn resolving_issue(&self) -> bool {
-        matches!(self.stage, WaitingStage::ResolvingIssue { .. })
-    }
-
-    #[must_use]
     pub fn pulling(&self) -> bool {
         matches!(self.stage, WaitingStage::Pulling { .. })
     }

@@ -42,7 +42,6 @@ use crate::api::keep_image_request::{Image, Part};
 use crate::api::list_repositories_response::Repository;
 use crate::api::list_skills_response::Skill;
 use crate::api::make_worktree_response::Landed;
-use crate::api::paste_response;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, ControlFlowRequest, FileIssueRequest, FileIssueResponse,
@@ -1077,11 +1076,12 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer)));
         }
         let answer = late_telling(DOINGS_HELD, move |tell| {
-            let doing = |now| PasteResponse {
-                doing: Some(paste_response::Doing { now }),
-                ..PasteResponse::default()
-            };
-            let doings = Doings::telling(move |now| tell(doing(now)));
+            let doings = Doings::telling(move |doing| {
+                tell(PasteResponse {
+                    doing: Some(doing),
+                    ..PasteResponse::default()
+                });
+            });
             pasted.answer(&holders, &doings).map_err(unready)
         });
         Ok(Response::new(self.counted(answer)))
@@ -1935,15 +1935,7 @@ where
     T: Send + 'static,
     J: FnOnce() -> Result<T, Status> + Send + 'static,
 {
-    let (answer, answered) = tokio::sync::mpsc::channel(1);
-    task::spawn(async move {
-        let done = match task::spawn_blocking(job).await {
-            Ok(done) => done,
-            Err(error) => Err(unfinished(&error)),
-        };
-        let _ = answer.send(done).await;
-    });
-    ReceiverStream::new(answered)
+    late_telling(1, |_untold| job())
 }
 
 const DOINGS_HELD: usize = 16;

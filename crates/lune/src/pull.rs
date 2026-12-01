@@ -1,10 +1,9 @@
 use std::num::NonZeroU32;
 use std::thread;
 
-use lune_protocol::said::Said;
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
-pub use luned::links::{At, Kind, Link, Readied, Wanted, Work};
+pub use luned::links::{At, Kind, Link, Progress, Readied, Wanted, Work};
 use luned::log;
 
 use crate::due::Due;
@@ -45,9 +44,12 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
     let due = Due::new(events, move |found| Event::Pulled { menu, found });
     let telling = events.clone();
     let asked = move |on: &Machine, pasted: &Pasted| {
-        let told = |now: Vec<Said>| {
-            let doing = now.into_iter().map(|doing| said_on(on, doing)).collect();
-            let _app_gone = telling.send(Event::Doing { menu, doing });
+        let told = |told: Progress| {
+            let told = match on {
+                Machine::Local => told,
+                Machine::Remote(destination) => told.on(destination),
+            };
+            let _app_gone = telling.send(Event::Doing { menu, told });
         };
         asked(on, pasted, told)
     };
@@ -87,19 +89,11 @@ fn issue_link(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link,
 fn asked(
     on: &Machine,
     pasted: &Pasted,
-    told: impl FnMut(Vec<Said>),
+    told: impl FnMut(Progress),
 ) -> Result<links::Ready<usize>, Unready> {
     Luned::on(on, reach::ANSWER)
         .map_err(Unready::Failed)?
         .paste(pasted, told)
-}
-
-fn said_on(on: &Machine, doing: Said) -> Said {
-    match on {
-        Machine::Local => doing,
-        Machine::Remote(destination) => Said::new(format!("{destination}: {doing}"))
-            .expect("what luned does stays said with its machine before it"),
-    }
 }
 
 fn first_found(
