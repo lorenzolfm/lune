@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -114,6 +115,7 @@ const _: () = assert!(
     "a signalled step kills its agent's group in half the grace lune-mux gives the step"
 );
 
+const _: () = assert!(TIMEOUT_SECS_MIN > 0);
 const _: () = assert!(TIMEOUT_SECS_MIN <= TIMEOUT_SECS_DEFAULT);
 const _: () = assert!(TIMEOUT_SECS_DEFAULT <= TIMEOUT_SECS_MAX);
 const _: () = assert!(IDLE_SECS_MIN <= IDLE_SECS_DEFAULT);
@@ -313,17 +315,11 @@ impl Stopping {
 
 #[must_use]
 pub fn run(args: &StepArgs) -> ExitCode {
-    let stage = args.stage.trim();
-    let started = if stage.is_empty() {
-        Err("stage name must not be empty".to_owned())
-    } else {
-        started(args, stage)
-    };
-    let (stopping, step) = match started {
+    let (stopping, step) = match started(args) {
         Ok(started) => started,
         Err(why) => {
             eprintln!("lune _step: {why}");
-            leave_failure(args.failure_out.as_deref(), &StepFailure::from(why));
+            leave_failure(args.failure_out.as_deref(), &StepFailure::said(why));
             return ExitCode::FAILURE;
         }
     };
@@ -338,13 +334,23 @@ pub fn run(args: &StepArgs) -> ExitCode {
             let why = failure.to_string();
             leave_failure(args.failure_out.as_deref(), &failure);
             renderer.note(&format!("\nerror: {why}"));
-            renderer.raw(&osc_7501_error(args.harness.into_harness(), stage, &why));
+            renderer.raw(&osc_7501_error(
+                args.harness.into_harness(),
+                step.stage,
+                &why,
+            ));
             ExitCode::FAILURE
         }
     }
 }
 
-fn started<'a>(args: &'a StepArgs, stage: &'a str) -> Result<(Stopping, StepPlan<'a>), String> {
+fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
+    let stage = args.stage.trim();
+    if stage.is_empty() {
+        return Err("stage name must not be empty".to_owned());
+    }
+    let limit_secs = NonZeroU64::new(args.timeout_secs)
+        .ok_or_else(|| "timeout_secs must be above zero".to_owned())?;
     let prompt = read_prompt(args.prompt.as_deref(), args.prompt_file.as_deref())?
         .ok_or_else(|| "prompt must not be empty".to_owned())?;
     let followup = read_prompt(args.followup.as_deref(), args.followup_file.as_deref())?;
@@ -365,8 +371,8 @@ fn started<'a>(args: &'a StepArgs, stage: &'a str) -> Result<(Stopping, StepPlan
         followup,
         pi_session,
         session_out: args.session_out.as_deref(),
-        limit_secs: args.timeout_secs,
-        deadline: Instant::now() + Duration::from_secs(args.timeout_secs),
+        limit_secs,
+        deadline: Instant::now() + Duration::from_secs(limit_secs.get()),
         idle_max: Duration::from_secs(args.idle_secs),
     };
     Ok((stopping, step))
@@ -432,7 +438,7 @@ struct StepPlan<'a> {
     followup: Option<Prompt>,
     pi_session: Option<SessionId>,
     session_out: Option<&'a Path>,
-    limit_secs: u64,
+    limit_secs: NonZeroU64,
     deadline: Instant,
     idle_max: Duration,
 }
@@ -446,7 +452,7 @@ fn execute(
     assert!(!step.stage.is_empty(), "stage label is non-empty");
     let pi_session = step.pi_session.as_ref();
     if let (Some(out_path), Some(session)) = (step.session_out, pi_session) {
-        write_session_id(out_path, session)?;
+        write_session_id(out_path, session).map_err(StepFailure::said)?;
     }
     let turns = TurnPlan {
         harness: step.harness,
@@ -458,7 +464,7 @@ fn execute(
     };
     renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
     renderer.raw(&osc_7501_working(harness, step.stage));
-    renderer.failure()?;
+    renderer.failure().map_err(StepFailure::said)?;
 
     let first = run_turn(&turns, &step.prompt, pi_session, stopping, renderer)?;
     let summary = match &step.followup {
@@ -466,20 +472,20 @@ fn execute(
         Some(followup) => {
             let resume = pi_session.or(first.session_id.as_ref());
             let Some(handle) = resume else {
-                return Err(StepFailure::from(format!(
+                return Err(StepFailure::said(format!(
                     "{} emitted no session_id on turn 1; cannot resume for turn 2",
                     harness.program()
                 )));
             };
             renderer.note(&format!("\n{ACTING_DIVIDER}"));
             renderer.raw(&osc_7501_working(harness, step.stage));
-            renderer.failure()?;
+            renderer.failure().map_err(StepFailure::said)?;
             run_turn(&turns, followup, Some(handle), stopping, renderer)?.summary
         }
     };
     let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));
-    Ok(renderer.failure()?)
+    renderer.failure().map_err(StepFailure::said)
 }
 
 #[must_use]
@@ -537,7 +543,7 @@ struct TurnPlan<'a> {
     harness: StepHarness,
     session_out: Option<&'a Path>,
     record_stream_session: bool,
-    limit_secs: u64,
+    limit_secs: NonZeroU64,
     deadline: Instant,
     idle_max: Duration,
 }
@@ -660,8 +666,12 @@ fn run_turn(
     let mut command = build_command(plan.harness, prompt, resume_handle);
     #[cfg(target_os = "linux")]
     luned::program::ends_with_its_starter(&mut command);
-    let mut agent = Alone::started(&mut command)
-        .map_err(|error| format!("{} could not be started: {error}", harness.program()))?;
+    let mut agent = Alone::started(&mut command).map_err(|error| {
+        StepFailure::said(format!(
+            "{} could not be started: {error}",
+            harness.program()
+        ))
+    })?;
     let child = agent.child();
     let stdout = child.stdout.take().expect("spawned child has piped stdout");
     let stderr = child.stderr.take().expect("spawned child has piped stderr");
@@ -705,7 +715,7 @@ fn run_turn(
     let mut last_heard = Instant::now();
     for _ in 0..LINES_PER_TURN_MAX + STOP_POLLS_PER_STEP_MAX {
         if let Some(why) = stopping.requested() {
-            failure = Some(StepFailure::from(why));
+            failure = Some(StepFailure::said(why));
             break;
         }
         let now = Instant::now();
@@ -716,7 +726,7 @@ fn run_turn(
             break;
         };
         let Some(idle_remaining) = (last_heard + plan.idle_max).checked_duration_since(now) else {
-            failure = Some(StepFailure::from(format!(
+            failure = Some(StepFailure::said(format!(
                 "{} was idle: it printed nothing for {}s",
                 harness.program(),
                 plan.idle_max.as_secs()
@@ -728,7 +738,7 @@ fn run_turn(
                 last_heard = Instant::now();
                 failure = heard_line(plan, &line, &mut heard, renderer)
                     .err()
-                    .map(StepFailure::from);
+                    .map(StepFailure::said);
                 if failure.is_some() {
                     break;
                 }
@@ -738,7 +748,7 @@ fn run_turn(
                 break;
             }
             Ok(LineItem::Error(error)) => {
-                failure = Some(StepFailure::from(format!(
+                failure = Some(StepFailure::said(format!(
                     "{} stream error: {error}",
                     harness.program()
                 )));
@@ -750,19 +760,19 @@ fn run_turn(
                         Ok(true) => exited_at = Some(Instant::now()),
                         Ok(false) => {}
                         Err(error) => {
-                            failure = Some(StepFailure::from(error));
+                            failure = Some(StepFailure::said(error));
                             break;
                         }
                     }
                 }
                 if exited_at.is_some_and(|at| at.elapsed() >= CHILD_WAIT_MAX) {
-                    signal_group(&agent, Signal::KILL)?;
+                    signal_group(&agent, Signal::KILL).map_err(StepFailure::said)?;
                 }
             }
         }
     }
     if failure.is_none() && !ended {
-        failure = Some(StepFailure::from(format!(
+        failure = Some(StepFailure::said(format!(
             "{} streamed past the turn's bound",
             harness.program()
         )));
@@ -770,33 +780,34 @@ fn run_turn(
     if let Some(why) = failure {
         drop(line_rx);
         renderer.finish();
-        end_group(&mut agent, stopping)?;
+        end_group(&mut agent, stopping).map_err(StepFailure::said)?;
         return Err(why);
     }
 
     renderer.finish();
     stdout_thread
         .join()
-        .map_err(|_| format!("{} stdout reader panicked", harness.program()))?;
-    let status = wait_child(&mut agent, plan.deadline, stopping)?;
+        .map_err(|_| StepFailure::said(format!("{} stdout reader panicked", harness.program())))?;
+    let status = wait_child(&mut agent, plan.deadline, stopping).map_err(StepFailure::said)?;
     let stderr_text = match stderr_rx.recv_timeout(CHILD_WAIT_MAX) {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => {
-            return Err(StepFailure::from(format!(
+            return Err(StepFailure::said(format!(
                 "{} stderr read error: {error}",
                 harness.program()
             )));
         }
         Err(_) => String::new(),
     };
-    renderer.failure()?;
+    renderer.failure().map_err(StepFailure::said)?;
     let summary = interpret_turn(
         harness,
         status,
         heard.verdict,
         &stderr_text,
         heard.unparsed_lines,
-    )?;
+    )
+    .map_err(StepFailure::said)?;
     Ok(Turn {
         session_id: heard.session_id,
         summary,
@@ -895,7 +906,7 @@ fn interpret_turn(
 ) -> Result<Option<String>, String> {
     let program = harness.program();
     let exited = || {
-        if stderr_text.is_empty() {
+        if stderr_text.trim().is_empty() {
             format!("{program} exited with {status}")
         } else {
             stderr_text.to_owned()

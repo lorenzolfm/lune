@@ -1,4 +1,5 @@
 use std::fs;
+use std::num::NonZeroU64;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -426,7 +427,12 @@ fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
     );
 
     let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
-    assert_eq!(failure, Some(StepFailure::TimedOut { limit_secs: 1 }));
+    assert_eq!(
+        failure,
+        Some(StepFailure::TimedOut {
+            limit_secs: NonZeroU64::MIN
+        })
+    );
     let worktree = WorktreeId::of(1).unwrap();
     let step_view = ViewId::of(7).unwrap();
     let mut flows = FlowRegistry::default();
@@ -488,6 +494,24 @@ fn a_step_whose_agent_fails_leaves_the_agent_s_words_for_luned() {
         luned::flows::store::read_step_failure(&failure_out),
         Ok(Some(StepFailure::said("error: unknown option '--bogus'")))
     );
+}
+
+#[test]
+fn a_step_whose_agent_fails_with_a_blank_stderr_names_the_exit_for_luned() {
+    let dir = tempfile::tempdir().unwrap();
+    let failure_out = dir.path().join("failure.json");
+    write_script(dir.path(), "claude", "#!/bin/sh\necho >&2\nexit 2\n");
+    let output = step_command(dir.path(), "claude")
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    let Some(StepFailure::Said(said)) = &failure else {
+        panic!("the step says why it failed: {failure:?}");
+    };
+    assert!(said.as_str().starts_with("claude exited with "), "{said:?}");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU64;
 
 use lune_protocol::github::{PULL_PAGE_BYTES_MAX, PullPage};
 use lune_protocol::moonlight::{self, Rgb};
@@ -55,6 +56,8 @@ pub const STEP_SAID_BYTES_MAX: usize = REASON_BYTES_MAX;
 
 pub const STEP_FAILURE_BYTES_MAX: usize = 8 * STEP_SAID_BYTES_MAX;
 
+pub const STEP_SAID_NOTHING: &str = "it gave no reason";
+
 pub const BADGE_BYTES_MAX: usize = NAME_BYTES_MAX + 32;
 
 pub const PAST_STEPS_MAX: usize = 16;
@@ -85,6 +88,7 @@ const _: () = assert!(PROMPT_BYTES_MAX > 0);
 const _: () = assert!(REASON_BYTES_MAX > 0);
 const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 const _: () = assert!(STEP_SAID_BYTES_MAX > ELLIPSIS.len());
+const _: () = assert!(STEP_SAID_BYTES_MAX >= STEP_SAID_NOTHING.len());
 const _: () = assert!(STEP_FAILURE_BYTES_MAX >= 6 * STEP_SAID_BYTES_MAX + 64);
 const _: () = assert!(BADGE_BYTES_MAX > NAME_BYTES_MAX);
 const _: () = assert!(REASON_BYTES_MAX > ELLIPSIS.len());
@@ -722,22 +726,14 @@ impl fmt::Display for TerminalExit {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepFailure {
-    TimedOut { limit_secs: u64 },
-    Said(String),
+    TimedOut { limit_secs: NonZeroU64 },
+    Said(StepSaid),
 }
 
 impl StepFailure {
     #[must_use]
-    pub fn said(why: &str) -> StepFailure {
-        let words: Vec<&str> = why.split_whitespace().collect();
-        let joined: String = words
-            .join(" ")
-            .chars()
-            .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-            .collect();
-        let clamped = clamp_bytes(&joined, STEP_SAID_BYTES_MAX);
-        assert!(clamped.len() <= STEP_SAID_BYTES_MAX);
-        StepFailure::Said(clamped)
+    pub fn said(why: impl AsRef<str>) -> StepFailure {
+        StepFailure::Said(StepSaid::folded(why.as_ref()))
     }
 
     #[must_use]
@@ -747,6 +743,11 @@ impl StepFailure {
             encoded.len() <= STEP_FAILURE_BYTES_MAX,
             "a step failure fits the file luned reads"
         );
+        assert_eq!(
+            StepFailure::decode(&encoded).as_ref(),
+            Ok(self),
+            "luned reads back the step failure lune _step leaves"
+        );
         encoded
     }
 
@@ -754,30 +755,18 @@ impl StepFailure {
         if raw.len() > STEP_FAILURE_BYTES_MAX {
             return Err(format!("exceeds {STEP_FAILURE_BYTES_MAX} bytes"));
         }
-        let failure: StepFailure =
-            serde_json::from_str(raw.trim()).map_err(|error| error.to_string())?;
-        match failure {
-            StepFailure::TimedOut { limit_secs: 0 } => Err("a limit of no time".to_owned()),
-            StepFailure::TimedOut { .. } => Ok(failure),
-            StepFailure::Said(why) if why.trim().is_empty() => Err("says nothing".to_owned()),
-            StepFailure::Said(why) => Ok(StepFailure::said(&why)),
-        }
+        serde_json::from_str(raw.trim()).map_err(|error| error.to_string())
     }
 
     #[must_use]
     pub fn of_step(&self, step: &str) -> String {
+        assert!(!step.is_empty(), "a failure names the step it ended");
         match self {
             StepFailure::TimedOut { limit_secs } => {
                 format!("{step} ran past its {} limit", spoken_span(*limit_secs))
             }
-            StepFailure::Said(why) => format!("{step} failed: {why}"),
+            StepFailure::Said(why) => format!("{step} failed: {}", why.as_str()),
         }
-    }
-}
-
-impl From<String> for StepFailure {
-    fn from(why: String) -> StepFailure {
-        StepFailure::said(&why)
     }
 }
 
@@ -791,13 +780,59 @@ impl fmt::Display for StepFailure {
                     spoken_span(*limit_secs)
                 )
             }
-            StepFailure::Said(why) => f.write_str(why),
+            StepFailure::Said(why) => f.write_str(why.as_str()),
         }
     }
 }
 
-fn spoken_span(secs: u64) -> String {
-    assert!(secs > 0, "a limit spans some time");
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct StepSaid(String);
+
+impl StepSaid {
+    #[must_use]
+    pub fn folded(why: &str) -> StepSaid {
+        let words: Vec<&str> = why.split_whitespace().collect();
+        let joined: String = words
+            .join(" ")
+            .chars()
+            .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+            .collect();
+        let said = if joined.is_empty() {
+            STEP_SAID_NOTHING.to_owned()
+        } else {
+            clamp_bytes(&joined, STEP_SAID_BYTES_MAX)
+        };
+        assert_ne!(said, "");
+        assert!(said.len() <= STEP_SAID_BYTES_MAX);
+        StepSaid(said)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for StepSaid {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<StepSaid, String> {
+        if raw.trim().is_empty() {
+            return Err("says nothing".to_owned());
+        }
+        Ok(StepSaid::folded(&raw))
+    }
+}
+
+impl From<StepSaid> for String {
+    fn from(said: StepSaid) -> String {
+        said.0
+    }
+}
+
+fn spoken_span(secs: NonZeroU64) -> String {
+    let secs = secs.get();
     let parts = [(secs / 3600, "h"), (secs / 60 % 60, "m"), (secs % 60, "s")];
     let mut spoken = String::new();
     for (count, unit) in parts {
@@ -3129,6 +3164,9 @@ impl FlowRun {
         failure: Option<&StepFailure>,
         effects: &mut Vec<FlowEffect>,
     ) {
+        if exit.is_success() {
+            assert!(failure.is_none(), "a step that succeeded leaves no failure");
+        }
         let failed = |step: &ActiveStep| match failure {
             Some(failure) => failure.of_step(&step.view_name),
             None => format!("{} ended with {exit}", step.view_name),
@@ -5020,24 +5058,44 @@ mod tests {
 
     #[test]
     fn a_step_failure_survives_its_file_and_speaks_its_limit() {
-        for limit_secs in [1, 90, 1800, 5400, 4 * 3600] {
-            let failure = StepFailure::TimedOut { limit_secs };
+        let limit = |secs| NonZeroU64::new(secs).expect("a limit spans some time");
+        for secs in [1, 90, 1800, 5400, 4 * 3600] {
+            let failure = StepFailure::TimedOut {
+                limit_secs: limit(secs),
+            };
             assert_eq!(StepFailure::decode(&failure.encoded()), Ok(failure));
         }
-        let spoken = |limit_secs| StepFailure::TimedOut { limit_secs }.of_step("land");
+        let spoken = |secs| {
+            StepFailure::TimedOut {
+                limit_secs: limit(secs),
+            }
+            .of_step("land")
+        };
         assert_eq!(spoken(1), "land ran past its 1s limit");
         assert_eq!(spoken(90), "land ran past its 1m30s limit");
         assert_eq!(spoken(5400), "land ran past its 1h30m limit");
         assert_eq!(spoken(4 * 3600), "land ran past its 4h limit");
 
-        let long = StepFailure::said(&format!("\u{1b}[31m{}", "é".repeat(STEP_SAID_BYTES_MAX)));
+        let long = StepFailure::said(format!("\u{1b}[31m{}", "é".repeat(STEP_SAID_BYTES_MAX)));
         let StepFailure::Said(said) = &long else {
             panic!("words stay words");
         };
+        let said = said.as_str();
         assert!(said.len() <= STEP_SAID_BYTES_MAX);
         assert!(said.starts_with("\u{FFFD}[31m"), "{said}");
         assert!(said.ends_with(ELLIPSIS), "{said}");
         assert_eq!(StepFailure::decode(&long.encoded()), Ok(long));
+
+        let blank = StepFailure::said(" \n\t ");
+        assert_eq!(
+            blank.of_step("land"),
+            format!("land failed: {STEP_SAID_NOTHING}")
+        );
+        assert_eq!(StepFailure::decode(&blank.encoded()), Ok(blank));
+        assert_eq!(
+            StepFailure::decode(r#"{"said":"error:\n  unknown"}"#),
+            Ok(StepFailure::said("error: unknown"))
+        );
 
         assert!(StepFailure::decode(r#"{"timed_out":{"limit_secs":0}}"#).is_err());
         assert!(StepFailure::decode(r#"{"said":"  "}"#).is_err());

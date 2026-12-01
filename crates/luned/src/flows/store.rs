@@ -259,23 +259,9 @@ pub fn forget() -> Result<(), String> {
 }
 
 pub fn read_session_out(path: &Path) -> Result<Option<SessionId>, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("{}: {error}", path.display())),
+    let Some(text) = read_bounded(path, SESSION_ID_BYTES_MAX)? else {
+        return Ok(None);
     };
-    let limit = u64::try_from(SESSION_ID_BYTES_MAX).expect("usize fits u64");
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() > SESSION_ID_BYTES_MAX {
-        return Err(format!(
-            "{}: exceeds {SESSION_ID_BYTES_MAX} bytes",
-            path.display()
-        ));
-    }
-    let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -286,20 +272,31 @@ pub fn read_session_out(path: &Path) -> Result<Option<SessionId>, String> {
 }
 
 pub fn read_step_failure(path: &Path) -> Result<Option<StepFailure>, String> {
+    let Some(text) = read_bounded(path, STEP_FAILURE_BYTES_MAX)? else {
+        return Ok(None);
+    };
+    StepFailure::decode(&text)
+        .map(Some)
+        .map_err(|why| format!("{}: {why}", path.display()))
+}
+
+fn read_bounded(path: &Path, bytes_max: usize) -> Result<Option<String>, String> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
-    let limit = u64::try_from(STEP_FAILURE_BYTES_MAX).expect("usize fits u64");
+    let limit = u64::try_from(bytes_max).expect("usize fits u64");
     let mut bytes = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", path.display()))?;
+    if bytes.len() > bytes_max {
+        return Err(format!("{}: exceeds {bytes_max} bytes", path.display()));
+    }
     let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
-    StepFailure::decode(&text)
-        .map(Some)
-        .map_err(|why| format!("{}: {why}", path.display()))
+    assert!(text.len() <= bytes_max);
+    Ok(Some(text))
 }
 
 pub fn remove_run_files(paths: &[PathBuf]) {

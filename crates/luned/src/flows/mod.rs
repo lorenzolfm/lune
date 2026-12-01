@@ -1115,7 +1115,8 @@ impl Actor {
             worktree,
             &format!("the step in view {view} ended with {exit}{kept}"),
         );
-        let failure = if exit.is_success() {
+        let step_view = self.registry.get(worktree).and_then(FlowRun::active_view);
+        let failure = if exit.is_success() || step_view != Some(view) {
             None
         } else {
             self.read_failure_file_for(worktree)
@@ -1627,6 +1628,10 @@ impl Actor {
             files: files.clone(),
             output_view: None,
         };
+        assert!(
+            files.transient().contains(&files.failure_out),
+            "the step's failure file goes when its step files go"
+        );
         assert!(self.step_files.insert(worktree, run_files).is_none());
         self.session_files
             .insert(worktree, files.session_out.clone());
@@ -2946,7 +2951,10 @@ mod tests {
         fs::create_dir_all(failure.parent().unwrap()).unwrap();
         fs::write(
             &failure,
-            StepFailure::TimedOut { limit_secs: 1800 }.encoded(),
+            StepFailure::TimedOut {
+                limit_secs: NonZeroU64::new(1800).unwrap(),
+            }
+            .encoded(),
         )
         .unwrap();
         h.actor.handle_command(
