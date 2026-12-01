@@ -327,7 +327,7 @@ const HEAD_NAMES: [&str; 2] = ["rebase-merge/head-name", "rebase-apply/head-name
 
 const HEAD_NAME_BYTES_MAX: u64 = 4096;
 
-pub fn rebasing(dir: &str) -> Result<Option<Said>, String> {
+pub(crate) fn rebasing(dir: &str) -> Result<Option<Said>, String> {
     assert!(!dir.is_empty(), "worktree directory is non-empty");
     let asked = ["--git-path", HEAD_NAMES[0], "--git-path", HEAD_NAMES[1]];
     let said = says(dir, "rev-parse", &asked, &[] as &[&str])?;

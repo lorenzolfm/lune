@@ -1004,6 +1004,7 @@ fn closes_unread(said: &Result<Answer, String>) -> Option<String> {
 fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> Asked {
     let now = Instant::now();
     let unread = closes_unread(&said);
+    let moved = matches!(said, Ok(Answer::Moved));
     let (before, failed, rested) = match was {
         Some(was) => (was.said, was.failed, Some(was.rest)),
         None => (None, 0, None),
@@ -1035,6 +1036,7 @@ fn answered(was: Option<Asked>, said: Result<Answer, String>, rests: Rests) -> A
         .and_then(|said| said.found.as_ref())
         .is_some_and(PullRequest::is_pending);
     let rest = match rested {
+        _ if moved => rests.pending(),
         _ if !pending => rests.settled(),
         Some(rested) if !new => rested
             .saturating_mul(2)
@@ -1421,6 +1423,20 @@ mod tests {
             (asked.found(), asked.trouble, asked.failed),
             (Some(stale), None, 1)
         );
+    }
+
+    #[test]
+    fn a_folder_off_its_branch_is_asked_again_after_the_short_rest() {
+        let rests = Rests::try_new(Duration::from_secs(15), Duration::from_mins(2)).unwrap();
+        let first = answered(None, Ok(Answer::Moved), rests);
+        assert_eq!((first.found(), first.failed), (None, 0));
+        assert_eq!(first.rest, rests.pending());
+
+        let open = pull("owner/repo", 7, open_state(None, None));
+        let heard = answered(None, Ok(Answer::Stayed(Some(pulled(open.clone())))), rests);
+        assert_eq!(heard.rest, rests.settled());
+        let moved = answered(Some(heard), Ok(Answer::Moved), rests);
+        assert_eq!((moved.found(), moved.rest), (Some(open), rests.pending()));
     }
 
     #[test]
