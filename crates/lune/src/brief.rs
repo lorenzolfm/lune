@@ -21,6 +21,7 @@ use crate::aloud;
 use crate::cadence::Cadence;
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
@@ -459,23 +460,29 @@ pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Events) -> Brie
             written: written.unwrap_or_else(unanswered),
         }
     });
-    let asking = Asking::on_thread(move |wanted| {
-        let at = clock();
-        let prompt = brief.prompt(&read, SystemTime::now, NOTES_BYTES);
-        if !wanted.still() {
-            return;
-        }
-        let said = match prompt {
-            Ok(prompt) => {
-                let Some(said) = write(harness, &prompt, wanted) else {
-                    return;
-                };
-                said
+    let asking = match jobs::try_slot() {
+        Ok(slot) => Asking::on_slot(slot, move |wanted| {
+            let at = clock();
+            let prompt = brief.prompt(&read, SystemTime::now, NOTES_BYTES);
+            if !wanted.still() {
+                return;
             }
-            Err(why) => Err(format!("brief: {why}")),
-        };
-        due.pay(Ok(Written { at, said }));
-    });
+            let said = match prompt {
+                Ok(prompt) => {
+                    let Some(said) = write(harness, &prompt, wanted) else {
+                        return;
+                    };
+                    said
+                }
+                Err(why) => Err(format!("brief: {why}")),
+            };
+            due.pay(Ok(Written { at, said }));
+        }),
+        Err(busy) => {
+            due.pay(Err(busy.to_string()));
+            Asking::ended()
+        }
+    };
     Briefing {
         number,
         title,
@@ -494,13 +501,19 @@ pub struct Asking {
 }
 
 impl Asking {
-    pub fn on_thread(ask: impl FnOnce(&Wanted) + Send + 'static) -> Self {
+    pub fn on_slot(slot: jobs::Slot, ask: impl FnOnce(&Wanted) + Send + 'static) -> Self {
         let (cancel, wanted) = program::cancel();
         let (going, ended) = mpsc::channel();
-        thread::spawn(move || {
+        slot.run(move || {
             let _going: Sender<()> = going;
             ask(&wanted);
         });
+        Asking { cancel, ended }
+    }
+
+    pub fn ended() -> Self {
+        let (cancel, _wanted) = program::cancel();
+        let (_going, ended) = mpsc::channel();
         Asking { cancel, ended }
     }
 }

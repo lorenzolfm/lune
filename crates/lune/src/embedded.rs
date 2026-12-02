@@ -1399,6 +1399,7 @@ impl Browsers {
                         .last_url_poll
                         .is_none_or(|last| now.saturating_duration_since(last) >= URL_POLL_GAP_MIN);
                     if due
+                        && let Ok(slot) = crate::jobs::try_slot()
                         && running
                             .url_poll_in_flight
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1407,7 +1408,7 @@ impl Browsers {
                         running.last_url_poll = Some(now);
                         let tty = running.tty.clone();
                         let in_flight = Arc::clone(&running.url_poll_in_flight);
-                        thread::spawn(move || {
+                        slot.run(move || {
                             let _guard = FlagGuard(in_flight);
                             let navigated = match query_url_for_tty(&tty) {
                                 QueriedUrl::StartPage => Some(None),

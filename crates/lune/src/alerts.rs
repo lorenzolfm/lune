@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
@@ -12,6 +11,7 @@ use serde_json::Value;
 
 use crate::brief;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::picker::{Here, Seated};
 use crate::sidebar::{Listed, TerminalPlace, ViewPlace};
@@ -718,7 +718,19 @@ pub struct Read {
 
 pub fn read(due: Due, events: &Events) {
     let events = events.to_loop();
-    thread::spawn(move || {
+    let slot = match jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            log::say(&format!("an alert's transcript was not read: {busy}"));
+            let alert = Alert::of(&due, None);
+            let _ = events.send(Event::Alerted(Read {
+                number: due.number,
+                alert,
+            }));
+            return;
+        }
+    };
+    slot.run(move || {
         let end = due.transcript.clone().and_then(|id| {
             let reading = Reading::new(vec![id], SHARE_BYTES).expect("one share fits the tails");
             let unread = |why: String| {

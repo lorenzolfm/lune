@@ -68,9 +68,10 @@ pub mod zoxide;
 pub use agy::folder as agy_folder;
 pub use claude::{TORN, folder as claude_folder};
 pub use client::{
-    ANSWER, Answer, BRIDGED, Daemon, Held, LocalWatch, PeerPid, REACH, Reached, RoundTrip, Shared,
-    Unasked, Unbridged, Unmatched, Unreached, Unsent, WatchError, WatchedHost, Watching, connect,
-    info_of_any_build, kept, listening, reach, stream, through, unanswered,
+    ANSWER, ASKED_MAX, Answer, BRIDGED, Daemon, HELD_MAX, Held, LocalWatch, PeerPid, REACH,
+    Reached, RoundTrip, Shared, Unasked, Unbridged, Unmatched, Unreached, Unsent, WatchError,
+    WatchedHost, Watching, connect, info_of_any_build, kept, listening, reach, stream, through,
+    unanswered,
 };
 pub use codex::folder as codex_folder;
 pub use daemon::{

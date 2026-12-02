@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
-use std::thread::{self, JoinHandle};
 
 use luned::Directory;
 use luned::asks::Turn;
@@ -10,6 +9,7 @@ use luned::prunes::{Came, Deleting, Goes, Outcome, Plan, Pruned, Pushed, name_of
 use crate::agreed::{self, Agreed, PLANNED};
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs::{self, Job};
 use crate::machines::Machine;
 use crate::menu::MenuId;
 use crate::reach::{self, Luned};
@@ -187,7 +187,12 @@ fn listed(plan: &Plan) -> Vec<String> {
 
 pub fn plan(menu: MenuId, on: Machine, dir: Directory, events: &Events) {
     let due = Due::new(events, move |plan| Event::Prunes { menu, plan });
-    thread::spawn(move || due.pay(planned(&on, &dir)));
+    match jobs::try_slot() {
+        Ok(slot) => {
+            slot.run(move || due.pay(planned(&on, &dir)));
+        }
+        Err(busy) => due.pay(Err(busy.to_string())),
+    }
 }
 
 fn planned(on: &Machine, dir: &Directory) -> Result<Plan, String> {
@@ -200,9 +205,15 @@ pub fn delete(
     dir: Directory,
     agreed: BTreeSet<Deleting>,
     events: &Events,
-) -> JoinHandle<()> {
+) -> Option<Job> {
     let due = Due::new(events, move |pruned| Event::Pruned { menu, pruned });
-    thread::spawn(move || due.pay(deleted(&on, &dir, &agreed)))
+    match jobs::try_slot() {
+        Ok(slot) => Some(slot.run(move || due.pay(deleted(&on, &dir, &agreed)))),
+        Err(busy) => {
+            due.pay(Err(busy.to_string()));
+            None
+        }
+    }
 }
 
 fn deleted(on: &Machine, dir: &Directory, agreed: &BTreeSet<Deleting>) -> Result<Pruned, String> {

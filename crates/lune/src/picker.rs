@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -417,6 +416,32 @@ pub enum Ask {
 
 pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) {
     let events = events.to_loop();
+    let slot = match crate::jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            let why = busy.to_string();
+            let heard = match ask {
+                Ask::Peek { on, session, asked } => Heard::Peek {
+                    on,
+                    session,
+                    asked,
+                    peek: Err(why),
+                },
+                Ask::Repositories { on, ask } => Heard::Repositories {
+                    on,
+                    ask,
+                    found: Err(why),
+                },
+                Ask::List { on, path } => Heard::Listed {
+                    on,
+                    path,
+                    listed: Err(why),
+                },
+            };
+            let _ = events.send(Event::Picker { number, heard });
+            return;
+        }
+    };
     let hear: Box<dyn FnOnce() -> Heard + Send> = match ask {
         Ask::Peek { on, session, asked } => {
             let terminal = match asked {
@@ -443,7 +468,7 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) {
             Heard::Listed { on, path, listed }
         }),
     };
-    thread::spawn(move || {
+    slot.run(move || {
         let heard = hear();
         let _ = events.send(Event::Picker { number, heard });
     });

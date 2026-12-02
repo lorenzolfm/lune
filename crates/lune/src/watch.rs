@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::thread;
 use std::time::Duration;
 
 use luned::LocalWatch;
@@ -16,9 +15,7 @@ const MAKING_WAY: Duration = Duration::from_millis(50);
 const _: () = assert!(MAKING_WAY.as_millis() < AGAIN.as_millis());
 
 pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
-    thread::spawn(move || {
-        luned::tasks::shared().block_on(watch(folder, events, waiter));
-    });
+    drop(luned::tasks::shared().spawn(watch(folder, events, waiter)));
 }
 
 async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
@@ -29,7 +26,10 @@ async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
                 Ok(mut watching) => loop {
                     match watching.next().await {
                         Ok(watched) => {
-                            if events.send(Event::Daemon(Ok(watched.host))).is_err() {
+                            let sent = tokio::task::block_in_place(|| {
+                                events.send(Event::Daemon(Ok(watched.host)))
+                            });
+                            if sent.is_err() {
                                 return;
                             }
                         }
@@ -40,7 +40,7 @@ async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
             },
             Err(why) => why,
         };
-        if events.send(Event::Daemon(Err(failure))).is_err() {
+        if tokio::task::block_in_place(|| events.send(Event::Daemon(Err(failure)))).is_err() {
             return;
         }
         tokio::time::sleep_until((reaching + AGAIN).max(Instant::now() + MAKING_WAY)).await;

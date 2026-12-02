@@ -20,6 +20,7 @@ use crate::cadence::Cadence;
 use crate::copied::Excerpt;
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::menu::{self, Context, Focus, Hint, ProjectTarget};
 use crate::moonlight;
@@ -634,6 +635,10 @@ impl Ask {
             Ok(asked) => asked,
             Err(why) => return self.talk.push(Said::Wrong(format!("ask: {why}"))),
         };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => return self.talk.push(Said::Wrong(format!("ask: {busy}"))),
+        };
         let number = self.number;
         let due = Due::new(events, move |ended: Result<Result<(), String>, String>| {
             let ended = ended
@@ -645,7 +650,7 @@ impl Ask {
             }
         });
         let events = events.to_loop();
-        let asking = Asking::on_thread(move |wanted| {
+        let asking = Asking::on_slot(slot, move |wanted| {
             let hear = |step| {
                 let _ = events.send(Event::Heard {
                     number,
@@ -742,7 +747,7 @@ impl Ask {
         self.turn = Some(ActiveTurn {
             harness,
             turn_key,
-            _asking: Asking::on_thread(|_| {}),
+            _asking: Asking::ended(),
         });
     }
 

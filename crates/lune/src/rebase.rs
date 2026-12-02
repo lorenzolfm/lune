@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::process::ExitCode;
-use std::thread::{self, JoinHandle};
 
 use lune_domain::projects::{Argv, Opens};
 use lune_protocol::said::Said;
@@ -11,6 +10,7 @@ use crate::agents::Kept;
 use crate::agreed;
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs::{self, Job};
 use crate::machines::Machine;
 use crate::menu::MenuId;
 use crate::reach::{self, Luned};
@@ -72,7 +72,7 @@ pub fn start(
     dir: Directory,
     branch: Said,
     events: &Events,
-) -> JoinHandle<()> {
+) -> Option<Job> {
     let due = Due::new(
         events,
         move |rebased: Result<Result<Rebased, Unrebased>, String>| {
@@ -80,7 +80,13 @@ pub fn start(
             Event::Rebased { menu, rebased }
         },
     );
-    thread::spawn(move || due.pay(Ok(rebased(&on, &dir, &branch))))
+    match jobs::try_slot() {
+        Ok(slot) => Some(slot.run(move || due.pay(Ok(rebased(&on, &dir, &branch))))),
+        Err(busy) => {
+            due.pay(Ok(Err(Unrebased::Refused(busy.to_string()))));
+            None
+        }
+    }
 }
 
 fn rebased(on: &Machine, dir: &Directory, branch: &Said) -> Result<Rebased, Unrebased> {

@@ -72,6 +72,7 @@ use crate::home::{self, Home};
 use crate::images::{self, Went};
 use crate::input;
 use crate::issue::{self, Issue};
+use crate::jobs::{self, Job};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
@@ -1012,7 +1013,7 @@ pub struct App {
     _watching: Vec<notify::RecommendedWatcher>,
     dir: PathBuf,
     gave_up: Option<String>,
-    changes: Vec<JoinHandle<()>>,
+    changes: Vec<Job>,
     naming: Naming,
     reviving: Reviving,
     alerts: Alerts,
@@ -1159,11 +1160,11 @@ fn say_ends(why: &str) {
     log::say(&format!("ends: {why}"));
 }
 
-fn wait_for(sent: Vec<JoinHandle<()>>, slow: Duration, said: impl FnOnce()) {
+fn wait_for(sent: Vec<Job>, slow: Duration, said: impl FnOnce()) {
     let (ended, ending) = mpsc::channel();
     thread::spawn(move || {
         for change in sent {
-            if change.join().is_err() {
+            if change.wait().is_err() {
                 log::say("a change lune sent panicked");
             }
         }
@@ -1200,7 +1201,7 @@ fn run_in(
     arriving: Arriving,
     events: Events,
     inbox: &mut Inbox,
-    sent: &mut Vec<JoinHandle<()>>,
+    sent: &mut Vec<Job>,
 ) -> io::Result<Option<String>> {
     let area = Rect::from((Position::ORIGIN, terminal.size()?));
     let (columns, rows) = (area.width, area.height);
@@ -1219,7 +1220,7 @@ fn put_away(
     terminal: &mut DefaultTerminal,
     mut app: App,
     ran: io::Result<()>,
-    sent: &mut Vec<JoinHandle<()>>,
+    sent: &mut Vec<Job>,
 ) -> io::Result<Option<String>> {
     let mut deletes = std::mem::take(&mut app.pending_graphics);
     if let Some(right) = app.viewed_mut() {
@@ -1574,7 +1575,17 @@ fn fetch_work(luned: &Path, events: &Events, home: &Home) {
     );
     let (number, on, project) = (home.number(), home.machine().clone(), home.project());
     let (luned, events) = (luned.to_owned(), events.to_loop());
-    thread::spawn(move || {
+    let slot = match jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            let _ = events.send(Event::Work {
+                number,
+                listed: Err(busy.to_string()),
+            });
+            return;
+        }
+    };
+    slot.run(move || {
         let listed = caught(WORK_PANICKED, || worktrees::work(&luned, &on, project));
         let _ = events.send(Event::Work { number, listed });
     });
@@ -1623,9 +1634,9 @@ impl Mover {
         Mover { moves, moving }
     }
 
-    fn stopped(self) -> JoinHandle<()> {
+    fn stopped(self) -> Job {
         drop(self.moves);
-        self.moving
+        Job::from_thread(self.moving)
     }
 }
 
@@ -3251,10 +3262,17 @@ impl App {
             Reviving::Idle,
             "lune revives one view at a time"
         );
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                self.sidebar.notify(Level::Error, busy.to_string());
+                return;
+            }
+        };
         self.reviving = Reviving::Busy;
         let on = self.revive_machine();
         let (luned, events) = (self.luned.clone(), self.events.to_loop());
-        self.keep_change(thread::spawn(move || {
+        self.keep_change(slot.run(move || {
             let revived = doubted(REVIVE_PANICKED, || worktrees::revive_view(&luned, &on));
             let _ = events.send(Event::Revived { on, revived });
         }));
@@ -3756,7 +3774,7 @@ impl App {
                     return;
                 }
                 let luned = self.luned.clone();
-                self.naming_on(move || {
+                self.naming_on(Some(menu), move || {
                     let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
                     let made = unmade_caught(PULL_PANICKED, said, || {
                         let pulled = worktrees::pulled(&luned, &on, &cwd, &name, agent.as_ref())?;
@@ -3778,7 +3796,7 @@ impl App {
                     return;
                 }
                 let (luned, events) = (self.luned.clone(), self.events.to_loop());
-                self.naming_on(move || {
+                self.naming_on(Some(menu), move || {
                     let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
                     let made = unmade_caught(PULL_PANICKED, said, || {
                         let pulled = worktrees::pulled(&luned, &on, &cwd, &name, None)?;
@@ -3870,7 +3888,7 @@ impl App {
             } => {
                 let here = on == Machine::Local;
                 let rebasing = rebase::start(menu, on, dir, branch, &self.events);
-                if here {
+                if here && let Some(rebasing) = rebasing {
                     self.keep_change(rebasing);
                 }
             }
@@ -3882,7 +3900,7 @@ impl App {
             } => {
                 let here = on == Machine::Local;
                 let deleting = prune::delete(menu, on, dir, agreed, &self.events);
-                if here {
+                if here && let Some(deleting) = deleting {
                     self.keep_change(deleting);
                 }
             }
@@ -3975,8 +3993,16 @@ impl App {
     }
 
     fn rename(&mut self, on: Machine, rename: Rename) {
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                let why = unrenamed(&rename, Unchanged::Refused(busy.to_string()));
+                self.sidebar.notify(Level::Error, why);
+                return;
+            }
+        };
         let events = self.events.to_loop();
-        self.keep_change(thread::spawn(move || {
+        self.keep_change(slot.run(move || {
             let asked = || match &rename {
                 Rename::Terminal(terminal, to) => {
                     worktrees::renamed_terminal(&on, *terminal, to.as_ref())
@@ -4000,9 +4026,16 @@ impl App {
         harness: FlowHarness,
         prompt: Option<String>,
     ) {
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                self.sidebar.notify(Level::Error, format!("flow: {busy}"));
+                return;
+            }
+        };
         let (luned, events) = (self.luned.clone(), self.events.to_loop());
         let request = flows::start_request(worktree, mode, harness, None, prompt);
-        self.keep_change(thread::spawn(move || {
+        self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
                 Luned::at(&luned, &on, reach::ANSWER)?.start_flow(request)
             });
@@ -4013,9 +4046,16 @@ impl App {
     }
 
     fn control_flow(&mut self, on: Machine, worktree: WorktreeId, control: FlowControl) {
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                self.sidebar.notify(Level::Error, format!("flow: {busy}"));
+                return;
+            }
+        };
         let (luned, events) = (self.luned.clone(), self.events.to_loop());
         let api_control = control.to_api();
-        self.keep_change(thread::spawn(move || {
+        self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
                 Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control)
             });
@@ -4112,19 +4152,31 @@ impl App {
         }
     }
 
-    fn keep_change(&mut self, change: JoinHandle<()>) {
+    fn keep_change(&mut self, change: Job) {
         self.changes.retain(|change| !change.is_finished());
         self.changes.push(change);
     }
 
-    fn sent(&mut self) -> Vec<JoinHandle<()>> {
+    fn sent(&mut self) -> Vec<Job> {
         let movers = self.movers.drain().map(|(_, mover)| mover.stopped());
         movers.chain(self.changes.drain(..)).collect()
     }
 
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
         let (luned, events) = (self.luned.clone(), self.events.to_loop());
-        self.keep_change(thread::spawn(move || {
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                let _ = events.send(Event::Unclosed {
+                    on,
+                    act,
+                    ticket,
+                    unchanged: Unchanged::Refused(busy.to_string()),
+                });
+                return;
+            }
+        };
+        self.keep_change(slot.run(move || {
             let asked = || match &act {
                 Act::View(ViewKey::Terminal(key)) => worktrees::closed_view(&luned, &on, *key),
                 Act::View(ViewKey::Browser(view)) => {
@@ -4330,14 +4382,26 @@ impl App {
             return;
         }
         let revision = self.diff.next_revision();
+        let (luned, events) = (self.luned.clone(), self.events.to_loop());
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                let _ = events.send(Event::DiffLoaded {
+                    on,
+                    worktree,
+                    revision,
+                    loaded: Err(busy.to_string()),
+                });
+                return;
+            }
+        };
         self.diff.flight = FetchFlight::InFlight {
             on: on.clone(),
             worktree,
             revision,
             refetch: false,
         };
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
-        thread::spawn(move || {
+        slot.run(move || {
             let loaded = caught(DIFF_PANICKED, || {
                 worktrees::read_diff(&luned, &on, worktree)
             });
@@ -5127,7 +5191,7 @@ impl App {
             return;
         }
         let luned = self.luned.clone();
-        self.naming_on(move || {
+        self.naming_on(None, move || {
             let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
             let made = unmade_caught(MAKE_PANICKED, said, || made(&luned, &on));
             Made::Worktree { on, made }
@@ -5145,15 +5209,25 @@ impl App {
         true
     }
 
-    fn naming_on(&mut self, made: impl FnOnce() -> Made + Send + 'static) {
+    fn naming_on(&mut self, menu: Option<MenuId>, made: impl FnOnce() -> Made + Send + 'static) {
         assert_eq!(
             self.naming,
             Naming::Idle,
             "lune names one session at a time"
         );
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                match menu {
+                    Some(menu) => self.sidebar.unmade(menu, busy.to_string()),
+                    None => self.sidebar.notify(Level::Error, busy.to_string()),
+                }
+                return;
+            }
+        };
         self.naming = Naming::Busy;
         let events = self.events.to_loop();
-        self.keep_change(thread::spawn(move || {
+        self.keep_change(slot.run(move || {
             drop(events.send(Event::Named(made())));
         }));
     }
@@ -5939,13 +6013,14 @@ mod tests {
     #[test]
     fn the_end_waits_for_the_changes_sent_and_says_so_only_once_it_is_slow() {
         let mut said = 0;
-        wait_for(vec![thread::spawn(|| {})], Duration::from_secs(60), || {
+        let fast = jobs::try_slot().unwrap().run(|| {});
+        wait_for(vec![fast], Duration::from_secs(60), || {
             said += 1;
         });
         assert_eq!(said, 0);
         let (go, gate) = mpsc::channel::<()>();
         let (done, ended) = mpsc::channel();
-        let slow = thread::spawn(move || {
+        let slow = jobs::try_slot().unwrap().run(move || {
             let _ = gate.recv();
             let _ = done.send(());
         });

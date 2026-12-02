@@ -1,5 +1,3 @@
-use std::thread;
-
 use lune_domain::mux::TerminalKey;
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
@@ -7,6 +5,7 @@ pub use luned::printed::{Kept, Printed};
 
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::menu::{Ended, MenuId};
 use crate::reach::{self, Luned};
@@ -81,11 +80,16 @@ pub fn read(
     events: &Events,
 ) {
     let due = Due::new(events, move |printed| Event::Printed { menu, printed });
-    thread::spawn(move || {
-        let typed = typed(&ended);
-        let kept = |terminal| Luned::on(&on, reach::ANSWER)?.printed(terminal, &typed);
-        due.pay(terminal.and_then(kept));
-    });
+    match jobs::try_slot() {
+        Ok(slot) => {
+            slot.run(move || {
+                let typed = typed(&ended);
+                let kept = |terminal| Luned::on(&on, reach::ANSWER)?.printed(terminal, &typed);
+                due.pay(terminal.and_then(kept));
+            });
+        }
+        Err(busy) => due.pay(Err(busy.to_string())),
+    }
 }
 
 fn typed(ended: &Ended) -> Said {

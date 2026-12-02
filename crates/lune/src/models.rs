@@ -13,6 +13,7 @@ use luned::program::{self, Wanted};
 use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pin {
@@ -90,8 +91,15 @@ pub fn fetch(
     useful: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Asking {
     let due = Due::new(events, move |ended| event(Fetched::Ended(ended)));
+    let slot = match jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            due.pay(Err(busy.to_string()));
+            return Asking::ended();
+        }
+    };
     let events = Mutex::new(events.to_loop());
-    Asking::on_thread(move |wanted| {
+    Asking::on_slot(slot, move |wanted| {
         let tell = |got: u64| {
             let _ = events
                 .lock()

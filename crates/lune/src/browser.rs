@@ -1,12 +1,12 @@
 use std::io::ErrorKind;
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::BrowserUrl;
 
 use crate::desktop;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::notices::Level;
 use crate::pull::Link;
 
@@ -78,7 +78,10 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
             _ => format!("{program}: {error}"),
         })?;
     let events = events.to_loop();
-    thread::spawn(move || {
+    let Ok(slot) = jobs::try_slot() else {
+        return Ok(());
+    };
+    slot.run(move || {
         let why = match opening.wait() {
             Ok(status) if status.success() => return,
             Ok(status) => format!("{program} did not open the link: {status}"),

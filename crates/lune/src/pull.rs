@@ -1,5 +1,3 @@
-use std::thread;
-
 use lune_protocol::github::IssueNumber;
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
@@ -8,6 +6,7 @@ use luned::log;
 
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::menu::MenuId;
 use crate::reach::{self, Luned};
@@ -60,7 +59,12 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
         worked,
         others,
     } = asking;
-    thread::spawn(move || due.pay(first_found(on, &work, wanted, worked, others, asked)));
+    match jobs::try_slot() {
+        Ok(slot) => {
+            slot.run(move || due.pay(first_found(on, &work, wanted, worked, others, asked)));
+        }
+        Err(busy) => due.pay(Err(busy.to_string())),
+    }
 }
 
 pub fn resolve_issue(
@@ -74,7 +78,12 @@ pub fn resolve_issue(
         menu,
         resolved,
     });
-    thread::spawn(move || due.pay(issue_link(&on, &dir, number)));
+    match jobs::try_slot() {
+        Ok(slot) => {
+            slot.run(move || due.pay(issue_link(&on, &dir, number)));
+        }
+        Err(busy) => due.pay(Err(busy.to_string())),
+    }
 }
 
 fn issue_link(on: &Machine, dir: &Directory, number: IssueNumber) -> Result<Link, String> {

@@ -1,10 +1,9 @@
-use std::thread;
-
 pub use luned::checks::{Failed, Failing, Log, PullPage};
 use luned::printed::Kept;
 
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::menu::MenuId;
 use crate::reach::{self, Luned};
@@ -61,9 +60,14 @@ fn kept_file(failed: &Failed) -> Option<&str> {
 pub fn fetch(menu: MenuId, on: &Machine, page: PullPage, events: &Events) {
     let on = on.clone();
     let due = Due::new(events, move |checks| Event::Checks { menu, checks });
-    thread::spawn(move || {
-        due.pay(Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.checks(&page)));
-    });
+    match jobs::try_slot() {
+        Ok(slot) => {
+            slot.run(move || {
+                due.pay(Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.checks(&page)));
+            });
+        }
+        Err(busy) => due.pay(Err(busy.to_string())),
+    }
 }
 
 #[cfg(test)]

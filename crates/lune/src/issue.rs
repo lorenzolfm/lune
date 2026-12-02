@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -15,6 +14,7 @@ use crate::brief;
 use crate::cadence::Cadence;
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs::{self, Job};
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::reach::{self, Luned};
@@ -100,11 +100,16 @@ impl Issue {
             },
         );
         let (on, dir) = (repository.on.clone(), repository.dir.clone());
-        thread::spawn(move || {
-            let remotes =
-                Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.issue_remotes(&dir));
-            due.pay(Ok(remotes));
-        });
+        match jobs::try_slot() {
+            Ok(slot) => {
+                slot.run(move || {
+                    let remotes = Luned::on(&on, reach::ANSWER)
+                        .and_then(|mut luned| luned.issue_remotes(&dir));
+                    due.pay(Ok(remotes));
+                });
+            }
+            Err(busy) => due.pay(Err(busy.to_string())),
+        }
         Issue::new(number, repository, harness, kept)
     }
 
@@ -245,7 +250,7 @@ impl Issue {
         self.typed.push_str(&text);
     }
 
-    pub fn send(self, events: &Events, kept: &mut Kept) -> Option<(u64, OnGitHub, JoinHandle<()>)> {
+    pub fn send(self, events: &Events, kept: &mut Kept) -> Option<(u64, OnGitHub, Job)> {
         let words = self.typed.trim().to_owned();
         let filing = self.picked().cloned().and_then(|to| {
             let filing = Filing::new(self.repository.dir.clone(), to.clone(), &words);
@@ -276,7 +281,14 @@ impl Issue {
                 }
             },
         );
-        let filing = thread::spawn(move || {
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                due.pay(Ok(Err(Unfiled::Refused(busy.to_string()))));
+                return None;
+            }
+        };
+        let filing = slot.run(move || {
             let filed = match Luned::on(&on, reach::ANSWER) {
                 Ok(mut luned) => luned.file_issue(&filing),
                 Err(why) => Err(Unfiled::Refused(why)),

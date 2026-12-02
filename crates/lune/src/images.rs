@@ -1,10 +1,9 @@
-use std::thread;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use luned::Destination;
 
 use crate::clipboard;
 use crate::host::{Event, Events, ToLoop};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
 
@@ -25,9 +24,16 @@ impl Going {
         if self.0 || key.kind != KeyEventKind::Press {
             return;
         }
-        self.0 = true;
         let events = events.to_loop();
-        thread::spawn(move || {
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                let _ = events.send(Event::Image(Went::Failed(busy.to_string())));
+                return;
+            }
+        };
+        self.0 = true;
+        slot.run(move || {
             let went = went(on, key, &events);
             let _ = events.send(Event::Image(went));
         });
