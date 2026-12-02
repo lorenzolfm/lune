@@ -1360,12 +1360,15 @@ async fn connect_matched(socket: PathBuf, verify: Answer) -> Result<Connected, U
     }
 }
 
-fn endpoint() -> Endpoint {
+fn http2_endpoint() -> Endpoint {
     Endpoint::from_static("http://luned")
-        .connect_timeout(CONNECT)
         .http2_adaptive_window(false)
         .initial_stream_window_size(STREAM_WINDOW_BYTES)
         .initial_connection_window_size(CONNECTION_WINDOW_BYTES)
+}
+
+fn endpoint() -> Endpoint {
+    http2_endpoint().connect_timeout(CONNECT)
 }
 
 async fn open(socket: PathBuf) -> Result<Opened, Error> {
@@ -1617,7 +1620,7 @@ pub async fn through(
     round_trip: RoundTrip,
 ) -> Result<Daemon, Error> {
     let mut command = Some(command);
-    let channel = Endpoint::from_static("http://luned")
+    let channel = http2_endpoint()
         .http2_keep_alive_interval(QUIET)
         .keep_alive_timeout(round_trip.pong)
         .keep_alive_while_idle(true)

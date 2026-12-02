@@ -2,12 +2,16 @@ id: runtimes-through-tasks
 language: rust
 files:
   - crates/lune/src/**
+  - crates/luned/src/**
+ignores:
+  - crates/luned/src/tasks.rs
 message: >-
-  Run lune's asks of luned on luned::tasks::shared(): lune's main builds that
-  one runtime, so a failure to build it is told at launch, and the tasks a
-  call hands over go on once the call returns, where a runtime of the call's
-  own would drop them with it. lune holds the runtime by its Handle alone, so
-  it names no Runtime or LocalRuntime, under any path or alias.
+  Run lune's and luned's async work on luned::tasks::shared(): each main builds
+  that one runtime at launch, so a failure to build it is told at launch, and
+  the tasks a call hands over go on once the call returns, where a runtime of
+  the call's own would drop them with it. Outside luned/src/tasks.rs, code
+  holds the runtime by its Handle alone, so it names no Runtime or LocalRuntime,
+  under any path or alias.
 rule:
   all:
     - any:

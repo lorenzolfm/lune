@@ -25,7 +25,7 @@ use notify::RecursiveMode;
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
-use tokio::task;
+use tokio::task::{self, JoinHandle};
 use tokio::time::{timeout, timeout_at};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tokio_stream::{Stream, StreamExt as _};
@@ -205,6 +205,14 @@ impl Claim {
     }
 }
 
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub async fn serve(
     _hooked: Hooked,
     claim: &Claim,
@@ -271,7 +279,12 @@ pub async fn serve(
         agy_folder.clone(),
         pi_folder.clone(),
     )?;
-    tokio::spawn(stand(watchers.clone(), owns.clone(), bound.clone(), end));
+    let _standing = AbortOnDrop(tokio::spawn(stand(
+        watchers.clone(),
+        owns.clone(),
+        bound.clone(),
+        end,
+    )));
     owns::follow(
         core.clone(),
         layouts.clone(),
@@ -310,7 +323,7 @@ pub async fn serve(
         started,
         SWEEP,
     )?;
-    tokio::spawn(sweep_keeps(claim.folder.clone()));
+    let _sweeping = AbortOnDrop(tokio::spawn(sweep_keeps(claim.folder.clone())));
     let browser_bound = crate::terminal_socket::bind(&claim.folder);
     log::say(&format!("listening on {}", claim.socket.display()));
     if let Some(why) = unkept {
@@ -333,12 +346,12 @@ pub async fn serve(
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
-    let browser_socket = browser_bound.map(|bound| {
-        tokio::spawn(crate::terminal_socket::serve(
+    let mut browser_socket = browser_bound.map(|bound| {
+        AbortOnDrop(tokio::spawn(crate::terminal_socket::serve(
             bound,
             host.layouts.clone(),
             closed.clone(),
-        ))
+        )))
     });
     let ended = async move {
         if ending.await.is_err() {
@@ -359,7 +372,7 @@ pub async fn serve(
                 client::Within::new(routes, ANSWERING_MAX, client::unanswered)
             }))
     };
-    let tailnet_served = if let Some(devices_file) = devices_file {
+    let mut tailnet_served = if let Some(devices_file) = devices_file {
         let mut closed = closed;
         let closed = async move {
             let _ = closed.wait_for(|closed| *closed).await;
@@ -368,37 +381,37 @@ pub async fn serve(
         let served = router(tailnet::server())
             .add_service(DaemonServer::new(OverTailnet(Arc::clone(&host))))
             .serve_with_incoming_shutdown(incoming, closed);
-        Some(tokio::spawn(async move {
+        Some(AbortOnDrop(tokio::spawn(async move {
             if let Err(error) = served.await {
                 log::say(&format!("the tailnet is no longer served: {error}"));
             }
-        }))
+        })))
     } else {
         None
     };
-    let served = tokio::spawn(
+    let mut served = AbortOnDrop(tokio::spawn(
         router(Server::builder())
             .add_service(DaemonServer::from_arc(host))
             .serve_with_incoming_shutdown(UnixListenerStream::new(listener), ended),
-    );
+    ));
     if detached {
         announce_ready(&claim.socket);
     }
     let _ = beginning.await;
     let drained = async move {
-        let tailnet_ended = match tailnet_served {
-            Some(tailnet_served) => tailnet_served.await,
+        let tailnet_ended = match tailnet_served.as_mut() {
+            Some(tailnet_served) => (&mut tailnet_served.0).await,
             None => Ok(()),
         };
         if let Err(error) = tailnet_ended {
             log::say(&format!("the tailnet's server did not end: {error}"));
         }
-        if let Some(browser_socket) = browser_socket
-            && let Err(error) = browser_socket.await
+        if let Some(browser_socket) = browser_socket.as_mut()
+            && let Err(error) = (&mut browser_socket.0).await
         {
             log::say(&format!("the terminal browser socket did not end: {error}"));
         }
-        served.await
+        (&mut served.0).await
     };
     match timeout(DRAIN, drained).await {
         Ok(Ok(served)) => served.map_err(io::Error::other),
