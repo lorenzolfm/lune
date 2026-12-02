@@ -2093,10 +2093,16 @@ impl App {
                 watcher,
                 seen,
             } => {
-                let another_focused = !self.focused && self.desktop.another_focused();
                 if let Some(right) = self.viewed_mut().filter(|it| it.number() == number) {
-                    let heeded = match right.seen(watcher, seen) {
-                        Heeded::Copy(_) if another_focused => Heeded::Quiet,
+                    let heeded = right.seen(watcher, seen);
+                    let heeded = match heeded {
+                        Heeded::Copy(excerpt) => {
+                            if self.focused || !self.desktop.another_focused() {
+                                Heeded::Copy(excerpt)
+                            } else {
+                                Heeded::Quiet
+                            }
+                        }
                         other => other,
                     };
                     self.heeded(heeded, now.system)
@@ -5616,10 +5622,8 @@ impl App {
                 self.sidebar.notify(Level::Error, note);
                 true
             }
-            Heeded::Copy(text) => {
-                if let Some(excerpt) = Excerpt::of(text) {
-                    self.clip_after(Clip::Excerpt(excerpt));
-                }
+            Heeded::Copy(excerpt) => {
+                self.clip_after(Clip::Excerpt(excerpt));
                 false
             }
             Heeded::OpenOsBrowser(url) => {

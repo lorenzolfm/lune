@@ -298,16 +298,6 @@ impl Copied {
     }
 
     #[must_use]
-    pub fn terminal(&self) -> TerminalKey {
-        self.terminal
-    }
-
-    #[must_use]
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    #[must_use]
     pub fn into_parts(self) -> (TerminalKey, String) {
         (self.terminal, self.text)
     }
@@ -819,8 +809,6 @@ mod tests {
             text: "copied text".to_owned(),
         })
         .unwrap();
-        assert_eq!(heard.terminal(), key());
-        assert_eq!(heard.text(), "copied text");
         assert_eq!(heard.into_parts(), (key(), "copied text".to_owned()));
 
         let missing = Copied::heard(api::Copied {

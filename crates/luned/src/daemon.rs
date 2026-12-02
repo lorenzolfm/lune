@@ -1838,14 +1838,14 @@ fn ended_by(
     mut refused: oneshot::Receiver<Status>,
     copies: Copies,
 ) -> Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>> {
-    let answer = answer.filter(move |word| {
-        copies == Copies::Forward
-            || !matches!(
-                word,
-                Ok(ToViewer {
-                    event: Some(crate::mux::own::api::to_viewer::Event::Copied(_)),
-                })
-            )
+    let answer = answer.filter(move |word| match copies {
+        Copies::Forward => true,
+        Copies::Drop => !matches!(
+            word,
+            Ok(ToViewer {
+                event: Some(crate::mux::own::api::to_viewer::Event::Copied(_)),
+            })
+        ),
     });
     let refusal = tokio_stream::once(()).filter_map(move |()| refused.try_recv().ok().map(Err));
     Box::pin(answer.chain(refusal))

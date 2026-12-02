@@ -644,24 +644,30 @@ impl Looked {
     }
 }
 
+const CLIPBOARD_CONTENTS_MAX: usize = 64;
+
+const _: () = assert!(CLIPBOARD_CONTENTS_MAX > 0);
+
 fn clipboard_text(request: &ClipboardWrite<'_>) -> Result<Option<String>, ClipboardWriteError> {
     if request.location() != ClipboardLocation::Standard {
         return Err(ClipboardWriteError::Unsupported);
     }
+    let contents = request.contents();
+    if contents.len() == 0 {
+        return Err(ClipboardWriteError::Unsupported);
+    }
+    if contents.len() > CLIPBOARD_CONTENTS_MAX {
+        return Err(ClipboardWriteError::InvalidData);
+    }
     let mut plain = None;
-    let mut any = false;
-    for content in request.contents() {
-        any = true;
+    for content in contents {
         if content.mime.eq_ignore_ascii_case(b"text/plain") {
             plain = Some(content.data);
             break;
         }
-        if plain.is_none() && is_plain_text_with_params(content.mime) {
+        if plain.is_none() && clipboard_text_plain_with_parameters(content.mime) {
             plain = Some(content.data);
         }
-    }
-    if !any {
-        return Err(ClipboardWriteError::Unsupported);
     }
     let data = plain.ok_or(ClipboardWriteError::Unsupported)?;
     if data.is_empty() {
@@ -671,11 +677,19 @@ fn clipboard_text(request: &ClipboardWrite<'_>) -> Result<Option<String>, Clipbo
         return Err(ClipboardWriteError::InvalidData);
     }
     let text = str::from_utf8(data).map_err(|_| ClipboardWriteError::InvalidData)?;
-    Ok(Some(text.to_owned()))
+    let text = text.to_owned();
+    assert!(!text.is_empty(), "a clipboard copy has text");
+    assert!(
+        text.len() <= CLIPBOARD_BYTES_MAX,
+        "a clipboard copy of {} bytes exceeds {CLIPBOARD_BYTES_MAX}",
+        text.len()
+    );
+    Ok(Some(text))
 }
 
-fn is_plain_text_with_params(mime: &[u8]) -> bool {
+fn clipboard_text_plain_with_parameters(mime: &[u8]) -> bool {
     const PREFIX: &[u8] = b"text/plain;";
+    const { assert!(PREFIX.is_ascii()) };
     mime.get(..PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
 }
@@ -1658,6 +1672,44 @@ mod tests {
         assert_eq!(
             written.answers.bytes(),
             b"\x1b]5522;type=write:status=ENOSYS:id=c\x1b\\"
+        );
+
+        let encode_mime = |raw: &[u8]| {
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let (chunks, remainder) = raw.as_chunks::<3>();
+            assert_eq!(remainder, []);
+            let mut out = String::with_capacity(chunks.len() * 4);
+            for chunk in chunks {
+                let bits =
+                    (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+                for shift in [18, 12, 6, 0] {
+                    out.push(char::from(ALPHABET[((bits >> shift) & 0x3f) as usize]));
+                }
+            }
+            out
+        };
+        let mut too_many = String::from("\x1b]5522;type=write:id=d\x1b\\");
+        for index in 0..CLIPBOARD_CONTENTS_MAX {
+            let mime = encode_mime(format!("text/x-{index:02}").as_bytes());
+            std::fmt::Write::write_fmt(
+                &mut too_many,
+                format_args!("\x1b]5522;type=wdata:mime={mime};SGk=\x1b\\"),
+            )
+            .unwrap();
+        }
+        let target_mime = encode_mime(b"text/x-00");
+        std::fmt::Write::write_fmt(
+            &mut too_many,
+            format_args!("\x1b]5522;type=walias:mime={target_mime};dGV4dC9wbGFpbg==\x1b\\"),
+        )
+        .unwrap();
+        too_many.push_str("\x1b]5522;type=wdata\x1b\\");
+        let written = screen.write(too_many.as_bytes()).unwrap();
+        assert_eq!(written.copied, None);
+        assert_eq!(
+            written.answers.bytes(),
+            b"\x1b]5522;type=write:status=EINVAL:id=d\x1b\\"
         );
 
         let over = "AAAA".repeat((CLIPBOARD_BYTES_MAX / 3) + 2);

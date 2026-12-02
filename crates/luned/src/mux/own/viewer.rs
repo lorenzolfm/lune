@@ -26,9 +26,13 @@ pub const SHOWN_MAX: usize = 1024;
 
 pub const FRAMES_MAX: usize = 64;
 
+pub const COPIES_MAX: usize = 4;
+
 pub const SAID_MAX: usize = 1024;
 
 const _: () = assert!(LAYOUT_VIEWS_MAX <= SHOWN_MAX);
+const _: () = assert!(COPIES_MAX > 0);
+const _: () = assert!(COPIES_MAX <= FRAMES_MAX);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Greeting {
@@ -66,9 +70,29 @@ impl Framed {
 }
 
 #[derive(Debug)]
+pub struct HeldCopy {
+    copied: Copied,
+    taken: OwnedSemaphorePermit,
+}
+
+impl HeldCopy {
+    #[must_use]
+    pub fn held(copied: Copied, taken: OwnedSemaphorePermit) -> HeldCopy {
+        HeldCopy { copied, taken }
+    }
+
+    pub fn take<R>(self, with: impl FnOnce(Copied) -> R) -> R {
+        let HeldCopy { copied, taken } = self;
+        let result = with(copied);
+        drop(taken);
+        result
+    }
+}
+
+#[derive(Debug)]
 pub enum Seen {
     Frame(Framed),
-    Copied(Copied),
+    Copied(HeldCopy),
     Refused(String),
     Lost(String),
 }
@@ -100,6 +124,7 @@ impl Saying {
 pub struct Viewer {
     outbox: Outbox<Saying>,
     frames: Arc<Semaphore>,
+    copies: Arc<Semaphore>,
 }
 
 impl Viewer {
@@ -119,6 +144,7 @@ impl Viewer {
 impl Drop for Viewer {
     fn drop(&mut self) {
         self.frames.close();
+        self.copies.close();
     }
 }
 
@@ -141,14 +167,29 @@ pub fn start<Told: FnMut(Seen) + Send + 'static>(
 ) -> Viewer {
     let (outbox, inbox) = streams::boxes(SAID_MAX);
     let frames = Arc::new(Semaphore::new(FRAMES_MAX));
-    let budget = Arc::clone(&frames);
+    let copies = Arc::new(Semaphore::new(COPIES_MAX));
+    let frame_budget = Arc::clone(&frames);
+    let copy_budget = Arc::clone(&copies);
     drop(tasks::shared().spawn(async move {
         let mut told_aside = |seen| tokio::task::block_in_place(|| told(seen));
-        if let Ok(last) = stream(&reach, greeting, inbox, &budget, &mut told_aside).await {
+        if let Ok(last) = stream(
+            &reach,
+            greeting,
+            inbox,
+            &frame_budget,
+            &copy_budget,
+            &mut told_aside,
+        )
+        .await
+        {
             told_aside(Seen::Lost(last));
         }
     }));
-    Viewer { outbox, frames }
+    Viewer {
+        outbox,
+        frames,
+        copies,
+    }
 }
 
 pub async fn relayed(
@@ -266,7 +307,8 @@ async fn stream(
     reach: &Reach,
     greeting: Greeting,
     inbox: Inbox<Saying>,
-    frames: &Arc<Semaphore>,
+    frame_budget: &Arc<Semaphore>,
+    copy_budget: &Arc<Semaphore>,
     told: &mut impl FnMut(Seen),
 ) -> Result<String, Dropped> {
     let (sending, sent) = mpsc::channel(SAID_MAX);
@@ -291,14 +333,17 @@ async fn stream(
         };
         match said.event {
             Some(to_viewer::Event::Frame(frame)) => match Frame::heard(frame) {
-                Ok(frame) => match Arc::clone(frames).acquire_owned().await {
+                Ok(frame) => match Arc::clone(frame_budget).acquire_owned().await {
                     Ok(taken) => told(Seen::Frame(Framed { frame, taken })),
                     Err(_closed) => return Err(Dropped),
                 },
                 Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
             },
             Some(to_viewer::Event::Copied(copied)) => match Copied::heard(copied) {
-                Ok(copied) => told(Seen::Copied(copied)),
+                Ok(copied) => match Arc::clone(copy_budget).acquire_owned().await {
+                    Ok(taken) => told(Seen::Copied(HeldCopy { copied, taken })),
+                    Err(_closed) => return Err(Dropped),
+                },
                 Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
             },
             Some(to_viewer::Event::Refused(api::Refused { reason })) => told(Seen::Refused(reason)),
@@ -317,9 +362,11 @@ mod tests {
     use tokio::sync::Semaphore;
     use tonic::Code;
 
-    use super::{Framed, relayed};
+    use super::{Framed, HeldCopy, relayed};
     use crate::mux::own::OwnMade;
-    use crate::mux::own::frames::{self, Ending, Frame, Glyph, Line, Rows, Shows, Side, Size};
+    use crate::mux::own::frames::{
+        self, Copied, Ending, Frame, Glyph, Line, Rows, Shows, Side, Size,
+    };
     use crate::mux::own::server::{RELAYED, RELAYED_MAX};
 
     #[test]
@@ -353,6 +400,32 @@ mod tests {
             frame.terminal()
         });
         assert_eq!(terminal, key);
+        assert_eq!(
+            budget.available_permits(),
+            1,
+            "the permit returns once take finishes"
+        );
+    }
+
+    #[test]
+    fn a_held_copy_holds_its_permit_until_take_finishes() {
+        let budget = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&budget).try_acquire_owned().unwrap();
+        let key = TerminalKey {
+            id: NonZeroU32::MIN,
+            made: OwnMade::from_nanos(0),
+        };
+        let copied = Copied::new(key, "kept".to_owned()).unwrap();
+        let held = HeldCopy::held(copied, permit);
+        let parts = held.take(|copied| {
+            assert_eq!(
+                budget.available_permits(),
+                0,
+                "the permit stays held while take runs"
+            );
+            copied.into_parts()
+        });
+        assert_eq!(parts, (key, "kept".to_owned()));
         assert_eq!(
             budget.available_permits(),
             1,

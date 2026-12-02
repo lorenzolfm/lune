@@ -119,7 +119,8 @@ const _: () = assert!(LIST_RESUME_RECORDS_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
 const _: () = assert!(HOST_SUBAGENTS_BYTES_MAX * 17 < RPC_MESSAGE_BYTES_MAX);
 const _: () = assert!(UNTRACKED_BYTES_MAX <= UNTRACKED_TOTAL_BYTES_MAX);
 const _: () = assert!(PATCH_BYTES_MAX + UNTRACKED_TOTAL_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
-const _: () = assert!(CLIPBOARD_BYTES_MAX > 0 && CLIPBOARD_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
+const _: () = assert!(CLIPBOARD_BYTES_MAX > 0);
+const _: () = assert!(CLIPBOARD_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
 
 #[allow(
     clippy::allow_attributes,

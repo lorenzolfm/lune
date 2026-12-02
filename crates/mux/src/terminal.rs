@@ -69,7 +69,9 @@ const FOR_WORDS: usize = 8;
 const FOR_CONTROL: usize = FOR_WORDS / 2;
 
 const _: () = assert!(FOR_WORDS < CLIENT_MESSAGES);
-const _: () = assert!(FOR_CONTROL > 0 && FOR_CONTROL < FOR_WORDS);
+const _: () = assert!(FOR_WORDS.is_multiple_of(2));
+const _: () = assert!(FOR_CONTROL > 0);
+const _: () = assert!(FOR_CONTROL < FOR_WORDS);
 const _: () = assert!(MESSAGES_PER_TURN <= MESSAGES_MAX);
 
 pub type ViewerOut = mpsc::Sender<Result<api::ToViewer, Status>>;
@@ -1350,6 +1352,12 @@ impl Thread {
             text.len(),
             lune_protocol::CLIPBOARD_BYTES_MAX
         );
+        assert!(
+            self.watchers.len() <= crate::mux::CLIENTS_MAX,
+            "a terminal has {} watchers, over {}",
+            self.watchers.len(),
+            crate::mux::CLIENTS_MAX
+        );
         for watcher in &self.watchers {
             if watcher.viewer.frames.is_closed() {
                 continue;
@@ -1365,13 +1373,16 @@ impl Thread {
                 terminal: Some(self.key.said()),
                 text: text.to_owned(),
             });
-            if let Err(TrySendError::Full(_)) = watcher.viewer.frames.try_send(Ok(api::ToViewer {
+            match watcher.viewer.frames.try_send(Ok(api::ToViewer {
                 event: Some(copied),
             })) {
-                eprintln!(
-                    "lune-mux: viewer {} had no room to hear terminal {}'s copy",
-                    watcher.viewer.client, self.key.id
-                );
+                Ok(()) | Err(TrySendError::Closed(_)) => {}
+                Err(TrySendError::Full(_)) => {
+                    eprintln!(
+                        "lune-mux: viewer {} had no room to hear terminal {}'s copy",
+                        watcher.viewer.client, self.key.id
+                    );
+                }
             }
         }
     }
