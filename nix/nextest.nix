@@ -13,41 +13,6 @@ let
   seq = lib.getExe' pkgs.coreutils "seq";
   sleep = lib.getExe' pkgs.coreutils "sleep";
   shmMinKib = 524288;
-  packageSelectionFn = ''
-    has_package_selection() {
-      local expect_value=0
-      local arg
-      for arg in "$@"; do
-        if [ "$expect_value" -eq 1 ]; then
-          expect_value=0
-          continue
-        fi
-        case "$arg" in
-          --)
-            return 1
-            ;;
-          -p | --package | --package=* | -p?* | --workspace | --all)
-            return 0
-            ;;
-          -F | --features | --bin | --example | --test | --bench | --exclude | \
-          --build-jobs | --cargo-profile | --target | --target-dir | --manifest-path | \
-          --cargo-message-format | --config | -Z | -R | --rerun | --run-ignored | \
-          --partition | -E | --filterset | -j | --test-threads | --jobs | \
-          --retries | --flaky-result | --max-fail | --debugger | --tracer | \
-          --no-tests | --stress-count | --stress-duration | --failure-output | \
-          --success-output | --status-level | --final-status-level | --show-progress | \
-          --max-progress-running | --message-format | --message-format-version | \
-          --archive-file | --archive-format | --extract-to | --cargo-metadata | \
-          --workspace-remap | --binaries-metadata | --target-dir-remap | \
-          --build-dir-remap | --config-file | --user-config-file | \
-          --tool-config-file | -P | --profile | --color)
-            expect_value=1
-            ;;
-        esac
-      done
-      return 1
-    }
-  '';
   mkProbeFn =
     { chmodBin, rmBin }:
     ''
@@ -237,21 +202,6 @@ let
     [ "$shm_state" = "cleaned" ]
     [ -z "$shm_tmpdir" ]
     EOF
-
-    ${bash} -euo pipefail <<'EOF'
-    ${packageSelectionFn}
-    ! has_package_selection
-    ! has_package_selection --cargo-profile checks --profile ci --test-threads 9
-    ! has_package_selection -P quick
-    ! has_package_selection -- --package lune
-    ! has_package_selection -E -p
-    has_package_selection --package lune --lib --no-default-features
-    has_package_selection --package=lune
-    has_package_selection -p lune
-    has_package_selection -plune
-    has_package_selection --workspace
-    has_package_selection --all
-    EOF
     touch "$out"
   '';
 in
@@ -286,13 +236,8 @@ pkgs.writeShellApplication {
     before=" $(muxes " ")"
     tested=0
     ${inMemory}
-    ${packageSelectionFn}
     unset NEXTEST_RETRIES NEXTEST_CONFIG_FILE
-    if has_package_selection "$@"; then
-      cargo nextest run --locked "$@" || tested=$?
-    else
-      cargo nextest run --locked ${devPackages} "$@" || tested=$?
-    fi
+    cargo nextest run --locked ${devPackages} "$@" || tested=$?
     left="$(muxes "$before")"
     for _ in $(${seq} 100); do
       [ -z "$left" ] && break
