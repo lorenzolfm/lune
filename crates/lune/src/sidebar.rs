@@ -79,7 +79,7 @@ use crate::menu::{
     WorktreeRow,
 };
 use crate::moonlight;
-use crate::news::{Dwell, News};
+use crate::news::{Dwell, Forgot, News};
 use crate::notices::{Level, NOTHING_TO_DISMISS, Notices};
 use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
@@ -2673,7 +2673,6 @@ pub struct SidebarState {
     unheard: Vec<Unheard>,
     tickets: u64,
     here_key: Option<(Machine, Key)>,
-    dwelling_on: Option<(Machine, Key)>,
     finished: HashMap<(Machine, Key), SystemTime>,
     view_titles: HashMap<Machine, HashMap<WorktreeId, BTreeMap<ViewId, String>>>,
     view_titles_revision: u64,
@@ -3677,7 +3676,6 @@ impl SidebarState {
             unheard: Vec::new(),
             tickets: 0,
             here_key: None,
-            dwelling_on: None,
             finished: HashMap::new(),
             view_titles: HashMap::new(),
             view_titles_revision: 0,
@@ -3886,23 +3884,18 @@ impl SidebarState {
             self.rebuild(now.system);
             changed = true;
         }
-        let here_entry = self.here_key.as_ref().filter(|_| watched);
-        let here = here_entry.map(|(_, key)| *key);
-        let prev = self.dwelling_on.as_ref();
+        let here = self
+            .here_key
+            .as_ref()
+            .filter(|_| watched)
+            .map(|(machine, key)| (machine, *key));
         let finished = &self.finished;
         let Dwell { rows, lost } = self.news.dwell(
             here,
-            |key| {
-                let machine = here_entry
-                    .filter(|(_, at)| *at == key)
-                    .or_else(|| prev.filter(|(_, at)| *at == key))
-                    .map(|(machine, _)| machine)?;
-                finished.get(&(machine.clone(), key)).copied()
-            },
+            |machine, key| finished.get(&(machine.clone(), key)).copied(),
             now.system,
             now.steady,
         );
-        self.dwelling_on = here_entry.cloned();
         if rows {
             self.rebuild(now.system);
             changed = true;
@@ -3916,7 +3909,12 @@ impl SidebarState {
             *listed == live(self.host.as_ref(), self.away.is_some(), &self.shelves),
             "the live lists are listed again whenever the host, its shelves or luned's reach change"
         );
-        changed |= self.news.list(unlisted, listed.lists(), now.steady);
+        let Forgot { rows, lost } = self.news.list(unlisted, listed.lists(), now.steady);
+        if rows {
+            self.rebuild(now.system);
+            changed = true;
+        }
+        changed |= lost;
         changed
     }
 
@@ -23340,5 +23338,43 @@ mod tests {
             "toggling unread on a remote view with an overlapping local key succeeds"
         );
         assert!(sidebar.news.is_unread(key));
+    }
+
+    #[test]
+    fn toggling_unread_on_a_local_view_survives_ticks_when_a_remote_shares_its_project_id() {
+        let local_project = session(
+            "main",
+            10,
+            vec![view(1, 0, "/w/a", "fish"), view(2, 0, "/w/a", "fish")],
+        );
+        let remote_project = session("main", 10, vec![view(1, 0, "/w/b", "fish")]);
+        let snapshot = Host {
+            remotes: vec![remote("nixos", up(vec![remote_project], Vec::new()))],
+            ..host(vec![local_project], Vec::new())
+        };
+
+        let mut sidebar = fresh();
+        sidebar.hear(snapshot);
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        let at = moment(160_000);
+        let local_view_2 = Spot::Local(view_of("main", 10, 2));
+        let key = listed("main", 10).key(view_id_in(10, 2));
+        sidebar.light(local_view_2);
+        assert_eq!(sidebar.key(&char('u'), at), Asked::Nothing);
+        assert!(sidebar.news.is_unread(key));
+
+        let _ = sidebar.ticked(at, true);
+        let _ = sidebar.ticked(at + GONE, true);
+        assert!(
+            sidebar.news.is_unread(key),
+            "remote sharing the project id does not cause local view unread mark to be forgotten"
+        );
+        assert_eq!(
+            sidebar.key(&char('u'), at + GONE),
+            Asked::Nothing,
+            "toggling unread back off succeeds without row/news drift"
+        );
+        assert!(!sidebar.news.is_unread(key));
     }
 }

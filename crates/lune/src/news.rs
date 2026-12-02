@@ -8,6 +8,7 @@ use notify::RecommendedWatcher;
 use crate::host::{Event, ToLoop};
 use crate::ledger::{Key, Ledger, Session};
 use crate::live::{Lists, Missing};
+use crate::machines::Machine;
 use crate::state;
 
 const DWELL: Duration = Duration::from_secs(1);
@@ -18,12 +19,18 @@ pub struct Dwell {
     pub lost: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Forgot {
+    pub rows: bool,
+    pub lost: bool,
+}
+
 #[derive(Default)]
 pub struct News {
     seen: Ledger<Key>,
     stayed: Ledger<Session>,
     unread: Ledger<Key>,
-    dwelling: Option<(Key, SystemTime, Instant)>,
+    dwelling: Option<(Machine, Key, SystemTime, Instant)>,
     projects_missing: Missing<Session>,
     views_missing: Missing<Key>,
     listed_revisions: Option<[u64; 3]>,
@@ -89,19 +96,24 @@ impl News {
 
     pub fn dwell(
         &mut self,
-        here: Option<Key>,
-        finished: impl Fn(Key) -> Option<SystemTime>,
+        here: Option<(&Machine, Key)>,
+        finished: impl Fn(&Machine, Key) -> Option<SystemTime>,
         now: SystemTime,
         at: Instant,
     ) -> Dwell {
         let (left, dwelling) = match (self.dwelling.take(), here) {
-            (Some(was), Some(here)) if was.0 == here => (None, Some(was)),
-            (was, here) => (was, here.map(|here| (here, now, at))),
+            (Some(was), Some((machine, here))) if was.0 == *machine && was.1 == here => {
+                (None, Some(was))
+            }
+            (was, here) => (
+                was,
+                here.map(|(machine, here)| (machine.clone(), here, now, at)),
+            ),
         };
         let mut dwell = Dwell::default();
-        for (key, since, from) in left.into_iter().chain(dwelling) {
-            if at.duration_since(from) >= DWELL {
-                let visited = self.visit(key, since, finished(key), now);
+        for (machine, key, since, from) in left.as_ref().into_iter().chain(dwelling.as_ref()) {
+            if at.duration_since(*from) >= DWELL {
+                let visited = self.visit(*key, *since, finished(machine, *key), now);
                 dwell.rows |= visited.rows;
                 dwell.lost |= visited.lost;
             }
@@ -144,9 +156,9 @@ impl News {
         Dwell { rows: true, lost }
     }
 
-    pub fn list(&mut self, live_moved: bool, live: Option<&Lists>, at: Instant) -> bool {
+    pub fn list(&mut self, live_moved: bool, live: Option<&Lists>, at: Instant) -> Forgot {
         if !live_moved && !self.relists(at) {
-            return false;
+            return Forgot::default();
         }
         self.listed(live, at)
     }
@@ -157,18 +169,21 @@ impl News {
             || due.into_iter().flatten().any(|due| due <= at)
     }
 
-    fn listed(&mut self, live: Option<&Lists>, at: Instant) -> bool {
+    fn listed(&mut self, live: Option<&Lists>, at: Instant) -> Forgot {
         let mut lost = false;
         let kept: BTreeSet<Session> = self.stayed.kept().collect();
         let gone = self.projects_missing.gone(&kept, live, at);
         lost |= self.stayed.forget(&gone);
         let kept: BTreeSet<Key> = self.seen.kept().chain(self.unread.kept()).collect();
         let gone = self.views_missing.gone(&kept, live, at);
+        let rows = gone
+            .iter()
+            .any(|key| self.seen.get(*key).is_some() || self.unread.get(*key).is_some());
         lost |= self.seen.forget(&gone);
         lost |= self.unread.forget(&gone);
         self.listed_revisions = Some(self.revisions());
         assert!(!self.relists(at), "the news lists nothing again at once");
-        lost
+        Forgot { rows, lost }
     }
 
     fn revisions(&self) -> [u64; 3] {
@@ -199,7 +214,6 @@ mod tests {
 
     use super::*;
     use crate::live::GONE;
-    use crate::machines::Machine;
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -215,7 +229,13 @@ mod tests {
     }
 
     fn dwell(news: &mut News, here: Option<Key>, now: SystemTime) -> bool {
-        news.dwell(here, finished, now, steady(now)).rows
+        news.dwell(
+            here.map(|key| (&Machine::Local, key)),
+            |_, key| finished(key),
+            now,
+            steady(now),
+        )
+        .rows
     }
 
     fn session(project: u64) -> Session {
@@ -279,20 +299,41 @@ mod tests {
             session: session(20),
             view: id(view),
         };
-        let nothing = |_: Key| None;
+        let nothing = |_: &Machine, _: Key| None;
         let mut news = News::default();
+        let local = Machine::Local;
 
-        news.dwell(Some(view(3)), nothing, at(200), steady(at(200)));
-        news.dwell(Some(other(3)), nothing, ms(200_500), steady(ms(200_500)));
-        news.dwell(Some(other(3)), nothing, ms(201_500), steady(ms(201_500)));
+        news.dwell(Some((&local, view(3))), nothing, at(200), steady(at(200)));
+        news.dwell(
+            Some((&local, other(3))),
+            nothing,
+            ms(200_500),
+            steady(ms(200_500)),
+        );
+        news.dwell(
+            Some((&local, other(3))),
+            nothing,
+            ms(201_500),
+            steady(ms(201_500)),
+        );
         assert_eq!(news.last_seen(session(10)), None);
         assert_eq!(news.last_seen(session(20)), Some(ms(201_500)));
 
-        news.dwell(Some(other(3)), nothing, at(900), steady(at(900)));
+        news.dwell(Some((&local, other(3))), nothing, at(900), steady(at(900)));
         assert_eq!(news.last_seen(session(20)), Some(ms(201_500)));
 
-        news.dwell(Some(view(3)), nothing, at(1_000), steady(at(1_000)));
-        news.dwell(Some(view(3)), nothing, at(1_001), steady(at(1_001)));
+        news.dwell(
+            Some((&local, view(3))),
+            nothing,
+            at(1_000),
+            steady(at(1_000)),
+        );
+        news.dwell(
+            Some((&local, view(3))),
+            nothing,
+            at(1_001),
+            steady(at(1_001)),
+        );
         assert_eq!(news.last_seen(session(10)), Some(at(1_001)));
         assert!(news.is_new(view(3), Some(at(1_002))));
     }
@@ -300,8 +341,14 @@ mod tests {
     #[test]
     fn a_view_passed_through_as_the_clock_jumps_keeps_its_dot() {
         let mut news = News::default();
-        news.dwell(Some(view(1)), finished, at(200), steady(at(200)));
-        news.dwell(None, finished, at(3_800), steady(ms(200_500)));
+        let local = Machine::Local;
+        news.dwell(
+            Some((&local, view(1))),
+            |_, key| finished(key),
+            at(200),
+            steady(at(200)),
+        );
+        news.dwell(None, |_, key| finished(key), at(3_800), steady(ms(200_500)));
         assert_eq!(new(&news), [true, true]);
     }
 
@@ -407,7 +454,7 @@ mod tests {
         let start = steady(at(200));
         news.mark_unread(view(1), at(201));
         let live = listing(session(10), &[1]);
-        assert!(!news.list(false, Some(&live), start));
+        assert_eq!(news.list(false, Some(&live), start), Forgot::default());
         let closed = listing(session(10), &[]);
         let _ = news.list(false, Some(&closed), start);
         let _ = news.list(false, Some(&closed), start + GONE);
@@ -417,7 +464,8 @@ mod tests {
         );
 
         let _ = news.list(true, Some(&closed), start + GONE);
-        let _ = news.list(false, Some(&closed), start + GONE * 2);
+        let forgot = news.list(false, Some(&closed), start + GONE * 2);
+        assert!(forgot.rows, "forgetting an unread mark reports row changes");
         assert!(!news.is_unread(view(1)), "lists that moved are listed");
     }
 
@@ -458,5 +506,72 @@ mod tests {
             .lost()
             .is_some_and(|lost| lost.contains("is open to other users"));
         assert!(open, "{:?}", news.lost());
+    }
+
+    #[test]
+    fn dwelling_resets_when_switching_machines_on_the_same_view_key() {
+        let local = Machine::Local;
+        let remote = Machine::Remote("me@vps".parse().unwrap());
+        let local_finished = |machine: &Machine, key: Key| {
+            (*machine == Machine::Local && key == view(1)).then_some(at(100))
+        };
+
+        let mut news = News::default();
+        news.dwell(
+            Some((&remote, view(1))),
+            local_finished,
+            at(200),
+            steady(at(200)),
+        );
+        news.dwell(
+            Some((&remote, view(1))),
+            local_finished,
+            at(202),
+            steady(at(202)),
+        );
+        assert!(
+            !news
+                .dwell(
+                    Some((&local, view(1))),
+                    local_finished,
+                    at(203),
+                    steady(at(203))
+                )
+                .rows
+        );
+        assert!(
+            news.is_new(view(1), Some(at(100))),
+            "switching from remote to local on the same key resets the dwell timer"
+        );
+
+        assert!(
+            news.dwell(
+                Some((&local, view(1))),
+                local_finished,
+                at(204),
+                steady(at(204))
+            )
+            .rows
+        );
+        assert!(!news.is_new(view(1), Some(at(100))));
+
+        let mut news = News::default();
+        news.dwell(
+            Some((&local, view(1))),
+            local_finished,
+            at(300),
+            steady(at(300)),
+        );
+        assert!(
+            news.dwell(
+                Some((&remote, view(1))),
+                local_finished,
+                at(302),
+                steady(at(302))
+            )
+            .rows,
+            "leaving local for remote on the same key attributes the completed dwell to local"
+        );
+        assert!(!news.is_new(view(1), Some(at(100))));
     }
 }
