@@ -191,6 +191,33 @@ fn the_marks_of_a_shell_the_command_runs_are_none_of_the_terminal_s() {
     });
 }
 
+#[test]
+fn a_long_command_in_front_reads_as_working() {
+    run(async {
+        let server = Server::start().await;
+        let mut mux = server.client().await;
+        let mut watch = mux.watch(api::WatchRequest {}).await.unwrap().into_inner();
+        let body = "set -m\n\
+            m A; m 'C;cmdline_url=sleep%2030'; sleep 30; m 'D;0'\n\
+            m A; read y";
+        let (viewer, key) = shown(&mut mux, bash(&format!("{MARK}\n{body}"))).await;
+        let listing = watched_until(&mut watch, "sleep going, working", |listing| {
+            in_front(listing, "sleep")
+                && matches!(
+                    said(listing),
+                    Some(Is::Going(going)) if going.front() == api::Front::Working
+                )
+        })
+        .await;
+        signal_front(&listing, rustix::process::Signal::TERM);
+        watched_until(&mut watch, "sleep ended", |listing| {
+            matches!(said(listing), Some(Is::Ended(_)))
+        })
+        .await;
+        viewer.press_enter(key).await;
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_job_in_front_under_one_that_is_not_reads_as_asking() {

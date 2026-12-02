@@ -41,9 +41,12 @@ pub fn process(pid: ProcessId) -> Option<Process> {
         .iter()
         .map(|byte| byte.cast_unsigned())
         .take_while(|byte| *byte != 0);
+    let front = u32::try_from(info.e_tpgid.cast_signed())
+        .ok()
+        .and_then(Group::new);
     let terminal = (info.e_tdev != NO_DEVICE).then(|| Terminal {
         device: u64::from(info.e_tdev),
-        front: Group::new(info.e_tpgid),
+        front,
     });
     Some(Process {
         pid: read_pid,
