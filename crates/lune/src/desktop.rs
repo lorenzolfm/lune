@@ -796,13 +796,26 @@ pub const HYPRLAND_SIGNATURE: &str = "HYPRLAND_INSTANCE_SIGNATURE";
 pub const WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
 
 #[cfg(not(target_os = "macos"))]
+const RUNTIME_ENTRIES_MAX: usize = 1024;
+
+#[cfg(not(target_os = "macos"))]
+const _: () = assert!(RUNTIME_ENTRIES_MAX > 0);
+
+#[cfg(not(target_os = "macos"))]
+fn runtime_dir() -> Option<PathBuf> {
+    let value = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn hypr_signature() -> Option<std::ffi::OsString> {
     if let Some(signature) = std::env::var_os(HYPRLAND_SIGNATURE).filter(|value| !value.is_empty())
     {
         return Some(signature);
     }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
-    live_hypr_signature(&std::path::Path::new(&runtime).join("hypr"))
+    let runtime = runtime_dir()?;
+    live_hypr_signature(&runtime.join("hypr"))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -810,52 +823,136 @@ pub fn wayland_display() -> Option<std::ffi::OsString> {
     if let Some(display) = std::env::var_os(WAYLAND_DISPLAY).filter(|value| !value.is_empty()) {
         return Some(display);
     }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
-    live_wayland_display(std::path::Path::new(&runtime))
+    let runtime = runtime_dir()?;
+    live_wayland_display(&runtime)
 }
 
 #[cfg(not(target_os = "macos"))]
 fn live_hypr_signature(hypr: &std::path::Path) -> Option<std::ffi::OsString> {
-    let mut instances: Vec<(std::time::SystemTime, std::ffi::OsString)> = fs::read_dir(hypr)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let socket = entry.path().join(".socket.sock");
-            let meta = fs::metadata(&socket).ok()?;
-            let modified = meta
-                .modified()
-                .or_else(|_| entry.metadata().and_then(|dir| dir.modified()))
-                .unwrap_or(std::time::UNIX_EPOCH);
-            Some((modified, entry.file_name()))
-        })
-        .collect();
-    instances.sort_by_key(|(modified, _)| *modified);
-    instances.pop().map(|(_, name)| name)
+    use std::os::unix::fs::FileTypeExt as _;
+
+    assert!(hypr.is_absolute(), "hypr runtime folder must be absolute");
+    let entries = match fs::read_dir(hypr) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            luned::log::say(&format!("cannot read hypr runtime folder: {error}"));
+            return None;
+        }
+    };
+
+    let mut newest: Option<(std::time::SystemTime, std::ffi::OsString)> = None;
+    let mut scanned = 0_usize;
+    for entry in entries.take(RUNTIME_ENTRIES_MAX) {
+        scanned += 1;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                luned::log::say(&format!("cannot read hypr runtime entry: {error}"));
+                continue;
+            }
+        };
+        let socket = entry.path().join(".socket.sock");
+        let meta = match fs::metadata(&socket) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                luned::log::say(&format!("cannot stat hypr socket: {error}"));
+                continue;
+            }
+        };
+        if !meta.file_type().is_socket() {
+            continue;
+        }
+        let modified = match meta
+            .modified()
+            .or_else(|_| entry.metadata().and_then(|dir| dir.modified()))
+        {
+            Ok(modified) => modified,
+            Err(error) => {
+                luned::log::say(&format!("cannot read hypr socket timestamp: {error}"));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let is_newer = newest.as_ref().is_none_or(|(best_time, best_name)| {
+            (modified, name.as_os_str()) > (*best_time, best_name.as_os_str())
+        });
+        if is_newer {
+            newest = Some((modified, name));
+        }
+    }
+    assert!(scanned <= RUNTIME_ENTRIES_MAX);
+    newest.map(|(_, name)| {
+        assert!(!name.is_empty(), "hypr signature directory name is empty");
+        name
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
 fn live_wayland_display(runtime: &std::path::Path) -> Option<std::ffi::OsString> {
     use std::os::unix::fs::FileTypeExt as _;
-    let mut sockets: Vec<(std::time::SystemTime, std::ffi::OsString)> = fs::read_dir(runtime)
-        .ok()?
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let named = name.to_string_lossy();
-            named.starts_with("wayland-")
-                && !named.ends_with(".lock")
-                && entry.file_type().is_ok_and(|kind| kind.is_socket())
-        })
-        .map(|entry| {
-            let modified = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            (modified, entry.file_name())
-        })
-        .collect();
-    sockets.sort_by_key(|(modified, _)| *modified);
-    sockets.pop().map(|(_, name)| name)
+
+    assert!(
+        runtime.is_absolute(),
+        "wayland runtime folder must be absolute"
+    );
+    let entries = match fs::read_dir(runtime) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            luned::log::say(&format!("cannot read wayland runtime folder: {error}"));
+            return None;
+        }
+    };
+
+    let mut newest: Option<(std::time::SystemTime, std::ffi::OsString)> = None;
+    let mut scanned = 0_usize;
+    for entry in entries.take(RUNTIME_ENTRIES_MAX) {
+        scanned += 1;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                luned::log::say(&format!("cannot read wayland runtime entry: {error}"));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let named = name.to_string_lossy();
+        if !named.starts_with("wayland-") || named.ends_with(".lock") {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                luned::log::say(&format!("cannot read wayland entry type: {error}"));
+                continue;
+            }
+        };
+        if !file_type.is_socket() {
+            continue;
+        }
+        let modified = match entry.metadata().and_then(|meta| meta.modified()) {
+            Ok(modified) => modified,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                luned::log::say(&format!("cannot read wayland socket timestamp: {error}"));
+                continue;
+            }
+        };
+        let is_newer = newest.as_ref().is_none_or(|(best_time, best_name)| {
+            (modified, name.as_os_str()) > (*best_time, best_name.as_os_str())
+        });
+        if is_newer {
+            newest = Some((modified, name));
+        }
+    }
+    assert!(scanned <= RUNTIME_ENTRIES_MAX);
+    newest.map(|(_, name)| {
+        assert!(!name.is_empty(), "wayland display name is empty");
+        name
+    })
 }
 
 pub fn raise(title: Option<&str>) {
@@ -865,10 +962,10 @@ pub fn raise(title: Option<&str>) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let Some(signature) = hypr_signature() else {
+        let Some(title) = title.map(str::to_owned) else {
             return;
         };
-        let Some(title) = title.map(str::to_owned) else {
+        let Some(signature) = hypr_signature() else {
             return;
         };
         let slot = match crate::jobs::try_slot() {
@@ -879,15 +976,28 @@ pub fn raise(title: Option<&str>) {
             }
         };
         slot.run(move || {
-            let clients = std::process::Command::new("hyprctl")
+            let clients = match std::process::Command::new("hyprctl")
                 .env(HYPRLAND_SIGNATURE, &signature)
                 .args(["clients", "-j"])
-                .output();
-            let Ok(clients) = clients else {
-                return;
+                .output()
+            {
+                Ok(clients) => clients,
+                Err(error) => {
+                    luned::log::say(&format!("hyprctl clients failed: {error}"));
+                    return;
+                }
             };
-            let clients: Vec<serde_json::Value> =
-                serde_json::from_slice(&clients.stdout).unwrap_or_default();
+            if !clients.status.success() {
+                luned::log::say(&format!("hyprctl clients exited with {}", clients.status));
+                return;
+            }
+            let clients: Vec<serde_json::Value> = match serde_json::from_slice(&clients.stdout) {
+                Ok(clients) => clients,
+                Err(error) => {
+                    luned::log::say(&format!("hyprctl clients json invalid: {error}"));
+                    return;
+                }
+            };
             let window = clients
                 .iter()
                 .find(|client| client["title"].as_str() == Some(&title));
@@ -895,11 +1005,20 @@ pub fn raise(title: Option<&str>) {
                 return;
             };
             let at = format!("address:{address}");
-            let _ = std::process::Command::new("hyprctl")
+            match std::process::Command::new("hyprctl")
                 .env(HYPRLAND_SIGNATURE, &signature)
                 .args(["dispatch", "focuswindow", &at])
                 .stdout(std::process::Stdio::null())
-                .status();
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    luned::log::say(&format!("hyprctl focuswindow exited with {status}"));
+                }
+                Err(error) => {
+                    luned::log::say(&format!("hyprctl focuswindow failed: {error}"));
+                }
+            }
         });
     }
 }
@@ -1437,19 +1556,41 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn live_hypr_signature_picks_the_newest_instance_with_a_socket() {
+        use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+        use std::os::unix::net::UnixListener;
+
         let root = tempfile::tempdir().expect("a folder");
-        let make = |name: &str, socket_secs: Option<u64>| {
+        let mut listeners = Vec::new();
+        let mut make_socket = |name: &str, socket_secs: i64| {
             let dir = root.path().join(name);
             fs::create_dir_all(&dir).expect("instance dir");
-            if let Some(secs) = socket_secs {
-                let file = File::create(dir.join(".socket.sock")).expect("socket marker");
-                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-                file.set_modified(at).expect("set modified time");
-            }
+            let socket = dir.join(".socket.sock");
+            listeners.push(UnixListener::bind(&socket).expect("socket"));
+            let at = Timespec {
+                tv_sec: socket_secs,
+                tv_nsec: 0,
+            };
+            utimensat(
+                CWD,
+                &socket,
+                &Timestamps {
+                    last_access: at,
+                    last_modification: at,
+                },
+                AtFlags::empty(),
+            )
+            .expect("set socket modified time");
         };
-        make("dead_old", Some(10));
-        make("live", Some(20));
-        make("logs_only", None);
+        make_socket("dead_old", 10);
+        make_socket("live", 20);
+        fs::create_dir_all(root.path().join("logs_only")).expect("logs_only dir");
+        let plain_dir = root.path().join("plain_file");
+        fs::create_dir_all(&plain_dir).expect("plain_file dir");
+        let plain_file = File::create(plain_dir.join(".socket.sock")).expect("plain file");
+        plain_file
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(30))
+            .expect("set plain file time");
+
         assert_eq!(
             live_hypr_signature(root.path()).as_deref(),
             Some(std::ffi::OsStr::new("live"))
