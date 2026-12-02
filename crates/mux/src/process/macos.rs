@@ -41,12 +41,9 @@ pub fn process(pid: ProcessId) -> Option<Process> {
         .iter()
         .map(|byte| byte.cast_unsigned())
         .take_while(|byte| *byte != 0);
-    let front = u32::try_from(info.e_tpgid.cast_signed())
-        .ok()
-        .and_then(Group::new);
     let terminal = (info.e_tdev != NO_DEVICE).then(|| Terminal {
         device: u64::from(info.e_tdev),
-        front,
+        front: front_group(info.e_tpgid),
     });
     Some(Process {
         pid: read_pid,
@@ -253,6 +250,10 @@ fn vnode_paths(pid: u32) -> Option<(String, String)> {
     Some((cwd, root))
 }
 
+fn front_group(raw: u32) -> Option<Group> {
+    u32::try_from(raw.cast_signed()).ok().and_then(Group::new)
+}
+
 fn c_char_array_to_string(chars: &[libc::c_char]) -> String {
     let bytes: Vec<u8> = chars
         .iter()
@@ -260,4 +261,21 @@ fn c_char_array_to_string(chars: &[libc::c_char]) -> String {
         .take_while(|b| *b != 0)
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_and_zero_terminal_groups_read_as_none() {
+        assert_eq!(front_group(0), None);
+        assert_eq!(front_group(u32::MAX), None);
+        assert_eq!(front_group(i32::MIN.cast_unsigned()), None);
+        assert_eq!(front_group(1), Group::new(1));
+        assert_eq!(
+            front_group(i32::MAX.cast_unsigned()),
+            Group::new(i32::MAX.cast_unsigned())
+        );
+    }
 }

@@ -22,6 +22,45 @@ const RELAYS_MAX: usize = 4;
 
 const PROCESSES_MAX: usize = 512;
 
+const fn same_bytes(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn lists_disjoint(first: &[&str], second: &[&str]) -> bool {
+    let mut first_index = 0;
+    while first_index < first.len() {
+        let mut second_index = 0;
+        while second_index < second.len() {
+            if same_bytes(first[first_index], second[second_index]) {
+                return false;
+            }
+            second_index += 1;
+        }
+        first_index += 1;
+    }
+    true
+}
+
+const _: () = {
+    assert!(RELAYS_MAX > 0);
+    assert!(PROCESSES_MAX > 0);
+    assert!(lists_disjoint(&SHELLS, &INTERACTIVE));
+    assert!(lists_disjoint(&SHELLS, &RELAYS));
+    assert!(lists_disjoint(&INTERACTIVE, &RELAYS));
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub modes: Modes,
@@ -41,39 +80,52 @@ pub fn of_terminal(snapshot: Snapshot, program: ProcessId, group: Group) -> Fron
 }
 
 fn of_terminal_with(
-    modes: Modes,
-    mut outer: u64,
+    initial_modes: Modes,
+    mut device: u64,
     program: ProcessId,
     group: Group,
     walk: &dyn Fn(ProcessId) -> Vec<Process>,
     read_modes: &dyn Fn(u64) -> Option<Modes>,
 ) -> Front {
+    assert_ne!(device, 0);
     let mut processes = walk(program);
+    assert!(processes.len() <= PROCESSES_MAX);
     let mut front_group = group;
-    let mut modes = Some(modes);
+    let mut modes = Some(initial_modes);
     let mut shell = group.leader() == program;
-    for _ in 0..=RELAYS_MAX {
+    for hop in 0..=RELAYS_MAX {
+        if hop > 0 {
+            assert!(!shell);
+        }
         let front = in_front(&processes, front_group);
         let said = match modes {
-            Some(modes) => {
-                let said = of(modes, &front, shell);
-                if said != Front::Interactive {
-                    return said;
+            Some(current_modes) => match of(current_modes, &front, shell) {
+                Front::Interactive => Front::Interactive,
+                other => return other,
+            },
+            None => {
+                if takes_over(&front) {
+                    Front::Interactive
+                } else {
+                    Front::Working
                 }
-                said
             }
-            None => behind(None, &front),
         };
-        let Some((child, terminal)) = inner_behind(&processes, &front, outer) else {
+        let Some((child, terminal)) = inner_behind(&processes, &front, device) else {
             return said;
         };
-        outer = terminal.device;
+        assert_ne!(terminal.device, device);
+        if hop == RELAYS_MAX {
+            break;
+        }
+        device = terminal.device;
         modes = read_modes(terminal.device);
         shell = false;
         let Some(inner) = terminal.front else {
             return behind(modes, &[]);
         };
         processes = walk(child.pid);
+        assert!(processes.len() <= PROCESSES_MAX);
         front_group = inner;
     }
     Front::Interactive
@@ -84,15 +136,20 @@ fn inner_behind<'a>(
     front: &[&Process],
     outer: u64,
 ) -> Option<(&'a Process, Terminal)> {
-    let mut pending: Vec<ProcessId> = front
-        .iter()
-        .filter(|process| RELAYS.contains(&process.name.as_str()))
-        .map(|process| process.pid)
-        .collect();
-    let mut at = 0;
-    while at < pending.len() {
-        let parent = pending[at];
-        at += 1;
+    assert!(processes.len() <= PROCESSES_MAX);
+    assert!(front.len() <= processes.len());
+    let mut pending = Vec::with_capacity(front.len());
+    for process in front {
+        if RELAYS.contains(&process.name.as_str()) && !pending.contains(&process.pid) {
+            pending.push(process.pid);
+        }
+    }
+    assert!(pending.len() <= PROCESSES_MAX);
+    let mut pending_index = 0;
+    while pending_index < pending.len() {
+        assert!(pending_index < PROCESSES_MAX);
+        let parent = pending[pending_index];
+        pending_index += 1;
         for child in processes
             .iter()
             .filter(|process| process.parent == Some(parent))
@@ -103,6 +160,7 @@ fn inner_behind<'a>(
                 return Some((child, terminal));
             }
             if !pending.contains(&child.pid) {
+                assert!(pending.len() < PROCESSES_MAX);
                 pending.push(child.pid);
             }
         }
@@ -134,6 +192,7 @@ fn by_modes(modes: Modes, front: &[&Process]) -> Front {
 }
 
 fn behind(modes: Option<Modes>, front: &[&Process]) -> Front {
+    assert!(front.len() <= PROCESSES_MAX);
     if let Some(modes) = modes {
         return by_modes(modes, front);
     }
@@ -145,16 +204,19 @@ fn behind(modes: Option<Modes>, front: &[&Process]) -> Front {
 }
 
 fn takes_over(front: &[&Process]) -> bool {
+    assert!(front.len() <= PROCESSES_MAX);
+    if front.is_empty() {
+        return false;
+    }
     if front
         .iter()
         .any(|process| INTERACTIVE.contains(&process.name.as_str()))
     {
         return true;
     }
-    !front.is_empty()
-        && front
-            .iter()
-            .all(|process| SHELLS.contains(&process.name.as_str()))
+    front
+        .iter()
+        .all(|process| SHELLS.contains(&process.name.as_str()))
 }
 
 fn tree(root: ProcessId) -> Vec<Process> {
@@ -307,16 +369,21 @@ mod tests {
     }
 
     fn subtree(all: &[Process], root: ProcessId) -> Vec<Process> {
+        assert!(all.len() <= PROCESSES_MAX);
         let Some(first) = all.iter().find(|process| process.pid == root).cloned() else {
             return Vec::new();
         };
         let mut found = vec![first];
-        let mut at = 0;
-        while at < found.len() {
-            let parent = found[at].pid;
-            at += 1;
+        let mut found_index = 0;
+        while found_index < found.len() {
+            assert!(found_index < PROCESSES_MAX);
+            let parent = found[found_index].pid;
+            found_index += 1;
             for child in all.iter().filter(|process| process.parent == Some(parent)) {
-                found.push(child.clone());
+                if !found.iter().any(|seen| seen.pid == child.pid) {
+                    assert!(found.len() < all.len());
+                    found.push(child.clone());
+                }
             }
         }
         found
@@ -326,20 +393,20 @@ mod tests {
     fn behind_sudo_a_shell_script_running_a_command_reads_as_working() {
         let outer = 100;
         let inner = 200;
-        let inner_term = Some(Terminal {
+        let inner_terminal = Some(Terminal {
             device: inner,
             front: Some(group(202)),
         });
-        let outer_term = Some(Terminal {
+        let outer_terminal = Some(Terminal {
             device: outer,
             front: Some(group(200)),
         });
         let working_tree = vec![
-            node(100, 1, 100, "fish", outer_term),
-            node(200, 100, 200, "sudo", outer_term),
-            node(201, 200, 201, "sudo", inner_term),
-            node(202, 201, 202, "bash", inner_term),
-            node(203, 202, 202, "nix", inner_term),
+            node(100, 1, 100, "fish", outer_terminal),
+            node(200, 100, 200, "sudo", outer_terminal),
+            node(201, 200, 201, "sudo", inner_terminal),
+            node(202, 201, 202, "bash", inner_terminal),
+            node(203, 202, 202, "nix", inner_terminal),
         ];
         assert_eq!(
             of_terminal_with(
@@ -354,10 +421,10 @@ mod tests {
         );
 
         let interactive_shell = vec![
-            node(100, 1, 100, "fish", outer_term),
-            node(200, 100, 200, "sudo", outer_term),
-            node(201, 200, 201, "sudo", inner_term),
-            node(202, 201, 202, "bash", inner_term),
+            node(100, 1, 100, "fish", outer_terminal),
+            node(200, 100, 200, "sudo", outer_terminal),
+            node(201, 200, 201, "sudo", inner_terminal),
+            node(202, 201, 202, "bash", inner_terminal),
         ];
         assert_eq!(
             of_terminal_with(
@@ -375,28 +442,28 @@ mod tests {
     #[test]
     fn nested_relays_and_indirect_relay_descendants_unwrap_to_the_inner_command() {
         let outer = 100;
-        let mid = 200;
+        let middle = 200;
         let inner = 300;
-        let outer_term = Some(Terminal {
+        let outer_terminal = Some(Terminal {
             device: outer,
             front: Some(group(110)),
         });
-        let mid_term = Some(Terminal {
-            device: mid,
+        let middle_terminal = Some(Terminal {
+            device: middle,
             front: Some(group(130)),
         });
-        let inner_term = Some(Terminal {
+        let inner_terminal = Some(Terminal {
             device: inner,
             front: Some(group(150)),
         });
         let nested_working = vec![
-            node(100, 1, 100, "fish", outer_term),
-            node(110, 100, 110, "script", outer_term),
+            node(100, 1, 100, "fish", outer_terminal),
+            node(110, 100, 110, "script", outer_terminal),
             node(120, 110, 120, "helper", None),
-            node(130, 120, 130, "sudo", mid_term),
-            node(140, 130, 140, "sudo", inner_term),
-            node(150, 140, 150, "bash", inner_term),
-            node(160, 150, 150, "nix", inner_term),
+            node(130, 120, 130, "sudo", middle_terminal),
+            node(140, 130, 140, "sudo", inner_terminal),
+            node(150, 140, 150, "bash", inner_terminal),
+            node(160, 150, 150, "nix", inner_terminal),
         ];
         assert_eq!(
             of_terminal_with(
@@ -405,18 +472,18 @@ mod tests {
                 pid(100),
                 group(110),
                 &|root| subtree(&nested_working, root),
-                &|device| (device == mid).then_some(KEYS),
+                &|device| (device == middle).then_some(KEYS),
             ),
             Front::Working
         );
 
         let nested_interactive = vec![
-            node(100, 1, 100, "fish", outer_term),
-            node(110, 100, 110, "sudo", outer_term),
-            node(120, 110, 120, "sudo", mid_term),
-            node(130, 120, 130, "sudo", mid_term),
-            node(140, 130, 140, "sudo", inner_term),
-            node(150, 140, 150, "vim", inner_term),
+            node(100, 1, 100, "fish", outer_terminal),
+            node(110, 100, 110, "sudo", outer_terminal),
+            node(120, 110, 120, "sudo", middle_terminal),
+            node(130, 120, 130, "sudo", middle_terminal),
+            node(140, 130, 140, "sudo", inner_terminal),
+            node(150, 140, 150, "vim", inner_terminal),
         ];
         assert_eq!(
             of_terminal_with(
@@ -428,6 +495,123 @@ mod tests {
                 &|_| None,
             ),
             Front::Interactive
+        );
+    }
+
+    #[test]
+    fn relay_unwrapping_stops_at_relays_max_without_extra_walks() {
+        use std::cell::Cell;
+
+        let terminal_at = |device: u64, front: Option<u32>| {
+            Some(Terminal {
+                device,
+                front: front.map(group),
+            })
+        };
+
+        let at_limit = vec![
+            node(10, 1, 10, "fish", terminal_at(100, Some(11))),
+            node(11, 10, 11, "sudo", terminal_at(100, Some(11))),
+            node(12, 11, 12, "sudo", terminal_at(200, Some(12))),
+            node(13, 12, 13, "sudo", terminal_at(300, Some(13))),
+            node(14, 13, 14, "sudo", terminal_at(400, Some(14))),
+            node(15, 14, 15, "bash", terminal_at(500, Some(15))),
+            node(16, 15, 15, "nix", terminal_at(500, Some(15))),
+        ];
+        let walks = Cell::new(0usize);
+        let mode_reads = Cell::new(0usize);
+        assert_eq!(
+            of_terminal_with(
+                KEYS,
+                100,
+                pid(10),
+                group(11),
+                &|root| {
+                    walks.set(walks.get() + 1);
+                    subtree(&at_limit, root)
+                },
+                &|_| {
+                    mode_reads.set(mode_reads.get() + 1);
+                    None
+                },
+            ),
+            Front::Working
+        );
+        assert_eq!(walks.get(), RELAYS_MAX + 1);
+        assert_eq!(mode_reads.get(), RELAYS_MAX);
+
+        for extra_front in [Some(16), None] {
+            let over_limit = vec![
+                node(10, 1, 10, "fish", terminal_at(100, Some(11))),
+                node(11, 10, 11, "sudo", terminal_at(100, Some(11))),
+                node(12, 11, 12, "sudo", terminal_at(200, Some(12))),
+                node(13, 12, 13, "sudo", terminal_at(300, Some(13))),
+                node(14, 13, 14, "sudo", terminal_at(400, Some(14))),
+                node(15, 14, 15, "sudo", terminal_at(500, Some(15))),
+                node(16, 15, 16, "nix", terminal_at(600, extra_front)),
+            ];
+            let walks = Cell::new(0usize);
+            let mode_reads = Cell::new(0usize);
+            assert_eq!(
+                of_terminal_with(
+                    KEYS,
+                    100,
+                    pid(10),
+                    group(11),
+                    &|root| {
+                        walks.set(walks.get() + 1);
+                        subtree(&over_limit, root)
+                    },
+                    &|_| {
+                        mode_reads.set(mode_reads.get() + 1);
+                        None
+                    },
+                ),
+                Front::Interactive
+            );
+            assert_eq!(walks.get(), RELAYS_MAX + 1);
+            assert_eq!(mode_reads.get(), RELAYS_MAX);
+        }
+    }
+
+    #[test]
+    fn relay_with_no_inner_front_group_reads_from_modes_alone() {
+        let outer = 100;
+        let inner = 200;
+        let outer_terminal = Some(Terminal {
+            device: outer,
+            front: Some(group(200)),
+        });
+        let inner_terminal = Some(Terminal {
+            device: inner,
+            front: None,
+        });
+        let tree = vec![
+            node(100, 1, 100, "fish", outer_terminal),
+            node(200, 100, 200, "sudo", outer_terminal),
+            node(201, 200, 201, "sudo", inner_terminal),
+        ];
+        assert_eq!(
+            of_terminal_with(
+                KEYS,
+                outer,
+                pid(100),
+                group(200),
+                &|root| subtree(&tree, root),
+                &|_| None,
+            ),
+            Front::Working
+        );
+        assert_eq!(
+            of_terminal_with(
+                KEYS,
+                outer,
+                pid(100),
+                group(200),
+                &|root| subtree(&tree, root),
+                &|_| Some(HIDDEN),
+            ),
+            Front::Asking
         );
     }
 }
