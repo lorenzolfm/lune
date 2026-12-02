@@ -185,8 +185,9 @@ impl Top {
     }
 
     pub fn of(key: char) -> Option<Top> {
-        let command = Action::sidebar().find(|(_, own)| *own == key);
-        let command = command.and_then(|(action, _)| Command::of(action));
+        let command = Command::ALL
+            .into_iter()
+            .find(|command| command.key() == key);
         Top::moves(key).or_else(|| command.map(Top::Command))
     }
 }
@@ -1239,7 +1240,7 @@ enum Offer<'t> {
     Ask,
     FileIssue(Repository),
     Log(LogCommand),
-    Unread(&'t Listed, ViewId),
+    Unread(ProjectId, ViewId),
     Quit,
 }
 
@@ -1257,25 +1258,22 @@ pub struct WorktreeRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ViewKind {
+pub struct ShelvedTerminal {
+    pub id: ViewId,
+    pub folder: Box<Folder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewRow {
     Terminal {
         key: TerminalKey,
-        id: Option<ViewId>,
         ran: Ran,
+        shelved: Option<ShelvedTerminal>,
     },
-    Browser(ViewId),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ViewRow {
-    pub kind: ViewKind,
-    pub cwd: Cwd,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Cwd {
-    Unsaid,
-    At(Box<Folder>),
+    Browser {
+        id: ViewId,
+        shelved: Option<Box<Folder>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1285,26 +1283,6 @@ pub struct Folder {
     pub repository: Option<String>,
     pub pull_request: Option<PullRequest>,
     pub issue: Option<Issue>,
-}
-
-impl Cwd {
-    #[must_use]
-    pub fn of(said: Option<Directory>, found: impl FnOnce(Directory) -> Folder) -> Cwd {
-        let Some(dir) = said else {
-            return Cwd::Unsaid;
-        };
-        let folder = found(dir.clone());
-        assert_eq!(folder.dir, dir, "a view's folder is the one its cwd says");
-        Cwd::At(Box::new(folder))
-    }
-
-    #[must_use]
-    pub fn at(&self) -> Option<&Folder> {
-        match self {
-            Cwd::At(folder) => Some(&**folder),
-            Cwd::Unsaid => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1513,16 +1491,14 @@ impl Context {
                 Focus::Machine | Focus::Project(_) => return None,
             },
             Action::CloseTerminal => match self.view_at() {
-                Some(at) if matches!(at.view.kind, ViewKind::Terminal { .. }) => {
-                    Offer::CloseView(at)
-                }
+                Some(at) if matches!(at.view, ViewRow::Terminal { .. }) => Offer::CloseView(at),
                 _ => return None,
             },
             Action::RenameTerminal => match self.view_row() {
-                Some(ViewRow {
-                    kind: ViewKind::Terminal { id: Some(id), .. },
+                Some(ViewRow::Terminal {
+                    shelved: Some(shelved),
                     ..
-                }) => Offer::Typed(Typing::Rename(Renames::Terminal(*id))),
+                }) => Offer::Typed(Typing::Rename(Renames::Terminal(shelved.id))),
                 _ => return None,
             },
             Action::ReviveTerminal => Offer::Shortcut(Shortcut::Revive),
@@ -1537,9 +1513,12 @@ impl Context {
             },
             Action::UnreadTerminal => match &self.focus {
                 Focus::View { worktree, view, .. }
-                    if let ViewKind::Terminal { id: Some(id), .. } = view.kind =>
+                    if let ViewRow::Terminal {
+                        shelved: Some(shelved),
+                        ..
+                    } = &**view =>
                 {
-                    Offer::Unread(worktree.place.project.listed(), id)
+                    Offer::Unread(worktree.place.project.id(), shelved.id)
                 }
                 _ => return None,
             },
@@ -1656,18 +1635,16 @@ impl Context {
             },
             Action::FixLast => {
                 let at = self.view_at()?;
-                match &at.view.kind {
-                    ViewKind::Terminal { key, ran, .. } => Offer::Last(at, *key, ran, Last::Fix),
-                    ViewKind::Browser(_) => return None,
+                match at.view {
+                    ViewRow::Terminal { key, ran, .. } => Offer::Last(at, *key, ran, Last::Fix),
+                    ViewRow::Browser { .. } => return None,
                 }
             }
             Action::ExplainLast => {
                 let at = self.view_at()?;
-                match &at.view.kind {
-                    ViewKind::Terminal { key, ran, .. } => {
-                        Offer::Last(at, *key, ran, Last::Explain)
-                    }
-                    ViewKind::Browser(_) => return None,
+                match at.view {
+                    ViewRow::Terminal { key, ran, .. } => Offer::Last(at, *key, ran, Last::Explain),
+                    ViewRow::Browser { .. } => return None,
                 }
             }
             Action::NewBrowser => match &self.focus {
@@ -1683,13 +1660,17 @@ impl Context {
                 Focus::Machine | Focus::Project(_) => return None,
             },
             Action::CloseBrowser => match self.view_at() {
-                Some(at) if matches!(at.view.kind, ViewKind::Browser(_)) => Offer::CloseView(at),
+                Some(at) if matches!(at.view, ViewRow::Browser { .. }) => Offer::CloseView(at),
                 _ => return None,
             },
             Action::UnreadBrowser => match &self.focus {
-                Focus::View { worktree, view, .. } if let ViewKind::Browser(id) = view.kind => {
-                    view.cwd.at()?;
-                    Offer::Unread(worktree.place.project.listed(), id)
+                Focus::View { worktree, view, .. }
+                    if let ViewRow::Browser {
+                        id,
+                        shelved: Some(_),
+                    } = &**view =>
+                {
+                    Offer::Unread(worktree.place.project.id(), *id)
                 }
                 _ => return None,
             },
@@ -1697,7 +1678,7 @@ impl Context {
             Action::BriefThis => Offer::Brief(self.brief_session()),
             Action::BriefHighlighted => match &self.focus {
                 Focus::View { worktree, view, .. }
-                    if let ViewKind::Terminal { key, .. } = &view.kind =>
+                    if let ViewRow::Terminal { key, .. } = &**view =>
                 {
                     let session = worktree.place.project.listed().name().session().clone();
                     Offer::Brief(Briefed::Agent(self.machine.clone(), session, *key))
@@ -1788,7 +1769,7 @@ impl Context {
                 branch: Some(branch),
                 repository: Some(_),
                 ..
-            }) = view.cwd.at()
+            }) = view.cwd()
         {
             let beside = Beside {
                 session: worktree.place.project.listed().clone(),
@@ -1821,8 +1802,7 @@ impl Context {
     fn pull_request(&self) -> Option<&PullRequest> {
         match &self.focus {
             Focus::View { worktree, view, .. } => view
-                .cwd
-                .at()
+                .cwd()
                 .and_then(|folder| folder.pull_request.as_ref())
                 .or(worktree.pull_request.as_ref()),
             Focus::Worktree { worktree, .. } => worktree.pull_request.as_ref(),
@@ -1833,8 +1813,7 @@ impl Context {
     fn issue(&self) -> Option<&Issue> {
         match &self.focus {
             Focus::View { worktree, view, .. } => view
-                .cwd
-                .at()
+                .cwd()
                 .and_then(|folder| folder.issue.as_ref())
                 .or(worktree.issue.as_ref()),
             Focus::Worktree { worktree, .. } => worktree.issue.as_ref(),
@@ -1850,7 +1829,7 @@ impl Context {
     #[must_use]
     pub fn cwd(&self) -> Option<&Directory> {
         match &self.focus {
-            Focus::View { view, .. } => view.cwd.at().map(|folder| &folder.dir),
+            Focus::View { view, .. } => view.cwd().map(|folder| &folder.dir),
             Focus::Worktree { worktree, .. } => Some(&worktree.folder),
             Focus::Machine | Focus::Project(_) => None,
         }
@@ -1866,7 +1845,7 @@ impl Context {
                 dir,
                 repository: Some(repository),
                 ..
-            }) = row.cwd.at()
+            }) = row.cwd()
         {
             return Some((dir, repository.as_str()));
         }
@@ -1897,7 +1876,7 @@ impl Context {
     #[must_use]
     pub fn branch(&self) -> Option<&str> {
         match &self.focus {
-            Focus::View { view, .. } => view.cwd.at()?.branch.as_ref().map(Said::as_str),
+            Focus::View { view, .. } => view.cwd()?.branch.as_ref().map(Said::as_str),
             Focus::Worktree { worktree, .. } => worktree.branch.as_ref().map(Said::as_str),
             Focus::Machine | Focus::Project(_) => None,
         }
@@ -1925,19 +1904,16 @@ pub fn spelled(action: Action, origin: Origin) -> String {
     if let Some((code, modifiers)) = action.chord() {
         return Label::Key(code, modifiers).to_string();
     }
+    if origin == Origin::Sidebar
+        && let Some(key) = action.sidebar_key()
+    {
+        return key.to_string();
+    }
     let (code, modifiers) = actions::MENU;
     let menu = Label::Key(code, modifiers);
     match (action.placement(), origin) {
-        (
-            Placement::Leaf {
-                sidebar: Some(key), ..
-            }
-            | Placement::Sub {
-                sidebar: Some(key), ..
-            },
-            Origin::Sidebar,
-        )
-        | (Placement::Sidebar(key) | Placement::Pasted(key), _) => key.to_string(),
+        (Placement::Sidebar(command), _) => command.key().to_string(),
+        (Placement::Pasted(key), _) => key.to_string(),
         (Placement::Leaf { domain, .. }, Origin::Sidebar) => format!("m {}", domain.key()),
         (Placement::Leaf { domain, .. }, Origin::Views) => format!("{menu} {}", domain.key()),
         (Placement::Sub { domain, key, .. }, Origin::Sidebar) => {
@@ -2107,20 +2083,25 @@ fn github_issue_link(issue: Option<&Issue>) -> Result<Link, String> {
 impl ViewRow {
     #[must_use]
     pub fn view(&self) -> ViewKey {
-        match &self.kind {
-            ViewKind::Terminal { key, .. } => ViewKey::Terminal(*key),
-            ViewKind::Browser(id) => ViewKey::Browser(*id),
+        match self {
+            ViewRow::Terminal { key, .. } => ViewKey::Terminal(*key),
+            ViewRow::Browser { id, .. } => ViewKey::Browser(*id),
+        }
+    }
+
+    #[must_use]
+    pub fn cwd(&self) -> Option<&Folder> {
+        match self {
+            ViewRow::Terminal { shelved, .. } => shelved.as_ref().map(|it| &*it.folder),
+            ViewRow::Browser { shelved, .. } => shelved.as_deref(),
         }
     }
 
     fn folder(&self) -> Result<&Folder, String> {
         let view = view_named(self.view());
-        match &self.cwd {
-            Cwd::At(folder) => Ok(&**folder),
-            Cwd::Unsaid => Err(format!(
-                "menu: lune does not know yet where {view} works; try again in a moment"
-            )),
-        }
+        self.cwd().ok_or_else(|| {
+            format!("menu: lune does not know yet where {view} works; try again in a moment")
+        })
     }
 }
 
@@ -2128,6 +2109,17 @@ pub enum Did {
     Stays(Menu, Wants),
     Pulls(Pulling),
     Closed(Done),
+}
+
+pub enum MenuDid {
+    Did(Box<Did>),
+    Unread(Machine, ProjectId, ViewId),
+}
+
+impl From<Did> for MenuDid {
+    fn from(did: Did) -> Self {
+        MenuDid::Did(Box::new(did))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2291,7 +2283,6 @@ pub enum Done {
     Said(String),
     Rename(Machine, Rename),
     Log(LogCommand),
-    Unread(Machine, Listed, ViewId),
     Quit,
 }
 
@@ -2429,7 +2420,7 @@ impl Menu {
         action: Action,
         agent: Picked,
         begun: Begun,
-    ) -> Did {
+    ) -> MenuDid {
         let offer = context
             .offer(action)
             .expect("the palette lists only actions its context fits");
@@ -2546,7 +2537,7 @@ impl InteractiveMenu {
         mut keys: Keys,
         offer: Offer<'_>,
         begun: Begun,
-    ) -> Did {
+    ) -> MenuDid {
         let stays = |stage: InteractiveStage, wants: Wants| {
             Did::Stays(
                 Menu::Interactive(InteractiveMenu {
@@ -2588,7 +2579,7 @@ impl InteractiveMenu {
             )
         };
         let wrong = |reason: String| Did::Closed(Done::Wrong(reason));
-        match offer {
+        let did = match offer {
             Offer::SearchSkills(where_in) => {
                 let dir = match where_in {
                     SkillsIn::View(row) => row.beside().map(|beside| beside.cwd),
@@ -2637,8 +2628,7 @@ impl InteractiveMenu {
                     ChecksIn::View(at) => at.beside().and_then(|beside| {
                         let pull_request = at
                             .view
-                            .cwd
-                            .at()
+                            .cwd()
                             .and_then(|folder| folder.pull_request.as_ref())
                             .or(at.worktree.pull_request.as_ref());
                         let page = open_pull_page(pull_request, &view_named(at.view_key()))?;
@@ -2790,16 +2780,15 @@ impl InteractiveMenu {
             Offer::Ask => Did::Closed(Done::Ask(Box::new(context.clone()))),
             Offer::FileIssue(repository) => Did::Closed(Done::Issue(repository)),
             Offer::Log(command) => Did::Closed(Done::Log(command)),
-            Offer::Unread(listed, view) => Did::Closed(Done::Unread(
-                context.machine().clone(),
-                listed.clone(),
-                view,
-            )),
+            Offer::Unread(project, view) => {
+                return MenuDid::Unread(context.machine().clone(), project, view);
+            }
             Offer::Quit => Did::Closed(Done::Quit),
-        }
+        };
+        MenuDid::from(did)
     }
 
-    pub fn key(self, key: &KeyEvent) -> Did {
+    pub fn key(self, key: &KeyEvent) -> MenuDid {
         let InteractiveMenu {
             number,
             context,
@@ -2825,7 +2814,7 @@ impl InteractiveMenu {
                 wants,
             )
         };
-        match stage {
+        let did = match stage {
             InteractiveStage::Choosing(mut keys) => match keys.key(key) {
                 Pressed::Close => Did::Closed(Done::Nothing),
                 Pressed::Switched(agent) if let Some(search) = keys.search_mut() => {
@@ -2862,7 +2851,9 @@ impl InteractiveMenu {
                     }
                 }
                 Pressed::Act(action) => match context.offer(action) {
-                    Some(offer) => InteractiveMenu::act(number, &context, keys, offer, Begun::Menu),
+                    Some(offer) => {
+                        return InteractiveMenu::act(number, &context, keys, offer, Begun::Menu);
+                    }
                     None => stays(InteractiveStage::Choosing(keys), Wants::Nothing),
                 },
             },
@@ -2977,7 +2968,8 @@ impl InteractiveMenu {
                     Wants::Nothing,
                 ),
             },
-        }
+        };
+        MenuDid::from(did)
     }
 
     pub fn planned(self, plan: Result<Plan, String>) -> Did {
@@ -3031,7 +3023,7 @@ impl InteractiveMenu {
 
     pub fn reran(&mut self, ran: Ran) {
         if let Focus::View { view, .. } = &mut self.context.focus
-            && let ViewKind::Terminal { ran: current, .. } = &mut view.kind
+            && let ViewRow::Terminal { ran: current, .. } = &mut **view
         {
             *current = ran;
         }
@@ -3046,14 +3038,14 @@ impl InteractiveMenu {
         }
     }
 
-    pub fn pick(mut self, name: &Name) -> Did {
+    pub fn pick(mut self, name: &Name) -> MenuDid {
         if let InteractiveStage::Choosing(keys) = &mut self.stage
             && let Some(search) = keys.search_mut()
             && search.select(name)
         {
             return self.key(&KeyEvent::from(KeyCode::Enter));
         }
-        Did::Stays(Menu::Interactive(self), Wants::Nothing)
+        MenuDid::from(Did::Stays(Menu::Interactive(self), Wants::Nothing))
     }
 
     pub fn scroll(&mut self, by: isize) {
@@ -4426,7 +4418,10 @@ impl AllKeys {
             };
             keys.iter().map(row).collect()
         };
-        let sidebar = Action::sidebar().map(|(action, key)| KeysRow::of(action, key.to_string()));
+        let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
+            keys: command.key().to_string(),
+            does: command.name().to_owned(),
+        });
         let mut commands = Vec::new();
         for domain in Domain::ALL {
             for action in domain.actions() {
@@ -4859,13 +4854,21 @@ mod tests {
     }
 
     fn row_in(folder: Folder) -> ViewRow {
-        ViewRow {
-            kind: ViewKind::Terminal {
-                key: at(4),
-                id: None,
-                ran: Ran::Unhooked,
-            },
-            cwd: Cwd::At(Box::new(folder)),
+        ViewRow::Terminal {
+            key: at(4),
+            ran: Ran::Unhooked,
+            shelved: Some(ShelvedTerminal {
+                id: terminal(),
+                folder: Box::new(folder),
+            }),
+        }
+    }
+
+    fn unshelved_row() -> ViewRow {
+        ViewRow::Terminal {
+            key: at(4),
+            ran: Ran::Unhooked,
+            shelved: None,
         }
     }
 
@@ -4875,7 +4878,7 @@ mod tests {
 
     fn row_ran(ran: Ran) -> ViewRow {
         let mut row = row();
-        if let ViewKind::Terminal { ran: current, .. } = &mut row.kind {
+        if let ViewRow::Terminal { ran: current, .. } = &mut row {
             *current = ran;
         }
         row
@@ -4887,7 +4890,7 @@ mod tests {
         row: ViewRow,
         arranged: Option<Arranged>,
     ) -> Context {
-        let folder = row.cwd.at();
+        let folder = row.cwd();
         let worktree = WorktreeRow {
             place,
             name: "main".to_owned(),
@@ -4924,14 +4927,7 @@ mod tests {
     }
 
     fn own_row() -> ViewRow {
-        ViewRow {
-            kind: ViewKind::Terminal {
-                key: at(4),
-                id: Some(terminal()),
-                ran: Ran::Unhooked,
-            },
-            ..row()
-        }
+        row()
     }
 
     fn own_view_on(on: Machine) -> Context {
@@ -5007,53 +5003,73 @@ mod tests {
         }
     }
 
-    fn open_menu(context: Context, key: Option<char>, agent: Picked) -> Did {
+    fn open_menu(context: Context, key: Option<char>, agent: Picked) -> MenuDid {
         let menu = InteractiveMenu::new(id(), context, agent);
         match key {
             Some(key) => menu.key(&char(key)),
-            None => Did::Stays(Menu::Interactive(menu), Wants::Nothing),
+            None => MenuDid::from(Did::Stays(Menu::Interactive(menu), Wants::Nothing)),
         }
     }
 
-    fn opened(context: Context, key: Option<char>) -> Did {
+    fn opened(context: Context, key: Option<char>) -> MenuDid {
         open_menu(context, key, PICKED)
     }
 
-    fn stays(did: Did) -> (InteractiveMenu, Wants) {
-        match did {
-            Did::Stays(Menu::Interactive(menu), wants) => (menu, wants),
-            Did::Stays(Menu::Waiting(_), wants) => {
-                panic!("the menu is waiting, wanting {wants:?}")
+    fn stays(did: impl Into<MenuDid>) -> (InteractiveMenu, Wants) {
+        match did.into() {
+            MenuDid::Did(did) => match *did {
+                Did::Stays(Menu::Interactive(menu), wants) => (menu, wants),
+                Did::Stays(Menu::Waiting(_), wants) => {
+                    panic!("the menu is waiting, wanting {wants:?}")
+                }
+                Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
+                Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
+            },
+            MenuDid::Unread(on, project, view) => {
+                panic!("the menu toggled unread on ({on:?}, {project}, {view})")
             }
-            Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
-            Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
 
-    fn waits(did: Did) -> (WaitingMenu, Wants) {
-        match did {
-            Did::Stays(Menu::Waiting(menu), wants) => (menu, wants),
-            Did::Stays(Menu::Interactive(_), wants) => {
-                panic!("the menu stayed interactive, wanting {wants:?}")
+    fn waits(did: impl Into<MenuDid>) -> (WaitingMenu, Wants) {
+        match did.into() {
+            MenuDid::Did(did) => match *did {
+                Did::Stays(Menu::Waiting(menu), wants) => (menu, wants),
+                Did::Stays(Menu::Interactive(_), wants) => {
+                    panic!("the menu stayed interactive, wanting {wants:?}")
+                }
+                Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
+                Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
+            },
+            MenuDid::Unread(on, project, view) => {
+                panic!("the menu toggled unread on ({on:?}, {project}, {view})")
             }
-            Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
-            Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
 
-    fn pulls(did: Did) -> (WaitingMenu, PullWants) {
-        match did {
-            Did::Pulls(pulling) => pulling.into_parts(),
-            Did::Stays(_, wants) => panic!("the menu stays, wanting {wants:?}"),
-            Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
+    fn pulls(did: impl Into<MenuDid>) -> (WaitingMenu, PullWants) {
+        match did.into() {
+            MenuDid::Did(did) => match *did {
+                Did::Pulls(pulling) => pulling.into_parts(),
+                Did::Stays(_, wants) => panic!("the menu stays, wanting {wants:?}"),
+                Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
+            },
+            MenuDid::Unread(on, project, view) => {
+                panic!("the menu toggled unread on ({on:?}, {project}, {view})")
+            }
         }
     }
 
-    fn closed(did: Did) -> Done {
-        match did {
-            Did::Closed(done) => done,
-            Did::Stays(_, wants) => panic!("the menu stays open, wanting {wants:?}"),
-            Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
+    fn closed(did: impl Into<MenuDid>) -> Done {
+        match did.into() {
+            MenuDid::Did(did) => match *did {
+                Did::Closed(done) => done,
+                Did::Stays(_, wants) => panic!("the menu stays open, wanting {wants:?}"),
+                Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
+            },
+            MenuDid::Unread(on, project, view) => {
+                panic!("the menu toggled unread on ({on:?}, {project}, {view})")
+            }
         }
     }
 
@@ -5360,9 +5376,9 @@ mod tests {
         );
         let browser = view_context_of(
             Machine::Local,
-            ViewRow {
-                kind: ViewKind::Browser(ViewId::of(30).unwrap()),
-                ..row()
+            ViewRow::Browser {
+                id: ViewId::of(30).unwrap(),
+                shelved: Some(Box::new(folder())),
             },
         );
         let contexts = [
@@ -5806,13 +5822,7 @@ mod tests {
             refused(pull_row(State::Closed)),
             wrong("menu: !328 is closed")
         );
-        let unsaid = view_context_of(
-            Machine::Local,
-            ViewRow {
-                cwd: Cwd::Unsaid,
-                ..row()
-            },
-        );
+        let unsaid = view_context_of(Machine::Local, unshelved_row());
         assert!(matches!(refused(unsaid), Done::Wrong(_)));
     }
 
@@ -5897,13 +5907,7 @@ mod tests {
                 ..folder()
             }),
         );
-        let nowhere = view_context_of(
-            Machine::Local,
-            ViewRow {
-                cwd: Cwd::Unsaid,
-                ..row()
-            },
-        );
+        let nowhere = view_context_of(Machine::Local, unshelved_row());
         for row in [
             session_row(),
             Context::of_machine(Machine::Local, Origin::Sidebar),
@@ -6057,7 +6061,9 @@ mod tests {
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
             [" _", " its new name; with none, it"]
         );
-        assert!(!view_row().fits(Action::RenameTerminal));
+        let unshelved = view_context_of(Machine::Local, unshelved_row());
+        assert!(!unshelved.fits(Action::RenameTerminal));
+        assert!(!unshelved.fits(Action::UnreadTerminal));
         assert!(!local_header().fits(Action::RenameTerminal));
         assert!(!remote_header().fits(Action::RenameProject));
     }
@@ -6198,13 +6204,7 @@ mod tests {
                 ..folder()
             }),
         );
-        let unplaced = view_context_of(
-            Machine::Local,
-            ViewRow {
-                cwd: Cwd::Unsaid,
-                ..row()
-            },
-        );
+        let unplaced = view_context_of(Machine::Local, unshelved_row());
         for context in [
             outside,
             unplaced,
@@ -6480,13 +6480,7 @@ mod tests {
 
     #[test]
     fn a_menu_that_cannot_open_beside_its_row_says_why() {
-        let unsaid = view_context_of(
-            Machine::Local,
-            ViewRow {
-                cwd: Cwd::Unsaid,
-                ..row()
-            },
-        );
+        let unsaid = view_context_of(Machine::Local, unshelved_row());
         let (menu, _) = stays(opened(unsaid, Some('c')));
         let done = closed(menu.key(&char('/')));
         assert!(matches!(done, Done::Wrong(why) if why.contains("where terminal 4 works")));
@@ -7769,9 +7763,9 @@ mod tests {
             pull_request: None,
             issue: None,
         };
-        let browser_row = ViewRow {
-            kind: ViewKind::Browser(ViewId::of(30).unwrap()),
-            cwd: Cwd::At(Box::new(folder)),
+        let browser_row = ViewRow::Browser {
+            id: ViewId::of(30).unwrap(),
+            shelved: Some(Box::new(folder)),
         };
         let context = view_context_at(Machine::Local, worktree, browser_row, Some(Arranged::Tabs));
         let (menu, _) = stays(opened(context, Some('o')));
@@ -7809,13 +7803,13 @@ mod tests {
             pull_request: None,
             issue: None,
         };
-        let row = ViewRow {
-            kind: ViewKind::Browser(ViewId::of(30).unwrap()),
-            cwd: Cwd::At(Box::new(folder)),
+        let row = ViewRow::Browser {
+            id: ViewId::of(30).unwrap(),
+            shelved: Some(Box::new(folder)),
         };
-        let unsaid = ViewRow {
-            cwd: Cwd::Unsaid,
-            ..row.clone()
+        let unsaid = ViewRow::Browser {
+            id: ViewId::of(30).unwrap(),
+            shelved: None,
         };
         assert_eq!(
             unsaid.folder().err().as_deref(),

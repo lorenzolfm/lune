@@ -3669,7 +3669,7 @@ mod tests {
 
     use super::*;
     use crate::close::Doing;
-    use crate::menu::{Cwd, Folder, Ran, ViewKind, ViewRow, WorktreeRow};
+    use crate::menu::{Folder, Ran, ShelvedTerminal, ViewRow, WorktreeRow};
     use crate::spots::Hit;
     use lune_domain::projects::ViewId;
 
@@ -3900,19 +3900,19 @@ mod tests {
     }
 
     fn fix_view_row() -> ViewRow {
-        ViewRow {
-            kind: ViewKind::Terminal {
-                key: terminal_key(3),
-                id: ViewId::of(3),
-                ran: Ran::Unhooked,
-            },
-            cwd: Cwd::At(Box::new(Folder {
-                dir: directory("/home/you/fix"),
-                branch: None,
-                repository: None,
-                pull_request: None,
-                issue: None,
-            })),
+        ViewRow::Terminal {
+            key: terminal_key(3),
+            ran: Ran::Unhooked,
+            shelved: Some(ShelvedTerminal {
+                id: ViewId::of(3).unwrap(),
+                folder: Box::new(Folder {
+                    dir: directory("/home/you/fix"),
+                    branch: None,
+                    repository: None,
+                    pull_request: None,
+                    issue: None,
+                }),
+            }),
         }
     }
 
@@ -6389,9 +6389,9 @@ mod tests {
 
     #[test]
     fn a_browser_palette_drills_into_browser_group_and_names_itself_browser() {
-        let browser = ViewRow {
-            kind: ViewKind::Browser(ViewId::of(30).unwrap()),
-            cwd: Cwd::At(Box::new(Folder {
+        let browser = ViewRow::Browser {
+            id: ViewId::of(30).unwrap(),
+            shelved: Some(Box::new(Folder {
                 dir: directory("/home/you/fix"),
                 branch: None,
                 repository: None,
@@ -6463,51 +6463,53 @@ mod tests {
             );
         }
 
-        let browser = ViewRow {
-            kind: ViewKind::Browser(ViewId::of(30).unwrap()),
-            cwd: Cwd::At(Box::new(Folder {
-                dir: directory("/home/you/fix"),
-                branch: None,
-                repository: None,
-                pull_request: None,
-                issue: None,
-            })),
-        };
-        let browser_context = Context::of_view(
-            Machine::Local,
-            directory("/home/you"),
-            fix_worktree_row(),
-            browser,
-            Origin::Views,
-        );
-        let mut picker = palette_on(
-            works(),
-            Palette {
-                context: browser_context.clone(),
-                agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
-            },
-        );
-        typed(&mut picker, "unread");
-        let (_, lit) = shown_actions(&picker);
-        assert!(
-            lit.as_deref()
-                .is_some_and(|line| line.starts_with("Browser")),
-            "on a browser view, typing unread surfaces Browser: {lit:?}"
-        );
-        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-        typed(&mut picker, "unread");
-        assert_eq!(
-            keyed_action(&picker),
-            ("Unread".to_owned(), "Alt a o u".to_owned())
-        );
-        assert_eq!(
-            press(&mut picker, KeyCode::Enter),
-            Picked::Menu {
-                context: browser_context,
-                action: Action::UnreadBrowser,
-                agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
-            }
-        );
+        for (origin, expected_unread) in [(Origin::Views, "Alt a o u"), (Origin::Sidebar, "u")] {
+            let browser = ViewRow::Browser {
+                id: ViewId::of(30).unwrap(),
+                shelved: Some(Box::new(Folder {
+                    dir: directory("/home/you/fix"),
+                    branch: None,
+                    repository: None,
+                    pull_request: None,
+                    issue: None,
+                })),
+            };
+            let browser_context = Context::of_view(
+                Machine::Local,
+                directory("/home/you"),
+                fix_worktree_row(),
+                browser,
+                origin,
+            );
+            let mut picker = palette_on(
+                works(),
+                Palette {
+                    context: browser_context.clone(),
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                },
+            );
+            typed(&mut picker, "unread");
+            let (_, lit) = shown_actions(&picker);
+            assert!(
+                lit.as_deref()
+                    .is_some_and(|line| line.starts_with("Browser")),
+                "{origin:?}: on a browser view, typing unread surfaces Browser: {lit:?}"
+            );
+            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+            typed(&mut picker, "unread");
+            assert_eq!(
+                keyed_action(&picker),
+                ("Unread".to_owned(), expected_unread.to_owned())
+            );
+            assert_eq!(
+                press(&mut picker, KeyCode::Enter),
+                Picked::Menu {
+                    context: browser_context,
+                    action: Action::UnreadBrowser,
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                }
+            );
+        }
 
         for (domain_query, sub_query, expected) in [
             ("git", "open pr", Action::OpenPull),

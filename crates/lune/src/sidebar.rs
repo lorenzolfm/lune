@@ -73,9 +73,10 @@ use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
-    self, AllKeys, Begun, Briefed, Choice, Context, Cwd, Did, Done, Focus, Folder, Hint,
-    InteractiveMenu, Label, Menu, MenuId, Origin, ProjectTarget, PullTarget, PullWants, Pulling,
-    Pulls, Ran, Rename, Top, ViewKind, ViewRow, WaitingMenu, Wants, Watched, WorktreeRow,
+    self, AllKeys, Begun, Briefed, Choice, Context, Did, Done, Focus, Folder, Hint,
+    InteractiveMenu, Label, Menu, MenuDid, MenuId, Origin, ProjectTarget, PullTarget, PullWants,
+    Pulling, Pulls, Ran, Rename, ShelvedTerminal, Top, ViewRow, WaitingMenu, Wants, Watched,
+    WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
@@ -1889,10 +1890,11 @@ fn view_id_of(shelves: &[Shelf], on: &Machine, listed: &Listed, view: ViewKey) -
     }
 }
 
-fn has_view(shelves: &[Shelf], on: &Machine, listed: &Listed, view_id: ViewId) -> bool {
-    shelf(shelves, on)
+fn has_view(shelves: &[Shelf], on: &Machine, project: ProjectId, view_id: ViewId) -> bool {
+    shelves
         .iter()
-        .find(|it| it.listed() == listed)
+        .find(|shelf| shelf.machine == *on)
+        .and_then(|shelf| shelf.known(project))
         .is_some_and(|known| known.has_view(view_id))
 }
 
@@ -2670,8 +2672,9 @@ pub struct SidebarState {
     shelves: Vec<Shelf>,
     unheard: Vec<Unheard>,
     tickets: u64,
-    here_key: Option<Key>,
-    finished: HashMap<Key, SystemTime>,
+    here_key: Option<(Machine, Key)>,
+    dwelling_on: Option<(Machine, Key)>,
+    finished: HashMap<(Machine, Key), SystemTime>,
     view_titles: HashMap<Machine, HashMap<WorktreeId, BTreeMap<ViewId, String>>>,
     view_titles_revision: u64,
     rows: Vec<Row>,
@@ -3505,8 +3508,8 @@ impl Sidebar {
         self.edit(|state| state.act_in_menu(context, action, agent, Begun::Menu, wall))
     }
 
-    pub fn chained(&mut self, done: Done, origin: Origin, wall: SystemTime) -> Asked {
-        self.edit(|state| state.chained(done, origin, wall))
+    pub fn chained(&mut self, done: Done, origin: Origin) -> Asked {
+        self.edit(|state| state.chained(done, origin))
     }
 
     #[must_use]
@@ -3674,6 +3677,7 @@ impl SidebarState {
             unheard: Vec::new(),
             tickets: 0,
             here_key: None,
+            dwelling_on: None,
             finished: HashMap::new(),
             view_titles: HashMap::new(),
             view_titles_revision: 0,
@@ -3882,14 +3886,23 @@ impl SidebarState {
             self.rebuild(now.system);
             changed = true;
         }
-        let here = self.here_key.filter(|_| watched);
+        let here_entry = self.here_key.as_ref().filter(|_| watched);
+        let here = here_entry.map(|(_, key)| *key);
+        let prev = self.dwelling_on.as_ref();
         let finished = &self.finished;
         let Dwell { rows, lost } = self.news.dwell(
             here,
-            |key| finished.get(&key).copied(),
+            |key| {
+                let machine = here_entry
+                    .filter(|(_, at)| *at == key)
+                    .or_else(|| prev.filter(|(_, at)| *at == key))
+                    .map(|(machine, _)| machine)?;
+                finished.get(&(machine.clone(), key)).copied()
+            },
             now.system,
             now.steady,
         );
+        self.dwelling_on = here_entry.cloned();
         if rows {
             self.rebuild(now.system);
             changed = true;
@@ -5027,7 +5040,8 @@ impl SidebarState {
         let (seated, sits_on) = (self.seated_in(), self.on().clone());
         let here_key = here_view
             .as_ref()
-            .and_then(|place| news_key(&self.shelves, &sits_on, place));
+            .and_then(|place| news_key(&self.shelves, &sits_on, place))
+            .map(|key| (sits_on.clone(), key));
         let mut due: Option<SystemTime> = None;
         let listed = machines(host, &self.shelves);
         let unlisted_machines = listed.left_out;
@@ -5042,7 +5056,7 @@ impl SidebarState {
             | Mode::Afloat { .. } => None,
         };
         let finder = term.and_then(|term| Finder::of(term, typos));
-        let mut finished: HashMap<Key, SystemTime> = HashMap::new();
+        let mut finished: HashMap<(Machine, Key), SystemTime> = HashMap::new();
         let mut view_titles: HashMap<Machine, HashMap<WorktreeId, BTreeMap<ViewId, String>>> =
             HashMap::new();
         let mut counts = Counts::default();
@@ -5120,7 +5134,9 @@ impl SidebarState {
                     for view in worktree.shown() {
                         counts.views += 1;
                         let key = listed.key(view.id());
-                        let here = on && here_key == Some(key);
+                        let here = here_key.as_ref().is_some_and(|(at_machine, at_key)| {
+                            *at_machine == machine && *at_key == key
+                        });
                         let unread = self.news.is_unread(key);
                         let terminal = match view {
                             KnownShown::Terminal(terminal) => terminal,
@@ -5138,7 +5154,7 @@ impl SidebarState {
                         if let Some(agent) = agent(terminal) {
                             let (marked, done) = agent_marked(&self.news, agent, key, here);
                             if let Some(done) = done {
-                                finished.insert(key, done);
+                                finished.insert((machine.clone(), key), done);
                             }
                             let label = label(Some(agent), terminal);
                             by_view.push(Shows::Terminal {
@@ -5165,7 +5181,7 @@ impl SidebarState {
                         let mut shell = Marked::of_shell(doing, now);
                         let ended = shell.as_ref().and_then(|(shell, _)| shell.ended());
                         if let Some(ended) = ended {
-                            finished.insert(key, ended);
+                            finished.insert((machine.clone(), key), ended);
                             if here || !self.news.is_new(key, Some(ended)) {
                                 shell = None;
                             }
@@ -6275,7 +6291,7 @@ impl SidebarState {
         let Focus::View { worktree, view, .. } = context.focus() else {
             return None;
         };
-        let ViewKind::Terminal { key, .. } = view.kind else {
+        let ViewRow::Terminal { key, .. } = **view else {
             return None;
         };
         let machine = context.machine();
@@ -6362,33 +6378,7 @@ impl SidebarState {
     fn view_row_of(&self, machine: &Machine, place: &ViewPlace) -> ViewRow {
         let (session, view) = (place.listed(), place.view);
         let seen = self.seen(machine);
-        let view_id = view_id_of(&self.shelves, machine, session, view);
-        let (dir, kind) = match view {
-            ViewKey::Terminal(key) => {
-                let dir = self
-                    .terminal_of(machine, session, key)
-                    .map(|shown| Directory::from(&shown.cwd));
-                let ran = self.ran_in(machine, session, key);
-                (
-                    dir,
-                    ViewKind::Terminal {
-                        key,
-                        id: view_id,
-                        ran,
-                    },
-                )
-            }
-            ViewKey::Browser(id) => (
-                self.browser_folder_of(machine, session, id),
-                ViewKind::Browser(id),
-            ),
-        };
-        assert_eq!(
-            dir.is_some(),
-            view_id.is_some(),
-            "view folder and id resolve together"
-        );
-        let cwd = Cwd::of(dir, |dir| {
+        let folder_of = |dir: Directory| {
             let (branch, repository) = git_in(seen.as_ref(), &dir);
             let pull_request = seen
                 .as_ref()
@@ -6396,15 +6386,30 @@ impl SidebarState {
             let issue = seen
                 .as_ref()
                 .and_then(|seen| issues(seen.issues).remove(dir.as_str()));
-            Folder {
+            Box::new(Folder {
                 dir,
                 branch,
                 repository,
                 pull_request,
                 issue,
+            })
+        };
+        match view {
+            ViewKey::Terminal(key) => {
+                let ran = self.ran_in(machine, session, key);
+                let shelved =
+                    self.terminal_of(machine, session, key)
+                        .map(|shown| ShelvedTerminal {
+                            id: shown.id,
+                            folder: folder_of(Directory::from(&shown.cwd)),
+                        });
+                ViewRow::Terminal { key, ran, shelved }
             }
-        });
-        ViewRow { kind, cwd }
+            ViewKey::Browser(id) => ViewRow::Browser {
+                id,
+                shelved: self.browser_folder_of(machine, session, id).map(folder_of),
+            },
+        }
     }
 
     fn browser_folder_of(
@@ -6491,7 +6496,7 @@ impl SidebarState {
         let Focus::View { worktree, view, .. } = menu.context().focus() else {
             return;
         };
-        let ViewKind::Terminal { key, .. } = view.kind else {
+        let ViewRow::Terminal { key, .. } = **view else {
             return;
         };
         let ran = self.ran_in(
@@ -6537,8 +6542,8 @@ impl SidebarState {
         }
     }
 
-    fn chained(&mut self, done: Done, origin: Origin, wall: SystemTime) -> Asked {
-        self.menu_did(Placed::of(origin), Did::Closed(done), wall)
+    fn chained(&mut self, done: Done, origin: Origin) -> Asked {
+        self.menu_did_after(Taken::Open(Placed::of(origin)), Did::Closed(done))
     }
 
     fn paste(&mut self, text: &str, wall: SystemTime) -> Asked {
@@ -7099,16 +7104,18 @@ impl SidebarState {
             .terminal(key)
     }
 
-    fn menu_did(&mut self, placed: Placed, did: Did, wall: SystemTime) -> Asked {
-        if let Did::Closed(Done::Unread(on, listed, view)) = did {
-            if has_view(&self.shelves, &on, &listed, view) {
-                self.toggle_unread_view(&on, &listed, view, wall);
-            } else {
-                self.notify(Level::Error, "menu: that view is gone".to_owned());
+    fn menu_did(&mut self, placed: Placed, did: MenuDid, wall: SystemTime) -> Asked {
+        match did {
+            MenuDid::Unread(on, project, view) => {
+                if has_view(&self.shelves, &on, project, view) {
+                    self.toggle_unread_view(&on, project, view, wall);
+                } else {
+                    self.notify(Level::Error, "menu: that view is gone".to_owned());
+                }
+                Asked::Nothing
             }
-            return Asked::Nothing;
+            MenuDid::Did(did) => self.menu_did_after(Taken::Open(placed), *did),
         }
-        self.menu_did_after(Taken::Open(placed), did)
     }
 
     fn menu_did_after(&mut self, taken: Taken, did: Did) -> Asked {
@@ -7138,9 +7145,6 @@ impl SidebarState {
                     Done::Copy(link) => Asked::Copy(link),
                     Done::Shortcut(shortcut) => Asked::Shortcut(shortcut),
                     Done::Log(command) => Asked::Log(command),
-                    Done::Unread(..) => {
-                        unreachable!("waiting menu callbacks do not produce Done::Unread")
-                    }
                     Done::Pull { on, target, pulls } => self.start_pull(taken, on, target, pulls),
                     Done::Open {
                         on,
@@ -7770,11 +7774,14 @@ impl SidebarState {
         if self.news.is_unread(key) {
             return true;
         }
-        let here = self.on() == machine && self.here_key == Some(key);
+        let here = self
+            .here_key
+            .as_ref()
+            .is_some_and(|(on, at)| on == machine && *at == key);
         if here {
             return false;
         }
-        let finished = self.finished.get(&key).copied();
+        let finished = self.finished.get(&(machine.clone(), key)).copied();
         self.news.is_new(key, finished)
     }
 
@@ -7793,29 +7800,36 @@ impl SidebarState {
         else {
             return;
         };
-        let (machine, listed, view_id) = (machine.clone(), place.listed().clone(), *view_id);
+        let (machine, project, view_id) = (machine.clone(), place.listed().project(), *view_id);
+        let key = Key {
+            session: ledger::Session::Project(project),
+            view: view_id,
+        };
         let row_dotted = dotted(*unread, marked.as_ref());
         assert_eq!(
             row_dotted,
-            self.view_is_dotted(&machine, listed.key(view_id)),
+            self.view_is_dotted(&machine, key),
             "shown row dot agrees with news state"
         );
-        self.toggle_unread_view(&machine, &listed, view_id, now);
+        self.toggle_unread_view(&machine, project, view_id, now);
     }
 
     fn toggle_unread_view(
         &mut self,
         machine: &Machine,
-        listed: &Listed,
+        project: ProjectId,
         view_id: ViewId,
         now: SystemTime,
     ) {
         assert!(
-            has_view(&self.shelves, machine, listed, view_id),
+            has_view(&self.shelves, machine, project, view_id),
             "unread toggle targets a shelved view"
         );
-        let key = listed.key(view_id);
-        let finished = self.finished.get(&key).copied();
+        let key = Key {
+            session: ledger::Session::Project(project),
+            view: view_id,
+        };
+        let finished = self.finished.get(&(machine.clone(), key)).copied();
         if self.view_is_dotted(machine, key) {
             self.news.read(key, finished, now);
             assert!(!self.news.is_unread(key), "reading clears the unread mark");
@@ -17008,7 +17022,6 @@ mod tests {
                 pulls: Pulls::Agent(harness),
             },
             Origin::Sidebar,
-            test_wall(),
         );
         let Asked::Making { menu, then } = second else {
             panic!("expected Making, got {second:?}");
@@ -17042,7 +17055,6 @@ mod tests {
                 pulls: Pulls::Agent(harness),
             },
             Origin::Sidebar,
-            test_wall(),
         );
         let Asked::Making { menu, .. } = started else {
             panic!("expected Making, got {started:?}");
@@ -17762,19 +17774,19 @@ mod tests {
         let view = floating_menu(&sidebar).and_then(|menu| menu.context().view_row().cloned());
         assert_eq!(
             view,
-            Some(ViewRow {
-                kind: ViewKind::Terminal {
-                    key: terminal_key(1, 1),
-                    id: Some(view_id_in(1, 1)),
-                    ran: Ran::Unhooked,
-                },
-                cwd: Cwd::At(Box::new(Folder {
-                    dir: directory("/w/lune/main"),
-                    branch: Said::new("feat/menu".to_owned()),
-                    repository: None,
-                    pull_request: None,
-                    issue: None,
-                })),
+            Some(ViewRow::Terminal {
+                key: terminal_key(1, 1),
+                ran: Ran::Unhooked,
+                shelved: Some(ShelvedTerminal {
+                    id: view_id_in(1, 1),
+                    folder: Box::new(Folder {
+                        dir: directory("/w/lune/main"),
+                        branch: Said::new("feat/menu".to_owned()),
+                        repository: None,
+                        pull_request: None,
+                        issue: None,
+                    }),
+                }),
             })
         );
 
@@ -18092,7 +18104,7 @@ mod tests {
             "in the sidebar, its menu opens there"
         );
         let vps: Destination = "me@vps".parse().unwrap();
-        let asked = sidebar.chained(Done::Ssh(vps.clone()), Origin::Sidebar, test_wall());
+        let asked = sidebar.chained(Done::Ssh(vps.clone()), Origin::Sidebar);
         assert_eq!(asked, Asked::Ssh(vps));
     }
 
@@ -19988,20 +20000,20 @@ mod tests {
         type_in(&mut sidebar, "mt");
         let on = Machine::Remote(nixos());
         let dir = directory("/w/b");
-        let cwd = Cwd::At(Box::new(Folder {
+        let folder = Box::new(Folder {
             dir,
             branch: None,
             repository: None,
             pull_request: None,
             issue: None,
-        }));
-        let row = ViewRow {
-            kind: ViewKind::Terminal {
-                key: terminal_key(20, 1),
-                id: Some(view_id_in(20, 1)),
-                ran: Ran::Unhooked,
-            },
-            cwd,
+        });
+        let row = ViewRow::Terminal {
+            key: terminal_key(20, 1),
+            ran: Ran::Unhooked,
+            shelved: Some(ShelvedTerminal {
+                id: view_id_in(20, 1),
+                folder,
+            }),
         };
         let menu = sidebar.open().expect("the menu");
         assert_eq!(menu.context().machine(), &on);
@@ -22668,8 +22680,8 @@ mod tests {
         assert_eq!(browser_context.view_place(), Some(browser_20.clone()));
         assert!(matches!(
             browser_context.view_row(),
-            Some(ViewRow {
-                kind: ViewKind::Browser(_),
+            Some(ViewRow::Browser {
+                shelved: Some(_),
                 ..
             })
         ));
@@ -22680,11 +22692,7 @@ mod tests {
         assert_eq!(gone_context.machine(), &Machine::Local);
         assert!(matches!(
             gone_context.view_row(),
-            Some(ViewRow {
-                kind: ViewKind::Browser(_),
-                cwd: Cwd::Unsaid,
-                ..
-            })
+            Some(ViewRow::Browser { shelved: None, .. })
         ));
 
         sidebar.focus(Keys::Sidebar, test_wall());
@@ -23270,5 +23278,67 @@ mod tests {
             Asked::Nothing
         );
         assert!(!sidebar.news.is_unread(key));
+    }
+
+    #[test]
+    fn unread_from_a_view_still_toggles_after_the_project_is_renamed() {
+        let mut sidebar = two_sessions();
+        let older_view = view_of("older", 10, 1);
+        sit(&mut sidebar, &older_view);
+
+        let view_ctx = sidebar.view_context();
+        let agent = sidebar.agent_for(&view_ctx);
+        let key = listed("older", 10).key(view_id_in(10, 1));
+
+        sidebar.hear(host(
+            vec![
+                session("renamed", 10, vec![view(1, 0, "/w/older", "fish")]),
+                session("newer", 20, vec![view(1, 0, "/w/newer", "fish")]),
+            ],
+            Vec::new(),
+        ));
+
+        assert_eq!(
+            sidebar.act_in_menu(
+                &view_ctx,
+                Action::UnreadTerminal,
+                agent,
+                moment(160_000).system
+            ),
+            Asked::Nothing
+        );
+        assert!(
+            sidebar.news.is_unread(key),
+            "Unread identifies the view by ProjectId and ViewId across a project rename"
+        );
+        assert_eq!(sidebar.notices.newest(), None);
+    }
+
+    #[test]
+    fn toggling_unread_on_a_remote_view_with_an_overlapping_local_key_does_not_panic() {
+        let local_project = session("main", 10, vec![view(1, 0, "/w/a", "claude")]);
+        let remote_project = session("main", 10, vec![view(1, 0, "/w/b", "fish")]);
+        let done_agent = agent("main", 1, Status::Done, Some("done"));
+        let snapshot = Host {
+            remotes: vec![remote("nixos", up(vec![remote_project], Vec::new()))],
+            ..host(vec![local_project], vec![done_agent])
+        };
+
+        let mut sidebar = fresh();
+        sidebar.hear(snapshot);
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        let key = listed("main", 10).key(view_id_in(10, 1));
+        assert!(sidebar.view_is_dotted(&Machine::Local, key));
+        assert!(!sidebar.view_is_dotted(&Machine::Remote(nixos()), key));
+
+        let remote_spot = Spot::Remote(nixos(), view_of("main", 10, 1));
+        sidebar.light(remote_spot);
+        assert_eq!(
+            sidebar.key(&char('u'), moment(160_000)),
+            Asked::Nothing,
+            "toggling unread on a remote view with an overlapping local key succeeds"
+        );
+        assert!(sidebar.news.is_unread(key));
     }
 }

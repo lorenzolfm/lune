@@ -4988,7 +4988,7 @@ impl App {
             }
             Picked::Done { done, origin } => {
                 self.give(self.pane.side(), None, wall);
-                let asked = self.sidebar.chained(done, origin, wall);
+                let asked = self.sidebar.chained(done, origin);
                 self.follow(asked, now);
             }
         }
