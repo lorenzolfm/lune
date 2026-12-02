@@ -818,12 +818,39 @@ fn single_name(value: std::ffi::OsString) -> Option<std::ffi::OsString> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_socket(path: &std::path::Path) -> bool {
+fn socket_listens(path: &std::path::Path) -> bool {
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            false
+        }
+        Err(error) => {
+            luned::log::say(&format!("cannot connect runtime socket: {error}"));
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_live_socket(path: &std::path::Path) -> bool {
     use std::os::unix::fs::FileTypeExt as _;
 
     match fs::metadata(path) {
-        Ok(meta) => meta.file_type().is_socket(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(meta) => meta.file_type().is_socket() && socket_listens(path),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            false
+        }
         Err(error) => {
             luned::log::say(&format!("cannot stat runtime socket: {error}"));
             false
@@ -842,7 +869,7 @@ fn resolve_hypr_signature(
     };
     let hypr = runtime.join("hypr");
     if let Some(signature) = env
-        && is_socket(&hypr.join(&signature).join(".socket.sock"))
+        && is_live_socket(&hypr.join(&signature).join(".socket.sock"))
     {
         return Some(signature);
     }
@@ -854,16 +881,22 @@ fn resolve_wayland_display(
     env: Option<std::ffi::OsString>,
     runtime: Option<&std::path::Path>,
 ) -> Option<std::ffi::OsString> {
-    let env = env.and_then(single_name);
-    let Some(runtime) = runtime else {
-        return env;
-    };
-    if let Some(display) = env
-        && is_socket(&runtime.join(&display))
-    {
-        return Some(display);
+    if let Some(display) = env {
+        let path = std::path::Path::new(&display);
+        if path.is_absolute() {
+            if is_live_socket(path) {
+                return Some(display);
+            }
+        } else if let Some(display) = single_name(display) {
+            let Some(runtime) = runtime else {
+                return Some(display);
+            };
+            if is_live_socket(&runtime.join(&display)) {
+                return Some(display);
+            }
+        }
     }
-    live_wayland_display(runtime)
+    runtime.and_then(live_wayland_display)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -906,13 +939,20 @@ fn live_hypr_signature(hypr: &std::path::Path) -> Option<std::ffi::OsString> {
         let socket = entry.path().join(".socket.sock");
         let meta = match fs::metadata(&socket) {
             Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
             Err(error) => {
                 luned::log::say(&format!("cannot stat hypr socket: {error}"));
                 continue;
             }
         };
-        if !meta.file_type().is_socket() {
+        if !meta.file_type().is_socket() || !socket_listens(&socket) {
             continue;
         }
         let modified = match meta
@@ -988,7 +1028,7 @@ fn live_wayland_display(runtime: &std::path::Path) -> Option<std::ffi::OsString>
                 continue;
             }
         };
-        if !file_type.is_socket() {
+        if !file_type.is_socket() || !socket_listens(&entry.path()) {
             continue;
         }
         let modified = match entry.metadata().and_then(|meta| meta.modified()) {
@@ -1071,9 +1111,6 @@ pub fn raise(title: Option<&str>) {
         let Some(title) = title.map(str::to_owned) else {
             return;
         };
-        let Some(signature) = hypr_signature() else {
-            return;
-        };
         let slot = match crate::jobs::try_slot() {
             Ok(slot) => slot,
             Err(busy) => {
@@ -1082,9 +1119,13 @@ pub fn raise(title: Option<&str>) {
             }
         };
         slot.run(move || {
+            let Some(signature) = hypr_signature() else {
+                return;
+            };
             let clients = match std::process::Command::new("hyprctl")
                 .env(HYPRLAND_SIGNATURE, &signature)
                 .args(["clients", "-j"])
+                .stdin(std::process::Stdio::null())
                 .output()
             {
                 Ok(clients) => clients,
@@ -1108,7 +1149,9 @@ pub fn raise(title: Option<&str>) {
             match std::process::Command::new("hyprctl")
                 .env(HYPRLAND_SIGNATURE, &signature)
                 .args(["dispatch", "focuswindow", &at])
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
             {
                 Ok(status) if status.success() => {}
@@ -1681,8 +1724,15 @@ mod tests {
             )
             .expect("set socket modified time");
         };
-        make_socket("dead_old", 10);
+        make_socket("older_live", 10);
         make_socket("live", 20);
+        make_socket("dead_newer", 40);
+        drop(
+            listeners
+                .pop()
+                .expect("drop newest listener to leave a dead socket"),
+        );
+        File::create(root.path().join("stray_file")).expect("stray file");
         fs::create_dir_all(root.path().join("logs_only")).expect("logs_only dir");
         let plain_dir = root.path().join("plain_file");
         fs::create_dir_all(&plain_dir).expect("plain_file dir");
@@ -1707,6 +1757,10 @@ mod tests {
         File::create(root.path().join("wayland-2")).expect("plain file");
         let _bare =
             std::os::unix::net::UnixListener::bind(root.path().join("wayland-")).expect("socket");
+        drop(
+            std::os::unix::net::UnixListener::bind(root.path().join("wayland-9"))
+                .expect("dead socket"),
+        );
         assert_eq!(live_wayland_display(root.path()), None);
         let _listener =
             std::os::unix::net::UnixListener::bind(root.path().join("wayland-1")).expect("socket");
@@ -1726,11 +1780,19 @@ mod tests {
         let live_hypr = root.path().join("hypr/live_sig");
         fs::create_dir_all(&live_hypr).expect("hypr dir");
         let _hypr_sock = UnixListener::bind(live_hypr.join(".socket.sock")).expect("hypr socket");
+        let dead_hypr = root.path().join("hypr/dead_sig");
+        fs::create_dir_all(&dead_hypr).expect("dead hypr dir");
+        drop(UnixListener::bind(dead_hypr.join(".socket.sock")).expect("dead hypr socket"));
         let _wayland_sock =
             UnixListener::bind(root.path().join("wayland-1")).expect("wayland socket");
+        drop(UnixListener::bind(root.path().join("wayland-dead")).expect("dead wayland socket"));
 
         assert_eq!(
             resolve_hypr_signature(Some(OsString::from("stale_sig")), Some(root.path())).as_deref(),
+            Some(OsStr::new("live_sig"))
+        );
+        assert_eq!(
+            resolve_hypr_signature(Some(OsString::from("dead_sig")), Some(root.path())).as_deref(),
             Some(OsStr::new("live_sig"))
         );
         assert_eq!(
@@ -1756,9 +1818,37 @@ mod tests {
             Some(OsStr::new("wayland-1"))
         );
         assert_eq!(
+            resolve_wayland_display(Some(OsString::from("wayland-dead")), Some(root.path()))
+                .as_deref(),
+            Some(OsStr::new("wayland-1"))
+        );
+        assert_eq!(
             resolve_wayland_display(Some(OsString::from("wayland-1")), Some(root.path()))
                 .as_deref(),
             Some(OsStr::new("wayland-1"))
+        );
+
+        let nested = tempfile::tempdir().expect("nested folder");
+        let abs_socket = nested.path().join("wayland-nested");
+        let abs_listener = UnixListener::bind(&abs_socket).expect("absolute wayland socket");
+        assert_eq!(
+            resolve_wayland_display(Some(abs_socket.as_os_str().to_owned()), Some(root.path()))
+                .as_deref(),
+            Some(abs_socket.as_os_str())
+        );
+        assert_eq!(
+            resolve_wayland_display(Some(abs_socket.as_os_str().to_owned()), None).as_deref(),
+            Some(abs_socket.as_os_str())
+        );
+        drop(abs_listener);
+        assert_eq!(
+            resolve_wayland_display(Some(abs_socket.as_os_str().to_owned()), Some(root.path()))
+                .as_deref(),
+            Some(OsStr::new("wayland-1"))
+        );
+        assert_eq!(
+            resolve_wayland_display(Some(abs_socket.as_os_str().to_owned()), None),
+            None
         );
     }
 

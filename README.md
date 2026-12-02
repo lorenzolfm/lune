@@ -107,26 +107,29 @@ To have it start at login with a systemd user unit on NixOS:
 [Unit]
 Description=lune system tray
 Requires=dbus.socket
-After=dbus.socket
+After=dbus.socket graphical-session.target
 StartLimitIntervalSec=0
 
 [Service]
 Environment=PATH=/home/you/.nix-profile/bin:/run/current-system/sw/bin
 ExecStart=%h/.nix-profile/bin/lune tray
+KillMode=process
 Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 ```
 
 launchd and systemd start the tray again when it fails, but not after "Quit the
-tray". The tray starts luned when none runs, and that luned keeps the tray's
-environment, so give the unit the `PATH` your shell has: under launchd or a
-NixOS user unit alone it finds none of `git`, `gh`, `ghostty`, `hyprctl` or the
-agents. `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` do not need to be
-set in the unit; the tray finds them in `$XDG_RUNTIME_DIR` when opening a
-window.
+tray"; `KillMode=process` keeps quitting or restarting the tray from taking down
+luned, its terminals, or Ghostty windows it opened. The tray starts luned when
+none runs, and that luned keeps the tray's environment, so give the unit the
+`PATH` your shell has: under launchd or a NixOS user unit alone it finds none of
+`git`, `gh`, `ghostty`, `hyprctl` or the agents. Starting with
+`graphical-session.target` gives luned and its terminals the session's
+`WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE`, and the tray also finds
+them in `$XDG_RUNTIME_DIR` when unset.
 
 [`skills/lune/SKILL.md`](skills/lune/SKILL.md) teaches an agent the `lune`
 commands, and is the best tour of what they do.
