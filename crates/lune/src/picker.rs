@@ -6043,7 +6043,10 @@ mod tests {
         );
         let (shown, _) = shown_actions(&picker);
         let names: Vec<String> = shown.iter().map(|line| named(line)).collect();
-        assert_eq!(names, ["Open", "Close", "Rename…", "Revive", "Welcome"]);
+        assert_eq!(
+            names,
+            ["Open", "Close", "Rename…", "Revive", "Welcome", "Unread"]
+        );
         assert_eq!(
             keyed_action(&picker),
             ("Open".to_owned(), "Alt a t o".to_owned())
@@ -6418,7 +6421,7 @@ mod tests {
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
         let (shown, _) = shown_actions(&picker);
         let names: Vec<String> = shown.iter().map(|line| named(line)).collect();
-        assert_eq!(names, ["Open…", "Close"]);
+        assert_eq!(names, ["Open…", "Close", "Unread"]);
         press(&mut picker, KeyCode::Esc);
 
         typed(&mut picker, "terminal");
@@ -6426,8 +6429,182 @@ mod tests {
         let (shown, _) = shown_actions(&picker);
         let names: Vec<String> = shown.iter().map(|line| named(line)).collect();
         assert!(
-            !names.contains(&"Rename…".to_owned()) && !names.contains(&"Close".to_owned()),
-            "browser omits terminal-only Rename and Close: {names:?}"
+            !names.contains(&"Rename…".to_owned())
+                && !names.contains(&"Close".to_owned())
+                && !names.contains(&"Unread".to_owned()),
+            "browser omits terminal-only Rename, Close and Unread: {names:?}"
+        );
+    }
+
+    #[test]
+    fn from_a_view_the_palette_lists_unread_pr_actions_and_open_unopened_with_origin_keys() {
+        for (origin, expected_unread) in [(Origin::Views, "Alt a t m"), (Origin::Sidebar, "u")] {
+            let mut picker = palette(origin);
+            typed(&mut picker, "unread");
+            let (_, lit) = shown_actions(&picker);
+            assert!(
+                lit.as_deref()
+                    .is_some_and(|line| line.starts_with("Terminal")),
+                "{origin:?}: typing unread surfaces Terminal: {lit:?}"
+            );
+            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+            typed(&mut picker, "unread");
+            assert_eq!(
+                keyed_action(&picker),
+                ("Unread".to_owned(), expected_unread.to_owned())
+            );
+            assert_eq!(
+                press(&mut picker, KeyCode::Enter),
+                Picked::Menu {
+                    context: fix_context(origin),
+                    action: Action::Unread,
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                }
+            );
+        }
+
+        let browser = ViewRow {
+            kind: ViewKind::Browser(ViewId::of(30).unwrap()),
+            cwd: Cwd::At(Box::new(Folder {
+                dir: directory("/home/you/fix"),
+                branch: None,
+                repository: None,
+                pull_request: None,
+                issue: None,
+            })),
+        };
+        let browser_context = Context::of_view(
+            Machine::Local,
+            directory("/home/you"),
+            fix_worktree_row(),
+            browser,
+            Origin::Views,
+        );
+        let mut picker = palette_on(
+            works(),
+            Palette {
+                context: browser_context.clone(),
+                agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+            },
+        );
+        typed(&mut picker, "unread");
+        let (_, lit) = shown_actions(&picker);
+        assert!(
+            lit.as_deref()
+                .is_some_and(|line| line.starts_with("Browser")),
+            "on a browser view, typing unread surfaces Browser: {lit:?}"
+        );
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "unread");
+        assert_eq!(
+            keyed_action(&picker),
+            ("Unread".to_owned(), "Alt a o u".to_owned())
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Menu {
+                context: browser_context,
+                action: Action::UnreadBrowser,
+                agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+            }
+        );
+
+        for (domain_query, sub_query, expected) in [
+            ("git", "open pr", Action::OpenPull),
+            ("git", "yank pr", Action::YankPull),
+            ("worktree", "open unopened", Action::OpenWorktree),
+        ] {
+            let mut picker = palette(Origin::Views);
+            typed(&mut picker, domain_query);
+            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+            typed(&mut picker, sub_query);
+            assert_eq!(
+                press(&mut picker, KeyCode::Enter),
+                Picked::Menu {
+                    context: fix_context(Origin::Views),
+                    action: expected,
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_unplaced_palette_lists_and_runs_target_free_actions() {
+        let context = Context::of_machine(Machine::Local, Origin::Views);
+        let unplaced = || {
+            palette_on(
+                Listing::default(),
+                Palette {
+                    context: context.clone(),
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                },
+            )
+        };
+
+        assert!(!context.fits(Action::Unread));
+        assert!(!context.fits(Action::UnreadBrowser));
+        assert!(!context.fits(Action::OpenPull));
+        assert!(!context.fits(Action::YankPull));
+
+        let mut picker = unplaced();
+        typed(&mut picker, "terminal");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let (shown, _) = shown_actions(&picker);
+        let names: Vec<String> = shown.iter().map(|line| named(line)).collect();
+        assert_eq!(
+            names,
+            ["Revive"],
+            "unplaced Terminal lists only Revive, not Unread"
+        );
+
+        let mut picker = unplaced();
+        typed(&mut picker, "project");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(keyed_action(&picker).0, "Open");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(
+            said(&picker).contains("─ Projects"),
+            "Project -> Open switches to the Projects picker: {}",
+            said(&picker)
+        );
+
+        let mut picker = unplaced();
+        typed(&mut picker, "machine");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(keyed_action(&picker).0, "Add…");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "me@vps");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Done {
+                done: Done::Ssh("me@vps".parse().unwrap()),
+                origin: Origin::Views,
+            }
+        );
+
+        let mut picker = unplaced();
+        typed(&mut picker, "brief");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "every");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Menu {
+                context: context.clone(),
+                action: Action::BriefEvery,
+                agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+            }
+        );
+
+        let mut picker = unplaced();
+        typed(&mut picker, "quit");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Menu {
+                context,
+                action: Action::Quit,
+                agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+            }
         );
     }
 

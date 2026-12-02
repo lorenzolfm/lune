@@ -133,6 +133,11 @@ impl Notices {
         self.now = now;
     }
 
+    #[must_use]
+    pub fn now(&self) -> Moment {
+        self.now
+    }
+
     pub fn push(&mut self, level: Level, text: String) -> &Notice {
         assert!(!text.is_empty(), "a notice says something");
         let text = bounded(text);

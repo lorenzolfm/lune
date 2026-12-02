@@ -292,6 +292,7 @@ actions! {
     RenameTerminal,
     ReviveTerminal,
     NewWelcome,
+    Unread,
     Worktrees,
     NewWorktree,
     OpenWorktree,
@@ -329,6 +330,7 @@ actions! {
     ExplainLast,
     NewBrowser,
     CloseBrowser,
+    UnreadBrowser,
     BriefEvery,
     BriefThis,
     BriefHighlighted,
@@ -350,7 +352,6 @@ actions! {
     Shrink,
     Quit,
     Search,
-    Unread,
     NeedsYou,
     Reorder,
     LogOpen,
@@ -552,6 +553,13 @@ impl Action {
                 "Welcome",
                 &["home", "start", "greeting"],
             ),
+            Action::Unread => sub_sidebar(
+                Domain::Terminal,
+                'm',
+                'u',
+                "Unread",
+                &["mark", "read", "dot"],
+            ),
             Action::Worktrees => sub_chord(
                 Domain::Worktree,
                 's',
@@ -739,6 +747,7 @@ impl Action {
                 &["url", "page", "site", "http"],
             ),
             Action::CloseBrowser => sub(Domain::Browser, 'd', "Close", &["kill", "exit", "end"]),
+            Action::UnreadBrowser => sub(Domain::Browser, 'u', "Unread", &["mark", "read", "dot"]),
             Action::BriefEvery => sub(Domain::Brief, 'e', "Every session", &["summary", "all"]),
             Action::BriefThis => sub(Domain::Brief, 't', "This session", &["summary", "project"]),
             Action::BriefHighlighted => sub(
@@ -823,7 +832,6 @@ impl Action {
                 &["detach", "exit", "leave"],
             ),
             Action::Search => spec("Search", &["find", "filter"], Placement::Sidebar('/')),
-            Action::Unread => spec("Unread", &["mark", "read", "dot"], Placement::Sidebar('u')),
             Action::NeedsYou => spec(
                 "Nearest that needs you",
                 &["waiting", "jump", "attention", "blocked"],

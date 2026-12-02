@@ -1885,6 +1885,19 @@ fn view_id_of(shelves: &[Shelf], on: &Machine, listed: &Listed, view: ViewKey) -
     }
 }
 
+fn has_view(shelves: &[Shelf], on: &Machine, listed: &Listed, view_id: ViewId) -> bool {
+    shelf(shelves, on)
+        .iter()
+        .find(|it| it.listed() == listed)
+        .is_some_and(|known| {
+            known
+                .worktrees()
+                .iter()
+                .flat_map(KnownWorktree::shown)
+                .any(|view| view.id() == view_id)
+        })
+}
+
 fn news_key(shelves: &[Shelf], on: &Machine, place: &ViewPlace) -> Option<Key> {
     let listed = place.listed();
     Some(listed.key(view_id_of(shelves, on, listed, place.view)?))
@@ -7111,6 +7124,10 @@ impl SidebarState {
                     Done::Copy(link) => Asked::Copy(link),
                     Done::Shortcut(shortcut) => Asked::Shortcut(shortcut),
                     Done::Log(command) => Asked::Log(command),
+                    Done::Unread(on, listed, view) => {
+                        self.toggle_unread_view(&on, &listed, view, self.notices.now().system);
+                        Asked::Nothing
+                    }
                     Done::Pull { on, target, pulls } => self.start_pull(taken, on, target, pulls),
                     Done::Open {
                         on,
@@ -7741,18 +7758,34 @@ impl SidebarState {
             return;
         };
         let Some(Row::View {
+            machine,
             place,
             view_id,
-            unread,
-            marked,
             ..
         }) = self.rows.iter().find(|row| row.is_spot(spot))
         else {
             return;
         };
-        let key = place.listed().key(*view_id);
-        if dotted(*unread, marked.as_ref()) {
-            self.news.read(key, self.finished.get(&key).copied(), now);
+        let (machine, listed, view_id) = (machine.clone(), place.listed().clone(), *view_id);
+        self.toggle_unread_view(&machine, &listed, view_id, now);
+    }
+
+    fn toggle_unread_view(
+        &mut self,
+        machine: &Machine,
+        listed: &Listed,
+        view_id: ViewId,
+        now: SystemTime,
+    ) {
+        if !has_view(&self.shelves, machine, listed, view_id) {
+            self.notify(Level::Error, "menu: that view is gone".to_owned());
+            return;
+        }
+        let key = listed.key(view_id);
+        let here = self.on() == machine && self.here_key == Some(key);
+        let finished = self.finished.get(&key).copied();
+        if self.news.is_unread(key) || (!here && self.news.is_new(key, finished)) {
+            self.news.read(key, finished, now);
         } else {
             self.news.mark_unread(key, now);
         }
@@ -16025,7 +16058,7 @@ mod tests {
         );
         sidebar.keys_clicked(Keyed::Legend, &char('m'), moment(160_000));
         sidebar.chose(MenuId::of(1), Choice::Key(char('t')), moment(160_000));
-        let clicked = clicks(&mut sidebar, 13);
+        let clicked = clicks(&mut sidebar, 12);
         let menu: Vec<(&str, Option<Hit>)> = clicked
             .iter()
             .map(|(text, hit)| (text.as_str(), hit.clone()))
@@ -16039,6 +16072,7 @@ mod tests {
                 (" r  Rename…", Some(on_menu(KeyCode::Char('r')))),
                 (" u  Revive", Some(on_menu(KeyCode::Char('u')))),
                 (" h  Welcome", Some(on_menu(KeyCode::Char('h')))),
+                (" m  Unread", Some(on_menu(KeyCode::Char('m')))),
                 (
                     " <BS> - Back, <ESC> - Close",
                     Some(on_menu(KeyCode::Backspace))
@@ -16091,11 +16125,11 @@ mod tests {
         step_onto_its_first_view(&mut sidebar);
         sidebar.keys_clicked(Keyed::Legend, &char('m'), moment(160_000));
         sidebar.chose(MenuId::of(1), Choice::Key(char('t')), moment(160_000));
-        let group = clicks(&mut sidebar, 14);
+        let group = clicks(&mut sidebar, 13);
         assert_eq!(group[1].1, Some(on_menu(KeyCode::Char('d'))), "{group:?}");
         let clicked = sidebar.keys_clicked(Keyed::Legend, &char('d'), moment(160_000));
         assert_eq!(clicked, Asked::Nothing);
-        assert_eq!(clicks(&mut sidebar, 14), group);
+        assert_eq!(clicks(&mut sidebar, 13), group);
         let chosen = sidebar.chose(MenuId::of(1), Choice::Key(char('d')), moment(160_000));
         assert_eq!(chosen, Asked::Nothing);
         let lines = screen(&mut sidebar, true, 32, 20);
@@ -17421,7 +17455,7 @@ mod tests {
         assert_eq!(lit_place(&sidebar), Some(view_of("s", 10, 1)));
         type_in(&mut sidebar, "mt");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 14, moment(160_000));
-        assert_eq!(lines[7], "─ Terminal ──────── lune/main ─", "{lines:?}");
+        assert_eq!(lines[6], "─ Terminal ──────── lune/main ─", "{lines:?}");
         let (project, beside) = (listed("s", 10).project(), view_key(10, 1));
         let opens = Opens::Shell;
         let view = Asked::Open {
@@ -23036,5 +23070,153 @@ mod tests {
         assert!(local_young.same(&local_renamed));
         assert!(!local_young.same(&remote_young));
         assert!(!local_young.same(&Spot::Machine(Machine::Local)));
+    }
+
+    #[test]
+    fn unread_from_a_view_acts_on_that_view_even_when_cursor_is_elsewhere_or_folded() {
+        let mut sidebar = two_sessions();
+        let older_view = view_of("older", 10, 1);
+        let newer_view = view_of("newer", 20, 1);
+        sit(&mut sidebar, &older_view);
+        sidebar.clock(moment(160_000));
+
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(newer_view.clone()));
+        sidebar.focus(Keys::Terminal, test_wall());
+
+        let view_ctx = sidebar.view_context();
+        let agent = sidebar.agent_for(&view_ctx);
+        assert_eq!(
+            sidebar.act_in_menu(&view_ctx, Action::Unread, agent),
+            Asked::Nothing
+        );
+        let older_key = listed("older", 10).key(view_id_in(10, 1));
+        let newer_key = listed("newer", 20).key(view_id_in(20, 1));
+        assert!(
+            sidebar.news.is_unread(older_key),
+            "Unread from a view marks the focused view unread"
+        );
+        assert!(
+            !sidebar.news.is_unread(newer_key),
+            "Unread does not touch the sidebar's highlighted row"
+        );
+        assert_eq!(
+            sidebar.holding(),
+            Holding::Nothing,
+            "Unread from a view opens no menu in the sidebar"
+        );
+        assert_eq!(
+            sidebar.lit_spot(),
+            Some(&Spot::Local(newer_view)),
+            "Unread from a view leaves the sidebar's highlight in place"
+        );
+
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(older_view.clone()));
+        sidebar.key(&char('h'), moment(160_001));
+        sidebar.focus(Keys::Terminal, test_wall());
+        assert!(
+            !sidebar
+                .rows
+                .iter()
+                .any(|row| row.spot() == Spot::Local(older_view.clone())),
+            "the focused view's worktree is folded out of the sidebar rows"
+        );
+
+        assert_eq!(
+            sidebar.act_in_menu(&view_ctx, Action::Unread, agent),
+            Asked::Nothing
+        );
+        assert!(
+            !sidebar.news.is_unread(older_key),
+            "Unread toggles off even while the view's worktree is folded"
+        );
+
+        sidebar.hear(host(
+            vec![session("newer", 20, vec![view(2, 0, "/w/newer", "fish")])],
+            Vec::new(),
+        ));
+        sidebar.clock(moment(160_002));
+        assert_eq!(
+            sidebar.act_in_menu(&view_ctx, Action::Unread, agent),
+            Asked::Nothing
+        );
+        assert!(
+            !sidebar.news.is_unread(older_key),
+            "Unread on a gone view writes no stale mark"
+        );
+        assert_eq!(sidebar.notices.newest(), Some("menu: that view is gone"));
+    }
+
+    #[test]
+    fn unread_from_a_browser_view_toggles_its_unread_dot() {
+        use api::worktree::{View as ApiView, view::Kind};
+
+        let browser = api::Browser {
+            id: 30,
+            url: Some("https://lune.dev".to_owned()),
+        };
+        let worktree = api::Worktree {
+            id: tab_of(1, 0).get(),
+            name: "docs".to_owned(),
+            folder: "/w/lune/docs".to_owned(),
+            seen: Some(api::worktree::Seen::Unread(())),
+            terminals: Vec::new(),
+            views: Some(api::worktree::Views {
+                items: vec![ApiView {
+                    kind: Some(Kind::Browser(browser)),
+                }],
+            }),
+            arranged: Some(api::Arrangement::Tabs.into()),
+            ..api::Worktree::default()
+        };
+        let project = api::Project {
+            id: 1,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![worktree],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let mut sidebar = fresh();
+        sidebar.hear(Host {
+            projects: Some(kept(vec![project])),
+            ..Host::default()
+        });
+        sidebar.sit(
+            Seat {
+                on: Machine::Local,
+                project: ProjectId::of(1).unwrap(),
+                at: Sitting::Worktree {
+                    worktree: tab_of(1, 0),
+                    layout: SeatedLayout::Live {
+                        arranged: Arranged::Tabs,
+                        version: None,
+                        view: Some(ViewKey::browser(30)),
+                    },
+                },
+            },
+            test_wall(),
+        );
+        sidebar.clock(moment(160_000));
+
+        let ctx = sidebar.view_context();
+        assert!(ctx.fits(Action::UnreadBrowser));
+        assert!(!ctx.fits(Action::Unread));
+        let agent = sidebar.agent_for(&ctx);
+        let key = listed("lune", 1).key(ViewId::of(30).unwrap());
+
+        assert_eq!(
+            sidebar.act_in_menu(&ctx, Action::UnreadBrowser, agent),
+            Asked::Nothing
+        );
+        assert!(sidebar.news.is_unread(key));
+        assert_eq!(
+            sidebar.act_in_menu(&ctx, Action::UnreadBrowser, agent),
+            Asked::Nothing
+        );
+        assert!(!sidebar.news.is_unread(key));
     }
 }

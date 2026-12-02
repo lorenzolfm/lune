@@ -971,6 +971,7 @@ impl Chain {
             | Offer::Ask
             | Offer::FileIssue(_)
             | Offer::Log(_)
+            | Offer::Unread(..)
             | Offer::Quit => None,
         }
     }
@@ -1238,6 +1239,7 @@ enum Offer<'t> {
     Ask,
     FileIssue(Repository),
     Log(LogCommand),
+    Unread(&'t Listed, ViewId),
     Quit,
 }
 
@@ -1533,6 +1535,14 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
+            Action::Unread => match &self.focus {
+                Focus::View { worktree, view, .. }
+                    if let ViewKind::Terminal { id: Some(id), .. } = view.kind =>
+                {
+                    Offer::Unread(worktree.place.project.listed(), id)
+                }
+                _ => return None,
+            },
             Action::Worktrees => Offer::Shortcut(Shortcut::Worktrees),
             Action::NewWorktree => Offer::NewWorktree(self.project_row()?),
             Action::OpenWorktree => Offer::OpenWorktree(self.project()?),
@@ -1676,6 +1686,12 @@ impl Context {
                 Some(at) if matches!(at.view.kind, ViewKind::Browser(_)) => Offer::CloseView(at),
                 _ => return None,
             },
+            Action::UnreadBrowser => match &self.focus {
+                Focus::View { worktree, view, .. } if let ViewKind::Browser(id) = view.kind => {
+                    Offer::Unread(worktree.place.project.listed(), id)
+                }
+                _ => return None,
+            },
             Action::BriefEvery => Offer::Brief(Briefed::Every),
             Action::BriefThis => Offer::Brief(self.brief_session()),
             Action::BriefHighlighted => match &self.focus {
@@ -1747,7 +1763,6 @@ impl Context {
             Action::LogClose => Offer::Log(LogCommand::Close),
             Action::LogYank => Offer::Log(LogCommand::Yank),
             Action::Search
-            | Action::Unread
             | Action::NeedsYou
             | Action::Reorder
             | Action::PastedWorktree
@@ -2275,6 +2290,7 @@ pub enum Done {
     Said(String),
     Rename(Machine, Rename),
     Log(LogCommand),
+    Unread(Machine, Listed, ViewId),
     Quit,
 }
 
@@ -2773,6 +2789,11 @@ impl InteractiveMenu {
             Offer::Ask => Did::Closed(Done::Ask(Box::new(context.clone()))),
             Offer::FileIssue(repository) => Did::Closed(Done::Issue(repository)),
             Offer::Log(command) => Did::Closed(Done::Log(command)),
+            Offer::Unread(listed, view) => Did::Closed(Done::Unread(
+                context.machine().clone(),
+                listed.clone(),
+                view,
+            )),
             Offer::Quit => Did::Closed(Done::Quit),
         }
     }
@@ -5070,6 +5091,7 @@ mod tests {
                 " r  Rename…",
                 " u  Revive",
                 " h  Welcome",
+                " m  Unread",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
@@ -7758,6 +7780,7 @@ mod tests {
                 "─ Browser ───────── lune/main ─",
                 " o  Open…",
                 " d  Close",
+                " u  Unread",
                 " <BS> - Back, <ESC> - Close",
             ]
         );
