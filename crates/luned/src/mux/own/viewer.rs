@@ -76,11 +76,6 @@ pub struct HeldCopy {
 }
 
 impl HeldCopy {
-    #[must_use]
-    pub fn held(copied: Copied, taken: OwnedSemaphorePermit) -> HeldCopy {
-        HeldCopy { copied, taken }
-    }
-
     pub fn take<R>(self, with: impl FnOnce(Copied) -> R) -> R {
         let HeldCopy { copied, taken } = self;
         let result = with(copied);
@@ -415,8 +410,12 @@ mod tests {
             id: NonZeroU32::MIN,
             made: OwnMade::from_nanos(0),
         };
-        let copied = Copied::new(key, "kept".to_owned()).unwrap();
-        let held = HeldCopy::held(copied, permit);
+        let text = lune_protocol::clipboard::ClipboardText::new("kept".to_owned()).unwrap();
+        let copied = Copied::new(key, text.clone());
+        let held = HeldCopy {
+            copied,
+            taken: permit,
+        };
         let parts = held.take(|copied| {
             assert_eq!(
                 budget.available_permits(),
@@ -425,7 +424,7 @@ mod tests {
             );
             copied.into_parts()
         });
-        assert_eq!(parts, (key, "kept".to_owned()));
+        assert_eq!(parts, (key, text));
         assert_eq!(
             budget.available_permits(),
             1,

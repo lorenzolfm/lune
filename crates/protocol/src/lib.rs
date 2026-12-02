@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 pub mod agent_status;
+pub mod clipboard;
 pub mod diff;
 pub mod git;
 pub mod github;

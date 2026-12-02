@@ -1370,8 +1370,14 @@ impl Daemon for Host {
         &self,
         request: Request<Streaming<FramesRequest>>,
     ) -> Result<Response<Self::FramesStream>, Status> {
-        self.frames_served(request, |_| Ok(()), Copies::Forward)
-            .await
+        self.frames_served(
+            request,
+            FramesPolicy {
+                said: |_| Ok(()),
+                copies: Copies::Forward,
+            },
+        )
+        .await
     }
 
     async fn change_projects(
@@ -1833,6 +1839,12 @@ pub(super) enum Copies {
     Drop,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FramesPolicy {
+    pub(super) said: fn(&FromViewer) -> Result<(), Status>,
+    pub(super) copies: Copies,
+}
+
 fn ended_by(
     answer: impl Stream<Item = Result<ToViewer, Status>> + Send + 'static,
     mut refused: oneshot::Receiver<Status>,
@@ -2181,11 +2193,14 @@ impl Host {
     async fn frames_served(
         &self,
         request: Request<Streaming<FramesRequest>>,
-        served: fn(&FromViewer) -> Result<(), Status>,
-        copies: Copies,
+        policy: FramesPolicy,
     ) -> Result<Response<<Host as Daemon>::FramesStream>, Status> {
         use crate::api::frames_request::{Event, Hello};
         use crate::mux::own::api::from_viewer;
+        let FramesPolicy {
+            said: served,
+            copies,
+        } = policy;
         let mut heard = request.into_inner();
         let Some(FramesRequest {
             event: Some(Event::Hello(Hello { on, greeting })),

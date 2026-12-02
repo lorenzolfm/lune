@@ -2062,6 +2062,13 @@ impl App {
         self.clip_pending = Some(clip);
     }
 
+    fn heed_seen_copy(&self, heeded: Heeded) -> Heeded {
+        match heeded {
+            Heeded::Copy(_) if !self.focused => Heeded::Quiet,
+            other => other,
+        }
+    }
+
     fn handle_at<W: io::Write>(
         &mut self,
         event: Event,
@@ -2095,16 +2102,7 @@ impl App {
             } => {
                 if let Some(right) = self.viewed_mut().filter(|it| it.number() == number) {
                     let heeded = right.seen(watcher, seen);
-                    let heeded = match heeded {
-                        Heeded::Copy(excerpt) => {
-                            if self.focused || !self.desktop.another_focused() {
-                                Heeded::Copy(excerpt)
-                            } else {
-                                Heeded::Quiet
-                            }
-                        }
-                        other => other,
-                    };
+                    let heeded = self.heed_seen_copy(heeded);
                     self.heeded(heeded, now.system)
                 } else {
                     false
@@ -2726,7 +2724,7 @@ impl App {
     fn focus_alerts(&mut self) {
         let acts = self
             .alerts
-            .focus(self.focused || self.desktop.another_focused());
+            .focus(self.focused || self.desktop.other_focus() == desktop::OtherFocus::Focused);
         self.alert(acts);
     }
 
@@ -10673,5 +10671,27 @@ mod tests {
 
         let control_label = summary(2, "\x07", None);
         assert!(take_over_notice(&control_label).is_err());
+    }
+
+    #[test]
+    fn unfocused_app_drops_pane_copies_regardless_of_desktop_role() {
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let excerpt = Excerpt::of("from pane".to_owned()).unwrap();
+        assert!(matches!(
+            app.heed_seen_copy(Heeded::Copy(excerpt.clone())),
+            Heeded::Copy(ref kept) if &**kept == "from pane"
+        ));
+
+        let _ = app.focus_window(false);
+        assert!(matches!(
+            app.heed_seen_copy(Heeded::Copy(excerpt.clone())),
+            Heeded::Quiet
+        ));
+
+        let _ = app.focus_window(true);
+        assert!(matches!(
+            app.heed_seen_copy(Heeded::Copy(excerpt)),
+            Heeded::Copy(ref kept) if &**kept == "from pane"
+        ));
     }
 }

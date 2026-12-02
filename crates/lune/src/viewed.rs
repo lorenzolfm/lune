@@ -12,7 +12,7 @@ use lune_domain::projects::{
 use luned::folder;
 use luned::log;
 use luned::mux::own::api::{self, typed};
-use luned::mux::own::frames::{Cursor, CursorShape, Frame};
+use luned::mux::own::frames::{Copied, Cursor, CursorShape, Frame};
 use luned::mux::own::viewer::{self, Greeting, Reach, Seen, Viewer};
 use luned::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
@@ -1885,31 +1885,7 @@ impl Viewed {
         };
         let framed = match seen {
             Seen::Frame(framed) => framed,
-            Seen::Copied(held) => {
-                return held.take(|copied| {
-                    let (terminal, text) = copied.into_parts();
-                    if !watching.showing.contains(&terminal) {
-                        return Heeded::Quiet;
-                    }
-                    if self.layout.laid_focused_terminal() != Some(terminal) {
-                        return Heeded::Quiet;
-                    }
-                    assert_ne!(
-                        Some(terminal),
-                        self.layout.runs_in,
-                        "lune never echoes a copy from its own host terminal"
-                    );
-                    assert!(!text.is_empty(), "a copied event has text");
-                    assert!(
-                        text.len() <= lune_protocol::CLIPBOARD_BYTES_MAX,
-                        "a copied event of {} bytes exceeds {}",
-                        text.len(),
-                        lune_protocol::CLIPBOARD_BYTES_MAX
-                    );
-                    let excerpt = Excerpt::of(text).expect("a copied event has text");
-                    Heeded::Copy(excerpt)
-                });
-            }
+            Seen::Copied(held) => return held.take(|copied| self.seen_copied(watcher, copied)),
             Seen::Refused(why) => return Heeded::Note(format!("lune-mux refused: {why}")),
             Seen::Lost(why) => {
                 self.unwatch();
@@ -1927,6 +1903,25 @@ impl Viewed {
                 Heeded::Note(format!("lune-mux said what lune cannot follow: {why}"))
             }
         })
+    }
+
+    fn seen_copied(&self, watcher: u64, copied: Copied) -> Heeded {
+        let Some(watching) = self.watcher.as_ref().filter(|it| it.number == watcher) else {
+            return Heeded::Quiet;
+        };
+        let (terminal, text) = copied.into_parts();
+        if !watching.showing.contains(&terminal) {
+            return Heeded::Quiet;
+        }
+        if self.layout.laid_focused_terminal() != Some(terminal) {
+            return Heeded::Quiet;
+        }
+        assert_ne!(
+            Some(terminal),
+            self.layout.runs_in,
+            "lune never echoes a copy from its own host terminal"
+        );
+        Heeded::Copy(Excerpt::from(text))
     }
 
     fn unwatch(&mut self) {
@@ -2191,9 +2186,7 @@ impl Viewed {
                     }
                     KeyCode::Char('y') => {
                         if let Some(url) = url {
-                            let heeded = Excerpt::of(url.as_str().to_owned())
-                                .map_or(Heeded::Quiet, Heeded::Copy);
-                            return (heeded, ReviewAction::None);
+                            return (Heeded::Copy(Excerpt::from(&url)), ReviewAction::None);
                         }
                     }
                     KeyCode::Char('r') if self.browsers.supported() => {
@@ -4378,26 +4371,21 @@ diff --git a/src/lib.rs b/src/lib.rs
             .as_ref()
             .expect("a watcher watches the views")
             .number;
-        let budget = Arc::new(tokio::sync::Semaphore::new(1));
         let copy = |id, text: &str| {
-            let copied = luned::mux::own::frames::Copied::new(key(id), text.to_owned()).unwrap();
-            let permit = Arc::clone(&budget).try_acquire_owned().unwrap();
-            Seen::Copied(luned::mux::own::viewer::HeldCopy::held(copied, permit))
+            let text = lune_protocol::clipboard::ClipboardText::new(text.to_owned()).unwrap();
+            Copied::new(key(id), text)
         };
         assert!(matches!(
-            viewed.seen(watcher, copy(1, "focused copy")),
+            viewed.seen_copied(watcher, copy(1, "focused copy")),
             Heeded::Copy(ref excerpt) if &**excerpt == "focused copy"
         ));
-        assert_eq!(budget.available_permits(), 1);
         assert!(matches!(
-            viewed.seen(watcher, copy(2, "unfocused copy")),
+            viewed.seen_copied(watcher, copy(2, "unfocused copy")),
             Heeded::Quiet
         ));
-        assert_eq!(budget.available_permits(), 1);
         assert!(matches!(
-            viewed.seen(watcher + 1, copy(1, "stale watcher")),
+            viewed.seen_copied(watcher + 1, copy(1, "stale watcher")),
             Heeded::Quiet
         ));
-        assert_eq!(budget.available_permits(), 1);
     }
 }

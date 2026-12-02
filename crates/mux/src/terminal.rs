@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use libghostty_vt::Error;
 use libghostty_vt::key::{Action, Key, Mods};
+use lune_protocol::clipboard::ClipboardText;
 use lune_protocol::shell::Doing;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use tokio::sync::mpsc::{self, error::TryRecvError, error::TrySendError};
@@ -33,7 +34,9 @@ use crate::program_resume::{OsInspector, ProgramResumes, ResumeToken};
 use crate::pty::{Led, Pty, Queue, Raise, SignalKey};
 use crate::ran::{Job, Now, Shell};
 use crate::resume_exec;
-use crate::screen::{Answers, Draw, Drawn, Looked, Pushed, Screen, Since, View, Wheel};
+use crate::screen::{
+    Answers, ClipboardOp, Draw, Drawn, Looked, Pushed, Screen, Since, View, Wheel,
+};
 use crate::unread::{Kept, Oldest, Refused, TYPED_BYTES_MAX, Unread};
 
 use titles::Titles;
@@ -1259,7 +1262,7 @@ impl Thread {
         let mut total = 0;
         let mut marks: Vec<Mark> = Vec::new();
         let mut resume_reports: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut copied: Option<String> = None;
+        let mut copied: Option<ClipboardOp> = None;
         let mut pushed = Pushed::Rows(0);
         let mut too_long = 0;
         let mut oldest = Oldest::Kept;
@@ -1281,8 +1284,8 @@ impl Thread {
                     for body in written.resume_reports {
                         push_bounded_resume_report(&mut resume_reports, body);
                     }
-                    if let Some(text) = written.copied {
-                        copied = Some(text);
+                    if let Some(op) = written.copied {
+                        copied = Some(op);
                     }
                     pushed = pushed.then(written.pushed);
                 }
@@ -1328,7 +1331,7 @@ impl Thread {
             );
             self.resumes.tell(self.key.id, &self.mux);
         }
-        if let Some(text) = copied {
+        if let Some(ClipboardOp::Copy(text)) = copied {
             self.tell_copied(&text);
         }
         self.dirty = true;
@@ -1344,14 +1347,7 @@ impl Thread {
         Ok(true)
     }
 
-    fn tell_copied(&self, text: &str) {
-        assert!(!text.is_empty(), "a terminal copy has text");
-        assert!(
-            text.len() <= lune_protocol::CLIPBOARD_BYTES_MAX,
-            "a terminal copy of {} bytes exceeds {}",
-            text.len(),
-            lune_protocol::CLIPBOARD_BYTES_MAX
-        );
+    fn tell_copied(&self, text: &ClipboardText) {
         assert!(
             self.watchers.len() <= crate::mux::CLIENTS_MAX,
             "a terminal has {} watchers, over {}",
@@ -1371,7 +1367,7 @@ impl Thread {
             }
             let copied = api::to_viewer::Event::Copied(api::Copied {
                 terminal: Some(self.key.said()),
-                text: text.to_owned(),
+                text: text.as_str().to_owned(),
             });
             match watcher.viewer.frames.try_send(Ok(api::ToViewer {
                 event: Some(copied),

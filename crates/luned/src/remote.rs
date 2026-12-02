@@ -311,6 +311,10 @@ impl TestBridge {
     pub(crate) fn synced(&self, version: Option<LocalVersion>) {
         self.0.synced(version);
     }
+
+    pub(crate) fn connected(&self, daemon: client::Daemon) {
+        self.0.keep(Kept::Daemon(daemon));
+    }
 }
 
 struct Bridged {

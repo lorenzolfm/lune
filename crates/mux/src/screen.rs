@@ -22,6 +22,7 @@ use libghostty_vt::selection::Selection;
 use libghostty_vt::terminal::ScrollViewport;
 use libghostty_vt::{Error, RenderState, Terminal};
 use lune_protocol::CLIPBOARD_BYTES_MAX;
+use lune_protocol::clipboard::ClipboardText;
 
 pub use libghostty_vt::color::Rgb as RgbColor;
 pub use libghostty_vt::render::CursorVisualStyle as CursorShape;
@@ -232,11 +233,17 @@ impl Drawn<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardOp {
+    Copy(ClipboardText),
+    Clear,
+}
+
 pub struct Written {
     pub answers: Answers,
     pub marks: Vec<Mark>,
     pub resume_reports: VecDeque<Vec<u8>>,
-    pub copied: Option<String>,
+    pub copied: Option<ClipboardOp>,
     pub pushed: Pushed,
 }
 
@@ -273,7 +280,7 @@ pub struct Screen {
     size: Size,
     marks: Marks,
     statuses: Rc<RefCell<ProgramStatuses>>,
-    copied: Rc<RefCell<Option<String>>>,
+    copied: Rc<RefCell<Option<ClipboardOp>>>,
     render: RenderState<'static>,
     kept: Option<Kept>,
     draw_last: Draw,
@@ -295,11 +302,10 @@ impl Screen {
                 .on_xtversion(|_| Some(NAME))?
                 .on_device_attributes(|_| Some(ATTRIBUTES))?
                 .on_clipboard_write(move |_, request| match clipboard_text(&request) {
-                    Ok(Some(text)) => {
-                        *kept_copy.borrow_mut() = Some(text);
+                    Ok(op) => {
+                        *kept_copy.borrow_mut() = Some(op);
                         request.reply(Ok(()), false);
                     }
-                    Ok(None) => request.reply(Ok(()), false),
                     Err(error) => request.reply(Err(error), false),
                 })?
                 .on_program_status(move |_, report| {
@@ -357,14 +363,6 @@ impl Screen {
             Ok((marks, resume_reports, pushed))
         });
         let copied = self.copied.borrow_mut().take();
-        if let Some(text) = &copied {
-            assert!(!text.is_empty(), "a screen copy has text");
-            assert!(
-                text.len() <= CLIPBOARD_BYTES_MAX,
-                "a screen copy of {} bytes exceeds {CLIPBOARD_BYTES_MAX}",
-                text.len()
-            );
-        }
         if resized_back {
             self.kept = None;
         }
@@ -648,13 +646,13 @@ const CLIPBOARD_CONTENTS_MAX: usize = 64;
 
 const _: () = assert!(CLIPBOARD_CONTENTS_MAX > 0);
 
-fn clipboard_text(request: &ClipboardWrite<'_>) -> Result<Option<String>, ClipboardWriteError> {
+fn clipboard_text(request: &ClipboardWrite<'_>) -> Result<ClipboardOp, ClipboardWriteError> {
     if request.location() != ClipboardLocation::Standard {
         return Err(ClipboardWriteError::Unsupported);
     }
     let contents = request.contents();
     if contents.len() == 0 {
-        return Err(ClipboardWriteError::Unsupported);
+        return Ok(ClipboardOp::Clear);
     }
     if contents.len() > CLIPBOARD_CONTENTS_MAX {
         return Err(ClipboardWriteError::InvalidData);
@@ -671,20 +669,14 @@ fn clipboard_text(request: &ClipboardWrite<'_>) -> Result<Option<String>, Clipbo
     }
     let data = plain.ok_or(ClipboardWriteError::Unsupported)?;
     if data.is_empty() {
-        return Ok(None);
+        return Ok(ClipboardOp::Clear);
     }
     if data.len() > CLIPBOARD_BYTES_MAX {
         return Err(ClipboardWriteError::InvalidData);
     }
     let text = str::from_utf8(data).map_err(|_| ClipboardWriteError::InvalidData)?;
-    let text = text.to_owned();
-    assert!(!text.is_empty(), "a clipboard copy has text");
-    assert!(
-        text.len() <= CLIPBOARD_BYTES_MAX,
-        "a clipboard copy of {} bytes exceeds {CLIPBOARD_BYTES_MAX}",
-        text.len()
-    );
-    Ok(Some(text))
+    let text = ClipboardText::new(text.to_owned()).map_err(|_| ClipboardWriteError::InvalidData)?;
+    Ok(ClipboardOp::Copy(text))
 }
 
 fn clipboard_text_plain_with_parameters(mime: &[u8]) -> bool {
@@ -1597,27 +1589,41 @@ mod tests {
 
     #[test]
     fn osc_52_clipboard_writes_return_utf8_text_and_ignore_queries_or_other_selections() {
+        let copy = |text: &str| {
+            Some(ClipboardOp::Copy(
+                ClipboardText::new(text.to_owned()).unwrap(),
+            ))
+        };
         let mut screen = screen(20, 4);
         let written = screen.write(b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07").unwrap();
-        assert_eq!(written.copied.as_deref(), Some("hello world"));
+        assert_eq!(written.copied, copy("hello world"));
         assert!(written.answers.is_empty());
 
         let written = screen.write(b"\x1b]52;;Y2Fm6Q==\x1b\\").unwrap();
         assert_eq!(written.copied, None, "invalid utf-8 is ignored");
 
         let written = screen.write(b"\x1b]52;;Y2Fmw6k=\x1b\\").unwrap();
-        assert_eq!(written.copied.as_deref(), Some("café"));
+        assert_eq!(written.copied, copy("café"));
 
         let written = screen
             .write(b"\x1b]52;c;Zmlyc3Q=\x07\x1b]52;c;c2Vjb25k\x07")
             .unwrap();
-        assert_eq!(written.copied.as_deref(), Some("second"));
+        assert_eq!(written.copied, copy("second"));
+
+        let written = screen
+            .write(b"\x1b]52;c;Zmlyc3Q=\x07\x1b]52;c;\x07")
+            .unwrap();
+        assert_eq!(
+            written.copied,
+            Some(ClipboardOp::Clear),
+            "an empty clear supersedes an earlier copy in the same write"
+        );
 
         let chunked = b"\x1b]52;c;c3BsaXQ=\x1b\\";
         let first = screen.write(&chunked[..9]).unwrap();
         assert_eq!(first.copied, None);
         let rest = screen.write(&chunked[9..]).unwrap();
-        assert_eq!(rest.copied.as_deref(), Some("split"));
+        assert_eq!(rest.copied, copy("split"));
 
         assert_eq!(
             screen.write(b"\x1b]52;p;aGVsbG8=\x07").unwrap().copied,
@@ -1627,7 +1633,10 @@ mod tests {
             screen.write(b"\x1b]52;s;aGVsbG8=\x07").unwrap().copied,
             None
         );
-        assert_eq!(screen.write(b"\x1b]52;c;\x07").unwrap().copied, None);
+        assert_eq!(
+            screen.write(b"\x1b]52;c;\x07").unwrap().copied,
+            Some(ClipboardOp::Clear)
+        );
         assert_eq!(screen.write(b"\x1b]52;c;!!!\x07").unwrap().copied, None);
 
         let query = screen.write(b"\x1b]52;c;?\x07").unwrap();
@@ -1644,7 +1653,12 @@ mod tests {
             "\x1b]5522;type=wdata\x1b\\",
         );
         let written = screen.write(ok.as_bytes()).unwrap();
-        assert_eq!(written.copied.as_deref(), Some("Hi"));
+        assert_eq!(
+            written.copied,
+            Some(ClipboardOp::Copy(
+                ClipboardText::new("Hi".to_owned()).unwrap()
+            ))
+        );
         assert_eq!(
             written.answers.bytes(),
             b"\x1b]5522;type=write:status=DONE:id=a\x1b\\"

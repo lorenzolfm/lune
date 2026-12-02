@@ -1,5 +1,6 @@
 use lune_domain::mux::TerminalKey;
 pub use lune_domain::projects::layout::{SIDE_MAX, Side, Size};
+use lune_protocol::clipboard::ClipboardText;
 
 use super::api;
 
@@ -279,32 +280,24 @@ pub struct Cursor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Copied {
     terminal: TerminalKey,
-    text: String,
+    text: ClipboardText,
 }
 
 impl Copied {
-    pub fn new(terminal: TerminalKey, text: String) -> Result<Copied, String> {
-        if text.is_empty() {
-            return Err("a copy has no text".to_owned());
-        }
-        if text.len() > lune_protocol::CLIPBOARD_BYTES_MAX {
-            return Err(format!(
-                "a copy is {} bytes, over {}",
-                text.len(),
-                lune_protocol::CLIPBOARD_BYTES_MAX
-            ));
-        }
-        Ok(Copied { terminal, text })
+    #[must_use]
+    pub fn new(terminal: TerminalKey, text: ClipboardText) -> Copied {
+        Copied { terminal, text }
     }
 
     #[must_use]
-    pub fn into_parts(self) -> (TerminalKey, String) {
+    pub fn into_parts(self) -> (TerminalKey, ClipboardText) {
         (self.terminal, self.text)
     }
 
     pub(super) fn heard(copied: api::Copied) -> Result<Copied, String> {
         let terminal = TerminalKey::read(copied.terminal)?;
-        Copied::new(terminal, copied.text)
+        let text = ClipboardText::new(copied.text).map_err(|error| error.to_string())?;
+        Ok(Copied::new(terminal, text))
     }
 }
 
@@ -809,7 +802,10 @@ mod tests {
             text: "copied text".to_owned(),
         })
         .unwrap();
-        assert_eq!(heard.into_parts(), (key(), "copied text".to_owned()));
+        assert_eq!(
+            heard.into_parts(),
+            (key(), ClipboardText::new("copied text".to_owned()).unwrap())
+        );
 
         let missing = Copied::heard(api::Copied {
             terminal: None,
