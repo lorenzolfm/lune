@@ -192,14 +192,12 @@ pub struct Listed {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProjectRow {
     listed: Listed,
-    id: ProjectId,
 }
 
 impl ProjectRow {
     #[must_use]
     pub fn of(listed: Listed) -> Self {
-        let id = listed.project();
-        ProjectRow { listed, id }
+        ProjectRow { listed }
     }
 
     #[must_use]
@@ -209,7 +207,7 @@ impl ProjectRow {
 
     #[must_use]
     pub fn id(&self) -> ProjectId {
-        self.id
+        self.listed.project()
     }
 
     #[cfg(test)]
@@ -266,12 +264,28 @@ impl Place {
             Place::View(place) => place.listed(),
         }
     }
+
+    #[must_use]
+    pub fn same(&self, other: &Place) -> bool {
+        match self {
+            Place::Session(a) => matches!(other, Place::Session(b) if a.project() == b.project()),
+            Place::Worktree(a) => matches!(other, Place::Worktree(b) if a.same(b)),
+            Place::View(a) => matches!(other, Place::View(b) if a.same(b)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorktreePlace {
     pub project: ProjectRow,
     pub worktree: WorktreeId,
+}
+
+impl WorktreePlace {
+    #[must_use]
+    pub fn same(&self, other: &WorktreePlace) -> bool {
+        self.project.id() == other.project.id() && self.worktree == other.worktree
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -302,6 +316,11 @@ impl ViewPlace {
     #[must_use]
     pub fn listed(&self) -> &Listed {
         self.worktree.project.listed()
+    }
+
+    #[must_use]
+    pub fn same(&self, other: &ViewPlace) -> bool {
+        self.worktree.same(&other.worktree) && self.view == other.view
     }
 
     #[cfg(test)]
@@ -360,8 +379,13 @@ impl TerminalPlace {
     }
 
     #[must_use]
+    pub fn same(&self, other: &TerminalPlace) -> bool {
+        self.worktree.same(&other.worktree) && self.terminal == other.terminal
+    }
+
+    #[must_use]
     pub fn matches_view(&self, other: &ViewPlace) -> bool {
-        self.worktree == other.worktree && other.view == ViewKey::Terminal(self.terminal)
+        self.worktree.same(&other.worktree) && other.view == ViewKey::Terminal(self.terminal)
     }
 
     #[cfg(test)]
@@ -564,6 +588,19 @@ impl Spot {
         match self {
             Spot::Machine(_) | Spot::Making(..) => None,
             Spot::Local(place) | Spot::Remote(_, place) => Some(place),
+        }
+    }
+
+    fn same(&self, other: &Spot) -> bool {
+        match self {
+            Spot::Machine(a) => matches!(other, Spot::Machine(b) if a == b),
+            Spot::Local(a) => matches!(other, Spot::Local(b) if a.same(b)),
+            Spot::Remote(a_on, a) => {
+                matches!(other, Spot::Remote(b_on, b) if a_on == b_on && a.same(b))
+            }
+            Spot::Making(a_on, a) => {
+                matches!(other, Spot::Making(b_on, b) if a_on == b_on && a == b)
+            }
         }
     }
 
@@ -1328,15 +1365,15 @@ impl Row {
                 machine, project, ..
             } => {
                 spot.is_on(machine)
-                    && matches!(spot.place(), Some(Place::Session(other)) if other == project.listed())
+                    && matches!(spot.place(), Some(Place::Session(other)) if other.project() == project.id())
             }
             Row::Worktree { machine, place, .. } => {
                 spot.is_on(machine)
-                    && matches!(spot.place(), Some(Place::Worktree(other)) if other == place)
+                    && matches!(spot.place(), Some(Place::Worktree(other)) if other.same(place))
             }
             Row::View { machine, place, .. } => {
                 spot.is_on(machine)
-                    && matches!(spot.place(), Some(Place::View(other)) if other == place)
+                    && matches!(spot.place(), Some(Place::View(other)) if other.same(place))
             }
             Row::Making { machine, menu, .. } => {
                 matches!(spot, Spot::Making(on, of) if on == machine && of == menu)
@@ -1839,7 +1876,9 @@ fn arranged_for_worktree(
 }
 
 fn view_id_of(shelves: &[Shelf], on: &Machine, listed: &Listed, view: ViewKey) -> Option<ViewId> {
-    let known = shelf(shelves, on).iter().find(|it| it.listed() == listed)?;
+    let known = shelf(shelves, on)
+        .iter()
+        .find(|it| it.project.id() == listed.project())?;
     match view {
         ViewKey::Terminal(key) => known.terminal(key).map(|view| view.id),
         ViewKey::Browser(id) => known.has_browser(id).then_some(id),
@@ -2029,7 +2068,7 @@ impl Seen<'_> {
         let known = self
             .projects
             .iter()
-            .filter(|known| known.listed() == listed);
+            .filter(|known| known.project.id() == listed.project());
         known
             .flat_map(Known::terminals)
             .map(|view| view.key)
@@ -2692,6 +2731,10 @@ impl Closable {
             Focus::Machine | Focus::Project(_) => return None,
         };
         Some(Closable { spot, closes })
+    }
+
+    fn same(&self, other: &Closable) -> bool {
+        self.spot.same(&other.spot) && self.closes == other.closes
     }
 
     fn action(&self) -> Action {
@@ -4344,7 +4387,7 @@ impl SidebarState {
         let worktree = known
             .worktrees()
             .iter()
-            .find(|worktree| worktree.place == *place)?;
+            .find(|worktree| worktree.place.same(place))?;
         Some(std::path::PathBuf::from(worktree.folder.as_str()))
     }
 
@@ -4722,7 +4765,7 @@ impl SidebarState {
             let listed = seen
                 .projects
                 .iter()
-                .map(|known| known.listed().clone())
+                .map(|known| known.project.id())
                 .collect();
             Reach::Heard {
                 agents,
@@ -5427,7 +5470,7 @@ impl SidebarState {
         let Some(Place::View(gone)) = spot.place() else {
             return None;
         };
-        let listed = |spot: &Spot| rows.iter().any(|row| row.spot() == *spot);
+        let listed = |spot: &Spot| rows.iter().any(|row| row.is_spot(spot));
         if listed(spot) {
             return None;
         }
@@ -5435,7 +5478,7 @@ impl SidebarState {
         let machine = spot.machine();
         let kin = |row: &&Row| {
             matches!(row, Row::View { machine: of, place, .. }
-                if *of == machine && place.worktree == gone.worktree)
+                if *of == machine && place.worktree.same(&gone.worktree))
         };
         let (above, below) = (self.rows[..at].iter().rev(), self.rows[at + 1..].iter());
         below.chain(above).filter(kin).map(Row::spot).find(listed)
@@ -5448,7 +5491,7 @@ impl SidebarState {
             project_of(spot),
             Some(Spot::Machine(spot.machine())),
         ];
-        let listed = |spot: &Spot| self.rows.iter().any(|row| row.spot() == *spot);
+        let listed = |spot: &Spot| self.rows.iter().any(|row| row.is_spot(spot));
         rows.into_iter().flatten().find(listed)
     }
 
@@ -5461,7 +5504,7 @@ impl SidebarState {
     }
 
     fn row_of(&self, spot: &Spot) -> Option<usize> {
-        self.rows.iter().position(|row| row.spot() == *spot)
+        self.rows.iter().position(|row| row.is_spot(spot))
     }
 
     fn machine_row(&self, machine: &Machine) -> (&str, Option<&Away>, Heads) {
@@ -5517,7 +5560,7 @@ impl SidebarState {
             Mode::Reorder(Movable::Worktree(of, held)) => matches!(
                 row,
                 Row::Worktree { machine, place, .. }
-                    if machine == of && place.project == held.project
+                    if machine == of && place.project.id() == held.project.id()
             ),
             Mode::Idle
             | Mode::Pending(_)
@@ -5551,9 +5594,16 @@ impl SidebarState {
     }
 
     fn light(&mut self, spot: Spot) {
-        if self.lit_spot() != Some(&spot) {
-            self.lit = Some(Lit::On(spot));
+        match &mut self.lit {
+            Some(Lit::Closing { spot: closing, .. }) if closing.same(&spot) => {
+                *closing = spot;
+            }
+            Some(Lit::On(current)) if *current == spot => {}
+            Some(Lit::On(_) | Lit::Closing { .. }) | None => {
+                self.lit = Some(Lit::On(spot));
+            }
         }
+        assert!(self.lit.is_some(), "lighting a spot leaves a row lit");
     }
 
     fn lit_index(&self) -> Option<usize> {
@@ -5821,7 +5871,9 @@ impl SidebarState {
                         Some(Pending::Chord(Lead::Go, _) | Pending::AllKeys(_)) | None => None,
                     };
                     match self.lit_closable() {
-                        Some((lit, context)) if armed.as_ref() == Some(&lit) => {
+                        Some((lit, context))
+                            if armed.as_ref().is_some_and(|armed| armed.same(&lit)) =>
+                        {
                             let agent = self.agent_for(&context);
                             return self.act_in_menu(&context, lit.action(), agent, Begun::Chord);
                         }
@@ -6266,7 +6318,7 @@ impl SidebarState {
             }
             Place::Worktree(place) => {
                 let project = self.project_target_of(machine, place.project.listed())?;
-                let worktree = self.worktree_row_of(machine, place)?;
+                let worktree = self.worktree_row_of(machine, &place)?;
                 Some(Context::of_worktree(
                     machine.clone(),
                     project.dir,
@@ -6276,7 +6328,7 @@ impl SidebarState {
             }
             Place::View(place) => {
                 let project = self.project_target_of(machine, place.listed())?;
-                let worktree = self.worktree_row_of(machine, place.worktree.clone())?;
+                let worktree = self.worktree_row_of(machine, &place.worktree)?;
                 let view = self.view_row_of(machine, &place);
                 Some(Context::of_view(
                     machine.clone(),
@@ -6344,7 +6396,7 @@ impl SidebarState {
         id: ViewId,
     ) -> Option<Directory> {
         let mut known = shelf(&self.shelves, machine).iter();
-        let known = known.find(|it| it.listed() == listed)?;
+        let known = known.find(|it| it.project.id() == listed.project())?;
         let worktree = known.worktrees().iter().find(|worktree| {
             worktree
                 .views
@@ -6356,12 +6408,12 @@ impl SidebarState {
 
     fn project_target_of(&self, machine: &Machine, listed: &Listed) -> Option<ProjectTarget> {
         let mut known = shelf(&self.shelves, machine).iter();
-        let known = known.find(|it| it.listed() == listed)?;
+        let known = known.find(|it| it.project.id() == listed.project())?;
         let (project, dir) = (known.project.clone(), Directory::from(&known.dir));
         Some(ProjectTarget { project, dir })
     }
 
-    fn worktree_row_of(&self, machine: &Machine, place: WorktreePlace) -> Option<WorktreeRow> {
+    fn worktree_row_of(&self, machine: &Machine, place: &WorktreePlace) -> Option<WorktreeRow> {
         let machine_shelf = self
             .shelves
             .iter()
@@ -6373,7 +6425,16 @@ impl SidebarState {
         let worktree = known
             .worktrees()
             .iter()
-            .find(|worktree| worktree.place == place)?;
+            .find(|worktree| worktree.place.same(place))?;
+        assert_eq!(
+            worktree.place.project.id(),
+            place.project.id(),
+            "matched worktree belongs to the requested project"
+        );
+        assert_eq!(
+            worktree.place.worktree, place.worktree,
+            "matched worktree keeps the requested id"
+        );
         let (name, folder) = (
             worktree.name.as_str().to_owned(),
             Directory::from(&worktree.folder),
@@ -6388,7 +6449,7 @@ impl SidebarState {
             .and_then(|seen| issues(seen.issues).remove(folder.as_str()));
         let arranged = arranged_for_worktree(machine_shelf, self.seat.as_ref(), machine, worktree);
         Some(WorktreeRow {
-            place,
+            place: worktree.place.clone(),
             name,
             folder,
             branch,
@@ -7014,7 +7075,9 @@ impl SidebarState {
         key: TerminalKey,
     ) -> Option<&FoundTerminal> {
         let mut known = shelf(&self.shelves, machine).iter();
-        known.find(|known| known.listed() == listed)?.terminal(key)
+        known
+            .find(|known| known.project.id() == listed.project())?
+            .terminal(key)
     }
 
     fn menu_did(&mut self, placed: Placed, did: Did) -> Asked {
@@ -7683,7 +7746,7 @@ impl SidebarState {
             unread,
             marked,
             ..
-        }) = self.rows.iter().find(|row| row.spot() == *spot)
+        }) = self.rows.iter().find(|row| row.is_spot(spot))
         else {
             return;
         };
@@ -22845,5 +22908,132 @@ mod tests {
             matches!(toast, Some((Level::Info, note)) if note.contains("is on its way")),
             "a duplicate pull from a floating menu toasts that it is on its way: {toast:?}"
         );
+    }
+
+    #[test]
+    fn renaming_a_project_keeps_the_sidebar_highlight_on_the_project_and_its_views() {
+        let mut sidebar = own_two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        let young_project = Spot::Local(Place::Session(Listed::new_project("young", 2)));
+        sidebar.light(young_project);
+        assert_eq!(
+            sidebar.lit_spot(),
+            Some(&Spot::Local(Place::Session(Listed::new_project(
+                "young", 2
+            ))))
+        );
+
+        let renamed = |name: &str| {
+            host(
+                vec![
+                    own_session(name, 2, vec![view(1, 0, "/w/b", "fish")]),
+                    own_session(
+                        "older",
+                        1,
+                        vec![
+                            view(2, 1, "/w/c", "nvim src/main.rs"),
+                            view(1, 0, "/w/lune/main", "claude"),
+                        ],
+                    ),
+                ],
+                vec![in_own(
+                    agent("older", 1, Status::Waiting, Some("fold")),
+                    1,
+                    1,
+                )],
+            )
+        };
+
+        sidebar.hear(renamed("gamma"));
+        assert_eq!(
+            sidebar.lit_spot(),
+            Some(&Spot::Local(Place::Session(Listed::new_project(
+                "gamma", 2
+            )))),
+            "project highlight stays on the renamed project"
+        );
+        let lines = screen(&mut sidebar, true, 32, 12);
+        assert!(
+            lines.iter().any(|line| line.contains("gamma")),
+            "sidebar renders the new project name: {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("young")),
+            "sidebar drops the old project name: {lines:#?}"
+        );
+
+        let gamma_view = Spot::Local(own_view_of("gamma", 2, 1));
+        sidebar.light(gamma_view);
+        sidebar.hear(renamed("delta"));
+        assert_eq!(
+            sidebar.lit_spot(),
+            Some(&Spot::Local(own_view_of("delta", 2, 1))),
+            "view highlight stays on the renamed project's view"
+        );
+        assert_eq!(
+            sidebar.row_context().project().map(|project| project
+                .listed()
+                .name()
+                .as_str()
+                .to_owned()),
+            Some("delta".to_owned())
+        );
+
+        let stale_worktree = WorktreePlace {
+            project: ProjectRow::new("young", 2),
+            worktree: tab_of(2, 0),
+        };
+        let fresh_row = sidebar
+            .worktree_row_of(&Machine::Local, &stale_worktree)
+            .expect("stale project name still resolves the worktree by id");
+        assert_eq!(
+            fresh_row.place.project.listed().name().as_str(),
+            "delta",
+            "worktree_row_of refreshes the project name from the live shelf"
+        );
+
+        assert_eq!(sidebar.key(&char('d'), moment(170_000)), Asked::Nothing);
+        sidebar.hear(renamed("epsilon"));
+        assert!(
+            matches!(
+                sidebar.key(&char('d'), moment(170_010)),
+                Asked::Close {
+                    on: Machine::Local,
+                    act: Act::View(ViewKey::Terminal(key)),
+                    ..
+                } if key.id.get() == 1
+            ),
+            "dd close chord survives a project rename between the two presses"
+        );
+        sidebar.hear(renamed("zeta"));
+        assert!(
+            matches!(
+                &sidebar.lit,
+                Some(Lit::Closing { spot, .. })
+                    if *spot == Spot::Local(own_view_of("zeta", 2, 1))
+            ),
+            "a closing highlight stays closing and refreshes its project name across rename: {:?}",
+            sidebar.lit
+        );
+    }
+
+    #[test]
+    fn place_and_spot_same_match_by_id_and_reject_mismatched_identities() {
+        let young = Place::Session(Listed::new_project("young", 2));
+        let renamed = Place::Session(Listed::new_project("delta", 2));
+        let other = Place::Session(Listed::new_project("young", 3));
+        let view = own_view_of("young", 2, 1);
+
+        assert!(young.same(&renamed));
+        assert!(!young.same(&other));
+        assert!(!young.same(&view));
+
+        let local_young = Spot::Local(young.clone());
+        let local_renamed = Spot::Local(renamed);
+        let remote_young = Spot::Remote(nixos(), young);
+        assert!(local_young.same(&local_renamed));
+        assert!(!local_young.same(&remote_young));
+        assert!(!local_young.same(&Spot::Machine(Machine::Local)));
     }
 }

@@ -37,7 +37,7 @@ use crate::api::{self, show_request, show_response};
 use crate::core::{self, Command as Core, Located, Shown};
 use crate::mux::own::server::{self, Is, TerminalsListed};
 use crate::program::{self, Ran as Looked};
-use crate::projects::{self, Changed, Failed, Store};
+use crate::projects::{self, Changed, Failed, Outcome, Store};
 use crate::resume::config::{self as resume_config, ConfigState};
 use crate::resume::store::{
     OwnedResumeRecord, RecordSource, ResumeAttempt, ResumeStore, StoredResume,
@@ -662,10 +662,16 @@ impl RevivedWorktree {
         }
     }
 
-    fn made(&self) -> Made {
+    fn outcome(&self, view: ViewId) -> Outcome {
         match self {
-            RevivedWorktree::Reopened(worktree) => Made::Worktree(*worktree),
-            RevivedWorktree::Existing(worktree) => Made::Found(*worktree),
+            RevivedWorktree::Reopened(worktree) => Outcome::Worktree {
+                worktree: *worktree,
+                opened: Some(view),
+            },
+            RevivedWorktree::Existing(worktree) => Outcome::Found {
+                worktree: *worktree,
+                opened: Some(projects::Opened::View(view)),
+            },
         }
     }
 }
@@ -904,7 +910,7 @@ enum Closes {
 }
 
 enum Changing {
-    Done(Option<Made>, Option<projects::Opened>),
+    Done(Outcome),
     Opening(Pending<MakeCall, Opening>, ChangeOpens),
     Reviving(Pending<MakeCall, Restoring>, Box<Revival>),
     ClosingView(Pending<CloseCall, ViewClosing>),
@@ -1149,7 +1155,6 @@ impl Layouts {
     fn heard(&mut self, command: Command) {
         match command {
             Command::Change { change, answer } => {
-                let done = |(made, opened)| Changing::Done(made, opened);
                 let changing = match change {
                     Ask::Change(change) => self.changed_opening(change),
                     Ask::CloseWorktree {
@@ -1163,11 +1168,19 @@ impl Layouts {
                         seen,
                         seen_browsers,
                     } => self.close_project(project, &worktrees, &seen, seen_browsers.as_ref()),
-                    Ask::Bring { worktree, from } => self
-                        .bring(worktree, from)
-                        .map(|made| Changing::Done(Some(made), None)),
+                    Ask::Bring { worktree, from } => self.bring(worktree, from).map(|taken| {
+                        Changing::Done(match taken {
+                            Some(worktree) => Outcome::Taken {
+                                worktree,
+                                opened: None,
+                            },
+                            None => Outcome::Untaken { opened: None },
+                        })
+                    }),
                     Ask::CloseView(target) => self.close_view(target),
-                    Ask::OpenBrowser { target, url } => self.open_browser(target, url).map(done),
+                    Ask::OpenBrowser { target, url } => {
+                        self.open_browser(target, url).map(Changing::Done)
+                    }
                     Ask::ReviveView => self.revive_view(),
                 };
                 self.changing(changing, answer);
@@ -1411,11 +1424,11 @@ impl Layouts {
                 match shutting.expect("lune-mux closes a worktree or project being closed") {
                     Shutting::Worktree(closing, answer) => {
                         let closed = self.closed_worktree(closing, closed);
-                        self.answer_change(answer, closed.map(|()| (None, None)));
+                        self.answer_change(answer, closed.map(|()| Outcome::Done));
                     }
                     Shutting::Project(closing, answer) => {
                         let closed = self.closed_project(closing, closed);
-                        self.answer_change(answer, closed.map(|()| (None, None)));
+                        self.answer_change(answer, closed.map(|()| Outcome::Done));
                     }
                 }
             }
@@ -1440,7 +1453,7 @@ impl Layouts {
     fn changing(&mut self, changing: Result<Changing, Failed>, answer: Answering) {
         match changing {
             Err(failed) => self.answer_change(answer, Err(failed)),
-            Ok(Changing::Done(made, opened)) => self.answer_change(answer, Ok((made, opened))),
+            Ok(Changing::Done(outcome)) => self.answer_change(answer, Ok(outcome)),
             Ok(Changing::Opening(opening, opens)) => {
                 let then = OnMade::Open(opening.then, Opener::Change(opens, answer));
                 self.awaits_made(opening.call, then);
@@ -1463,13 +1476,9 @@ impl Layouts {
         }
     }
 
-    fn answer_change(
-        &self,
-        answer: Answering,
-        changed: Result<(Option<Made>, Option<projects::Opened>), Failed>,
-    ) {
+    fn answer_change(&self, answer: Answering, changed: Result<Outcome, Failed>) {
         let kept = self.store.revision();
-        let _ = answer.send(changed.map(|(made, opened)| Changed { made, opened, kept }));
+        let _ = answer.send(changed.map(|outcome| Changed { outcome, kept }));
     }
 
     fn tell(&mut self, client: ClientId, event: show_response::Event) {
@@ -1591,11 +1600,20 @@ impl Layouts {
                     Ok(()) => projects::Opened::View(view),
                     Err(why) => projects::Opened::Unopened(unopened_in(worktree, &why)),
                 };
-                self.answer_change(answer, Ok((Some(Made::Found(worktree)), Some(said))));
+                self.answer_change(
+                    answer,
+                    Ok(Outcome::Found {
+                        worktree,
+                        opened: Some(said),
+                    }),
+                );
             }
             Opener::Change(ChangeOpens::First(first), answer) => {
                 let changed = match made {
-                    Ok(()) => Ok((Some(Made::Worktree(first.worktree)), None)),
+                    Ok(()) => Ok(Outcome::Worktree {
+                        worktree: first.worktree,
+                        opened: None,
+                    }),
                     Err(why) => Err(Failed::Unopened(
                         self.first_unopened(&first, terminal, &why),
                     )),
@@ -1707,7 +1725,7 @@ impl Layouts {
                     self.tell(client, show_response::Event::Refused(failed.said()));
                 }
             }
-            Asker::Change(answer) => self.answer_change(answer, closed.map(|()| (None, None))),
+            Asker::Change(answer) => self.answer_change(answer, closed.map(|()| Outcome::Done)),
             Asker::Flow => {
                 if let Err(failed) = closed {
                     self.troubles.say(unclosed(failed));
@@ -2177,7 +2195,7 @@ impl Layouts {
             if let Some(project) = forgot {
                 self.forget_closed_project(project);
             }
-            return Ok(Changing::Done(made, None));
+            return Ok(Changing::Done(Outcome::of_made(made)));
         };
         let found_agent = match &change {
             Change::Pull { agent, .. } => agent.clone(),
@@ -2198,12 +2216,15 @@ impl Layouts {
             (Some(Made::Found(worktree)), Some(agent)) => {
                 match self.found_opened(worktree, agent) {
                     Ok(opening) => Ok(Changing::Opening(opening, ChangeOpens::Found(worktree))),
-                    Err(why) => Ok(Changing::Done(made, Some(projects::Opened::Unopened(why)))),
+                    Err(why) => Ok(Changing::Done(Outcome::Found {
+                        worktree,
+                        opened: Some(projects::Opened::Unopened(why)),
+                    })),
                 }
             }
             (Some(Made::Found(_)), None)
             | (Some(Made::Project(_) | Made::Taken(_) | Made::Untaken) | None, _) => {
-                Ok(Changing::Done(made, None))
+                Ok(Changing::Done(Outcome::of_made(made)))
             }
         }
     }
@@ -2424,7 +2445,7 @@ impl Layouts {
                 self.unwritten(&why);
             }
             self.left_project(closing);
-            return Ok(Changing::Done(None, None));
+            return Ok(Changing::Done(Outcome::Done));
         }
         let call = self.shut(&closing.terminals)?;
         Ok(Changing::ClosingProject(Pending {
@@ -2573,7 +2594,7 @@ impl Layouts {
                 self.unwritten(&why);
             }
             self.left_worktree(closing);
-            return Ok(Changing::Done(None, None));
+            return Ok(Changing::Done(Outcome::Done));
         }
         let call = self.shut(&closing.terminals)?;
         Ok(Changing::ClosingWorktree(Pending {
@@ -2706,7 +2727,7 @@ impl Layouts {
                     known_count,
                     "closing a browser leaves known terminals unchanged"
                 );
-                Ok(Changing::Done(None, None))
+                Ok(Changing::Done(Outcome::Done))
             }
         }
     }
@@ -2800,7 +2821,11 @@ impl Layouts {
         }
     }
 
-    fn bring(&mut self, worktree: WorktreeId, from: TerminalKey) -> Result<Made, Failed> {
+    fn bring(
+        &mut self,
+        worktree: WorktreeId,
+        from: TerminalKey,
+    ) -> Result<Option<WorktreeId>, Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         if projects.find(worktree).is_none() {
             return Err(Failed::Refused(format!(
@@ -2809,7 +2834,7 @@ impl Layouts {
         }
         let held = self.known.iter().find(|(_, known)| known.key == from);
         let Some((&held, _)) = held else {
-            return Ok(Made::Untaken);
+            return Ok(None);
         };
         let on = self.clients.iter().filter(|(_, it)| {
             matches!(it.place, ClientPlace::Showing { focus, .. } if focus == Some(held.view()))
@@ -2830,11 +2855,7 @@ impl Layouts {
                 self.clients.remove(&client);
             }
         }
-        Ok(if taken {
-            Made::Taken(worktree)
-        } else {
-            Made::Untaken
-        })
+        Ok(taken.then_some(worktree))
     }
 
     fn root(&self, project: ProjectId) -> Result<Root, Unrooted> {
@@ -3424,7 +3445,7 @@ impl Layouts {
         &mut self,
         target: BrowserTarget,
         url: Option<BrowserUrl>,
-    ) -> Result<(Option<Made>, Option<projects::Opened>), Failed> {
+    ) -> Result<Outcome, Failed> {
         let known_view = |key: TerminalKey| {
             self.known
                 .iter()
@@ -3494,10 +3515,22 @@ impl Layouts {
                 }
             }
         };
-        let made = match from_key {
-            Some(from_key) => self.bring(worktree, from_key)?,
-            None if created => Made::Worktree(worktree),
-            None => Made::Found(worktree),
+        let outcome = match from_key {
+            Some(from_key) => match self.bring(worktree, from_key)? {
+                Some(worktree) => Outcome::Taken {
+                    worktree,
+                    opened: Some(view),
+                },
+                None => Outcome::Untaken { opened: Some(view) },
+            },
+            None if created => Outcome::Worktree {
+                worktree,
+                opened: Some(view),
+            },
+            None => Outcome::Found {
+                worktree,
+                opened: Some(projects::Opened::View(view)),
+            },
         };
         for client in self.clients.values_mut() {
             if let ClientPlace::Showing {
@@ -3510,7 +3543,7 @@ impl Layouts {
                 *focus = Some(view);
             }
         }
-        Ok((Some(made), Some(projects::Opened::View(view))))
+        Ok(outcome)
     }
 
     fn open_browser_in(
@@ -4472,8 +4505,8 @@ impl Layouts {
                 };
             return match self.revive_entry(prepared) {
                 Ok(Revived::Now(RevivedView { worktree, view })) => {
-                    let (made, opened) = self.revived(&worktree, view);
-                    Ok(Changing::Done(made, opened))
+                    let outcome = self.revived(&worktree, view);
+                    Ok(Changing::Done(outcome))
                 }
                 Ok(Revived::Later {
                     restoring,
@@ -4497,11 +4530,7 @@ impl Layouts {
         Err(Failed::Refused("nothing closed to revive".to_owned()))
     }
 
-    fn revived(
-        &mut self,
-        worktree: &RevivedWorktree,
-        view: ViewId,
-    ) -> (Option<Made>, Option<projects::Opened>) {
+    fn revived(&mut self, worktree: &RevivedWorktree, view: ViewId) -> Outcome {
         let worktree_id = worktree.id();
         for client in self.clients.values_mut() {
             if let ClientPlace::Showing {
@@ -4515,7 +4544,7 @@ impl Layouts {
             }
         }
         self.went(worktree_id);
-        (Some(worktree.made()), Some(projects::Opened::View(view)))
+        worktree.outcome(view)
     }
 
     fn unrevived(&mut self, entry: ClosedView, failure: ReviveFailure) -> Failed {

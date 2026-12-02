@@ -11,7 +11,6 @@ use luned::log;
 
 use crate::host::NOT_YET;
 use crate::machines::{self, Machine};
-use crate::sidebar::Listed;
 use crate::viewed::{Tab, WorktreeTabs};
 
 pub fn route_terminal(on: &Machine, key: TerminalKey) -> Result<TerminalKey, String> {
@@ -123,12 +122,12 @@ impl Projected {
         (before.map(|it| it.id), after.map(|it| it.id))
     }
 
-    pub fn whole(&self, on: &Machine, session: &Listed) -> Result<TerminalKey, String> {
+    pub fn whole(&self, on: &Machine, project: ProjectId) -> Result<TerminalKey, String> {
         if let Machine::Remote(_) = on {
             return Err(NOT_YET.to_owned());
         }
         let project = self
-            .project(on, session.project())
+            .project(on, project)
             .ok_or("luned keeps no such project")?;
         let unshown = || format!("{} has no terminal to show", project.name);
         project.first_keyed().ok_or_else(unshown)
@@ -358,19 +357,19 @@ mod tests {
     #[test]
     fn a_view_routes_by_its_key_and_a_whole_project_row_to_its_first_keyed_terminal() {
         let projected = Projected::adapted(&host()).unwrap();
-        let (here, project) = (Machine::Local, Listed::new_project("bitwarden backup", 7));
+        let (here, project) = (Machine::Local, ProjectId::of(7).unwrap());
         assert_eq!(route_terminal(&here, keyed(9)), Ok(keyed(9)));
         assert_eq!(
-            projected.whole(&here, &project),
+            projected.whole(&here, project),
             Ok(keyed(4)),
             "the first one keyed"
         );
         let far = Machine::Remote("far".parse().unwrap());
         assert_eq!(route_terminal(&far, keyed(9)), Err(NOT_YET.to_owned()));
-        assert_eq!(projected.whole(&far, &project), Err(NOT_YET.to_owned()));
-        let gone = Listed::new_project("gone", 8);
+        assert_eq!(projected.whole(&far, project), Err(NOT_YET.to_owned()));
+        let gone = ProjectId::of(8).unwrap();
         let unkept = Err("luned keeps no such project".to_owned());
-        assert_eq!(projected.whole(&here, &gone), unkept);
+        assert_eq!(projected.whole(&here, gone), unkept);
 
         let mut looking = host();
         for worktree in rows(kept(&mut looking)) {
@@ -385,7 +384,7 @@ mod tests {
         }
         let looking = Projected::adapted(&looking).unwrap();
         let unshown = Err("bitwarden backup has no terminal to show".to_owned());
-        assert_eq!(looking.whole(&here, &project), unshown);
+        assert_eq!(looking.whole(&here, project), unshown);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowEntry;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Holders, Made, Opens, OwnedFolder, folder_has_one_worktree};
+use lune_domain::projects::{Holders, Opens, OwnedFolder, folder_has_one_worktree};
 use lune_domain::projects::{ProjectId, WorktreeId};
 use lune_protocol::machine::MachineId;
 use lune_protocol::said::Said;
@@ -35,7 +35,6 @@ use tower::layer::layer_fn;
 
 use crate::answers::{self, Answer, Runs, Unanswered};
 use crate::api::change_projects_request::{self, AddWorktree};
-use crate::api::change_projects_response;
 use crate::api::daemon_server::{Daemon, DaemonServer};
 use crate::api::keep_checks_response::{self, Failed as FailedCheck};
 use crate::api::keep_image_request::{Image, Part};
@@ -72,7 +71,7 @@ use crate::mux::own::api::{FromViewer, ToViewer};
 use crate::mux::own::viewer;
 use crate::panics::Hooked;
 use crate::printed::Kept as KeptFile;
-use crate::projects::{Changed, Lock, Opened, Store};
+use crate::projects::{Changed, Lock, Outcome, Store};
 use crate::prunes::{self, Lunes, Occupied};
 use crate::rebases;
 use crate::remote::{Bridges, Bridging, Destination, Standing};
@@ -1450,12 +1449,14 @@ impl Daemon for Host {
                 opens,
             };
             let add = change_projects_request::Change::AddWorktree(add);
-            let Changed { made, .. } = change_made(&layouts, add).map_err(unopened)?;
-            let landed = match made {
-                Some(Made::Worktree(made)) if agent_asked => Landed::Started(made.get()),
-                Some(Made::Worktree(made)) => Landed::Made(made.get()),
-                Some(Made::Found(found)) => Landed::Found(found.get()),
-                made => unreachable!("an added worktree is made or found, not {made:?}"),
+            let Changed { outcome, .. } = change_made(&layouts, add).map_err(unopened)?;
+            let landed = match outcome {
+                Outcome::Worktree { worktree, .. } if agent_asked => {
+                    Landed::Started(worktree.get())
+                }
+                Outcome::Worktree { worktree, .. } => Landed::Made(worktree.get()),
+                Outcome::Found { worktree, .. } => Landed::Found(worktree.get()),
+                outcome => unreachable!("an added worktree is made or found, not {outcome:?}"),
             };
             Ok(MakeWorktreeResponse {
                 landed: Some(landed),
@@ -2117,15 +2118,8 @@ fn change_answered(
     layouts: &SyncSender<layouts::Command>,
     change: change_projects_request::Change,
 ) -> Result<ChangeProjectsResponse, Status> {
-    let Changed { made, opened, kept } = change_made(layouts, change)?;
-    let made = made.map(|made| match made {
-        Made::Project(project) => change_projects_response::Made::Project(project.get()),
-        Made::Worktree(worktree) => change_projects_response::Made::Worktree(worktree.get()),
-        Made::Found(worktree) => change_projects_response::Made::Found(worktree.get()),
-        Made::Taken(worktree) => change_projects_response::Made::Taken(worktree.get()),
-        Made::Untaken => change_projects_response::Made::Untaken(()),
-    });
-    let opened = opened.map(Opened::to_api);
+    let Changed { outcome, kept } = change_made(layouts, change)?;
+    let (made, opened) = outcome.to_api();
     Ok(ChangeProjectsResponse {
         made,
         kept: Some(kept.to_api()),
