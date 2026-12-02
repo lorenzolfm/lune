@@ -137,10 +137,7 @@ pub fn lune(vars: Vars, dir: &Path) -> Command {
 
 fn lune_at(program: &str, vars: Vars, dir: &Path) -> Command {
     let mut command = vars.command(program);
-    command
-        .current_dir(dir)
-        .env_remove("SSH_CONNECTION")
-        .env_remove("SSH_TTY");
+    command.current_dir(dir);
     command
 }
 
@@ -168,18 +165,18 @@ impl Window {
         eventually("lune draws its sidebar", || {
             window.shows("☾ lune").then_some(())
         });
-        window.past_the_session_bus();
+        window.past_the_session_bus(DISMISS_NOTICE);
         window
     }
 
-    fn past_the_session_bus(&mut self) {
+    pub fn past_the_session_bus(&mut self, dismissing: &str) {
         if cfg!(target_os = "macos") {
             return;
         }
         eventually("lune warns that it has no session bus", || {
             self.shows(NO_BUS).then_some(())
         });
-        self.send(DISMISS_NOTICE);
+        self.send(dismissing);
         eventually("the warning is dismissed", || {
             (!self.shows(NO_BUS)).then_some(())
         });
