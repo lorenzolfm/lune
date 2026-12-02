@@ -15,12 +15,12 @@ use lune_domain::projects::{
     Ask, Browser, BrowserTarget, BrowserUrl, Change, CloseTarget, Closing, Dir, Id, Line,
     NAME_CHARS_MAX, Name, Placed, ReviveWorktree, Subfolder,
 };
-use lune_domain::projects::{Holds, ProjectName, Worktree};
+use lune_domain::projects::{Holds, ProjectName, WorktreeRef};
 use lune_domain::projects::{
     LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, PATH_BYTES_MAX, VIEWS_MAX, WorktreeId,
 };
 use lune_domain::projects::{
-    Layout, Made, MoveTo, Project, ProjectId, Projects, Ran, Relaid, Runs,
+    LayoutRef, Made, MoveTo, Project, ProjectId, Projects, Ran, Relaid, Runs,
 };
 use lune_domain::projects::{Side, Size, Terminal, TerminalViewId, Used, View, ViewId};
 use lune_protocol::LIST_RESUME_RECORDS_BYTES_MAX;
@@ -1294,8 +1294,8 @@ impl Layouts {
                 };
                 let held = projects.all().iter().find(|it| *it.dir() == root);
                 let layouts = held.into_iter().flat_map(Project::worktrees);
-                let layouts = layouts.map(Worktree::layout);
-                let terminals = layouts.flat_map(Layout::terminals).map(Terminal::id);
+                let layouts = layouts.map(WorktreeRef::layout);
+                let terminals = layouts.flat_map(LayoutRef::terminals).map(Terminal::id);
                 for terminal in terminals {
                     self.homes.mark(terminal);
                 }
@@ -2000,7 +2000,7 @@ impl Layouts {
             placed,
             size,
         })?;
-        let last_focus = self.layout(worktree).map(Layout::last_focus);
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
         assert_eq!(
             last_focus,
             Ok(Some(terminal.view())),
@@ -2045,7 +2045,7 @@ impl Layouts {
             }
         }
         assert_eq!(
-            self.layout(worktree).map(Layout::last_focus),
+            self.layout(worktree).map(LayoutRef::last_focus),
             Ok(Some(pane)),
             "focused pane becomes the worktree's last focus"
         );
@@ -2218,7 +2218,7 @@ impl Layouts {
             placed,
             size,
         })?;
-        let last_focus = self.layout(worktree).map(Layout::last_focus);
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
         assert_eq!(
             last_focus,
             Ok(Some(view)),
@@ -2425,7 +2425,7 @@ impl Layouts {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unknown = || Failed::Refused(format!("no project has the id {project}"));
         let held = projects.project_of(project).ok_or_else(unknown)?;
-        let worktrees: Vec<WorktreeId> = held.worktrees().map(Worktree::id).collect();
+        let worktrees: Vec<WorktreeId> = held.worktrees().map(WorktreeRef::id).collect();
         let terminals: Vec<TerminalViewId> = held
             .worktrees()
             .flat_map(|worktree| worktree.layout().terminals().map(Terminal::id))
@@ -3175,7 +3175,7 @@ impl Layouts {
             .expect("a client asked is held")
     }
 
-    fn layout(&self, worktree: WorktreeId) -> Result<&Layout, String> {
+    fn layout(&self, worktree: WorktreeId) -> Result<LayoutRef<'_>, String> {
         let projects = self.kept()?;
         let found = projects
             .find(worktree)
@@ -3273,7 +3273,7 @@ impl Layouts {
             placed,
             size,
         })?;
-        let last_focus = self.layout(worktree).map(Layout::last_focus);
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
         assert_eq!(
             last_focus,
             Ok(Some(terminal.view())),
@@ -3317,7 +3317,7 @@ impl Layouts {
         if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
             *focus = Some(view);
         }
-        let last_focus = self.layout(worktree).map(Layout::last_focus);
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
         assert_eq!(
             last_focus,
             Ok(Some(view)),
@@ -3365,7 +3365,7 @@ impl Layouts {
             Some(worktree),
             "browser view {view} opened in its worktree"
         );
-        let last_focus = self.layout(worktree).map(Layout::last_focus);
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
         assert_eq!(
             last_focus,
             Ok(Some(view)),
@@ -3550,7 +3550,7 @@ impl Layouts {
         if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
             *focus = Some(view);
         }
-        let last_focus = self.layout(worktree).map(Layout::last_focus);
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
         assert_eq!(
             last_focus,
             Ok(Some(view)),
@@ -4306,7 +4306,11 @@ impl Layouts {
         );
     }
 
-    fn snapshot_worktree_views(&self, project: &Project, shown: &Worktree) -> Vec<ClosedView> {
+    fn snapshot_worktree_views(
+        &self,
+        project: &Project,
+        shown: WorktreeRef<'_>,
+    ) -> Vec<ClosedView> {
         assert!(
             project.worktrees().any(|it| it.id() == shown.id()),
             "worktree {} belongs to project {}",
@@ -4350,7 +4354,7 @@ impl Layouts {
     fn snapshot_closed(
         &self,
         project: &Project,
-        worktree: &Worktree,
+        worktree: WorktreeRef<'_>,
         held: &View,
         source: CloseSource<'_>,
     ) -> ClosedView {
@@ -4568,7 +4572,7 @@ impl Layouts {
                 match (project.holds(), place) {
                     (Holds::Folder(own), ClosedPlace::Folder { arranged, .. }) => (
                         project.dir().clone(),
-                        self.prepared_existing(own.id(), own, *arranged),
+                        self.prepared_existing(own.id(), own.as_ref(), *arranged),
                     ),
                     (
                         Holds::Clone(_),
@@ -4664,7 +4668,7 @@ impl Layouts {
     fn prepared_existing(
         &self,
         worktree: WorktreeId,
-        shown: &Worktree,
+        shown: WorktreeRef<'_>,
         arranged: Arranged,
     ) -> PreparedTarget {
         assert_eq!(
@@ -4814,7 +4818,7 @@ impl Layouts {
             Some(worktree),
             "revived view {view_id} opened in its worktree"
         );
-        let last_focus = self.layout(worktree).map(Layout::last_focus);
+        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
         assert_eq!(
             last_focus,
             Ok(Some(view_id)),
@@ -5407,7 +5411,6 @@ impl Layouts {
                     if worktree == from && focus == Some(view)
             )
         };
-        let unmade = Layout::default();
         let (target, bound) = match &to {
             MoveTo::Worktree(to) => {
                 let (_, target) = projects
@@ -5415,7 +5418,7 @@ impl Layouts {
                     .ok_or_else(|| format!("no worktree {to}"))?;
                 (target.layout(), Some(*to))
             }
-            MoveTo::Made { .. } => (&unmade, None),
+            MoveTo::Made { .. } => (LayoutRef::EMPTY, None),
         };
         let shown = self
             .clients
@@ -5663,7 +5666,7 @@ fn tell_core_terminals(
     listed: &BTreeMap<TerminalKey, server::Terminal>,
     looked: bool,
 ) {
-    let located = |(_, terminal): (&Worktree, &Terminal)| {
+    let located = |(_, terminal): (WorktreeRef<'_>, &Terminal)| {
         let id = terminal.id();
         let located = match known.get(&id) {
             Some(known) => Located::Shown(match listed.get_key_value(&known.key) {
@@ -5703,7 +5706,7 @@ struct Fit {
 
 fn fit<'a>(
     shown: impl Iterator<Item = &'a Client>,
-    layout: &Layout,
+    layout: LayoutRef<'_>,
     known: &BTreeMap<TerminalViewId, Known>,
 ) -> Option<Fit> {
     shown.fold(None, |fitted, client| {
@@ -5717,7 +5720,7 @@ fn fit<'a>(
     })
 }
 
-fn inside(client: &Client, layout: &Layout, known: &BTreeMap<TerminalViewId, Known>) -> bool {
+fn inside(client: &Client, layout: LayoutRef<'_>, known: &BTreeMap<TerminalViewId, Known>) -> bool {
     let holds = |runs_in| {
         known
             .iter()
@@ -5726,7 +5729,7 @@ fn inside(client: &Client, layout: &Layout, known: &BTreeMap<TerminalViewId, Kno
     client.runs_in.is_some_and(holds)
 }
 
-fn placed(layout: &Layout, terminal: ViewId, size: Size) -> Option<Size> {
+fn placed(layout: LayoutRef<'_>, terminal: ViewId, size: Size) -> Option<Size> {
     let (_, sized) = layout.sized(size);
     let mut sized = sized.into_iter();
     sized
@@ -6190,7 +6193,7 @@ fn half_closed(closed: String) -> impl FnOnce(Failed) -> Failed {
 }
 
 fn placement(
-    layout: &Layout,
+    layout: LayoutRef<'_>,
     focus: Option<ViewId>,
     beside: Beside,
     new: ViewId,
@@ -6243,7 +6246,7 @@ fn placement(
     }
 }
 
-fn arrival(worktree: &Worktree) -> Option<ViewId> {
+fn arrival(worktree: WorktreeRef<'_>) -> Option<ViewId> {
     let layout = worktree.layout();
     let first = || layout.views().next().map(layout::Leaf::id);
     let arrived = layout.last_focus().or_else(first);
@@ -6269,7 +6272,7 @@ fn tagged(tag: &[u8]) -> Option<ViewId> {
 }
 
 fn laid(
-    worktree: &Worktree,
+    worktree: WorktreeRef<'_>,
     size: Size,
     focus: Option<ViewId>,
     known: &BTreeMap<TerminalViewId, Known>,

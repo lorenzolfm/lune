@@ -886,7 +886,7 @@ pub(crate) mod tests {
             (
                 r#"{"version": 9, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",
                 "holds": {"clone": [{"id": "0000000000000002", "worktree": "b"}]}}]}"#,
-                "worktree 0000000000000002 in /a/b holds no view, as no clone's may",
+                "missing field `layout`",
             ),
             (
                 r#"{"version": 6, "projects": [{"id": "0000000000000001", "name": "a", "dir": "/a",

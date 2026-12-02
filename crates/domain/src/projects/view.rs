@@ -537,8 +537,11 @@ impl Session {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layout(Option<Laid>);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutRef<'a>(Option<&'a Laid>);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Laid {
+pub struct Laid {
     tree: Tree<View>,
     shape: Shape,
 }
@@ -632,8 +635,8 @@ pub enum Placed {
     Beside { at: ViewId, towards: Towards },
 }
 
-impl Layout {
-    pub fn read(preorder: Vec<Preordered<View>>, shape: Shape) -> Result<Layout, String> {
+impl Laid {
+    pub fn read(preorder: Vec<Preordered<View>>, shape: Shape) -> Result<Laid, String> {
         if preorder.is_empty() {
             return Err("a layout holds no view, and so is kept as no layout".to_owned());
         }
@@ -652,17 +655,12 @@ impl Layout {
             } => fills(&tree, full)?,
             Shape::Tabs { last: None } | Shape::Panes { focus: None } => {}
         }
-        Ok(Layout(Some(Laid { tree, shape })))
+        Ok(Laid { tree, shape })
     }
 
-    pub fn joined(self, other: Layout) -> Result<Layout, String> {
+    pub fn joined(&self, other: &Laid) -> Result<Laid, String> {
         let last_focus = self.last_focus().or(other.last_focus());
-        let (Some(one), Some(other)) = (self.tree(), other.tree()) else {
-            return Ok(if self.is_empty() { other } else { self });
-        };
-        let arranged = self
-            .arranged()
-            .expect("a layout that holds views is arranged");
+        let arranged = self.arranged();
         let owned = |node: Preordered<&View>| match node {
             Preordered::Split { towards, share } => Preordered::Split { towards, share },
             Preordered::View(view) => Preordered::View(view.clone()),
@@ -671,16 +669,17 @@ impl Layout {
             towards: Towards::Right,
             share: SHARES / 2,
         };
-        let halves = one
+        let halves = self
+            .tree
             .preorder()
             .into_iter()
-            .chain(other.preorder())
+            .chain(other.tree.preorder())
             .map(owned);
         let preorder = std::iter::once(split).chain(halves).collect();
         let unfocused = Shape::unfocused(arranged);
         let shape = last_focus.map_or(unfocused, |view| unfocused.focused_on(view));
-        let joined = Layout::read(preorder, shape)?;
-        let both = one.len() + other.len();
+        let joined = Laid::read(preorder, shape)?;
+        let both = self.tree.len() + other.tree.len();
         assert_eq!(
             joined.len(),
             both,
@@ -695,23 +694,28 @@ impl Layout {
     }
 
     #[must_use]
-    pub fn tree(&self) -> Option<&Tree<View>> {
-        self.0.as_ref().map(|laid| &laid.tree)
+    pub fn as_layout(&self) -> LayoutRef<'_> {
+        LayoutRef(Some(self))
     }
 
     #[must_use]
-    pub fn shape(&self) -> Option<Shape> {
-        self.0.as_ref().map(|laid| laid.shape)
+    pub fn tree(&self) -> &Tree<View> {
+        &self.tree
     }
 
     #[must_use]
-    pub fn arranged(&self) -> Option<Arranged> {
-        self.0.as_ref().map(|laid| laid.shape.arranged())
+    pub fn shape(&self) -> Shape {
+        self.shape
+    }
+
+    #[must_use]
+    pub fn arranged(&self) -> Arranged {
+        self.shape.arranged()
     }
 
     #[must_use]
     pub fn tabbed(&self) -> bool {
-        self.arranged() == Some(Arranged::Tabs)
+        self.arranged() == Arranged::Tabs
     }
 
     #[must_use]
@@ -725,26 +729,25 @@ impl Layout {
 
     #[must_use]
     pub fn full(&self) -> Option<ViewId> {
-        self.0.as_ref()?.shape.full()
+        self.shape.full()
     }
 
     #[must_use]
     pub fn last_focus(&self) -> Option<ViewId> {
-        self.0.as_ref()?.shape.last_focus()
+        self.shape.last_focus()
     }
 
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "a laid layout always holds at least one view"
+    )]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.tree().map_or(0, Tree::len)
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.tree.len()
     }
 
     pub fn views(&self) -> impl Iterator<Item = &View> {
-        self.tree().into_iter().flat_map(Tree::leaves)
+        self.tree.leaves()
     }
 
     pub fn terminals(&self) -> impl Iterator<Item = &Terminal> {
@@ -757,20 +760,19 @@ impl Layout {
 
     #[must_use]
     pub fn holds(&self, terminal: ViewId) -> bool {
-        self.tree().is_some_and(|tree| tree.holds(terminal))
+        self.tree.holds(terminal)
     }
 
     #[must_use]
     pub fn beside(&self, view: ViewId, direction: layout::Direction, size: Size) -> Option<ViewId> {
         use layout::Direction;
-        let laid = self.0.as_ref()?;
-        let views = laid.tree.views();
+        let views = self.tree.views();
         let at = views
             .iter()
             .position(|it| *it == view)
             .expect("a view stepped from is laid");
-        match (laid.shape, direction) {
-            (Shape::Panes { .. }, _) => laid.tree.neighbour(view, direction, size),
+        match (self.shape, direction) {
+            (Shape::Panes { .. }, _) => self.tree.neighbour(view, direction, size),
             (Shape::Tabs { .. }, Direction::Up | Direction::Down) => None,
             (Shape::Tabs { .. }, Direction::Left) => at.checked_sub(1).map(|before| views[before]),
             (Shape::Tabs { .. }, Direction::Right) => views.get(at + 1).copied(),
@@ -779,13 +781,12 @@ impl Layout {
 
     #[must_use]
     pub fn room_for(&self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<Placed> {
-        let tree = self.tree()?;
         assert!(
-            !tree.holds(new),
+            !self.tree.holds(new),
             "view {new} is placed in a layout that holds it"
         );
-        let at = beside.unwrap_or_else(|| tree.largest(size).0);
-        let rects = tree.rects(size);
+        let at = beside.unwrap_or_else(|| self.tree.largest(size).0);
+        let rects = self.tree.rects(size);
         let (_, rect) = rects.iter().find(|(view, _)| *view == at)?;
         let towards = rect.longer();
         let mut ways = [towards, towards.across()].into_iter();
@@ -796,17 +797,13 @@ impl Layout {
     #[must_use]
     pub fn room_towards(&self, at: ViewId, towards: Towards, new: ViewId, size: Size) -> bool {
         let room_in = self.room_in(size);
-        self.tree()
-            .is_some_and(|tree| tree.room(at, towards, new, room_in).is_some())
+        self.tree.room(at, towards, new, room_in).is_some()
     }
 
     #[must_use]
     pub fn rects(&self, size: Size) -> (Size, Vec<(&View, Rect)>) {
-        let Some(laid) = &self.0 else {
-            return (size, Vec::new());
-        };
-        let tiles = laid.tree.laid(size);
-        let (fitted, laid_out) = match laid.shape {
+        let tiles = self.tree.laid(size);
+        let (fitted, laid_out) = match self.shape {
             Shape::Tabs { .. } => {
                 let fitted = layout::lone_whole(size);
                 let tab = Rect::whole(fitted);
@@ -818,11 +815,11 @@ impl Layout {
                         .collect::<Vec<_>>(),
                 )
             }
-            Shape::Panes { .. } => (laid.tree.fitted(size), tiles),
+            Shape::Panes { .. } => (self.tree.fitted(size), tiles),
         };
         assert_eq!(
             laid_out.len(),
-            laid.tree.len(),
+            self.tree.len(),
             "a layout lays out each of its views"
         );
         (fitted, laid_out)
@@ -856,12 +853,13 @@ impl Layout {
         (fitted, sized)
     }
 
+    #[must_use]
+    pub fn resizes(&self, view: ViewId, sides: Sides, growth: layout::Growth, size: Size) -> bool {
+        self.clone().resized(view, sides, growth, size).is_ok()
+    }
+
     pub(super) fn terminal_mut(&mut self, terminal: TerminalViewId) -> &mut Terminal {
-        let laid = self
-            .0
-            .as_mut()
-            .expect("a layout asked for its terminal is laid");
-        match laid
+        match self
             .tree
             .get_mut(terminal.view())
             .expect("its layout holds the terminal")
@@ -874,11 +872,7 @@ impl Layout {
     }
 
     pub(super) fn browser_mut(&mut self, view: ViewId) -> Result<&mut Browser, String> {
-        let laid = self
-            .0
-            .as_mut()
-            .expect("a layout asked for its browser is laid");
-        match laid
+        match self
             .tree
             .get_mut(view)
             .expect("its layout holds the browser")
@@ -890,20 +884,20 @@ impl Layout {
         }
     }
 
-    pub(super) fn first(view: View) -> Layout {
-        Layout::first_as(view, Arranged::Tabs)
+    pub(super) fn first(view: View) -> Laid {
+        Laid::first_as(view, Arranged::Tabs)
     }
 
-    pub(super) fn first_as(view: View, arranged: Arranged) -> Layout {
+    pub(super) fn first_as(view: View, arranged: Arranged) -> Laid {
         let shape = Shape::unfocused(arranged);
-        let first = Layout(Some(Laid {
+        let first = Laid {
             tree: Tree::one(view),
             shape,
-        }));
+        };
         assert_eq!(first.len(), 1, "a first layout holds its one view");
         assert_eq!(
             first.arranged(),
-            Some(arranged),
+            arranged,
             "a first layout keeps its arrangement"
         );
         first
@@ -913,71 +907,51 @@ impl Layout {
         let id = view.id();
         let count = self.len();
         let size = self.room_in(size);
-        match (&mut self.0, placed) {
-            (None, Placed::Alone(arranged)) => {
-                let shape = Shape::unfocused(arranged);
-                self.0 = Some(Laid {
-                    tree: Tree::one(view),
-                    shape,
-                });
-            }
-            (Some(_), Placed::Alone(_)) => return Err("the layout holds views already".to_owned()),
-            (None, Placed::Beside { at, .. }) => {
-                return Err(format!("the layout is empty, and so holds no view {at}"));
-            }
-            (Some(laid), Placed::Beside { at, towards }) => {
-                if !laid.tree.holds(at) {
-                    return Err(format!("the layout holds no view {at}"));
-                }
-                if laid.tree.len() >= LAYOUT_VIEWS_MAX {
-                    let most = LAYOUT_VIEWS_MAX;
-                    return Err(format!("the layout holds {most} views, as many as it may"));
-                }
-                if laid.tree.room(at, towards, id, size).is_none() {
-                    return Err(format!("view {at} has no room for another beside it"));
-                }
-                laid.tree.split(at, towards, view, size);
-                laid.shape = laid.shape.unfilled();
-            }
+        let Placed::Beside { at, towards } = placed else {
+            return Err("the layout holds views already".to_owned());
+        };
+        if !self.tree.holds(at) {
+            return Err(format!("the layout holds no view {at}"));
         }
+        if self.tree.len() >= LAYOUT_VIEWS_MAX {
+            let most = LAYOUT_VIEWS_MAX;
+            return Err(format!("the layout holds {most} views, as many as it may"));
+        }
+        if self.tree.room(at, towards, id, size).is_none() {
+            return Err(format!("view {at} has no room for another beside it"));
+        }
+        self.tree.split(at, towards, view, size);
+        self.shape = self.shape.unfilled();
         assert!(self.holds(id), "view {id} is in the layout it opened in");
         assert_eq!(self.len(), count + 1, "a layout opens one view at a time");
         Ok(())
     }
 
     pub(super) fn closed(&mut self, view: ViewId) -> Option<ViewId> {
-        let laid = self.0.as_mut().expect("a closed view is in the layout");
-        let heir = match laid.tree.remove(view) {
-            Removed::Last => {
-                self.0 = None;
-                None
-            }
+        match self.tree.remove(view) {
+            Removed::Last => None,
             Removed::Out { heir, .. } => {
-                laid.shape = match laid.shape.last_focus() {
-                    Some(focus) if focus == view => laid.shape.focused_on(heir),
-                    Some(_) if laid.tree.len() == 1 => laid.shape.unfilled(),
-                    Some(_) | None => laid.shape,
+                self.shape = match self.shape.last_focus() {
+                    Some(focus) if focus == view => self.shape.focused_on(heir),
+                    Some(_) if self.tree.len() == 1 => self.shape.unfilled(),
+                    Some(_) | None => self.shape,
                 };
+                assert!(!self.holds(view), "view {view} left its layout");
+                assert!(self.holds(heir), "view {heir} took the room of view {view}");
+                let held = self.last_focus().is_none_or(|focus| self.holds(focus));
+                assert!(held, "a layout's last focus is a view of its own");
                 Some(heir)
             }
-        };
-        assert!(!self.holds(view), "view {view} left its layout");
-        if let Some(heir) = heir {
-            assert!(self.holds(heir), "view {heir} took the room of view {view}");
         }
-        let held = self.last_focus().is_none_or(|focus| self.holds(focus));
-        assert!(held, "a layout's last focus is a view of its own");
-        heir
     }
 
     pub(super) fn focused(&mut self, view: ViewId) {
-        let laid = self.0.as_mut().expect("a focused view is in the layout");
         assert!(
-            laid.tree.holds(view),
+            self.tree.holds(view),
             "view {view} is focused in its own layout"
         );
-        if laid.shape.full() != Some(view) {
-            laid.shape = laid.shape.focused_on(view);
+        if self.shape.full() != Some(view) {
+            self.shape = self.shape.focused_on(view);
         }
         assert_eq!(
             self.last_focus(),
@@ -987,24 +961,18 @@ impl Layout {
     }
 
     pub(super) fn filled(&mut self, full: Option<ViewId>) -> Result<(), String> {
-        let Some(laid) = &mut self.0 else {
-            return match full {
-                None => Ok(()),
-                Some(full) => Err(format!("the layout is empty, and so holds no view {full}")),
-            };
-        };
-        laid.shape = match (laid.shape, full) {
+        self.shape = match (self.shape, full) {
             (Shape::Tabs { .. }, Some(_)) => {
                 return Err("a layout shown as tabs shows each view whole already".to_owned());
             }
-            (Shape::Tabs { .. }, None) => laid.shape,
+            (Shape::Tabs { .. }, None) => self.shape,
             (Shape::Panes { .. }, Some(full)) => {
-                fills(&laid.tree, full)?;
+                fills(&self.tree, full)?;
                 Shape::Panes {
                     focus: Some(Focus::Full(full)),
                 }
             }
-            (Shape::Panes { .. }, None) => laid.shape.unfilled(),
+            (Shape::Panes { .. }, None) => self.shape.unfilled(),
         };
         assert_eq!(
             self.full(),
@@ -1014,15 +982,12 @@ impl Layout {
         Ok(())
     }
 
-    pub(super) fn arranged_as(&mut self, arranged: Arranged) -> Result<(), String> {
-        let Some(laid) = &mut self.0 else {
-            return Err("an empty layout is shown neither as tabs nor as panes".to_owned());
-        };
-        let last_focus = laid.shape.last_focus();
-        laid.shape = laid.shape.arranged_as(arranged);
+    pub(super) fn arranged_as(&mut self, arranged: Arranged) {
+        let last_focus = self.shape.last_focus();
+        self.shape = self.shape.arranged_as(arranged);
         assert_eq!(
             self.arranged(),
-            Some(arranged),
+            arranged,
             "a layout is arranged as it was asked"
         );
         assert_eq!(
@@ -1034,15 +999,6 @@ impl Layout {
             self.full().is_none(),
             "a layout arranged anew is filled by no view"
         );
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn resizes(&self, view: ViewId, sides: Sides, growth: layout::Growth, size: Size) -> bool {
-        if self.is_empty() {
-            return false;
-        }
-        self.clone().resized(view, sides, growth, size).is_ok()
     }
 
     pub(super) fn resized(
@@ -1052,8 +1008,7 @@ impl Layout {
         growth: layout::Growth,
         size: Size,
     ) -> Result<(), String> {
-        let laid = self.0.as_mut().expect("a resized view is in the layout");
-        match laid.shape {
+        match self.shape {
             Shape::Tabs { .. } => {
                 return Err("a layout shown as tabs is resized by none".to_owned());
             }
@@ -1066,18 +1021,302 @@ impl Layout {
                 focus: Some(Focus::Last(_)) | None,
             } => {}
         }
-        if !laid.tree.resize(view, sides, growth, size) {
+        if !self.tree.resize(view, sides, growth, size) {
             return Err(format!("no border of view {view} moves that way"));
         }
         Ok(())
     }
 
     pub(super) fn swapped(&mut self, one: ViewId, other: ViewId) -> Result<(), String> {
-        let laid = self.0.as_mut().expect("swapped views are in the layout");
-        if laid.shape.full().is_some() {
+        if self.shape.full().is_some() {
             return Err("a layout one view fills moves none of them".to_owned());
         }
-        laid.tree.swap(one, other);
+        self.tree.swap(one, other);
+        Ok(())
+    }
+}
+
+impl<'a> LayoutRef<'a> {
+    pub const EMPTY: LayoutRef<'static> = LayoutRef(None);
+
+    #[must_use]
+    pub fn laid(self) -> Option<&'a Laid> {
+        self.0
+    }
+
+    #[must_use]
+    pub fn tree(self) -> Option<&'a Tree<View>> {
+        self.0.map(Laid::tree)
+    }
+
+    #[must_use]
+    pub fn shape(self) -> Option<Shape> {
+        self.0.map(Laid::shape)
+    }
+
+    #[must_use]
+    pub fn arranged(self) -> Option<Arranged> {
+        self.0.map(Laid::arranged)
+    }
+
+    #[must_use]
+    pub fn tabbed(self) -> bool {
+        self.0.is_some_and(Laid::tabbed)
+    }
+
+    #[must_use]
+    pub fn full(self) -> Option<ViewId> {
+        self.0.and_then(Laid::full)
+    }
+
+    #[must_use]
+    pub fn last_focus(self) -> Option<ViewId> {
+        self.0.and_then(Laid::last_focus)
+    }
+
+    #[must_use]
+    pub fn len(self) -> usize {
+        self.0.map_or(0, Laid::len)
+    }
+
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn views(self) -> impl Iterator<Item = &'a View> {
+        self.tree().into_iter().flat_map(Tree::leaves)
+    }
+
+    pub fn terminals(self) -> impl Iterator<Item = &'a Terminal> {
+        self.views().filter_map(View::terminal)
+    }
+
+    pub fn browsers(self) -> impl Iterator<Item = &'a Browser> {
+        self.views().filter_map(View::browser)
+    }
+
+    #[must_use]
+    pub fn holds(self, terminal: ViewId) -> bool {
+        self.0.is_some_and(|laid| laid.holds(terminal))
+    }
+
+    #[must_use]
+    pub fn beside(self, view: ViewId, direction: layout::Direction, size: Size) -> Option<ViewId> {
+        self.0?.beside(view, direction, size)
+    }
+
+    #[must_use]
+    pub fn room_for(self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<Placed> {
+        self.0?.room_for(new, beside, size)
+    }
+
+    #[must_use]
+    pub fn room_towards(self, at: ViewId, towards: Towards, new: ViewId, size: Size) -> bool {
+        self.0
+            .is_some_and(|laid| laid.room_towards(at, towards, new, size))
+    }
+
+    #[must_use]
+    pub fn rects(self, size: Size) -> (Size, Vec<(&'a View, Rect)>) {
+        match self.0 {
+            Some(laid) => laid.rects(size),
+            None => (size, Vec::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn sized(self, size: Size) -> (Size, Vec<(&'a View, Size)>) {
+        match self.0 {
+            Some(laid) => laid.sized(size),
+            None => (size, Vec::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn resizes(self, view: ViewId, sides: Sides, growth: layout::Growth, size: Size) -> bool {
+        self.0
+            .is_some_and(|laid| laid.resizes(view, sides, growth, size))
+    }
+}
+
+impl Layout {
+    #[must_use]
+    pub fn of(laid: Option<Laid>) -> Layout {
+        Layout(laid)
+    }
+
+    pub fn read(preorder: Vec<Preordered<View>>, shape: Shape) -> Result<Layout, String> {
+        Laid::read(preorder, shape).map(|laid| Layout(Some(laid)))
+    }
+
+    pub fn joined(self, other: Layout) -> Result<Layout, String> {
+        match (self.0, other.0) {
+            (Some(one), Some(other)) => one.joined(&other).map(|laid| Layout(Some(laid))),
+            (Some(one), None) => Ok(Layout(Some(one))),
+            (None, other) => Ok(Layout(other)),
+        }
+    }
+
+    #[must_use]
+    pub fn as_ref(&self) -> LayoutRef<'_> {
+        LayoutRef(self.0.as_ref())
+    }
+
+    #[must_use]
+    pub fn laid(&self) -> Option<&Laid> {
+        self.0.as_ref()
+    }
+
+    #[must_use]
+    pub fn into_laid(self) -> Option<Laid> {
+        self.0
+    }
+
+    pub(super) fn laid_mut(&mut self) -> Option<&mut Laid> {
+        self.0.as_mut()
+    }
+
+    #[must_use]
+    pub fn tree(&self) -> Option<&Tree<View>> {
+        self.as_ref().tree()
+    }
+
+    #[must_use]
+    pub fn shape(&self) -> Option<Shape> {
+        self.as_ref().shape()
+    }
+
+    #[must_use]
+    pub fn arranged(&self) -> Option<Arranged> {
+        self.as_ref().arranged()
+    }
+
+    #[must_use]
+    pub fn tabbed(&self) -> bool {
+        self.as_ref().tabbed()
+    }
+
+    #[must_use]
+    pub fn full(&self) -> Option<ViewId> {
+        self.as_ref().full()
+    }
+
+    #[must_use]
+    pub fn last_focus(&self) -> Option<ViewId> {
+        self.as_ref().last_focus()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.as_ref().len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.as_ref().is_empty()
+    }
+
+    pub fn views(&self) -> impl Iterator<Item = &View> {
+        self.as_ref().views()
+    }
+
+    pub fn terminals(&self) -> impl Iterator<Item = &Terminal> {
+        self.as_ref().terminals()
+    }
+
+    pub fn browsers(&self) -> impl Iterator<Item = &Browser> {
+        self.as_ref().browsers()
+    }
+
+    #[must_use]
+    pub fn holds(&self, terminal: ViewId) -> bool {
+        self.as_ref().holds(terminal)
+    }
+
+    #[must_use]
+    pub fn beside(&self, view: ViewId, direction: layout::Direction, size: Size) -> Option<ViewId> {
+        self.as_ref().beside(view, direction, size)
+    }
+
+    #[must_use]
+    pub fn room_for(&self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<Placed> {
+        self.as_ref().room_for(new, beside, size)
+    }
+
+    #[must_use]
+    pub fn room_towards(&self, at: ViewId, towards: Towards, new: ViewId, size: Size) -> bool {
+        self.as_ref().room_towards(at, towards, new, size)
+    }
+
+    #[must_use]
+    pub fn rects(&self, size: Size) -> (Size, Vec<(&View, Rect)>) {
+        self.as_ref().rects(size)
+    }
+
+    #[must_use]
+    pub fn sized(&self, size: Size) -> (Size, Vec<(&View, Size)>) {
+        self.as_ref().sized(size)
+    }
+
+    #[must_use]
+    pub fn resizes(&self, view: ViewId, sides: Sides, growth: layout::Growth, size: Size) -> bool {
+        self.as_ref().resizes(view, sides, growth, size)
+    }
+
+    pub(super) fn first(view: View) -> Layout {
+        Layout(Some(Laid::first(view)))
+    }
+
+    pub(super) fn opened(&mut self, view: View, placed: Placed, size: Size) -> Result<(), String> {
+        let id = view.id();
+        let count = self.len();
+        match (&mut self.0, placed) {
+            (None, Placed::Alone(arranged)) => {
+                self.0 = Some(Laid::first_as(view, arranged));
+            }
+            (None, Placed::Beside { at, .. }) => {
+                return Err(format!("the layout is empty, and so holds no view {at}"));
+            }
+            (Some(laid), placed) => laid.opened(view, placed, size)?,
+        }
+        assert!(self.holds(id), "view {id} is in the layout it opened in");
+        assert_eq!(self.len(), count + 1, "a layout opens one view at a time");
+        Ok(())
+    }
+
+    pub(super) fn closed(&mut self, view: ViewId) -> Option<ViewId> {
+        let laid = self.0.as_mut().expect("a closed view is in the layout");
+        let heir = laid.closed(view);
+        if heir.is_none() {
+            self.0 = None;
+        }
+        assert!(!self.holds(view), "view {view} left its layout");
+        heir
+    }
+
+    pub(super) fn focused(&mut self, view: ViewId) {
+        self.0
+            .as_mut()
+            .expect("a focused view is in the layout")
+            .focused(view);
+    }
+
+    pub(super) fn filled(&mut self, full: Option<ViewId>) -> Result<(), String> {
+        match &mut self.0 {
+            None => match full {
+                None => Ok(()),
+                Some(full) => Err(format!("the layout is empty, and so holds no view {full}")),
+            },
+            Some(laid) => laid.filled(full),
+        }
+    }
+
+    pub(super) fn arranged_as(&mut self, arranged: Arranged) -> Result<(), String> {
+        let Some(laid) = &mut self.0 else {
+            return Err("an empty layout is shown neither as tabs nor as panes".to_owned());
+        };
+        laid.arranged_as(arranged);
         Ok(())
     }
 }
