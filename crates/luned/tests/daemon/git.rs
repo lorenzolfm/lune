@@ -15,7 +15,7 @@ use luned::api::git_status::{NoCheckout, Stands};
 use luned::api::projects::Held;
 use luned::api::{self, Branch, Changes, Checkout, PullRequestState, Upstream};
 use luned::checks::PullPage;
-use luned::{SETTLE, WATCH, parked_watch};
+use luned::{GIT_STATUS_SWEEP, SETTLE, WATCH, parked_watch};
 use prost::Message as _;
 use serde_json::json;
 
@@ -659,11 +659,12 @@ fn a_repository_made_in_another_as_luned_asks_where_it_is_is_said_to_be_heard() 
         r#"if [ -f "{as_if_in}" ]; then
     case " $* " in
     *" --show-toplevel --git-dir --git-common-dir "*)
-        if [ -f "{asked}" ]; then
+        now=$(date +%s)
+        if [ -f "{asked}" ] && [ $((now - $(cat "{asked}"))) -lt {sweep_secs} ]; then
             rm "{as_if_in}"
             exec "{real}" "$@"
         fi
-        : > "{asked}";;
+        echo "$now" > "{asked}";;
     esac
     top=$(cat "{as_if_in}")
     GIT_DIR="$top/.git" GIT_WORK_TREE="$top" exec "{real}" "$@"
@@ -673,6 +674,7 @@ exec "{real}" "$@"
         as_if_in = as_if_in.display(),
         asked = asked.display(),
         real = real.display(),
+        sweep_secs = GIT_STATUS_SWEEP.as_secs(),
     );
     shared_script(&host.bin().join("git"), &text);
     let (tree, src, cwd, mut daemon) = src_committed(&host);

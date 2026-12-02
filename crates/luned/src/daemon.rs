@@ -97,7 +97,7 @@ pub const LISTENING: lune_protocol::ReadyPrefix =
 
 pub const SWEEP: Duration = Duration::from_secs(2);
 
-const GIT_STATUS_SWEEP: Duration = Duration::from_secs(5);
+pub const GIT_STATUS_SWEEP: Duration = Duration::from_secs(5);
 
 const FETCH_SWEEP: Duration = Duration::from_mins(5);
 
@@ -1768,6 +1768,9 @@ fn kept_checks(
             log: Some(match log {
                 Log::Kept(kept) => keep_checks_response::failed::Log::Kept(file(kept)),
                 Log::Unkept(why) => keep_checks_response::failed::Log::Unkept(why),
+                Log::NeverStarted(why) => {
+                    keep_checks_response::failed::Log::NeverStarted(why.into())
+                }
             }),
         });
     KeepChecksResponse {

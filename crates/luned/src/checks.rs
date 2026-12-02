@@ -6,21 +6,29 @@ use std::time::{Duration, SystemTime};
 pub use lune_protocol::github::PullPage;
 
 use lune_protocol::github::Checks;
+use lune_protocol::said::Said;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::panics::{self, ContainedIn, Panicked};
 use crate::printed::Kept;
-use crate::{folder, git, keeps, program};
+use crate::{folder, git, keeps, log, program};
 
 pub(crate) const FOLDER: &str = "checks";
 
 const LIMIT: Duration = Duration::from_secs(30);
 
-pub const FETCHING: Duration = Duration::from_secs(2 * LIMIT.as_secs() + 5);
+const ASKED: Duration = Duration::from_secs(10);
+
+pub const FETCHING: Duration = Duration::from_secs(2 * LIMIT.as_secs() + 2 * ASKED.as_secs() + 5);
+
+const NEVER_STARTED_BYTES_MAX: usize = 400;
+
+const NO_STEPS: &str = "GitHub ran none of its steps";
 
 const TAIL: usize = 2000;
 
-const LOGS_MAX: usize = 8;
+pub(crate) const LOGS_MAX: usize = 8;
 
 const NO_JOB: &str = "it is no job of GitHub Actions, whose log gh fetches";
 const PANICKED: &str = "what fetched its log panicked";
@@ -202,6 +210,41 @@ fn job_of(link: &str) -> Option<Job> {
 pub enum Log {
     Kept(Kept),
     Unkept(String),
+    NeverStarted(Said),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Unfetched {
+    Failed(String),
+    NeverStarted(Said),
+}
+
+#[derive(Deserialize)]
+struct JobRan {
+    conclusion: Option<Conclusion>,
+    steps: Option<Vec<serde::de::IgnoredAny>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Conclusion {
+    Failure,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct Annotation {
+    annotation_level: Level,
+    message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Level {
+    Failure,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,7 +321,91 @@ pub(crate) fn kept_failing(page: &PullPage) -> Result<Failing, String> {
     ))
 }
 
-fn fetch(job: &Job) -> Result<(Vec<u8>, u64), String> {
+fn fetch(job: &Job) -> Result<(Vec<u8>, u64), Unfetched> {
+    fetch_log(job).map_err(|why| match never_started(job) {
+        Some(said) => Unfetched::NeverStarted(said),
+        None => Unfetched::Failed(why),
+    })
+}
+
+fn never_started(job: &Job) -> Option<Said> {
+    let ran = format!("repos/{}/actions/jobs/{}", job.repository, job.id);
+    let ran: JobRan = never_started_asked(job, &ran)?;
+    if ran.steps.is_none() {
+        log::say(&format!(
+            "checks: no telling whether job {} of {} started: GitHub named no steps for it",
+            job.id, job.repository
+        ));
+    }
+    let annotations = format!("repos/{}/check-runs/{}/annotations", job.repository, job.id);
+    never_started_said(&ran, || never_started_asked(job, &annotations))
+}
+
+fn never_started_asked<T: DeserializeOwned>(job: &Job, path: &str) -> Option<T> {
+    let said = asked(job, path).and_then(|said| {
+        serde_json::from_slice(&said)
+            .map_err(|why| format!("gh api {path} said what does not read: {why}"))
+    });
+    match said {
+        Ok(said) => Some(said),
+        Err(why) => {
+            log::say(&format!(
+                "checks: no telling whether job {} of {} started: {why}",
+                job.id, job.repository
+            ));
+            None
+        }
+    }
+}
+
+fn never_started_said(
+    ran: &JobRan,
+    annotations: impl FnOnce() -> Option<Vec<Annotation>>,
+) -> Option<Said> {
+    let Some([]) = ran.steps.as_deref() else {
+        return None;
+    };
+    if ran.conclusion != Some(Conclusion::Failure) {
+        return None;
+    }
+    let said = annotations()
+        .and_then(|annotations| {
+            annotations
+                .into_iter()
+                .find(|annotation| annotation.annotation_level == Level::Failure)
+        })
+        .map(|annotation| {
+            annotation
+                .message
+                .trim()
+                .trim_end_matches('.')
+                .trim_end()
+                .to_owned()
+        })
+        .filter(|message| !message.is_empty());
+    let said = cut_at_char(
+        said.unwrap_or_else(|| NO_STEPS.to_owned()),
+        NEVER_STARTED_BYTES_MAX,
+    );
+    Some(Said::new(said).expect("a job that never started says why"))
+}
+
+fn cut_at_char(mut said: String, bytes_max: usize) -> String {
+    let end = said.floor_char_boundary(bytes_max);
+    said.truncate(end);
+    assert!(said.len() <= bytes_max);
+    said
+}
+
+fn asked(job: &Job, path: &str) -> Result<Vec<u8>, String> {
+    let mut gh = Command::new("gh");
+    gh.args(["api", "--hostname", &job.host, path]);
+    let ran = program::run(git::local(&mut gh), ASKED)
+        .map_err(|error| format!("gh api {path} could not be run: {error}"))?;
+    ran.answer().map_err(|why| format!("gh api {path}: {why}"))
+}
+
+fn fetch_log(job: &Job) -> Result<(Vec<u8>, u64), String> {
     let logs = format!("repos/{}/actions/jobs/{}/logs", job.repository, job.id);
     let asked = format!("gh api --hostname {} {logs}", job.host);
     let ask = |flags: &[&str]| {
@@ -330,7 +457,7 @@ fn keep(
     head: String,
     checks: &[Check],
     repositories: &[&str],
-    fetch: impl Fn(&Job) -> Result<(Vec<u8>, u64), String> + Sync,
+    fetch: impl Fn(&Job) -> Result<(Vec<u8>, u64), Unfetched> + Sync,
     now: SystemTime,
 ) -> Failing {
     let Checks {
@@ -355,9 +482,10 @@ fn keep(
             }
         });
     let plans: Vec<Plan> = plans.collect();
-    let fetched = |job: Job| {
-        let kept = fetch(&job).and_then(|(log, before)| write(runtime, &log, before, now));
-        kept.map_or_else(Log::Unkept, Log::Kept)
+    let fetched = |job: Job| match fetch(&job) {
+        Ok((log, before)) => write(runtime, &log, before, now).map_or_else(Log::Unkept, Log::Kept),
+        Err(Unfetched::Failed(why)) => Log::Unkept(why),
+        Err(Unfetched::NeverStarted(said)) => Log::NeverStarted(said),
     };
     let fetched = &fetched;
     let logs: Vec<Log> = thread::scope(|scope| {
@@ -604,7 +732,7 @@ mod tests {
             assert_eq!(job.host, "github.com");
             match (job.repository.as_str(), job.id) {
                 ("owner/repo", 2) => Ok((log.to_vec(), 0)),
-                ("owner/repo", 3) => Err("gh: HTTP 404: Not Found".to_owned()),
+                ("owner/repo", 3) => Err(Unfetched::Failed("gh: HTTP 404: Not Found".to_owned())),
                 ("owner/repo", 5) => Ok((b"\n  \n".to_vec(), 0)),
                 ("fork/repo", 6) => Ok((b"\nfailed\n".to_vec(), 40)),
                 _ => panic!("fetched job {job:?}"),
@@ -660,7 +788,7 @@ mod tests {
         );
         let unkept = |at: usize| match &failing.failed[at].log {
             Log::Unkept(why) => why.clone(),
-            Log::Kept(kept) => panic!("{kept:?}"),
+            log @ (Log::Kept(_) | Log::NeverStarted(_)) => panic!("{log:?}"),
         };
         assert_eq!(unkept(1), NO_JOB);
         assert_eq!(unkept(2), "gh: HTTP 404: Not Found");
@@ -722,6 +850,94 @@ mod tests {
                 .all(|failed| failed.log == no_job)
         );
         assert!(matches!(failing.failed[LOGS_MAX].log, Log::Kept(_)));
+    }
+
+    fn said(text: &str) -> Said {
+        Said::new(text.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn a_job_github_never_started_says_why_in_place_of_its_log() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("lune");
+        let checks = checks_of(Some(rollup(&[
+            run("clippy", "COMPLETED", "FAILURE", 1),
+            run("test", "COMPLETED", "FAILURE", 2),
+        ])))
+        .unwrap();
+        let fetch = |job: &Job| match job.id {
+            1 => Err(Unfetched::NeverStarted(said("payments have failed"))),
+            _ => Err(Unfetched::Failed("gh: HTTP 500".to_owned())),
+        };
+        let repositories = ["github.com/owner/repo"];
+        let failing = keep(
+            &runtime,
+            "abc".to_owned(),
+            &checks,
+            &repositories,
+            fetch,
+            SystemTime::now(),
+        );
+        let logs: Vec<&Log> = failing.failed.iter().map(|failed| &failed.log).collect();
+        assert_eq!(
+            logs,
+            [
+                &Log::NeverStarted(said("payments have failed")),
+                &Log::Unkept("gh: HTTP 500".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_job_with_no_steps_never_started_and_its_annotation_says_why() {
+        let billing = "The job was not started because recent account payments have failed or \
+                       your spending limit needs to be increased.";
+        let annotations = serde_json::json!([
+            { "annotation_level": "warning", "message": "Node 16 is deprecated" },
+            { "annotation_level": "failure", "message": billing },
+        ]);
+        let annotations = || Some(serde_json::from_value(annotations.clone()).unwrap());
+        let job = |json: &str| -> JobRan { serde_json::from_str(json).unwrap() };
+        let unstarted = job(r#"{"status":"completed","conclusion":"failure","steps":[]}"#);
+        assert_eq!(
+            never_started_said(&unstarted, annotations),
+            Some(said(billing.strip_suffix('.').unwrap()))
+        );
+        let dots = serde_json::json!([{ "annotation_level": "failure", "message": " ... " }]);
+        let dots = || Some(serde_json::from_value(dots).unwrap());
+        assert_eq!(never_started_said(&unstarted, dots), Some(said(NO_STEPS)));
+        assert_eq!(
+            never_started_said(&unstarted, || None),
+            Some(said(NO_STEPS))
+        );
+        let ran = job(r#"{"status":"completed","conclusion":"failure","steps":[{"number":1}]}"#);
+        let asked =
+            || -> Option<Vec<Annotation>> { panic!("a job that ran has its own log to read") };
+        assert_eq!(never_started_said(&ran, asked), None);
+        let untold = job(r#"{"status":"completed","conclusion":"failure"}"#);
+        let asked = || -> Option<Vec<Annotation>> {
+            panic!("a job GitHub named no steps for may have run")
+        };
+        assert_eq!(never_started_said(&untold, asked), None);
+        for conclusion in ["cancelled", "skipped"] {
+            let unfailed = job(&format!(
+                r#"{{"status":"completed","conclusion":"{conclusion}","steps":[]}}"#
+            ));
+            let asked = || -> Option<Vec<Annotation>> {
+                panic!("a job that ended {conclusion} before it ran was not failed")
+            };
+            assert_eq!(never_started_said(&unfailed, asked), None);
+        }
+        let notice = serde_json::json!([{ "annotation_level": "notice", "message": "hello" }]);
+        let notice = || Some(serde_json::from_value(notice).unwrap());
+        assert_eq!(never_started_said(&unstarted, notice), Some(said(NO_STEPS)));
+
+        let long =
+            serde_json::json!([{ "annotation_level": "failure", "message": "é".repeat(400) }]);
+        let long = serde_json::from_value(long).unwrap();
+        let said = never_started_said(&unstarted, || Some(long)).unwrap();
+        assert!(said.len() <= NEVER_STARTED_BYTES_MAX, "{}", said.len());
+        assert!(said.len() > NEVER_STARTED_BYTES_MAX - 2);
     }
 
     #[test]

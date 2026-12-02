@@ -33,6 +33,7 @@ pub fn prompt(page: &PullPage, failing: &Failing) -> String {
             let of = lines + left_out;
             format!("`{name}` failed: the last {lines} of the {of} lines of its log are in {file}.")
         }
+        Log::NeverStarted(why) => format!("`{name}` never started: {why}."),
         Log::Unkept(why) => match link {
             Some(link) => format!("`{name}` failed, with no log: {why}. Its page is {link}."),
             None => format!("`{name}` failed, with no log: {why}."),
@@ -53,7 +54,7 @@ pub fn files(failing: &Failing) -> Vec<&str> {
 fn kept_file(failed: &Failed) -> Option<&str> {
     match &failed.log {
         Log::Kept(kept) => Some(&kept.file),
-        Log::Unkept(_) => None,
+        Log::Unkept(_) | Log::NeverStarted(_) => None,
     }
 }
 

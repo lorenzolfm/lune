@@ -7122,7 +7122,7 @@ mod tests {
     fn what_the_app_copies_while_its_queue_is_full_is_copied_and_the_queue_kept() {
         let (mut terminal, written) = test_terminal(80, 8);
         let (mut app, mut inbox, _state) = test_app(80, 8);
-        filled(&app.events);
+        let kept = filled_beside_watchers(&app.events);
 
         let excerpt = Excerpt::of("copied while full".to_owned()).unwrap();
         app.follow(Asked::CopyText(excerpt), Moment::now());
@@ -7131,8 +7131,30 @@ mod tests {
 
         assert_eq!(osc52_texts(&written), ["copied while full"]);
         assert!(app.clip_pending.is_none());
-        let kept: Vec<String> = (0..EVENTS_MAX).map(|number| number.to_string()).collect();
-        assert_eq!(noticed(&mut inbox), kept);
+        let notice = |event| match event {
+            Event::Notice(notice) => Some(notice),
+            _ => None,
+        };
+        let noticed: Vec<String> = iter::from_fn(|| inbox.try_next())
+            .filter_map(notice)
+            .collect();
+        assert_eq!(noticed, kept);
+    }
+
+    fn filled_beside_watchers(events: &Events) -> Vec<String> {
+        let mut sent = Vec::new();
+        for number in 0..EVENTS_MAX {
+            match events.0.try_send(Event::Notice(number.to_string())) {
+                Ok(()) => sent.push(number.to_string()),
+                Err(TrySendError::Full(_)) => return sent,
+                Err(TrySendError::Disconnected(_)) => panic!("the app holds its inbox"),
+            }
+        }
+        assert!(matches!(
+            events.0.try_send(Event::Folds),
+            Err(TrySendError::Full(Event::Folds))
+        ));
+        sent
     }
 
     #[test]

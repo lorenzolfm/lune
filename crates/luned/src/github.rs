@@ -33,7 +33,7 @@ pub use streams::Listeners;
 
 use streams::{Streams, Wanted};
 
-const LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const LIMIT: Duration = Duration::from_secs(30);
 
 pub(crate) const ASKS_AT_ONCE: usize = 4;
 

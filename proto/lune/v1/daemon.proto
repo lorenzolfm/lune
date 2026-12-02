@@ -107,6 +107,7 @@ message KeepChecksResponse {
     oneof log {
       PrintedFile kept = 3;
       string unkept = 4;
+      string never_started = 5;
     }
   }
 }
@@ -1597,6 +1598,7 @@ enum FlowPauseReason {
   FLOW_PAUSE_REASON_FIX_CHECKS_ATTEMPTS_EXHAUSTED = 18;
   FLOW_PAUSE_REASON_PUSH_FAILED = 19;
   FLOW_PAUSE_REASON_MERGE_FAILED = 20;
+  FLOW_PAUSE_REASON_CHECKS_NEVER_STARTED = 21;
 }
 
 message FlowSummary {

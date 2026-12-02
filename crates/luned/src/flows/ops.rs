@@ -1,15 +1,17 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, FixChecksGateFailure, FlowEntry, GitOid, MergeMethod, MergeOutcome, PrSnapshot,
-    PrState, RebaseOutcome, SessionId, StageGateFailure, StepLimits,
+    AgentStage, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, MergeMethod,
+    MergeOutcome, PrSnapshot, PrState, RebaseOutcome, SessionId, StageGateFailure, StepLimits,
 };
 use lune_domain::projects::Argv;
 use lune_protocol::github::{PullPage, State};
+use lune_protocol::said::Said;
 
 use crate::checks::{self, Failing, Log};
 use crate::directory::Directory;
@@ -25,7 +27,26 @@ pub const STEP_FILES_TRANSIENT_MAX: usize = 5;
 
 const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+const FIXED_ON_GITHUB_PAUSE: Duration = Duration::from_secs(5);
+
+const FIXED_ON_GITHUB_WAIT: Duration = Duration::from_secs(90);
+
+const FIXED_ON_GITHUB_LOOKS_MAX: u64 = (FIXED_ON_GITHUB_WAIT.as_secs() - github::LIMIT.as_secs())
+    .div_euclid(FIXED_ON_GITHUB_PAUSE.as_secs())
+    + 1;
+
+const FIXED_ON_GITHUB_FAILURES_MAX: u32 = 3;
+
+const ALSO_FAILED_NAMED_MAX: usize = 4;
+
 const _: () = assert!(MERGE_LIMIT.as_secs() > 0);
+const _: () = assert!(FIXED_ON_GITHUB_PAUSE.as_secs() > 0);
+const _: () = assert!(
+    FIXED_ON_GITHUB_WAIT.as_secs() >= github::LIMIT.as_secs() + FIXED_ON_GITHUB_PAUSE.as_secs()
+);
+const _: () = assert!(FIXED_ON_GITHUB_LOOKS_MAX > 1);
+const _: () = assert!(FIXED_ON_GITHUB_FAILURES_MAX > 0);
+const _: () = assert!(ALSO_FAILED_NAMED_MAX > 0);
 const _: () = assert!(DEFAULT_BRANCH_TIMEOUT.as_secs() > 0);
 
 const REVIEW_FOLLOWUP: &str = "Act on the recommended findings from your audit above. Make the \
@@ -144,20 +165,106 @@ pub fn check_rebase_post_conditions(dir: &str, onto_ref: &str) -> Result<GitOid,
 pub fn check_fix_checks_post_conditions(
     dir: &str,
     previous_head: &GitOid,
-) -> Result<GitOid, FixChecksGateFailure> {
+) -> Result<FixedChecks, FixChecksGateFailure> {
     assert!(!dir.is_empty(), "worktree directory is non-empty");
     let clean = git::is_clean(dir).map_err(FixChecksGateFailure::Failed)?;
     if !clean {
         return Err(FixChecksGateFailure::DirtyTree);
     }
     let head = git::head_oid(dir).map_err(FixChecksGateFailure::Failed)?;
-    if head == *previous_head {
-        return Err(FixChecksGateFailure::HeadUnchanged);
+    if head != *previous_head {
+        return Ok(FixedChecks::Committed { new_head: head });
     }
-    Ok(head)
+    if fixed_on_github(dir, previous_head) {
+        return Ok(FixedChecks::OnGitHub);
+    }
+    Err(FixChecksGateFailure::HeadUnchanged)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FixSeen {
+    Fixed,
+    Failing,
+    Unread(String),
+    Ended(String),
+}
+
+fn fix_seen(pulled: Option<(&State, &GitOid)>, head: &GitOid) -> FixSeen {
+    let Some((state, head_now)) = pulled else {
+        return FixSeen::Ended("the branch has no pull request now".to_owned());
+    };
+    let checks = match state {
+        State::Open {
+            draft: false,
+            checks,
+            ..
+        } => checks,
+        State::Open { draft: true, .. } => {
+            return FixSeen::Ended("the pull request is a draft now".to_owned());
+        }
+        State::Merged => return FixSeen::Ended("the pull request is merged".to_owned()),
+        State::Closed => return FixSeen::Ended("the pull request is closed".to_owned()),
+    };
+    if head_now != head {
+        return FixSeen::Ended(format!("the pull request moved to {head_now}"));
+    }
+    match checks {
+        Some(checks) if checks.failed == 0 => FixSeen::Fixed,
+        Some(_) => FixSeen::Failing,
+        None => FixSeen::Unread("GitHub said checks that do not read".to_owned()),
+    }
+}
+
+fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
+    let until = Instant::now() + FIXED_ON_GITHUB_WAIT;
+    let mut asker = github::Asker::default();
+    let mut slowest = github::LIMIT;
+    let mut failures: u32 = 0;
+    for look in 0..FIXED_ON_GITHUB_LOOKS_MAX {
+        assert!(failures < FIXED_ON_GITHUB_FAILURES_MAX);
+        if look > 0 {
+            if Instant::now() + FIXED_ON_GITHUB_PAUSE + slowest > until {
+                return false;
+            }
+            thread::sleep(FIXED_ON_GITHUB_PAUSE);
+        }
+        let looked_at = Instant::now();
+        let seen = match pulled(dir, &mut asker) {
+            Ok(pulled) => {
+                let pulled = pulled.as_ref().map(|p| (&p.pull_request.state, &p.head));
+                fix_seen(pulled, head)
+            }
+            Err(why) => FixSeen::Unread(why),
+        };
+        slowest = slowest.max(looked_at.elapsed());
+        match seen {
+            FixSeen::Fixed => return true,
+            FixSeen::Failing => {}
+            FixSeen::Ended(why) => {
+                log::say(&format!(
+                    "flows {dir}: no CI fix made on GitHub is awaited any more: {why}"
+                ));
+                return false;
+            }
+            FixSeen::Unread(why) => {
+                failures += 1;
+                log::say(&format!(
+                    "flows {dir}: no telling whether a CI fix made on GitHub took: {why}"
+                ));
+                if failures == FIXED_ON_GITHUB_FAILURES_MAX {
+                    return false;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn poll_pr(dir: &str) -> Result<Option<PrSnapshot>, String> {
+    Ok(pulled(dir, &mut github::Asker::default())?.map(snapshot_of_pulled))
+}
+
+fn pulled(dir: &str, asker: &mut github::Asker) -> Result<Option<Pulled>, String> {
     assert!(!dir.is_empty(), "worktree directory is non-empty");
     let Some(branch) = git::branch(dir)? else {
         return Ok(None);
@@ -169,8 +276,7 @@ pub fn poll_pr(dir: &str) -> Result<Option<PrSnapshot>, String> {
         Common::BareUnread(bare) => return Err(Common::bare_unread(&bare)),
         Common::Unsaid(why) => return Err(why),
     };
-    let pulled = github::Asker::default().pull_of(dir, &repository, &branch)?;
-    Ok(pulled.map(snapshot_of_pulled))
+    asker.pull_of(dir, &repository, &branch)
 }
 
 #[must_use]
@@ -234,15 +340,63 @@ pub fn run_rebase(dir: &str) -> RebaseOutcome {
     }
 }
 
-pub fn fetch_checks_prompt(page: &PullPage) -> Result<String, String> {
+pub fn fetch_checks(page: &PullPage) -> Result<FetchedChecks, String> {
     let failing = checks::kept_failing(page)?;
     if failing.failed.is_empty() {
         return Err("no failing checks were found when fetching logs".to_owned());
     }
-    Ok(format_checks_prompt(&failing, page.url()))
+    Ok(fetched_checks(&failing, page.url()))
 }
 
-fn format_checks_prompt(failing: &Failing, pr_url: &str) -> String {
+fn fetched_checks(failing: &Failing, pr_url: &str) -> FetchedChecks {
+    assert!(
+        !failing.failed.is_empty(),
+        "only failing checks are fetched"
+    );
+    let mut never_started: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut ran: Vec<&str> = Vec::new();
+    for check in &failing.failed {
+        match &check.log {
+            Log::NeverStarted(why) => {
+                let why = why.as_str();
+                let same = never_started.iter_mut().find(|(said, _)| *said == why);
+                match same {
+                    Some((_, names)) => names.push(&check.name),
+                    None => never_started.push((why, vec![&check.name])),
+                }
+            }
+            Log::Kept(_) | Log::Unkept(_) => ran.push(&check.name),
+        }
+    }
+    let never_started_count: usize = never_started.iter().map(|(_, names)| names.len()).sum();
+    assert_eq!(never_started_count + ran.len(), failing.failed.len());
+    assert!(
+        never_started_count <= checks::LOGS_MAX,
+        "only a fetched log tells of a job that never started"
+    );
+    if never_started.is_empty() {
+        return FetchedChecks::Fixable {
+            prompt: format_checks_prompt(failing, pr_url),
+        };
+    }
+    let mut parts: Vec<String> = never_started
+        .iter()
+        .map(|(why, names)| format!("{} never started: {why}", names.join(", ")))
+        .collect();
+    let (named, unnamed) = ran.split_at(ran.len().min(ALSO_FAILED_NAMED_MAX));
+    if !named.is_empty() {
+        let more = match unnamed.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        parts.push(format!("also failed: {}{more}", named.join(", ")));
+    }
+    let detail =
+        Said::new(parts.join("; ")).expect("a pause for a check that never started says why");
+    FetchedChecks::NeverStarted { detail }
+}
+
+fn format_checks_prompt(failing: &Failing, pr_url: &str) -> Said {
     assert!(
         !failing.failed.is_empty(),
         "failing checks list is non-empty"
@@ -258,6 +412,7 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> String {
         let log_note = match &check.log {
             Log::Kept(kept) => format!("log saved at {}", kept.file),
             Log::Unkept(why) => format!("log unavailable: {why}"),
+            Log::NeverStarted(why) => format!("it never started: {why}"),
         };
         match check.link.as_deref() {
             Some(link) if !link.is_empty() => {
@@ -274,7 +429,13 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> String {
          linters, commit your changes cleanly, and push to the branch."
             .to_owned(),
     );
-    lines.join("\n")
+    lines.push(
+        "A check about the pull request itself rather than its code, such as its title or \
+         description, is fixed with `gh pr edit`, not a commit; GitHub runs such a check again \
+         once the pull request is edited."
+            .to_owned(),
+    );
+    Said::new(lines.join("\n")).expect("a CI fix is asked for in words")
 }
 
 #[must_use]
@@ -513,6 +674,100 @@ mod tests {
             .words(),
             ["pi", "--session", "/tmp/s.jsonl"]
         );
+    }
+
+    fn said(text: &str) -> Said {
+        Said::new(text.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn only_a_readable_open_pull_request_at_the_same_head_with_none_failing_is_fixed() {
+        use lune_protocol::github::Checks;
+        let head = GitOid::parse(&"a".repeat(40)).unwrap();
+        let moved = GitOid::parse(&"b".repeat(40)).unwrap();
+        let open = |draft: bool, failed: Option<u32>| State::Open {
+            draft,
+            checks: failed.map(|failed| Checks {
+                pending: 1,
+                failed,
+                passed: 2,
+            }),
+            mergeability: None,
+        };
+        let seen = |state: &State, now: &GitOid| fix_seen(Some((state, now)), &head);
+        assert_eq!(seen(&open(false, Some(0)), &head), FixSeen::Fixed);
+        assert_eq!(seen(&open(false, Some(1)), &head), FixSeen::Failing);
+        assert!(matches!(
+            seen(&open(false, None), &head),
+            FixSeen::Unread(_)
+        ));
+        for ended in [
+            seen(&open(false, Some(0)), &moved),
+            seen(&open(true, Some(0)), &head),
+            seen(&State::Merged, &head),
+            seen(&State::Closed, &head),
+            fix_seen(None, &head),
+        ] {
+            assert!(matches!(ended, FixSeen::Ended(_)), "{ended:?}");
+        }
+    }
+
+    #[test]
+    fn checks_that_never_started_go_to_no_agent_and_the_rest_do() {
+        let failed = |name: &str, log: Log| checks::Failed {
+            name: name.to_owned(),
+            link: None,
+            log,
+        };
+        let failing = |failed: Vec<checks::Failed>| Failing {
+            head: "abc".to_owned(),
+            failed,
+            pending: 0,
+            passed: 1,
+        };
+        let url = "https://github.com/owner/repo/pull/42";
+        let mixed = failing(vec![
+            failed("ci / clippy", Log::NeverStarted(said("payments failed"))),
+            failed("pr-title", Log::Unkept("gh: HTTP 500".to_owned())),
+            failed("ci / test", Log::NeverStarted(said("payments failed"))),
+        ]);
+        assert_eq!(
+            fetched_checks(&mixed, url),
+            FetchedChecks::NeverStarted {
+                detail: said(
+                    "ci / clippy, ci / test never started: payments failed; also failed: \
+                         pr-title"
+                )
+            }
+        );
+        let mut many = vec![
+            failed("lint", Log::NeverStarted(said("payments failed"))),
+            failed("deploy", Log::NeverStarted(said("no runner"))),
+        ];
+        let ran = (1..=ALSO_FAILED_NAMED_MAX + 2)
+            .map(|n| failed(&format!("t{n}"), Log::Unkept(String::new())));
+        many.extend(ran);
+        assert_eq!(
+            fetched_checks(&failing(many), url),
+            FetchedChecks::NeverStarted {
+                detail: said(
+                    "lint never started: payments failed; deploy never started: no runner; \
+                         also failed: t1, t2, t3, t4 and 2 more"
+                )
+            }
+        );
+        let titled = failing(vec![failed(
+            "pr-title",
+            Log::Unkept("gh: HTTP 500".to_owned()),
+        )]);
+        let FetchedChecks::Fixable { prompt } = fetched_checks(&titled, url) else {
+            panic!("a check that ran goes to an agent");
+        };
+        assert!(
+            prompt.contains("- pr-title: log unavailable: gh: HTTP 500"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("`gh pr edit`"), "{prompt}");
     }
 
     #[test]
