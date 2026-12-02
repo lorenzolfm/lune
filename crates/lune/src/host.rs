@@ -7230,7 +7230,7 @@ mod tests {
         assert_eq!(osc52_texts(&written), ["copied while full"]);
         assert!(app.clip_pending.is_none());
         let notice = |event| match event {
-            Event::Notice(notice) => Some(notice),
+            Event::Notice(_, notice) => Some(notice),
             _ => None,
         };
         let noticed: Vec<String> = iter::from_fn(|| inbox.try_next())
@@ -7242,7 +7242,10 @@ mod tests {
     fn filled_beside_watchers(events: &Events) -> Vec<String> {
         let mut sent = Vec::new();
         for number in 0..EVENTS_MAX {
-            match events.0.try_send(Event::Notice(number.to_string())) {
+            match events
+                .0
+                .try_send(Event::Notice(Level::Info, number.to_string()))
+            {
                 Ok(()) => sent.push(number.to_string()),
                 Err(TrySendError::Full(_)) => return sent,
                 Err(TrySendError::Disconnected(_)) => panic!("the app holds its inbox"),
