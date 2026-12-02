@@ -3,7 +3,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
-use crate::host::{Host, LUNE, SOCKET, Vars, info, start};
+use crate::host::{Host, LUNE, SOCKET, Vars, info, start, until_the_folder_is_let_go};
 
 type Case = for<'p> fn(&'p Path, &'p Path) -> (Vars<'p>, &'p Path);
 
@@ -61,6 +61,7 @@ fn one_daemon_holds_the_folder_until_it_dies() {
         root.path().join(SOCKET).exists(),
         "a crash leaves the socket behind"
     );
+    until_the_folder_is_let_go(root.path());
     let next = start(vars).unwrap();
     let said = info(vars);
     assert!(said.contains(&format!("(pid {})", next.pid())), "{said}");

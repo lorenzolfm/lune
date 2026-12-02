@@ -44,6 +44,7 @@ pub fn cwd(pid: u32) -> Result<PathBuf, Unread> {
     let refresh = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always);
     match with(pid, refresh, |process| process.cwd().map(Path::to_owned)) {
         Some(Some(cwd)) => Ok(cwd),
+        Some(None) if exiting(pid) => Err(Unread::Gone),
         Some(None) => Err(Unread::Failed(format!(
             "macOS does not say where {pid} runs"
         ))),
@@ -447,6 +448,19 @@ fn procargs(pid: u32) -> Result<Vec<u8>, Unread> {
     );
     procargs.truncate(size);
     Ok(procargs)
+}
+
+const PROC_FLAG_INEXIT: u32 = 0x4;
+
+fn exiting(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    match bsd_info_including_zombie(pid) {
+        Ok(None) => true,
+        Ok(Some(bsd)) => bsd.pbi_status == libc::SZOMB || bsd.pbi_flags & PROC_FLAG_INEXIT != 0,
+        Err(_) => false,
+    }
 }
 
 fn unread(pid: u32, error: &io::Error) -> Unread {

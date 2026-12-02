@@ -404,11 +404,13 @@ impl Owned {
 
     pub fn start_daemon(&mut self) {
         assert!(self.daemon.is_none(), "one daemon runs at a time");
+        self.host.until_the_folder_is_let_go();
         self.daemon = Some(start(self.host.vars()).unwrap());
     }
 
     pub fn start_daemon_from(&mut self, luned: &Path) {
         assert!(self.daemon.is_none(), "one daemon runs at a time");
+        self.host.until_the_folder_is_let_go();
         let luned = self.host.vars().command(luned.to_str().unwrap());
         self.daemon = Some(start_as(luned).unwrap());
     }

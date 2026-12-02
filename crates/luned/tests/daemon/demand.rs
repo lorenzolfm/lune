@@ -208,6 +208,7 @@ fn the_cli_says_that_no_daemon_runs_and_starts_none() {
         host.runtime.path().join(SOCKET).exists(),
         "a crash leaves the socket behind"
     );
+    host.until_the_folder_is_let_go();
     none_runs(&host);
 }
 

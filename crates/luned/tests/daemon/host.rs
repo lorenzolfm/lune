@@ -727,8 +727,7 @@ impl Host {
     }
 
     pub fn until_the_folder_is_let_go(&self) {
-        let folder = folder_in(self.runtime.path()).expect("no daemon has made its folder");
-        eventually(LET_GO, || let_go(&folder));
+        until_the_folder_is_let_go(self.runtime.path());
     }
 
     pub async fn until_the_folder_is_let_go_async(&self) {
@@ -761,6 +760,11 @@ impl Host {
 }
 
 const LET_GO: &str = "no child forked by the luned that ended still holds its folder";
+
+pub fn until_the_folder_is_let_go(runtime: &Path) {
+    let folder = folder_in(runtime).expect("no daemon has made its folder");
+    eventually(LET_GO, || let_go(&folder));
+}
 
 fn let_go(folder: &Folder) -> Option<()> {
     (folder::claimed(folder).unwrap() == folder::Claimed::LetGo).then_some(())
