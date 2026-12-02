@@ -5267,14 +5267,18 @@ mod tests {
     fn each_domain_action_is_offered_on_some_context() {
         let vps = Machine::Remote("me@vps".parse().unwrap());
         let mut flowing = worktree_row_data();
+        let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         flowing.flow = Some(Box::new(FlowRow {
-            flow_name: "default".to_owned(),
+            flow_name: label("default"),
             mode: FlowMode::Interactive,
             step: StepAt::of(1, 4).unwrap(),
-            stage_label: "tigerstyle".to_owned(),
+            stage_label: label("tigerstyle"),
+            stage_skill: Some(label("tigerstyle")),
             badge: "paused".to_owned(),
-            badge_kind: lune_domain::flows::FlowBadgeKind::Paused,
-            pause_reason: None,
+            status: lune_domain::flows::FlowStatus::Paused {
+                reason: lune_domain::flows::PauseReason::UserPaused,
+                taken_over: false,
+            },
             detail: None,
             active_view: None,
             resume_session: None,
@@ -7493,14 +7497,18 @@ mod tests {
             "a ship is asked of no agent that runs none"
         );
 
+        let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
-            flow_name: "default".to_owned(),
+            flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),
-            stage_label: "illegal-states".to_owned(),
+            stage_label: label("illegal-states"),
+            stage_skill: Some(label("make-illegal-states-unrepresentable")),
             badge: "paused".to_owned(),
-            badge_kind: lune_domain::flows::FlowBadgeKind::Paused,
-            pause_reason: Some(lune_domain::flows::PauseReason::DirtyTree),
+            status: lune_domain::flows::FlowStatus::Paused {
+                reason: lune_domain::flows::PauseReason::DirtyTree,
+                taken_over: false,
+            },
             detail: Some("uncommitted files".to_owned()),
             active_view: None,
             resume_session: Some(lune_domain::flows::SessionId::parse("sess-1").unwrap()),

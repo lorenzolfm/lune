@@ -4019,8 +4019,28 @@ impl App {
             let result = caught(FLOW_PANICKED, || {
                 Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control)
             });
-            if let Err(why) = result {
-                let _ = events.send(Event::Notice(Level::Error, format!("flow: {why}")));
+            match result {
+                Ok(Some(summary)) if control == FlowControl::TakeOver => {
+                    match take_over_notice(&summary) {
+                        Ok(note) => {
+                            let _ = events.send(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let _ =
+                                events.send(Event::Notice(Level::Error, format!("flow: {why}")));
+                        }
+                    }
+                }
+                Ok(None) if control == FlowControl::TakeOver => {
+                    let _ = events.send(Event::Notice(
+                        Level::Error,
+                        "flow: take over returned no flow".to_owned(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    let _ = events.send(Event::Notice(Level::Error, format!("flow: {why}")));
+                }
             }
         }));
     }
@@ -4030,16 +4050,26 @@ impl App {
         let mut transitions: Vec<(String, rows::FlowRow)> = Vec::new();
         for (machine, worktree_id, name, flow) in self.projected.flow_worktrees() {
             let key = (machine, worktree_id);
-            let next = (flow.badge_kind, flow.detail.clone());
+            let badge_kind = flow.status.kind();
+            let next = (badge_kind, flow.detail.clone());
             if let Some(previous) = self.flow_states.as_ref() {
                 let before = previous.get(&key);
                 let kind_before = before.map(|(kind, _)| *kind);
-                let tells = match flow.badge_kind {
-                    FlowBadgeKind::Paused => before != Some(&next),
-                    FlowBadgeKind::ConfirmMerge
-                    | FlowBadgeKind::Merged
-                    | FlowBadgeKind::ReadyToMerge => kind_before != Some(flow.badge_kind),
-                    FlowBadgeKind::Running | FlowBadgeKind::WaitingInteractive => false,
+                let tells = match flow.status {
+                    flows::FlowStatus::Paused { taken_over, .. } => {
+                        let stayed_paused = kind_before == Some(FlowBadgeKind::Paused);
+                        if before == Some(&next) {
+                            false
+                        } else if stayed_paused {
+                            !taken_over
+                        } else {
+                            true
+                        }
+                    }
+                    flows::FlowStatus::ConfirmMerge
+                    | flows::FlowStatus::Merged
+                    | flows::FlowStatus::ReadyToMerge => kind_before != Some(badge_kind),
+                    flows::FlowStatus::Running | flows::FlowStatus::WaitingInteractive => false,
                 };
                 if tells {
                     transitions.push((name.to_owned(), flow.clone()));
@@ -4049,7 +4079,7 @@ impl App {
         }
         self.flow_states = Some(current);
         for (name, flow) in transitions {
-            match flow.badge_kind {
+            match flow.status.kind() {
                 FlowBadgeKind::Paused => {
                     let detail = flow.detail.as_deref().unwrap_or("flow paused");
                     self.desktop.tell(Told::flow(
@@ -4066,7 +4096,7 @@ impl App {
                         format!("Flow ready to merge — {name}"),
                         flow.detail
                             .clone()
-                            .unwrap_or_else(|| flow.stage_label.clone()),
+                            .unwrap_or_else(|| flow.stage_label.as_str().to_owned()),
                     ));
                 }
                 FlowBadgeKind::Merged => {
@@ -5783,6 +5813,15 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
         let x = area.x + area.width.saturating_sub(width) / 2;
         buffer.set_stringn(x, y, line, usize::from(area.width), dim);
     }
+}
+
+fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String> {
+    let row = rows::FlowRow::of_api(summary)?;
+    if !row.status.is_taken_over() {
+        return Err("take over returned a flow that is not taken over".to_owned());
+    }
+    let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skill.as_ref());
+    Ok(format!("ship: took over {what}"))
 }
 
 fn ignores_repeat(chord: Chord) -> bool {
@@ -9831,5 +9870,53 @@ mod tests {
             prompt.contains("shown") && !prompt.contains("hidden"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn take_over_notice_names_the_step_and_skill() {
+        let summary =
+            |step_number, stage_label: &str, stage_skill: Option<&str>| luned::api::FlowSummary {
+                worktree: 1,
+                flow_name: "default".to_owned(),
+                mode: luned::api::FlowMode::Unattended.into(),
+                harness: luned::api::Harness::ClaudeCode.into(),
+                step_number,
+                step_total: 5,
+                stage_label: stage_label.to_owned(),
+                badge: "paused".to_owned(),
+                badge_kind: luned::api::FlowBadgeKind::Paused.into(),
+                pause_reason: Some(luned::api::FlowPauseReason::UserPaused.into()),
+                detail: Some("paused".to_owned()),
+                active_view: None,
+                resume_session: None,
+                controls: vec![luned::api::FlowControl::Resume.into()],
+                past_steps: Vec::new(),
+                stage_skill: stage_skill.map(str::to_owned),
+                taken_over: true,
+            };
+        assert_eq!(
+            take_over_notice(&summary(
+                3,
+                "illegal-states",
+                Some("make-illegal-states-unrepresentable")
+            ))
+            .as_deref(),
+            Ok("ship: took over step 3/5 illegal-states \
+                 (skill make-illegal-states-unrepresentable)")
+        );
+        assert_eq!(
+            take_over_notice(&summary(1, "implement", None)).as_deref(),
+            Ok("ship: took over step 1/5 implement")
+        );
+
+        let mut not_taken = summary(1, "implement", None);
+        not_taken.taken_over = false;
+        assert!(take_over_notice(&not_taken).is_err());
+
+        let blank_skill = summary(2, "illegal-states", Some(" "));
+        assert!(take_over_notice(&blank_skill).is_err());
+
+        let control_label = summary(2, "\x07", None);
+        assert!(take_over_notice(&control_label).is_err());
     }
 }

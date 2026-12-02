@@ -2,6 +2,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::flows::{FlowBadgeKind, FlowLabel, StepAt};
 use lune_protocol::git::Changed;
 use lune_protocol::github::{PullNumber, Verdict};
 use lune_protocol::telemetry::{
@@ -115,6 +116,13 @@ impl ViewInfo {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowInfo {
+    pub step: StepAt,
+    pub stage_label: FlowLabel,
+    pub stage_skill: Option<FlowLabel>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub sidebar_focused: bool,
@@ -126,6 +134,7 @@ pub struct Snapshot {
     pub project: Option<ProjectInfo>,
     pub worktree: Option<WorktreeInfo>,
     pub view: Option<ViewInfo>,
+    pub taken_over_flow: Option<FlowInfo>,
     pub fallback_usage: Option<(agents::Harness, AgentUsage)>,
 }
 
@@ -203,6 +212,14 @@ impl FitTier {
         (self as u8) <= (Self::NoBranch as u8)
     }
 
+    const fn show_flow(self) -> bool {
+        (self as u8) <= (Self::NoView as u8)
+    }
+
+    const fn show_flow_skill(self) -> bool {
+        (self as u8) <= (Self::NoBranch as u8)
+    }
+
     const fn show_context(self) -> bool {
         (self as u8) <= (Self::ContextOnly as u8)
     }
@@ -238,7 +255,18 @@ impl FitPolicy {
 const _: () = {
     let mut index = 0;
     while index < FitTier::WHOLE.len() {
-        assert!(FitTier::WHOLE[index].show_view());
+        let tier = FitTier::WHOLE[index];
+        assert!(tier.show_view());
+        assert!(tier.show_flow());
+        assert!(tier.show_flow_skill());
+        index += 1;
+    }
+    let mut index = 0;
+    while index < FitTier::DEGRADED.len() {
+        let tier = FitTier::DEGRADED[index];
+        if tier.show_flow_skill() {
+            assert!(tier.show_flow());
+        }
         index += 1;
     }
 };
@@ -406,6 +434,9 @@ fn build(
     }
     if let Some(view) = build_view(snapshot, policy, spinner_frame) {
         push_segment(&mut left, view);
+    }
+    if let Some(flow) = build_taken_over_flow(snapshot, policy) {
+        push_segment(&mut left, flow);
     }
 
     let mut right: Vec<Span<'static>> = Vec::new();
@@ -649,6 +680,28 @@ fn conflict_span(stale: bool) -> Span<'static> {
         moonlight::RED
     };
     Span::styled("≠", Style::new().fg(colour))
+}
+
+fn build_taken_over_flow(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
+    if !policy.tier().show_flow() {
+        return None;
+    }
+    let flow = snapshot.taken_over_flow.as_ref()?;
+    let style = Style::new()
+        .fg(moonlight::colour_of(FlowBadgeKind::Paused.hue()))
+        .add_modifier(Modifier::BOLD);
+    let mut spans = Vec::with_capacity(3);
+    spans.push(Span::styled(
+        format!("⏸ {} {}", flow.step, flow.stage_label),
+        style,
+    ));
+    if policy.tier().show_flow_skill()
+        && let Some(skill) = flow.stage_skill.as_ref()
+    {
+        spans.push(Span::styled(DOT_SEP, Style::new().fg(moonlight::MUTE)));
+        spans.push(Span::styled(format!("skill {skill}"), style));
+    }
+    Some(spans)
 }
 
 fn build_view(
@@ -1039,6 +1092,7 @@ mod tests {
                 harness: Some(agents::Harness::ClaudeCode),
                 telemetry: Some(telemetry),
             }),
+            taken_over_flow: None,
             fallback_usage: None,
         }
     }
@@ -1312,6 +1366,7 @@ mod tests {
                 harness: None,
                 telemetry: None,
             }),
+            taken_over_flow: None,
             fallback_usage: Some((agents::Harness::ClaudeCode, fallback)),
         };
         let area = Rect::new(0, 0, 120, 1);
@@ -1406,6 +1461,46 @@ mod tests {
                 Some(shown.as_str()),
                 "display must change at next_tick for offset={offset:?}"
             );
+        }
+    }
+
+    #[test]
+    fn taken_over_flow_shows_step_and_skill_and_degrades_without_overflow() {
+        let label = |text: &str| FlowLabel::parse("label", text).unwrap();
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mut snapshot = full_snapshot(wall);
+        snapshot.taken_over_flow = Some(FlowInfo {
+            step: StepAt::of(3, 5).unwrap(),
+            stage_label: label("illegal-states"),
+            stage_skill: Some(label("make-illegal-states-unrepresentable")),
+        });
+        let wide = Rect::new(0, 0, 220, 1);
+        let mut buffer = Buffer::empty(wide);
+        draw(&mut buffer, wide, &snapshot, SpinnerFrame::REST, wall);
+        let rendered = row_text(&buffer, wide);
+        assert!(
+            rendered.contains("⏸ 3/5 illegal-states · skill make-illegal-states-unrepresentable"),
+            "{rendered}"
+        );
+
+        let no_skill = Snapshot {
+            taken_over_flow: Some(FlowInfo {
+                step: StepAt::of(1, 5).unwrap(),
+                stage_label: label("implement"),
+                stage_skill: None,
+            }),
+            ..full_snapshot(wall)
+        };
+        let mut buffer = Buffer::empty(wide);
+        draw(&mut buffer, wide, &no_skill, SpinnerFrame::REST, wall);
+        let rendered = row_text(&buffer, wide);
+        assert!(rendered.contains("⏸ 1/5 implement"), "{rendered}");
+        assert!(!rendered.contains("skill "), "{rendered}");
+
+        for width in [1, 2, 10, 30, 50, 70, 90, 120, 160] {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         }
     }
 }

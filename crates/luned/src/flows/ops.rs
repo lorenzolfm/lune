@@ -513,8 +513,7 @@ pub fn stage_prompts(
             (format!("{prompt}\n\n{IMPLEMENT_SUFFIX}"), None)
         }
         AgentStage::ReviewSkill { skill } => {
-            assert_ne!(skill.trim(), "");
-            let spelled = spelled_skill(harness, skill);
+            let spelled = spelled_skill(harness, skill.as_str());
             let scope = pr_scope(dir, pr_url.map(PullPage::url));
             let turn1 = format!(
                 "{spelled} Review the full PR diff for {scope}. Report your findings and stop \
@@ -537,8 +536,7 @@ pub fn interactive_stage_argv(
             Argv::on_words(harness.harness(), prompt.clone(), &[])
         }
         AgentStage::ReviewSkill { skill } => {
-            assert_ne!(skill.trim(), "");
-            let spelled = spelled_skill(harness, skill);
+            let spelled = spelled_skill(harness, skill.as_str());
             let scope = pr_scope(dir, pr_url.map(PullPage::url));
             let prompt = format!("{spelled} {scope}");
             let words = match harness {

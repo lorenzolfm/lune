@@ -5,11 +5,11 @@ use std::process::ExitCode;
 
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{self, StepAt};
+use lune_domain::flows;
 use lune_domain::projects::WorktreeId;
-use lune_domain::rows::Project;
+use lune_domain::rows::{FlowRow, Project};
 use luned::api::{
-    self, ControlFlowRequest, FlowControl, FlowSummary, ListFlowsRequest, ListFlowsResponse,
+    ControlFlowRequest, FlowControl, FlowSummary, ListFlowsRequest, ListFlowsResponse,
 };
 
 use crate::agents::Kept;
@@ -159,7 +159,7 @@ fn list(
     if !response.defined_flows.is_empty() {
         println!("flows: {}", response.defined_flows.join(", "));
     }
-    let listed = ListedFlow::all(response.flows)?;
+    let listed = ListedFlow::all(&response.flows)?;
     if listed.is_empty() {
         println!("no active flows");
         return Ok(());
@@ -173,24 +173,28 @@ fn list(
 
 struct ListedFlow {
     worktree: WorktreeId,
-    step: StepAt,
-    said: FlowSummary,
+    row: FlowRow,
+    harness: Option<Harness>,
+    past_steps: Vec<flows::PastStep>,
 }
 
 impl ListedFlow {
-    fn of(said: FlowSummary) -> Result<ListedFlow, String> {
+    fn of(said: &FlowSummary) -> Result<ListedFlow, String> {
         let worktree = WorktreeId::of(said.worktree)
             .ok_or_else(|| "luned told of a flow whose worktree id is 0".to_owned())?;
-        let step = StepAt::of(said.step_number, said.step_total)?;
+        let row = FlowRow::of_api(said)?;
+        let past_steps = flows::PastStep::list_of_api(&said.past_steps)?;
+        let harness = Harness::said(Some(said.harness)).ok();
         Ok(ListedFlow {
             worktree,
-            step,
-            said,
+            row,
+            harness,
+            past_steps,
         })
     }
 
-    fn all(said: Vec<FlowSummary>) -> Result<Vec<ListedFlow>, String> {
-        said.into_iter().map(ListedFlow::of).collect()
+    fn all(said: &[FlowSummary]) -> Result<Vec<ListedFlow>, String> {
+        said.iter().map(ListedFlow::of).collect()
     }
 }
 
@@ -232,7 +236,7 @@ fn status(
 ) -> Result<(), String> {
     let response = fetch_list(tasks, daemon)?;
     print_warnings(&response.config_warnings);
-    let listed = ListedFlow::all(response.flows)?;
+    let listed = ListedFlow::all(&response.flows)?;
     let projects = worktrees::kept(folder)?;
     let folders = Folders::of(&projects);
     let (target, found) = worktree_of(&projects, dir)?;
@@ -285,7 +289,7 @@ fn start(
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
-    match response.flow.map(ListedFlow::of).transpose()? {
+    match response.flow.as_ref().map(ListedFlow::of).transpose()? {
         Some(flow) => print_summary_detail(&flow, &folders),
         None => println!("flow started on {}", folders.named(worktree)),
     }
@@ -310,7 +314,7 @@ fn control(
     let response = tasks
         .block_on(daemon.control_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
-    match response.flow.map(ListedFlow::of).transpose()? {
+    match response.flow.as_ref().map(ListedFlow::of).transpose()? {
         Some(flow) => print_summary_detail(&flow, &folders),
         None => println!("flow cleared on {}", folders.named(worktree)),
     }
@@ -369,7 +373,7 @@ fn print_warnings(warnings: &[String]) {
 }
 
 fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
-    let flow = &listed.said;
+    let flow = &listed.row;
     let mode = mode_label(flow.mode);
     println!(
         "{}  {} ({mode})  {}",
@@ -383,16 +387,16 @@ fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
 }
 
 fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
-    let flow = &listed.said;
+    let flow = &listed.row;
     println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
-    println!("stage: {} {}", listed.step, flow.stage_label);
+    println!("stage: {} {}", flow.step, flow.stage_label);
+    if let Some(skill) = flow.stage_skill.as_ref() {
+        println!("skill: {skill}");
+    }
     println!("status: {}", flow.badge);
-    if let Some(raw) = flow.pause_reason {
-        match flows::PauseReason::of_api(raw) {
-            Ok(reason) => println!("pause: {}", reason.label()),
-            Err(why) => println!("pause: {why}"),
-        }
+    if let Some(reason) = flow.status.pause_reason() {
+        println!("pause: {}", reason.label());
     }
     if let Some(detail) = &flow.detail {
         println!("detail: {detail}");
@@ -401,16 +405,15 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
         println!("view: {view}");
     }
     if let Some(session) = &flow.resume_session {
-        println!("session: {session}");
+        println!("session: {}", session.as_str());
     }
     let controls: Vec<&str> = flow
         .controls
         .iter()
-        .filter_map(|raw| api::FlowControl::try_from(*raw).ok())
-        .filter_map(control_name)
+        .map(|&control| control_name(control))
         .collect();
-    print_past_steps(flow);
-    if flow.pause_reason.is_some()
+    print_past_steps(&listed.past_steps, listed.harness);
+    if flow.status.pause_reason().is_some()
         && let Some(first) = controls.first()
     {
         println!("next: lune flow {first}");
@@ -420,51 +423,41 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     }
 }
 
-fn print_past_steps(flow: &FlowSummary) {
-    if flow.past_steps.is_empty() {
+fn print_past_steps(past_steps: &[flows::PastStep], harness: Option<Harness>) {
+    if past_steps.is_empty() {
         return;
     }
-    let past_steps = match flows::PastStep::list_of_api(&flow.past_steps) {
-        Ok(past_steps) => past_steps,
-        Err(why) => {
-            println!("past steps: {why}");
-            return;
-        }
-    };
-    let harness = Harness::said(Some(flow.harness));
     println!("past steps, resumed from the worktree's folder:");
-    for step in &past_steps {
-        match &harness {
-            Ok(harness) => println!(
+    for step in past_steps {
+        match harness {
+            Some(harness) => println!(
                 "  {}: {} {} {}",
                 step.name,
                 harness.program(),
                 harness.resumes(),
                 step.session_id.as_str()
             ),
-            Err(_) => println!("  {}: session {}", step.name, step.session_id.as_str()),
+            None => println!("  {}: session {}", step.name, step.session_id.as_str()),
         }
     }
 }
 
-fn mode_label(raw: i32) -> &'static str {
-    match flows::FlowMode::of_api(raw) {
-        Ok(flows::FlowMode::Interactive) => "interactive",
-        Ok(flows::FlowMode::Unattended) => "unattended",
-        Err(_) => "unknown mode",
+fn mode_label(mode: flows::FlowMode) -> &'static str {
+    match mode {
+        flows::FlowMode::Interactive => "interactive",
+        flows::FlowMode::Unattended => "unattended",
     }
 }
 
-fn control_name(control: FlowControl) -> Option<&'static str> {
+fn control_name(control: flows::FlowControl) -> &'static str {
     match control {
-        FlowControl::Advance => Some("advance"),
-        FlowControl::AutoRest => Some("auto"),
-        FlowControl::Pause => Some("pause"),
-        FlowControl::Resume => Some("resume"),
-        FlowControl::RetryStep => Some("retry"),
-        FlowControl::SkipStep => Some("skip"),
-        FlowControl::TakeOver => Some("takeover"),
-        FlowControl::Abort => Some("abort"),
-        FlowControl::Unspecified => None,
+        flows::FlowControl::Advance => "advance",
+        flows::FlowControl::AutoRest => "auto",
+        flows::FlowControl::Pause => "pause",
+        flows::FlowControl::Resume => "resume",
+        flows::FlowControl::RetryStep => "retry",
+        flows::FlowControl::SkipStep => "skip",
+        flows::FlowControl::TakeOver => "takeover",
+        flows::FlowControl::Abort => "abort",
     }
 }

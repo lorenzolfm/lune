@@ -120,10 +120,85 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
         "{listed}"
     );
 
+    let taken = said(&lune(&owned.host, &feat, &["flow", "takeover"]));
+    assert!(taken.contains("stage: 1/5 implement"), "{taken}");
+    assert!(taken.contains("step 1/5 implement:"), "{taken}");
+    let status = said(&lune(&owned.host, &feat, &["flow", "status"]));
+    assert!(status.contains("stage: 1/5 implement"), "{status}");
+    assert!(status.contains("step 1/5 implement:"), "{status}");
+
     said(&lune(&owned.host, &feat, &["flow", "abort"]));
     eventually("the abort is logged", || {
         logged(&owned.host)
             .contains(&flow_said("Abort — "))
             .then_some(())
     });
+}
+
+#[test]
+fn taking_over_a_review_skill_step_reports_its_step_and_skill() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (main, feat) = (clone.join("main"), clone.join("feat"));
+    said(&lune(&owned.host, &main, &["start", "feat"]));
+    fake_claude(owned.host.bin());
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[flows.review]\nstages = [\n  { label = \"illegal-states\", skill = \"make-illegal-states-unrepresentable\" },\n  \"land\",\n]\n",
+    )
+    .unwrap();
+    let dir = feat.display().to_string();
+
+    let started = said(&lune(
+        &owned.host,
+        &feat,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "review",
+            "--harness",
+            "claude",
+            "--prompt",
+            "fix it",
+        ],
+    ));
+    assert!(started.contains(&dir), "{started}");
+
+    let flow_said = |what: &str| format!("flow {dir}: {what}");
+    eventually("implement pauses without a pull request", || {
+        let log = logged(&owned.host);
+        log.contains(&flow_said("Flow paused")).then_some(log)
+    });
+    fs::write(feat.join("dirty.txt"), "wip").unwrap();
+    said(&lune(&owned.host, &feat, &["flow", "skip"]));
+    eventually("illegal-states pauses on dirty tree", || {
+        let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+        (out.contains("stage: 2/3 illegal-states")
+            && out.contains("skill: make-illegal-states-unrepresentable")
+            && out.contains("status: uncommitted changes"))
+        .then_some(out)
+    });
+
+    let taken = said(&lune(&owned.host, &feat, &["flow", "takeover"]));
+    assert!(taken.contains("stage: 2/3 illegal-states"), "{taken}");
+    assert!(
+        taken.contains("skill: make-illegal-states-unrepresentable"),
+        "{taken}"
+    );
+    assert!(
+        taken.contains(
+            "step 2/3 illegal-states (skill make-illegal-states-unrepresentable): \
+             illegal-states left uncommitted changes in the worktree"
+        ),
+        "{taken}"
+    );
+
+    said(&lune(&owned.host, &feat, &["flow", "abort"]));
 }
