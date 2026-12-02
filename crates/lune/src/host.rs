@@ -35,8 +35,9 @@ use luned::changes::Unchanged;
 use luned::issues::{Filed, OnGitHub, Remote, Unfiled};
 use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
-use luned::prunes;
+use luned::prunes::{self, Unpruned};
 use luned::rebases::{Rebased, Unrebased};
+use luned::tasks::AbortOnDrop;
 use luned::work;
 use luned::{Destination, Direction, Growth};
 use ratatui::backend::CrosstermBackend;
@@ -187,7 +188,7 @@ const WAITS: &str = "ends once the changes it sent are done; Ctrl c ends it now"
 
 const MOVERS_MAX: usize = luned::HOSTS_MAX + 1;
 
-const CHANGES_MAX: usize = jobs::JOBS_MAX * 2 + MOVERS_MAX;
+const CHANGES_MAX: usize = jobs::JOBS_MAX * 2;
 
 const SENT_CHANGES_MAX: usize = CHANGES_MAX + MOVERS_MAX;
 
@@ -259,7 +260,7 @@ pub enum Event {
     },
     Pruned {
         menu: MenuId,
-        pruned: Result<prunes::Pruned, String>,
+        pruned: Result<prunes::Pruned, Unpruned>,
     },
     Printed {
         menu: MenuId,
@@ -399,8 +400,12 @@ impl Events {
 pub struct ToLoop(SyncSender<Event>);
 
 impl ToLoop {
-    pub fn send(&self, event: Event) -> Result<(), SendError<Event>> {
+    pub(crate) fn assert_off_loop() {
         assert!(!on_the_loop(), "lune's loop never waits on its own events");
+    }
+
+    pub fn send(&self, event: Event) -> Result<(), SendError<Event>> {
+        Self::assert_off_loop();
         self.0.send(event)
     }
 }
@@ -972,7 +977,7 @@ pub struct App {
     projected_revision: u64,
     tabs_synced: Option<SyncedTabs>,
     luned: PathBuf,
-    movers: HashMap<Machine, Mover>,
+    movers: Movers,
     sidebar: Sidebar,
     frame: Rect,
     width: Width,
@@ -1018,7 +1023,14 @@ pub struct App {
     releases: bool,
     diff: DiffFetch,
     ribbons: Ribbons,
-    daemon: Option<PathBuf>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "held to abort the daemon watch task when App drops"
+        )
+    )]
+    watch: Option<AbortOnDrop<()>>,
     events: Events,
     _watching: Vec<notify::RecommendedWatcher>,
     dir: PathBuf,
@@ -1446,6 +1458,8 @@ impl App {
         sidebar.focus(pane.keys(over.as_ref()), wall);
         let reported = Holder::of(pane.side(), over.as_ref(), false, sidebar.holding()).reported();
         let focused = true;
+        let watch = daemon
+            .map(|folder| crate::watch::start(folder, events.to_loop(), luned::LocalWatch::Window));
         let mut app = App {
             pane,
             homes: home::Homes::default(),
@@ -1455,7 +1469,7 @@ impl App {
             projected_revision: 0,
             tabs_synced: None,
             luned,
-            movers: HashMap::new(),
+            movers: Movers::default(),
             sidebar,
             frame,
             width,
@@ -1503,7 +1517,7 @@ impl App {
             releases,
             diff: DiffFetch::new(),
             ribbons: Ribbons::new(graphics.supported()),
-            daemon,
+            watch,
             events,
             _watching: watching,
             dir,
@@ -1517,7 +1531,6 @@ impl App {
             quit_asked: false,
             unheard_goes: None,
         };
-        app.watch();
         if let Some(root) = root {
             app.go_home(&Machine::Local, root, wall);
             app.give(SplitSide::Session, None, wall);
@@ -1582,7 +1595,8 @@ fn gone(projected: &Projected, home: &Home) -> bool {
     home.known() && projected.lacks(home.machine(), home.project())
 }
 
-fn fetch_work(luned: &Path, events: &Events, home: &mut Home, now: Instant) {
+#[must_use]
+fn fetch_work(luned: &Path, events: &Events, home: &mut Home, now: Instant) -> bool {
     assert!(
         home.fetching(),
         "a home is fetched for only once it asks, and so once at a time"
@@ -1591,7 +1605,7 @@ fn fetch_work(luned: &Path, events: &Events, home: &mut Home, now: Instant) {
         Ok(slot) => slot,
         Err(busy) => {
             home.listed(Err(busy.to_string()), now);
-            return;
+            return true;
         }
     };
     let (number, on, project) = (home.number(), home.machine().clone(), home.project());
@@ -1600,6 +1614,7 @@ fn fetch_work(luned: &Path, events: &Events, home: &mut Home, now: Instant) {
         let listed = caught(WORK_PANICKED, || worktrees::work(&luned, &on, project));
         let _ = events.send(Event::Work { number, listed });
     });
+    false
 }
 
 struct Move {
@@ -1648,6 +1663,78 @@ impl Mover {
     fn stopped(self) -> Job {
         drop(self.moves);
         Job::from_thread(self.moving)
+    }
+}
+
+enum MoverSlot {
+    Active(Mover),
+    Draining(Job),
+}
+
+enum MoveRefused {
+    Full,
+    Disconnected,
+    Draining,
+    AtCapacity,
+}
+
+#[derive(Default)]
+struct Movers {
+    slots: HashMap<Machine, MoverSlot>,
+}
+
+impl Movers {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn send(
+        &mut self,
+        luned: &Path,
+        on: &Machine,
+        events: &Events,
+        movement: Move,
+    ) -> Result<(), (Move, MoveRefused)> {
+        self.slots
+            .retain(|_, slot| !matches!(slot, MoverSlot::Draining(job) if job.is_finished()));
+        match self.slots.get(on) {
+            Some(MoverSlot::Draining(_)) => return Err((movement, MoveRefused::Draining)),
+            None if self.slots.len() == MOVERS_MAX => {
+                return Err((movement, MoveRefused::AtCapacity));
+            }
+            Some(MoverSlot::Active(_)) | None => {}
+        }
+        assert!(
+            self.slots.contains_key(on) || self.slots.len() < MOVERS_MAX,
+            "lune keeps at most {MOVERS_MAX} active movers"
+        );
+        let entry = self
+            .slots
+            .entry(on.clone())
+            .or_insert_with(|| MoverSlot::Active(Mover::on(luned, on, events)));
+        let MoverSlot::Active(mover) = entry else {
+            unreachable!("draining entries return early above");
+        };
+        let sent = mover.moves.try_send(movement);
+        assert!(self.slots.len() <= MOVERS_MAX);
+        match sent {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(movement)) => Err((movement, MoveRefused::Full)),
+            Err(TrySendError::Disconnected(movement)) => {
+                if let Some(MoverSlot::Active(mover)) = self.slots.remove(on) {
+                    self.slots
+                        .insert(on.clone(), MoverSlot::Draining(mover.stopped()));
+                }
+                Err((movement, MoveRefused::Disconnected))
+            }
+        }
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Job> + '_ {
+        self.slots.drain().map(|(_, slot)| match slot {
+            MoverSlot::Active(mover) => mover.stopped(),
+            MoverSlot::Draining(job) => job,
+        })
     }
 }
 
@@ -1789,14 +1876,14 @@ impl App {
             Event::Answered(answer) => self.answered(answer, terminal)?,
             Event::InputEnded(error) => return Err(error),
             Event::Shown(number, heard) => {
-                let dirty =
+                let mut dirty =
                     if let Some(right) = self.viewed_mut().filter(|it| it.number() == number) {
                         let heeded = right.heard(heard);
                         self.heeded(heeded, now.system)
                     } else {
                         false
                     };
-                self.maybe_fetch_diff(false);
+                dirty |= self.maybe_fetch_diff(false);
                 dirty
             }
             Event::Seen {
@@ -1850,7 +1937,7 @@ impl App {
                     }
                     FetchFlight::Idle | FetchFlight::InFlight { .. } => false,
                 };
-                let dirty = if let Some(right) = self.viewed_mut()
+                let mut dirty = if let Some(right) = self.viewed_mut()
                     && *right.machine() == on
                     && right.worktree() == worktree
                 {
@@ -1858,7 +1945,7 @@ impl App {
                 } else {
                     false
                 };
-                self.maybe_fetch_diff(refetch);
+                dirty |= self.maybe_fetch_diff(refetch);
                 dirty
             }
             Event::Daemon(Ok(host)) => {
@@ -1891,7 +1978,7 @@ impl App {
                 self.record_usage(now.system);
                 if review_status != self.diff.git_status {
                     self.diff.git_status = review_status;
-                    self.maybe_fetch_diff(true);
+                    changed |= self.maybe_fetch_diff(true);
                 }
                 if let Some(machines) = self.sidebar.reaches() {
                     let acts = self.alerts.heard(machines, now.steady);
@@ -1899,8 +1986,10 @@ impl App {
                 }
                 if let Some(sayings) = self.sidebar.sayings()
                     && let Some(aloud) = &mut self.aloud
+                    && let Some(why) = aloud.hear(sayings, self.desktop.reads_aloud())
                 {
-                    aloud.hear(sayings, self.desktop.reads_aloud());
+                    self.sidebar.notify(Level::Error, why);
+                    changed = true;
                 }
                 changed
                     || matches!(self.over, Some(Over::Picker(_)))
@@ -2162,18 +2251,12 @@ impl App {
                 voiced,
                 from,
                 selected,
-            } => {
-                self.read_for(voiced, from, |aloud| aloud.key(Some(&selected)));
-                false
-            }
+            } => self.read_for(voiced, from, |aloud| aloud.key(Some(&selected))),
             Event::ReadBrief {
                 voiced,
                 from,
                 brief,
-            } => {
-                self.read_for(voiced, from, |aloud| aloud.brief(&brief));
-                false
-            }
+            } => self.read_for(voiced, from, |aloud| aloud.brief(&brief)),
             Event::StopAloud(voiced) => {
                 assert!(
                     self.desktop.reads_aloud(),
@@ -2335,12 +2418,7 @@ impl App {
 
     #[must_use]
     fn sync_aloud(&mut self) -> bool {
-        let mut dirty = false;
-        if let Some(why) = self.aloud.as_mut().and_then(Aloud::take_refused) {
-            self.sidebar.notify(Level::Error, why);
-            dirty = true;
-        }
-        dirty | self.sidebar.aloud(self.aloud_shown())
+        self.sidebar.aloud(self.aloud_shown())
     }
 
     #[must_use]
@@ -2496,21 +2574,23 @@ impl App {
                     dirty = true;
                 }
             }
-            Some(Right::Home(_)) => self.ask_work(now),
+            Some(Right::Home(_)) => dirty |= self.ask_work(now),
             Some(Right::Making(_)) | None => {}
         }
-        self.ask_hardware(now);
+        dirty |= self.ask_hardware(now);
         dirty
     }
 
-    fn ask_hardware(&mut self, now: Instant) {
+    #[must_use]
+    fn ask_hardware(&mut self, now: Instant) -> bool {
         let target = self.right_target();
         let on = target.machine();
         if self.hardware.ask(on, now)
             && let Err(busy) = hardware::fetch(&self.luned, on, &self.events)
         {
-            let _ = self.hardware.heard(on, Err(busy.to_string()), now);
+            return self.hardware.heard(on, Err(busy.to_string()), now);
         }
+        false
     }
 
     #[must_use]
@@ -2535,12 +2615,6 @@ impl App {
         dirty |= self.sync_aloud() | self.sync_tabs();
         self.tell();
         dirty
-    }
-
-    fn watch(&mut self) {
-        if let Some(folder) = self.daemon.take() {
-            crate::watch::start(folder, self.events.to_loop(), luned::LocalWatch::Window);
-        }
     }
 
     #[must_use]
@@ -2910,7 +2984,7 @@ impl App {
         let mut dirty = home_dirty | self.heeded(heeded, now);
         match action {
             ReviewAction::None => {}
-            ReviewAction::Reload => self.fetch_diff(),
+            ReviewAction::Reload => dirty |= self.fetch_diff(),
             ReviewAction::Explain(excerpt) => {
                 self.open_review_ask(&excerpt, true, now);
                 dirty = true;
@@ -2977,14 +3051,16 @@ impl App {
         }
     }
 
-    fn ask_work(&mut self, now: Instant) {
+    #[must_use]
+    fn ask_work(&mut self, now: Instant) -> bool {
         let Some(Right::Home(shown)) = self.pane.right() else {
-            return;
+            return false;
         };
         let home = self.homes.shown_mut(shown);
         if home.relist(now) {
-            fetch_work(&self.luned, &self.events, home, now);
+            return fetch_work(&self.luned, &self.events, home, now);
         }
+        false
     }
 
     fn go_home(&mut self, on: &Machine, project: ProjectId, now: SystemTime) {
@@ -3000,7 +3076,7 @@ impl App {
         let dropped = self.homes.show(&key, |number| {
             *asks += 1;
             let mut home = Home::new(number, *asks, key.on.clone(), key.project);
-            fetch_work(luned, events, &mut home, Instant::now());
+            let _ = fetch_work(luned, events, &mut home, Instant::now());
             home
         });
         if let Some(dropped) = dropped {
@@ -3984,7 +4060,10 @@ impl App {
                     Ok(deleting) if here => self.keep_change(deleting),
                     Ok(_) => {}
                     Err(busy) => {
-                        return Some(self.sidebar.pruned(menu, Err(busy.to_string())));
+                        return Some(
+                            self.sidebar
+                                .pruned(menu, Err(Unpruned::Refused(busy.to_string()))),
+                        );
                     }
                 }
             }
@@ -3999,8 +4078,10 @@ impl App {
                     agent,
                     skills,
                 };
-                if let Err(busy) = skills::find(&on, &dir, agent, &self.events, said) {
-                    let _ = self.sidebar.found(menu, agent, Err(busy.to_string()));
+                if let Err(busy) = skills::find(&on, &dir, agent, &self.events, said)
+                    && self.sidebar.found(menu, agent, Err(busy.to_string()))
+                {
+                    self.pacing.mark_dirty();
                 }
             }
             Asked::Printed {
@@ -4059,40 +4140,26 @@ impl App {
                 }
             }
             Asked::Move { on, order, ticket } => {
-                if !self.movers.contains_key(&on) && self.movers.len() == MOVERS_MAX {
-                    let evicted = self
-                        .movers
-                        .keys()
-                        .find(|machine| !matches!(machine, Machine::Local))
-                        .or_else(|| self.movers.keys().next())
-                        .cloned();
-                    if let Some(evicted) = evicted
-                        && let Some(mover) = self.movers.remove(&evicted)
-                    {
-                        self.keep_change(mover.stopped());
-                    }
-                }
-                assert!(
-                    self.movers.contains_key(&on) || self.movers.len() < MOVERS_MAX,
-                    "lune keeps at most {MOVERS_MAX} active movers"
-                );
-                let (luned, events) = (&self.luned, &self.events);
-                let mover = self.movers.entry(on.clone());
-                let mover = mover.or_insert_with(|| Mover::on(luned, &on, events));
-                let sent = mover.moves.try_send(Move { ticket, order });
-                assert!(self.movers.len() <= MOVERS_MAX);
+                let sent = self
+                    .movers
+                    .send(&self.luned, &on, &self.events, Move { ticket, order });
                 match sent {
                     Ok(()) => {}
-                    Err(TrySendError::Full(Move { ticket, order })) => {
+                    Err((Move { ticket, order }, MoveRefused::Full)) => {
                         let why = format!("{} moves are on their way already", sidebar::MOVES_MAX);
                         self.sidebar.unsent(ticket, &order, &why, wall);
                     }
-                    Err(TrySendError::Disconnected(Move { ticket, order })) => {
-                        if let Some(mover) = self.movers.remove(&on) {
-                            self.keep_change(mover.stopped());
-                        }
+                    Err((Move { ticket, order }, MoveRefused::Disconnected)) => {
                         let why = "the moves have stopped: move it again";
                         self.sidebar.unsent(ticket, &order, why, wall);
+                    }
+                    Err((Move { ticket, order }, MoveRefused::Draining)) => {
+                        let why = "previous moves for this machine are still finishing";
+                        self.sidebar.unsent(ticket, &order, why, wall);
+                    }
+                    Err((Move { ticket, order }, MoveRefused::AtCapacity)) => {
+                        let why = format!("lune moves on at most {MOVERS_MAX} machines at once");
+                        self.sidebar.unsent(ticket, &order, &why, wall);
                     }
                 }
             }
@@ -4278,8 +4345,7 @@ impl App {
     fn sent(&mut self) -> Vec<Job> {
         assert!(self.movers.len() <= MOVERS_MAX);
         assert!(self.changes.len() <= CHANGES_MAX);
-        let movers = self.movers.drain().map(|(_, mover)| mover.stopped());
-        let sent: Vec<Job> = movers.chain(self.changes.drain(..)).collect();
+        let sent: Vec<Job> = self.movers.drain().chain(self.changes.drain(..)).collect();
         assert!(sent.len() <= SENT_CHANGES_MAX);
         sent
     }
@@ -4467,25 +4533,27 @@ impl App {
         Some((right.machine().clone(), right.worktree(), status))
     }
 
-    fn maybe_fetch_diff(&mut self, force: bool) {
+    #[must_use]
+    fn maybe_fetch_diff(&mut self, force: bool) -> bool {
         let Some(right) = self.viewed() else {
-            return;
+            return false;
         };
         if !right.has_review() {
-            return;
+            return false;
         }
         if !force && !right.review_needs_load() {
-            return;
+            return false;
         }
-        self.fetch_diff();
+        self.fetch_diff()
     }
 
-    fn fetch_diff(&mut self) {
+    #[must_use]
+    fn fetch_diff(&mut self) -> bool {
         let Some((on, worktree)) = self
             .viewed()
             .map(|right| (right.machine().clone(), right.worktree()))
         else {
-            return;
+            return false;
         };
         if let FetchFlight::InFlight {
             on: inflight_on,
@@ -4497,7 +4565,7 @@ impl App {
             && *inflight_worktree == worktree
         {
             *refetch = true;
-            return;
+            return false;
         }
         let revision = self.diff.next_revision();
         assert!(
@@ -4515,13 +4583,14 @@ impl App {
             Ok(slot) => slot,
             Err(busy) => {
                 let loaded = Err(busy.to_string());
-                if let Some(right) = self.viewed_mut()
+                return if let Some(right) = self.viewed_mut()
                     && *right.machine() == on
                     && right.worktree() == worktree
                 {
-                    let _ = right.diff_loaded(worktree, &loaded, revision);
-                }
-                return;
+                    right.diff_loaded(worktree, &loaded, revision)
+                } else {
+                    false
+                };
             }
         };
         let (luned, events) = (self.luned.clone(), self.events.to_loop());
@@ -4542,6 +4611,7 @@ impl App {
                 loaded,
             });
         });
+        false
     }
 
     fn open_review_ask(
@@ -4868,26 +4938,42 @@ impl App {
             let aloud = self
                 .aloud
                 .get_or_insert_with(|| Aloud::new(voiced, self.events.clone()));
-            if let Err(nothing) = aloud.key(self.copies.excerpt()) {
-                self.sidebar.notify(Level::Info, nothing.to_string());
-                dirty = true;
+            match aloud.key(self.copies.excerpt()) {
+                Ok(()) => {}
+                Err(aloud::Unread::Nothing(nothing)) => {
+                    self.sidebar.notify(Level::Info, nothing.to_string());
+                    dirty = true;
+                }
+                Err(aloud::Unread::Refused(why)) => {
+                    self.sidebar.notify(Level::Error, why);
+                    dirty = true;
+                }
             }
         }
         dirty
     }
 
+    #[must_use]
     fn read_for(
         &mut self,
         voiced: Voiced,
         from: u64,
-        read: impl FnOnce(&mut Aloud) -> Result<(), aloud::NothingToRead>,
-    ) {
+        read: impl FnOnce(&mut Aloud) -> Result<(), aloud::Unread>,
+    ) -> bool {
         assert!(
             self.desktop.reads_aloud(),
             "only the lune that holds the voice lock reads for another window"
         );
-        if read(self.aloud(voiced)).is_err() {
-            self.desktop.nothing_to_read(from);
+        match read(self.aloud(voiced)) {
+            Ok(()) => false,
+            Err(aloud::Unread::Nothing(_)) => {
+                self.desktop.nothing_to_read(from);
+                false
+            }
+            Err(aloud::Unread::Refused(why)) => {
+                self.sidebar.notify(Level::Error, why);
+                true
+            }
         }
     }
 
@@ -4895,12 +4981,17 @@ impl App {
     fn read_brief(&mut self, brief: &str) -> bool {
         let mut dirty = false;
         match self.desktop.reader() {
-            Reader::This(voiced) => {
-                if let Err(nothing) = self.aloud(voiced).brief(brief) {
+            Reader::This(voiced) => match self.aloud(voiced).brief(brief) {
+                Ok(()) => {}
+                Err(aloud::Unread::Nothing(nothing)) => {
                     self.sidebar.notify(Level::Info, nothing.to_string());
                     dirty = true;
                 }
-            }
+                Err(aloud::Unread::Refused(why)) => {
+                    self.sidebar.notify(Level::Error, why);
+                    dirty = true;
+                }
+            },
             Reader::Another(holder) => holder.brief(brief),
             Reader::Nobody(why) => {
                 self.sidebar.notify(Level::Info, why.to_owned());
@@ -6384,8 +6475,8 @@ mod tests {
         let (mut app, _inbox) = App::open(launch, state.path());
         app.graphics = Graphics::Kitty;
         assert!(
-            app.daemon.is_none(),
-            "App::watch already consumed self.daemon"
+            app.watch.is_some(),
+            "App::opened holds an AbortOnDrop watch task"
         );
         assert_eq!(app.can_embed_browser(), !desktop::elsewhere());
         assert_eq!(
@@ -7669,7 +7760,7 @@ mod tests {
         app.handle_at(
             Event::Pruned {
                 menu: MenuId::of(999),
-                pruned: Err("boom".to_owned()),
+                pruned: Err(Unpruned::InDoubt("boom".to_owned())),
             },
             &mut terminal,
             now,
@@ -8002,6 +8093,73 @@ mod tests {
             heard.try_recv().is_err(),
             "synchronous refusals send no events to the loop channel"
         );
+    }
+
+    #[test]
+    fn movers_refuse_at_capacity_and_while_draining_without_evicting_live_workers() {
+        let (events, _heard) = events();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let draining = Job::from_thread(thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        started_rx.recv().unwrap();
+
+        let mut movers = Movers::default();
+        let busy_machine = Machine::Remote("host-0".parse().expect("a destination"));
+        movers
+            .slots
+            .insert(busy_machine.clone(), MoverSlot::Draining(draining));
+
+        let id = ProjectId::of(1).unwrap();
+        let order = Reorder::Projects {
+            seen: vec![id],
+            wanted: vec![id],
+        };
+        let blocked = movers.send(
+            Path::new("/tmp"),
+            &busy_machine,
+            &events,
+            Move {
+                ticket: 1,
+                order: order.clone(),
+            },
+        );
+        assert!(matches!(blocked, Err((_, MoveRefused::Draining))));
+
+        for idx in 1..MOVERS_MAX {
+            let machine = Machine::Remote(format!("host-{idx}").parse().expect("a destination"));
+            let (tx, _rx) = mpsc::sync_channel::<Move>(1);
+            let handle = thread::spawn(|| {});
+            movers.slots.insert(
+                machine,
+                MoverSlot::Active(Mover {
+                    moves: tx,
+                    moving: handle,
+                }),
+            );
+        }
+        assert_eq!(movers.len(), MOVERS_MAX);
+
+        let extra = Machine::Remote("host-extra".parse().expect("a destination"));
+        let at_cap = movers.send(
+            Path::new("/tmp"),
+            &extra,
+            &events,
+            Move {
+                ticket: 2,
+                order: order.clone(),
+            },
+        );
+        assert!(matches!(at_cap, Err((_, MoveRefused::AtCapacity))));
+        assert_eq!(movers.len(), MOVERS_MAX);
+
+        drop(release_tx);
+        for job in movers.drain() {
+            assert_eq!(job.wait(), Ok(()));
+        }
+        assert_eq!(movers.len(), 0);
     }
 
     #[test]

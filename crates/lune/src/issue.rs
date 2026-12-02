@@ -12,7 +12,6 @@ use ratatui::text::Line;
 
 use crate::brief;
 use crate::cadence::Cadence;
-use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
@@ -114,19 +113,19 @@ impl Issue {
                 return issue;
             }
         };
-        let due = Due::new(
+        let (on, dir) = (repository.on.clone(), repository.dir.clone());
+        slot.run_due(
             events,
             move |remotes: Result<Result<Vec<Remote>, String>, String>| Event::Remotes {
                 number,
                 remotes: remotes.and_then(|remotes| remotes),
             },
+            move |due| {
+                let remotes =
+                    Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.issue_remotes(&dir));
+                due.pay(Ok(remotes));
+            },
         );
-        let (on, dir) = (repository.on.clone(), repository.dir.clone());
-        slot.run(move || {
-            let remotes =
-                Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.issue_remotes(&dir));
-            due.pay(Ok(remotes));
-        });
         Issue::new(number, repository, harness, kept)
     }
 
@@ -302,7 +301,7 @@ impl Issue {
         } = self;
         let on = repository.on.clone();
         let sent_to = to.clone();
-        let due = Due::new(
+        let filing = slot.run_due(
             events,
             move |filed: Result<Result<Filed, Unfiled>, String>| {
                 let filed = filed.unwrap_or_else(|why| Err(Unfiled::InDoubt(why)));
@@ -314,14 +313,14 @@ impl Issue {
                     filed,
                 }
             },
+            move |due| {
+                let filed = match Luned::on(&on, reach::ANSWER) {
+                    Ok(mut luned) => luned.file_issue(&filing),
+                    Err(why) => Err(Unfiled::Refused(why)),
+                };
+                due.pay(Ok(filed));
+            },
         );
-        let filing = slot.run(move || {
-            let filed = match Luned::on(&on, reach::ANSWER) {
-                Ok(mut luned) => luned.file_issue(&filing),
-                Err(why) => Err(Unfiled::Refused(why)),
-            };
-            due.pay(Ok(filed));
-        });
         Sent::Started { number, to, filing }
     }
 

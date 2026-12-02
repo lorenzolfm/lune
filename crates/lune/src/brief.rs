@@ -466,33 +466,37 @@ pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Events) -> Brie
             };
         }
     };
-    let due = Due::new(events, move |written: Result<Written, String>| {
-        let unanswered = |why| Written {
-            at: None,
-            said: Err(format!("brief: {why}")),
-        };
-        Event::Briefed {
-            number,
-            written: written.unwrap_or_else(unanswered),
-        }
-    });
-    let asking = Asking::on_slot(slot, move |wanted| {
-        let at = clock();
-        let prompt = brief.prompt(&read, SystemTime::now, NOTES_BYTES);
-        if !wanted.still() {
-            return;
-        }
-        let said = match prompt {
-            Ok(prompt) => {
-                let Some(said) = write(harness, &prompt, wanted) else {
-                    return;
-                };
-                said
+    let asking = Asking::on_slot_due(
+        slot,
+        events,
+        move |written: Result<Written, String>| {
+            let unanswered = |why| Written {
+                at: None,
+                said: Err(format!("brief: {why}")),
+            };
+            Event::Briefed {
+                number,
+                written: written.unwrap_or_else(unanswered),
             }
-            Err(why) => Err(format!("brief: {why}")),
-        };
-        due.pay(Ok(Written { at, said }));
-    });
+        },
+        move |wanted, due| {
+            let at = clock();
+            let prompt = brief.prompt(&read, SystemTime::now, NOTES_BYTES);
+            if !wanted.still() {
+                return;
+            }
+            let said = match prompt {
+                Ok(prompt) => {
+                    let Some(said) = write(harness, &prompt, wanted) else {
+                        return;
+                    };
+                    said
+                }
+                Err(why) => Err(format!("brief: {why}")),
+            };
+            due.pay(Ok(Written { at, said }));
+        },
+    );
     Briefing {
         number,
         title,
@@ -511,12 +515,17 @@ pub struct Asking {
 }
 
 impl Asking {
-    pub fn on_slot(slot: jobs::Slot, ask: impl FnOnce(&Wanted) + Send + 'static) -> Self {
+    pub fn on_slot_due<T: 'static>(
+        slot: jobs::Slot,
+        events: &Events,
+        answer: impl FnOnce(Result<T, String>) -> Event + Send + 'static,
+        ask: impl FnOnce(&Wanted, Due<T>) + Send + 'static,
+    ) -> Self {
         let (cancel, wanted) = program::cancel();
         let (going, ended) = mpsc::channel();
-        slot.run(move || {
+        slot.run_due(events, answer, move |due| {
             let _going: Sender<()> = going;
-            ask(&wanted);
+            ask(&wanted, due);
         });
         Asking { cancel, ended }
     }

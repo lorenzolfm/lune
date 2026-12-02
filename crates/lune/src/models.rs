@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use luned::program::{self, Wanted};
 
 use crate::brief::Asking;
-use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::jobs;
 
@@ -91,17 +90,21 @@ pub fn fetch(
     useful: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<Asking, jobs::Busy> {
     let slot = jobs::try_slot()?;
-    let due = Due::new(events, move |ended| event(Fetched::Ended(ended)));
-    let events = Mutex::new(events.to_loop());
-    Ok(Asking::on_slot(slot, move |wanted| {
-        let tell = |got: u64| {
-            let _ = events
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .send(event(Fetched::Got(got)));
-        };
-        due.pay(useful().and_then(|()| all(pins, wanted, &tell)));
-    }))
+    let to_loop = Mutex::new(events.to_loop());
+    Ok(Asking::on_slot_due(
+        slot,
+        events,
+        move |ended| event(Fetched::Ended(ended)),
+        move |wanted, due| {
+            let tell = |got: u64| {
+                let _ = to_loop
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(event(Fetched::Got(got)));
+            };
+            due.pay(useful().and_then(|()| all(pins, wanted, &tell)));
+        },
+    ))
 }
 
 fn all(pins: &[Pin], wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(), String> {

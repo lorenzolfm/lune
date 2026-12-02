@@ -1,7 +1,6 @@
 pub use luned::checks::{Failed, Failing, Log, PullPage};
 use luned::printed::Kept;
 
-use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
@@ -65,10 +64,13 @@ pub fn fetch(
 ) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
     let on = on.clone();
-    let due = Due::new(events, move |checks| Event::Checks { menu, checks });
-    slot.run(move || {
-        due.pay(Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.checks(&page)));
-    });
+    slot.run_due(
+        events,
+        move |checks| Event::Checks { menu, checks },
+        move |due| {
+            due.pay(Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.checks(&page)));
+        },
+    );
     Ok(())
 }
 

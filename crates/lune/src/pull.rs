@@ -4,7 +4,6 @@ use luned::links::{self, Pasted, Unready};
 pub use luned::links::{At, Kind, Link, Progress, Readied, Wanted, Work};
 use luned::log;
 
-use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
@@ -41,7 +40,6 @@ pub struct Asking {
 
 pub fn prepare(menu: MenuId, asking: Asking, events: &Events) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
-    let due = Due::new(events, move |found| Event::Pulled { menu, found });
     let telling = events.to_loop();
     let asked = move |on: &Machine, pasted: &Pasted| {
         let told = |told: Progress| {
@@ -60,7 +58,11 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Events) -> Result<(), jobs
         worked,
         others,
     } = asking;
-    slot.run(move || due.pay(first_found(on, &work, wanted, worked, others, asked)));
+    slot.run_due(
+        events,
+        move |found| Event::Pulled { menu, found },
+        move |due| due.pay(first_found(on, &work, wanted, worked, others, asked)),
+    );
     Ok(())
 }
 
@@ -72,11 +74,11 @@ pub fn resolve_issue(
     events: &Events,
 ) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
-    let due = Due::new(events, move |resolved| Event::IssueResolved {
-        menu,
-        resolved,
-    });
-    slot.run(move || due.pay(issue_link(&on, &dir, number)));
+    slot.run_due(
+        events,
+        move |resolved| Event::IssueResolved { menu, resolved },
+        move |due| due.pay(issue_link(&on, &dir, number)),
+    );
     Ok(())
 }
 

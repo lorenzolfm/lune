@@ -8,7 +8,6 @@ use luned::rebases::{self, Came, Rebased, Stopped, Unrebased};
 
 use crate::agents::Kept;
 use crate::agreed;
-use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
@@ -74,14 +73,14 @@ pub fn start(
     events: &Events,
 ) -> Result<Job, jobs::Busy> {
     let slot = jobs::try_slot()?;
-    let due = Due::new(
+    Ok(slot.run_due(
         events,
         move |rebased: Result<Result<Rebased, Unrebased>, String>| {
             let rebased = rebased.unwrap_or_else(|why| Err(Unrebased::InDoubt(why)));
             Event::Rebased { menu, rebased }
         },
-    );
-    Ok(slot.run(move || due.pay(Ok(rebased(&on, &dir, &branch)))))
+        move |due| due.pay(Ok(rebased(&on, &dir, &branch))),
+    ))
 }
 
 fn rebased(on: &Machine, dir: &Directory, branch: &Said) -> Result<Rebased, Unrebased> {

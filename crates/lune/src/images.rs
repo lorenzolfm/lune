@@ -32,11 +32,15 @@ impl Going {
         let slot = jobs::try_slot()?;
         assert!(!self.0, "only one image paste runs at a time");
         self.0 = true;
-        let events = events.to_loop();
-        slot.run(move || {
-            let went = went(on, key, &events);
-            let _ = events.send(Event::Image(went));
-        });
+        let to_loop = events.to_loop();
+        slot.run_due(
+            events,
+            |went: Result<Went, String>| Event::Image(went.unwrap_or_else(Went::Failed)),
+            move |due| {
+                let went = went(on, key, &to_loop);
+                due.pay(Ok(went));
+            },
+        );
         Ok(())
     }
 

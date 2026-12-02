@@ -1291,12 +1291,12 @@ pub async fn reach(folder: &Folder) -> Result<Reached, Unreached> {
             return Ok(Reached::Matched(shared));
         }
         let at = socket.clone();
-        let mut connected = tasks::AbortOnDrop(tasks::shared().spawn(async move {
+        let mut connected = tasks::AbortOnDrop::new(tasks::shared().spawn(async move {
             let held = connecting;
             let answered = connect_matched(at, ANSWER).await;
             (held, answered)
         }));
-        let (returned, answered) = (&mut connected.0).await.unwrap_or_else(|ended| {
+        let (returned, answered) = (&mut connected).await.unwrap_or_else(|ended| {
             assert!(
                 ended.is_panic(),
                 "a connect task spawned by reach is never cancelled"

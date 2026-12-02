@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use luned::hardware::Use;
 use luned::log;
 
-use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
@@ -108,10 +107,13 @@ pub fn fetch(folder: &Path, on: &Machine, events: &Events) -> Result<(), jobs::B
     let slot = jobs::try_slot()?;
     let (folder, on) = (folder.to_owned(), on.clone());
     let asked = on.clone();
-    let due = Due::new(events, move |used| Event::Hardware { on: asked, used });
-    slot.run(move || {
-        due.pay(Luned::at(&folder, &on, reach::ANSWER).and_then(|mut luned| luned.hardware()));
-    });
+    slot.run_due(
+        events,
+        move |used| Event::Hardware { on: asked, used },
+        move |due| {
+            due.pay(Luned::at(&folder, &on, reach::ANSWER).and_then(|mut luned| luned.hardware()));
+        },
+    );
     Ok(())
 }
 

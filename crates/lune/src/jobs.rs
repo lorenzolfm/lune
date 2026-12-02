@@ -1,14 +1,20 @@
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
 use std::thread;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::task::JoinHandle;
 
+use crate::due::Due;
+use crate::host::{Event, Events};
+
 pub const JOBS_MAX: usize = 32;
 
+const JOBS_MAX_NONZERO: NonZeroUsize = NonZeroUsize::MIN.saturating_add(JOBS_MAX - 1);
+
 const _: () = assert!(
-    JOBS_MAX > 0,
+    JOBS_MAX_NONZERO.get() == JOBS_MAX,
     "lune runs at least one background job at once"
 );
 const _: () = assert!(
@@ -18,7 +24,7 @@ const _: () = assert!(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Busy {
-    jobs_max: usize,
+    jobs_max: NonZeroUsize,
 }
 
 impl fmt::Display for Busy {
@@ -38,28 +44,31 @@ pub struct Panicked;
 
 struct Pool {
     slots: Arc<Semaphore>,
-    jobs_max: usize,
+    jobs_max: NonZeroUsize,
 }
 
 impl Pool {
-    fn new(jobs_max: usize) -> Pool {
-        assert!(jobs_max > 0, "a job pool runs at least one job at once");
-        let slots = Arc::new(Semaphore::new(jobs_max));
-        assert_eq!(slots.available_permits(), jobs_max, "job slots start full");
+    fn new(jobs_max: NonZeroUsize) -> Pool {
+        let slots = Arc::new(Semaphore::new(jobs_max.get()));
+        assert_eq!(
+            slots.available_permits(),
+            jobs_max.get(),
+            "job slots start full"
+        );
         Pool { slots, jobs_max }
     }
 
     fn try_slot(&self) -> Result<Slot, Busy> {
         assert!(!self.slots.is_closed(), "job slots are never closed");
         assert!(
-            self.slots.available_permits() <= self.jobs_max,
+            self.slots.available_permits() <= self.jobs_max.get(),
             "job slots hold at most {} places",
             self.jobs_max
         );
         match Arc::clone(&self.slots).try_acquire_owned() {
             Ok(permit) => {
                 assert!(
-                    self.slots.available_permits() < self.jobs_max,
+                    self.slots.available_permits() < self.jobs_max.get(),
                     "an active job occupies a slot"
                 );
                 Ok(Slot(permit))
@@ -72,7 +81,7 @@ impl Pool {
     }
 }
 
-static SHARED: LazyLock<Pool> = LazyLock::new(|| Pool::new(JOBS_MAX));
+static SHARED: LazyLock<Pool> = LazyLock::new(|| Pool::new(JOBS_MAX_NONZERO));
 
 pub fn try_slot() -> Result<Slot, Busy> {
     SHARED.try_slot()
@@ -88,6 +97,19 @@ impl Slot {
             work();
         });
         Job(Running::Pooled(handle))
+    }
+
+    pub fn run_due<T: 'static>(
+        self,
+        events: &Events,
+        answer: impl FnOnce(Result<T, String>) -> Event + Send + 'static,
+        work: impl FnOnce(Due<T>) + Send + 'static,
+    ) -> Job {
+        let events = events.to_loop();
+        self.run(move || {
+            let due = Due::on_worker(events, answer);
+            work(due);
+        })
     }
 }
 
@@ -133,14 +155,19 @@ impl Job {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
     use super::{Busy, Job, Panicked, Pool};
 
+    fn nonzero(value: usize) -> NonZeroUsize {
+        NonZeroUsize::new(value).unwrap()
+    }
+
     #[test]
     fn a_pool_bounds_concurrent_jobs_and_frees_slots_when_they_end() {
-        let pool = Pool::new(2);
+        let pool = Pool::new(nonzero(2));
         let release = Arc::new(Barrier::new(3));
 
         let first = {
@@ -156,7 +183,12 @@ mod tests {
             })
         };
 
-        assert_eq!(pool.try_slot().err(), Some(Busy { jobs_max: 2 }));
+        assert_eq!(
+            pool.try_slot().err(),
+            Some(Busy {
+                jobs_max: nonzero(2)
+            })
+        );
 
         release.wait();
         assert_eq!(first.wait(), Ok(()));
@@ -168,7 +200,7 @@ mod tests {
 
     #[test]
     fn a_panicking_job_frees_its_slot_and_reports_panic_on_wait() {
-        let pool = Pool::new(1);
+        let pool = Pool::new(nonzero(1));
         let panicked = pool.try_slot().unwrap().run(|| {
             panic!("a background job that panicked");
         });
@@ -180,9 +212,14 @@ mod tests {
 
     #[test]
     fn dropping_an_unused_slot_frees_it_at_once() {
-        let pool = Pool::new(1);
+        let pool = Pool::new(nonzero(1));
         let slot = pool.try_slot().unwrap();
-        assert_eq!(pool.try_slot().err(), Some(Busy { jobs_max: 1 }));
+        assert_eq!(
+            pool.try_slot().err(),
+            Some(Busy {
+                jobs_max: nonzero(1)
+            })
+        );
         drop(slot);
         let next = pool.try_slot().unwrap().run(|| {});
         assert_eq!(next.wait(), Ok(()));
@@ -197,5 +234,30 @@ mod tests {
             panic!("a dedicated thread that panicked");
         }));
         assert_eq!(panicked.wait(), Err(Panicked));
+    }
+
+    #[test]
+    fn run_due_reports_unanswered_on_panic_and_frees_slot() {
+        let pool = Pool::new(nonzero(1));
+        let (events, heard) = crate::host::events();
+        let panicked = pool.try_slot().unwrap().run_due::<()>(
+            &events,
+            |ended| crate::host::Event::Voiced { number: 7, ended },
+            |_due| {
+                panic!("a due background job that panicked");
+            },
+        );
+        assert_eq!(panicked.wait(), Err(Panicked));
+        let event = heard.recv().expect("panic still sends Due unanswered");
+        assert!(matches!(
+            event,
+            crate::host::Event::Voiced {
+                number: 7,
+                ended: Err(ref why)
+            } if why == crate::due::UNANSWERED
+        ));
+
+        let next = pool.try_slot().unwrap().run(|| {});
+        assert_eq!(next.wait(), Ok(()));
     }
 }

@@ -267,6 +267,8 @@ mod tests {
         );
 
         let claim = crate::daemon::Claim::take(&path).unwrap();
+        assert_eq!(claim.folder(), folder.path());
+        assert!(claim.socket().is_absolute());
         assert_eq!(
             claimed(&folder).unwrap(),
             Claimed::Held,

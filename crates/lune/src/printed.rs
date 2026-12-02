@@ -3,7 +3,6 @@ use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 pub use luned::printed::{Kept, Printed};
 
-use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
@@ -80,12 +79,15 @@ pub fn read(
     events: &Events,
 ) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
-    let due = Due::new(events, move |printed| Event::Printed { menu, printed });
-    slot.run(move || {
-        let typed = typed(&ended);
-        let kept = |terminal| Luned::on(&on, reach::ANSWER)?.printed(terminal, &typed);
-        due.pay(terminal.and_then(kept));
-    });
+    slot.run_due(
+        events,
+        move |printed| Event::Printed { menu, printed },
+        move |due| {
+            let typed = typed(&ended);
+            let kept = |terminal| Luned::on(&on, reach::ANSWER)?.printed(terminal, &typed);
+            due.pay(terminal.and_then(kept));
+        },
+    );
     Ok(())
 }
 

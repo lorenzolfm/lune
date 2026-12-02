@@ -4,10 +4,9 @@ use std::process::ExitCode;
 
 use luned::Directory;
 use luned::asks::Turn;
-use luned::prunes::{Came, Deleting, Goes, Outcome, Plan, Pruned, Pushed, name_of};
+use luned::prunes::{Came, Deleting, Goes, Outcome, Plan, Pruned, Pushed, Unpruned, name_of};
 
 use crate::agreed::{self, Agreed, PLANNED};
-use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::jobs::{self, Job};
 use crate::machines::Machine;
@@ -68,7 +67,7 @@ pub fn run(repo: Option<&Path>, yes: Option<Agreed>, folder: &Path) -> ExitCode 
             );
             ExitCode::from(PLANNED)
         }
-        Err(why) => failed(&why),
+        Err(why) => failed(&why.to_string()),
     }
 }
 
@@ -187,8 +186,11 @@ fn listed(plan: &Plan) -> Vec<String> {
 
 pub fn plan(menu: MenuId, on: Machine, dir: Directory, events: &Events) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
-    let due = Due::new(events, move |plan| Event::Prunes { menu, plan });
-    slot.run(move || due.pay(planned(&on, &dir)));
+    slot.run_due(
+        events,
+        move |plan| Event::Prunes { menu, plan },
+        move |due| due.pay(planned(&on, &dir)),
+    );
     Ok(())
 }
 
@@ -204,12 +206,20 @@ pub fn delete(
     events: &Events,
 ) -> Result<Job, jobs::Busy> {
     let slot = jobs::try_slot()?;
-    let due = Due::new(events, move |pruned| Event::Pruned { menu, pruned });
-    Ok(slot.run(move || due.pay(deleted(&on, &dir, &agreed))))
+    Ok(slot.run_due(
+        events,
+        move |pruned: Result<Result<Pruned, Unpruned>, String>| {
+            let pruned = pruned.unwrap_or_else(|why| Err(Unpruned::InDoubt(why)));
+            Event::Pruned { menu, pruned }
+        },
+        move |due| due.pay(Ok(deleted(&on, &dir, &agreed))),
+    ))
 }
 
-fn deleted(on: &Machine, dir: &Directory, agreed: &BTreeSet<Deleting>) -> Result<Pruned, String> {
-    Luned::on(on, reach::ANSWER)?.prune(dir, agreed)
+fn deleted(on: &Machine, dir: &Directory, agreed: &BTreeSet<Deleting>) -> Result<Pruned, Unpruned> {
+    Luned::on(on, reach::ANSWER)
+        .map_err(Unpruned::Refused)?
+        .prune(dir, agreed)
 }
 
 pub fn note(outcomes: &[Outcome]) -> Option<String> {

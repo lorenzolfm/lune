@@ -61,7 +61,7 @@ use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
 use crate::directory::Directory;
-use crate::folder::{self, LOCK, Refusal, SOCKET};
+use crate::folder::{self, Folder, LOCK, Refusal};
 use crate::hardware;
 use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Filing, Remote, Unfiled};
@@ -158,15 +158,15 @@ const _: () = assert!(
 );
 
 pub struct Claim {
-    folder: PathBuf,
+    folder: Folder,
     socket: PathBuf,
     _lock: File,
 }
 
 impl Claim {
     pub fn take(folder: &Path) -> Result<Claim, Refusal> {
-        folder::make(folder)?;
-        let path = folder.join(LOCK);
+        let folder = folder::make(folder)?;
+        let path = folder.path().join(LOCK);
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -175,17 +175,19 @@ impl Claim {
             .map_err(|error| Refusal::Io(path.clone(), error))?;
         match lock.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(Refusal::Running(folder.to_owned())),
+            Err(TryLockError::WouldBlock) => {
+                return Err(Refusal::Running(folder.path().to_owned()));
+            }
             Err(TryLockError::Error(error)) => return Err(Refusal::Io(path, error)),
         }
-        let socket = folder.join(SOCKET);
+        let socket = folder.socket();
         match fs::remove_file(&socket) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(Refusal::Io(socket, error)),
         }
         Ok(Claim {
-            folder: folder.to_owned(),
+            folder,
             socket,
             _lock: lock,
         })
@@ -193,7 +195,7 @@ impl Claim {
 
     #[must_use]
     pub fn folder(&self) -> &Path {
-        &self.folder
+        self.folder.path()
     }
 
     #[must_use]
@@ -215,10 +217,6 @@ pub async fn serve(
     unkept: Option<String>,
     detached: bool,
 ) -> io::Result<()> {
-    assert!(
-        claim.socket().is_absolute(),
-        "served socket path is absolute"
-    );
     let (listener, bound) = claim.bind()?;
     let projects_kept = projects.is_ok();
     let devices_file = if projects_kept {
@@ -273,12 +271,12 @@ pub async fn serve(
     let owns = Arc::new(AtomicBool::new(false));
     follow(
         &core,
-        &claim.folder,
+        claim.folder(),
         claude_folder.clone(),
         agy_folder.clone(),
         pi_folder.clone(),
     )?;
-    let _standing = AbortOnDrop(tokio::spawn(stand(
+    let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
         owns.clone(),
         bound.clone(),
@@ -307,7 +305,7 @@ pub async fn serve(
         .send(layouts::Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("layouts stopped before attaching flows"))?;
     let bridges = Arc::new(Bridges::default());
-    let folder = claim.folder.clone();
+    let folder = claim.folder().to_owned();
     let standing = watchers.standing.subscribe();
     remote::follow(core.clone(), standing, SWEEP, folder, Arc::clone(&bridges))?;
     let folders = transcripts::Folders {
@@ -322,8 +320,8 @@ pub async fn serve(
         started,
         SWEEP,
     )?;
-    let _sweeping = AbortOnDrop(tokio::spawn(sweep_keeps(claim.folder.clone())));
-    let browser_bound = crate::terminal_socket::bind(&claim.folder);
+    let _sweeping = AbortOnDrop::new(tokio::spawn(sweep_keeps(claim.folder().to_owned())));
+    let browser_bound = crate::terminal_socket::bind(claim.folder());
     log::say(&format!("listening on {}", claim.socket.display()));
     if let Some(why) = unkept {
         log::say(&format!("what goes wrong is kept in no log: {why}"));
@@ -346,7 +344,7 @@ pub async fn serve(
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
     let mut browser_socket = browser_bound.map(|bound| {
-        AbortOnDrop(tokio::spawn(crate::terminal_socket::serve(
+        AbortOnDrop::new(tokio::spawn(crate::terminal_socket::serve(
             bound,
             host.layouts.clone(),
             closed.clone(),
@@ -380,7 +378,7 @@ pub async fn serve(
         let served = router(tailnet::server())
             .add_service(DaemonServer::new(OverTailnet(Arc::clone(&host))))
             .serve_with_incoming_shutdown(incoming, closed);
-        Some(AbortOnDrop(tokio::spawn(async move {
+        Some(AbortOnDrop::new(tokio::spawn(async move {
             if let Err(error) = served.await {
                 log::say(&format!("the tailnet is no longer served: {error}"));
             }
@@ -388,29 +386,29 @@ pub async fn serve(
     } else {
         None
     };
-    let mut served = AbortOnDrop(tokio::spawn(
+    let mut served = AbortOnDrop::new(tokio::spawn(
         router(Server::builder())
             .add_service(DaemonServer::from_arc(host))
             .serve_with_incoming_shutdown(UnixListenerStream::new(listener), ended),
     ));
     if detached {
-        announce_ready(&claim.socket);
+        announce_ready(claim);
     }
     let _ = beginning.await;
     let drained = async move {
         let tailnet_ended = match tailnet_served.as_mut() {
-            Some(tailnet_served) => (&mut tailnet_served.0).await,
+            Some(tailnet_served) => tailnet_served.await,
             None => Ok(()),
         };
         if let Err(error) = tailnet_ended {
             log::say(&format!("the tailnet's server did not end: {error}"));
         }
         if let Some(browser_socket) = browser_socket.as_mut()
-            && let Err(error) = (&mut browser_socket.0).await
+            && let Err(error) = browser_socket.await
         {
             log::say(&format!("the terminal browser socket did not end: {error}"));
         }
-        (&mut served.0).await
+        (&mut served).await
     };
     match timeout(DRAIN, drained).await {
         Ok(Ok(served)) => served.map_err(io::Error::other),
@@ -423,8 +421,8 @@ pub async fn serve(
     }
 }
 
-fn announce_ready(socket: &Path) {
-    assert!(socket.is_absolute(), "announced socket path is absolute");
+fn announce_ready(claim: &Claim) {
+    let socket = claim.socket();
     {
         let mut out = io::stdout().lock();
         let written = writeln!(out, "{LISTENING}{}", socket.display()).and_then(|()| out.flush());

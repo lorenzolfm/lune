@@ -22,7 +22,7 @@ use luned::issues::{self, Filed, Filing, Remote, Unfiled};
 use luned::links::{Pasted, Progress, Ready, Unready};
 use luned::printed::{self, Kept, Printed};
 use luned::program::Wanted;
-use luned::prunes::{self, Deleting, Plan, Pruned};
+use luned::prunes::{self, Deleting, Plan, Pruned, Unpruned};
 use luned::rebases::{self, Rebased, Unrebased};
 use luned::repositories::{Found, REPOSITORIES_MAX, Repository};
 use luned::skills::{Name, Runs, Skill};
@@ -293,13 +293,18 @@ impl Luned {
         &mut self,
         dir: &Directory,
         agreed: &BTreeSet<Deleting>,
-    ) -> Result<Pruned, String> {
+    ) -> Result<Pruned, Unpruned> {
         let request = prunes::told(self.asked_on(), dir, agreed);
-        let answer = self.answer_of(
+        let answer = self.answer_or_code(
             prunes::PLANNING + prunes::DELETING,
             |daemon, patience| async move { daemon.prune(patience, request).await },
-        )?;
-        prunes::pruned_of(answer)
+        );
+        let answer = answer.map_err(|error| match error {
+            AnswerError::Refused(why) => Unpruned::Refused(why),
+            AnswerError::Asked(why, code) => Unpruned::of(why, Some(code)),
+            AnswerError::InDoubt(why) => Unpruned::InDoubt(why),
+        })?;
+        prunes::pruned_of(answer).map_err(Unpruned::InDoubt)
     }
 
     pub fn rebase(&mut self, dir: &Directory, branch: Option<&Said>) -> Result<Rebased, Unrebased> {

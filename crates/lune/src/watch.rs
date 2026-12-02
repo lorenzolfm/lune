@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use luned::LocalWatch;
+use luned::tasks::AbortOnDrop;
 use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::time::Instant;
 
@@ -15,12 +16,12 @@ const MAKING_WAY: Duration = Duration::from_millis(50);
 
 const _: () = assert!(MAKING_WAY.as_millis() < AGAIN.as_millis());
 
-pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
+pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) -> AbortOnDrop<()> {
     assert!(
         !folder.as_os_str().is_empty(),
         "watch starts with a daemon folder"
     );
-    drop(luned::tasks::shared().spawn(watch(folder, events, waiter)));
+    AbortOnDrop::new(luned::tasks::shared().spawn(watch(folder, events, waiter)))
 }
 
 async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
@@ -30,10 +31,6 @@ async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
         "watch blocks in place to send events"
     );
     loop {
-        assert!(
-            !folder.as_os_str().is_empty(),
-            "watch supervises a daemon folder until the event loop closes"
-        );
         let reaching = Instant::now();
         let failure = match daemon::current(&folder).await {
             Ok(Current { daemon, .. }) => match daemon.watching(luned::ANSWER, waiter) {

@@ -728,28 +728,36 @@ pub fn read(due: Due, events: &Events) -> Option<Read> {
             });
         }
     };
-    let events = events.to_loop();
-    slot.run(move || {
-        let end = due.transcript.clone().and_then(|id| {
-            let reading = Reading::new(vec![id], SHARE_BYTES).expect("one share fits the tails");
-            let unread = |why: String| {
+    let fallback = Alert::of(&due, None);
+    let number = due.number;
+    slot.run_due(
+        events,
+        move |alert: Result<Alert, String>| {
+            let alert = alert.unwrap_or_else(|why| {
                 log::say(&format!("an alert's transcript was not read: {why}"));
-                None
-            };
-            match brief::read(&due.key.on, &reading) {
-                Ok(ends) => match ends.into_values().next()? {
-                    Ok(end) => Some(end),
+                fallback
+            });
+            Event::Alerted(Read { number, alert })
+        },
+        move |reply| {
+            let end = due.transcript.clone().and_then(|id| {
+                let reading =
+                    Reading::new(vec![id], SHARE_BYTES).expect("one share fits the tails");
+                let unread = |why: String| {
+                    log::say(&format!("an alert's transcript was not read: {why}"));
+                    None
+                };
+                match brief::read(&due.key.on, &reading) {
+                    Ok(ends) => match ends.into_values().next()? {
+                        Ok(end) => Some(end),
+                        Err(why) => unread(why),
+                    },
                     Err(why) => unread(why),
-                },
-                Err(why) => unread(why),
-            }
-        });
-        let alert = Alert::of(&due, end.as_ref());
-        let _ = events.send(Event::Alerted(Read {
-            number: due.number,
-            alert,
-        }));
-    });
+                }
+            });
+            reply.pay(Ok(Alert::of(&due, end.as_ref())));
+        },
+    );
     None
 }
 

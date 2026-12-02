@@ -414,33 +414,33 @@ pub enum Ask {
     },
 }
 
+fn refused_heard(ask: Ask, why: String) -> Heard {
+    match ask {
+        Ask::Peek { on, session, asked } => Heard::Peek {
+            on,
+            session,
+            asked,
+            peek: Err(why),
+        },
+        Ask::Repositories { on, ask } => Heard::Repositories {
+            on,
+            ask,
+            found: Err(why),
+        },
+        Ask::List { on, path } => Heard::Listed {
+            on,
+            path,
+            listed: Err(why),
+        },
+    }
+}
+
 pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Option<Heard> {
     let slot = match crate::jobs::try_slot() {
         Ok(slot) => slot,
-        Err(busy) => {
-            let why = busy.to_string();
-            let heard = match ask {
-                Ask::Peek { on, session, asked } => Heard::Peek {
-                    on,
-                    session,
-                    asked,
-                    peek: Err(why),
-                },
-                Ask::Repositories { on, ask } => Heard::Repositories {
-                    on,
-                    ask,
-                    found: Err(why),
-                },
-                Ask::List { on, path } => Heard::Listed {
-                    on,
-                    path,
-                    listed: Err(why),
-                },
-            };
-            return Some(heard);
-        }
+        Err(busy) => return Some(refused_heard(ask, busy.to_string())),
     };
-    let events = events.to_loop();
+    let fallback = ask.clone();
     let hear: Box<dyn FnOnce() -> Heard + Send> = match ask {
         Ask::Peek { on, session, asked } => {
             let terminal = match asked {
@@ -467,10 +467,16 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Opt
             Heard::Listed { on, path, listed }
         }),
     };
-    slot.run(move || {
-        let heard = hear();
-        let _ = events.send(Event::Picker { number, heard });
-    });
+    slot.run_due(
+        events,
+        move |heard: Result<Heard, String>| {
+            let heard = heard.unwrap_or_else(|why| refused_heard(fallback, why));
+            Event::Picker { number, heard }
+        },
+        move |due| {
+            due.pay(Ok(hear()));
+        },
+    );
     None
 }
 
