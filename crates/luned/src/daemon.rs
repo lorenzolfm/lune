@@ -1370,7 +1370,14 @@ impl Daemon for Host {
         &self,
         request: Request<Streaming<FramesRequest>>,
     ) -> Result<Response<Self::FramesStream>, Status> {
-        self.frames_served(request, |_| Ok(())).await
+        self.frames_served(
+            request,
+            FramesPolicy {
+                said: |_| Ok(()),
+                copies: Copies::Forward,
+            },
+        )
+        .await
     }
 
     async fn change_projects(
@@ -1826,10 +1833,32 @@ impl<S: Stream + Unpin> Stream for Held<S> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Copies {
+    Forward,
+    Drop,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FramesPolicy {
+    pub(super) said: fn(&FromViewer) -> Result<(), Status>,
+    pub(super) copies: Copies,
+}
+
 fn ended_by(
     answer: impl Stream<Item = Result<ToViewer, Status>> + Send + 'static,
     mut refused: oneshot::Receiver<Status>,
+    copies: Copies,
 ) -> Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>> {
+    let answer = answer.filter(move |word| match copies {
+        Copies::Forward => true,
+        Copies::Drop => !matches!(
+            word,
+            Ok(ToViewer {
+                event: Some(crate::mux::own::api::to_viewer::Event::Copied(_)),
+            })
+        ),
+    });
     let refusal = tokio_stream::once(()).filter_map(move |()| refused.try_recv().ok().map(Err));
     Box::pin(answer.chain(refusal))
 }
@@ -2164,10 +2193,14 @@ impl Host {
     async fn frames_served(
         &self,
         request: Request<Streaming<FramesRequest>>,
-        served: fn(&FromViewer) -> Result<(), Status>,
+        policy: FramesPolicy,
     ) -> Result<Response<<Host as Daemon>::FramesStream>, Status> {
         use crate::api::frames_request::{Event, Hello};
         use crate::mux::own::api::from_viewer;
+        let FramesPolicy {
+            said: served,
+            copies,
+        } = policy;
         let mut heard = request.into_inner();
         let Some(FramesRequest {
             event: Some(Event::Hello(Hello { on, greeting })),
@@ -2215,7 +2248,7 @@ impl Host {
                 event: Some(Event::Said(said)),
             });
             let answer = daemon.frames(tokio_stream::once(first).chain(rest)).await?;
-            let stream = ended_by(answer.into_inner(), refused);
+            let stream = ended_by(answer.into_inner(), refused, copies);
             return Ok(Response::new(self.counted(Held {
                 stream,
                 _permit: permit,
@@ -2225,7 +2258,9 @@ impl Host {
             event: Some(from_viewer::Event::Hello(greeting)),
         };
         let answer = viewer::relayed(tokio_stream::once(first).chain(said)).await?;
-        Ok(Response::new(self.counted(ended_by(answer, refused))))
+        Ok(Response::new(
+            self.counted(ended_by(answer, refused, copies)),
+        ))
     }
 
     async fn runs_in(&self, terminal: &api::TerminalKey) -> Runs {
@@ -2902,6 +2937,46 @@ mod tests {
             let stale = synced.next().await.unwrap().unwrap();
             assert_eq!(stale.status_refresh, Some(RefreshTold::Stale(())));
             assert_eq!(watchers.clients.waiting(), 0);
+        });
+    }
+
+    #[test]
+    fn ended_by_forwards_or_drops_copies_according_to_its_policy() {
+        use tokio::sync::oneshot;
+
+        use super::{Copies, ToViewer, ended_by};
+        use crate::mux::own::api::{self as mux, to_viewer::Event};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let copied = Ok(ToViewer {
+                event: Some(Event::Copied(mux::Copied {
+                    terminal: None,
+                    text: "secret".to_owned(),
+                })),
+            });
+            let closed = Ok(ToViewer {
+                event: Some(Event::Closed(mux::Closed { terminal: None })),
+            });
+            let events = || vec![copied.clone(), closed.clone()];
+
+            let (_tx, rx) = oneshot::channel();
+            let forwarded: Vec<_> = ended_by(tokio_stream::iter(events()), rx, Copies::Forward)
+                .collect()
+                .await;
+            assert_eq!(forwarded.len(), 2);
+
+            let (_tx, rx) = oneshot::channel();
+            let dropped: Vec<_> = ended_by(tokio_stream::iter(events()), rx, Copies::Drop)
+                .collect()
+                .await;
+            assert_eq!(dropped.len(), 1);
+            assert!(matches!(
+                dropped[0].as_ref().unwrap().event,
+                Some(Event::Closed(_))
+            ));
         });
     }
 }

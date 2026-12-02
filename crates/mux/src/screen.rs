@@ -8,8 +8,9 @@ use std::rc::Rc;
 use std::time::SystemTime;
 
 use libghostty_vt::effect::{
-    ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType,
-    PrimaryDeviceAttributes, SecondaryDeviceAttributes, TertiaryDeviceAttributes,
+    ClipboardLocation, ClipboardWrite, ClipboardWriteError, ConformanceLevel,
+    DeviceAttributeFeature, DeviceAttributes, DeviceType, PrimaryDeviceAttributes,
+    SecondaryDeviceAttributes, TertiaryDeviceAttributes,
 };
 use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::grid_ref::TrackedGridRef;
@@ -20,6 +21,8 @@ use libghostty_vt::screen::{CellContentTag, CellWide};
 use libghostty_vt::selection::Selection;
 use libghostty_vt::terminal::ScrollViewport;
 use libghostty_vt::{Error, RenderState, Terminal};
+use lune_protocol::CLIPBOARD_BYTES_MAX;
+use lune_protocol::clipboard::ClipboardText;
 
 pub use libghostty_vt::color::Rgb as RgbColor;
 pub use libghostty_vt::render::CursorVisualStyle as CursorShape;
@@ -230,10 +233,17 @@ impl Drawn<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardOp {
+    Copy(ClipboardText),
+    Clear,
+}
+
 pub struct Written {
     pub answers: Answers,
     pub marks: Vec<Mark>,
     pub resume_reports: VecDeque<Vec<u8>>,
+    pub copied: Option<ClipboardOp>,
     pub pushed: Pushed,
 }
 
@@ -270,6 +280,7 @@ pub struct Screen {
     size: Size,
     marks: Marks,
     statuses: Rc<RefCell<ProgramStatuses>>,
+    copied: Rc<RefCell<Option<ClipboardOp>>>,
     render: RenderState<'static>,
     kept: Option<Kept>,
     draw_last: Draw,
@@ -283,10 +294,24 @@ impl Screen {
         let mut answering = Answering::new(size, scrollback_bytes)?;
         let statuses = Rc::new(RefCell::new(ProgramStatuses::default()));
         let heard = Rc::clone(&statuses);
+        let copied = Rc::new(RefCell::new(None));
+        let kept_copy = Rc::clone(&copied);
         let (made, answers) = answering.drive(|terminal| {
             terminal
+                .set_clipboard_write_max_bytes(Some(CLIPBOARD_BYTES_MAX))?
                 .on_xtversion(|_| Some(NAME))?
                 .on_device_attributes(|_| Some(ATTRIBUTES))?
+                .on_clipboard_write(move |_, request| match clipboard_text(&request) {
+                    Ok(ClipboardOp::Copy(text)) => {
+                        *kept_copy.borrow_mut() = Some(ClipboardOp::Copy(text));
+                        request.reply(Ok(()), false);
+                    }
+                    Ok(ClipboardOp::Clear) => {
+                        *kept_copy.borrow_mut() = Some(ClipboardOp::Clear);
+                        request.reply(Err(ClipboardWriteError::Unsupported), false);
+                    }
+                    Err(error) => request.reply(Err(error), false),
+                })?
                 .on_program_status(move |_, report| {
                     heard.borrow_mut().apply(report, SystemTime::now());
                 })?
@@ -300,6 +325,7 @@ impl Screen {
             size,
             marks: Marks::default(),
             statuses,
+            copied,
             render: RenderState::new()?,
             kept: None,
             draw_last: Draw(0),
@@ -310,6 +336,7 @@ impl Screen {
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<Written, Error> {
+        assert!(self.copied.borrow().is_none(), "a copy outside a write");
         let (columns, rows) = self.size.get();
         let scanner = &mut self.marks;
         let statuses = &self.statuses;
@@ -339,6 +366,7 @@ impl Screen {
                 .unwrap_or(Pushed::Lost);
             Ok((marks, resume_reports, pushed))
         });
+        let copied = self.copied.borrow_mut().take();
         if resized_back {
             self.kept = None;
         }
@@ -347,6 +375,7 @@ impl Screen {
             answers,
             marks,
             resume_reports,
+            copied,
             pushed,
         })
     }
@@ -615,6 +644,50 @@ impl Looked {
             text,
         }
     }
+}
+
+const CLIPBOARD_CONTENTS_MAX: usize = 64;
+
+const _: () = assert!(CLIPBOARD_CONTENTS_MAX > 0);
+
+fn clipboard_text(request: &ClipboardWrite<'_>) -> Result<ClipboardOp, ClipboardWriteError> {
+    if request.location() != ClipboardLocation::Standard {
+        return Err(ClipboardWriteError::Unsupported);
+    }
+    let contents = request.contents();
+    if contents.len() == 0 {
+        return Ok(ClipboardOp::Clear);
+    }
+    if contents.len() > CLIPBOARD_CONTENTS_MAX {
+        return Err(ClipboardWriteError::InvalidData);
+    }
+    let mut plain = None;
+    for content in contents {
+        if content.mime.eq_ignore_ascii_case(b"text/plain") {
+            plain = Some(content.data);
+            break;
+        }
+        if plain.is_none() && clipboard_text_plain_with_parameters(content.mime) {
+            plain = Some(content.data);
+        }
+    }
+    let data = plain.ok_or(ClipboardWriteError::Unsupported)?;
+    if data.is_empty() {
+        return Ok(ClipboardOp::Clear);
+    }
+    if data.len() > CLIPBOARD_BYTES_MAX {
+        return Err(ClipboardWriteError::InvalidData);
+    }
+    let text = str::from_utf8(data).map_err(|_| ClipboardWriteError::InvalidData)?;
+    let text = ClipboardText::new(text.to_owned()).map_err(|_| ClipboardWriteError::InvalidData)?;
+    Ok(ClipboardOp::Copy(text))
+}
+
+fn clipboard_text_plain_with_parameters(mime: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"text/plain;";
+    const { assert!(PREFIX.is_ascii()) };
+    mime.get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
 }
 
 fn shown_only<'t, 'alloc, 'cb>(
@@ -1516,5 +1589,163 @@ mod tests {
 
         assert_eq!(answered(&mut screen, b"\x1b]133;C\x07"), b"");
         assert!(screen.program_statuses().is_empty());
+    }
+
+    #[test]
+    fn osc_52_clipboard_writes_return_utf8_text_and_ignore_queries_or_other_selections() {
+        let copy = |text: &str| {
+            Some(ClipboardOp::Copy(
+                ClipboardText::new(text.to_owned()).unwrap(),
+            ))
+        };
+        let mut screen = screen(20, 4);
+        let written = screen.write(b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07").unwrap();
+        assert_eq!(written.copied, copy("hello world"));
+        assert!(written.answers.is_empty());
+
+        let written = screen.write(b"\x1b]52;;Y2Fm6Q==\x1b\\").unwrap();
+        assert_eq!(written.copied, None, "invalid utf-8 is ignored");
+
+        let written = screen.write(b"\x1b]52;;Y2Fmw6k=\x1b\\").unwrap();
+        assert_eq!(written.copied, copy("café"));
+
+        let written = screen
+            .write(b"\x1b]52;c;Zmlyc3Q=\x07\x1b]52;c;c2Vjb25k\x07")
+            .unwrap();
+        assert_eq!(written.copied, copy("second"));
+
+        let written = screen
+            .write(b"\x1b]52;c;Zmlyc3Q=\x07\x1b]52;c;\x07")
+            .unwrap();
+        assert_eq!(
+            written.copied,
+            Some(ClipboardOp::Clear),
+            "an empty clear supersedes an earlier copy in the same write"
+        );
+
+        let chunked = b"\x1b]52;c;c3BsaXQ=\x1b\\";
+        let first = screen.write(&chunked[..9]).unwrap();
+        assert_eq!(first.copied, None);
+        let rest = screen.write(&chunked[9..]).unwrap();
+        assert_eq!(rest.copied, copy("split"));
+
+        assert_eq!(
+            screen.write(b"\x1b]52;p;aGVsbG8=\x07").unwrap().copied,
+            None
+        );
+        assert_eq!(
+            screen.write(b"\x1b]52;s;aGVsbG8=\x07").unwrap().copied,
+            None
+        );
+        assert_eq!(
+            screen.write(b"\x1b]52;c;\x07").unwrap().copied,
+            Some(ClipboardOp::Clear)
+        );
+        assert_eq!(screen.write(b"\x1b]52;c;!!!\x07").unwrap().copied, None);
+
+        let query = screen.write(b"\x1b]52;c;?\x07").unwrap();
+        assert_eq!(query.copied, None);
+        assert!(query.answers.is_empty(), "clipboard queries are refused");
+    }
+
+    #[test]
+    fn osc_5522_clipboard_writes_reply_and_enforce_bounds() {
+        let mut screen = screen(20, 4);
+        let ok = concat!(
+            "\x1b]5522;type=write:id=a\x1b\\",
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbjtjaGFyc2V0PXV0Zi04;SGk=\x1b\\",
+            "\x1b]5522;type=wdata\x1b\\",
+        );
+        let written = screen.write(ok.as_bytes()).unwrap();
+        assert_eq!(
+            written.copied,
+            Some(ClipboardOp::Copy(
+                ClipboardText::new("Hi".to_owned()).unwrap()
+            ))
+        );
+        assert_eq!(
+            written.answers.bytes(),
+            b"\x1b]5522;type=write:status=DONE:id=a\x1b\\"
+        );
+
+        let primary = concat!(
+            "\x1b]5522;type=write:loc=primary:id=b\x1b\\",
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;SGk=\x1b\\",
+            "\x1b]5522;type=wdata\x1b\\",
+        );
+        let written = screen.write(primary.as_bytes()).unwrap();
+        assert_eq!(written.copied, None);
+        assert_eq!(
+            written.answers.bytes(),
+            b"\x1b]5522;type=write:status=ENOSYS:id=b\x1b\\"
+        );
+
+        let image = concat!(
+            "\x1b]5522;type=write:id=c\x1b\\",
+            "\x1b]5522;type=wdata:mime=aW1hZ2UvcG5n;SGk=\x1b\\",
+            "\x1b]5522;type=wdata\x1b\\",
+        );
+        let written = screen.write(image.as_bytes()).unwrap();
+        assert_eq!(written.copied, None);
+        assert_eq!(
+            written.answers.bytes(),
+            b"\x1b]5522;type=write:status=ENOSYS:id=c\x1b\\"
+        );
+
+        let encode_mime = |raw: &[u8]| {
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let (chunks, remainder) = raw.as_chunks::<3>();
+            assert_eq!(remainder, []);
+            let mut out = String::with_capacity(chunks.len() * 4);
+            for chunk in chunks {
+                let bits =
+                    (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+                for shift in [18, 12, 6, 0] {
+                    out.push(char::from(ALPHABET[((bits >> shift) & 0x3f) as usize]));
+                }
+            }
+            out
+        };
+        let mut too_many = String::from("\x1b]5522;type=write:id=d\x1b\\");
+        for index in 0..CLIPBOARD_CONTENTS_MAX {
+            let mime = encode_mime(format!("text/x-{index:02}").as_bytes());
+            std::fmt::Write::write_fmt(
+                &mut too_many,
+                format_args!("\x1b]5522;type=wdata:mime={mime};SGk=\x1b\\"),
+            )
+            .unwrap();
+        }
+        let target_mime = encode_mime(b"text/x-00");
+        std::fmt::Write::write_fmt(
+            &mut too_many,
+            format_args!("\x1b]5522;type=walias:mime={target_mime};dGV4dC9wbGFpbg==\x1b\\"),
+        )
+        .unwrap();
+        too_many.push_str("\x1b]5522;type=wdata\x1b\\");
+        let written = screen.write(too_many.as_bytes()).unwrap();
+        assert_eq!(written.copied, None);
+        assert_eq!(
+            written.answers.bytes(),
+            b"\x1b]5522;type=write:status=EINVAL:id=d\x1b\\"
+        );
+
+        let clear = concat!(
+            "\x1b]5522;type=write:id=e\x1b\\",
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;SGk=\x1b\\",
+            "\x1b]5522;type=wdata\x1b\\",
+            "\x1b]5522;type=write:id=f\x1b\\",
+            "\x1b]5522;type=wdata\x1b\\",
+        );
+        let written = screen.write(clear.as_bytes()).unwrap();
+        assert_eq!(written.copied, Some(ClipboardOp::Clear));
+        assert_eq!(
+            written.answers.bytes(),
+            b"\x1b]5522;type=write:status=DONE:id=e\x1b\\\x1b]5522;type=write:status=ENOSYS:id=f\x1b\\"
+        );
+
+        let over = "AAAA".repeat((CLIPBOARD_BYTES_MAX / 3) + 2);
+        let huge = format!("\x1b]52;c;{over}\x07");
+        assert_eq!(screen.write(huge.as_bytes()).unwrap().copied, None);
     }
 }

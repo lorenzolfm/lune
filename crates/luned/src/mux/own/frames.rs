@@ -1,5 +1,6 @@
 use lune_domain::mux::TerminalKey;
 pub use lune_domain::projects::layout::{SIDE_MAX, Side, Size};
+use lune_protocol::clipboard::ClipboardText;
 
 use super::api;
 
@@ -274,6 +275,30 @@ pub struct Cursor {
     pub column: u16,
     pub shape: CursorShape,
     pub blinking: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copied {
+    terminal: TerminalKey,
+    text: ClipboardText,
+}
+
+impl Copied {
+    #[must_use]
+    pub fn new(terminal: TerminalKey, text: ClipboardText) -> Copied {
+        Copied { terminal, text }
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (TerminalKey, ClipboardText) {
+        (self.terminal, self.text)
+    }
+
+    pub(super) fn heard(copied: api::Copied) -> Result<Copied, String> {
+        let terminal = TerminalKey::read(copied.terminal)?;
+        let text = ClipboardText::new(copied.text).map_err(|error| error.to_string())?;
+        Ok(Copied::new(terminal, text))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -768,5 +793,36 @@ mod tests {
         let cells = |count| NonZeroU16::new(count).unwrap();
         let size = Size::within(cells(4000), cells(30));
         assert_eq!((size.columns.get(), size.rows.get()), (SIDE_MAX, 30));
+    }
+
+    #[test]
+    fn a_copied_event_requires_a_key_and_bounded_non_empty_text() {
+        let heard = Copied::heard(api::Copied {
+            terminal: Some(key().said()),
+            text: "copied text".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(
+            heard.into_parts(),
+            (key(), ClipboardText::new("copied text".to_owned()).unwrap())
+        );
+
+        let missing = Copied::heard(api::Copied {
+            terminal: None,
+            text: "x".to_owned(),
+        });
+        assert_eq!(missing.unwrap_err(), "a terminal with no key");
+
+        let empty = Copied::heard(api::Copied {
+            terminal: Some(key().said()),
+            text: String::new(),
+        });
+        assert_eq!(empty.unwrap_err(), "a copy has no text");
+
+        let huge = Copied::heard(api::Copied {
+            terminal: Some(key().said()),
+            text: "a".repeat(lune_protocol::CLIPBOARD_BYTES_MAX + 1),
+        });
+        assert!(huge.unwrap_err().contains("over"));
     }
 }

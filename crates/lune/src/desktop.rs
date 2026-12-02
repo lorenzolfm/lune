@@ -118,6 +118,13 @@ enum Voice {
 
 const NO_SPEAKERS: &str = "this lune reads nothing aloud: it has no speakers of yours";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherFocus {
+    Focused,
+    Unfocused,
+    Unknown,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 #[must_use]
 pub enum Taken {
@@ -327,10 +334,11 @@ impl Desktop {
         }
     }
 
-    pub fn another_focused(&self) -> bool {
+    pub fn other_focus(&self) -> OtherFocus {
         match &self.role {
-            Role::Holder { peers, .. } => peers.focused(),
-            Role::Peer(_) | Role::Undecided | Role::Elsewhere => false,
+            Role::Holder { peers, .. } if peers.focused() => OtherFocus::Focused,
+            Role::Holder { .. } => OtherFocus::Unfocused,
+            Role::Peer(_) | Role::Undecided | Role::Elsewhere => OtherFocus::Unknown,
         }
     }
 
@@ -1135,6 +1143,49 @@ mod tests {
             let desktop = desktop(role);
             assert!(matches!(desktop.reader(), Reader::Nobody(voiced::NO_VOICE)));
             assert!(!desktop.reads());
+        }
+    }
+
+    #[test]
+    fn other_focus_distinguishes_peer_focus_from_unknown_roles() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let (events, _heard) = crate::host::events();
+        let desktop = |role| Desktop {
+            serving: None,
+            role,
+            voice: Voice::Unavailable("none"),
+            events: events.clone(),
+        };
+        let lock = File::create(folder.path().join("alerts.lock")).expect("a lock");
+        let mut holder = desktop(Role::Holder {
+            _lock: lock,
+            socket: None,
+            peers: Peers::default(),
+        });
+        assert_eq!(holder.other_focus(), OtherFocus::Unfocused);
+
+        let (peer_stream, _other) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        assert_eq!(
+            holder.heard(Heard::Peer(1, peers::Peered::Came(peer_stream)), false),
+            Taken::Unchanged
+        );
+        assert_eq!(
+            holder.heard(Heard::Peer(1, peers::Peered::Unfocuses), false),
+            Taken::Unchanged
+        );
+        assert_eq!(
+            holder.heard(Heard::Peer(1, peers::Peered::Focused), false),
+            Taken::Unchanged
+        );
+        assert_eq!(holder.other_focus(), OtherFocus::Focused);
+
+        let socket = folder.path().join("nobody-hears.sock");
+        for role in [
+            Role::Peer(Reaching::to(socket, false, events.to_loop())),
+            Role::Undecided,
+            Role::Elsewhere,
+        ] {
+            assert_eq!(desktop(role).other_focus(), OtherFocus::Unknown);
         }
     }
 }

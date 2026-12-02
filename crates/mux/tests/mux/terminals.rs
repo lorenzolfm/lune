@@ -809,3 +809,35 @@ fn rapid_title_changes_before_exit_still_list_the_last_title() {
         assert_eq!(terminal(&listing, &key).unwrap().title, "frame-last");
     });
 }
+
+#[test]
+fn osc_52_copies_reach_every_viewer_showing_the_terminal() {
+    run(async {
+        let server = Server::start().await;
+        let mut mux = server.client().await;
+        let says = "echo ready; read x; printf '\\033]52;c;b3NjLTUyLXdvcmtz\\007'; echo copied";
+        let one = new_terminal(&mut mux, script(says, api::Ends::Holds), b"1", size(40, 6)).await;
+        let two = new_terminal(&mut mux, shell(), b"2", size(40, 6)).await;
+        let mut watching = Viewer::new(&mut mux).await;
+        let mut elsewhere = Viewer::new(&mut mux).await;
+        watching.show(&[one]).await;
+        elsewhere.show(&[two]).await;
+        watching.until_row(one.id, "ready").await;
+        elsewhere
+            .until("terminal two shown", |viewer| {
+                viewer.frame_of(two.id).is_some()
+            })
+            .await;
+        watching.press_enter(one).await;
+        watching
+            .until("the viewer receives the copy", |viewer| {
+                viewer.copied.contains(&(one.id, "osc-52-works".to_owned()))
+            })
+            .await;
+        watching.until_row(one.id, "copied").await;
+        assert!(
+            elsewhere.copied.is_empty(),
+            "a viewer not showing the terminal hears no copy"
+        );
+    });
+}

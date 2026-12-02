@@ -12,7 +12,7 @@ use lune_domain::projects::{
 use luned::folder;
 use luned::log;
 use luned::mux::own::api::{self, typed};
-use luned::mux::own::frames::{Cursor, CursorShape, Frame};
+use luned::mux::own::frames::{Copied, Cursor, CursorShape, Frame};
 use luned::mux::own::viewer::{self, Greeting, Reach, Seen, Viewer};
 use luned::{
     AskNumber, Beside, Direction, Echoed, FocusAsked, Found, Growth, Heard, Laid, LayoutAsked,
@@ -145,7 +145,7 @@ pub enum Heeded {
     Edged(Across),
     Sent(WorktreeId),
     Note(String),
-    Copy(String),
+    Copy(Excerpt),
     OpenOsBrowser(BrowserUrl),
     Emptied,
     Forgotten(String),
@@ -493,6 +493,11 @@ impl Layout {
             Typing::Into(key) => Some(key),
             Typing::Later | Typing::Never => None,
         }
+    }
+
+    fn laid_focused_terminal(&self) -> Option<TerminalKey> {
+        let key = self.laid()?.focused()?.key()?;
+        (Some(key) != self.runs_in).then_some(key)
     }
 
     fn typing(&self) -> Typing {
@@ -1567,7 +1572,7 @@ impl Viewed {
         let outcome = self.browsers.heard(view, heard);
         self.flush_browser_ttys();
         match outcome {
-            Some(Outcome::Copy(text)) => Heeded::Copy(text),
+            Some(Outcome::Copy(text)) => Excerpt::of(text).map_or(Heeded::Quiet, Heeded::Copy),
             Some(Outcome::Navigated { view, url }) => {
                 self.ask(LayoutAsked::Navigate { view, url });
                 Heeded::Quiet
@@ -1880,6 +1885,7 @@ impl Viewed {
         };
         let framed = match seen {
             Seen::Frame(framed) => framed,
+            Seen::Copied(held) => return held.take(|copied| self.seen_copied(watcher, copied)),
             Seen::Refused(why) => return Heeded::Note(format!("lune-mux refused: {why}")),
             Seen::Lost(why) => {
                 self.unwatch();
@@ -1897,6 +1903,25 @@ impl Viewed {
                 Heeded::Note(format!("lune-mux said what lune cannot follow: {why}"))
             }
         })
+    }
+
+    fn seen_copied(&self, watcher: u64, copied: Copied) -> Heeded {
+        let Some(watching) = self.watcher.as_ref().filter(|it| it.number == watcher) else {
+            return Heeded::Quiet;
+        };
+        let (terminal, text) = copied.into_parts();
+        if !watching.showing.contains(&terminal) {
+            return Heeded::Quiet;
+        }
+        if self.layout.laid_focused_terminal() != Some(terminal) {
+            return Heeded::Quiet;
+        }
+        assert_ne!(
+            Some(terminal),
+            self.layout.runs_in,
+            "lune never echoes a copy from its own host terminal"
+        );
+        Heeded::Copy(Excerpt::from(text))
     }
 
     fn unwatch(&mut self) {
@@ -2161,7 +2186,7 @@ impl Viewed {
                     }
                     KeyCode::Char('y') => {
                         if let Some(url) = url {
-                            return (Heeded::Copy(url.as_str().to_owned()), ReviewAction::None);
+                            return (Heeded::Copy(Excerpt::from(&url)), ReviewAction::None);
                         }
                     }
                     KeyCode::Char('r') if self.browsers.supported() => {
@@ -4306,5 +4331,61 @@ diff --git a/src/lib.rs b/src/lib.rs
             "let_go keeps a completed selection highlight"
         );
         assert_eq!(viewed.layout.pointer, shown);
+    }
+
+    #[test]
+    fn pane_copy_goes_through_only_for_the_active_watcher_and_focused_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (events, _heard) = crate::host::events();
+        let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(4).unwrap());
+        let greeting = Greeting {
+            foreground: None,
+            background: None,
+        };
+        let browser_config = embedded::Config {
+            mode: embedded::Mode::Unsupported,
+            cell: CellPixels {
+                width: NonZeroU16::new(10).unwrap(),
+                height: NonZeroU16::new(20).unwrap(),
+            },
+            colours: Colours::default(),
+        };
+        let (mut viewed, _) = Viewed::start(
+            1,
+            dir.path().to_owned(),
+            Machine::Local,
+            worktree(1),
+            size,
+            greeting,
+            None,
+            browser_config,
+            &events,
+        );
+        let two = vec![
+            view(11, (0, 0, 10, 4), Some(1)),
+            view(12, (10, 0, 10, 4), Some(2)),
+        ];
+        assert!(matches!(viewed.heard(laid_in(1, two)), Heeded::Changed));
+        let watcher = viewed
+            .watcher
+            .as_ref()
+            .expect("a watcher watches the views")
+            .number;
+        let copy = |id, text: &str| {
+            let text = lune_protocol::clipboard::ClipboardText::new(text.to_owned()).unwrap();
+            Copied::new(key(id), text)
+        };
+        assert!(matches!(
+            viewed.seen_copied(watcher, copy(1, "focused copy")),
+            Heeded::Copy(ref excerpt) if &**excerpt == "focused copy"
+        ));
+        assert!(matches!(
+            viewed.seen_copied(watcher, copy(2, "unfocused copy")),
+            Heeded::Quiet
+        ));
+        assert!(matches!(
+            viewed.seen_copied(watcher + 1, copy(1, "stale watcher")),
+            Heeded::Quiet
+        ));
     }
 }

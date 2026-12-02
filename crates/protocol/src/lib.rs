@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 pub mod agent_status;
+pub mod clipboard;
 pub mod diff;
 pub mod git;
 pub mod github;
@@ -105,6 +106,8 @@ pub const UNTRACKED_BYTES_MAX: usize = 128 * 1024;
 
 pub const UNTRACKED_TOTAL_BYTES_MAX: usize = 1024 * 1024;
 
+pub const CLIPBOARD_BYTES_MAX: usize = 1024 * 1024;
+
 pub const PROGRAM_STATUS_RECORDS_MAX: usize = program_status::RECORDS_MAX;
 
 pub const PROGRAM_STATUS_PROGRESS_PERCENT_MAX: u8 = program_status::PROGRESS_PERCENT_MAX;
@@ -117,6 +120,8 @@ const _: () = assert!(LIST_RESUME_RECORDS_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
 const _: () = assert!(HOST_SUBAGENTS_BYTES_MAX * 17 < RPC_MESSAGE_BYTES_MAX);
 const _: () = assert!(UNTRACKED_BYTES_MAX <= UNTRACKED_TOTAL_BYTES_MAX);
 const _: () = assert!(PATCH_BYTES_MAX + UNTRACKED_TOTAL_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
+const _: () = assert!(CLIPBOARD_BYTES_MAX > 0);
+const _: () = assert!(CLIPBOARD_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
 
 #[allow(
     clippy::allow_attributes,
