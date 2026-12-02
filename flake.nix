@@ -492,7 +492,8 @@
                 ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
                   --test-threads "$test_threads"
                 cargoWithProfile test --doc --locked ${devPackages}
-                cargoWithProfile test --locked --package lune --lib --no-default-features -- --test-threads "$test_threads"
+                ${pkgs.lib.getExe nextest} --cargo-profile "${checksProfile}" --profile ci \
+                  --test-threads "$test_threads" --package lune --lib --no-default-features
               '';
             }
           );
