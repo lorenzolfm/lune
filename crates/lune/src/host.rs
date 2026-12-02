@@ -4031,6 +4031,12 @@ impl App {
                         }
                     }
                 }
+                Ok(None) if control == FlowControl::TakeOver => {
+                    let _ = events.send(Event::Notice(
+                        Level::Error,
+                        "flow: take over returned no flow".to_owned(),
+                    ));
+                }
                 Ok(_) => {}
                 Err(why) => {
                     let _ = events.send(Event::Notice(Level::Error, format!("flow: {why}")));
@@ -4044,25 +4050,26 @@ impl App {
         let mut transitions: Vec<(String, rows::FlowRow)> = Vec::new();
         for (machine, worktree_id, name, flow) in self.projected.flow_worktrees() {
             let key = (machine, worktree_id);
-            let next = (flow.badge_kind, flow.detail.clone());
+            let badge_kind = flow.status.kind();
+            let next = (badge_kind, flow.detail.clone());
             if let Some(previous) = self.flow_states.as_ref() {
                 let before = previous.get(&key);
                 let kind_before = before.map(|(kind, _)| *kind);
-                let tells = match flow.badge_kind {
-                    FlowBadgeKind::Paused => {
+                let tells = match flow.status {
+                    flows::FlowStatus::Paused { taken_over, .. } => {
                         let stayed_paused = kind_before == Some(FlowBadgeKind::Paused);
                         if before == Some(&next) {
                             false
                         } else if stayed_paused {
-                            !flow.taken_over
+                            !taken_over
                         } else {
                             true
                         }
                     }
-                    FlowBadgeKind::ConfirmMerge
-                    | FlowBadgeKind::Merged
-                    | FlowBadgeKind::ReadyToMerge => kind_before != Some(flow.badge_kind),
-                    FlowBadgeKind::Running | FlowBadgeKind::WaitingInteractive => false,
+                    flows::FlowStatus::ConfirmMerge
+                    | flows::FlowStatus::Merged
+                    | flows::FlowStatus::ReadyToMerge => kind_before != Some(badge_kind),
+                    flows::FlowStatus::Running | flows::FlowStatus::WaitingInteractive => false,
                 };
                 if tells {
                     transitions.push((name.to_owned(), flow.clone()));
@@ -4072,7 +4079,7 @@ impl App {
         }
         self.flow_states = Some(current);
         for (name, flow) in transitions {
-            match flow.badge_kind {
+            match flow.status.kind() {
                 FlowBadgeKind::Paused => {
                     let detail = flow.detail.as_deref().unwrap_or("flow paused");
                     self.desktop.tell(Told::flow(
@@ -4089,7 +4096,7 @@ impl App {
                         format!("Flow ready to merge — {name}"),
                         flow.detail
                             .clone()
-                            .unwrap_or_else(|| flow.stage_label.clone()),
+                            .unwrap_or_else(|| flow.stage_label.as_str().to_owned()),
                     ));
                 }
                 FlowBadgeKind::Merged => {
@@ -5810,10 +5817,10 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
 
 fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String> {
     let row = rows::FlowRow::of_api(summary)?;
-    if !row.taken_over {
+    if !row.status.is_taken_over() {
         return Err("take over returned a flow that is not taken over".to_owned());
     }
-    let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skill.as_deref());
+    let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skill.as_ref());
     Ok(format!("ship: took over {what}"))
 }
 
@@ -9908,5 +9915,8 @@ mod tests {
 
         let blank_skill = summary(2, "illegal-states", Some(" "));
         assert!(take_over_notice(&blank_skill).is_err());
+
+        let control_label = summary(2, "\x07", None);
+        assert!(take_over_notice(&control_label).is_err());
     }
 }

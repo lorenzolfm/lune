@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::flows::{FlowBadgeKind, StepAt};
+use lune_domain::flows::{FlowBadgeKind, FlowLabel, StepAt};
 use lune_protocol::git::Changed;
 use lune_protocol::github::{PullNumber, Verdict};
 use lune_protocol::telemetry::{
@@ -119,8 +119,8 @@ impl ViewInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowInfo {
     pub step: StepAt,
-    pub stage_label: String,
-    pub stage_skill: Option<String>,
+    pub stage_label: FlowLabel,
+    pub stage_skill: Option<FlowLabel>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -690,15 +690,14 @@ fn build_taken_over_flow(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<S
     let style = Style::new()
         .fg(moonlight::colour_of(FlowBadgeKind::Paused.hue()))
         .add_modifier(Modifier::BOLD);
-    let label = whole(&flow.stage_label);
-    assert!(!label.is_empty(), "a taken-over flow names its stage");
     let mut spans = Vec::with_capacity(3);
-    spans.push(Span::styled(format!("⏸ {} {label}", flow.step), style));
+    spans.push(Span::styled(
+        format!("⏸ {} {}", flow.step, flow.stage_label),
+        style,
+    ));
     if policy.tier().show_flow_skill()
-        && let Some(skill) = flow.stage_skill.as_deref()
+        && let Some(skill) = flow.stage_skill.as_ref()
     {
-        let skill = whole(skill);
-        assert!(!skill.is_empty(), "a taken-over flow skill is non-empty");
         spans.push(Span::styled(DOT_SEP, Style::new().fg(moonlight::MUTE)));
         spans.push(Span::styled(format!("skill {skill}"), style));
     }
@@ -1467,12 +1466,13 @@ mod tests {
 
     #[test]
     fn taken_over_flow_shows_step_and_skill_and_degrades_without_overflow() {
+        let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let mut snapshot = full_snapshot(wall);
         snapshot.taken_over_flow = Some(FlowInfo {
             step: StepAt::of(3, 5).unwrap(),
-            stage_label: "illegal-states".to_owned(),
-            stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
+            stage_label: label("illegal-states"),
+            stage_skill: Some(label("make-illegal-states-unrepresentable")),
         });
         let wide = Rect::new(0, 0, 220, 1);
         let mut buffer = Buffer::empty(wide);
@@ -1486,7 +1486,7 @@ mod tests {
         let no_skill = Snapshot {
             taken_over_flow: Some(FlowInfo {
                 step: StepAt::of(1, 5).unwrap(),
-                stage_label: "implement".to_owned(),
+                stage_label: label("implement"),
                 stage_skill: None,
             }),
             ..full_snapshot(wall)

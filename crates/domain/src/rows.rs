@@ -5,8 +5,8 @@ use lune_protocol::shell::Doing;
 use lune_protocol::v1::{self as api, terminal};
 
 use crate::flows::{
-    BADGE_BYTES_MAX, FlowBadgeKind, FlowControl, FlowMode, NAME_BYTES_MAX, PauseReason,
-    REASON_BYTES_MAX, SessionId, StepAt, validate_label,
+    BADGE_BYTES_MAX, FlowBadgeKind, FlowControl, FlowLabel, FlowMode, FlowStatus, PauseReason,
+    REASON_BYTES_MAX, SessionId, StepAt,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
@@ -18,38 +18,32 @@ use crate::projects::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
-    pub flow_name: String,
+    pub flow_name: FlowLabel,
     pub mode: FlowMode,
     pub step: StepAt,
-    pub stage_label: String,
-    pub stage_skill: Option<String>,
+    pub stage_label: FlowLabel,
+    pub stage_skill: Option<FlowLabel>,
     pub badge: String,
-    pub badge_kind: FlowBadgeKind,
-    pub pause_reason: Option<PauseReason>,
+    pub status: FlowStatus,
     pub detail: Option<String>,
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
-    pub taken_over: bool,
 }
 
 impl FlowRow {
     pub fn of_api(said: &api::FlowSummary) -> Result<FlowRow, String> {
-        if said.flow_name.trim().is_empty() {
-            return Err("flow has an empty name".to_owned());
-        }
-        if said.stage_label.trim().is_empty() {
-            return Err("flow has an empty stage label".to_owned());
-        }
+        let flow_name = FlowLabel::parse("flow name", &said.flow_name)?;
+        let stage_label = FlowLabel::parse("stage label", &said.stage_label)?;
+        let stage_skill = said
+            .stage_skill
+            .as_deref()
+            .map(|skill| FlowLabel::parse("stage skill", skill))
+            .transpose()?;
         if said.badge.trim().is_empty() {
             return Err("flow has an empty badge".to_owned());
         }
-        if let Some(skill) = said.stage_skill.as_deref() {
-            validate_label("stage skill", skill)?;
-        }
         let bounded = [
-            ("name", Some(&said.flow_name), NAME_BYTES_MAX),
-            ("stage label", Some(&said.stage_label), NAME_BYTES_MAX),
             ("badge", Some(&said.badge), BADGE_BYTES_MAX),
             ("detail", said.detail.as_ref(), REASON_BYTES_MAX),
         ];
@@ -64,6 +58,7 @@ impl FlowRow {
         let mode = FlowMode::of_api(said.mode)?;
         let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
         let pause_reason = said.pause_reason.map(PauseReason::of_api).transpose()?;
+        let status = FlowStatus::of_api(badge_kind, pause_reason, said.taken_over)?;
         let resume_session = said.resume_session.as_deref().map(SessionId::parse);
         let resume_session = resume_session.transpose()?;
         if said.controls.len() > FlowControl::ALL.len() {
@@ -81,12 +76,6 @@ impl FlowRow {
             }
             controls.push(control);
         }
-        if pause_reason.is_some() != (badge_kind == FlowBadgeKind::Paused) {
-            return Err("flow has a pause reason exactly when it is paused".to_owned());
-        }
-        if said.taken_over && badge_kind != FlowBadgeKind::Paused {
-            return Err("only a paused flow can be taken over".to_owned());
-        }
         let active_view = match said.active_view {
             None => None,
             Some(raw) => {
@@ -95,19 +84,17 @@ impl FlowRow {
             }
         };
         let row = FlowRow {
-            flow_name: said.flow_name.clone(),
+            flow_name,
             mode,
             step,
-            stage_label: said.stage_label.clone(),
-            stage_skill: said.stage_skill.clone(),
+            stage_label,
+            stage_skill,
             badge: said.badge.clone(),
-            badge_kind,
-            pause_reason,
+            status,
             detail: said.detail.clone(),
             active_view,
             resume_session,
             controls,
-            taken_over: said.taken_over,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         Ok(row)
@@ -120,10 +107,7 @@ impl FlowRow {
 
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        matches!(
-            self.badge_kind,
-            FlowBadgeKind::Merged | FlowBadgeKind::ReadyToMerge
-        )
+        matches!(self.status, FlowStatus::Merged | FlowStatus::ReadyToMerge)
     }
 }
 
@@ -1187,8 +1171,11 @@ mod tests {
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
-        assert_eq!(row.stage_skill.as_deref(), Some("tigerstyle"));
-        assert!(!row.taken_over);
+        assert_eq!(
+            row.stage_skill.as_ref().map(FlowLabel::as_str),
+            Some("tigerstyle")
+        );
+        assert!(!row.status.is_taken_over());
         assert_eq!(row.active_view, ViewId::of(21));
 
         let mut bad_mode = valid();
@@ -1217,8 +1204,16 @@ mod tests {
         assert!(FlowRow::of_api(&twice).is_err());
 
         let mut long_name = valid();
-        long_name.flow_name = "n".repeat(NAME_BYTES_MAX + 1);
+        long_name.flow_name = "n".repeat(crate::flows::NAME_BYTES_MAX + 1);
         assert!(FlowRow::of_api(&long_name).is_err());
+
+        let mut control_label = valid();
+        control_label.stage_label = "\x07".to_owned();
+        assert!(FlowRow::of_api(&control_label).is_err());
+
+        let mut control_name = valid();
+        control_name.flow_name = "bad\x1bname".to_owned();
+        assert!(FlowRow::of_api(&control_name).is_err());
 
         let mut running_with_reason = valid();
         running_with_reason.pause_reason = Some(api::FlowPauseReason::UserPaused.into());
@@ -1235,13 +1230,13 @@ mod tests {
         let mut paused = paused_without_reason;
         paused.pause_reason = Some(api::FlowPauseReason::DirtyTree.into());
         let row = FlowRow::of_api(&paused).unwrap();
-        assert_eq!(row.pause_reason, Some(PauseReason::DirtyTree));
+        assert_eq!(row.status.pause_reason(), Some(PauseReason::DirtyTree));
 
         let mut confirming = valid();
         confirming.badge_kind = api::FlowBadgeKind::ConfirmMerge.into();
         assert_eq!(
-            FlowRow::of_api(&confirming).unwrap().badge_kind,
-            FlowBadgeKind::ConfirmMerge
+            FlowRow::of_api(&confirming).unwrap().status,
+            FlowStatus::ConfirmMerge
         );
 
         let mut flag_session = valid();
@@ -1259,7 +1254,7 @@ mod tests {
         let mut paused_taken_over = paused;
         paused_taken_over.taken_over = true;
         let row = FlowRow::of_api(&paused_taken_over).unwrap();
-        assert!(row.taken_over);
+        assert!(row.status.is_taken_over());
     }
 
     #[test]

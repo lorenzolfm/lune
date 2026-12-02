@@ -10,9 +10,9 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::KeyModifiers;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use lune_domain::agent::FlowHarness;
+use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowMode, FlowStatus};
 #[cfg(test)]
-use lune_domain::flows::PauseReason;
-use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowMode};
+use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Used, ViewId};
@@ -853,7 +853,7 @@ struct Tally {
 impl Tally {
     fn of(by_view: &[Shows<'_>], flow: Option<&FlowRow>) -> Tally {
         let marks = || by_view.iter().filter_map(Shows::mark);
-        let flow_waits = flow.is_some_and(|flow| flow.badge_kind.needs_you());
+        let flow_waits = flow.is_some_and(|flow| flow.status.needs_you());
         Tally {
             waiting: marks().filter(|mark| mark.needs_you()).count(),
             dots: by_view.iter().filter(|shows| shows.dotted()).count(),
@@ -1395,9 +1395,7 @@ impl Row {
             Row::Project { under, .. } => under.hidden().is_some_and(Look::needs_you),
             Row::Worktree { under, flow, .. } => {
                 under.hidden().is_some_and(Look::needs_you)
-                    || flow
-                        .as_ref()
-                        .is_some_and(|flow| flow.badge_kind.needs_you())
+                    || flow.as_ref().is_some_and(|flow| flow.status.needs_you())
             }
             Row::View { marked, .. } => marked
                 .as_ref()
@@ -4276,7 +4274,7 @@ impl SidebarState {
                         name: tray_name(machine, place.project.listed().name(), named.name()),
                         badge: Badge::of(*tally, true).map(|badge| badge.text(SpinnerFrame::REST)),
                         flow: flow.as_ref().map(|flow| {
-                            let (glyph, _) = flow_glyph(flow.badge_kind);
+                            let (glyph, _) = flow_glyph(flow.status.kind());
                             format!("{glyph}{}", flow.badge)
                         }),
                         waiting: tally.waiting,
@@ -4533,7 +4531,7 @@ impl SidebarState {
                 );
                 let taken_over_flow = found
                     .and_then(|(_, wt)| wt.flow.as_deref())
-                    .filter(|flow| flow.taken_over)
+                    .filter(|flow| flow.status.is_taken_over())
                     .map(|flow| statusbar::FlowInfo {
                         step: flow.step,
                         stage_label: flow.stage_label.clone(),
@@ -8797,7 +8795,7 @@ impl SidebarState {
         let mut notes = Vec::new();
         if keyed
             && let Some(flow) = context.flow()
-            && flow.badge_kind == FlowBadgeKind::ConfirmMerge
+            && flow.status == FlowStatus::ConfirmMerge
         {
             let detail = flow.detail.as_deref().unwrap_or("waiting for you");
             notes.push(format!(
@@ -8818,7 +8816,11 @@ impl SidebarState {
             .filter_map(|(machine, worktree)| {
                 let flow = worktree.flow.as_deref()?;
                 let here = selected == Some((machine, worktree.place.worktree));
-                (flow.badge_kind == FlowBadgeKind::Paused).then_some((here, &worktree.name, flow))
+                matches!(flow.status, FlowStatus::Paused { .. }).then_some((
+                    here,
+                    &worktree.name,
+                    flow,
+                ))
             })
             .collect();
         paused.sort_by_key(|(here, _, _)| !here);
@@ -10322,21 +10324,9 @@ fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
 }
 
 fn flow_line_text(flow: &FlowRow) -> String {
-    if flow.taken_over {
-        assert_eq!(
-            flow.badge_kind,
-            FlowBadgeKind::Paused,
-            "only a paused flow is taken over"
-        );
-        assert!(
-            !flow.stage_label.trim().is_empty(),
-            "a flow stage has a label"
-        );
-        match flow.stage_skill.as_deref() {
-            Some(skill) => {
-                assert!(!skill.trim().is_empty(), "a flow skill is non-empty");
-                format!("{} {} · skill {skill}", flow.step, flow.stage_label)
-            }
+    if flow.status.is_taken_over() {
+        match flow.stage_skill.as_ref() {
+            Some(skill) => format!("{} {} · skill {skill}", flow.step, flow.stage_label),
             None => format!("{} {}", flow.step, flow.stage_label),
         }
     } else {
@@ -10345,14 +10335,14 @@ fn flow_line_text(flow: &FlowRow) -> String {
 }
 
 fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
-    let (glyph, bold) = flow_glyph(flow.badge_kind);
+    let (glyph, bold) = flow_glyph(flow.status.kind());
     let weight = if bold {
         Modifier::BOLD
     } else {
         Modifier::empty()
     };
     let style = Style::new()
-        .fg(moonlight::colour_of(flow.badge_kind.hue()))
+        .fg(moonlight::colour_of(flow.status.hue()))
         .add_modifier(weight);
     let room = width.saturating_sub(LABEL + glyph.width() + 1);
     let badge = cut(&flow_line_text(flow), room);
@@ -16991,20 +16981,22 @@ mod tests {
 
     #[test]
     fn every_paused_flow_says_why_and_the_selected_one_offers_its_remedy_first() {
+        let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
-            flow_name: "default".to_owned(),
+            flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(1, 4).unwrap(),
-            stage_label: "implement".to_owned(),
+            stage_label: label("implement"),
             stage_skill: None,
             badge: reason.label().to_owned(),
-            badge_kind: FlowBadgeKind::Paused,
-            pause_reason: Some(reason),
+            status: FlowStatus::Paused {
+                reason,
+                taken_over: false,
+            },
             detail: Some(detail.to_owned()),
             active_view: None,
             resume_session: None,
             controls,
-            taken_over: false,
         };
         let mut sidebar = own_two_sessions();
         sidebar.edit(|state| {
@@ -17064,15 +17056,18 @@ mod tests {
 
     #[test]
     fn taken_over_flow_shows_step_and_skill_in_sidebar_and_status_bar() {
+        let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let taken = FlowRow {
-            flow_name: "default".to_owned(),
+            flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(3, 5).unwrap(),
-            stage_label: "illegal-states".to_owned(),
-            stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
+            stage_label: label("illegal-states"),
+            stage_skill: Some(label("make-illegal-states-unrepresentable")),
             badge: "paused".to_owned(),
-            badge_kind: FlowBadgeKind::Paused,
-            pause_reason: Some(PauseReason::UserPaused),
+            status: FlowStatus::Paused {
+                reason: PauseReason::UserPaused,
+                taken_over: true,
+            },
             detail: Some(
                 "you took over at step 3/5 illegal-states \
                  (skill make-illegal-states-unrepresentable); resume when ready"
@@ -17081,7 +17076,6 @@ mod tests {
             active_view: None,
             resume_session: None,
             controls: vec![FlowControl::Resume, FlowControl::Abort],
-            taken_over: true,
         };
         assert_eq!(
             flow_line_text(&taken),
@@ -17091,7 +17085,10 @@ mod tests {
         without_skill.stage_skill = None;
         assert_eq!(flow_line_text(&without_skill), "3/5 illegal-states");
         let mut not_taken = taken.clone();
-        not_taken.taken_over = false;
+        not_taken.status = FlowStatus::Paused {
+            reason: PauseReason::UserPaused,
+            taken_over: false,
+        };
         assert_eq!(flow_line_text(&not_taken), "paused");
 
         let mut sidebar = own_two_sessions();
@@ -17120,8 +17117,8 @@ mod tests {
             snapshot.taken_over_flow,
             Some(statusbar::FlowInfo {
                 step: StepAt::of(3, 5).unwrap(),
-                stage_label: "illegal-states".to_owned(),
-                stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
+                stage_label: label("illegal-states"),
+                stage_skill: Some(label("make-illegal-states-unrepresentable")),
             })
         );
     }

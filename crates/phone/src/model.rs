@@ -752,33 +752,28 @@ fn worktree_of(
 }
 
 fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
-    let badge_kind = FlowBadgeKind::of_api(said.badge_kind).ok()?;
-    let controls = said
+    let row = lune_domain::rows::FlowRow::of_api(said).ok()?;
+    let controls = row
         .controls
-        .iter()
-        .filter_map(|raw| match api::FlowControl::try_from(*raw) {
-            Ok(api::FlowControl::Advance) => Some(FlowControl::Advance),
-            Ok(api::FlowControl::AutoRest) => Some(FlowControl::AutoRest),
-            Ok(api::FlowControl::Pause) => Some(FlowControl::Pause),
-            Ok(api::FlowControl::Resume) => Some(FlowControl::Resume),
-            Ok(api::FlowControl::RetryStep) => Some(FlowControl::RetryStep),
-            Ok(api::FlowControl::SkipStep) => Some(FlowControl::SkipStep),
-            Ok(api::FlowControl::TakeOver) => Some(FlowControl::TakeOver),
-            Ok(api::FlowControl::Abort) => Some(FlowControl::Abort),
-            Ok(api::FlowControl::Unspecified) | Err(_) => None,
+        .into_iter()
+        .map(|control| match control {
+            lune_domain::flows::FlowControl::Advance => FlowControl::Advance,
+            lune_domain::flows::FlowControl::AutoRest => FlowControl::AutoRest,
+            lune_domain::flows::FlowControl::Pause => FlowControl::Pause,
+            lune_domain::flows::FlowControl::Resume => FlowControl::Resume,
+            lune_domain::flows::FlowControl::RetryStep => FlowControl::RetryStep,
+            lune_domain::flows::FlowControl::SkipStep => FlowControl::SkipStep,
+            lune_domain::flows::FlowControl::TakeOver => FlowControl::TakeOver,
+            lune_domain::flows::FlowControl::Abort => FlowControl::Abort,
         })
         .collect();
-    let interactive = matches!(
-        api::FlowMode::try_from(said.mode),
-        Ok(api::FlowMode::Interactive)
-    );
     Some(Flow {
-        flow_name: said.flow_name.clone(),
-        badge: said.badge.clone(),
-        badge_kind,
-        detail: said.detail.clone(),
+        flow_name: row.flow_name.as_str().to_owned(),
+        badge: row.badge,
+        badge_kind: row.status.kind(),
+        detail: row.detail,
         controls,
-        interactive,
+        interactive: row.mode == lune_domain::flows::FlowMode::Interactive,
     })
 }
 
@@ -1262,6 +1257,8 @@ mod tests {
             let mut worktree = worktree_with(id, name, terminal);
             worktree.flow = Some(api::FlowSummary {
                 badge_kind: kind.into(),
+                pause_reason: (kind == api::FlowBadgeKind::Paused)
+                    .then_some(api::FlowPauseReason::DirtyTree.into()),
                 ..paused(id)
             });
             worktree
@@ -1861,6 +1858,14 @@ mod tests {
         let mut unknown = summary(api::FlowBadgeKind::Paused);
         unknown.badge_kind = 99;
         assert_eq!(flow_of(&unknown), None);
+
+        let mut running_taken_over = summary(api::FlowBadgeKind::Running);
+        running_taken_over.taken_over = true;
+        assert_eq!(flow_of(&running_taken_over), None);
+
+        let mut control_label = summary(api::FlowBadgeKind::Running);
+        control_label.stage_label = "\x07".to_owned();
+        assert_eq!(flow_of(&control_label), None);
     }
 
     #[test]

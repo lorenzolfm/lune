@@ -159,7 +159,7 @@ fn list(
     if !response.defined_flows.is_empty() {
         println!("flows: {}", response.defined_flows.join(", "));
     }
-    let listed = ListedFlow::all(response.flows)?;
+    let listed = ListedFlow::all(&response.flows)?;
     if listed.is_empty() {
         println!("no active flows");
         return Ok(());
@@ -174,23 +174,27 @@ fn list(
 struct ListedFlow {
     worktree: WorktreeId,
     row: FlowRow,
-    said: FlowSummary,
+    harness: Option<Harness>,
+    past_steps: Vec<flows::PastStep>,
 }
 
 impl ListedFlow {
-    fn of(said: FlowSummary) -> Result<ListedFlow, String> {
+    fn of(said: &FlowSummary) -> Result<ListedFlow, String> {
         let worktree = WorktreeId::of(said.worktree)
             .ok_or_else(|| "luned told of a flow whose worktree id is 0".to_owned())?;
-        let row = FlowRow::of_api(&said)?;
+        let row = FlowRow::of_api(said)?;
+        let past_steps = flows::PastStep::list_of_api(&said.past_steps)?;
+        let harness = Harness::said(Some(said.harness)).ok();
         Ok(ListedFlow {
             worktree,
             row,
-            said,
+            harness,
+            past_steps,
         })
     }
 
-    fn all(said: Vec<FlowSummary>) -> Result<Vec<ListedFlow>, String> {
-        said.into_iter().map(ListedFlow::of).collect()
+    fn all(said: &[FlowSummary]) -> Result<Vec<ListedFlow>, String> {
+        said.iter().map(ListedFlow::of).collect()
     }
 }
 
@@ -232,7 +236,7 @@ fn status(
 ) -> Result<(), String> {
     let response = fetch_list(tasks, daemon)?;
     print_warnings(&response.config_warnings);
-    let listed = ListedFlow::all(response.flows)?;
+    let listed = ListedFlow::all(&response.flows)?;
     let projects = worktrees::kept(folder)?;
     let folders = Folders::of(&projects);
     let (target, found) = worktree_of(&projects, dir)?;
@@ -285,7 +289,7 @@ fn start(
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
-    match response.flow.map(ListedFlow::of).transpose()? {
+    match response.flow.as_ref().map(ListedFlow::of).transpose()? {
         Some(flow) => print_summary_detail(&flow, &folders),
         None => println!("flow started on {}", folders.named(worktree)),
     }
@@ -310,7 +314,7 @@ fn control(
     let response = tasks
         .block_on(daemon.control_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
-    match response.flow.map(ListedFlow::of).transpose()? {
+    match response.flow.as_ref().map(ListedFlow::of).transpose()? {
         Some(flow) => print_summary_detail(&flow, &folders),
         None => println!("flow cleared on {}", folders.named(worktree)),
     }
@@ -387,11 +391,11 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
     println!("stage: {} {}", flow.step, flow.stage_label);
-    if let Some(skill) = flow.stage_skill.as_deref() {
+    if let Some(skill) = flow.stage_skill.as_ref() {
         println!("skill: {skill}");
     }
     println!("status: {}", flow.badge);
-    if let Some(reason) = flow.pause_reason {
+    if let Some(reason) = flow.status.pause_reason() {
         println!("pause: {}", reason.label());
     }
     if let Some(detail) = &flow.detail {
@@ -408,8 +412,8 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
         .iter()
         .map(|&control| control_name(control))
         .collect();
-    print_past_steps(&listed.said);
-    if flow.pause_reason.is_some()
+    print_past_steps(&listed.past_steps, listed.harness);
+    if flow.status.pause_reason().is_some()
         && let Some(first) = controls.first()
     {
         println!("next: lune flow {first}");
@@ -419,29 +423,21 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     }
 }
 
-fn print_past_steps(flow: &FlowSummary) {
-    if flow.past_steps.is_empty() {
+fn print_past_steps(past_steps: &[flows::PastStep], harness: Option<Harness>) {
+    if past_steps.is_empty() {
         return;
     }
-    let past_steps = match flows::PastStep::list_of_api(&flow.past_steps) {
-        Ok(past_steps) => past_steps,
-        Err(why) => {
-            println!("past steps: {why}");
-            return;
-        }
-    };
-    let harness = Harness::said(Some(flow.harness));
     println!("past steps, resumed from the worktree's folder:");
-    for step in &past_steps {
-        match &harness {
-            Ok(harness) => println!(
+    for step in past_steps {
+        match harness {
+            Some(harness) => println!(
                 "  {}: {} {} {}",
                 step.name,
                 harness.program(),
                 harness.resumes(),
                 step.session_id.as_str()
             ),
-            Err(_) => println!("  {}: session {}", step.name, step.session_id.as_str()),
+            None => println!("  {}: session {}", step.name, step.session_id.as_str()),
         }
     }
 }

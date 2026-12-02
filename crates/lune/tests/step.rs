@@ -461,7 +461,7 @@ fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
     };
     assert_eq!(detail, said);
     let summary = flows.summary(worktree).unwrap();
-    assert_eq!(summary.pause_reason, Some(PauseReason::StepFailed));
+    assert_eq!(summary.status.pause_reason(), Some(PauseReason::StepFailed));
     assert_eq!(summary.detail.as_deref(), Some(said));
     assert_eq!(
         summary.controls,
