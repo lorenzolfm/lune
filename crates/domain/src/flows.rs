@@ -1786,6 +1786,9 @@ impl TryFrom<PauseStateOnDisk> for PauseState {
                 return Err("a pause cannot carry both take_over and legacy taken_over".to_owned());
             }
         };
+        if said.took_over_here && !holds_paused_view && !taken_over_agent {
+            return Err("a pause marked took_over_here is not taken over".to_owned());
+        }
         let paused_view = match (said.view, holds_paused_view) {
             (Some(view), true) => PausedView::TakenOver(view),
             (Some(view), false) => PausedView::FlowOwned(view),
@@ -2879,6 +2882,9 @@ impl FlowRun {
     }
 
     fn validate_pause(&self, paused: &PauseState, landing: bool) -> Result<(), String> {
+        if paused.detail == PauseDetail::TookOverHere && !paused.is_taken_over() {
+            return Err("a pause marked took_over_here is not taken over".to_owned());
+        }
         match &paused.resumes {
             Resumes::CheckStage | Resumes::WaitInteractive if landing => {
                 Err("a stage pause is on the land stage".to_owned())
@@ -4565,7 +4571,7 @@ impl FlowRun {
         });
     }
 
-    pub fn revert_take_over(&mut self, prior: PauseTakeOverSnapshot) {
+    pub fn revert_take_over(&mut self, prior: PauseTakeOverSnapshot, failure: Option<&str>) {
         self.assert_invariants();
         let stage_label = self.current_stage().label.clone();
         let FlowPhase::Paused(paused) = &mut self.phase else {
@@ -4581,7 +4587,13 @@ impl FlowRun {
             paused.taken_over_agent = false;
         }
         if !paused.is_taken_over() && paused.detail == PauseDetail::TookOverHere {
-            paused.detail = PauseDetail::Because(format!("you paused it at {stage_label}"));
+            let detail = match failure {
+                Some(why) => clamp_reason(&format!(
+                    "the takeover did not open at {stage_label}: {why}"
+                )),
+                None => format!("you paused it at {stage_label}"),
+            };
+            paused.detail = PauseDetail::Because(detail);
         }
         self.assert_invariants();
     }
@@ -5043,9 +5055,14 @@ impl FlowRegistry {
         run.late_view_opened(view, view_name)
     }
 
-    pub fn revert_take_over(&mut self, worktree: WorktreeId, prior: PauseTakeOverSnapshot) {
+    pub fn revert_take_over(
+        &mut self,
+        worktree: WorktreeId,
+        prior: PauseTakeOverSnapshot,
+        failure: Option<&str>,
+    ) {
         if let Some(run) = self.flows.get_mut(&worktree) {
-            run.revert_take_over(prior);
+            run.revert_take_over(prior, failure);
         }
     }
 
@@ -8642,6 +8659,17 @@ mod tests {
         no_view["view"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<PauseState>(no_view).is_err());
 
+        let mut not_taken_over = saved["phase"]["Paused"].clone();
+        not_taken_over.as_object_mut().unwrap().remove("take_over");
+        assert!(serde_json::from_value::<PauseState>(not_taken_over).is_err());
+
+        let mut broken = from_running.clone();
+        let FlowPhase::Paused(paused) = &mut broken.phase else {
+            panic!("stays paused");
+        };
+        paused.taken_over_agent = false;
+        assert!(broken.validate().is_err());
+
         let mut legacy = serde_json::json!({
             "reason": "UserPaused",
             "detail": "you paused it at illegal-states",
@@ -8658,11 +8686,25 @@ mod tests {
         assert!(serde_json::from_value::<PauseState>(legacy).is_err());
 
         let mut reverted = from_running.clone();
-        reverted.revert_take_over(PauseTakeOverSnapshot::default());
+        reverted.revert_take_over(PauseTakeOverSnapshot::default(), None);
         assert!(!reverted.summary().status.is_taken_over());
         assert_eq!(
             reverted.summary().detail.as_deref(),
             Some("you paused it at illegal-states; resume when ready")
+        );
+
+        let mut failed_async = from_running.clone();
+        failed_async.revert_take_over(
+            PauseTakeOverSnapshot::default(),
+            Some("no room for the view"),
+        );
+        assert!(!failed_async.summary().status.is_taken_over());
+        assert_eq!(
+            failed_async.summary().detail.as_deref(),
+            Some(
+                "the takeover did not open at illegal-states: no room for the view; \
+                 resume when ready"
+            )
         );
 
         run.handle(FlowEvent::TerminalExited {

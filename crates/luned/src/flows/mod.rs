@@ -1050,14 +1050,14 @@ impl Actor {
                 let prior = terminal.prior;
                 if let Err(why) = self.take_over_terminal(worktree, terminal) {
                     self.say(worktree, &format!("the takeover failed: {why}"));
-                    self.registry.revert_take_over(worktree, prior);
+                    self.registry.revert_take_over(worktree, prior, Some(&why));
                     self.dirty = true;
                 }
                 return;
             }
             WorkerReport::TakeOverFailed { why, prior } => {
                 self.say(worktree, &format!("the takeover failed: {why}"));
-                self.registry.revert_take_over(worktree, prior);
+                self.registry.revert_take_over(worktree, prior, Some(&why));
                 self.dirty = true;
                 return;
             }
@@ -1386,10 +1386,14 @@ impl Actor {
             }
             FlowEffect::OpenTakeOver { worktree, opens } => {
                 let prior = self.take_over_prior;
+                if self.control_failure.is_some() {
+                    self.registry.revert_take_over(worktree, prior, None);
+                    return Vec::new();
+                }
                 match opens {
                     TakeOverOpens::PausedView(view) => {
                         if let Err(why) = self.take_over_paused_view(worktree, view) {
-                            self.registry.revert_take_over(worktree, prior);
+                            self.registry.revert_take_over(worktree, prior, None);
                             self.control_failure = Some(format!(
                                 "the flow paused, but the takeover did not open: {why}"
                             ));
@@ -1410,7 +1414,7 @@ impl Actor {
                             self.open_take_over(worktree, terminal, after_stopping, worker_tx);
                         }
                         Err(why) => {
-                            self.registry.revert_take_over(worktree, prior);
+                            self.registry.revert_take_over(worktree, prior, None);
                             self.control_failure =
                                 Some(format!("the takeover could not be made: {why}"));
                         }
@@ -1764,7 +1768,7 @@ impl Actor {
         let prior = terminal.prior;
         let Some(view) = after_stopping else {
             if let Err(why) = self.take_over_terminal(worktree, terminal) {
-                self.registry.revert_take_over(worktree, prior);
+                self.registry.revert_take_over(worktree, prior, None);
                 self.control_failure = Some(format!(
                     "the flow paused, but the takeover did not open: {why}"
                 ));
@@ -1772,7 +1776,7 @@ impl Actor {
             return;
         };
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            self.registry.revert_take_over(worktree, prior);
+            self.registry.revert_take_over(worktree, prior, None);
             self.control_failure = Some(format!(
                 "the flow paused, but the takeover did not open: worker limit {WORKERS_MAX} reached"
             ));
@@ -1802,7 +1806,7 @@ impl Actor {
                 }
             });
         if let Err(error) = spawned {
-            self.registry.revert_take_over(worktree, prior);
+            self.registry.revert_take_over(worktree, prior, None);
             self.control_failure = Some(format!(
                 "the flow paused, but the takeover did not open: {error}"
             ));
@@ -2574,14 +2578,39 @@ mod tests {
             panic!("the flow stays paused: {:?}", h.phase());
         };
         assert!(!paused.is_taken_over());
-        assert!(
-            !h.actor
-                .registry
-                .summary(wt(1))
-                .unwrap()
-                .status
-                .is_taken_over()
+        let summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(!summary.status.is_taken_over());
+        assert_eq!(
+            summary.detail.as_deref(),
+            Some(
+                "the takeover did not open at tigerstyle: no room for the view; resume when ready"
+            )
         );
+    }
+
+    #[test]
+    fn a_takeover_whose_step_cannot_be_stopped_reverts_taken_over() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        h.open_the_step();
+        h.actor.stop_files.remove(&wt(1));
+        let refused = h
+            .actor
+            .control_flow(wt(1), FlowControl::TakeOver, &h.worker_tx);
+        assert!(refused.unwrap_err().contains("has no stop file"));
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("the flow stays paused: {:?}", h.phase());
+        };
+        assert!(!paused.is_taken_over());
+        let summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(!summary.status.is_taken_over());
+        assert_eq!(
+            summary.detail.as_deref(),
+            Some("you paused it at tigerstyle; resume when ready")
+        );
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+        assert!(h.worker_rx.try_recv().is_err());
     }
 
     #[test]

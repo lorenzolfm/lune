@@ -752,28 +752,59 @@ fn worktree_of(
 }
 
 fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
-    let row = lune_domain::rows::FlowRow::of_api(said).ok()?;
-    let controls = row
-        .controls
-        .into_iter()
-        .map(|control| match control {
-            lune_domain::flows::FlowControl::Advance => FlowControl::Advance,
-            lune_domain::flows::FlowControl::AutoRest => FlowControl::AutoRest,
-            lune_domain::flows::FlowControl::Pause => FlowControl::Pause,
-            lune_domain::flows::FlowControl::Resume => FlowControl::Resume,
-            lune_domain::flows::FlowControl::RetryStep => FlowControl::RetryStep,
-            lune_domain::flows::FlowControl::SkipStep => FlowControl::SkipStep,
-            lune_domain::flows::FlowControl::TakeOver => FlowControl::TakeOver,
-            lune_domain::flows::FlowControl::Abort => FlowControl::Abort,
-        })
-        .collect();
+    let flow_name = lune_domain::flows::FlowLabel::parse("flow name", &said.flow_name).ok()?;
+    let _stage_label =
+        lune_domain::flows::FlowLabel::parse("stage label", &said.stage_label).ok()?;
+    if let Some(skill) = said.stage_skill.as_deref() {
+        let _stage_skill = lune_domain::flows::FlowLabel::parse("stage skill", skill).ok()?;
+    }
+    if said.badge.trim().is_empty() || said.badge.len() > lune_domain::flows::BADGE_BYTES_MAX {
+        return None;
+    }
+    if said
+        .detail
+        .as_ref()
+        .is_some_and(|detail| detail.len() > lune_domain::flows::REASON_BYTES_MAX)
+    {
+        return None;
+    }
+    let badge_kind = FlowBadgeKind::of_api(said.badge_kind).ok()?;
+    if said.taken_over && badge_kind != FlowBadgeKind::Paused {
+        return None;
+    }
+    if said.pause_reason.is_some() != (badge_kind == FlowBadgeKind::Paused)
+        || said.pause_reason == Some(api::FlowPauseReason::Unspecified.into())
+    {
+        return None;
+    }
+    let mut controls = Vec::new();
+    for raw in &said.controls {
+        let control = match api::FlowControl::try_from(*raw) {
+            Ok(api::FlowControl::Advance) => FlowControl::Advance,
+            Ok(api::FlowControl::AutoRest) => FlowControl::AutoRest,
+            Ok(api::FlowControl::Pause) => FlowControl::Pause,
+            Ok(api::FlowControl::Resume) => FlowControl::Resume,
+            Ok(api::FlowControl::RetryStep) => FlowControl::RetryStep,
+            Ok(api::FlowControl::SkipStep) => FlowControl::SkipStep,
+            Ok(api::FlowControl::TakeOver) => FlowControl::TakeOver,
+            Ok(api::FlowControl::Abort) => FlowControl::Abort,
+            Ok(api::FlowControl::Unspecified) | Err(_) => continue,
+        };
+        if !controls.contains(&control) {
+            controls.push(control);
+        }
+    }
+    let interactive = matches!(
+        api::FlowMode::try_from(said.mode),
+        Ok(api::FlowMode::Interactive)
+    );
     Some(Flow {
-        flow_name: row.flow_name.as_str().to_owned(),
-        badge: row.badge,
-        badge_kind: row.status.kind(),
-        detail: row.detail,
+        flow_name: flow_name.as_str().to_owned(),
+        badge: said.badge.clone(),
+        badge_kind,
+        detail: said.detail.clone(),
         controls,
-        interactive: row.mode == lune_domain::flows::FlowMode::Interactive,
+        interactive,
     })
 }
 
@@ -1866,6 +1897,15 @@ mod tests {
         let mut control_label = summary(api::FlowBadgeKind::Running);
         control_label.stage_label = "\x07".to_owned();
         assert_eq!(flow_of(&control_label), None);
+
+        let mut future_pause = summary(api::FlowBadgeKind::Paused);
+        future_pause.pause_reason = Some(999);
+        future_pause.controls = vec![api::FlowControl::Resume.into(), 999];
+        future_pause.mode = 99;
+        let parsed = flow_of(&future_pause).unwrap();
+        assert_eq!(parsed.badge_kind, FlowBadgeKind::Paused);
+        assert_eq!(parsed.controls, vec![FlowControl::Resume]);
+        assert!(!parsed.interactive);
     }
 
     #[test]
