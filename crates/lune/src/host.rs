@@ -185,6 +185,16 @@ const SLOW_END: Duration = Duration::from_secs(1);
 
 const WAITS: &str = "ends once the changes it sent are done; Ctrl c ends it now";
 
+const MOVERS_MAX: usize = luned::HOSTS_MAX + 1;
+
+const CHANGES_MAX: usize = jobs::JOBS_MAX * 2 + MOVERS_MAX;
+
+const SENT_CHANGES_MAX: usize = CHANGES_MAX + MOVERS_MAX;
+
+const _: () = assert!(MOVERS_MAX > 0);
+const _: () = assert!(CHANGES_MAX >= jobs::JOBS_MAX);
+const _: () = assert!(SENT_CHANGES_MAX == CHANGES_MAX + MOVERS_MAX);
+
 pub enum Event {
     Input(Input),
     Answered(Answer),
@@ -1161,6 +1171,10 @@ fn say_ends(why: &str) {
 }
 
 fn wait_for(sent: Vec<Job>, slow: Duration, said: impl FnOnce()) {
+    assert!(
+        sent.len() <= SENT_CHANGES_MAX,
+        "lune waits for at most {SENT_CHANGES_MAX} changes on exit"
+    );
     let (ended, ending) = mpsc::channel();
     thread::spawn(move || {
         for change in sent {
@@ -1568,23 +1582,20 @@ fn gone(projected: &Projected, home: &Home) -> bool {
     home.known() && projected.lacks(home.machine(), home.project())
 }
 
-fn fetch_work(luned: &Path, events: &Events, home: &Home) {
+fn fetch_work(luned: &Path, events: &Events, home: &mut Home, now: Instant) {
     assert!(
         home.fetching(),
         "a home is fetched for only once it asks, and so once at a time"
     );
-    let (number, on, project) = (home.number(), home.machine().clone(), home.project());
-    let (luned, events) = (luned.to_owned(), events.to_loop());
     let slot = match jobs::try_slot() {
         Ok(slot) => slot,
         Err(busy) => {
-            let _ = events.send(Event::Work {
-                number,
-                listed: Err(busy.to_string()),
-            });
+            home.listed(Err(busy.to_string()), now);
             return;
         }
     };
+    let (number, on, project) = (home.number(), home.machine().clone(), home.project());
+    let (luned, events) = (luned.to_owned(), events.to_loop());
     slot.run(move || {
         let listed = caught(WORK_PANICKED, || worktrees::work(&luned, &on, project));
         let _ = events.send(Event::Work { number, listed });
@@ -2324,7 +2335,12 @@ impl App {
 
     #[must_use]
     fn sync_aloud(&mut self) -> bool {
-        self.sidebar.aloud(self.aloud_shown())
+        let mut dirty = false;
+        if let Some(why) = self.aloud.as_mut().and_then(Aloud::take_refused) {
+            self.sidebar.notify(Level::Error, why);
+            dirty = true;
+        }
+        dirty | self.sidebar.aloud(self.aloud_shown())
     }
 
     #[must_use]
@@ -2420,7 +2436,11 @@ impl App {
         for act in acts {
             match act {
                 alerts::Act::Read(due) => {
-                    alerts::read(due, &self.events);
+                    if let Some(read) = alerts::read(due, &self.events)
+                        && self.alerts.read(&read)
+                    {
+                        self.desktop.post(read.alert);
+                    }
                 }
                 alerts::Act::Close(key) => self.desktop.close(key),
             }
@@ -2468,43 +2488,51 @@ impl App {
         if let Some(Over::Picker(picker)) = &mut self.over {
             picker.ticked(now);
         }
-        self.ask_picker();
-        let mut lost = false;
+        let mut dirty = self.ask_picker();
         match self.pane.right_mut() {
             Some(Right::Worktree(right)) => {
                 if let Err(why) = right.ticked() {
                     self.sidebar.notify(Level::Error, lost_layout(&why));
-                    lost = true;
+                    dirty = true;
                 }
             }
             Some(Right::Home(_)) => self.ask_work(now),
             Some(Right::Making(_)) | None => {}
         }
         self.ask_hardware(now);
-        lost
+        dirty
     }
 
     fn ask_hardware(&mut self, now: Instant) {
         let target = self.right_target();
         let on = target.machine();
-        if self.hardware.ask(on, now) {
-            hardware::fetch(&self.luned, on, &self.events);
-        }
-    }
-
-    fn ask_picker(&mut self) {
-        if let Some(Over::Picker(picker)) = &mut self.over {
-            let number = picker.number();
-            for ask in picker.asks() {
-                picker::ask(number, ask, &self.projected, &self.events);
-            }
+        if self.hardware.ask(on, now)
+            && let Err(busy) = hardware::fetch(&self.luned, on, &self.events)
+        {
+            let _ = self.hardware.heard(on, Err(busy.to_string()), now);
         }
     }
 
     #[must_use]
+    fn ask_picker(&mut self) -> bool {
+        let mut dirty = false;
+        if let Some(Over::Picker(picker)) = &mut self.over {
+            let number = picker.number();
+            for ask in picker.asks() {
+                if let Some(heard) = picker::ask(number, ask, &self.projected, &self.events) {
+                    let did = picker.heard(heard);
+                    assert_eq!(did, Picked::Nothing, "refused picker ask picks nothing");
+                    dirty = true;
+                }
+            }
+        }
+        dirty
+    }
+
+    #[must_use]
     fn settle(&mut self) -> bool {
-        self.ask_picker();
-        let dirty = self.sync_aloud() | self.sync_tabs();
+        let mut dirty = self.ask_picker();
+        dirty |= self.sync_aloud() | self.sync_tabs();
         self.tell();
         dirty
     }
@@ -2955,7 +2983,7 @@ impl App {
         };
         let home = self.homes.shown_mut(shown);
         if home.relist(now) {
-            fetch_work(&self.luned, &self.events, home);
+            fetch_work(&self.luned, &self.events, home, now);
         }
     }
 
@@ -2971,8 +2999,8 @@ impl App {
         let (luned, events, asks) = (&self.luned, &self.events, &mut self.asks);
         let dropped = self.homes.show(&key, |number| {
             *asks += 1;
-            let home = Home::new(number, *asks, key.on.clone(), key.project);
-            fetch_work(luned, events, &home);
+            let mut home = Home::new(number, *asks, key.on.clone(), key.project);
+            fetch_work(luned, events, &mut home, Instant::now());
             home
         });
         if let Some(dropped) = dropped {
@@ -3160,7 +3188,9 @@ impl App {
         if desktop::elsewhere() {
             return ImageKey::Unhandled;
         }
-        self.image.send(on.clone(), *key, &self.events);
+        if let Err(busy) = self.image.send(on.clone(), *key, &self.events) {
+            self.image_not_pasted(&busy.to_string());
+        }
         ImageKey::Handled
     }
 
@@ -3676,6 +3706,21 @@ impl App {
     }
 
     fn follow(&mut self, asked: Asked, now: Moment) {
+        const FOLLOW_STEPS_MAX: usize = 8;
+        let mut next = Some(asked);
+        for _ in 0..FOLLOW_STEPS_MAX {
+            let Some(asked) = next.take() else {
+                break;
+            };
+            next = self.follow_once(asked, now);
+        }
+        assert!(
+            next.is_none(),
+            "following sidebar asks settles within {FOLLOW_STEPS_MAX} steps"
+        );
+    }
+
+    fn follow_once(&mut self, asked: Asked, now: Moment) -> Option<Asked> {
         let wall = now.system;
         match asked {
             Asked::Nothing => {}
@@ -3771,7 +3816,7 @@ impl App {
             } => {
                 let busy = |busy: &str| format!("menu: {}", worktrees::unopened(&cwd, &name, busy));
                 if self.refuse_naming(Some(menu), busy) {
-                    return;
+                    return None;
                 }
                 let luned = self.luned.clone();
                 self.naming_on(Some(menu), move || {
@@ -3793,7 +3838,7 @@ impl App {
             } => {
                 let busy = |busy: &str| format!("menu: {}", worktrees::unopened(&cwd, &name, busy));
                 if self.refuse_naming(Some(menu), busy) {
-                    return;
+                    return None;
                 }
                 let (luned, events) = (self.luned.clone(), self.events.to_loop());
                 self.naming_on(Some(menu), move || {
@@ -3860,14 +3905,34 @@ impl App {
                     worked,
                     others,
                 };
-                pull::prepare(menu, asking, &self.events);
+                if let Err(busy) = pull::prepare(menu, asking, &self.events) {
+                    return Some(
+                        self.sidebar
+                            .pulled(menu, Err(busy.to_string()), self.room()),
+                    );
+                }
             }
             Asked::Making { menu, then } => {
                 self.show_making(menu, wall);
                 match then {
-                    MakingFirst::Pull(asking) => pull::prepare(menu, asking, &self.events),
+                    MakingFirst::Pull(asking) => {
+                        if let Err(busy) = pull::prepare(menu, asking, &self.events) {
+                            return Some(self.sidebar.pulled(
+                                menu,
+                                Err(busy.to_string()),
+                                self.room(),
+                            ));
+                        }
+                    }
                     MakingFirst::ResolveIssue { on, dir, number } => {
-                        pull::resolve_issue(menu, on, dir, number, &self.events);
+                        if let Err(busy) = pull::resolve_issue(menu, on, dir, number, &self.events)
+                        {
+                            return Some(self.sidebar.issue_resolved(
+                                menu,
+                                Err(busy.to_string()),
+                                self.room(),
+                            ));
+                        }
                     }
                 }
             }
@@ -3877,9 +3942,19 @@ impl App {
                 dir,
                 number,
             } => {
-                pull::resolve_issue(menu, on, dir, number, &self.events);
+                if let Err(busy) = pull::resolve_issue(menu, on, dir, number, &self.events) {
+                    return Some(self.sidebar.issue_resolved(
+                        menu,
+                        Err(busy.to_string()),
+                        self.room(),
+                    ));
+                }
             }
-            Asked::Prunes { menu, on, dir } => prune::plan(menu, on, dir, &self.events),
+            Asked::Prunes { menu, on, dir } => {
+                if let Err(busy) = prune::plan(menu, on, dir, &self.events) {
+                    return Some(self.sidebar.prunes(menu, Err(busy.to_string())));
+                }
+            }
             Asked::Rebase {
                 menu,
                 on,
@@ -3887,9 +3962,15 @@ impl App {
                 branch,
             } => {
                 let here = on == Machine::Local;
-                let rebasing = rebase::start(menu, on, dir, branch, &self.events);
-                if here && let Some(rebasing) = rebasing {
-                    self.keep_change(rebasing);
+                match rebase::start(menu, on, dir, branch, &self.events) {
+                    Ok(rebasing) if here => self.keep_change(rebasing),
+                    Ok(_) => {}
+                    Err(busy) => {
+                        return Some(
+                            self.sidebar
+                                .rebased(menu, Err(Unrebased::Refused(busy.to_string()))),
+                        );
+                    }
                 }
             }
             Asked::Prune {
@@ -3899,9 +3980,12 @@ impl App {
                 agreed,
             } => {
                 let here = on == Machine::Local;
-                let deleting = prune::delete(menu, on, dir, agreed, &self.events);
-                if here && let Some(deleting) = deleting {
-                    self.keep_change(deleting);
+                match prune::delete(menu, on, dir, agreed, &self.events) {
+                    Ok(deleting) if here => self.keep_change(deleting),
+                    Ok(_) => {}
+                    Err(busy) => {
+                        return Some(self.sidebar.pruned(menu, Err(busy.to_string())));
+                    }
                 }
             }
             Asked::Find {
@@ -3915,7 +3999,9 @@ impl App {
                     agent,
                     skills,
                 };
-                skills::find(&on, &dir, agent, &self.events, said);
+                if let Err(busy) = skills::find(&on, &dir, agent, &self.events, said) {
+                    let _ = self.sidebar.found(menu, agent, Err(busy.to_string()));
+                }
             }
             Asked::Printed {
                 menu,
@@ -3925,9 +4011,15 @@ impl App {
                 ..
             } => {
                 let terminal = projected::route_terminal(&on, terminal);
-                printed::read(menu, on, terminal, ended, &self.events);
+                if let Err(busy) = printed::read(menu, on, terminal, ended, &self.events) {
+                    return Some(self.sidebar.printed(menu, Err(busy.to_string())));
+                }
             }
-            Asked::Checks { menu, on, page } => checks::fetch(menu, &on, page, &self.events),
+            Asked::Checks { menu, on, page } => {
+                if let Err(busy) = checks::fetch(menu, &on, page, &self.events) {
+                    return Some(self.sidebar.checks(menu, Err(busy.to_string())));
+                }
+            }
             Asked::ShowMaking(menu) => self.show_making(menu, wall),
             Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
             Asked::Brief(brief) => {
@@ -3967,10 +4059,29 @@ impl App {
                 }
             }
             Asked::Move { on, order, ticket } => {
+                if !self.movers.contains_key(&on) && self.movers.len() == MOVERS_MAX {
+                    let evicted = self
+                        .movers
+                        .keys()
+                        .find(|machine| !matches!(machine, Machine::Local))
+                        .or_else(|| self.movers.keys().next())
+                        .cloned();
+                    if let Some(evicted) = evicted
+                        && let Some(mover) = self.movers.remove(&evicted)
+                    {
+                        self.keep_change(mover.stopped());
+                    }
+                }
+                assert!(
+                    self.movers.contains_key(&on) || self.movers.len() < MOVERS_MAX,
+                    "lune keeps at most {MOVERS_MAX} active movers"
+                );
                 let (luned, events) = (&self.luned, &self.events);
                 let mover = self.movers.entry(on.clone());
                 let mover = mover.or_insert_with(|| Mover::on(luned, &on, events));
-                match mover.moves.try_send(Move { ticket, order }) {
+                let sent = mover.moves.try_send(Move { ticket, order });
+                assert!(self.movers.len() <= MOVERS_MAX);
+                match sent {
                     Ok(()) => {}
                     Err(TrySendError::Full(Move { ticket, order })) => {
                         let why = format!("{} moves are on their way already", sidebar::MOVES_MAX);
@@ -3990,6 +4101,7 @@ impl App {
                 self.quit_asked = true;
             }
         }
+        None
     }
 
     fn rename(&mut self, on: Machine, rename: Rename) {
@@ -4154,28 +4266,34 @@ impl App {
 
     fn keep_change(&mut self, change: Job) {
         self.changes.retain(|change| !change.is_finished());
+        if self.changes.len() == CHANGES_MAX {
+            log::say("lune dropped an old change handle to keep its tracked changes bounded");
+            self.changes.remove(0);
+        }
+        assert!(self.changes.len() < CHANGES_MAX);
         self.changes.push(change);
+        assert!(self.changes.len() <= CHANGES_MAX);
     }
 
     fn sent(&mut self) -> Vec<Job> {
+        assert!(self.movers.len() <= MOVERS_MAX);
+        assert!(self.changes.len() <= CHANGES_MAX);
         let movers = self.movers.drain().map(|(_, mover)| mover.stopped());
-        movers.chain(self.changes.drain(..)).collect()
+        let sent: Vec<Job> = movers.chain(self.changes.drain(..)).collect();
+        assert!(sent.len() <= SENT_CHANGES_MAX);
+        sent
     }
 
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         let slot = match jobs::try_slot() {
             Ok(slot) => slot,
             Err(busy) => {
-                let _ = events.send(Event::Unclosed {
-                    on,
-                    act,
-                    ticket,
-                    unchanged: Unchanged::Refused(busy.to_string()),
-                });
+                self.sidebar
+                    .unclosed(&on, &act, ticket, Unchanged::Refused(busy.to_string()));
                 return;
             }
         };
+        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         self.keep_change(slot.run(move || {
             let asked = || match &act {
                 Act::View(ViewKey::Terminal(key)) => worktrees::closed_view(&luned, &on, *key),
@@ -4382,19 +4500,31 @@ impl App {
             return;
         }
         let revision = self.diff.next_revision();
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
+        assert!(
+            !matches!(
+                &self.diff.flight,
+                FetchFlight::InFlight {
+                    on: inflight_on,
+                    worktree: inflight_worktree,
+                    ..
+                } if *inflight_on == on && *inflight_worktree == worktree
+            ),
+            "a duplicate diff fetch for the same worktree returns early above"
+        );
         let slot = match jobs::try_slot() {
             Ok(slot) => slot,
             Err(busy) => {
-                let _ = events.send(Event::DiffLoaded {
-                    on,
-                    worktree,
-                    revision,
-                    loaded: Err(busy.to_string()),
-                });
+                let loaded = Err(busy.to_string());
+                if let Some(right) = self.viewed_mut()
+                    && *right.machine() == on
+                    && right.worktree() == worktree
+                {
+                    let _ = right.diff_loaded(worktree, &loaded, revision);
+                }
                 return;
             }
         };
+        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         self.diff.flight = FetchFlight::InFlight {
             on: on.clone(),
             worktree,
@@ -4574,9 +4704,17 @@ impl App {
         let Some(Over::Issue(issue)) = open else {
             return;
         };
-        if let Some((number, to, filing)) = issue.send(&self.events, &mut self.unfiled) {
-            self.sidebar.filing(number, &to.to_string());
-            self.keep_change(filing);
+        match issue.send(&self.events, &mut self.unfiled) {
+            issue::Sent::Started { number, to, filing } => {
+                self.sidebar.filing(number, &to.to_string());
+                self.keep_change(filing);
+            }
+            issue::Sent::Refused { number, to, why } => {
+                let refused = Err(Unfiled::Refused(why));
+                self.sidebar.filed(number, &to.to_string(), &refused);
+                self.desktop.tell(Told::issue(&to.to_string(), &refused));
+            }
+            issue::Sent::Unready => {}
         }
         self.give(self.pane.side(), None, now);
     }
@@ -4648,12 +4786,23 @@ impl App {
                 Dictation::hearing(number, listening, skills, self.releases, now.steady)
             }
             Ok(voiced) => {
-                let events = &self.events;
-                let fetching = || Fetch {
-                    _asking: speech::fetch(voiced, events),
-                    got: 0,
-                };
-                Dictation::fetching(number, self.fetching.get_or_insert_with(fetching).got)
+                if let Some(fetch) = &self.fetching {
+                    Dictation::fetching(number, fetch.got)
+                } else {
+                    match speech::fetch(voiced, &self.events) {
+                        Ok(asking) => {
+                            self.fetching = Some(Fetch {
+                                _asking: asking,
+                                got: 0,
+                            });
+                            Dictation::fetching(number, 0)
+                        }
+                        Err(busy) => Dictation::wrong(
+                            number,
+                            &format!("the speech model did not come: {busy}"),
+                        ),
+                    }
+                }
             }
         };
         let over = Some(Over::Dictation(dictation, under));
@@ -4685,8 +4834,10 @@ impl App {
             return Skills::Found(Vec::new());
         };
         let said = move |skills| Event::Nameable { number, skills };
-        skills::find(&agent.on, &agent.dir, agent.harness, &self.events, said);
-        Skills::Finding
+        match skills::find(&agent.on, &agent.dir, agent.harness, &self.events, said) {
+            Ok(()) => Skills::Finding,
+            Err(busy) => Skills::Failed(busy.to_string()),
+        }
     }
 
     #[must_use]
@@ -7750,6 +7901,107 @@ mod tests {
         let worker = events.to_loop();
         let _looping = Looping::begun();
         let _ = worker.send(Event::Folds);
+    }
+
+    #[test]
+    fn full_job_pool_refusals_do_not_call_to_loop_on_the_event_loop_thread() {
+        let mut held = Vec::with_capacity(jobs::JOBS_MAX);
+        while let Ok(slot) = jobs::try_slot() {
+            held.push(slot);
+        }
+        assert_eq!(held.len(), jobs::JOBS_MAX);
+
+        let (events, heard) = events();
+        let _looping = Looping::begun();
+
+        let dir = luned::Directory::parse("/tmp".to_owned()).expect("a directory");
+        let menu = MenuId::of(1);
+        assert!(hardware::fetch(Path::new("/tmp"), &Machine::Local, &events).is_err());
+        assert!(prune::plan(menu, Machine::Local, dir.clone(), &events).is_err());
+        assert!(
+            prune::delete(
+                menu,
+                Machine::Local,
+                dir.clone(),
+                std::collections::BTreeSet::new(),
+                &events,
+            )
+            .is_err()
+        );
+        assert!(
+            rebase::start(
+                menu,
+                Machine::Local,
+                dir.clone(),
+                lune_protocol::said::Said::new("main".to_owned()).expect("a branch"),
+                &events,
+            )
+            .is_err()
+        );
+        assert!(
+            skills::find(
+                &Machine::Local,
+                &dir,
+                agents::Harness::ClaudeCode,
+                &events,
+                move |skills| Event::Skills {
+                    menu,
+                    agent: agents::Harness::ClaudeCode,
+                    skills,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            pull::resolve_issue(
+                menu,
+                Machine::Local,
+                dir.clone(),
+                lune_protocol::github::IssueNumber::new(std::num::NonZeroU32::MIN),
+                &events,
+            )
+            .is_err()
+        );
+        let picker_refused = picker::ask(
+            1,
+            picker::Ask::List {
+                on: Machine::Local,
+                path: dir.clone(),
+            },
+            &Projected::default(),
+            &events,
+        );
+        assert!(matches!(
+            picker_refused,
+            Some(picker::Heard::Listed { listed: Err(_), .. })
+        ));
+        let issue = Issue::open(
+            1,
+            issue::Repository {
+                on: Machine::Local,
+                name: "lune".to_owned(),
+                home: "/tmp".to_owned(),
+                dir: dir.clone(),
+            },
+            agents::Harness::ClaudeCode,
+            &issue::Kept::default(),
+            &events,
+        );
+        assert!(
+            !issue.turning(),
+            "refused Issue::open does not stay listing"
+        );
+
+        let mut image = images::Going::default();
+        let destination: luned::Destination = "box".parse().expect("a destination");
+        let press = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert!(image.send(destination, press, &events).is_err());
+
+        drop(held);
+        assert!(
+            heard.try_recv().is_err(),
+            "synchronous refusals send no events to the loop channel"
+        );
     }
 
     #[test]

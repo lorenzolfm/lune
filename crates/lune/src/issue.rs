@@ -62,6 +62,20 @@ pub enum Keyed {
     Close,
 }
 
+pub enum Sent {
+    Started {
+        number: u64,
+        to: OnGitHub,
+        filing: Job,
+    },
+    Refused {
+        number: u64,
+        to: OnGitHub,
+        why: String,
+    },
+    Unready,
+}
+
 #[derive(Debug)]
 enum Stage {
     Listing,
@@ -92,6 +106,14 @@ impl Issue {
         kept: &Kept,
         events: &Events,
     ) -> Self {
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                let mut issue = Issue::new(number, repository, harness, kept);
+                issue.listed(Err(busy.to_string()));
+                return issue;
+            }
+        };
         let due = Due::new(
             events,
             move |remotes: Result<Result<Vec<Remote>, String>, String>| Event::Remotes {
@@ -100,16 +122,11 @@ impl Issue {
             },
         );
         let (on, dir) = (repository.on.clone(), repository.dir.clone());
-        match jobs::try_slot() {
-            Ok(slot) => {
-                slot.run(move || {
-                    let remotes = Luned::on(&on, reach::ANSWER)
-                        .and_then(|mut luned| luned.issue_remotes(&dir));
-                    due.pay(Ok(remotes));
-                });
-            }
-            Err(busy) => due.pay(Err(busy.to_string())),
-        }
+        slot.run(move || {
+            let remotes =
+                Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.issue_remotes(&dir));
+            due.pay(Ok(remotes));
+        });
         Issue::new(number, repository, harness, kept)
     }
 
@@ -250,7 +267,7 @@ impl Issue {
         self.typed.push_str(&text);
     }
 
-    pub fn send(self, events: &Events, kept: &mut Kept) -> Option<(u64, OnGitHub, Job)> {
+    pub fn send(self, events: &Events, kept: &mut Kept) -> Sent {
         let words = self.typed.trim().to_owned();
         let filing = self.picked().cloned().and_then(|to| {
             let filing = Filing::new(self.repository.dir.clone(), to.clone(), &words);
@@ -258,7 +275,24 @@ impl Issue {
         });
         let Some((to, filing)) = filing else {
             self.close(kept);
-            return None;
+            return Sent::Unready;
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                if let Some(number) = self.kept {
+                    kept.0.remove(&number);
+                }
+                let Issue {
+                    number, repository, ..
+                } = self;
+                kept.keep(number, repository, to.clone(), words);
+                return Sent::Refused {
+                    number,
+                    to,
+                    why: busy.to_string(),
+                };
+            }
         };
         if let Some(number) = self.kept {
             kept.0.remove(&number);
@@ -281,13 +315,6 @@ impl Issue {
                 }
             },
         );
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                due.pay(Ok(Err(Unfiled::Refused(busy.to_string()))));
-                return None;
-            }
-        };
         let filing = slot.run(move || {
             let filed = match Luned::on(&on, reach::ANSWER) {
                 Ok(mut luned) => luned.file_issue(&filing),
@@ -295,7 +322,7 @@ impl Issue {
             };
             due.pay(Ok(filed));
         });
-        Some((number, to, filing))
+        Sent::Started { number, to, filing }
     }
 
     pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
@@ -683,11 +710,17 @@ mod tests {
             &Kept::default(),
             fork()[..1].to_vec(),
         );
-        assert!(issue.send(&events, &mut Kept::default()).is_none());
+        assert!(matches!(
+            issue.send(&events, &mut Kept::default()),
+            Sent::Unready
+        ));
         let mut unpicked = open(2, &repository(Machine::Local), &Kept::default(), fork());
         unpicked.paste("a red button");
         assert!(!unpicked.ready());
-        assert!(unpicked.send(&events, &mut Kept::default()).is_none());
+        assert!(matches!(
+            unpicked.send(&events, &mut Kept::default()),
+            Sent::Unready
+        ));
         assert!(heard.try_recv().is_err());
     }
 
@@ -719,7 +752,7 @@ mod tests {
             github("cashubtc/lune"),
             "second".to_owned(),
         );
-        assert!(blank.send(&events, &mut kept).is_none());
+        assert!(matches!(blank.send(&events, &mut kept), Sent::Unready));
         for other in [&elsewhere, &far] {
             assert_eq!(typed_in(&open(4, other, &kept, fork())), "");
         }
@@ -731,13 +764,16 @@ mod tests {
         edited.close(&mut kept);
         let mut early = picked(6, &here, &Kept::default());
         typed(&mut early, "sent while they were kept");
-        let sent = early
-            .send(&events, &mut kept)
-            .map(|(number, to, _)| (number, to));
-        assert_eq!(sent, Some((6, github("cashubtc/lune"))));
+        let Sent::Started { number, to, .. } = early.send(&events, &mut kept) else {
+            panic!("expected an issue to start filing");
+        };
+        assert_eq!((number, to), (6, github("cashubtc/lune")));
         assert_eq!(typed_in(&open(7, &here, &kept, fork())), "first again");
 
-        assert!(picked(8, &here, &kept).send(&events, &mut kept).is_some());
+        assert!(matches!(
+            picked(8, &here, &kept).send(&events, &mut kept),
+            Sent::Started { .. }
+        ));
         let mut cleared = picked(9, &here, &kept);
         assert_eq!(typed_in(&cleared), "second");
         let line_back = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);

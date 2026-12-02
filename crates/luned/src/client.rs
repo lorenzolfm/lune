@@ -20,7 +20,6 @@ use tokio::io::{
 use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError};
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 use tokio_stream::Stream;
 use tonic::transport::{Channel, Endpoint, Error, Uri};
@@ -1262,14 +1261,6 @@ fn keep(socket: &Path, fresh: Kept) -> Option<Shared> {
     Some(shared)
 }
 
-struct AbortOnDrop<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 enum Opened {
     Connected {
         channel: Channel,
@@ -1300,7 +1291,7 @@ pub async fn reach(folder: &Folder) -> Result<Reached, Unreached> {
             return Ok(Reached::Matched(shared));
         }
         let at = socket.clone();
-        let mut connected = AbortOnDrop(tasks::shared().spawn(async move {
+        let mut connected = tasks::AbortOnDrop(tasks::shared().spawn(async move {
             let held = connecting;
             let answered = connect_matched(at, ANSWER).await;
             (held, answered)

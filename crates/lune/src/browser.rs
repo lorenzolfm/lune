@@ -65,6 +65,7 @@ impl Browser {
 }
 
 fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String> {
+    let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
     let program = opener.get_program().to_string_lossy().into_owned();
     opener
         .arg(url)
@@ -78,9 +79,6 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
             _ => format!("{program}: {error}"),
         })?;
     let events = events.to_loop();
-    let Ok(slot) = jobs::try_slot() else {
-        return Ok(());
-    };
     slot.run(move || {
         let why = match opening.wait() {
             Ok(status) if status.success() => return,
@@ -170,5 +168,35 @@ mod tests {
         let pressed_again = next_repeat + HELD;
         assert!(asks(&page, pressed_again), "the same page, later");
         assert!(asks(&page, pressed_again), "what could not start");
+    }
+
+    #[test]
+    fn open_by_refuses_without_spawning_when_the_job_pool_is_full() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let marker = dir.path().join("ran");
+        let script = format!("touch '{}'", marker.display());
+        let mut held = Vec::with_capacity(jobs::JOBS_MAX);
+        while let Ok(slot) = jobs::try_slot() {
+            held.push(slot);
+        }
+        assert_eq!(held.len(), jobs::JOBS_MAX);
+
+        let (events, _heard) = crate::host::events();
+        let started = open_by(
+            shell(&script),
+            &Link::parse(URL).expect("a link").url(),
+            &events,
+        );
+        drop(held);
+
+        let err = started.expect_err("a full job pool refuses before spawning");
+        assert!(
+            err.contains(&format!("at most {} background jobs", jobs::JOBS_MAX)),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !marker.exists(),
+            "opener process must not spawn when no job slot is available"
+        );
     }
 }

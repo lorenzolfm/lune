@@ -104,20 +104,15 @@ impl Poll {
     }
 }
 
-pub fn fetch(folder: &Path, on: &Machine, events: &Events) {
+pub fn fetch(folder: &Path, on: &Machine, events: &Events) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let (folder, on) = (folder.to_owned(), on.clone());
     let asked = on.clone();
     let due = Due::new(events, move |used| Event::Hardware { on: asked, used });
-    match jobs::try_slot() {
-        Ok(slot) => {
-            slot.run(move || {
-                due.pay(
-                    Luned::at(&folder, &on, reach::ANSWER).and_then(|mut luned| luned.hardware()),
-                );
-            });
-        }
-        Err(busy) => due.pay(Err(busy.to_string())),
-    }
+    slot.run(move || {
+        due.pay(Luned::at(&folder, &on, reach::ANSWER).and_then(|mut luned| luned.hardware()));
+    });
+    Ok(())
 }
 
 #[cfg(test)]

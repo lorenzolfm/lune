@@ -25,7 +25,7 @@ use notify::RecursiveMode;
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
-use tokio::task::{self, JoinHandle};
+use tokio::task;
 use tokio::time::{timeout, timeout_at};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tokio_stream::{Stream, StreamExt as _};
@@ -78,6 +78,7 @@ use crate::rebases;
 use crate::remote::{Bridges, Bridging, Destination, Standing};
 use crate::sayings::ToSay;
 use crate::statuses::ReportedAgent;
+use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
     agent, agy, changes, checks, claude, claude_status, client, codex, devices, eza, fetches,
@@ -147,6 +148,8 @@ const _: () = assert!(
 
 pub const DRAIN: Duration = Duration::from_secs(2);
 
+const _: () = assert!(DRAIN.as_millis() > 0, "luned drains clients before exiting");
+
 pub const LISTENS_WITHIN: Duration = Duration::from_secs(3);
 
 const _: () = assert!(
@@ -205,14 +208,6 @@ impl Claim {
     }
 }
 
-struct AbortOnDrop<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 pub async fn serve(
     _hooked: Hooked,
     claim: &Claim,
@@ -220,6 +215,10 @@ pub async fn serve(
     unkept: Option<String>,
     detached: bool,
 ) -> io::Result<()> {
+    assert!(
+        claim.socket().is_absolute(),
+        "served socket path is absolute"
+    );
     let (listener, bound) = claim.bind()?;
     let projects_kept = projects.is_ok();
     let devices_file = if projects_kept {

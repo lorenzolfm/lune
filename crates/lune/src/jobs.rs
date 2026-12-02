@@ -18,12 +18,16 @@ const _: () = assert!(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Busy {
-    max: usize,
+    jobs_max: usize,
 }
 
 impl fmt::Display for Busy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "lune runs at most {} background jobs at once", self.max)
+        write!(
+            f,
+            "lune runs at most {} background jobs at once",
+            self.jobs_max
+        )
     }
 }
 
@@ -34,33 +38,35 @@ pub struct Panicked;
 
 struct Pool {
     slots: Arc<Semaphore>,
-    limit: usize,
+    jobs_max: usize,
 }
 
 impl Pool {
-    fn new(limit: usize) -> Pool {
-        assert!(limit > 0, "a job pool runs at least one job at once");
-        let slots = Arc::new(Semaphore::new(limit));
-        assert_eq!(slots.available_permits(), limit, "job slots start full");
-        Pool { slots, limit }
+    fn new(jobs_max: usize) -> Pool {
+        assert!(jobs_max > 0, "a job pool runs at least one job at once");
+        let slots = Arc::new(Semaphore::new(jobs_max));
+        assert_eq!(slots.available_permits(), jobs_max, "job slots start full");
+        Pool { slots, jobs_max }
     }
 
     fn try_slot(&self) -> Result<Slot, Busy> {
         assert!(!self.slots.is_closed(), "job slots are never closed");
         assert!(
-            self.slots.available_permits() <= self.limit,
+            self.slots.available_permits() <= self.jobs_max,
             "job slots hold at most {} places",
-            self.limit
+            self.jobs_max
         );
         match Arc::clone(&self.slots).try_acquire_owned() {
             Ok(permit) => {
                 assert!(
-                    self.slots.available_permits() < self.limit,
+                    self.slots.available_permits() < self.jobs_max,
                     "an active job occupies a slot"
                 );
                 Ok(Slot(permit))
             }
-            Err(TryAcquireError::NoPermits) => Err(Busy { max: self.limit }),
+            Err(TryAcquireError::NoPermits) => Err(Busy {
+                jobs_max: self.jobs_max,
+            }),
             Err(TryAcquireError::Closed) => unreachable!("job slots are never closed"),
         }
     }
@@ -107,13 +113,19 @@ impl Job {
 
     pub fn wait(self) -> Result<(), Panicked> {
         match self.0 {
-            Running::Pooled(handle) => match luned::tasks::shared().block_on(handle) {
-                Ok(()) => Ok(()),
-                Err(ended) => {
-                    assert!(ended.is_panic(), "a background job is never cancelled");
-                    Err(Panicked)
+            Running::Pooled(handle) => {
+                assert!(
+                    tokio::runtime::Handle::try_current().is_err(),
+                    "Job::wait runs outside the tokio runtime"
+                );
+                match luned::tasks::shared().block_on(handle) {
+                    Ok(()) => Ok(()),
+                    Err(ended) => {
+                        assert!(ended.is_panic(), "a background job is never cancelled");
+                        Err(Panicked)
+                    }
                 }
-            },
+            }
             Running::Thread(handle) => handle.join().map_err(|_| Panicked),
         }
     }
@@ -144,7 +156,7 @@ mod tests {
             })
         };
 
-        assert_eq!(pool.try_slot().err(), Some(Busy { max: 2 }));
+        assert_eq!(pool.try_slot().err(), Some(Busy { jobs_max: 2 }));
 
         release.wait();
         assert_eq!(first.wait(), Ok(()));
@@ -170,7 +182,7 @@ mod tests {
     fn dropping_an_unused_slot_frees_it_at_once() {
         let pool = Pool::new(1);
         let slot = pool.try_slot().unwrap();
-        assert_eq!(pool.try_slot().err(), Some(Busy { max: 1 }));
+        assert_eq!(pool.try_slot().err(), Some(Busy { jobs_max: 1 }));
         drop(slot);
         let next = pool.try_slot().unwrap().run(|| {});
         assert_eq!(next.wait(), Ok(()));

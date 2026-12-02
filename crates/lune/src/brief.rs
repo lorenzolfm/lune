@@ -450,6 +450,22 @@ impl Written {
 
 pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Events) -> Briefing {
     let title = brief.title().to_owned();
+    let slot = match jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            return Briefing {
+                number,
+                title,
+                stage: Stage::Written {
+                    written: Written {
+                        at: None,
+                        said: Err(format!("brief: {busy}")),
+                    },
+                    read: false,
+                },
+            };
+        }
+    };
     let due = Due::new(events, move |written: Result<Written, String>| {
         let unanswered = |why| Written {
             at: None,
@@ -460,29 +476,23 @@ pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Events) -> Brie
             written: written.unwrap_or_else(unanswered),
         }
     });
-    let asking = match jobs::try_slot() {
-        Ok(slot) => Asking::on_slot(slot, move |wanted| {
-            let at = clock();
-            let prompt = brief.prompt(&read, SystemTime::now, NOTES_BYTES);
-            if !wanted.still() {
-                return;
-            }
-            let said = match prompt {
-                Ok(prompt) => {
-                    let Some(said) = write(harness, &prompt, wanted) else {
-                        return;
-                    };
-                    said
-                }
-                Err(why) => Err(format!("brief: {why}")),
-            };
-            due.pay(Ok(Written { at, said }));
-        }),
-        Err(busy) => {
-            due.pay(Err(busy.to_string()));
-            Asking::ended()
+    let asking = Asking::on_slot(slot, move |wanted| {
+        let at = clock();
+        let prompt = brief.prompt(&read, SystemTime::now, NOTES_BYTES);
+        if !wanted.still() {
+            return;
         }
-    };
+        let said = match prompt {
+            Ok(prompt) => {
+                let Some(said) = write(harness, &prompt, wanted) else {
+                    return;
+                };
+                said
+            }
+            Err(why) => Err(format!("brief: {why}")),
+        };
+        due.pay(Ok(Written { at, said }));
+    });
     Briefing {
         number,
         title,
@@ -511,6 +521,7 @@ impl Asking {
         Asking { cancel, ended }
     }
 
+    #[cfg(test)]
     pub fn ended() -> Self {
         let (cancel, _wanted) = program::cancel();
         let (_going, ended) = mpsc::channel();

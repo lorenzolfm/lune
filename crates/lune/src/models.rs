@@ -89,17 +89,11 @@ pub fn fetch(
     events: &Events,
     event: fn(Fetched) -> Event,
     useful: impl FnOnce() -> Result<(), String> + Send + 'static,
-) -> Asking {
+) -> Result<Asking, jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let due = Due::new(events, move |ended| event(Fetched::Ended(ended)));
-    let slot = match jobs::try_slot() {
-        Ok(slot) => slot,
-        Err(busy) => {
-            due.pay(Err(busy.to_string()));
-            return Asking::ended();
-        }
-    };
     let events = Mutex::new(events.to_loop());
-    Asking::on_slot(slot, move |wanted| {
+    Ok(Asking::on_slot(slot, move |wanted| {
         let tell = |got: u64| {
             let _ = events
                 .lock()
@@ -107,7 +101,7 @@ pub fn fetch(
                 .send(event(Fetched::Got(got)));
         };
         due.pay(useful().and_then(|()| all(pins, wanted, &tell)));
-    })
+    }))
 }
 
 fn all(pins: &[Pin], wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(), String> {

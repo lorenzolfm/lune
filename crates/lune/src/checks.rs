@@ -57,17 +57,19 @@ fn kept_file(failed: &Failed) -> Option<&str> {
     }
 }
 
-pub fn fetch(menu: MenuId, on: &Machine, page: PullPage, events: &Events) {
+pub fn fetch(
+    menu: MenuId,
+    on: &Machine,
+    page: PullPage,
+    events: &Events,
+) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let on = on.clone();
     let due = Due::new(events, move |checks| Event::Checks { menu, checks });
-    match jobs::try_slot() {
-        Ok(slot) => {
-            slot.run(move || {
-                due.pay(Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.checks(&page)));
-            });
-        }
-        Err(busy) => due.pay(Err(busy.to_string())),
-    }
+    slot.run(move || {
+        due.pay(Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.checks(&page)));
+    });
+    Ok(())
 }
 
 #[cfg(test)]

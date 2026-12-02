@@ -716,20 +716,19 @@ pub struct Read {
     pub alert: Alert,
 }
 
-pub fn read(due: Due, events: &Events) {
-    let events = events.to_loop();
+pub fn read(due: Due, events: &Events) -> Option<Read> {
     let slot = match jobs::try_slot() {
         Ok(slot) => slot,
         Err(busy) => {
             log::say(&format!("an alert's transcript was not read: {busy}"));
             let alert = Alert::of(&due, None);
-            let _ = events.send(Event::Alerted(Read {
+            return Some(Read {
                 number: due.number,
                 alert,
-            }));
-            return;
+            });
         }
     };
+    let events = events.to_loop();
     slot.run(move || {
         let end = due.transcript.clone().and_then(|id| {
             let reading = Reading::new(vec![id], SHARE_BYTES).expect("one share fits the tails");
@@ -751,6 +750,7 @@ pub fn read(due: Due, events: &Events) {
             alert,
         }));
     });
+    None
 }
 
 #[cfg(test)]

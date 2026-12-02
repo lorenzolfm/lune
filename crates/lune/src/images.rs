@@ -20,23 +20,24 @@ pub enum Went {
 pub struct Going(bool);
 
 impl Going {
-    pub fn send(&mut self, on: Destination, key: KeyEvent, events: &Events) {
+    pub fn send(
+        &mut self,
+        on: Destination,
+        key: KeyEvent,
+        events: &Events,
+    ) -> Result<(), jobs::Busy> {
         if self.0 || key.kind != KeyEventKind::Press {
-            return;
+            return Ok(());
         }
-        let events = events.to_loop();
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                let _ = events.send(Event::Image(Went::Failed(busy.to_string())));
-                return;
-            }
-        };
+        let slot = jobs::try_slot()?;
+        assert!(!self.0, "only one image paste runs at a time");
         self.0 = true;
+        let events = events.to_loop();
         slot.run(move || {
             let went = went(on, key, &events);
             let _ = events.send(Event::Image(went));
         });
+        Ok(())
     }
 
     pub fn heard(&mut self) {

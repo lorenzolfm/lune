@@ -1398,35 +1398,50 @@ impl Browsers {
                     let due = running
                         .last_url_poll
                         .is_none_or(|last| now.saturating_duration_since(last) >= URL_POLL_GAP_MIN);
-                    if due
-                        && let Ok(slot) = crate::jobs::try_slot()
-                        && running
-                            .url_poll_in_flight
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    {
-                        running.last_url_poll = Some(now);
-                        let tty = running.tty.clone();
-                        let in_flight = Arc::clone(&running.url_poll_in_flight);
-                        slot.run(move || {
-                            let _guard = FlagGuard(in_flight);
-                            let navigated = match query_url_for_tty(&tty) {
-                                QueriedUrl::StartPage => Some(None),
-                                QueriedUrl::Url(url) => Some(Some(url)),
-                                QueriedUrl::Missing | QueriedUrl::Unpersistable => None,
-                            };
-                            if let Some(url) = navigated
-                                && events
-                                    .send(Event::Browser {
-                                        number,
-                                        view,
-                                        heard: Heard::Url(url),
-                                    })
-                                    .is_err()
-                            {
-                                log::say("embedded browser URL reply dropped on closed channel");
+                    if due && !running.url_poll_in_flight.load(Ordering::Acquire) {
+                        match crate::jobs::try_slot() {
+                            Ok(slot) => {
+                                if running
+                                    .url_poll_in_flight
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                                {
+                                    running.last_url_poll = Some(now);
+                                    let tty = running.tty.clone();
+                                    let in_flight = Arc::clone(&running.url_poll_in_flight);
+                                    slot.run(move || {
+                                        let _guard = FlagGuard(in_flight);
+                                        let navigated = match query_url_for_tty(&tty) {
+                                            QueriedUrl::StartPage => Some(None),
+                                            QueriedUrl::Url(url) => Some(Some(url)),
+                                            QueriedUrl::Missing | QueriedUrl::Unpersistable => None,
+                                        };
+                                        if let Some(url) = navigated
+                                            && events
+                                                .send(Event::Browser {
+                                                    number,
+                                                    view,
+                                                    heard: Heard::Url(url),
+                                                })
+                                                .is_err()
+                                        {
+                                            log::say(
+                                                "embedded browser URL reply dropped on closed \
+                                                 channel",
+                                            );
+                                        }
+                                    });
+                                }
                             }
-                        });
+                            Err(busy) => {
+                                log::say(&format!("embedded browser URL was not polled: {busy}"));
+                            }
+                        }
                     }
                 }
                 None

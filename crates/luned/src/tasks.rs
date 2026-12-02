@@ -1,6 +1,15 @@
 use std::sync::OnceLock;
 
 use tokio::runtime::{self, Handle, Runtime, RuntimeFlavor};
+use tokio::task::JoinHandle;
+
+pub(crate) struct AbortOnDrop<T>(pub(crate) JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 const WORKERS: usize = 2;
 

@@ -417,6 +417,7 @@ pub struct Aloud {
     fetching: Option<Fetching>,
     fetched: bool,
     dictating: bool,
+    refused: Option<String>,
     held: Arc<AtomicBool>,
     events: Events,
 }
@@ -435,9 +436,14 @@ impl Aloud {
             fetching: None,
             fetched: false,
             dictating: false,
+            refused: None,
             held: Arc::default(),
             events,
         }
+    }
+
+    pub fn take_refused(&mut self) -> Option<String> {
+        self.refused.take()
     }
 
     pub fn hear(&mut self, machines: Vec<(Machine, Option<Vec<Saying>>)>, read: bool) {
@@ -545,10 +551,18 @@ impl Aloud {
         self.fetched = self.fetched || voice::fetched();
         if !self.fetched {
             if self.fetching.is_none() {
-                self.fetching = Some(Fetching {
-                    _asking: voice::fetch(voiced, &self.events),
-                    got: 0,
-                });
+                match voice::fetch(voiced, &self.events) {
+                    Ok(asking) => {
+                        self.fetching = Some(Fetching {
+                            _asking: asking,
+                            got: 0,
+                        });
+                    }
+                    Err(busy) => {
+                        self.press(Button::Stop);
+                        self.refused = Some(format!("the voice did not come: {busy}"));
+                    }
+                }
             }
             return;
         }

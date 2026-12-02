@@ -414,8 +414,7 @@ pub enum Ask {
     },
 }
 
-pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) {
-    let events = events.to_loop();
+pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Option<Heard> {
     let slot = match crate::jobs::try_slot() {
         Ok(slot) => slot,
         Err(busy) => {
@@ -438,10 +437,10 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) {
                     listed: Err(why),
                 },
             };
-            let _ = events.send(Event::Picker { number, heard });
-            return;
+            return Some(heard);
         }
     };
+    let events = events.to_loop();
     let hear: Box<dyn FnOnce() -> Heard + Send> = match ask {
         Ask::Peek { on, session, asked } => {
             let terminal = match asked {
@@ -472,6 +471,7 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) {
         let heard = hear();
         let _ = events.send(Event::Picker { number, heard });
     });
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

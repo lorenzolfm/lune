@@ -7,6 +7,7 @@ use luned::log;
 use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events, ToLoop};
+use crate::jobs;
 use crate::models::{self, Pin};
 use crate::voiced::{self, Ears, SpeechFile, Voiced};
 
@@ -33,7 +34,7 @@ pub fn fetched() -> bool {
     models::fetched(&PINS)
 }
 
-pub fn fetch(_: Voiced, events: &Events) -> Asking {
+pub fn fetch(_: Voiced, events: &Events) -> Result<Asking, jobs::Busy> {
     models::fetch(&PINS, events, Event::Fetched, || Ok(()))
 }
 

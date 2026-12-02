@@ -39,7 +39,8 @@ pub struct Asking {
     pub others: Others,
 }
 
-pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
+pub fn prepare(menu: MenuId, asking: Asking, events: &Events) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let due = Due::new(events, move |found| Event::Pulled { menu, found });
     let telling = events.to_loop();
     let asked = move |on: &Machine, pasted: &Pasted| {
@@ -59,12 +60,8 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
         worked,
         others,
     } = asking;
-    match jobs::try_slot() {
-        Ok(slot) => {
-            slot.run(move || due.pay(first_found(on, &work, wanted, worked, others, asked)));
-        }
-        Err(busy) => due.pay(Err(busy.to_string())),
-    }
+    slot.run(move || due.pay(first_found(on, &work, wanted, worked, others, asked)));
+    Ok(())
 }
 
 pub fn resolve_issue(
@@ -73,17 +70,14 @@ pub fn resolve_issue(
     dir: Directory,
     number: IssueNumber,
     events: &Events,
-) {
+) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let due = Due::new(events, move |resolved| Event::IssueResolved {
         menu,
         resolved,
     });
-    match jobs::try_slot() {
-        Ok(slot) => {
-            slot.run(move || due.pay(issue_link(&on, &dir, number)));
-        }
-        Err(busy) => due.pay(Err(busy.to_string())),
-    }
+    slot.run(move || due.pay(issue_link(&on, &dir, number)));
+    Ok(())
 }
 
 fn issue_link(on: &Machine, dir: &Directory, number: IssueNumber) -> Result<Link, String> {

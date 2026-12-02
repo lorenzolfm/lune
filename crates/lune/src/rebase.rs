@@ -72,7 +72,8 @@ pub fn start(
     dir: Directory,
     branch: Said,
     events: &Events,
-) -> Option<Job> {
+) -> Result<Job, jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let due = Due::new(
         events,
         move |rebased: Result<Result<Rebased, Unrebased>, String>| {
@@ -80,13 +81,7 @@ pub fn start(
             Event::Rebased { menu, rebased }
         },
     );
-    match jobs::try_slot() {
-        Ok(slot) => Some(slot.run(move || due.pay(Ok(rebased(&on, &dir, &branch))))),
-        Err(busy) => {
-            due.pay(Ok(Err(Unrebased::Refused(busy.to_string()))));
-            None
-        }
-    }
+    Ok(slot.run(move || due.pay(Ok(rebased(&on, &dir, &branch)))))
 }
 
 fn rebased(on: &Machine, dir: &Directory, branch: &Said) -> Result<Rebased, Unrebased> {

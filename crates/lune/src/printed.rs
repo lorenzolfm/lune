@@ -78,18 +78,15 @@ pub fn read(
     terminal: Result<TerminalKey, String>,
     ended: Ended,
     events: &Events,
-) {
+) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let due = Due::new(events, move |printed| Event::Printed { menu, printed });
-    match jobs::try_slot() {
-        Ok(slot) => {
-            slot.run(move || {
-                let typed = typed(&ended);
-                let kept = |terminal| Luned::on(&on, reach::ANSWER)?.printed(terminal, &typed);
-                due.pay(terminal.and_then(kept));
-            });
-        }
-        Err(busy) => due.pay(Err(busy.to_string())),
-    }
+    slot.run(move || {
+        let typed = typed(&ended);
+        let kept = |terminal| Luned::on(&on, reach::ANSWER)?.printed(terminal, &typed);
+        due.pay(terminal.and_then(kept));
+    });
+    Ok(())
 }
 
 fn typed(ended: &Ended) -> Said {

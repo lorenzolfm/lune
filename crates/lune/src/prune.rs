@@ -185,14 +185,11 @@ fn listed(plan: &Plan) -> Vec<String> {
     goes.chain(kept).chain(unasked).collect()
 }
 
-pub fn plan(menu: MenuId, on: Machine, dir: Directory, events: &Events) {
+pub fn plan(menu: MenuId, on: Machine, dir: Directory, events: &Events) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let due = Due::new(events, move |plan| Event::Prunes { menu, plan });
-    match jobs::try_slot() {
-        Ok(slot) => {
-            slot.run(move || due.pay(planned(&on, &dir)));
-        }
-        Err(busy) => due.pay(Err(busy.to_string())),
-    }
+    slot.run(move || due.pay(planned(&on, &dir)));
+    Ok(())
 }
 
 fn planned(on: &Machine, dir: &Directory) -> Result<Plan, String> {
@@ -205,15 +202,10 @@ pub fn delete(
     dir: Directory,
     agreed: BTreeSet<Deleting>,
     events: &Events,
-) -> Option<Job> {
+) -> Result<Job, jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let due = Due::new(events, move |pruned| Event::Pruned { menu, pruned });
-    match jobs::try_slot() {
-        Ok(slot) => Some(slot.run(move || due.pay(deleted(&on, &dir, &agreed)))),
-        Err(busy) => {
-            due.pay(Err(busy.to_string()));
-            None
-        }
-    }
+    Ok(slot.run(move || due.pay(deleted(&on, &dir, &agreed))))
 }
 
 fn deleted(on: &Machine, dir: &Directory, agreed: &BTreeSet<Deleting>) -> Result<Pruned, String> {
