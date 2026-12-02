@@ -2463,25 +2463,34 @@ impl Projects {
         let Holds::Folder(own) = &project.holds else {
             return Ok(());
         };
-        let holding = |subfolder: &Subfolder| {
-            let Ok(folder) = root.try_at(subfolder) else {
-                return 0;
+        if subfolders.is_empty() {
+            return Ok(());
+        }
+        let mut best: Option<(usize, Reverse<usize>, &Subfolder)> = None;
+        let mut first_error: Option<String> = None;
+        for (at, subfolder) in subfolders.iter().enumerate() {
+            let folder = match root.try_at(subfolder) {
+                Ok(folder) => folder,
+                Err(why) => {
+                    first_error.get_or_insert(why);
+                    continue;
+                }
             };
-            own.layout
+            let held = own
+                .layout
                 .terminals()
                 .filter(|it| folder.below(it.folder()).is_some())
-                .count()
-        };
-        let most = subfolders
-            .iter()
-            .enumerate()
-            .max_by_key(|(at, it)| (holding(it), Reverse(*at)));
-        let Some((_, home)) = most else {
-            return Ok(());
-        };
-        if !own.layout.is_empty() {
-            let _folder = root.try_at(home)?;
+                .count();
+            if best.is_none_or(|(best_held, best_at, _)| (held, Reverse(at)) > (best_held, best_at))
+            {
+                best = Some((held, Reverse(at), subfolder));
+            }
         }
+        let Some((_, _, home)) = best else {
+            return Err(
+                first_error.expect("a non-empty listing with no fitting subfolder failed try_at")
+            );
+        };
         let views = project.view_count();
         let rows: Vec<(Subfolder, Worktree<Laid>)> = own
             .clone()
@@ -5356,6 +5365,19 @@ mod tests {
 
         let mut rooted_projects = Projects::default();
         let plain_root = project(&mut rooted_projects, "/w/plain");
+        let empty_rooted_err = change(
+            &rooted_projects,
+            Change::Rooted {
+                root: dir("/w/plain"),
+                listed: overlong_listed.clone(),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            empty_rooted_err.contains("longer than"),
+            "{empty_rooted_err}"
+        );
+
         let plain_own = own(&rooted_projects, plain_root);
         let _ = opened(
             &mut rooted_projects,
@@ -5372,5 +5394,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(rooted_err.contains("longer than"), "{rooted_err}");
+
+        let mixed_listed = Listed::of(BTreeSet::from([long_subfolder, tree("main")])).unwrap();
+        let (rooted_mixed, _) = change(
+            &rooted_projects,
+            Change::Rooted {
+                root: dir("/w/plain"),
+                listed: mixed_listed,
+            },
+        )
+        .unwrap();
+        let held = rooted_mixed.project_of(plain_root).unwrap();
+        assert!(is_clone(held));
+        assert_eq!(
+            held.folder(plain_own),
+            Some(dir("/w/plain/main")),
+            "rooting skips overlong subfolders and picks a fitting candidate"
+        );
     }
 }
