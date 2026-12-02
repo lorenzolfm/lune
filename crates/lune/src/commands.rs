@@ -65,12 +65,11 @@ pub enum Command {
         )]
         changes: bool,
     },
-    #[cfg(target_os = "macos")]
     #[command(
-        about = "Show a moon in the menu bar with a count of what waits on you, and a menu of \
-                 the sidebar's worktrees, those that need you on top, each with its views. A \
-                 click takes the lune that is open to the worktree or view, or opens one. luned \
-                 is started where none runs"
+        about = "Show a moon in the menu bar or system tray with a count of what waits on you, \
+                 and a menu of the sidebar's worktrees, those that need you on top, each with \
+                 its views. A click takes the lune that is open to the worktree or view, or \
+                 opens one. luned is started where none runs"
     )]
     Tray,
     #[command(
@@ -325,7 +324,6 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             ask(folder, current, |daemon| watch(daemon, *after, output))
         }
         Command::Bridge => bridge::run(folder),
-        #[cfg(target_os = "macos")]
         Command::Tray => crate::tray::run(folder),
         Command::Ssh { destination } => ssh(destination, folder),
         Command::Prune { repo, yes } => prune::run(repo.as_deref(), *yes, folder),

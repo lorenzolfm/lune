@@ -548,7 +548,6 @@ pub fn tell(socket: &Path, group: &str) -> io::Result<()> {
     UnixStream::connect(socket)?.write_all(ToHolder::Clicked(key).said().as_bytes())
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub fn go(folder: &Path, going: &Goes) -> io::Result<()> {
     UnixStream::connect(folder.join(SOCKET))?
         .write_all(ToHolder::Goes(going.clone()).said().as_bytes())

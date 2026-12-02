@@ -789,41 +789,119 @@ mod freedesktop {
 #[cfg(any(target_os = "macos", test))]
 pub const TERMINAL: &str = "com.mitchellh.ghostty";
 
-pub fn raise(title: Option<&str>) {
-    if cfg!(target_os = "macos") || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        return;
+#[cfg(not(target_os = "macos"))]
+pub const HYPRLAND_SIGNATURE: &str = "HYPRLAND_INSTANCE_SIGNATURE";
+
+#[cfg(not(target_os = "macos"))]
+pub const WAYLAND_DISPLAY: &str = "WAYLAND_DISPLAY";
+
+#[cfg(not(target_os = "macos"))]
+pub fn hypr_signature() -> Option<std::ffi::OsString> {
+    if let Some(signature) = std::env::var_os(HYPRLAND_SIGNATURE).filter(|value| !value.is_empty())
+    {
+        return Some(signature);
     }
-    let Some(title) = title.map(str::to_owned) else {
-        return;
-    };
-    let slot = match crate::jobs::try_slot() {
-        Ok(slot) => slot,
-        Err(busy) => {
-            luned::log::say(&format!("lune did not raise its window: {busy}"));
-            return;
-        }
-    };
-    slot.run(move || {
-        let clients = std::process::Command::new("hyprctl")
-            .args(["clients", "-j"])
-            .output();
-        let Ok(clients) = clients else {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    live_hypr_signature(&std::path::Path::new(&runtime).join("hypr"))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn wayland_display() -> Option<std::ffi::OsString> {
+    if let Some(display) = std::env::var_os(WAYLAND_DISPLAY).filter(|value| !value.is_empty()) {
+        return Some(display);
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    live_wayland_display(std::path::Path::new(&runtime))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn live_hypr_signature(hypr: &std::path::Path) -> Option<std::ffi::OsString> {
+    let mut instances: Vec<(std::time::SystemTime, std::ffi::OsString)> = fs::read_dir(hypr)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let socket = entry.path().join(".socket.sock");
+            let meta = fs::metadata(&socket).ok()?;
+            let modified = meta
+                .modified()
+                .or_else(|_| entry.metadata().and_then(|dir| dir.modified()))
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, entry.file_name()))
+        })
+        .collect();
+    instances.sort_by_key(|(modified, _)| *modified);
+    instances.pop().map(|(_, name)| name)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn live_wayland_display(runtime: &std::path::Path) -> Option<std::ffi::OsString> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let mut sockets: Vec<(std::time::SystemTime, std::ffi::OsString)> = fs::read_dir(runtime)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let named = name.to_string_lossy();
+            named.starts_with("wayland-")
+                && !named.ends_with(".lock")
+                && entry.file_type().is_ok_and(|kind| kind.is_socket())
+        })
+        .map(|entry| {
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (modified, entry.file_name())
+        })
+        .collect();
+    sockets.sort_by_key(|(modified, _)| *modified);
+    sockets.pop().map(|(_, name)| name)
+}
+
+pub fn raise(title: Option<&str>) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = title;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Some(signature) = hypr_signature() else {
             return;
         };
-        let clients: Vec<serde_json::Value> =
-            serde_json::from_slice(&clients.stdout).unwrap_or_default();
-        let window = clients
-            .iter()
-            .find(|client| client["title"].as_str() == Some(&title));
-        let Some(address) = window.and_then(|window| window["address"].as_str()) else {
+        let Some(title) = title.map(str::to_owned) else {
             return;
         };
-        let at = format!("address:{address}");
-        let _ = std::process::Command::new("hyprctl")
-            .args(["dispatch", "focuswindow", &at])
-            .stdout(std::process::Stdio::null())
-            .status();
-    });
+        let slot = match crate::jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                luned::log::say(&format!("lune did not raise its window: {busy}"));
+                return;
+            }
+        };
+        slot.run(move || {
+            let clients = std::process::Command::new("hyprctl")
+                .env(HYPRLAND_SIGNATURE, &signature)
+                .args(["clients", "-j"])
+                .output();
+            let Ok(clients) = clients else {
+                return;
+            };
+            let clients: Vec<serde_json::Value> =
+                serde_json::from_slice(&clients.stdout).unwrap_or_default();
+            let window = clients
+                .iter()
+                .find(|client| client["title"].as_str() == Some(&title));
+            let Some(address) = window.and_then(|window| window["address"].as_str()) else {
+                return;
+            };
+            let at = format!("address:{address}");
+            let _ = std::process::Command::new("hyprctl")
+                .env(HYPRLAND_SIGNATURE, &signature)
+                .args(["dispatch", "focuswindow", &at])
+                .stdout(std::process::Stdio::null())
+                .status();
+        });
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1354,5 +1432,44 @@ mod tests {
         ] {
             assert_eq!(desktop(role).other_focus(), OtherFocus::Unknown);
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn live_hypr_signature_picks_the_newest_instance_with_a_socket() {
+        let root = tempfile::tempdir().expect("a folder");
+        let make = |name: &str, socket_secs: Option<u64>| {
+            let dir = root.path().join(name);
+            fs::create_dir_all(&dir).expect("instance dir");
+            if let Some(secs) = socket_secs {
+                let file = File::create(dir.join(".socket.sock")).expect("socket marker");
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+                file.set_modified(at).expect("set modified time");
+            }
+        };
+        make("dead_old", Some(10));
+        make("live", Some(20));
+        make("logs_only", None);
+        assert_eq!(
+            live_hypr_signature(root.path()).as_deref(),
+            Some(std::ffi::OsStr::new("live"))
+        );
+        let empty = tempfile::tempdir().expect("empty folder");
+        assert_eq!(live_hypr_signature(empty.path()), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn live_wayland_display_picks_only_a_wayland_socket() {
+        let root = tempfile::tempdir().expect("a folder");
+        File::create(root.path().join("wayland-1.lock")).expect("lock file");
+        File::create(root.path().join("wayland-2")).expect("plain file");
+        assert_eq!(live_wayland_display(root.path()), None);
+        let _listener =
+            std::os::unix::net::UnixListener::bind(root.path().join("wayland-1")).expect("socket");
+        assert_eq!(
+            live_wayland_display(root.path()).as_deref(),
+            Some(std::ffi::OsStr::new("wayland-1"))
+        );
     }
 }

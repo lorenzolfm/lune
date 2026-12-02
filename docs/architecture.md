@@ -25,8 +25,9 @@ the root of the repository.
   ratatui. With a subcommand (`lune start`, `lune prune`, `lune agents`, ...)
   it asks luned one thing and exits instead. It links `luned` as a library, for
   the client, the folders and some of the work it does in its own process.
-  `lune tray`, on macOS, stays up as a menu bar item: it watches luned as the
-  sidebar does, through a `Sidebar` it never draws (`lune/src/tray.rs`).
+  `lune tray` stays up in the macOS menu bar or as a Linux StatusNotifierItem:
+  it watches luned as the sidebar does, through a `Sidebar` it never draws
+  (`lune/src/tray.rs`).
 - **`luned`** (`luned/`) is the daemon, one per user on each machine. It keeps
   the projects and their views, follows the terminals of lune-mux and the
   agents in them, polls git and GitHub, watches other machines, and serves all
