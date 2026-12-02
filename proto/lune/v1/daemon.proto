@@ -1624,6 +1624,8 @@ message FlowSummary {
   optional string resume_session = 13;
   repeated FlowControl controls = 14;
   repeated FlowPastStep past_steps = 15;
+  optional string stage_skill = 16;
+  bool taken_over = 17;
 }
 
 message FlowPastStep {

@@ -19,7 +19,7 @@ use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
     FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, PR_INDEX_SECS_MAX,
     PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, SessionId, StepFailure, StepLimits,
-    TakeOverOpens, TerminalExit,
+    TakeOverOpens, TerminalExit, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
 use lune_protocol::github::PullPage;
@@ -352,7 +352,10 @@ fn alerts_said(effects: Vec<FlowEffect>) -> Vec<(WorktreeId, String)> {
 }
 
 fn stage_said(summary: &FlowSummary) -> String {
-    format!("{} {}", summary.step, summary.stage_label)
+    match summary.stage_skill.as_deref() {
+        Some(skill) => format!("{} {} (skill {skill})", summary.step, summary.stage_label),
+        None => format!("{} {}", summary.step, summary.stage_label),
+    }
 }
 
 fn flow_said(named: &str, what: &str) {
@@ -789,6 +792,15 @@ impl Actor {
         let before = run.phase().clone();
         let effects = self.registry.control(worktree, control, unix_now_secs())?;
         let now = match self.registry.summary(worktree) {
+            Some(summary) if control == FlowControl::TakeOver => format!(
+                "{} ({})",
+                summary.badge,
+                step_and_skill(
+                    summary.step,
+                    &summary.stage_label,
+                    summary.stage_skill.as_deref()
+                )
+            ),
             Some(summary) => summary.badge,
             None => "the flow is gone".to_owned(),
         };
@@ -1976,6 +1988,8 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
                 session_id: step.session_id.as_str().to_owned(),
             })
             .collect(),
+        stage_skill: summary.stage_skill.clone(),
+        taken_over: summary.taken_over,
     }
 }
 
@@ -1984,7 +1998,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::Receiver;
 
-    use lune_domain::flows::{FlowSpec, GitOid, LandState, StageKind, StageSpec};
+    use lune_domain::flows::{FlowSpec, GitOid, LandState, PauseTakeOver, StageKind, StageSpec};
 
     use super::*;
 
@@ -2784,7 +2798,7 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the flow stays paused: {:?}", h.phase());
         };
-        assert!(!paused.taken_over);
+        assert_eq!(paused.take_over, PauseTakeOver::None);
 
         let (step_view, done) = h.next_view_opened();
         h.actor.handle_worker_done(done, &h.worker_tx);
@@ -2794,7 +2808,11 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the take-over keeps the pause: {:?}", h.phase());
         };
-        assert!(paused.taken_over, "the take-over shows the stopped step");
+        assert_eq!(
+            paused.take_over,
+            PauseTakeOver::PausedView,
+            "the take-over shows the stopped step"
+        );
         assert_eq!(paused.step.and_then(|step| step.view), Some(step_view));
     }
 

@@ -1052,6 +1052,8 @@ mod tests {
                 api::FlowControl::Abort.into(),
             ],
             past_steps: Vec::new(),
+            stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
+            taken_over: false,
         }
     }
 
@@ -1850,6 +1852,8 @@ mod tests {
             resume_session: None,
             controls: vec![api::FlowControl::Advance.into()],
             past_steps: Vec::new(),
+            stage_skill: None,
+            taken_over: false,
         };
         let confirming = flow_of(&summary(api::FlowBadgeKind::ConfirmMerge)).unwrap();
         assert_eq!(confirming.badge_kind, FlowBadgeKind::ConfirmMerge);

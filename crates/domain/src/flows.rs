@@ -106,6 +106,16 @@ const _: () = assert!(
     ADVICE_LEAD.len() + ADVICE_BYTES_MAX + PAGE_LEAD.len() + PULL_PAGE_BYTES_MAX + ELLIPSIS.len()
         < REASON_BYTES_MAX
 );
+const _: () = assert!(
+    "you took over at step 16/16 ".len()
+        + NAME_BYTES_MAX
+        + " (skill ".len()
+        + NAME_BYTES_MAX
+        + ")".len()
+        + ADVICE_LEAD.len()
+        + ADVICE_BYTES_MAX
+        <= REASON_BYTES_MAX
+);
 const _: () = {
     let mut index = 0;
     while index < PauseReason::ALL.len() {
@@ -518,7 +528,7 @@ fn validate_run_stages(flow_name: &str, stages: &[RunStage]) -> Result<(), Strin
     Ok(())
 }
 
-fn validate_label(field: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_label(field: &str, value: &str) -> Result<(), String> {
     if value.trim().is_empty() {
         return Err(format!("{field} must not be empty"));
     }
@@ -564,6 +574,16 @@ pub enum StageKind {
 pub struct RunStage {
     pub label: String,
     pub kind: RunStageKind,
+}
+
+impl RunStage {
+    #[must_use]
+    pub fn skill(&self) -> Option<&str> {
+        match &self.kind {
+            RunStageKind::Agent(AgentStage::ReviewSkill { skill }) => Some(skill.as_str()),
+            RunStageKind::Agent(AgentStage::Implement { .. }) | RunStageKind::Land => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1131,7 +1151,7 @@ impl ActiveStep {
             detail,
             step: Some(self),
             resumes,
-            taken_over: false,
+            take_over: PauseTakeOver::None,
         }
     }
 }
@@ -1558,14 +1578,34 @@ pub enum Resumes {
     PushRebase { expected_head: GitOid },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PauseTakeOver {
+    #[default]
+    None,
+    Agent,
+    PausedView,
+}
+
+impl PauseTakeOver {
+    #[must_use]
+    pub const fn is_taken_over(self) -> bool {
+        !matches!(self, PauseTakeOver::None)
+    }
+
+    #[must_use]
+    pub const fn holds_paused_view(self) -> bool {
+        matches!(self, PauseTakeOver::PausedView)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "PauseStateOnDisk", into = "PauseStateOnDisk")]
+#[serde(try_from = "PauseStateOnDisk", into = "PauseStateOnDisk")]
 pub struct PauseState {
     pub reason: PauseReason,
     pub detail: String,
     pub step: Option<ActiveStep>,
     pub resumes: Resumes,
-    pub taken_over: bool,
+    pub take_over: PauseTakeOver,
 }
 
 impl PauseState {
@@ -1575,7 +1615,7 @@ impl PauseState {
             detail,
             step: None,
             resumes,
-            taken_over: false,
+            take_over: PauseTakeOver::None,
         }
     }
 }
@@ -1592,10 +1632,25 @@ struct PauseStateOnDisk {
     resumes: Resumes,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     taken_over: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    taken_over_agent: bool,
 }
 
-impl From<PauseStateOnDisk> for PauseState {
-    fn from(said: PauseStateOnDisk) -> PauseState {
+impl TryFrom<PauseStateOnDisk> for PauseState {
+    type Error = String;
+
+    fn try_from(said: PauseStateOnDisk) -> Result<PauseState, String> {
+        let take_over = match (said.taken_over, said.taken_over_agent) {
+            (false, false) => PauseTakeOver::None,
+            (true, false) => PauseTakeOver::PausedView,
+            (false, true) => PauseTakeOver::Agent,
+            (true, true) => {
+                return Err(
+                    "a pause cannot be taken over both in its step's view and in an agent"
+                        .to_owned(),
+                );
+            }
+        };
         let from_a_step = said.view.is_some()
             || said.resume_session.is_some()
             || matches!(
@@ -1615,13 +1670,13 @@ impl From<PauseStateOnDisk> for PauseState {
             }),
             None => None,
         };
-        PauseState {
+        Ok(PauseState {
             reason: said.reason,
             detail: said.detail,
             step,
             resumes: said.resumes,
-            taken_over: said.taken_over,
-        }
+            take_over,
+        })
     }
 }
 
@@ -1631,6 +1686,11 @@ impl From<PauseState> for PauseStateOnDisk {
             Some(step) => (step.view, Some(step.view_name), step.session_id),
             None => (None, None, None),
         };
+        let (taken_over, taken_over_agent) = match paused.take_over {
+            PauseTakeOver::None => (false, false),
+            PauseTakeOver::PausedView => (true, false),
+            PauseTakeOver::Agent => (false, true),
+        };
         PauseStateOnDisk {
             reason: paused.reason,
             detail: paused.detail,
@@ -1638,7 +1698,8 @@ impl From<PauseState> for PauseStateOnDisk {
             view,
             view_name,
             resumes: paused.resumes,
-            taken_over: paused.taken_over,
+            taken_over,
+            taken_over_agent,
         }
     }
 }
@@ -1872,6 +1933,18 @@ impl fmt::Display for StepAt {
     }
 }
 
+#[must_use]
+pub fn step_and_skill(step: StepAt, stage_label: &str, stage_skill: Option<&str>) -> String {
+    assert!(!stage_label.trim().is_empty(), "a step names its stage");
+    match stage_skill {
+        Some(skill) => {
+            assert!(!skill.trim().is_empty(), "a skill name is non-empty");
+            format!("step {step} {stage_label} (skill {skill})")
+        }
+        None => format!("step {step} {stage_label}"),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowSummary {
     pub worktree: WorktreeId,
@@ -1880,6 +1953,7 @@ pub struct FlowSummary {
     pub harness: FlowHarness,
     pub step: StepAt,
     pub stage_label: String,
+    pub stage_skill: Option<String>,
     pub badge: String,
     pub badge_kind: FlowBadgeKind,
     pub pause_reason: Option<PauseReason>,
@@ -1888,6 +1962,7 @@ pub struct FlowSummary {
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
     pub past_steps: Vec<PastStep>,
+    pub taken_over: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2571,7 +2646,9 @@ impl FlowRun {
     }
 
     fn validate_pause(&self, paused: &PauseState, landing: bool) -> Result<(), String> {
-        if paused.taken_over && paused.step.as_ref().and_then(|step| step.view).is_none() {
+        if paused.take_over.holds_paused_view()
+            && paused.step.as_ref().and_then(|step| step.view).is_none()
+        {
             return Err("a pause taken over in its step's view holds no view".to_owned());
         }
         match &paused.resumes {
@@ -2645,6 +2722,19 @@ impl FlowRun {
         let offset = self.stage_offset();
         assert!(offset < self.stages.len());
         &self.stages[offset]
+    }
+
+    #[must_use]
+    pub fn current_step(&self) -> StepAt {
+        let step_total = u32::try_from(self.stages.len()).expect("STAGES_MAX fits u32");
+        StepAt::of(self.stage_index + 1, step_total)
+            .expect("a run's stage index is within its stages")
+    }
+
+    #[must_use]
+    fn current_step_and_skill(&self) -> String {
+        let stage = self.current_stage();
+        step_and_skill(self.current_step(), &stage.label, stage.skill())
     }
 
     fn held_step(&self) -> Option<&ActiveStep> {
@@ -2761,10 +2851,14 @@ impl FlowRun {
     #[must_use]
     fn summary(&self) -> FlowSummary {
         self.assert_invariants();
-        let step_total = u32::try_from(self.stages.len()).expect("STAGES_MAX fits u32");
-        let step = StepAt::of(self.stage_index + 1, step_total)
-            .expect("a run's stage index is within its stages");
-        let stage_label = self.current_stage().label.clone();
+        let step = self.current_step();
+        let stage = self.current_stage();
+        let stage_label = stage.label.clone();
+        let stage_skill = stage.skill().map(str::to_owned);
+        let taken_over = matches!(
+            &self.phase,
+            FlowPhase::Paused(paused) if paused.take_over.is_taken_over()
+        );
         let (badge, badge_kind, pause_reason, detail) = match &self.phase {
             FlowPhase::Done(FlowDone::Merged) => {
                 ("merged".to_owned(), FlowBadgeKind::Merged, None, None)
@@ -2817,6 +2911,10 @@ impl FlowRun {
             }
         };
         assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
+        assert!(
+            !taken_over || badge_kind == FlowBadgeKind::Paused,
+            "only a paused flow is taken over"
+        );
         FlowSummary {
             worktree: self.worktree,
             flow_name: self.flow_name.clone(),
@@ -2824,6 +2922,7 @@ impl FlowRun {
             harness: self.harness,
             step,
             stage_label,
+            stage_skill,
             badge,
             badge_kind,
             pause_reason,
@@ -2832,6 +2931,7 @@ impl FlowRun {
             resume_session: self.resume_session().cloned(),
             controls: self.available_controls(),
             past_steps: self.past_steps.clone(),
+            taken_over,
         }
     }
 
@@ -2908,11 +3008,8 @@ impl FlowRun {
 
     fn view_taken_over(&self) -> bool {
         matches!(
-            self.phase,
-            FlowPhase::Paused(PauseState {
-                taken_over: true,
-                ..
-            })
+            &self.phase,
+            FlowPhase::Paused(paused) if paused.take_over.holds_paused_view()
         )
     }
 
@@ -3092,7 +3189,17 @@ impl FlowRun {
             "a pause's advice and page leave room for what happened"
         );
         let room = REASON_BYTES_MAX - tail.len();
-        let said = format!("{}{tail}", clamp_bytes(&paused.detail, room));
+        let body = if paused.take_over.is_taken_over() {
+            let context = self.current_step_and_skill();
+            if paused.detail.contains(&context) {
+                paused.detail.clone()
+            } else {
+                format!("{context}: {}", paused.detail)
+            }
+        } else {
+            paused.detail.clone()
+        };
+        let said = format!("{}{tail}", clamp_bytes(&body, room));
         assert!(
             said.len() <= REASON_BYTES_MAX,
             "a pause's text fits its bound"
@@ -4181,7 +4288,7 @@ impl FlowRun {
         };
         if !matches!(self.phase, FlowPhase::Paused(_)) {
             let reason = PauseReason::UserPaused;
-            let detail = format!("you took over at {}", self.current_stage().label);
+            let detail = format!("you took over at {}", self.current_step_and_skill());
             let paused = match &self.phase {
                 FlowPhase::RunningStage(step)
                 | FlowPhase::Landing(LandState::FixingChecks { step, .. }) => {
@@ -4199,25 +4306,27 @@ impl FlowRun {
             self.stop_running_step(effects);
             self.phase = FlowPhase::Paused(paused);
         }
-        let opens = match paused_view {
-            Some(view) => {
-                let FlowPhase::Paused(paused) = &mut self.phase else {
-                    unreachable!("a take-over focuses a step's view only from a pause");
-                };
-                assert_eq!(
-                    paused.step.as_ref().and_then(|step| step.view),
-                    Some(view),
-                    "a take-over focuses the view its pause holds"
-                );
-                paused.taken_over = true;
-                TakeOverOpens::PausedView(view)
+        let FlowPhase::Paused(paused) = &mut self.phase else {
+            unreachable!("a take-over leaves the flow paused");
+        };
+        let opens = if let Some(view) = paused_view {
+            assert_eq!(
+                paused.step.as_ref().and_then(|step| step.view),
+                Some(view),
+                "a take-over focuses the view its pause holds"
+            );
+            paused.take_over = PauseTakeOver::PausedView;
+            TakeOverOpens::PausedView(view)
+        } else {
+            if !paused.take_over.holds_paused_view() {
+                paused.take_over = PauseTakeOver::Agent;
             }
-            None => TakeOverOpens::Agent {
+            TakeOverOpens::Agent {
                 view_name,
                 harness: self.harness,
                 session_id,
                 after_stopping: stopped_view,
-            },
+            }
         };
         effects.push(FlowEffect::OpenTakeOver {
             worktree: self.worktree,
@@ -5358,7 +5467,7 @@ mod tests {
         assert!(matches!(
             &run.phase,
             FlowPhase::Paused(PauseState {
-                taken_over: true,
+                take_over: PauseTakeOver::PausedView,
                 ..
             })
         ));
@@ -8179,5 +8288,119 @@ mod tests {
         let mut named = FlowSpec::default_spec();
         named.name = " default".to_owned();
         assert!(named.validate().unwrap_err().contains("whitespace"));
+    }
+
+    #[test]
+    fn taking_over_a_ship_names_its_step_and_skill_from_running_or_paused() {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(10) });
+        run.handle(FlowEvent::TerminalExited {
+            view: view(10),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        });
+        run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        run.handle(FlowEvent::ViewOpened { view: view(11) });
+        run.handle(FlowEvent::SessionCaptured {
+            view: view(11),
+            session_id: "sess-illegal".to_owned(),
+        });
+
+        let running = run.summary();
+        assert_eq!(running.step, StepAt::of(2, 4).unwrap());
+        assert_eq!(running.stage_label, "illegal-states");
+        assert_eq!(
+            running.stage_skill.as_deref(),
+            Some("make-illegal-states-unrepresentable")
+        );
+        assert!(!running.taken_over);
+
+        let mut from_running = run.clone();
+        from_running.control(FlowControl::TakeOver).unwrap();
+        let taken = from_running.summary();
+        assert!(taken.taken_over);
+        assert_eq!(
+            taken.stage_skill.as_deref(),
+            Some("make-illegal-states-unrepresentable")
+        );
+        assert_eq!(
+            taken.detail.as_deref(),
+            Some(
+                "you took over at step 2/4 illegal-states \
+                 (skill make-illegal-states-unrepresentable); resume when ready"
+            )
+        );
+        let saved = serde_json::to_value(&from_running).unwrap();
+        let loaded: FlowRun = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(loaded, from_running);
+        let mut illegal = saved;
+        illegal["phase"]["Paused"]["taken_over"] = serde_json::json!(true);
+        illegal["phase"]["Paused"]["taken_over_agent"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<FlowRun>(illegal).is_err());
+
+        run.handle(FlowEvent::TerminalExited {
+            view: view(11),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        });
+        run.handle(FlowEvent::StagePostConditionsChecked(Err(
+            StageGateFailure::DirtyTree,
+        )));
+        let before = run.summary();
+        assert!(!before.taken_over);
+        assert_eq!(
+            before.detail.as_deref(),
+            Some(
+                "illegal-states left uncommitted changes in the worktree; \
+                 take over to commit or drop them, then resume"
+            )
+        );
+
+        run.control(FlowControl::TakeOver).unwrap();
+        let after = run.summary();
+        assert!(after.taken_over);
+        assert_eq!(
+            after.detail.as_deref(),
+            Some(
+                "step 2/4 illegal-states (skill make-illegal-states-unrepresentable): \
+                 illegal-states left uncommitted changes in the worktree; \
+                 take over to commit or drop them, then resume"
+            )
+        );
+        run.control(FlowControl::TakeOver).unwrap();
+        assert_eq!(
+            run.summary().detail,
+            after.detail,
+            "taking over a second time does not repeat the step and skill"
+        );
+        run.control(FlowControl::Resume).unwrap();
+        assert!(!run.summary().taken_over);
+
+        let (mut impl_run, _) = FlowRun::start(
+            wt(2),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "Tackle #986".to_owned(),
+            },
+        )
+        .unwrap();
+        impl_run.handle(FlowEvent::ViewOpened { view: view(20) });
+        impl_run.control(FlowControl::TakeOver).unwrap();
+        let taken = impl_run.summary();
+        assert!(taken.taken_over);
+        assert_eq!(taken.stage_skill, None);
+        assert_eq!(
+            taken.detail.as_deref(),
+            Some("you took over at step 1/5 implement; resume when ready")
+        );
     }
 }

@@ -387,6 +387,9 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
     println!("stage: {} {}", listed.step, flow.stage_label);
+    if let Some(skill) = flow.stage_skill.as_deref() {
+        println!("skill: {skill}");
+    }
     println!("status: {}", flow.badge);
     if let Some(raw) = flow.pause_reason {
         match flows::PauseReason::of_api(raw) {

@@ -4491,8 +4491,8 @@ impl SidebarState {
             statusbar::CollapsedTallies::default()
         };
         let away = self.away.is_some();
-        let (machine, project, worktree, view, usage_machine) = match target {
-            RightTarget::None => (None, None, None, None, &Machine::Local),
+        let (machine, project, worktree, view, taken_over_flow, usage_machine) = match target {
+            RightTarget::None => (None, None, None, None, None, &Machine::Local),
             RightTarget::Home {
                 on,
                 project: project_id,
@@ -4509,6 +4509,7 @@ impl SidebarState {
                     project,
                     None,
                     Some(statusbar::ViewInfo::plain("home".to_owned())),
+                    None,
                     on,
                 )
             }
@@ -4530,11 +4531,20 @@ impl SidebarState {
                     seen.as_ref(),
                     wall,
                 );
+                let taken_over_flow = found
+                    .and_then(|(_, wt)| wt.flow.as_deref())
+                    .filter(|flow| flow.taken_over)
+                    .map(|flow| statusbar::FlowInfo {
+                        step: flow.step,
+                        stage_label: flow.stage_label.clone(),
+                        stage_skill: flow.stage_skill.clone(),
+                    });
                 (
                     remote_machine_name(on),
                     project,
                     worktree_info,
                     view_info,
+                    taken_over_flow,
                     on,
                 )
             }
@@ -4560,6 +4570,7 @@ impl SidebarState {
             project,
             worktree,
             view,
+            taken_over_flow,
             fallback_usage,
         }
     }
@@ -10310,6 +10321,16 @@ fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
     }
 }
 
+fn flow_line_text(flow: &FlowRow) -> String {
+    if !flow.taken_over {
+        return flow.badge.clone();
+    }
+    match flow.stage_skill.as_deref() {
+        Some(skill) => format!("{} {} · skill {skill}", flow.step, flow.stage_label),
+        None => format!("{} {}", flow.step, flow.stage_label),
+    }
+}
+
 fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
     let (glyph, bold) = flow_glyph(flow.badge_kind);
     let weight = if bold {
@@ -10321,7 +10342,7 @@ fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
         .fg(moonlight::colour_of(flow.badge_kind.hue()))
         .add_modifier(weight);
     let room = width.saturating_sub(LABEL + glyph.width() + 1);
-    let badge = cut(&flow.badge, room);
+    let badge = cut(&flow_line_text(flow), room);
     Line::from(vec![
         margin(here),
         Span::raw(" ".repeat(LABEL - 1)),
@@ -16962,6 +16983,7 @@ mod tests {
             mode: FlowMode::Unattended,
             step: StepAt::of(1, 4).unwrap(),
             stage_label: "implement".to_owned(),
+            stage_skill: None,
             badge: reason.label().to_owned(),
             badge_kind: FlowBadgeKind::Paused,
             pause_reason: Some(reason),
@@ -16969,6 +16991,7 @@ mod tests {
             active_view: None,
             resume_session: None,
             controls,
+            taken_over: false,
         };
         let mut sidebar = own_two_sessions();
         sidebar.edit(|state| {
@@ -17023,6 +17046,70 @@ mod tests {
             notes[1]
                 .ends_with("pull request blocked: GitHub blocks the merge; resume once it is met"),
             "another flow says why without keys: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn taken_over_flow_shows_step_and_skill_in_sidebar_and_status_bar() {
+        let taken = FlowRow {
+            flow_name: "default".to_owned(),
+            mode: FlowMode::Unattended,
+            step: StepAt::of(3, 5).unwrap(),
+            stage_label: "illegal-states".to_owned(),
+            stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
+            badge: "paused".to_owned(),
+            badge_kind: FlowBadgeKind::Paused,
+            pause_reason: Some(PauseReason::UserPaused),
+            detail: Some(
+                "you took over at step 3/5 illegal-states \
+                 (skill make-illegal-states-unrepresentable); resume when ready"
+                    .to_owned(),
+            ),
+            active_view: None,
+            resume_session: None,
+            controls: vec![FlowControl::Resume, FlowControl::Abort],
+            taken_over: true,
+        };
+        assert_eq!(
+            flow_line_text(&taken),
+            "3/5 illegal-states · skill make-illegal-states-unrepresentable"
+        );
+        let mut without_skill = taken.clone();
+        without_skill.stage_skill = None;
+        assert_eq!(flow_line_text(&without_skill), "3/5 illegal-states");
+        let mut not_taken = taken.clone();
+        not_taken.taken_over = false;
+        assert_eq!(flow_line_text(&not_taken), "paused");
+
+        let mut sidebar = own_two_sessions();
+        let mut target_wt = None;
+        sidebar.edit(|state| {
+            let wt = state.shelves[0].projects_mut()[0]
+                .worktrees_mut()
+                .first_mut()
+                .unwrap();
+            wt.flow = Some(Box::new(taken.clone()));
+            target_wt = Some(wt.place.worktree);
+        });
+        let snapshot = sidebar.status_bar(
+            &RightTarget::Worktree {
+                on: Machine::Local,
+                worktree: target_wt.unwrap(),
+                focused: None,
+            },
+            None,
+            None,
+            false,
+            false,
+            test_wall(),
+        );
+        assert_eq!(
+            snapshot.taken_over_flow,
+            Some(statusbar::FlowInfo {
+                step: StepAt::of(3, 5).unwrap(),
+                stage_label: "illegal-states".to_owned(),
+                stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
+            })
         );
     }
 

@@ -5272,6 +5272,7 @@ mod tests {
             mode: FlowMode::Interactive,
             step: StepAt::of(1, 4).unwrap(),
             stage_label: "tigerstyle".to_owned(),
+            stage_skill: Some("tigerstyle".to_owned()),
             badge: "paused".to_owned(),
             badge_kind: lune_domain::flows::FlowBadgeKind::Paused,
             pause_reason: None,
@@ -5288,6 +5289,7 @@ mod tests {
                 FlowControl::TakeOver,
                 FlowControl::Abort,
             ],
+            taken_over: false,
         }));
         let flowing_ctx = Context::of_worktree(
             Machine::Local,
@@ -7498,6 +7500,7 @@ mod tests {
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),
             stage_label: "illegal-states".to_owned(),
+            stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
             badge: "paused".to_owned(),
             badge_kind: lune_domain::flows::FlowBadgeKind::Paused,
             pause_reason: Some(lune_domain::flows::PauseReason::DirtyTree),
@@ -7509,6 +7512,7 @@ mod tests {
                 FlowControl::TakeOver,
                 FlowControl::Abort,
             ],
+            taken_over: false,
         };
         let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));

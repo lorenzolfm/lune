@@ -4019,8 +4019,16 @@ impl App {
             let result = caught(FLOW_PANICKED, || {
                 Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control)
             });
-            if let Err(why) = result {
-                let _ = events.send(Event::Notice(Level::Error, format!("flow: {why}")));
+            match result {
+                Ok(Some(summary)) if control == FlowControl::TakeOver => {
+                    if let Some(note) = takeover_notice(&summary) {
+                        let _ = events.send(Event::Notice(Level::Info, note));
+                    }
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    let _ = events.send(Event::Notice(Level::Error, format!("flow: {why}")));
+                }
             }
         }));
     }
@@ -4035,7 +4043,10 @@ impl App {
                 let before = previous.get(&key);
                 let kind_before = before.map(|(kind, _)| *kind);
                 let tells = match flow.badge_kind {
-                    FlowBadgeKind::Paused => before != Some(&next),
+                    FlowBadgeKind::Paused => {
+                        before != Some(&next)
+                            && !(flow.taken_over && kind_before == Some(FlowBadgeKind::Paused))
+                    }
                     FlowBadgeKind::ConfirmMerge
                     | FlowBadgeKind::Merged
                     | FlowBadgeKind::ReadyToMerge => kind_before != Some(flow.badge_kind),
@@ -5783,6 +5794,12 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
         let x = area.x + area.width.saturating_sub(width) / 2;
         buffer.set_stringn(x, y, line, usize::from(area.width), dim);
     }
+}
+
+fn takeover_notice(summary: &luned::api::FlowSummary) -> Option<String> {
+    let row = rows::FlowRow::of_api(summary).ok()?;
+    let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skill.as_deref());
+    Some(format!("ship: took over {what}"))
 }
 
 fn ignores_repeat(chord: Chord) -> bool {
@@ -9830,6 +9847,46 @@ mod tests {
         assert!(
             prompt.contains("shown") && !prompt.contains("hidden"),
             "{prompt}"
+        );
+    }
+
+    #[test]
+    fn takeover_notice_names_the_step_and_skill() {
+        let summary =
+            |step_number, stage_label: &str, stage_skill: Option<&str>| luned::api::FlowSummary {
+                worktree: 1,
+                flow_name: "default".to_owned(),
+                mode: luned::api::FlowMode::Unattended.into(),
+                harness: luned::api::Harness::ClaudeCode.into(),
+                step_number,
+                step_total: 5,
+                stage_label: stage_label.to_owned(),
+                badge: "paused".to_owned(),
+                badge_kind: luned::api::FlowBadgeKind::Paused.into(),
+                pause_reason: Some(luned::api::FlowPauseReason::UserPaused.into()),
+                detail: Some("paused".to_owned()),
+                active_view: None,
+                resume_session: None,
+                controls: vec![luned::api::FlowControl::Resume.into()],
+                past_steps: Vec::new(),
+                stage_skill: stage_skill.map(str::to_owned),
+                taken_over: true,
+            };
+        assert_eq!(
+            takeover_notice(&summary(
+                3,
+                "illegal-states",
+                Some("make-illegal-states-unrepresentable")
+            ))
+            .as_deref(),
+            Some(
+                "ship: took over step 3/5 illegal-states \
+                 (skill make-illegal-states-unrepresentable)"
+            )
+        );
+        assert_eq!(
+            takeover_notice(&summary(1, "implement", None)).as_deref(),
+            Some("ship: took over step 1/5 implement")
         );
     }
 }

@@ -6,7 +6,7 @@ use lune_protocol::v1::{self as api, terminal};
 
 use crate::flows::{
     BADGE_BYTES_MAX, FlowBadgeKind, FlowControl, FlowMode, NAME_BYTES_MAX, PauseReason,
-    REASON_BYTES_MAX, SessionId, StepAt,
+    REASON_BYTES_MAX, SessionId, StepAt, validate_label,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
@@ -22,6 +22,7 @@ pub struct FlowRow {
     pub mode: FlowMode,
     pub step: StepAt,
     pub stage_label: String,
+    pub stage_skill: Option<String>,
     pub badge: String,
     pub badge_kind: FlowBadgeKind,
     pub pause_reason: Option<PauseReason>,
@@ -29,6 +30,7 @@ pub struct FlowRow {
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
+    pub taken_over: bool,
 }
 
 impl FlowRow {
@@ -41,6 +43,9 @@ impl FlowRow {
         }
         if said.badge.trim().is_empty() {
             return Err("flow has an empty badge".to_owned());
+        }
+        if let Some(skill) = said.stage_skill.as_deref() {
+            validate_label("stage skill", skill)?;
         }
         let bounded = [
             ("name", Some(&said.flow_name), NAME_BYTES_MAX),
@@ -79,6 +84,9 @@ impl FlowRow {
         if pause_reason.is_some() != (badge_kind == FlowBadgeKind::Paused) {
             return Err("flow has a pause reason exactly when it is paused".to_owned());
         }
+        if said.taken_over && badge_kind != FlowBadgeKind::Paused {
+            return Err("only a paused flow can be taken over".to_owned());
+        }
         let active_view = match said.active_view {
             None => None,
             Some(raw) => {
@@ -91,6 +99,7 @@ impl FlowRow {
             mode,
             step,
             stage_label: said.stage_label.clone(),
+            stage_skill: said.stage_skill.clone(),
             badge: said.badge.clone(),
             badge_kind,
             pause_reason,
@@ -98,6 +107,7 @@ impl FlowRow {
             active_view,
             resume_session,
             controls,
+            taken_over: said.taken_over,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         Ok(row)
@@ -1172,9 +1182,13 @@ mod tests {
                 api::FlowControl::Abort.into(),
             ],
             past_steps: Vec::new(),
+            stage_skill: Some("tigerstyle".to_owned()),
+            taken_over: false,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
+        assert_eq!(row.stage_skill.as_deref(), Some("tigerstyle"));
+        assert!(!row.taken_over);
         assert_eq!(row.active_view, ViewId::of(21));
 
         let mut bad_mode = valid();
@@ -1233,6 +1247,19 @@ mod tests {
         let mut flag_session = valid();
         flag_session.resume_session = Some("--dangerously-skip-permissions".to_owned());
         assert!(FlowRow::of_api(&flag_session).is_err());
+
+        let mut blank_skill = valid();
+        blank_skill.stage_skill = Some(" ".to_owned());
+        assert!(FlowRow::of_api(&blank_skill).is_err());
+
+        let mut running_taken_over = valid();
+        running_taken_over.taken_over = true;
+        assert!(FlowRow::of_api(&running_taken_over).is_err());
+
+        let mut paused_taken_over = paused;
+        paused_taken_over.taken_over = true;
+        let row = FlowRow::of_api(&paused_taken_over).unwrap();
+        assert!(row.taken_over);
     }
 
     #[test]
