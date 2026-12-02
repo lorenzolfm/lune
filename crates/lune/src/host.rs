@@ -91,7 +91,7 @@ use crate::rebase;
 use crate::review::{self, LoadedDiff, ReviewAction, RibbonCacheKey, RibbonOverlay};
 use crate::sidebar::{
     self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, Place, Reorder, RightTarget,
-    Seat, SeatedLayout, Sidebar, SidebarView, Sitting, SpinnerFrame, ViewKey,
+    Room, Seat, SeatedLayout, Sidebar, SidebarView, Sitting, SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Speech, Spoken};
@@ -1969,7 +1969,7 @@ impl App {
                 true
             }
             Event::Pulled { menu, found } => {
-                let asked = self.sidebar.pulled(menu, found);
+                let asked = self.sidebar.pulled(menu, found, self.room());
                 self.follow(asked, now);
                 true
             }
@@ -1978,7 +1978,7 @@ impl App {
                 told && self.pane.right().and_then(Right::making) == Some(menu)
             }
             Event::IssueResolved { menu, resolved } => {
-                let asked = self.sidebar.issue_resolved(menu, resolved);
+                let asked = self.sidebar.issue_resolved(menu, resolved, self.room());
                 self.follow(asked, now);
                 true
             }
@@ -5218,6 +5218,13 @@ impl App {
         )
     }
 
+    fn room(&self) -> Room {
+        match self.over {
+            Some(_) => Room::Boxed,
+            None => Room::Free,
+        }
+    }
+
     fn covered(&self) -> bool {
         if self.log.is_some() {
             return true;
@@ -6828,7 +6835,7 @@ mod tests {
             on: Machine::Local,
             ready,
         });
-        app.sidebar.pulled(menu, found)
+        app.sidebar.pulled(menu, found, Room::Free)
     }
 
     fn made(app: &mut App, terminal: &mut TestTerminal, menu: MenuId, now: Moment) {
@@ -7063,7 +7070,7 @@ mod tests {
             on: Machine::Local,
             ready,
         });
-        let asked = app.sidebar.pulled(menu, found);
+        let asked = app.sidebar.pulled(menu, found, Room::Free);
         assert!(
             matches!(&asked, Asked::Make { menu: of, agent: Some(_), .. } if *of == menu),
             "{asked:?}"
@@ -7080,6 +7087,80 @@ mod tests {
                 .iter()
                 .any(|toast| toast.contains("#5's worktree is ready")),
             "{toasts:?}"
+        );
+    }
+
+    #[test]
+    fn a_menu_a_making_reopens_under_a_box_does_not_float_and_its_view_says_why() {
+        use crate::actions::PALETTE;
+        use crate::menu::Pull;
+
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let mut tick = 0u64;
+        let mut next = || {
+            tick += 1;
+            let offset = Duration::from_secs(tick);
+            Moment {
+                steady: start + offset,
+                system: system + offset,
+            }
+        };
+
+        let now = next();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+
+        let url = "https://github.com/lorenzolfm/lune/issues/7";
+        let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, next());
+        let now = next();
+        press_key(&mut app, &mut terminal, PALETTE.0, PALETTE.1, now);
+        assert!(matches!(app.over, Some(Over::Picker(_))), "a box is open");
+
+        let ready = pull::Ready {
+            at: pull::At::Unopened,
+            folder: luned::Directory::parse("/w/lune/issue-7".to_owned()).unwrap(),
+            branch: lune_protocol::said::Said::new("dev-docs".to_owned()),
+            moved_off: true,
+            work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
+        };
+        let found = Ok(pull::Found {
+            on: Machine::Local,
+            ready,
+        });
+        let now = next();
+        app.handle_at(Event::Pulled { menu, found }, &mut terminal, now)
+            .unwrap();
+        assert!(matches!(app.over, Some(Over::Picker(_))), "the box stays");
+        assert!(
+            app.sidebar.floating().is_none(),
+            "nothing floats under the box"
+        );
+        assert!(matches!(app.holder(), Holder::Box(_)));
+        assert_eq!(making_shown(&app), Some(menu), "the view stays to say why");
+        assert!(
+            matches!(app.sidebar.making(menu), Some(Shown::Unmade(_))),
+            "the making failed in its view"
+        );
+
+        let now = next();
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.over.is_none(), "esc closes the box");
+        let shown = right_text(&mut app, now);
+        let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("so no agent starts there; w opens it once #7 is pasted again"),
+            "{shown}"
         );
     }
 

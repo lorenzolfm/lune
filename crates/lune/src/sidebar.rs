@@ -2260,6 +2260,12 @@ pub enum Asked {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    Free,
+    Boxed,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum MakingFirst {
     Pull(Asking),
@@ -3462,12 +3468,17 @@ impl Sidebar {
         self.edit(|state| state.pruned(menu, pruned))
     }
 
-    pub fn pulled(&mut self, menu: MenuId, found: Result<Found, String>) -> Asked {
-        self.edit(|state| state.pulled(menu, found))
+    pub fn pulled(&mut self, menu: MenuId, found: Result<Found, String>, room: Room) -> Asked {
+        self.edit(|state| state.pulled(menu, found, room))
     }
 
-    pub fn issue_resolved(&mut self, menu: MenuId, resolved: Result<Link, String>) -> Asked {
-        self.edit(|state| state.issue_resolved(menu, resolved))
+    pub fn issue_resolved(
+        &mut self,
+        menu: MenuId,
+        resolved: Result<Link, String>,
+        room: Room,
+    ) -> Asked {
+        self.edit(|state| state.issue_resolved(menu, resolved, room))
     }
 
     pub fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
@@ -6620,7 +6631,7 @@ impl SidebarState {
         }
     }
 
-    fn making_did(&mut self, menu: MenuId, taken: Taken, did: Did) -> Asked {
+    fn making_did(&mut self, menu: MenuId, taken: Taken, did: Did, room: Room) -> Asked {
         if let Did::Stays(stays, _) = &did {
             assert_eq!(stays.number(), menu, "a making's menu stays its own");
         }
@@ -6636,7 +6647,7 @@ impl SidebarState {
             }
             Did::Stays(Menu::Interactive(asks), wants) => {
                 let free = matches!(self.mode, Mode::Idle);
-                let floats = shown && free;
+                let floats = shown && free && room == Room::Free;
                 match asks.wrong().map(str::to_owned) {
                     Some(wrong) if floats => {
                         self.unmake_here(menu, wrong);
@@ -6686,7 +6697,7 @@ impl SidebarState {
                         self.keep_waiting(taken, waiting);
                         then.asked(menu)
                     }
-                    Err(why) => self.making_did(menu, taken, Did::Closed(Done::Wrong(why))),
+                    Err(why) => self.making_did(menu, taken, Did::Closed(Done::Wrong(why)), room),
                 }
             }
             Did::Closed(Done::Go(on, place)) if shown => {
@@ -7277,7 +7288,7 @@ impl SidebarState {
         }
     }
 
-    fn pulled(&mut self, menu: MenuId, found: Result<Found, String>) -> Asked {
+    fn pulled(&mut self, menu: MenuId, found: Result<Found, String>, room: Room) -> Asked {
         let Some((waiting, taken)) = self.take_waited(menu, WaitingMenu::pulling) else {
             return Asked::Nothing;
         };
@@ -7290,10 +7301,15 @@ impl SidebarState {
             Watched::Behind
         };
         let did = waiting.pulled(found, watched);
-        self.making_did(menu, taken, did)
+        self.making_did(menu, taken, did, room)
     }
 
-    fn issue_resolved(&mut self, menu: MenuId, resolved: Result<Link, String>) -> Asked {
+    fn issue_resolved(
+        &mut self,
+        menu: MenuId,
+        resolved: Result<Link, String>,
+        room: Room,
+    ) -> Asked {
         let resolved_issue = self.take_into(menu, WaitingMenu::into_resolved_issue);
         let Some(((number, context, issue, pulls), taken)) = resolved_issue else {
             return Asked::Nothing;
@@ -7305,6 +7321,7 @@ impl SidebarState {
                     number,
                     taken,
                     Did::Closed(Done::Wrong(format!("menu: #{issue}: {why}"))),
+                    room,
                 );
             }
         };
@@ -7319,7 +7336,7 @@ impl SidebarState {
             };
         }
         let pulling = WaitingMenu::start_pull(number, context, work, pulls);
-        self.making_did(number, taken, Did::Pulls(pulling))
+        self.making_did(number, taken, Did::Pulls(pulling), room)
     }
 
     fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
@@ -16622,7 +16639,8 @@ mod tests {
                 Ok(Found {
                     on: Machine::Local,
                     ready
-                })
+                }),
+                Room::Free,
             ),
             asked
         );
@@ -16670,14 +16688,14 @@ mod tests {
             "{lines:?}"
         );
         let made = |asked: &Asked| matches!(asked, Asked::Make { menu, .. } if *menu == number);
-        let asked = sidebar.pulled(number, Ok(found(At::Unopened)));
+        let asked = sidebar.pulled(number, Ok(found(At::Unopened)), Room::Free);
         assert!(made(&asked), "{asked:?}");
         assert_eq!(sidebar.made_for(number), Some(Held::Kept));
         assert!(sidebar.working.is_empty());
 
         let there = || At::There(terminal_place("older", 1, 0, 4));
         let mut sidebar = pulling('w');
-        let asked = sidebar.pulled(number, Ok(found(there())));
+        let asked = sidebar.pulled(number, Ok(found(there())), Room::Free);
         assert!(
             matches!(asked, Asked::Go { .. }),
             "its view goes there: {asked:?}"
@@ -16686,7 +16704,10 @@ mod tests {
 
         let mut sidebar = pulling('w');
         assert!(sidebar.shown_making(None));
-        assert_eq!(sidebar.pulled(number, Ok(found(there()))), Asked::Nothing);
+        assert_eq!(
+            sidebar.pulled(number, Ok(found(there())), Room::Free),
+            Asked::Nothing
+        );
         assert_eq!(
             sidebar.notices.newest(),
             Some("menu: older:4 has it; nobody went")
@@ -16815,7 +16836,7 @@ mod tests {
         assert!(matches!(then, MakingFirst::ResolveIssue { .. }), "{then:?}");
         assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
         assert_eq!(
-            sidebar.issue_resolved(menu, Ok(link)),
+            sidebar.issue_resolved(menu, Ok(link), Room::Free),
             Asked::ShowMaking(first),
             "the second goes to the first's view"
         );
@@ -16851,7 +16872,10 @@ mod tests {
         );
         assert_eq!(sidebar.making_here(), None, "lune shows another view");
 
-        assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
+        assert_eq!(
+            sidebar.issue_resolved(menu, Ok(link), Room::Free),
+            Asked::Nothing
+        );
         assert!(
             sidebar
                 .notices
@@ -17033,7 +17057,7 @@ mod tests {
         assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
         assert_eq!(sidebar.open().map(Menu::number), Some(MenuId::of(2)));
         assert_eq!(
-            sidebar.pulled(MenuId::of(1), Err("gh failed".to_owned())),
+            sidebar.pulled(MenuId::of(1), Err("gh failed".to_owned()), Room::Free),
             Asked::Nothing
         );
         assert_eq!(
@@ -17128,6 +17152,7 @@ mod tests {
                     on: Machine::Local,
                     ready,
                 }),
+                Room::Free,
             );
             (
                 matches!(asked, Asked::Make { .. }),
@@ -17181,6 +17206,7 @@ mod tests {
                     on: Machine::Local,
                     ready,
                 }),
+                Room::Free,
             );
             assert_eq!(asked, Asked::Nothing);
             assert!(
@@ -17370,6 +17396,7 @@ mod tests {
                     on: Machine::Local,
                     ready,
                 }),
+                Room::Free,
             );
             (sidebar, number, asked)
         };
@@ -17410,6 +17437,7 @@ mod tests {
                 on: Machine::Local,
                 ready,
             }),
+            Room::Free,
         );
         assert_eq!(asked, Asked::Nothing);
         assert!(sidebar.working.is_empty());
@@ -19801,6 +19829,7 @@ mod tests {
                 on: on.clone(),
                 ready,
             }),
+            Room::Free,
         );
         assert!(
             matches!(&asked, Asked::Make { on: there, .. } if *there == on),
@@ -19881,6 +19910,7 @@ mod tests {
                 on: nixos.clone(),
                 ready,
             }),
+            Room::Free,
         );
         let there = |asked: &Asked| matches!(asked, Asked::Make { on, .. } if *on == nixos);
         assert!(there(&asked), "{asked:?}");
@@ -21683,7 +21713,7 @@ mod tests {
         );
 
         assert_eq!(
-            sidebar.pulled(menu, Err("it failed".to_owned())),
+            sidebar.pulled(menu, Err("it failed".to_owned()), Room::Free),
             Asked::Nothing
         );
         assert_eq!(row(&sidebar), Some((true, true)));
