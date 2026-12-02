@@ -4589,7 +4589,7 @@ impl FlowRegistry {
 
     fn describe_ahead(holder: Option<(std::num::NonZeroU32, bool)>, ahead_count: usize) -> String {
         let first = |number: std::num::NonZeroU32, asks| {
-            let pull = lune_protocol::github::pull_number(number.get());
+            let pull = lune_protocol::github::PullNumber::new(number);
             if asks {
                 format!("{pull} lands first, once you merge it")
             } else {

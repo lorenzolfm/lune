@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_protocol::github::{issue_number, pull_number};
+use lune_protocol::github::WorkNumber;
 use lune_protocol::said::Said;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -692,8 +692,8 @@ impl Marked {
             }
             if !self.marked.insert(item) {
                 let numbered = match item {
-                    Item::Issue(number) => issue_number(number.get()),
-                    Item::Pull(number) => pull_number(number.get()),
+                    Item::Issue(number) => WorkNumber::issue(number),
+                    Item::Pull(number) => WorkNumber::pull(number),
                 };
                 return Err(format!("marked: {numbered} is among the {kind} twice"));
             }
@@ -767,16 +767,18 @@ impl Marked {
     }
 
     fn line(&self) -> Option<String> {
-        let listed = |kind: &str, format: fn(u32) -> String, numbers: Vec<NonZeroU32>| {
-            let numbers: Vec<String> = numbers.iter().map(|number| format(number.get())).collect();
+        let listed = |kind: &str, numbers: Vec<WorkNumber>| {
             let (last, rest) = numbers.split_last()?;
             Some(match rest {
                 [] => format!("{kind} {last}"),
-                rest => format!("{kind}s {} and {last}", rest.join(", ")),
+                rest => {
+                    let rest: Vec<String> = rest.iter().map(ToString::to_string).collect();
+                    format!("{kind}s {} and {last}", rest.join(", "))
+                }
             })
         };
-        let issues = listed("issue", issue_number, self.issues().collect());
-        let pulls = listed("pull request", pull_number, self.pulls().collect());
+        let issues = listed("issue", self.issues().map(WorkNumber::issue).collect());
+        let pulls = listed("pull request", self.pulls().map(WorkNumber::pull).collect());
         let marked = match (issues, pulls) {
             (None, None) => return None,
             (Some(one), None) | (None, Some(one)) => one,

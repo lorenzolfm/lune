@@ -167,18 +167,15 @@ fn listed(plan: &Plan) -> Vec<String> {
         .max()
         .unwrap_or(0);
     let goes = plan.goes.iter().map(|goes| {
-        let (name, number) = (name_of(&goes.folder), github::pull_number(goes.number));
+        let (name, pull) = (name_of(&goes.folder), github::PullNumber::of(goes.number));
         let bytes = goes.bytes.map_or("?".to_owned(), size);
-        format!(
-            "delete {name:<width$}  {number}  {bytes}  {}",
-            with_it(goes)
-        )
+        format!("delete {name:<width$}  {pull}  {bytes}  {}", with_it(goes))
     });
     let kept = plan.kept.iter().map(|kept| {
         format!(
             "keep {} {}: {}",
             name_of(&kept.folder),
-            github::pull_number(kept.number),
+            github::PullNumber::of(kept.number),
             kept.why
         )
     });

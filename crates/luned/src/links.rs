@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
-use lune_protocol::github::{IssuePage, NameWithOwner, PullPage, issue_number, pull_number};
+use lune_protocol::github::{IssuePage, NameWithOwner, PullPage, WorkNumber};
 use lune_protocol::said::Said;
 use tokio::time::timeout_at;
 use tonic::{Code, Status};
@@ -165,11 +165,16 @@ impl Link {
     }
 
     #[must_use]
-    pub fn tab(&self) -> String {
+    pub fn label(&self) -> WorkNumber {
         match self.kind {
-            Kind::Pull => pull_number(self.number.get()),
-            Kind::Issue => issue_number(self.number.get()),
+            Kind::Pull => WorkNumber::pull(self.number),
+            Kind::Issue => WorkNumber::issue(self.number),
         }
+    }
+
+    #[must_use]
+    pub fn tab(&self) -> String {
+        self.label().to_string()
     }
 
     #[must_use]
@@ -229,7 +234,7 @@ fn url_is_of(
 
 impl fmt::Display for Link {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}{}", self.repository(), self.tab())
+        write!(f, "{}{}", self.repository, self.label())
     }
 }
 

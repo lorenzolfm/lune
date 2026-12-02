@@ -83,7 +83,7 @@ fn issue_link(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link,
     let remote = remotes.into_iter().next().ok_or_else(|| {
         format!(
             "no GitHub remote in {dir} for {}",
-            github::issue_number(number.get())
+            github::IssueNumber::new(number)
         )
     })?;
     Ok(remote.on.issue(number))

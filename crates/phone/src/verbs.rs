@@ -6,7 +6,9 @@ use crate::api::{
     prunes_response, rebase_response, waiting_response,
 };
 use lune_protocol::CONFLICTED_NAMED_MAX;
-use lune_protocol::github::{Mergeability as WireMergeability, issue_number, pull_number};
+use lune_protocol::github::{
+    IssueNumber, Mergeability as WireMergeability, PullNumber, WorkNumber,
+};
 use lune_protocol::work::{LABELS_MAX, check_full, check_name, check_title};
 
 use crate::model::TerminalKey;
@@ -189,19 +191,31 @@ impl Listed {
     }
 }
 
+#[uniffi::export]
+#[must_use]
+pub fn pull_number(number: u32) -> String {
+    PullNumber::of(number).to_string()
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn issue_number(number: u32) -> String {
+    IssueNumber::of(number).to_string()
+}
+
 impl Issue {
     fn of(said: list_work_response::Issue) -> Result<Issue, Unanswered> {
         let number = NonZeroU32::new(said.number)
             .ok_or_else(|| Unanswered::unread("an issue or pull request of number 0"))?;
-        let numbered = issue_number(number.get());
-        check_title(&numbered, &said.title).map_err(Unanswered::unread)?;
+        let numbered = WorkNumber::issue(number);
+        check_title(numbered, &said.title).map_err(Unanswered::unread)?;
         if said.labels.len() > LABELS_MAX {
             return Err(Unanswered::unread(format!(
                 "{numbered} has more than {LABELS_MAX} labels"
             )));
         }
         for label in &said.labels {
-            check_name(&numbered, "a label", label).map_err(Unanswered::unread)?;
+            check_name(numbered, "a label", label).map_err(Unanswered::unread)?;
         }
         Ok(Issue {
             number: number.get(),
@@ -223,11 +237,11 @@ impl Pull {
         } = said;
         let number = NonZeroU32::new(number)
             .ok_or_else(|| Unanswered::unread("an issue or pull request of number 0"))?;
-        let numbered = pull_number(number.get());
-        check_title(&numbered, &title).map_err(Unanswered::unread)?;
-        check_name(&numbered, "its branch", &branch).map_err(Unanswered::unread)?;
+        let numbered = WorkNumber::pull(number);
+        check_title(numbered, &title).map_err(Unanswered::unread)?;
+        check_name(numbered, "its branch", &branch).map_err(Unanswered::unread)?;
         if let Some(author) = &author {
-            check_name(&numbered, "its author", author).map_err(Unanswered::unread)?;
+            check_name(numbered, "its author", author).map_err(Unanswered::unread)?;
         }
         let mergeability = Mergeability::of(mergeability)?;
         Ok(Pull {
@@ -750,5 +764,11 @@ mod tests {
                 "expected unread error, got {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn phone_formats_pull_and_issue_numbers_from_protocol() {
+        assert_eq!(pull_number(42), "!42");
+        assert_eq!(issue_number(42), "#42");
     }
 }

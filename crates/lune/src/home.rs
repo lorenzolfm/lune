@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+#[cfg(test)]
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -486,14 +487,16 @@ impl Home {
             }
             Shown::Listed { work, .. } => work,
         };
-        let pull_numbered = |number: NonZeroU32| github::pull_number(number.get());
-        let issue_numbered = |number: NonZeroU32| github::issue_number(number.get());
         let number_width = work
             .issues()
             .open()
             .iter()
-            .map(|it| issue_numbered(it.number).len())
-            .chain(work.pulls().iter().map(|it| pull_numbered(it.number).len()))
+            .map(|it| github::IssueNumber::new(it.number).width())
+            .chain(
+                work.pulls()
+                    .iter()
+                    .map(|it| github::PullNumber::new(it.number).width()),
+            )
             .max()
             .unwrap_or(0);
         let (mut lines, mut at) = (Vec::new(), None);
@@ -531,10 +534,11 @@ impl Home {
             } else {
                 Side::Plain(pull.branch.as_str())
             };
+            let pull_label = github::PullNumber::new(pull.number).to_string();
             lines.push(row(
                 width,
                 (here, marked),
-                (&pull_numbered(pull.number), number_width),
+                (&pull_label, number_width),
                 &pull.title,
                 side,
             ));
@@ -560,10 +564,11 @@ impl Home {
             at = at.or(here.then_some(lines.len()));
             let marked = self.marked.contains(&Item::Issue(issue.number));
             let side = issue.labels.join(", ");
+            let issue_label = github::IssueNumber::new(issue.number).to_string();
             lines.push(row(
                 width,
                 (here, marked),
-                (&issue_numbered(issue.number), number_width),
+                (&issue_label, number_width),
                 &issue.title,
                 Side::Plain(&side),
             ));

@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,9 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use lune_domain::flows::GitOid;
+use lune_protocol::github::PullNumber;
 #[cfg(test)]
 use lune_protocol::github::State;
-use lune_protocol::github::pull_number;
 
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
 use crate::core;
@@ -655,7 +656,7 @@ pub(crate) fn plan(
         };
         let pushed = match (remotes.pushed(target.as_ref(), &pulled), merged_into) {
             (Pushed::Goes(_), Some(merged)) => {
-                Pushed::Stays(format!("{} was merged into it", pull_number(merged)))
+                Pushed::Stays(format!("{} was merged into it", PullNumber::new(merged)))
             }
             (pushed, _) => pushed,
         };
@@ -682,7 +683,7 @@ type Going<'a> = (OnBranch<'a>, Pulled, Option<RemoteBranch>);
 
 enum Others {
     Need(String),
-    MergedInto(u32),
+    MergedInto(NonZeroU32),
     Leave,
 }
 
@@ -696,7 +697,7 @@ fn others_of(
     if let Some(open) = asker.open_on_parent(dir, common, on.branch)? {
         return Ok(Others::Need(format!(
             "{} is open on its parent",
-            pull_number(open)
+            PullNumber::new(open)
         )));
     }
     let Some(repository) = &pulled.head_repository else {
@@ -704,7 +705,7 @@ fn others_of(
     };
     Ok(
         match github::based_on(dir, repository, &pulled.head_name)? {
-            Based::Open(open) => Others::Need(format!("{} is based on it", pull_number(open))),
+            Based::Open(open) => Others::Need(format!("{} is based on it", PullNumber::new(open))),
             Based::Merged(merged) => Others::MergedInto(merged),
             Based::Neither => Others::Leave,
         },

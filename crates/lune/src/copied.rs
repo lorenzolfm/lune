@@ -101,10 +101,10 @@ impl Copied {
     pub fn said(&self, room: usize) -> String {
         match self {
             Copied::Link(Kind::Pull, number) => {
-                format!("copied {}", github::pull_number(number.get()))
+                format!("copied {}", github::PullNumber::new(*number))
             }
             Copied::Link(Kind::Issue, number) => {
-                format!("copied {}", github::issue_number(number.get()))
+                format!("copied {}", github::IssueNumber::new(*number))
             }
             Copied::Text(text) => text.said(room),
         }

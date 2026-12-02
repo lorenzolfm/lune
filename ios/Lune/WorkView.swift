@@ -122,15 +122,12 @@ private enum WorkKind {
     case issue
     case pull
 
-    var prefix: String {
-        switch self {
-        case .issue: "#"
-        case .pull: "!"
-        }
-    }
-
     func format(_ number: UInt32) -> String {
-        "\(prefix)\(number)"
+        precondition(number > 0, "work item number must be non-zero")
+        switch self {
+        case .issue: return issueNumber(number: number)
+        case .pull: return pullNumber(number: number)
+        }
     }
 }
 

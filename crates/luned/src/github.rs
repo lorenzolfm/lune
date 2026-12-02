@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
+use std::num::NonZeroU32;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -503,12 +504,10 @@ impl Asker {
         dir: &str,
         repository: &Directory,
         branch: &str,
-    ) -> Result<Option<u32>, String> {
+    ) -> Result<Option<NonZeroU32>, String> {
         let found = in_parent(dir, repository, branch, &self.forks)?;
         let open = |found: &Pulled| found.pull_request.is_open();
-        Ok(found
-            .filter(open)
-            .map(|found| found.pull_request.number().get()))
+        Ok(found.filter(open).map(|found| found.pull_request.number()))
     }
 }
 
@@ -530,14 +529,14 @@ pub fn default_branch(dir: &str) -> Result<String, String> {
 
 #[derive(Deserialize)]
 struct Numbered {
-    number: u32,
+    number: NonZeroU32,
     state: Stands,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Based {
-    Open(u32),
-    Merged(u32),
+    Open(NonZeroU32),
+    Merged(NonZeroU32),
     Neither,
 }
 

@@ -16,8 +16,8 @@ pub fn prompt(page: &PullPage, failing: &Failing) -> String {
         pending,
         ..
     } = failing;
-    let (number, url) = (page.short(), page.url());
-    let asks = format!("Fix the checks that failed on pull request {number}, {url}, at its head");
+    let (pull, url) = (page.label(), page.url());
+    let asks = format!("Fix the checks that failed on pull request {pull}, {url}, at its head");
     let mut said = vec![format!("{asks} {head}.")];
     said.extend(failed.iter().map(|Failed { name, link, log }| match log {
         Log::Kept(Kept {

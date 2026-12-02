@@ -2025,11 +2025,11 @@ fn open_pull_page(pull_request: Option<&PullRequest>, subject: &str) -> Result<P
             "menu: gh has found no pull request of {subject}'s branch"
         ));
     };
-    let number = page.short();
+    let pull = page.label();
     match state {
         State::Open { .. } => Ok(page.clone()),
-        State::Merged => Err(format!("menu: {number} is merged")),
-        State::Closed => Err(format!("menu: {number} is closed")),
+        State::Merged => Err(format!("menu: {pull} is merged")),
+        State::Closed => Err(format!("menu: {pull} is closed")),
     }
 }
 
@@ -2042,7 +2042,7 @@ fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<Link, String> 
     Link::of_pull(&pull_request.page).ok_or_else(|| {
         format!(
             "{}: luned says no link of it on github.com",
-            pull_request.page.short()
+            pull_request.page.label()
         )
     })
 }
@@ -2054,7 +2054,7 @@ fn github_issue_link(issue: Option<&Issue>) -> Result<Link, String> {
     Link::of_issue(&issue.page).ok_or_else(|| {
         format!(
             "{}: luned says no link of it on github.com",
-            issue.page.short()
+            issue.page.label()
         )
     })
 }
@@ -3174,7 +3174,7 @@ impl WaitingMenu {
             context,
             stage,
         };
-        let of = github::issue_number(issue.get());
+        let of = github::IssueNumber::new(issue).to_string();
         Pulling { waiting, first, of }
     }
 
@@ -3286,10 +3286,10 @@ impl WaitingMenu {
             WaitingStage::Sweeping { .. } => sweeping(self.context.repository_name()),
             WaitingStage::Pruning { count, .. } => pruning(*count),
             WaitingStage::Reading { ended, .. } => reading(ended),
-            WaitingStage::Fetching { page, .. } => fetching(page.number()),
+            WaitingStage::Fetching { page, .. } => fetching(page),
             WaitingStage::Rebasing { branch, .. } => rebasing(branch),
             WaitingStage::ResolvingIssue { number, .. } => {
-                format!("Finding {}…", github::issue_number(number.get()))
+                format!("Finding {}…", github::IssueNumber::new(*number))
             }
             WaitingStage::Pulling { work, pulls } => match pulls.pull().wanted(Asks::of(work)) {
                 Wanted::AtHead => format!("Syncing {}…", work.tab()),
@@ -3588,11 +3588,11 @@ impl WaitingMenu {
                 Wants::Nothing,
             );
         };
-        let number = page.short();
+        let pull = page.label();
         let failing = match checks {
             Ok(failing) => failing,
             Err(why) => {
-                return Did::Closed(Done::Wrong(format!("menu: the checks of {number}: {why}")));
+                return Did::Closed(Done::Wrong(format!("menu: the checks of {pull}: {why}")));
             }
         };
         if failing.failed.is_empty() {
@@ -3602,14 +3602,14 @@ impl WaitingMenu {
                 pending => format!(", and {pending} have yet to end"),
             };
             return Did::Closed(Done::Wrong(format!(
-                "menu: no check failed on the head of {number}{pending}"
+                "menu: no check failed on the head of {pull}{pending}"
             )));
         }
         let prompt = checks::prompt(&page, &failing);
         let files = checks::files(&failing);
         let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
             Ok(argv) => Opens::Command(argv),
-            Err(why) => return unstarted(format!("the checks of {number}"), &why),
+            Err(why) => return unstarted(format!("the checks of {pull}"), &why),
         };
         let on = context.machine().clone();
         match resolves {
@@ -3716,7 +3716,7 @@ impl WaitingMenu {
             WaitingStage::ResolvingIssue { dir, number, .. } => {
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
                 (
-                    github::issue_number(number.get()),
+                    github::IssueNumber::new(*number).to_string(),
                     sidebar::short_cwd(dir.as_str()),
                     body,
                     keyed(width, &[(Hint::Esc, "Close")]),
@@ -4047,11 +4047,8 @@ fn reading(ended: &Ended) -> String {
     format!("Reading what `{}` printed…", ended.command.as_str())
 }
 
-fn fetching(number: NonZeroU32) -> String {
-    format!(
-        "Asking gh about the checks of {}…",
-        github::pull_number(number.get())
-    )
+fn fetching(page: &PullPage) -> String {
+    format!("Asking gh about the checks of {}…", page.label())
 }
 
 fn rebasing(branch: &Said) -> String {
@@ -4156,7 +4153,7 @@ fn goes_lines(goes: &[prunes::Goes], width: usize, room: usize) -> Vec<Line<'sta
     };
     let numbers: Vec<String> = goes
         .iter()
-        .map(|goes| github::pull_number(goes.number))
+        .map(|goes| github::PullNumber::of(goes.number).to_string())
         .collect();
     let size = |goes: &prunes::Goes| goes.bytes.map_or("?".to_owned(), prune::size);
     let sizes: Vec<String> = goes.iter().map(size).collect();

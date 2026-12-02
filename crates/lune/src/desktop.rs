@@ -63,7 +63,7 @@ impl Told {
             Ok(filed) => Told {
                 title: format!(
                     "Filed {} in {repository}",
-                    github::issue_number(filed.number().get())
+                    github::IssueNumber::new(filed.number())
                 ),
                 body: filed.title().to_owned(),
                 came: Came::Filed(filed.link().clone()),

@@ -1228,7 +1228,7 @@ impl Number {
         })
     }
 
-    fn number(&self) -> NonZeroU32 {
+    fn get(&self) -> NonZeroU32 {
         match self {
             Number::Linked(link) => link.number(),
             Number::Unlinked(number) => *number,
@@ -1260,8 +1260,11 @@ impl IssueNumbered {
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
+        if let Some(link) = self.number.link() {
+            assert_eq!(link.kind(), links::Kind::Issue);
+        }
         let shown = Span::styled(
-            github::issue_number(self.number.number().get()),
+            github::IssueNumber::new(self.number.get()).to_string(),
             Style::new().fg(self.colour()),
         );
         let others = (self.others != github::Others::NONE).then(|| {
@@ -1274,7 +1277,10 @@ impl IssueNumbered {
 
 impl Numbered {
     fn shown(&self) -> String {
-        github::pull_number(self.number.number().get())
+        if let Some(link) = self.number.link() {
+            assert_eq!(link.kind(), links::Kind::Pull);
+        }
+        github::PullNumber::new(self.number.get()).to_string()
     }
 
     fn link(&self) -> Option<&Link> {
@@ -4816,7 +4822,7 @@ impl SidebarState {
                 let (number, title) = (filed.number(), filed.title());
                 self.filed = Some(format!(
                     "filed {} in {repository}: {title}; link copied",
-                    github::issue_number(number.get())
+                    github::IssueNumber::new(number)
                 ));
             }
             Err(Unfiled::Refused(why)) => {
@@ -6908,7 +6914,7 @@ impl SidebarState {
         self.waiting_menus()
             .filter_map(WaitingMenu::resolving)
             .any(|(at, issue)| at == dir && issue == number)
-            .then(|| format!("{} is on its way", github::issue_number(number.get())))
+            .then(|| format!("{} is on its way", github::IssueNumber::new(number)))
     }
 
     fn shown_on_its_way(&self, is: impl Fn(&WaitingMenu) -> bool) -> Asked {
@@ -7326,7 +7332,7 @@ impl SidebarState {
                     taken,
                     Did::Closed(Done::Wrong(format!(
                         "menu: {}: {why}",
-                        github::issue_number(issue.get())
+                        github::IssueNumber::new(issue)
                     ))),
                     room,
                 );

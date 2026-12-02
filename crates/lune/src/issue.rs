@@ -385,7 +385,7 @@ pub fn on_quit(to: &OnGitHub, words: &str, filed: &Result<Filed, Unfiled>) -> St
             let (number, title, url) = (filed.number(), filed.title(), filed.link().url());
             format!(
                 "lune: filed {} in {to}: {title}\n{url}",
-                github::issue_number(number.get())
+                github::IssueNumber::new(number)
             )
         }
         Err(Unfiled::Refused(why)) => {

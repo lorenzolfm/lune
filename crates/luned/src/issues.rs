@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-use lune_protocol::github::{NameWithOwner, issue_number};
+use lune_protocol::github::{IssueNumber, NameWithOwner};
 use lune_protocol::said::Said;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -534,7 +534,7 @@ impl Filed {
         if title.is_empty() {
             return Err(format!(
                 "issue {} has no title",
-                issue_number(link.number().get())
+                IssueNumber::new(link.number())
             ));
         }
         Ok(Filed { link, title })

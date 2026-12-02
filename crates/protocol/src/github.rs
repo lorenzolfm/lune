@@ -37,15 +37,98 @@ pub const ISSUE_PREFIX: char = '#';
 
 const _: () = assert!(PULL_REQUESTS_MAX > 0);
 const _: () = assert!(PULL_PREFIX != ISSUE_PREFIX);
+const _: () = assert!(PULL_PREFIX.is_ascii_graphic());
+const _: () = assert!(ISSUE_PREFIX.is_ascii_graphic());
 
-#[must_use]
-pub fn pull_number(number: u32) -> String {
-    format!("{PULL_PREFIX}{number}")
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PullNumber(NonZeroU32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IssueNumber(NonZeroU32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkNumber {
+    Issue(IssueNumber),
+    Pull(PullNumber),
 }
 
-#[must_use]
-pub fn issue_number(number: u32) -> String {
-    format!("{ISSUE_PREFIX}{number}")
+impl PullNumber {
+    #[must_use]
+    pub const fn new(number: NonZeroU32) -> PullNumber {
+        PullNumber(number)
+    }
+
+    #[must_use]
+    pub fn of(number: u32) -> PullNumber {
+        assert!(number > 0, "pull request number must be non-zero");
+        PullNumber(NonZeroU32::new(number).expect("checked non-zero"))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn width(self) -> usize {
+        1 + self.0.get().ilog10() as usize + 1
+    }
+}
+
+impl IssueNumber {
+    #[must_use]
+    pub const fn new(number: NonZeroU32) -> IssueNumber {
+        IssueNumber(number)
+    }
+
+    #[must_use]
+    pub fn of(number: u32) -> IssueNumber {
+        assert!(number > 0, "issue number must be non-zero");
+        IssueNumber(NonZeroU32::new(number).expect("checked non-zero"))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn width(self) -> usize {
+        1 + self.0.get().ilog10() as usize + 1
+    }
+}
+
+impl WorkNumber {
+    #[must_use]
+    pub const fn issue(number: NonZeroU32) -> WorkNumber {
+        WorkNumber::Issue(IssueNumber::new(number))
+    }
+
+    #[must_use]
+    pub const fn pull(number: NonZeroU32) -> WorkNumber {
+        WorkNumber::Pull(PullNumber::new(number))
+    }
+}
+
+impl fmt::Display for PullNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{PULL_PREFIX}{}", self.0)
+    }
+}
+
+impl fmt::Display for IssueNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{ISSUE_PREFIX}{}", self.0)
+    }
+}
+
+impl fmt::Display for WorkNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorkNumber::Issue(number) => fmt::Display::fmt(number, f),
+            WorkNumber::Pull(number) => fmt::Display::fmt(number, f),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,8 +326,8 @@ impl PullPage {
     }
 
     #[must_use]
-    pub fn short(&self) -> String {
-        pull_number(self.number.get())
+    pub const fn label(&self) -> PullNumber {
+        PullNumber::new(self.number)
     }
 
     #[must_use]
@@ -529,8 +612,8 @@ impl IssuePage {
     }
 
     #[must_use]
-    pub fn short(&self) -> String {
-        issue_number(self.number.get())
+    pub const fn label(&self) -> IssueNumber {
+        IssueNumber::new(self.number)
     }
 
     #[must_use]
@@ -735,9 +818,9 @@ impl<'a, T: ByDir> Parsed<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Checks, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssuePage, IssueState, Mergeability,
-        NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues,
-        ParsedPullRequests, PullPage, PullRequest, State, Verdict, issue_number, pull_number, v1,
+        Checks, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssueNumber, IssuePage, IssueState,
+        Mergeability, NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues,
+        ParsedPullRequests, PullNumber, PullPage, PullRequest, State, Verdict, WorkNumber, v1,
     };
 
     #[test]
@@ -1272,13 +1355,38 @@ mod tests {
 
     #[test]
     fn a_pull_request_number_and_an_issue_number_look_different() {
-        assert_eq!(pull_number(123), "!123");
-        assert_eq!(issue_number(123), "#123");
-        assert_ne!(pull_number(123), issue_number(123));
+        let pull_id = PullNumber::of(123);
+        let issue_id = IssueNumber::of(123);
+        assert_eq!(pull_id.to_string(), "!123");
+        assert_eq!(issue_id.to_string(), "#123");
+        assert_ne!(pull_id.to_string(), issue_id.to_string());
+        assert_eq!(pull_id.width(), pull_id.to_string().len());
+        assert_eq!(issue_id.width(), issue_id.to_string().len());
+        assert_eq!(PullNumber::of(1).width(), 2);
+        assert_eq!(
+            PullNumber::of(u32::MAX).width(),
+            PullNumber::of(u32::MAX).to_string().len()
+        );
+        assert_eq!(WorkNumber::Pull(pull_id).to_string(), "!123");
+        assert_eq!(WorkNumber::Issue(issue_id).to_string(), "#123");
         let pull = PullPage::parse("https://github.com/o/r/pull/123").unwrap();
         let issue = IssuePage::parse("https://github.com/o/r/issues/123").unwrap();
-        assert_eq!(pull.short(), "!123");
-        assert_eq!(issue.short(), "#123");
-        assert_ne!(pull.short(), issue.short());
+        assert_eq!(pull.label(), pull_id);
+        assert_eq!(issue.label(), issue_id);
+        assert_eq!(pull.label().to_string(), "!123");
+        assert_eq!(issue.label().to_string(), "#123");
+        assert_ne!(pull.label().to_string(), issue.label().to_string());
+    }
+
+    #[test]
+    #[should_panic(expected = "pull request number must be non-zero")]
+    fn pull_number_rejects_zero() {
+        let _ = PullNumber::of(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "issue number must be non-zero")]
+    fn issue_number_rejects_zero() {
+        let _ = IssueNumber::of(0);
     }
 }
