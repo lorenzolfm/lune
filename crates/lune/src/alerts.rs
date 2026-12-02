@@ -8,7 +8,6 @@ use lune_protocol::said::Said;
 use luned::api::Agent;
 use luned::log;
 use luned::transcripts::{Reading, SessionId, TAILS_BYTES, TranscriptEnd, Turn, on_what, one_line};
-use serde_json::Value;
 
 use crate::brief;
 use crate::host::{Event, Events};
@@ -648,7 +647,7 @@ impl Alert {
             }
             (Want::Wait(Wait::Permission), None, tool) => {
                 let body = match tool {
-                    Some((name, input)) => match run_on(input) {
+                    Some((name, input)) => match on_what(input) {
                         Some(what) => format!("{name}: {what}"),
                         None => name.to_owned(),
                     },
@@ -667,7 +666,7 @@ impl Alert {
                             | "request_user_input_async"
                     )
                 });
-                let question = asked.and_then(|(_, input)| run_on(input));
+                let question = asked.and_then(|(_, input)| on_what(input));
                 (
                     Kind::Asked,
                     question.unwrap_or("Waiting on your answer").to_owned(),
@@ -712,10 +711,6 @@ impl Alert {
             sound: sound.filter(|_| !due.again),
         }
     }
-}
-
-fn run_on(input: &Value) -> Option<&str> {
-    on_what(input).filter(|what| !what.trim().is_empty())
 }
 
 #[derive(Debug)]
@@ -773,7 +768,7 @@ pub fn read(due: Due, events: &Events) -> Option<Read> {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use luned::Destination;
     use luned::api::agent::{ReportedStatus, Status as Reported, WaitingFor as Waits};
@@ -1613,6 +1608,16 @@ mod tests {
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "Finished the rollout reader.")
+        );
+
+        let blank_tool = codex_end(&[call("c5", "   ", "{}")]);
+        let alert = Alert::of(
+            &due(Want::Wait(Wait::Permission), Machine::Local),
+            Some(&blank_tool),
+        );
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Permission, "Waiting on your permission")
         );
     }
 

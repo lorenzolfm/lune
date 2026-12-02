@@ -26,6 +26,10 @@ pub const STEPS_MAX: usize = 64;
 
 const PI_ENTRIES_MAX: usize = 1 << 16;
 
+const TURN_CALLS_MAX: usize = 256;
+
+const PATCH_LINES_MAX: usize = 64;
+
 pub(crate) const TITLE_CHARS: usize = 120;
 const ASKED_CHARS: usize = 500;
 const STEP_CHARS: usize = 300;
@@ -94,6 +98,8 @@ const _: () = assert!(TAILS_BYTES as u64 <= WINDOW_BYTES);
 const _: () = assert!(SESSION_ID_BYTES_MAX >= 36);
 const _: () = assert!(PATH_BYTES_MAX > 1);
 const _: () = assert!(STEPS_MAX > 0);
+const _: () = assert!(TURN_CALLS_MAX > 0);
+const _: () = assert!(PATCH_LINES_MAX > 0);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folders {
@@ -741,13 +747,22 @@ impl Lookup {
         match self {
             Lookup::Whole(found) => Ok(found.get(id)),
             Lookup::Partial { found, why } => found.get(id).map(Some).ok_or(why.as_str()),
-            Lookup::PerId { found, unread } => match found.get(id) {
-                Some(path) => Ok(Some(path)),
-                None => match unread.get(id) {
-                    Some(why) => Err(why.as_str()),
-                    None => Ok(None),
-                },
-            },
+            Lookup::PerId { found, unread } => {
+                assert!(!unread.is_empty(), "PerId holds at least one unread id");
+                match found.get(id) {
+                    Some(path) => {
+                        assert!(
+                            !unread.contains_key(id),
+                            "an id is not both found and unread"
+                        );
+                        Ok(Some(path))
+                    }
+                    None => match unread.get(id) {
+                        Some(why) => Err(why.as_str()),
+                        None => Ok(None),
+                    },
+                }
+            }
         }
     }
 }
@@ -765,12 +780,16 @@ fn lookup(harness: TranscriptHarness, root: &Path, ids: &[SessionId]) -> Lookup 
 }
 
 fn codex_sessions(codex: &Path, ids: &[SessionId]) -> Lookup {
+    assert!(!codex.as_os_str().is_empty(), "codex folder is named");
     assert!(ids.len() <= IDS_MAX, "a codex lookup stays within IDS_MAX");
     let sessions = codex.join(crate::codex_rollout::SESSIONS);
     let mut days = HashMap::new();
     let mut found = HashMap::new();
     let mut unread = HashMap::new();
     for id in ids {
+        if found.contains_key(id) || unread.contains_key(id) {
+            continue;
+        }
         match crate::codex_rollout::rollout_of(&sessions, id.as_str(), &mut days) {
             Ok(Some(path)) => {
                 found.insert(id.clone(), path);
@@ -783,6 +802,19 @@ fn codex_sessions(codex: &Path, ids: &[SessionId]) -> Lookup {
     }
     assert!(days.len() <= crate::codex_rollout::DAYS_SOUGHT * ids.len());
     assert!(found.len() + unread.len() <= ids.len());
+    assert!(
+        unread.keys().all(|id| !found.contains_key(id)),
+        "found and unread ids are disjoint"
+    );
+    for (id, path) in &found {
+        let ending = format!("-{}.jsonl", id.as_str());
+        assert!(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&ending)),
+            "each found rollout matches its session id"
+        );
+    }
     if unread.is_empty() {
         Lookup::Whole(found)
     } else {
@@ -1702,30 +1734,33 @@ fn note_codex(record: &Value) -> Note {
             Some("user") => codex_typed(&payload["content"])
                 .map_or(Note::Silent, |typed| Note::Typed(Asked::typed(&typed))),
             Some("assistant") => {
-                if !codex_assistant_phase(&payload["phase"]) {
-                    return Note::Silent;
+                if codex_assistant_phase_shown(&payload["phase"]) {
+                    let blocks = payload["content"].as_array().into_iter().flatten();
+                    let steps = blocks
+                        .filter(|block| block["type"] == "output_text")
+                        .filter_map(|block| block["text"].as_str())
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .filter_map(|text| {
+                            Said::new(format!("said: {}", one_line(text, STEP_CHARS)))
+                        })
+                        .collect();
+                    Note::stepped(steps)
+                } else {
+                    Note::Silent
                 }
-                let blocks = payload["content"].as_array().into_iter().flatten();
-                let steps = blocks
-                    .filter(|block| block["type"] == "output_text")
-                    .filter_map(|block| block["text"].as_str())
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                    .filter_map(|text| Said::new(format!("said: {}", one_line(text, STEP_CHARS))))
-                    .collect();
-                Note::stepped(steps)
             }
             _ => Note::Silent,
         },
         Some("function_call") => {
-            let Some(name) = payload["name"].as_str() else {
+            let Some(name) = codex_tool_name(&payload["name"]) else {
                 return Note::Silent;
             };
             let args = codex_arguments(&payload["arguments"]);
             Said::new(ran(name, &args)).map_or(Note::Silent, |step| Note::stepped(vec![step]))
         }
         Some("custom_tool_call") => {
-            let Some(name) = payload["name"].as_str() else {
+            let Some(name) = codex_tool_name(&payload["name"]) else {
                 return Note::Silent;
             };
             let input = codex_custom_input(name, &payload["input"]);
@@ -1735,8 +1770,18 @@ fn note_codex(record: &Value) -> Note {
     }
 }
 
-fn codex_assistant_phase(phase: &Value) -> bool {
+fn codex_assistant_phase_shown(phase: &Value) -> bool {
     phase.is_null() || matches!(phase.as_str(), Some("commentary" | "final_answer"))
+}
+
+fn codex_tool_name(raw: &Value) -> Option<&str> {
+    let name = raw.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    assert_ne!(name, "");
+    assert_eq!(name, name.trim());
+    Some(name)
 }
 
 fn codex_typed(content: &Value) -> Option<String> {
@@ -1745,7 +1790,7 @@ fn codex_typed(content: &Value) -> Option<String> {
         let injected = text.starts_with('<') || text.starts_with(CODEX_AGENTS_PREFIX);
         (!text.is_empty() && !injected).then(|| text.to_owned())
     };
-    match content {
+    let typed = match content {
         Value::String(text) => mine(text),
         Value::Array(blocks) => blocks
             .iter()
@@ -1753,49 +1798,73 @@ fn codex_typed(content: &Value) -> Option<String> {
             .filter_map(|block| block["text"].as_str())
             .find_map(mine),
         _ => None,
-    }
+    }?;
+    assert_ne!(typed, "");
+    assert!(!typed.starts_with('<'));
+    assert!(!typed.starts_with(CODEX_AGENTS_PREFIX));
+    Some(typed)
 }
 
 fn codex_arguments(raw: &Value) -> Value {
-    match raw {
-        Value::String(text) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
+    let parsed = match raw {
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(object @ Value::Object(_)) => object,
+            _ => Value::Null,
+        },
         Value::Object(_) => raw.clone(),
         _ => Value::Null,
-    }
+    };
+    assert!(matches!(parsed, Value::Object(_) | Value::Null));
+    parsed
 }
 
 fn codex_custom_input(name: &str, raw: &Value) -> Value {
-    match raw {
+    assert_ne!(name, "");
+    assert_eq!(name, name.trim());
+    let input = match raw {
         Value::Object(_) => raw.clone(),
         Value::String(text) => {
             if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
-                return parsed;
-            }
-            if name == "apply_patch"
-                && let Some(path) = codex_patch_target(text)
-            {
-                return Value::String(path.to_owned());
-            }
-            let text = text.trim();
-            if text.is_empty() {
-                Value::Null
+                parsed
             } else {
-                Value::String(text.to_owned())
+                let target = if name == "apply_patch" {
+                    codex_patch_target(text)
+                } else {
+                    None
+                };
+                let chosen = target.unwrap_or(text).trim();
+                if chosen.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(chosen.to_owned())
+                }
             }
         }
         _ => Value::Null,
+    };
+    assert!(matches!(
+        input,
+        Value::Object(_) | Value::String(_) | Value::Null
+    ));
+    if let Value::String(text) = &input {
+        assert_ne!(text, "");
+        assert_eq!(text, text.trim());
     }
+    input
 }
 
 fn codex_patch_target(patch: &str) -> Option<&str> {
     const HEADERS: [&str; 3] = ["*** Update File: ", "*** Add File: ", "*** Delete File: "];
-    patch.lines().find_map(|line| {
+    let target = patch.lines().take(PATCH_LINES_MAX).find_map(|line| {
         HEADERS
             .iter()
             .find_map(|header| line.strip_prefix(header))
             .map(str::trim)
             .filter(|path| !path.is_empty())
-    })
+    })?;
+    assert_ne!(target, "");
+    assert!(!target.contains('\n'));
+    Some(target)
 }
 
 fn ran(name: &str, input: &Value) -> String {
@@ -1835,7 +1904,7 @@ impl Turn {
             TranscriptEnd::Claude(lines) => turn_of_claude(lines.as_str()),
             TranscriptEnd::Antigravity(lines) => turn_of_agy(lines.as_str()),
             TranscriptEnd::Pi(lines) => turn_of_pi(lines.as_str()),
-            TranscriptEnd::Codex(lines) => turn_of_codex(lines.as_str()),
+            TranscriptEnd::Codex(lines) => turn_of_codex(lines),
         }
     }
 }
@@ -1960,8 +2029,20 @@ fn turn_of_agy(end: &str) -> Turn {
     Turn { tool, said }
 }
 
-fn turn_of_codex(end: &str) -> Turn {
-    let mut calls: Vec<Call> = Vec::new();
+fn push_turn_call(calls: &mut VecDeque<Call>, call: Call) {
+    assert!(calls.len() <= TURN_CALLS_MAX);
+    assert_ne!(call.name.trim(), "");
+    if calls.len() == TURN_CALLS_MAX {
+        calls.pop_front();
+    }
+    calls.push_back(call);
+    assert!(calls.len() <= TURN_CALLS_MAX);
+}
+
+fn turn_of_codex(end: &TailLines) -> Turn {
+    let end = end.as_str();
+    assert!(end.len() <= TAILS_BYTES, "a tail fits within TAILS_BYTES");
+    let mut calls: VecDeque<Call> = VecDeque::new();
     let mut said = None;
     for line in end.lines() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
@@ -1970,7 +2051,7 @@ fn turn_of_codex(end: &str) -> Turn {
         let payload = &record["payload"];
         match (record["type"].as_str(), payload["type"].as_str()) {
             (Some("response_item"), Some("message")) => match payload["role"].as_str() {
-                Some("assistant") if codex_assistant_phase(&payload["phase"]) => {
+                Some("assistant") if codex_assistant_phase_shown(&payload["phase"]) => {
                     for block in payload["content"].as_array().into_iter().flatten() {
                         if block["type"] != "output_text" {
                             continue;
@@ -1986,25 +2067,33 @@ fn turn_of_codex(end: &str) -> Turn {
                 _ => {}
             },
             (Some("response_item"), Some("function_call")) => {
-                if let (Some(id), Some(name)) =
-                    (payload["call_id"].as_str(), payload["name"].as_str())
-                {
-                    calls.push(Call {
-                        id: id.to_owned(),
-                        name: name.to_owned(),
-                        input: codex_arguments(&payload["arguments"]),
-                    });
+                if let (Some(id), Some(name)) = (
+                    payload["call_id"].as_str().filter(|id| !id.is_empty()),
+                    codex_tool_name(&payload["name"]),
+                ) {
+                    push_turn_call(
+                        &mut calls,
+                        Call {
+                            id: id.to_owned(),
+                            name: name.to_owned(),
+                            input: codex_arguments(&payload["arguments"]),
+                        },
+                    );
                 }
             }
             (Some("response_item"), Some("custom_tool_call")) => {
-                if let (Some(id), Some(name)) =
-                    (payload["call_id"].as_str(), payload["name"].as_str())
-                {
-                    calls.push(Call {
-                        id: id.to_owned(),
-                        name: name.to_owned(),
-                        input: codex_custom_input(name, &payload["input"]),
-                    });
+                if let (Some(id), Some(name)) = (
+                    payload["call_id"].as_str().filter(|id| !id.is_empty()),
+                    codex_tool_name(&payload["name"]),
+                ) {
+                    push_turn_call(
+                        &mut calls,
+                        Call {
+                            id: id.to_owned(),
+                            name: name.to_owned(),
+                            input: codex_custom_input(name, &payload["input"]),
+                        },
+                    );
                 }
             }
             (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
@@ -2024,7 +2113,14 @@ fn turn_of_codex(end: &str) -> Turn {
             _ => {}
         }
     }
-    let tool = calls.pop().map(|call| (call.name, call.input));
+    assert!(calls.len() <= TURN_CALLS_MAX);
+    let tool = calls.pop_back().map(|call| (call.name, call.input));
+    if let Some((name, _)) = &tool {
+        assert_ne!(name.trim(), "");
+    }
+    if let Some(text) = &said {
+        assert_ne!(text.trim(), "");
+    }
     Turn { tool, said }
 }
 
@@ -2179,11 +2275,14 @@ fn step(block: &Value) -> Option<Said> {
 
 #[must_use]
 pub fn on_what(input: &Value) -> Option<&str> {
-    ON_WHAT_FIELDS
+    let non_empty = |text: &&str| !text.trim().is_empty();
+    let what = ON_WHAT_FIELDS
         .iter()
-        .find_map(|field| input[field].as_str())
-        .or_else(|| input["questions"][0]["question"].as_str())
-        .or_else(|| input.as_str().filter(|text| !text.trim().is_empty()))
+        .find_map(|field| input[field].as_str().filter(non_empty))
+        .or_else(|| input["questions"][0]["question"].as_str().filter(non_empty))
+        .or_else(|| input.as_str().filter(non_empty))?;
+    assert_ne!(what.trim(), "");
+    Some(what)
 }
 
 #[must_use]
@@ -3117,6 +3216,64 @@ mod tests {
                 tool: None,
                 said: Some("Plain reply.".to_owned()),
             }
+        );
+
+        let blank_call = codex_item(&json!({
+            "type": "function_call",
+            "name": "   ",
+            "arguments": "{}",
+            "call_id": "c_blank",
+        }));
+        let blank_custom = codex_item(&json!({
+            "type": "custom_tool_call",
+            "name": "",
+            "input": "x",
+            "call_id": "c_blank_custom",
+        }));
+        let non_object_args = codex_item(&json!({
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": "42",
+            "call_id": "c_num",
+        }));
+        assert_eq!(turn(&[&blank_call, &blank_custom]), Turn::default());
+        assert_eq!(
+            turn(&[&non_object_args]).tool,
+            Some(("exec_command".to_owned(), Value::Null))
+        );
+        assert_eq!(
+            digest_with(&blank_call.to_string(), TranscriptHarness::Codex, 4).steps,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            on_what(&json!({"description": "   ", "cmd": "cargo test"})),
+            Some("cargo test")
+        );
+        assert_eq!(on_what(&json!({"cmd": "   "})), None);
+
+        let deep_patch = format!(
+            "{}*** Update File: /w/late.rs\n",
+            "ignored\n".repeat(PATCH_LINES_MAX)
+        );
+        assert_eq!(codex_patch_target(&deep_patch), None);
+
+        let many: Vec<String> = (0..=TURN_CALLS_MAX)
+            .map(|index| {
+                codex_item(&json!({
+                    "type": "function_call",
+                    "name": format!("tool_{index}"),
+                    "arguments": "{}",
+                    "call_id": format!("id_{index}"),
+                }))
+                .to_string()
+            })
+            .collect();
+        let latest = Turn::of(&TranscriptEnd::Codex(
+            TailLines::new(many.join("\n")).unwrap(),
+        ));
+        assert_eq!(
+            latest.tool,
+            Some((format!("tool_{TURN_CALLS_MAX}"), json!({})))
         );
     }
 

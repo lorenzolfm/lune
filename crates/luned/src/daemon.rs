@@ -263,20 +263,15 @@ pub async fn serve(
         SWEEP,
     )?;
     let (end, ending) = oneshot::channel();
-    let claude_folder = claude::folder();
-    let agy_folder = agy::folder();
-    let pi_folder = pi::folder();
-    let codex_folder = codex::folder();
+    let folders = transcripts::Folders {
+        claude: claude::folder(),
+        agy: agy::folder(),
+        pi: pi::folder(),
+        codex: codex::folder(),
+    };
     let watchers = Arc::new(Watchers::default());
     let owns = Arc::new(AtomicBool::new(false));
-    follow(
-        &core,
-        claim.folder(),
-        claude_folder.clone(),
-        agy_folder.clone(),
-        pi_folder.clone(),
-        codex_folder.clone(),
-    )?;
+    follow(&core, claim.folder(), folders.clone())?;
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
         owns.clone(),
@@ -309,12 +304,6 @@ pub async fn serve(
     let folder = claim.folder().to_owned();
     let standing = watchers.standing.subscribe();
     remote::follow(core.clone(), standing, SWEEP, folder, Arc::clone(&bridges))?;
-    let folders = transcripts::Folders {
-        claude: claude_folder,
-        agy: agy_folder,
-        pi: pi_folder,
-        codex: codex_folder,
-    };
     topics::follow(
         core.clone(),
         watchers.shown.subscribe(),
@@ -478,11 +467,14 @@ impl Alone {
 fn follow(
     core: &SyncSender<Command>,
     folder: &Path,
-    claude_folder: Option<PathBuf>,
-    agy_folder: Option<PathBuf>,
-    pi_folder: Option<PathBuf>,
-    codex_folder: Option<PathBuf>,
+    folders: transcripts::Folders,
 ) -> io::Result<()> {
+    let transcripts::Folders {
+        claude: claude_folder,
+        agy: agy_folder,
+        pi: pi_folder,
+        codex: codex_folder,
+    } = folders;
     match &claude_folder {
         Some(claude_dir) => {
             let mut files = claude::SessionFiles::new(claude_dir);

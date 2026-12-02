@@ -77,6 +77,7 @@ fn day_made(session: &str) -> Option<i64> {
 pub(crate) type Listed = Result<Vec<PathBuf>, String>;
 
 fn listed(sessions: &Path, epoch_day: i64) -> Listed {
+    assert!(!sessions.as_os_str().is_empty(), "sessions folder is named");
     let date = civil(epoch_day);
     let folder = sessions
         .join(format!("{:04}", date.year))
@@ -99,6 +100,7 @@ fn listed(sessions: &Path, epoch_day: i64) -> Listed {
         ));
     }
     files.sort();
+    assert!(files.len() <= DAY_ROLLOUTS_MAX);
     Ok(files)
 }
 
@@ -107,6 +109,7 @@ pub(crate) fn rollout_of(
     session: &str,
     days: &mut HashMap<i64, Listed>,
 ) -> Result<Option<PathBuf>, String> {
+    assert!(!sessions.as_os_str().is_empty(), "sessions folder is named");
     let Some(made) = day_made(session) else {
         return Ok(None);
     };
@@ -125,14 +128,29 @@ pub(crate) fn rollout_of(
             }
         };
         assert!(files.len() <= DAY_ROLLOUTS_MAX);
-        let written = files.iter().find(|file| {
-            file.file_name()
+        for file in &*files {
+            let matches = file
+                .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&ending))
-                && file.is_file()
-        });
-        if let Some(written) = written {
-            return Ok(Some(written.clone()));
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&ending));
+            if !matches {
+                continue;
+            }
+            match fs::metadata(file) {
+                Ok(metadata) if metadata.is_file() => {
+                    assert!(
+                        file.starts_with(sessions),
+                        "rollout stays within sessions folder"
+                    );
+                    return Ok(Some(file.clone()));
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(error) => {
+                    unread.get_or_insert_with(|| format!("{}: {error}", file.display()));
+                }
+            }
         }
     }
     match unread {
@@ -715,5 +733,24 @@ mod tests {
         assert!(why.contains("holds more than"), "{why}");
         assert!(rollouts.telemetry(&[THREAD, OTHER]).contains_key(THREAD));
         assert!(!rollouts.followed.contains_key(OTHER));
+    }
+
+    #[test]
+    fn rollout_of_surfaces_metadata_errors_on_an_unstatable_day_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let codex = scratch.path();
+        let file = rollout(codex, "2026/11/28", THREAD);
+        append(&file, &turn("gpt-6.2-sol", Some("high")));
+        let day = file.parent().unwrap();
+        fs::set_permissions(day, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let sessions = codex.join(SESSIONS);
+        let mut days = HashMap::new();
+        let error = rollout_of(&sessions, THREAD, &mut days).unwrap_err();
+        assert!(error.contains(&file.display().to_string()), "{error}");
+
+        fs::set_permissions(day, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
