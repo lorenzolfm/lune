@@ -292,7 +292,7 @@ actions! {
     RenameTerminal,
     ReviveTerminal,
     NewWelcome,
-    Unread,
+    UnreadTerminal,
     Worktrees,
     NewWorktree,
     OpenWorktree,
@@ -386,7 +386,7 @@ impl Command {
     pub const fn of(action: Action) -> Option<Command> {
         match action {
             Action::Search => Some(Command::Search),
-            Action::Unread => Some(Command::Unread),
+            Action::UnreadTerminal => Some(Command::Unread),
             Action::NeedsYou => Some(Command::NeedsYou),
             Action::Reorder => Some(Command::Reorder),
             Action::Dismiss => Some(Command::Dismiss),
@@ -553,7 +553,7 @@ impl Action {
                 "Welcome",
                 &["home", "start", "greeting"],
             ),
-            Action::Unread => sub_sidebar(
+            Action::UnreadTerminal => sub_sidebar(
                 Domain::Terminal,
                 'm',
                 'u',

@@ -1535,7 +1535,7 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::Unread => match &self.focus {
+            Action::UnreadTerminal => match &self.focus {
                 Focus::View { worktree, view, .. }
                     if let ViewKind::Terminal { id: Some(id), .. } = view.kind =>
                 {
@@ -1688,6 +1688,7 @@ impl Context {
             },
             Action::UnreadBrowser => match &self.focus {
                 Focus::View { worktree, view, .. } if let ViewKind::Browser(id) = view.kind => {
+                    view.cwd.at()?;
                     Offer::Unread(worktree.place.project.listed(), id)
                 }
                 _ => return None,
@@ -7822,6 +7823,16 @@ mod tests {
                 "menu: lune does not know yet where the browser view works; try again in a moment"
             )
         );
+        let unsaid_context = view_context_at(
+            Machine::Local,
+            worktree.clone(),
+            unsaid,
+            Some(Arranged::Tabs),
+        );
+        assert!(
+            !unsaid_context.fits(Action::UnreadBrowser),
+            "an unshelved browser view omits UnreadBrowser"
+        );
         let context = view_context_at(Machine::Local, worktree, row, Some(Arranged::Tabs));
         let mut menu = InteractiveMenu::new(id(), context.clone(), PICKED);
         menu.reran(Ran::Ended(cargo_test()));
@@ -7832,6 +7843,7 @@ mod tests {
         );
         for allowed in [
             Action::CloseBrowser,
+            Action::UnreadBrowser,
             Action::OpenTerminal,
             Action::NewBrowser,
             Action::NewWelcome,
@@ -7861,6 +7873,7 @@ mod tests {
         for omitted in [
             Action::CloseTerminal,
             Action::RenameTerminal,
+            Action::UnreadTerminal,
             Action::FixLast,
             Action::ExplainLast,
             Action::ShowTabs,

@@ -4974,7 +4974,7 @@ impl App {
                 agent,
             } => {
                 self.give(self.pane.side(), None, wall);
-                let asked = self.sidebar.act_in_menu(&context, action, agent);
+                let asked = self.sidebar.act_in_menu(&context, action, agent, wall);
                 self.follow(asked, now);
             }
             Picked::Pull {
@@ -4988,7 +4988,7 @@ impl App {
             }
             Picked::Done { done, origin } => {
                 self.give(self.pane.side(), None, wall);
-                let asked = self.sidebar.chained(done, origin);
+                let asked = self.sidebar.chained(done, origin, wall);
                 self.follow(asked, now);
             }
         }
@@ -7337,9 +7337,9 @@ mod tests {
     fn float_sweep(app: &mut App, context: &menu::Context) {
         use crate::actions::Action;
         let agent = app.sidebar.agent_for(context);
-        let asked = app
-            .sidebar
-            .act_in_menu(context, Action::DeleteMerged, agent);
+        let asked =
+            app.sidebar
+                .act_in_menu(context, Action::DeleteMerged, agent, SystemTime::UNIX_EPOCH);
         assert!(matches!(asked, Asked::Prunes { .. }), "{asked:?}");
         assert!(app.sidebar.floating_waits());
     }

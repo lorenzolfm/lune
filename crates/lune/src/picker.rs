@@ -6457,7 +6457,7 @@ mod tests {
                 press(&mut picker, KeyCode::Enter),
                 Picked::Menu {
                     context: fix_context(origin),
-                    action: Action::Unread,
+                    action: Action::UnreadTerminal,
                     agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
                 }
             );
@@ -6542,7 +6542,7 @@ mod tests {
             )
         };
 
-        assert!(!context.fits(Action::Unread));
+        assert!(!context.fits(Action::UnreadTerminal));
         assert!(!context.fits(Action::UnreadBrowser));
         assert!(!context.fits(Action::OpenPull));
         assert!(!context.fits(Action::YankPull));
