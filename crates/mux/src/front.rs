@@ -77,7 +77,9 @@ impl ProcessTree {
                 {
                     return Some((child.pid, terminal));
                 }
-                if !pending.contains(&child.pid) {
+                if (child.terminal.is_none() || ProgramRole::of(&child.name) == ProgramRole::Relay)
+                    && !pending.contains(&child.pid)
+                {
                     pending.push(child.pid);
                 }
             }
@@ -624,6 +626,57 @@ mod tests {
                 &|_| Some(HIDDEN),
             ),
             Front::Asking
+        );
+    }
+
+    #[test]
+    fn relay_on_outer_terminal_does_not_unwrap_a_child_program_s_own_pty() {
+        let outer = device(100);
+        let sub_pty = device(200);
+        let outer_terminal = Some(Terminal {
+            device: outer,
+            front: Some(group(200)),
+        });
+        let sub_terminal = Some(Terminal {
+            device: sub_pty,
+            front: Some(group(203)),
+        });
+        let editor_with_terminal = vec![
+            node(100, 1, 100, "fish", outer_terminal),
+            node(200, 100, 200, "sudo", outer_terminal),
+            node(201, 200, 200, "nvim", outer_terminal),
+            node(202, 201, 202, "bash", sub_terminal),
+            node(203, 202, 203, "sleep", sub_terminal),
+        ];
+        assert_eq!(
+            of_terminal_with(
+                KEYS,
+                outer,
+                pid(100),
+                group(200),
+                &|root| subtree(&editor_with_terminal, root),
+                &|_| None,
+            ),
+            Front::Interactive
+        );
+
+        let shell_with_background_relay = vec![
+            node(100, 1, 100, "fish", outer_terminal),
+            node(200, 100, 200, "sudo", outer_terminal),
+            node(201, 200, 200, "bash", outer_terminal),
+            node(202, 201, 202, "script", outer_terminal),
+            node(203, 202, 203, "sleep", sub_terminal),
+        ];
+        assert_eq!(
+            of_terminal_with(
+                KEYS,
+                outer,
+                pid(100),
+                group(200),
+                &|root| subtree(&shell_with_background_relay, root),
+                &|_| None,
+            ),
+            Front::Interactive
         );
     }
 }
