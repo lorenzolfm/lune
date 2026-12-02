@@ -448,6 +448,27 @@ enum Within {
     Project,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landed {
+    Worktree(WorktreeId),
+    Found(WorktreeId),
+}
+
+impl Landed {
+    fn id(self) -> WorktreeId {
+        match self {
+            Landed::Worktree(id) | Landed::Found(id) => id,
+        }
+    }
+
+    fn into_made(self) -> Made {
+        match self {
+            Landed::Worktree(id) => Made::Worktree(id),
+            Landed::Found(id) => Made::Found(id),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
     id: ProjectId,
@@ -1584,7 +1605,7 @@ impl Projects {
                     .ok_or_else(|| unknown("project", project))?;
                 let within = held.within(&spot).ok_or_else(|| held.unplaced(&spot))?;
                 let made = self.landed(&mut changed, project, within, name, &opens, &mut draw)?;
-                Some(made.ok_or_else(|| held.unplaced(&spot))?)
+                Some(made.ok_or_else(|| held.unplaced(&spot))?.into_made())
             }
             Change::Start { spot, name } => {
                 let (project, within) = match self.inside(&spot) {
@@ -1600,7 +1621,7 @@ impl Projects {
                     &mut draw,
                 )?;
                 match made {
-                    Some(made) => Some(made),
+                    Some(made) => Some(made.into_made()),
                     None => match changed.project_of(project).and_then(Project::last_used) {
                         Some(last) => Some(Made::Found(last)),
                         None => Some(Made::Project(project)),
@@ -1629,7 +1650,7 @@ impl Projects {
                 let held = changed
                     .project_of(project)
                     .ok_or_else(|| unknown("project", project))?;
-                Some(made.ok_or_else(|| held.unplaced(&spot))?)
+                Some(made.ok_or_else(|| held.unplaced(&spot))?.into_made())
             }
             Change::Join { spot, opens } => {
                 if let Some((own, plain)) = self.swallower(&spot) {
@@ -1644,11 +1665,8 @@ impl Projects {
                     .project_of(project)
                     .ok_or_else(|| unknown("project", project))?;
                 let joined = made.ok_or_else(|| held.unplaced(&spot))?;
-                let (Made::Worktree(worktree) | Made::Found(worktree)) = joined else {
-                    unreachable!("joining lands on a worktree");
-                };
                 let at = held
-                    .folder(worktree)
+                    .folder(joined.id())
                     .expect("a joined worktree has a folder");
                 if spot.is_clone() {
                     assert_eq!(
@@ -1664,7 +1682,7 @@ impl Projects {
                         at.0
                     );
                 }
-                Some(joined)
+                Some(joined.into_made())
             }
             Change::Listed { root, listed, seen } => {
                 changed.worktrees_listed(&root, listed.subfolders(), &seen)?;
@@ -1814,53 +1832,49 @@ impl Projects {
                     Some(found) => found,
                     None => changed.made_inside(&spot, None, &mut draw)?,
                 };
-                match within {
-                    Within::Unmade(subfolder) => {
-                        let made = changed.worktree_made(
-                            project,
-                            &subfolder,
-                            None,
-                            |_, view| View::Browser(Browser::new(view, url)),
-                            true,
-                            &mut draw,
-                        )?;
-                        Some(Made::Worktree(made))
-                    }
-                    Within::Worktree(_) | Within::Project => {
-                        let found = match within {
-                            Within::Worktree(worktree) => Some(worktree),
-                            Within::Project => {
-                                changed.project_of(project).and_then(Project::last_used)
-                            }
-                            Within::Unmade(_) => unreachable!("unmade was handled above"),
-                        };
-                        let worktree =
-                            found.ok_or_else(|| "that project has no open worktree".to_owned())?;
-                        let view = ViewId(changed.fresh(&mut draw)?);
-                        let browser = View::Browser(Browser::new(view, url));
-                        let default_size = Size::of(80, 24).expect("80x24 is a valid size");
-                        let open_beside = |laid: &mut Laid, browser: View| -> Result<(), String> {
-                            let placed = laid
-                                .room_for(view, laid.last_focus(), default_size)
-                                .ok_or_else(|| {
-                                    format!("worktree {worktree} has no room for a browser view")
-                                })?;
-                            laid.opened(browser, placed, default_size)?;
-                            laid.focused(view);
-                            Ok(())
-                        };
-                        match changed.worktree_mut(worktree)? {
-                            WorktreeMut::Folder(own) => match own.layout.laid_mut() {
-                                None => {
-                                    own.layout = Layout::first(browser);
-                                    own.layout.focused(view);
-                                }
-                                Some(laid) => open_beside(laid, browser)?,
-                            },
-                            WorktreeMut::Clone(row) => open_beside(&mut row.layout, browser)?,
+                'browser: {
+                    let worktree = match within {
+                        Within::Unmade(subfolder) => {
+                            let made = changed.worktree_made(
+                                project,
+                                &subfolder,
+                                None,
+                                true,
+                                |_, view| View::Browser(Browser::new(view, url)),
+                                &mut draw,
+                            )?;
+                            break 'browser Some(Made::Worktree(made));
                         }
-                        Some(self.made(worktree))
+                        Within::Worktree(worktree) => worktree,
+                        Within::Project => changed
+                            .project_of(project)
+                            .and_then(Project::last_used)
+                            .ok_or_else(|| "that project has no open worktree".to_owned())?,
+                    };
+                    let view = ViewId(changed.fresh(&mut draw)?);
+                    let browser = View::Browser(Browser::new(view, url));
+                    let default_size = Size::of(80, 24).expect("80x24 is a valid size");
+                    let open_beside = |laid: &mut Laid, browser: View| -> Result<(), String> {
+                        let placed = laid
+                            .room_for(view, laid.last_focus(), default_size)
+                            .ok_or_else(|| {
+                                format!("worktree {worktree} has no room for a browser view")
+                            })?;
+                        laid.opened(browser, placed, default_size)?;
+                        laid.focused(view);
+                        Ok(())
+                    };
+                    match changed.worktree_mut(worktree)? {
+                        WorktreeMut::Folder(own) => match own.layout.laid_mut() {
+                            None => {
+                                own.layout = Layout::first(browser);
+                                own.layout.focused(view);
+                            }
+                            Some(laid) => open_beside(laid, browser)?,
+                        },
+                        WorktreeMut::Clone(row) => open_beside(&mut row.layout, browser)?,
                     }
+                    Some(self.made(worktree))
                 }
             }
         };
@@ -1940,14 +1954,18 @@ impl Projects {
         focused: bool,
         mut draw: impl FnMut() -> io::Result<Id>,
     ) -> Result<(Projects, WorktreeId), String> {
+        enum Destination {
+            Existing(WorktreeId),
+            Unmade(ProjectId, Subfolder),
+        }
         let (held_in, moved) = self
             .holding_terminal(terminal.view())
             .ok_or_else(|| unknown("terminal", terminal))?;
         let from = held_in.id();
         let moved = moved.clone();
         let mut changed = self.clone();
-        let existing = match to {
-            MoveTo::Worktree(to) => Ok(to),
+        let destination = match to {
+            MoveTo::Worktree(to) => Destination::Existing(to),
             MoveTo::Made { project, subfolder } => {
                 let found = changed
                     .rows(project)?
@@ -1955,13 +1973,13 @@ impl Projects {
                     .find(|(it, _)| *it == subfolder)
                     .map(|(_, it)| it.id);
                 match found {
-                    Some(found) => Ok(found),
-                    None => Err((project, subfolder)),
+                    Some(found) => Destination::Existing(found),
+                    None => Destination::Unmade(project, subfolder),
                 }
             }
         };
-        let to = match existing {
-            Ok(to) => {
+        let to = match destination {
+            Destination::Existing(to) => {
                 if from == to {
                     return Err(format!("terminal {terminal} is in worktree {to} already"));
                 }
@@ -1980,8 +1998,14 @@ impl Projects {
                 }
                 to
             }
-            Err((project, subfolder)) => {
+            Destination::Unmade(project, subfolder) => {
+                let _folder = changed.project(project)?.dir.try_at(&subfolder)?;
                 let made = changed.drawn(&mut draw)?;
+                assert_ne!(
+                    made.0,
+                    terminal.view().0,
+                    "moved terminal and new worktree have distinct ids"
+                );
                 changed.remove_view(terminal.view())?;
                 let mut layout = Laid::first(View::Terminal(moved));
                 if focused {
@@ -1990,6 +2014,11 @@ impl Projects {
                 changed
                     .rows(project)?
                     .push((subfolder, Worktree::laid(made, None, layout)));
+                let worktrees_count = changed.worktree_count();
+                assert!(
+                    worktrees_count <= WORKTREES_MAX,
+                    "{worktrees_count} worktrees are kept, over {WORKTREES_MAX}"
+                );
                 made
             }
         };
@@ -2036,29 +2065,51 @@ impl Projects {
         let mut changed = self.clone();
         match closing {
             Closing::Worktree(worktree) => {
-                let mut closed = None;
-                let mut found = false;
-                for project in &mut changed.projects {
-                    match &mut project.holds {
-                        Holds::Folder(own) if own.id == worktree => {
-                            closed = std::mem::take(&mut own.layout).into_laid();
-                            found = true;
-                            break;
-                        }
-                        Holds::Folder(_) => {}
+                enum ClosedWorktree {
+                    Folder(Option<Laid>),
+                    Clone(Laid),
+                }
+                assert!(
+                    changed.projects.len() <= PROJECTS_MAX,
+                    "projects stay within PROJECTS_MAX"
+                );
+                let closed = changed
+                    .projects
+                    .iter_mut()
+                    .find_map(|project| match &mut project.holds {
+                        Holds::Folder(own) if own.id == worktree => Some(ClosedWorktree::Folder(
+                            std::mem::take(&mut own.layout).into_laid(),
+                        )),
+                        Holds::Folder(_) => None,
                         Holds::Clone(rows) => {
-                            if let Some(at) = rows.iter().position(|(_, it)| it.id == worktree) {
-                                closed = Some(rows.remove(at).1.layout);
-                                found = true;
-                                break;
-                            }
+                            assert!(
+                                rows.len() <= WORKTREES_MAX,
+                                "clone worktrees stay within WORKTREES_MAX"
+                            );
+                            let at = rows.iter().position(|(_, it)| it.id == worktree)?;
+                            Some(ClosedWorktree::Clone(rows.remove(at).1.layout))
                         }
+                    })
+                    .ok_or_else(|| unknown("worktree", worktree))?;
+                let laid = match closed {
+                    ClosedWorktree::Folder(laid) => {
+                        assert!(
+                            changed
+                                .find(worktree)
+                                .is_some_and(|(_, it)| it.layout().is_empty()),
+                            "a folder's worktree stays empty when closed"
+                        );
+                        laid
                     }
-                }
-                if !found {
-                    return Err(unknown("worktree", worktree));
-                }
-                for view in closed.iter().flat_map(Laid::views) {
+                    ClosedWorktree::Clone(laid) => {
+                        assert!(
+                            changed.find(worktree).is_none(),
+                            "a clone's worktree goes when closed"
+                        );
+                        Some(laid)
+                    }
+                };
+                for view in laid.iter().flat_map(Laid::views) {
                     let id = layout::Leaf::id(view);
                     assert!(
                         !changed.holds(id.0),
@@ -2153,15 +2204,25 @@ impl Projects {
         name: Option<Name>,
         opens: &Opens,
         draw: &mut impl FnMut() -> io::Result<Id>,
-    ) -> Result<Option<Made>, String> {
+    ) -> Result<Option<Landed>, String> {
         match within {
             Within::Worktree(found) => {
                 changed.named(found, name)?;
-                if self.find(found).is_none() {
-                    changed.first_opened_folder(found, opens, draw)?;
-                    Ok(Some(Made::Worktree(found)))
+                assert!(
+                    changed.find(found).is_some(),
+                    "a worktree landed on is held"
+                );
+                if self.find(found).is_some() {
+                    Ok(Some(Landed::Found(found)))
                 } else {
-                    Ok(Some(Made::Found(found)))
+                    changed.first_opened_folder(found, opens, draw)?;
+                    assert!(
+                        changed
+                            .find(found)
+                            .is_some_and(|(_, it)| !it.layout().is_empty()),
+                        "a newly opened folder worktree holds its first view"
+                    );
+                    Ok(Some(Landed::Worktree(found)))
                 }
             }
             Within::Unmade(subfolder) => {
@@ -2169,6 +2230,7 @@ impl Projects {
                     project,
                     &subfolder,
                     name,
+                    false,
                     |folder, view| {
                         View::Terminal(Terminal::new(
                             TerminalViewId::new(view),
@@ -2176,10 +2238,13 @@ impl Projects {
                             opens.runs(),
                         ))
                     },
-                    false,
                     draw,
                 )?;
-                Ok(Some(Made::Worktree(made)))
+                assert!(
+                    changed.find(made).is_some(),
+                    "a newly made worktree is held"
+                );
+                Ok(Some(Landed::Worktree(made)))
             }
             Within::Project => Ok(None),
         }
@@ -2190,13 +2255,14 @@ impl Projects {
         project: ProjectId,
         subfolder: &Subfolder,
         name: Option<Name>,
-        first: impl FnOnce(Dir, ViewId) -> View,
         focused: bool,
+        first: impl FnOnce(Dir, ViewId) -> View,
         draw: &mut impl FnMut() -> io::Result<Id>,
     ) -> Result<WorktreeId, String> {
-        let folder = self.project(project)?.dir.at(subfolder);
+        let folder = self.project(project)?.dir.try_at(subfolder)?;
+        let rows = self.rows(project)?;
         assert!(
-            !self.rows(project)?.iter().any(|(it, _)| it == subfolder),
+            !rows.iter().any(|(it, _)| it == subfolder),
             "worktree_made is called only for an unmade subfolder"
         );
         let made = self.drawn(draw)?;
@@ -2204,6 +2270,10 @@ impl Projects {
             return Err(format!("there are {VIEWS_MAX} views, as many as are kept"));
         }
         let view = ViewId(self.fresh_excluding(made.0, draw)?);
+        assert_ne!(
+            made.0, view.0,
+            "a new worktree and its first view have distinct ids"
+        );
         let mut layout = Laid::first(first(folder, view));
         if focused {
             layout.focused(view);
@@ -2214,6 +2284,11 @@ impl Projects {
         assert!(
             count <= WORKTREES_MAX,
             "{count} worktrees are kept, over {WORKTREES_MAX}"
+        );
+        let views_count = self.view_count();
+        assert!(
+            views_count <= VIEWS_MAX,
+            "{views_count} views are kept, over {VIEWS_MAX}"
         );
         Ok(made)
     }
@@ -2228,23 +2303,24 @@ impl Projects {
             return Err(format!("there are {VIEWS_MAX} views, as many as are kept"));
         }
         let terminal = TerminalViewId::new(ViewId(self.fresh(draw)?));
-        let folder = self
+        let (folder, own) = self
             .projects
-            .iter()
-            .find_map(|project| match &project.holds {
-                Holds::Folder(own) if own.id == worktree => Some(project.dir.clone()),
+            .iter_mut()
+            .find_map(|project| match &mut project.holds {
+                Holds::Folder(own) if own.id == worktree => Some((project.dir.clone(), own)),
                 Holds::Folder(_) | Holds::Clone(_) => None,
             })
             .expect("a newly made folder worktree is held by its folder");
-        let WorktreeMut::Folder(own) = self.worktree_mut(worktree)? else {
-            unreachable!("a newly made folder worktree is held by its folder");
-        };
         assert!(
             own.layout.is_empty(),
             "worktree {worktree} is made with no view yet"
         );
         let first = View::Terminal(Terminal::new(terminal, folder, opens.runs()));
         own.layout = Layout::first(first);
+        assert!(
+            own.layout.holds(terminal.view()),
+            "newly opened folder worktree holds its first terminal"
+        );
         Ok(())
     }
 
@@ -2486,57 +2562,87 @@ impl Projects {
     }
 
     fn close_view(&self, changed: &mut Projects, view: ViewId) -> Result<(), String> {
-        let _ = self
-            .holding_view(view)
-            .ok_or_else(|| unknown("view", view))?;
+        assert_eq!(
+            self.projects.len(),
+            changed.projects.len(),
+            "closing a view starts from the current projects"
+        );
         changed.remove_view(view)?;
         assert!(!changed.holds(view.0), "view {view} left its layout");
         Ok(())
     }
 
     fn remove_view(&mut self, view: ViewId) -> Result<(), String> {
-        for project in &mut self.projects {
-            match &mut project.holds {
+        enum RemovedFrom {
+            Folder,
+            CloneKept,
+            CloneRemoved(WorktreeId),
+        }
+        assert!(
+            self.projects.len() <= PROJECTS_MAX,
+            "projects stay within PROJECTS_MAX"
+        );
+        let outcome = self
+            .projects
+            .iter_mut()
+            .find_map(|project| match &mut project.holds {
                 Holds::Folder(own) => {
                     if own.layout.holds(view) {
                         own.layout.closed(view);
-                        return Ok(());
+                        Some(RemovedFrom::Folder)
+                    } else {
+                        None
                     }
                 }
                 Holds::Clone(rows) => {
-                    let Some(at) = rows.iter().position(|(_, row)| row.layout.holds(view)) else {
-                        continue;
-                    };
-                    if rows[at].1.layout.closed(view).is_none() {
-                        rows.remove(at);
+                    assert!(
+                        rows.len() <= WORKTREES_MAX,
+                        "clone worktrees stay within WORKTREES_MAX"
+                    );
+                    let at = rows.iter().position(|(_, row)| row.layout.holds(view))?;
+                    match rows[at].1.layout.closed(view) {
+                        view::Closed::Last => Some(RemovedFrom::CloneRemoved(rows.remove(at).1.id)),
+                        view::Closed::Kept(_) => Some(RemovedFrom::CloneKept),
                     }
-                    return Ok(());
                 }
-            }
+            });
+        let outcome = outcome.ok_or_else(|| unknown("view", view))?;
+        if let RemovedFrom::CloneRemoved(removed) = outcome {
+            assert!(
+                self.find(removed).is_none(),
+                "a clone's worktree goes with its last view"
+            );
         }
-        Err(unknown("view", view))
+        assert!(!self.holds(view.0), "view {view} left its layout");
+        Ok(())
     }
 
-    fn layout_of(&mut self, terminal: ViewId) -> Result<&mut Laid, String> {
+    fn layout_of(&mut self, view: ViewId) -> Result<&mut Laid, String> {
+        assert!(
+            self.projects.len() <= PROJECTS_MAX,
+            "projects stay within PROJECTS_MAX"
+        );
         for project in &mut self.projects {
             match &mut project.holds {
                 Holds::Folder(own) => {
                     if let Some(laid) = own.layout.laid_mut()
-                        && laid.holds(terminal)
+                        && laid.holds(view)
                     {
                         return Ok(laid);
                     }
                 }
                 Holds::Clone(rows) => {
-                    if let Some((_, row)) =
-                        rows.iter_mut().find(|(_, it)| it.layout.holds(terminal))
-                    {
+                    assert!(
+                        rows.len() <= WORKTREES_MAX,
+                        "clone worktrees stay within WORKTREES_MAX"
+                    );
+                    if let Some((_, row)) = rows.iter_mut().find(|(_, it)| it.layout.holds(view)) {
                         return Ok(&mut row.layout);
                     }
                 }
             }
         }
-        Err(unknown("terminal", terminal))
+        Err(unknown("terminal", view))
     }
 
     fn project(&mut self, id: ProjectId) -> Result<&mut Project, String> {
@@ -2545,11 +2651,19 @@ impl Projects {
     }
 
     fn worktree_mut(&mut self, id: WorktreeId) -> Result<WorktreeMut<'_>, String> {
+        assert!(
+            self.projects.len() <= PROJECTS_MAX,
+            "projects stay within PROJECTS_MAX"
+        );
         for project in &mut self.projects {
             match &mut project.holds {
                 Holds::Folder(own) if own.id == id => return Ok(WorktreeMut::Folder(own)),
                 Holds::Folder(_) => {}
                 Holds::Clone(rows) => {
+                    assert!(
+                        rows.len() <= WORKTREES_MAX,
+                        "clone worktrees stay within WORKTREES_MAX"
+                    );
                     if let Some((_, row)) = rows.iter_mut().find(|(_, it)| it.id == id) {
                         return Ok(WorktreeMut::Clone(row));
                     }
@@ -3958,6 +4072,16 @@ mod tests {
             moving(&projects, two, into_folder)
                 .unwrap_err()
                 .contains("holds no worktree")
+        );
+        let too_long = MoveTo::Made {
+            project: lune,
+            subfolder: tree(&"a".repeat(PATH_BYTES_MAX)),
+        };
+        assert!(
+            moving(&projects, two, too_long)
+                .unwrap_err()
+                .contains("longer than"),
+            "an overlong combined worktree path is refused cleanly"
         );
     }
 

@@ -635,6 +635,13 @@ pub enum Placed {
     Beside { at: ViewId, towards: Towards },
 }
 
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Closed {
+    Last,
+    Kept(ViewId),
+}
+
 impl Laid {
     pub fn read(preorder: Vec<Preordered<View>>, shape: Shape) -> Result<Laid, String> {
         if preorder.is_empty() {
@@ -759,8 +766,8 @@ impl Laid {
     }
 
     #[must_use]
-    pub fn holds(&self, terminal: ViewId) -> bool {
-        self.tree.holds(terminal)
+    pub fn holds(&self, view: ViewId) -> bool {
+        self.tree.holds(view)
     }
 
     #[must_use]
@@ -927,9 +934,20 @@ impl Laid {
         Ok(())
     }
 
-    pub(super) fn closed(&mut self, view: ViewId) -> Option<ViewId> {
+    pub(super) fn closed(&mut self, view: ViewId) -> Closed {
         match self.tree.remove(view) {
-            Removed::Last => None,
+            Removed::Last => {
+                assert_eq!(
+                    self.len(),
+                    1,
+                    "the last view closed is the layout's lone view"
+                );
+                assert!(
+                    self.holds(view),
+                    "view {view} stays in its layout until the caller drops it"
+                );
+                Closed::Last
+            }
             Removed::Out { heir, .. } => {
                 self.shape = match self.shape.last_focus() {
                     Some(focus) if focus == view => self.shape.focused_on(heir),
@@ -940,7 +958,7 @@ impl Laid {
                 assert!(self.holds(heir), "view {heir} took the room of view {view}");
                 let held = self.last_focus().is_none_or(|focus| self.holds(focus));
                 assert!(held, "a layout's last focus is a view of its own");
-                Some(heir)
+                Closed::Kept(heir)
             }
         }
     }
@@ -1097,8 +1115,8 @@ impl<'a> LayoutRef<'a> {
     }
 
     #[must_use]
-    pub fn holds(self, terminal: ViewId) -> bool {
-        self.0.is_some_and(|laid| laid.holds(terminal))
+    pub fn holds(self, view: ViewId) -> bool {
+        self.0.is_some_and(|laid| laid.holds(view))
     }
 
     #[must_use]
@@ -1144,10 +1162,6 @@ impl Layout {
     #[must_use]
     pub fn of(laid: Option<Laid>) -> Layout {
         Layout(laid)
-    }
-
-    pub fn read(preorder: Vec<Preordered<View>>, shape: Shape) -> Result<Layout, String> {
-        Laid::read(preorder, shape).map(|laid| Layout(Some(laid)))
     }
 
     pub fn joined(self, other: Layout) -> Result<Layout, String> {
@@ -1230,8 +1244,8 @@ impl Layout {
     }
 
     #[must_use]
-    pub fn holds(&self, terminal: ViewId) -> bool {
-        self.as_ref().holds(terminal)
+    pub fn holds(&self, view: ViewId) -> bool {
+        self.as_ref().holds(view)
     }
 
     #[must_use]
@@ -1287,11 +1301,19 @@ impl Layout {
 
     pub(super) fn closed(&mut self, view: ViewId) -> Option<ViewId> {
         let laid = self.0.as_mut().expect("a closed view is in the layout");
-        let heir = laid.closed(view);
-        if heir.is_none() {
-            self.0 = None;
-        }
+        let heir = match laid.closed(view) {
+            Closed::Last => {
+                self.0 = None;
+                None
+            }
+            Closed::Kept(heir) => Some(heir),
+        };
         assert!(!self.holds(view), "view {view} left its layout");
+        assert_eq!(
+            self.is_empty(),
+            heir.is_none(),
+            "a layout empties if and only if its last view closed"
+        );
         heir
     }
 

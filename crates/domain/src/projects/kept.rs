@@ -36,6 +36,14 @@ const WITHOUT_REVIEWS: u32 = 11;
 
 const WITHOUT_BROWSERS: u32 = 12;
 
+const _: () = assert!(WITHOUT_LAYOUTS < UNROOTED);
+const _: () = assert!(UNROOTED + 1 == LAID_AS_VIEW);
+const _: () = assert!(LAID_AS_VIEW + 1 == WITHOUT_WELCOMES);
+const _: () = assert!(WITHOUT_WELCOMES <= ROWS_UNOPENED);
+const _: () = assert!(ROWS_UNOPENED + 1 == WITHOUT_LAST_FOCUS);
+const _: () = assert!(WITHOUT_LAST_FOCUS < WITHOUT_REVIEWS);
+const _: () = assert!(WITHOUT_REVIEWS <= VERSION);
+
 const CHAR_BYTES_MAX: usize = 4;
 
 const ESCAPED_BYTES_PER_BYTE: usize = 2;
@@ -344,12 +352,17 @@ pub fn parse(
     if version > UNROOTED {
         return match version {
             WITHOUT_REVIEWS..=VERSION => read_laid(version, parsed::<Current>(text, version)?),
+            WITHOUT_LAST_FOCUS..WITHOUT_REVIEWS => {
+                read_laid(version, parsed::<LaidBefore>(text, version)?)
+            }
+            WITHOUT_WELCOMES..=ROWS_UNOPENED => {
+                read_unopened(version, parsed::<Unopened>(text, version)?)
+            }
             LAID_AS_VIEW => {
                 let viewed = parsed::<Viewed>(text, version)?;
                 read_unopened(version, viewed.into_iter().map(Viewed::unopened).collect())
             }
-            ..=ROWS_UNOPENED => read_unopened(version, parsed::<Unopened>(text, version)?),
-            _ => read_laid(version, parsed::<LaidBefore>(text, version)?),
+            _ => unreachable!("version {version} was checked to be in (UNROOTED..=VERSION]"),
         };
     }
     let kept: KeptUnrooted = serde_json::from_str(text).map_err(|error| error.to_string())?;
@@ -377,6 +390,11 @@ fn read_laid<L: KeptLaid>(
     version: u32,
     kept: Vec<KeptProject<KeptFolderWorktree<L>, KeptCloneWorktree<L>>>,
 ) -> Result<Parsed, String> {
+    assert!(
+        version > ROWS_UNOPENED,
+        "version {version} forbids unopened clone rows"
+    );
+    assert!(version <= VERSION, "version {version} is at most {VERSION}");
     bounded(version, kept.len(), || {
         kept.iter().flat_map(KeptProject::counted)
     })?;
@@ -389,6 +407,11 @@ fn read_laid<L: KeptLaid>(
 }
 
 fn read_unopened(version: u32, kept: Vec<Unopened>) -> Result<Parsed, String> {
+    assert!(version > UNROOTED, "version {version} is rooted");
+    assert!(
+        version <= ROWS_UNOPENED,
+        "version {version} allows unopened clone rows"
+    );
     bounded(version, kept.len(), || {
         kept.iter().flat_map(KeptProject::counted)
     })?;
@@ -402,8 +425,15 @@ fn read_unopened(version: u32, kept: Vec<Unopened>) -> Result<Parsed, String> {
 }
 
 fn unopened_forgotten(projects: Vec<Unopened>) -> (Vec<LaidBefore>, usize) {
+    let projects_count = projects.len();
+    assert!(
+        projects_count <= PROJECTS_MAX,
+        "projects stay within PROJECTS_MAX"
+    );
     let mut forgotten = 0;
-    let mut laid = Vec::with_capacity(projects.len());
+    let mut rows_before = 0;
+    let mut rows_after = 0;
+    let mut laid = Vec::with_capacity(projects_count);
     for project in projects {
         let KeptProject {
             id,
@@ -414,6 +444,11 @@ fn unopened_forgotten(projects: Vec<Unopened>) -> (Vec<LaidBefore>, usize) {
         let holds = match holds {
             KeptHolds::Folder(own) => KeptHolds::Folder(own),
             KeptHolds::Clone(rows) => {
+                assert!(
+                    rows.len() <= WORKTREES_MAX,
+                    "clone worktrees stay within WORKTREES_MAX"
+                );
+                rows_before += rows.len();
                 let mut kept = Vec::with_capacity(rows.len());
                 for row in rows {
                     let UnopenedCloneWorktree {
@@ -435,6 +470,7 @@ fn unopened_forgotten(projects: Vec<Unopened>) -> (Vec<LaidBefore>, usize) {
                         used_millis,
                     });
                 }
+                rows_after += kept.len();
                 KeptHolds::Clone(kept)
             }
         };
@@ -445,6 +481,16 @@ fn unopened_forgotten(projects: Vec<Unopened>) -> (Vec<LaidBefore>, usize) {
             holds,
         });
     }
+    assert_eq!(
+        laid.len(),
+        projects_count,
+        "forgetting unopened rows keeps every project"
+    );
+    assert_eq!(
+        rows_before,
+        rows_after + forgotten,
+        "every clone row is either kept or forgotten"
+    );
     (laid, forgotten)
 }
 
@@ -934,6 +980,23 @@ impl ViewedCloneWorktree {
     }
 }
 
+fn read_worktree<L>(
+    id: WorktreeId,
+    name: Option<&str>,
+    layout: L,
+    used_millis: Option<u64>,
+) -> Result<Worktree<L>, String> {
+    Ok(Worktree {
+        id,
+        renamed: name.map(Name::parse).transpose()?,
+        layout,
+        used: used_millis
+            .map(Used::read)
+            .transpose()
+            .map_err(|why| format!("worktree {id}: {why}"))?,
+    })
+}
+
 fn read_folder_worktree<L: KeptLaid>(
     id: &str,
     name: Option<&str>,
@@ -948,15 +1011,7 @@ fn read_folder_worktree<L: KeptLaid>(
                 .map_err(|why| format!("worktree {id}'s layout: {why}"))
         })
         .transpose()?;
-    Ok(Worktree {
-        id,
-        renamed: name.map(Name::parse).transpose()?,
-        layout: Layout::of(layout),
-        used: used_millis
-            .map(Used::read)
-            .transpose()
-            .map_err(|why| format!("worktree {id}: {why}"))?,
-    })
+    read_worktree(id, name, Layout::of(layout), used_millis)
 }
 
 fn counted<L: KeptLaid>(layout: Option<&L>, used_millis: Option<u64>) -> Counted<'_> {
@@ -1003,16 +1058,7 @@ impl<L: KeptLaid> KeptCloneWorktree<L> {
             .layout
             .read()
             .map_err(|why| format!("worktree {id}'s layout: {why}"))?;
-        let worktree = Worktree {
-            id,
-            renamed: self.name.as_deref().map(Name::parse).transpose()?,
-            layout,
-            used: self
-                .used_millis
-                .map(Used::read)
-                .transpose()
-                .map_err(|why| format!("worktree {id}: {why}"))?,
-        };
+        let worktree = read_worktree(id, self.name.as_deref(), layout, self.used_millis)?;
         let at = |why: String| format!("worktree {}: {why}", worktree.id);
         Ok((Subfolder::parse(&self.subfolder).map_err(at)?, worktree))
     }
