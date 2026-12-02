@@ -442,13 +442,14 @@ mod tests {
         let wrong = "https://github.com/lorenzolfm/lune/commits";
         let said = format!("{wrong} is no link of an issue or a pull request on github.com");
         assert_eq!(read(wrong), Err(said));
-        let named = "lorenzolfm/lune#448";
-        let said = format!("{named} names an issue or a pull request: paste its link");
-        assert_eq!(
-            read(named),
-            Err(said),
-            "the name lune gives a link is no branch"
-        );
+        for named in ["lorenzolfm/lune#448", "lorenzolfm/lune!448", "!448"] {
+            let said = format!("{named} names an issue or a pull request: paste its link");
+            assert_eq!(
+                read(named),
+                Err(said),
+                "the name lune gives a link is no branch"
+            );
+        }
         assert!(read("  ").unwrap_err().starts_with("nothing to start"));
     }
 }

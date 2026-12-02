@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
 use lune_protocol::github::{
-    IssueNumber, IssuePage, NameWithOwner, PullNumber, PullPage, WorkNumber,
+    ISSUE_PREFIX, IssueNumber, IssuePage, NameWithOwner, PULL_PREFIX, PullNumber, PullPage,
+    WorkNumber,
 };
 use lune_protocol::said::Said;
 use tokio::time::timeout_at;
@@ -439,9 +440,11 @@ impl Branch {
         if text.is_empty() {
             return Err("it names no branch".to_owned());
         }
-        let numbered = text.rsplit_once('#').is_some_and(|(_, number)| {
-            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-        });
+        let numbered = text
+            .rsplit_once([ISSUE_PREFIX, PULL_PREFIX])
+            .is_some_and(|(_, number)| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            });
         if numbered {
             return Err(format!(
                 "{text} names an issue or a pull request: paste its link"
@@ -2522,8 +2525,20 @@ mod tests {
             Ok("feat#".to_owned()),
             "git takes a # with no number"
         );
+        assert_eq!(
+            handed("feat!"),
+            Ok("feat!".to_owned()),
+            "git takes a ! with no number"
+        );
         assert_eq!(handed("  "), Err("it names no branch".to_owned()));
-        for text in ["#12", "cashubtc/cdk#2736", "fix#3"] {
+        for text in [
+            "#12",
+            "cashubtc/cdk#2736",
+            "fix#3",
+            "!12",
+            "cashubtc/cdk!2736",
+            "fix!3",
+        ] {
             let said = format!("{text} names an issue or a pull request: paste its link");
             assert_eq!(
                 handed(text),

@@ -653,7 +653,7 @@ impl LinkKind {
                 _ => Ok(PullTarget::Work(Work::Link(link))),
             };
         }
-        if let Some(rest) = trimmed.strip_prefix('#') {
+        if let Some(rest) = trimmed.strip_prefix(github::ISSUE_PREFIX) {
             if self == LinkKind::Review {
                 return Err("paste a full GitHub pull request link".to_owned());
             }
@@ -668,6 +668,9 @@ impl LinkKind {
                 format!("no repository in context for {trimmed}: paste the full link")
             })?;
             return Ok(PullTarget::Issue { dir, number });
+        }
+        if self == LinkKind::Review && trimmed.starts_with(github::PULL_PREFIX) {
+            return Err("paste a full GitHub pull request link".to_owned());
         }
         if matches!(self, LinkKind::Ship | LinkKind::Tackle)
             && let Some(work) = Work::parse(trimmed, from)
@@ -7548,6 +7551,14 @@ mod tests {
             }
             menu
         };
+
+        for shorthand in ["#42", "!42"] {
+            assert_eq!(
+                LinkKind::Review.parse(shorthand, Some(main_dir())),
+                Err("paste a full GitHub pull request link".to_owned()),
+                "Review => From link asks for a full link on {shorthand}"
+            );
+        }
 
         let (menu, _) = stays(opened(view_row(), Some('r')));
         let (menu, _) = stays(menu.key(&char('l')));

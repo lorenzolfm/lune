@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_protocol::github::{IssueNumber, PullNumber, WorkNumber};
+use lune_protocol::github::{ISSUE_PREFIX, IssueNumber, PULL_PREFIX, PullNumber, WorkNumber};
 use lune_protocol::said::Said;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -756,12 +756,12 @@ impl Marked {
             .into_iter()
             .map(IssueNumber::of)
             .collect::<Option<Vec<_>>>()
-            .ok_or("marked: no issue or pull request is #0")?;
+            .ok_or_else(|| format!("marked: no issue is {ISSUE_PREFIX}0"))?;
         let pulls = pulls
             .into_iter()
             .map(PullNumber::of)
             .collect::<Option<Vec<_>>>()
-            .ok_or("marked: no issue or pull request is #0")?;
+            .ok_or_else(|| format!("marked: no pull request is {PULL_PREFIX}0"))?;
         Marked::new(issues, pulls)
     }
 
@@ -3354,6 +3354,14 @@ console.log(JSON.stringify({ entries, results }));
         assert_eq!(
             twice,
             Err("marked: !1 is among the pull requests twice".to_owned())
+        );
+        assert_eq!(
+            Marked::read(vec![0], vec![]),
+            Err("marked: no issue is #0".to_owned())
+        );
+        assert_eq!(
+            Marked::read(vec![], vec![0]),
+            Err("marked: no pull request is !0".to_owned())
         );
     }
 
