@@ -47,6 +47,17 @@ const PI_KINDS: [&str; 3] = [
     r#""role":"toolResult""#,
 ];
 
+const CODEX_KINDS: [&str; 8] = [
+    r#""role":"user""#,
+    r#""role":"assistant""#,
+    r#""type":"function_call""#,
+    r#""type":"function_call_output""#,
+    r#""type":"custom_tool_call""#,
+    r#""type":"custom_tool_call_output""#,
+    r#""type":"task_complete""#,
+    r#""type":"turn_aborted""#,
+];
+
 const ALL_KINDS: [&str; 6] = [
     r#""type":"ai-title""#,
     r#""type":"last-prompt""#,
@@ -56,7 +67,7 @@ const ALL_KINDS: [&str; 6] = [
     r#""type":"PLANNER_RESPONSE""#,
 ];
 
-const ON_WHAT_FIELDS: [&str; 14] = [
+const ON_WHAT_FIELDS: [&str; 15] = [
     "description",
     "command",
     "file_path",
@@ -71,6 +82,7 @@ const ON_WHAT_FIELDS: [&str; 14] = [
     "Query",
     "Url",
     "path",
+    "cmd",
 ];
 
 const _: () = assert!(ALL_KINDS.len() == KINDS.len() + AGY_KINDS.len());
@@ -88,6 +100,7 @@ pub struct Folders {
     pub claude: Option<PathBuf>,
     pub agy: Option<PathBuf>,
     pub pi: Option<PathBuf>,
+    pub codex: Option<PathBuf>,
 }
 
 impl Folders {
@@ -97,6 +110,7 @@ impl Folders {
             TranscriptHarness::Claude => self.claude.as_deref(),
             TranscriptHarness::Antigravity => self.agy.as_deref(),
             TranscriptHarness::Pi => self.pi.as_deref(),
+            TranscriptHarness::Codex => self.codex.as_deref(),
         }?;
         assert!(
             !path.as_os_str().is_empty(),
@@ -209,13 +223,15 @@ pub enum TranscriptHarness {
     Claude,
     Antigravity,
     Pi,
+    Codex,
 }
 
 impl TranscriptHarness {
-    pub const ALL: [TranscriptHarness; 3] = [
+    pub const ALL: [TranscriptHarness; 4] = [
         TranscriptHarness::Claude,
         TranscriptHarness::Antigravity,
         TranscriptHarness::Pi,
+        TranscriptHarness::Codex,
     ];
 
     #[must_use]
@@ -224,6 +240,7 @@ impl TranscriptHarness {
             TranscriptHarness::Claude => 0,
             TranscriptHarness::Antigravity => 1,
             TranscriptHarness::Pi => 2,
+            TranscriptHarness::Codex => 3,
         }
     }
 
@@ -233,6 +250,7 @@ impl TranscriptHarness {
             TranscriptHarness::Claude => Harness::ClaudeCode,
             TranscriptHarness::Antigravity => Harness::Antigravity,
             TranscriptHarness::Pi => Harness::Pi,
+            TranscriptHarness::Codex => Harness::Codex,
         }
     }
 
@@ -254,6 +272,7 @@ impl TranscriptHarness {
             TranscriptHarness::Claude => &KINDS,
             TranscriptHarness::Antigravity => &AGY_KINDS,
             TranscriptHarness::Pi => &PI_KINDS,
+            TranscriptHarness::Codex => &CODEX_KINDS,
         }
     }
 
@@ -262,6 +281,7 @@ impl TranscriptHarness {
             TranscriptHarness::Claude => note_claude,
             TranscriptHarness::Antigravity => note_agy,
             TranscriptHarness::Pi => note_pi,
+            TranscriptHarness::Codex => note_codex,
         }
     }
 }
@@ -335,6 +355,7 @@ pub enum TranscriptEnd {
     Claude(TailLines),
     Antigravity(TailLines),
     Pi(TailLines),
+    Codex(TailLines),
 }
 
 impl TranscriptEnd {
@@ -343,6 +364,7 @@ impl TranscriptEnd {
             TranscriptHarness::Claude => TranscriptEnd::Claude(lines),
             TranscriptHarness::Antigravity => TranscriptEnd::Antigravity(lines),
             TranscriptHarness::Pi => TranscriptEnd::Pi(lines),
+            TranscriptHarness::Codex => TranscriptEnd::Codex(lines),
         }
     }
 
@@ -351,7 +373,8 @@ impl TranscriptEnd {
         match self {
             TranscriptEnd::Claude(lines)
             | TranscriptEnd::Antigravity(lines)
-            | TranscriptEnd::Pi(lines) => lines.as_str(),
+            | TranscriptEnd::Pi(lines)
+            | TranscriptEnd::Codex(lines) => lines.as_str(),
         }
     }
 
@@ -361,6 +384,7 @@ impl TranscriptEnd {
             TranscriptEnd::Claude(lines) => (api::Harness::ClaudeCode, lines),
             TranscriptEnd::Antigravity(lines) => (api::Harness::Antigravity, lines),
             TranscriptEnd::Pi(lines) => (api::Harness::Pi, lines),
+            TranscriptEnd::Codex(lines) => (api::Harness::Codex, lines),
         };
         api::transcript_ends_response::TranscriptEnd {
             harness: harness.into(),
@@ -577,6 +601,7 @@ struct Runs {
     claude: bool,
     antigravity: bool,
     pi: Holds,
+    codex: bool,
 }
 
 impl Runs {
@@ -591,6 +616,10 @@ impl Runs {
                 self.antigravity = true;
             }
             TranscriptHarness::Pi => self.pi.run(transcript),
+            TranscriptHarness::Codex => {
+                assert!(transcript.is_none(), "only pi names its transcript");
+                self.codex = true;
+            }
         }
         assert!(
             self.runs_in(reader),
@@ -603,6 +632,7 @@ impl Runs {
             TranscriptHarness::Claude => self.claude,
             TranscriptHarness::Antigravity => self.antigravity,
             TranscriptHarness::Pi => self.pi != Holds::NotRun,
+            TranscriptHarness::Codex => self.codex,
         }
     }
 
@@ -610,7 +640,12 @@ impl Runs {
         match (harness, &self.pi) {
             (TranscriptHarness::Pi, Holds::Named(transcript)) => Some(transcript),
             (TranscriptHarness::Pi, Holds::NotRun | Holds::Unnamed)
-            | (TranscriptHarness::Claude | TranscriptHarness::Antigravity, _) => None,
+            | (
+                TranscriptHarness::Claude
+                | TranscriptHarness::Antigravity
+                | TranscriptHarness::Codex,
+                _,
+            ) => None,
         }
     }
 }
@@ -680,6 +715,10 @@ enum Lookup {
         found: HashMap<SessionId, PathBuf>,
         why: String,
     },
+    PerId {
+        found: HashMap<SessionId, PathBuf>,
+        unread: HashMap<SessionId, String>,
+    },
 }
 
 impl Lookup {
@@ -702,6 +741,13 @@ impl Lookup {
         match self {
             Lookup::Whole(found) => Ok(found.get(id)),
             Lookup::Partial { found, why } => found.get(id).map(Some).ok_or(why.as_str()),
+            Lookup::PerId { found, unread } => match found.get(id) {
+                Some(path) => Ok(Some(path)),
+                None => match unread.get(id) {
+                    Some(why) => Err(why.as_str()),
+                    None => Ok(None),
+                },
+            },
         }
     }
 }
@@ -714,6 +760,33 @@ fn lookup(harness: TranscriptHarness, root: &Path, ids: &[SessionId]) -> Lookup 
         }
         TranscriptHarness::Antigravity => Lookup::each(ids, |id| agy_file(root, id)),
         TranscriptHarness::Pi => pi_sessions(root, ids, PI_ENTRIES_MAX),
+        TranscriptHarness::Codex => codex_sessions(root, ids),
+    }
+}
+
+fn codex_sessions(codex: &Path, ids: &[SessionId]) -> Lookup {
+    assert!(ids.len() <= IDS_MAX, "a codex lookup stays within IDS_MAX");
+    let sessions = codex.join(crate::codex_rollout::SESSIONS);
+    let mut days = HashMap::new();
+    let mut found = HashMap::new();
+    let mut unread = HashMap::new();
+    for id in ids {
+        match crate::codex_rollout::rollout_of(&sessions, id.as_str(), &mut days) {
+            Ok(Some(path)) => {
+                found.insert(id.clone(), path);
+            }
+            Ok(None) => {}
+            Err(why) => {
+                unread.insert(id.clone(), why);
+            }
+        }
+    }
+    assert!(days.len() <= crate::codex_rollout::DAYS_SOUGHT * ids.len());
+    assert!(found.len() + unread.len() <= ids.len());
+    if unread.is_empty() {
+        Lookup::Whole(found)
+    } else {
+        Lookup::PerId { found, unread }
     }
 }
 
@@ -1391,6 +1464,7 @@ pub fn digest_end(end: &TranscriptEnd, steps_max: StepsMax) -> Digest {
         TranscriptEnd::Claude(lines) => fold(notes(lines, note_claude), steps_max),
         TranscriptEnd::Antigravity(lines) => fold(notes(lines, note_agy), steps_max),
         TranscriptEnd::Pi(lines) => fold(notes(lines, note_pi), steps_max),
+        TranscriptEnd::Codex(lines) => fold(notes(lines, note_codex), steps_max),
     };
     assert!(digest.steps.len() <= steps_max.get());
     digest
@@ -1615,6 +1689,115 @@ fn pi_step(block: &Value) -> Option<Said> {
     Said::new(text)
 }
 
+const CODEX_AGENTS_PREFIX: &str = "# AGENTS.md instructions for ";
+
+fn note_codex(record: &Value) -> Note {
+    assert_ne!(record["isSidechain"].as_bool(), Some(true));
+    if record["type"] != "response_item" {
+        return Note::Silent;
+    }
+    let payload = &record["payload"];
+    match payload["type"].as_str() {
+        Some("message") => match payload["role"].as_str() {
+            Some("user") => codex_typed(&payload["content"])
+                .map_or(Note::Silent, |typed| Note::Typed(Asked::typed(&typed))),
+            Some("assistant") => {
+                if !codex_assistant_phase(&payload["phase"]) {
+                    return Note::Silent;
+                }
+                let blocks = payload["content"].as_array().into_iter().flatten();
+                let steps = blocks
+                    .filter(|block| block["type"] == "output_text")
+                    .filter_map(|block| block["text"].as_str())
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .filter_map(|text| Said::new(format!("said: {}", one_line(text, STEP_CHARS))))
+                    .collect();
+                Note::stepped(steps)
+            }
+            _ => Note::Silent,
+        },
+        Some("function_call") => {
+            let Some(name) = payload["name"].as_str() else {
+                return Note::Silent;
+            };
+            let args = codex_arguments(&payload["arguments"]);
+            Said::new(ran(name, &args)).map_or(Note::Silent, |step| Note::stepped(vec![step]))
+        }
+        Some("custom_tool_call") => {
+            let Some(name) = payload["name"].as_str() else {
+                return Note::Silent;
+            };
+            let input = codex_custom_input(name, &payload["input"]);
+            Said::new(ran(name, &input)).map_or(Note::Silent, |step| Note::stepped(vec![step]))
+        }
+        _ => Note::Silent,
+    }
+}
+
+fn codex_assistant_phase(phase: &Value) -> bool {
+    phase.is_null() || matches!(phase.as_str(), Some("commentary" | "final_answer"))
+}
+
+fn codex_typed(content: &Value) -> Option<String> {
+    let mine = |text: &str| {
+        let text = text.trim();
+        let injected = text.starts_with('<') || text.starts_with(CODEX_AGENTS_PREFIX);
+        (!text.is_empty() && !injected).then(|| text.to_owned())
+    };
+    match content {
+        Value::String(text) => mine(text),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block["type"] == "input_text")
+            .filter_map(|block| block["text"].as_str())
+            .find_map(mine),
+        _ => None,
+    }
+}
+
+fn codex_arguments(raw: &Value) -> Value {
+    match raw {
+        Value::String(text) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
+        Value::Object(_) => raw.clone(),
+        _ => Value::Null,
+    }
+}
+
+fn codex_custom_input(name: &str, raw: &Value) -> Value {
+    match raw {
+        Value::Object(_) => raw.clone(),
+        Value::String(text) => {
+            if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
+                return parsed;
+            }
+            if name == "apply_patch"
+                && let Some(path) = codex_patch_target(text)
+            {
+                return Value::String(path.to_owned());
+            }
+            let text = text.trim();
+            if text.is_empty() {
+                Value::Null
+            } else {
+                Value::String(text.to_owned())
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+fn codex_patch_target(patch: &str) -> Option<&str> {
+    const HEADERS: [&str; 3] = ["*** Update File: ", "*** Add File: ", "*** Delete File: "];
+    patch.lines().find_map(|line| {
+        HEADERS
+            .iter()
+            .find_map(|header| line.strip_prefix(header))
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+    })
+}
+
 fn ran(name: &str, input: &Value) -> String {
     match on_what(input) {
         Some(what) => format!("ran {name}: {}", one_line(what, STEP_CHARS)),
@@ -1652,6 +1835,7 @@ impl Turn {
             TranscriptEnd::Claude(lines) => turn_of_claude(lines.as_str()),
             TranscriptEnd::Antigravity(lines) => turn_of_agy(lines.as_str()),
             TranscriptEnd::Pi(lines) => turn_of_pi(lines.as_str()),
+            TranscriptEnd::Codex(lines) => turn_of_codex(lines.as_str()),
         }
     }
 }
@@ -1773,6 +1957,74 @@ fn turn_of_agy(end: &str) -> Turn {
             _ => {}
         }
     }
+    Turn { tool, said }
+}
+
+fn turn_of_codex(end: &str) -> Turn {
+    let mut calls: Vec<Call> = Vec::new();
+    let mut said = None;
+    for line in end.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let payload = &record["payload"];
+        match (record["type"].as_str(), payload["type"].as_str()) {
+            (Some("response_item"), Some("message")) => match payload["role"].as_str() {
+                Some("assistant") if codex_assistant_phase(&payload["phase"]) => {
+                    for block in payload["content"].as_array().into_iter().flatten() {
+                        if block["type"] != "output_text" {
+                            continue;
+                        }
+                        let text = block["text"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty());
+                        said = text.map(str::to_owned).or(said);
+                    }
+                }
+                Some("user") if codex_typed(&payload["content"]).is_some() => calls.clear(),
+                _ => {}
+            },
+            (Some("response_item"), Some("function_call")) => {
+                if let (Some(id), Some(name)) =
+                    (payload["call_id"].as_str(), payload["name"].as_str())
+                {
+                    calls.push(Call {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        input: codex_arguments(&payload["arguments"]),
+                    });
+                }
+            }
+            (Some("response_item"), Some("custom_tool_call")) => {
+                if let (Some(id), Some(name)) =
+                    (payload["call_id"].as_str(), payload["name"].as_str())
+                {
+                    calls.push(Call {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        input: codex_custom_input(name, &payload["input"]),
+                    });
+                }
+            }
+            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
+                if let Some(answered) = payload["call_id"].as_str() {
+                    calls.retain(|call| call.id != answered);
+                }
+            }
+            (Some("event_msg"), Some("task_complete")) => {
+                calls.clear();
+                let text = payload["last_agent_message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                said = text.map(str::to_owned).or(said);
+            }
+            (Some("event_msg"), Some("turn_aborted")) => calls.clear(),
+            _ => {}
+        }
+    }
+    let tool = calls.pop().map(|call| (call.name, call.input));
     Turn { tool, said }
 }
 
@@ -1931,6 +2183,7 @@ pub fn on_what(input: &Value) -> Option<&str> {
         .iter()
         .find_map(|field| input[field].as_str())
         .or_else(|| input["questions"][0]["question"].as_str())
+        .or_else(|| input.as_str().filter(|text| !text.trim().is_empty()))
 }
 
 #[must_use]
@@ -2247,6 +2500,7 @@ mod tests {
             claude: None,
             agy: Some(agy),
             pi: None,
+            codex: None,
         };
         let ends = reading.ends(&folders, &RunsIn::default());
         let expected = TranscriptEnd::Antigravity(TailLines::new(line.to_string()).unwrap());
@@ -2462,6 +2716,7 @@ mod tests {
             claude: None,
             agy: None,
             pi: Some(pi),
+            codex: None,
         };
         assert_eq!(
             folders
@@ -2513,6 +2768,7 @@ mod tests {
             claude: None,
             agy: None,
             pi: Some(pi),
+            codex: None,
         };
         assert_eq!(
             folders
@@ -2597,6 +2853,7 @@ mod tests {
             claude: None,
             agy: None,
             pi: Some(pi),
+            codex: None,
         };
         let end_of =
             |line: &Value| Ok(TranscriptEnd::Pi(TailLines::new(line.to_string()).unwrap()));
@@ -2675,6 +2932,7 @@ mod tests {
             claude: None,
             agy: None,
             pi: Some(pi),
+            codex: None,
         };
 
         let runs_in = RunsIn::of(&[agent(&id, Harness::Pi, Some(&shut.join(&name)))]);
@@ -2689,6 +2947,275 @@ mod tests {
         let why = ends[&id].as_ref().unwrap_err();
         assert!(why.contains("numes/--w--"), "{why}");
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn codex_item(payload: &serde_json::Value) -> serde_json::Value {
+        json!({
+            "timestamp": "2026-11-28T20:38:45.194Z",
+            "type": "response_item",
+            "payload": payload,
+        })
+    }
+
+    fn codex_user(text: &str) -> serde_json::Value {
+        codex_item(&json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }))
+    }
+
+    fn codex_assistant(phase: Option<&str>, text: &str) -> serde_json::Value {
+        codex_item(&json!({
+            "type": "message",
+            "role": "assistant",
+            "phase": phase,
+            "content": [{"type": "output_text", "text": text}],
+        }))
+    }
+
+    #[test]
+    fn a_codex_rollout_digests_what_you_typed_and_what_it_said_and_ran() {
+        let meta = json!({"type": "session_meta", "payload": {"id": "t", "cwd": "/w"}});
+        let developer = codex_item(&json!({
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "system instructions"}],
+        }));
+        let agents_md = codex_user("# AGENTS.md instructions for /w\nbe concise");
+        let env_ctx = codex_user("<environment_context>\n<cwd>/w</cwd>\n</environment_context>");
+        let skill = codex_user("<skill>\n<name>review</name>\n</skill>");
+        let prompt = codex_user("  fix\nthe fold ");
+        let reasoning = codex_item(&json!({
+            "type": "reasoning",
+            "encrypted_content": "opaque",
+        }));
+        let commentary = codex_assistant(Some("commentary"), "Reading the sidebar.");
+        let exec_cmd = codex_item(&json!({
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": r#"{"cmd":"cargo test","workdir":"/w"}"#,
+            "call_id": "call_1",
+        }));
+        let exec_out = codex_item(&json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "ok",
+        }));
+        let patch = codex_item(&json!({
+            "type": "custom_tool_call",
+            "name": "apply_patch",
+            "input": "*** Begin Patch\n*** Update File: /w/sidebar.rs\n@@\n-old\n+new\n*** End Patch",
+            "call_id": "call_2",
+        }));
+        let patch_out = codex_item(&json!({
+            "type": "custom_tool_call_output",
+            "call_id": "call_2",
+            "output": "patched",
+        }));
+        let exec_js = codex_item(&json!({
+            "type": "custom_tool_call",
+            "name": "exec",
+            "input": "const r = 1;",
+            "call_id": "call_3",
+        }));
+        let reply = codex_assistant(Some("final_answer"), "Fold fixed.");
+        let done = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "last_agent_message": "Fold fixed.",
+            },
+        });
+        let end = [
+            meta, developer, agents_md, env_ctx, skill, prompt, reasoning, commentary, exec_cmd,
+            exec_out, patch, patch_out, exec_js, reply, done,
+        ]
+        .map(|record| record.to_string())
+        .join("\n");
+
+        let digest = digest_with(&end, TranscriptHarness::Codex, 8);
+        assert_eq!(digest.title, None);
+        assert_eq!(digest.asked, Some(Asked::Whole("fix the fold".to_owned())));
+        assert_eq!(
+            digest.steps,
+            [
+                "said: Reading the sidebar.",
+                "ran exec_command: cargo test",
+                "ran apply_patch: /w/sidebar.rs",
+                "ran exec: const r = 1;",
+                "said: Fold fixed.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_codex_turn_clears_answered_calls_and_falls_back_to_task_complete() {
+        let ask = codex_item(&json!({
+            "type": "function_call",
+            "name": "request_user_input",
+            "arguments": r#"{"questions":[{"question":"Keep or drop?"}]}"#,
+            "call_id": "c1",
+        }));
+        let ask_done = codex_item(&json!({
+            "type": "function_call_output",
+            "call_id": "c1",
+            "output": "Keep",
+        }));
+        let patch = codex_item(&json!({
+            "type": "custom_tool_call",
+            "name": "apply_patch",
+            "input": "*** Begin Patch\n*** Add File: /w/new.rs\n*** End Patch",
+            "call_id": "c2",
+        }));
+        let patch_done = codex_item(&json!({
+            "type": "custom_tool_call_output",
+            "call_id": "c2",
+            "output": "ok",
+        }));
+        let subagent = codex_user("<subagent_notification>done</subagent_notification>");
+        let spoke = codex_user("stop");
+        let aborted = json!({"type": "event_msg", "payload": {"type": "turn_aborted"}});
+        let complete = json!({
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": "All done."},
+        });
+        let unphased = codex_assistant(None, "Plain reply.");
+        let other_phase = codex_assistant(Some("internal"), "Hidden.");
+        let turn = |records: &[&serde_json::Value]| {
+            let lines = records.iter().map(ToString::to_string).collect::<Vec<_>>();
+            Turn::of(&TranscriptEnd::Codex(
+                TailLines::new(lines.join("\n")).unwrap(),
+            ))
+        };
+
+        assert_eq!(
+            turn(&[&ask, &subagent]).tool,
+            Some((
+                "request_user_input".to_owned(),
+                json!({"questions": [{"question": "Keep or drop?"}]}),
+            ))
+        );
+        assert_eq!(turn(&[&ask, &ask_done]), Turn::default());
+        assert_eq!(
+            turn(&[&patch]).tool,
+            Some(("apply_patch".to_owned(), json!("/w/new.rs")))
+        );
+        assert_eq!(turn(&[&patch, &patch_done]), Turn::default());
+        assert_eq!(turn(&[&patch, &spoke]), Turn::default());
+        assert_eq!(turn(&[&patch, &aborted]), Turn::default());
+        assert_eq!(
+            turn(&[&patch, &complete]),
+            Turn {
+                tool: None,
+                said: Some("All done.".to_owned()),
+            }
+        );
+        assert_eq!(
+            turn(&[&unphased, &other_phase]),
+            Turn {
+                tool: None,
+                said: Some("Plain reply.".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_reading_finds_a_codex_rollout_by_date_and_says_why_one_is_unread() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let codex = scratch.path().join("codex");
+        let id = SessionId::parse("01a223e1-1914-7891-893b-a1ce5b19251a").unwrap();
+        let prev_day = SessionId::parse("01a223e1-2f28-7b50-b2bb-9f2fa007c110").unwrap();
+        let shut_id = SessionId::parse("01a20000-0000-7000-8000-000000000001").unwrap();
+        let clean_missing = SessionId::parse("01a10000-0000-7000-8000-000000000002").unwrap();
+        let v4_id = SessionId::parse("0b7c5e1a-2f3d-4c6b-9a8e-1d2c3b4a5f60").unwrap();
+
+        let day = codex.join("sessions/2026/11/28");
+        let before = codex.join("sessions/2026/11/27");
+        let shut_day = codex.join("sessions/2026/11/21");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&before).unwrap();
+        fs::create_dir_all(&shut_day).unwrap();
+
+        let prompt = codex_user("hi codex");
+        let reasoning = codex_item(&json!({"type": "reasoning", "encrypted_content": "big"}));
+        let developer = codex_item(&json!({
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "rules"}],
+        }));
+        let path = day.join(format!("rollout-2026-11-28T17-38-04-{}.jsonl", id.as_str()));
+        fs::write(&path, format!("{developer}\n{prompt}\n{reasoning}\n")).unwrap();
+        let before_path = before.join(format!(
+            "rollout-2026-11-27T23-59-59-{}.jsonl",
+            prev_day.as_str()
+        ));
+        fs::write(&before_path, format!("{prompt}\n")).unwrap();
+        fs::set_permissions(&shut_day, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let folders = Folders {
+            claude: None,
+            agy: None,
+            pi: None,
+            codex: Some(codex.clone()),
+        };
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Codex, &id, &RunsIn::default())
+                .unwrap(),
+            Some(path.clone())
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Codex, &prev_day, &RunsIn::default())
+                .unwrap(),
+            Some(before_path)
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Codex, &clean_missing, &RunsIn::default())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            folders
+                .find(TranscriptHarness::Codex, &v4_id, &RunsIn::default())
+                .unwrap(),
+            None
+        );
+        let unread_dir = folders
+            .find(TranscriptHarness::Codex, &shut_id, &RunsIn::default())
+            .unwrap_err();
+        assert!(
+            unread_dir.to_string().contains("2026/11/21"),
+            "{unread_dir}"
+        );
+
+        let reading = Reading::new(
+            vec![id.clone(), shut_id.clone(), clean_missing.clone()],
+            4096,
+        )
+        .unwrap();
+        let ends = reading.ends(&folders, &RunsIn::default());
+        let expected = TranscriptEnd::Codex(TailLines::new(prompt.to_string()).unwrap());
+        assert_eq!(ends.get(&id), Some(&Ok(expected.clone())));
+        assert_eq!(TranscriptEnd::of_api(expected.to_api()), Ok(expected));
+        assert_eq!(ends.get(&clean_missing), None);
+        let why = ends[&shut_id].as_ref().unwrap_err();
+        assert!(why.starts_with("it was not found, and "), "{why}");
+        assert!(why.contains("2026/11/21"), "{why}");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable_file = Reading::new(vec![id.clone()], 4096)
+            .unwrap()
+            .ends(&folders, &RunsIn::default());
+        let file_why = unreadable_file[&id].as_ref().unwrap_err();
+        assert!(file_why.contains(&path.display().to_string()), "{file_why}");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&shut_day, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

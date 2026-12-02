@@ -17,7 +17,7 @@ use crate::resume::trust;
 use crate::statuses::SOURCE_AGENTS_MAX;
 use crate::watch::Troubles;
 
-const SESSIONS: &str = "sessions";
+pub(crate) const SESSIONS: &str = "sessions";
 
 const READ_BYTES_MAX: u64 = 64 * 1024 * 1024;
 
@@ -29,7 +29,7 @@ const MILLIS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
 
 const DAY_ROLLOUTS_MAX: usize = 4096;
 
-const DAYS_SOUGHT: usize = 3;
+pub(crate) const DAYS_SOUGHT: usize = 3;
 
 const LIMIT_BYTES_MAX: usize = 128;
 
@@ -74,7 +74,7 @@ fn day_made(session: &str) -> Option<i64> {
     i64::try_from(millis / MILLIS_PER_DAY).ok()
 }
 
-type Listed = Result<Vec<PathBuf>, String>;
+pub(crate) type Listed = Result<Vec<PathBuf>, String>;
 
 fn listed(sessions: &Path, epoch_day: i64) -> Listed {
     let date = civil(epoch_day);
@@ -82,12 +82,7 @@ fn listed(sessions: &Path, epoch_day: i64) -> Listed {
         .join(format!("{:04}", date.year))
         .join(format!("{:02}", date.month))
         .join(format!("{:02}", date.day));
-    let unread = |error: io::Error| {
-        format!(
-            "{} is unread, for what Codex tells: {error}",
-            folder.display()
-        )
-    };
+    let unread = |error: io::Error| format!("{}: {error}", folder.display());
     let entries = match fs::read_dir(&folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -99,14 +94,15 @@ fn listed(sessions: &Path, epoch_day: i64) -> Listed {
     }
     if files.len() > DAY_ROLLOUTS_MAX {
         return Err(format!(
-            "{} holds more than {DAY_ROLLOUTS_MAX} files, and is unread for what Codex tells",
+            "{} holds more than {DAY_ROLLOUTS_MAX} files, so lune reads no further",
             folder.display()
         ));
     }
+    files.sort();
     Ok(files)
 }
 
-fn rollout_of(
+pub(crate) fn rollout_of(
     sessions: &Path,
     session: &str,
     days: &mut HashMap<i64, Listed>,
@@ -116,25 +112,33 @@ fn rollout_of(
     };
     let ending = format!("-{session}.jsonl");
     let sought: [i64; DAYS_SOUGHT] = [made, made - 1, made + 1];
+    let mut unread: Option<String> = None;
     for epoch_day in sought {
         let files = days
             .entry(epoch_day)
             .or_insert_with(|| listed(sessions, epoch_day));
         let files = match files {
             Ok(files) => files,
-            Err(why) => return Err(why.clone()),
+            Err(why) => {
+                unread.get_or_insert_with(|| why.clone());
+                continue;
+            }
         };
         assert!(files.len() <= DAY_ROLLOUTS_MAX);
         let written = files.iter().find(|file| {
             file.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&ending))
+                && file.is_file()
         });
         if let Some(written) = written {
             return Ok(Some(written.clone()));
         }
     }
-    Ok(None)
+    match unread {
+        Some(why) => Err(why),
+        None => Ok(None),
+    }
 }
 
 #[derive(Deserialize)]

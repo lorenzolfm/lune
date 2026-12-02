@@ -743,6 +743,7 @@ mod tests {
                     claude: Some(self.0.path().to_owned()),
                     agy: None,
                     pi: None,
+                    codex: None,
                 },
                 began(),
             )
@@ -1355,6 +1356,7 @@ mod tests {
                     claude: None,
                     agy: None,
                     pi: Some(pi.clone()),
+                    codex: None,
                 },
                 began(),
             )
@@ -1513,6 +1515,7 @@ mod tests {
             claude: None,
             agy: Some(agy_dir),
             pi: None,
+            codex: None,
         };
         let mut topics = Topics::new(folders, began());
         let busy = [agy_agent(

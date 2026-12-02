@@ -18178,31 +18178,32 @@ mod tests {
     }
 
     #[test]
-    fn a_brief_of_codex_s_agents_alone_leaves_a_note() {
+    fn a_brief_of_unknown_harness_agents_alone_leaves_a_note_and_codex_is_read() {
         let mut sidebar = fresh();
-        let (of_codex_id, of_claude_id) = ("01a05a24-2bcb-7198", "7c22-5d4c-3b2a");
-        let of_codex = |agent: Agent| Agent {
-            harness: Some(Harness::Codex.into()),
-            session_id: Some(of_codex_id.to_owned()),
+        let (of_unknown_id, of_codex_id) = ("01a05a24-2bcb-7198", "01a223e1-1914-7891");
+        let of_unknown = |agent: Agent| Agent {
+            harness: Some(99),
+            session_id: Some(of_unknown_id.to_owned()),
             ..agent
         };
-        let codex = of_codex(agent("both", 1, Status::Idle, Some("codex")));
-        let claude = Agent {
-            session_id: Some(of_claude_id.to_owned()),
-            ..agent("both", 2, Status::Idle, Some("claude"))
+        let unknown = of_unknown(agent("both", 1, Status::Idle, Some("other")));
+        let codex = Agent {
+            harness: Some(Harness::Codex.into()),
+            session_id: Some(of_codex_id.to_owned()),
+            ..agent("both", 2, Status::Idle, Some("codex"))
         };
-        let alone = of_codex(agent("alone", 3, Status::Idle, Some("alone")));
+        let alone = of_unknown(agent("alone", 3, Status::Idle, Some("alone")));
         let sessions = vec![
             session(
                 "both",
                 10,
-                vec![view(1, 0, "/w/a", "codex"), view(2, 1, "/w/b", "claude")],
+                vec![view(1, 0, "/w/a", "other"), view(2, 1, "/w/b", "codex")],
             ),
-            session("alone", 20, vec![view(3, 0, "/w/c", "codex")]),
+            session("alone", 20, vec![view(3, 0, "/w/c", "other")]),
         ];
-        sidebar.hear(host(sessions, vec![codex, claude, alone]));
+        sidebar.hear(host(sessions, vec![unknown, codex, alone]));
         sidebar.focus(Keys::Sidebar, test_wall());
-        let note = "brief: Codex's rollouts are not read by luned yet";
+        let note = "brief: it runs in a harness this lune does not know";
 
         for (place, key) in [
             (view_of("both", 10, 1), 'h'),
@@ -18234,15 +18235,15 @@ mod tests {
         let notes = vec![
             told(
                 1,
-                "codex",
+                "other",
                 "/w/a",
-                Transcript::NotRead("Codex's rollouts are not read by luned yet"),
+                Transcript::NotRead("it runs in a harness this lune does not know"),
             ),
             told(
                 2,
-                "claude",
+                "codex",
                 "/w/b",
-                Transcript::Named(SessionId::parse(of_claude_id).unwrap()),
+                Transcript::Named(SessionId::parse(of_codex_id).unwrap()),
             ),
         ];
         let over = Over::Session(Machine::Local, SessionName::parse("both").unwrap());

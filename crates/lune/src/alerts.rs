@@ -658,8 +658,15 @@ impl Alert {
             }
             (Want::Wait(Wait::Input), Some(message), _) => (Kind::Asked, message.to_owned()),
             (Want::Wait(Wait::Input), None, tool) => {
-                let asked =
-                    tool.filter(|(name, _)| matches!(*name, "AskUserQuestion" | "ask_question"));
+                let asked = tool.filter(|(name, _)| {
+                    matches!(
+                        *name,
+                        "AskUserQuestion"
+                            | "ask_question"
+                            | "request_user_input"
+                            | "request_user_input_async"
+                    )
+                });
                 let question = asked.and_then(|(_, input)| run_on(input));
                 (
                     Kind::Asked,
@@ -1516,6 +1523,96 @@ mod tests {
         assert_eq!(
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "All tests pass.")
+        );
+    }
+
+    fn codex_end(records: &[Value]) -> TranscriptEnd {
+        let lines = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        TranscriptEnd::Codex(luned::transcripts::TailLines::new(lines).unwrap())
+    }
+
+    #[test]
+    fn a_codex_transcript_fills_permission_question_and_done_notifications() {
+        let call = |id: &str, name: &str, args: &str| {
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": name,
+                    "arguments": args,
+                }
+            })
+        };
+        let output = |id: &str| {
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": id,
+                    "output": "ok",
+                }
+            })
+        };
+        let perm = codex_end(&[
+            call("c1", "exec_command", r#"{"cmd":"ls"}"#),
+            output("c1"),
+            call("c2", "exec_command", r#"{"cmd":"cargo test"}"#),
+        ]);
+        let alert = Alert::of(
+            &due(Want::Wait(Wait::Permission), Machine::Local),
+            Some(&perm),
+        );
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Permission, "exec_command: cargo test")
+        );
+
+        let asked = codex_end(&[call(
+            "c3",
+            "request_user_input",
+            r#"{"questions":[{"question":"Keep or drop?"}]}"#,
+        )]);
+        let alert = Alert::of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&asked));
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Asked, "Keep or drop?")
+        );
+
+        let done = codex_end(&[
+            call("c4", "exec_command", r#"{"cmd":"cargo test"}"#),
+            output("c4"),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": "All tests pass."}],
+                }
+            }),
+        ]);
+        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&done));
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Done, "All tests pass.")
+        );
+
+        let complete = codex_end(&[json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "last_agent_message": "Finished the rollout reader.",
+            }
+        })]);
+        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&complete));
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Done, "Finished the rollout reader.")
         );
     }
 

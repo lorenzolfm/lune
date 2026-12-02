@@ -10,10 +10,13 @@ use serde_json::{Value, json};
 use crate::agents::{file_for, process};
 use crate::agy::Agy;
 use crate::host::{Host, PATIENT, Running, Slot, Waits, folder_in, script, side_by_side, start};
+use crate::own::Owned;
 use crate::pi::Pi;
 use crate::remote::{FakeSsh, hosts};
 
 const ID: &str = "0b7c5e1a-2f3d-4c6b-9a8e-1d2c3b4a5f60";
+
+const CODEX_ID: &str = "01a223e1-1914-7891-893b-a1ce5b19251a";
 
 const SWEEPS: Span = Span::of(SWEEP.saturating_mul(3));
 
@@ -94,9 +97,13 @@ fn seen(host: &Host) -> api::Host {
 }
 
 fn topic(agents: &[api::Agent]) -> Option<&str> {
+    topic_of(agents, ID)
+}
+
+fn topic_of<'a>(agents: &'a [api::Agent], id: &str) -> Option<&'a str> {
     agents
         .iter()
-        .find(|agent| agent.session_id.as_deref() == Some(ID))?
+        .find(|agent| agent.session_id.as_deref() == Some(id))?
         .topic
         .as_deref()
 }
@@ -125,6 +132,10 @@ fn the_topics_a_window_has_named_hold_side_by_side() {
                 (
                     "this daemon names the topic of a pi that names its session file",
                     a_window_has_the_daemon_name_the_topic_of_a_pi_that_names_its_session_file,
+                ),
+                (
+                    "this daemon names a codex agent's topic",
+                    a_window_has_the_daemon_name_a_codex_agent_s_topic_on_each_new_prompt,
                 ),
             ])
         },
@@ -430,4 +441,88 @@ fn pi_topic_is_named_on_each_new_prompt(agent_folder: &str, names_its_file: bool
         called[1].contains("The topic the row goes by now: Session folds"),
         "{called:?}"
     );
+}
+
+fn codex_prompted(path: &Path, words: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    let record = json!({
+        "timestamp": "2026-11-28T20:38:05.000Z",
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": words}],
+        },
+    });
+    writeln!(file, "{record}").unwrap();
+}
+
+fn a_window_has_the_daemon_name_a_codex_agent_s_topic_on_each_new_prompt(_: Slot) {
+    let mut owned = Owned::new();
+    claude_that_names_topics(&owned.host);
+    owned.spawn_mux(|_| {});
+
+    let codex = owned.host.home.path().join(".codex");
+    let locks = codex.join("thread-writer-locks");
+    fs::create_dir_all(&locks).unwrap();
+    let lock = locks.join(format!("{CODEX_ID}.lock"));
+    let rollout = codex
+        .join("sessions/2026/11/28")
+        .join(format!("rollout-2026-11-28T20-38-04-{CODEX_ID}.jsonl"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let done = dir.path().join("done");
+    let script_path = dir.path().join("codex.sh");
+    let body = format!(
+        "exec 9>'{}'\nprintf '\\033]7501;state=working:app=codex\\033\\\\'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\n",
+        lock.display(),
+        done.display(),
+    );
+    script(&script_path, &body);
+    owned.new_terminal_running(b"codex", vec![script_path.to_str().unwrap().to_owned()]);
+
+    eventually("the codex agent appears with its thread id", || {
+        owned.host.host().agents.into_iter().find(|agent| {
+            agent.session_id.as_deref() == Some(CODEX_ID)
+                && agent.runs_in() == Harness::Codex
+                && agent.at_a_prompt()
+        })
+    });
+    codex_prompted(&rollout, "fold the sessions");
+
+    lune_waits::through(
+        SWEEPS,
+        "no topic is named with no window to show it",
+        || topic_of(&owned.host.host().agents, CODEX_ID).map(str::to_owned),
+    );
+    assert_eq!(calls(&owned.host), Vec::<String>::new());
+
+    eventually("the codex topic is named", || {
+        (topic_of(&seen(&owned.host).agents, CODEX_ID) == Some("Session folds")).then_some(())
+    });
+    let called = calls(&owned.host);
+    let [first] = called.as_slice() else {
+        panic!("{called:?}");
+    };
+    assert!(
+        first.contains("The developer last asked it: fold the sessions"),
+        "{first}"
+    );
+
+    codex_prompted(&rollout, "and now the tabs");
+    eventually("the codex topic moves with the next prompt", || {
+        (topic_of(&seen(&owned.host).agents, CODEX_ID) == Some("Tab order")).then_some(())
+    });
+    let called = calls(&owned.host);
+    assert_eq!(called.len(), 2, "{called:?}");
+    assert!(
+        called[1].contains("The topic the row goes by now: Session folds"),
+        "{called:?}"
+    );
+    fs::write(done, "").unwrap();
 }

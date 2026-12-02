@@ -266,6 +266,7 @@ pub async fn serve(
     let claude_folder = claude::folder();
     let agy_folder = agy::folder();
     let pi_folder = pi::folder();
+    let codex_folder = codex::folder();
     let watchers = Arc::new(Watchers::default());
     let owns = Arc::new(AtomicBool::new(false));
     follow(
@@ -274,6 +275,7 @@ pub async fn serve(
         claude_folder.clone(),
         agy_folder.clone(),
         pi_folder.clone(),
+        codex_folder.clone(),
     )?;
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
@@ -311,6 +313,7 @@ pub async fn serve(
         claude: claude_folder,
         agy: agy_folder,
         pi: pi_folder,
+        codex: codex_folder,
     };
     topics::follow(
         core.clone(),
@@ -478,6 +481,7 @@ fn follow(
     claude_folder: Option<PathBuf>,
     agy_folder: Option<PathBuf>,
     pi_folder: Option<PathBuf>,
+    codex_folder: Option<PathBuf>,
 ) -> io::Result<()> {
     match &claude_folder {
         Some(claude_dir) => {
@@ -548,7 +552,7 @@ fn follow(
         move |found| core.send(Command::AgyAgents(found)).is_ok()
     };
     watch::watch_ending("agy", dir, mode, any, SWEEP, read, pids, tell)?;
-    let Some(codex_folder) = codex::folder() else {
+    let Some(codex_folder) = codex_folder else {
         log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
         return Ok(());
     };

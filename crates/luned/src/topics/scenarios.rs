@@ -1,5 +1,5 @@
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::fs::{self, OpenOptions};
     use std::io::Write as _;
     use std::num::NonZeroU32;
@@ -9,13 +9,16 @@ mod tests {
 
     use lune_domain::agent::{Declared, Harness, OscReads, TopicSource};
     use lune_domain::mux::TerminalKey;
+    use lune_protocol::program_status::{AppName, ProgramPhase, ProgramStatus, ProgramStatuses};
     use lune_protocol::said::Said;
     use serde::Deserialize;
     use serde_json::Value;
 
     use crate::agent::{Agent, Sighting};
-    use crate::core::{self, Command, Wakes};
+    use crate::codex;
+    use crate::core::{self, Command, MuxTerminal, Wakes};
     use crate::mux::OwnMade;
+    use crate::mux::own::server;
     use crate::process::{self, AgentId, AgentPid};
     use crate::statuses::tests::decided;
     use crate::statuses::{ActiveStatus, Proof, ReportedAgent, RungUpdate};
@@ -24,6 +27,8 @@ mod tests {
     use crate::{Directory, agy, claude, pi, titles};
 
     const SESSION_ID: &str = "9c696c75-660f-4097-934f-e1cc290e4bd1";
+
+    const CODEX_SESSION_ID: &str = "01a223e1-1914-7891-893b-a1ce5b19251a";
 
     const FIXTURES: &str = "src/topics/fixtures";
 
@@ -40,39 +45,58 @@ mod tests {
     struct TranscriptScenario {
         harness: Harness,
         reads: Declared,
+        session_id: &'static str,
         write_records: fn(&Path, &SessionId, &[Value]),
         folders: fn(&Path) -> Folders,
     }
 
-    const TRANSCRIPT_SCENARIOS: [TranscriptScenario; 3] = [
+    const TRANSCRIPT_SCENARIOS: [TranscriptScenario; 4] = [
         TranscriptScenario {
             harness: Harness::ClaudeCode,
             reads: claude::READS,
+            session_id: SESSION_ID,
             write_records: write_claude_records,
             folders: |root| Folders {
                 claude: Some(root.to_owned()),
                 agy: None,
                 pi: None,
+                codex: None,
             },
         },
         TranscriptScenario {
             harness: Harness::Antigravity,
             reads: agy::READS,
+            session_id: SESSION_ID,
             write_records: write_agy_records,
             folders: |root| Folders {
                 claude: None,
                 agy: Some(root.to_owned()),
                 pi: None,
+                codex: None,
             },
         },
         TranscriptScenario {
             harness: Harness::Pi,
             reads: pi::READS,
+            session_id: SESSION_ID,
             write_records: write_pi_records,
             folders: |root| Folders {
                 claude: None,
                 agy: None,
                 pi: Some(root.to_owned()),
+                codex: None,
+            },
+        },
+        TranscriptScenario {
+            harness: Harness::Codex,
+            reads: OscReads::of(Harness::Codex).declared(),
+            session_id: CODEX_SESSION_ID,
+            write_records: write_codex_records,
+            folders: |root| Folders {
+                claude: None,
+                agy: None,
+                pi: None,
+                codex: Some(root.to_owned()),
             },
         },
     ];
@@ -195,6 +219,13 @@ mod tests {
         append_jsonl(&path, records);
     }
 
+    fn write_codex_records(root: &Path, id: &SessionId, records: &[Value]) {
+        let path = root
+            .join("sessions/2026/11/28")
+            .join(format!("rollout-2026-11-28T20-38-04-{}.jsonl", id.as_str()));
+        append_jsonl(&path, records);
+    }
+
     fn began() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_mins(1)
     }
@@ -232,7 +263,7 @@ mod tests {
         assert_eq!(reader.harness(), harness);
         let fixture = load_fixture(harness);
         let scratch = tempfile::tempdir().unwrap();
-        let id = SessionId::parse(SESSION_ID).unwrap();
+        let id = SessionId::parse(scenario.session_id).unwrap();
         let folders = (scenario.folders)(scratch.path());
         assert!(
             folders.folder(reader).is_some(),
@@ -248,7 +279,7 @@ mod tests {
         );
 
         let mut topics = Topics::new(folders, began());
-        let agent = [seated_agent(harness, scenario.reads, SESSION_ID)];
+        let agent = [seated_agent(harness, scenario.reads, scenario.session_id)];
         let due = topics.look(&agent, true);
         let [Due { key, prompt }] = due.as_slice() else {
             panic!("{harness:?}: expected one due prompt, got {due:?}");
@@ -411,11 +442,59 @@ mod tests {
             unread: Vec::new(),
         }))
         .unwrap();
+        let codex_pid = std::process::id();
+        let codex_agent_pid = AgentPid::new(codex_pid).unwrap();
+        let codex_key = TerminalKey {
+            id: NonZeroU32::new(4).unwrap(),
+            made: OwnMade::from_nanos(60),
+        };
+        let codex_terminal = MuxTerminal::of(&server::Terminal {
+            tag: Vec::new(),
+            size: None,
+            cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
+            title: String::new(),
+            tty: None,
+            is: server::Is::Running {
+                root: AgentPid::new(100).unwrap(),
+                front: Some(server::Foreground {
+                    pid: codex_agent_pid,
+                    argv: vec!["codex".to_owned()],
+                }),
+                doing: None,
+                resumes: None,
+            },
+            statuses: ProgramStatuses {
+                root: Some(ProgramStatus {
+                    phase: ProgramPhase::Working { progress: None },
+                    app: Some(AppName::parse("codex").unwrap()),
+                    title: None,
+                    at: None,
+                }),
+                children: Vec::new(),
+            },
+        })
+        .unwrap();
+        core.send(Command::MuxTerminals(BTreeMap::from([(
+            codex_key,
+            codex_terminal,
+        )])))
+        .unwrap();
+        let codex_agent = AgentId::new(codex_agent_pid, start_id);
+        core.send(Command::CodexThreads(HashMap::from([(
+            codex_agent,
+            codex::Thread {
+                session: Said::new(SESSION_ID.to_owned()).unwrap(),
+                name: None,
+                telemetry: None,
+            },
+        )])))
+        .unwrap();
 
         let session = SessionId::parse(SESSION_ID).unwrap();
         let claude_topic = Said::new("Claude work".to_owned()).unwrap();
         let agy_topic = Said::new("Antigravity work".to_owned()).unwrap();
         let pi_topic = Said::new("pi work".to_owned()).unwrap();
+        let codex_topic = Said::new("Codex work".to_owned()).unwrap();
         let sent = HashMap::from([
             (
                 TopicKey::new(TranscriptHarness::Claude, session.clone()),
@@ -425,7 +504,14 @@ mod tests {
                 TopicKey::new(TranscriptHarness::Antigravity, session.clone()),
                 agy_topic,
             ),
-            (TopicKey::new(TranscriptHarness::Pi, session), pi_topic),
+            (
+                TopicKey::new(TranscriptHarness::Pi, session.clone()),
+                pi_topic,
+            ),
+            (
+                TopicKey::new(TranscriptHarness::Codex, session),
+                codex_topic,
+            ),
         ]);
         core.send(Command::Topics(sent)).unwrap();
 
@@ -439,5 +525,6 @@ mod tests {
         assert_eq!(topic_of(101), Some("Claude work"));
         assert_eq!(topic_of(102), Some("Antigravity work"));
         assert_eq!(topic_of(103), Some("pi work"));
+        assert_eq!(topic_of(codex_pid), Some("Codex work"));
     }
 }
