@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::LAYOUT_VIEWS_MAX;
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::{Status, Streaming};
@@ -312,8 +312,27 @@ async fn stream(
         Err(why) => return Ok(why),
     };
     let mut next = pin!(inbox.merged(hearing));
+    let mut pending_copy: Option<Copied> = None;
     loop {
-        let said = match next.next().await {
+        let item = if pending_copy.is_some() {
+            tokio::select! {
+                biased;
+                permit = Arc::clone(copy_budget).acquire_owned() => match permit {
+                    Ok(taken) => {
+                        let copied = pending_copy
+                            .take()
+                            .expect("a pending copy waits for a copy permit");
+                        told(Seen::Copied(HeldCopy { copied, taken }));
+                        continue;
+                    }
+                    Err(_closed) => return Err(Dropped),
+                },
+                item = next.next() => item,
+            }
+        } else {
+            next.next().await
+        };
+        let said = match item {
             Some(Next::Heard(Ok(said))) => said,
             Some(Next::Heard(Err(status))) => return Ok(heard_from(reach, &status)),
             Some(Next::LetGo) | None => return Ok("lune-mux let go of it".to_owned()),
@@ -335,9 +354,15 @@ async fn stream(
                 Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
             },
             Some(to_viewer::Event::Copied(copied)) => match Copied::heard(copied) {
-                Ok(copied) => match Arc::clone(copy_budget).acquire_owned().await {
-                    Ok(taken) => told(Seen::Copied(HeldCopy { copied, taken })),
-                    Err(_closed) => return Err(Dropped),
+                Ok(copied) => match Arc::clone(copy_budget).try_acquire_owned() {
+                    Ok(taken) => {
+                        pending_copy = None;
+                        told(Seen::Copied(HeldCopy { copied, taken }));
+                    }
+                    Err(TryAcquireError::NoPermits) => {
+                        pending_copy = Some(copied);
+                    }
+                    Err(TryAcquireError::Closed) => return Err(Dropped),
                 },
                 Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
             },

@@ -3424,7 +3424,7 @@ fn a_viewer_reads_no_more_copies_than_lune_has_taken() {
     let copying = [
         "sh",
         "-c",
-        "while :; do printf '\\033]52;c;SGk=\\007'; sleep 0.005; done",
+        "while :; do printf '\\033]52;c;SGk=\\007tick\\n'; sleep 0.005; done",
     ];
     let _ = show.ask_focus(FocusAsked::Open {
         beside: Beside::Largest,
@@ -3471,6 +3471,16 @@ fn a_viewer_reads_no_more_copies_than_lune_has_taken() {
         ));
     }
     lune_waits::never("a copy comes past those lune still holds", unheld_copy);
+    match Patience::begun().heard(
+        "a frame still arrives while all copy permits are held",
+        &seeing,
+    ) {
+        Seen::Frame(_) => {}
+        Seen::Copied(extra) => {
+            panic!("an extra copy arrived while permits were held: {extra:?}")
+        }
+        Seen::Refused(why) | Seen::Lost(why) => panic!("the terminal is not seen: {why}"),
+    }
     drop(held.pop());
     let _again = next_copy(Patience::begun(), "a copy comes once lune lets one go");
     lune_waits::never("more than one copy comes for the one let go", unheld_copy);

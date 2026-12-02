@@ -302,9 +302,13 @@ impl Screen {
                 .on_xtversion(|_| Some(NAME))?
                 .on_device_attributes(|_| Some(ATTRIBUTES))?
                 .on_clipboard_write(move |_, request| match clipboard_text(&request) {
-                    Ok(op) => {
-                        *kept_copy.borrow_mut() = Some(op);
+                    Ok(ClipboardOp::Copy(text)) => {
+                        *kept_copy.borrow_mut() = Some(ClipboardOp::Copy(text));
                         request.reply(Ok(()), false);
+                    }
+                    Ok(ClipboardOp::Clear) => {
+                        *kept_copy.borrow_mut() = Some(ClipboardOp::Clear);
+                        request.reply(Err(ClipboardWriteError::Unsupported), false);
                     }
                     Err(error) => request.reply(Err(error), false),
                 })?
@@ -1724,6 +1728,20 @@ mod tests {
         assert_eq!(
             written.answers.bytes(),
             b"\x1b]5522;type=write:status=EINVAL:id=d\x1b\\"
+        );
+
+        let clear = concat!(
+            "\x1b]5522;type=write:id=e\x1b\\",
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;SGk=\x1b\\",
+            "\x1b]5522;type=wdata\x1b\\",
+            "\x1b]5522;type=write:id=f\x1b\\",
+            "\x1b]5522;type=wdata\x1b\\",
+        );
+        let written = screen.write(clear.as_bytes()).unwrap();
+        assert_eq!(written.copied, Some(ClipboardOp::Clear));
+        assert_eq!(
+            written.answers.bytes(),
+            b"\x1b]5522;type=write:status=DONE:id=e\x1b\\\x1b]5522;type=write:status=ENOSYS:id=f\x1b\\"
         );
 
         let over = "AAAA".repeat((CLIPBOARD_BYTES_MAX / 3) + 2);

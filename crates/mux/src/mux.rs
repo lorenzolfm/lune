@@ -1515,7 +1515,7 @@ pub(crate) mod tests {
     fn unchanged_metadata_and_viewer_changes_wake_no_listing_watch() {
         use std::collections::BTreeSet;
 
-        use tokio::sync::{mpsc, oneshot};
+        use tokio::sync::oneshot;
 
         use crate::asked::{Colours, Greeting};
 
@@ -1541,7 +1541,7 @@ pub(crate) mod tests {
         mux.size_terminal(key, size()).unwrap();
         assert!(!watched.has_changed().unwrap());
 
-        let (out, _in) = mpsc::channel(1);
+        let (out, _in) = crate::terminal::viewer_channel();
         let (gone, _let_go) = oneshot::channel();
         let client = mux
             .view(

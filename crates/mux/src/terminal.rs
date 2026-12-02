@@ -16,7 +16,7 @@ use lune_protocol::clipboard::ClipboardText;
 use lune_protocol::shell::Doing;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use tokio::sync::mpsc::{self, error::TryRecvError, error::TrySendError};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot, watch};
 use tonic::Status;
 
 use crate::api;
@@ -67,17 +67,106 @@ const WHEEL_ROWS: isize = 3;
 
 pub const CLIENT_MESSAGES: usize = 64;
 
+pub const CLIENT_COPIES_MAX: usize = 4;
+
 const FOR_WORDS: usize = 8;
 
-const FOR_CONTROL: usize = FOR_WORDS / 2;
-
+const _: () = assert!(FOR_WORDS > 0);
 const _: () = assert!(FOR_WORDS < CLIENT_MESSAGES);
-const _: () = assert!(FOR_WORDS.is_multiple_of(2));
-const _: () = assert!(FOR_CONTROL > 0);
-const _: () = assert!(FOR_CONTROL < FOR_WORDS);
+const _: () = assert!(CLIENT_COPIES_MAX > 0);
+const _: () = assert!(CLIENT_COPIES_MAX + FOR_WORDS < CLIENT_MESSAGES);
 const _: () = assert!(MESSAGES_PER_TURN <= MESSAGES_MAX);
 
-pub type ViewerOut = mpsc::Sender<Result<api::ToViewer, Status>>;
+pub struct Outgoing {
+    message: Result<api::ToViewer, Status>,
+    _copy: Option<OwnedSemaphorePermit>,
+}
+
+impl Outgoing {
+    pub fn into_message(self) -> Result<api::ToViewer, Status> {
+        self.message
+    }
+}
+
+#[derive(Clone)]
+pub struct ViewerOut {
+    tx: mpsc::Sender<Outgoing>,
+    copies: Arc<Semaphore>,
+}
+
+pub type ViewerGoing = mpsc::Receiver<Outgoing>;
+
+#[must_use]
+pub fn viewer_channel() -> (ViewerOut, ViewerGoing) {
+    let (tx, rx) = mpsc::channel(CLIENT_MESSAGES);
+    let copies = Arc::new(Semaphore::new(CLIENT_COPIES_MAX));
+    (ViewerOut { tx, copies }, rx)
+}
+
+impl ViewerOut {
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.tx.capacity()
+    }
+
+    pub fn try_send(
+        &self,
+        message: Result<api::ToViewer, Status>,
+    ) -> Result<(), TrySendError<Result<api::ToViewer, Status>>> {
+        self.tx
+            .try_send(Outgoing {
+                message,
+                _copy: None,
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(outgoing) => TrySendError::Full(outgoing.message),
+                TrySendError::Closed(outgoing) => TrySendError::Closed(outgoing.message),
+            })
+    }
+
+    pub async fn send(
+        &self,
+        message: Result<api::ToViewer, Status>,
+    ) -> Result<(), mpsc::error::SendError<Result<api::ToViewer, Status>>> {
+        self.tx
+            .send(Outgoing {
+                message,
+                _copy: None,
+            })
+            .await
+            .map_err(|error| mpsc::error::SendError(error.0.message))
+    }
+
+    fn try_send_copied(&self, copied: api::Copied) -> Sent {
+        if self.tx.is_closed() {
+            return Sent::Closed;
+        }
+        if self.tx.capacity() <= FOR_WORDS {
+            return Sent::Full;
+        }
+        let permit = match Arc::clone(&self.copies).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => return Sent::Full,
+            Err(TryAcquireError::Closed) => return Sent::Closed,
+        };
+        let message = Ok(api::ToViewer {
+            event: Some(api::to_viewer::Event::Copied(copied)),
+        });
+        match self.tx.try_send(Outgoing {
+            message,
+            _copy: Some(permit),
+        }) {
+            Ok(()) => Sent::Taken,
+            Err(TrySendError::Full(_)) => Sent::Full,
+            Err(TrySendError::Closed(_)) => Sent::Closed,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -314,6 +403,7 @@ pub fn start(
                     framed: Instant::now()
                         .checked_sub(FRAME_GAP)
                         .unwrap_or_else(Instant::now),
+                    copied_at: None,
                     synced: None,
                     titles: Titles::default(),
                     host: host(),
@@ -355,6 +445,7 @@ struct Watcher {
     back: usize,
     shown: Option<Shown>,
     owed: bool,
+    copied: Option<Arc<ClipboardText>>,
 }
 
 enum Does {
@@ -397,6 +488,7 @@ struct Thread {
     watchers: Vec<Watcher>,
     dirty: bool,
     framed: Instant,
+    copied_at: Option<Instant>,
     synced: Option<Instant>,
     titles: Titles,
     host: String,
@@ -924,6 +1016,7 @@ impl Thread {
                 self.mux.titled(self.key.id, MetaUpdate::Title(title));
             }
             self.frame()?;
+            self.tell_copied(false);
         }
     }
 
@@ -934,10 +1027,25 @@ impl Thread {
             Program::Runs(running) => running.looks.waits_until(),
             Program::Gone => None,
         };
-        [self.framing(), due(look), due(self.titles.due())]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.framing(),
+            self.copying(),
+            due(look),
+            due(self.titles.due()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn copying(&self) -> Option<Duration> {
+        if !self.watchers.iter().any(|watcher| watcher.copied.is_some()) {
+            return None;
+        }
+        let paced = self
+            .copied_at
+            .map_or(Duration::ZERO, |at| FRAME_GAP.saturating_sub(at.elapsed()));
+        Some(paced.max(OWED_RETRY))
     }
 
     fn framing(&self) -> Option<Duration> {
@@ -1024,6 +1132,7 @@ impl Thread {
                 back: 0,
                 shown: None,
                 owed: false,
+                copied: None,
             });
             self.dirty = true;
         }
@@ -1113,6 +1222,7 @@ impl Thread {
         self.program = Program::Gone;
         self.dirty = true;
         self.frame()?;
+        self.tell_copied(true);
         Ok(self
             .mux
             .ended(self.key.id, exit, ended_statuses, final_meta))
@@ -1331,8 +1441,19 @@ impl Thread {
             );
             self.resumes.tell(self.key.id, &self.mux);
         }
-        if let Some(ClipboardOp::Copy(text)) = copied {
-            self.tell_copied(&text);
+        match copied {
+            Some(ClipboardOp::Copy(text)) => {
+                let text = Arc::new(text);
+                for watcher in &mut self.watchers {
+                    watcher.copied = Some(Arc::clone(&text));
+                }
+            }
+            Some(ClipboardOp::Clear) => {
+                for watcher in &mut self.watchers {
+                    watcher.copied = None;
+                }
+            }
+            None => {}
         }
         self.dirty = true;
         let scrollback = self.screen.scrollback();
@@ -1347,39 +1468,41 @@ impl Thread {
         Ok(true)
     }
 
-    fn tell_copied(&self, text: &ClipboardText) {
+    fn tell_copied(&mut self, force: bool) {
         assert!(
             self.watchers.len() <= crate::mux::CLIENTS_MAX,
             "a terminal has {} watchers, over {}",
             self.watchers.len(),
             crate::mux::CLIENTS_MAX
         );
-        for watcher in &self.watchers {
-            if watcher.viewer.frames.is_closed() {
+        if !self.watchers.iter().any(|watcher| watcher.copied.is_some()) {
+            return;
+        }
+        if !force && self.copied_at.is_some_and(|at| at.elapsed() < FRAME_GAP) {
+            return;
+        }
+        let mut sent_any = false;
+        for watcher in &mut self.watchers {
+            let Some(text) = watcher.copied.as_ref() else {
                 continue;
-            }
-            if watcher.viewer.frames.capacity() <= FOR_CONTROL {
-                eprintln!(
-                    "lune-mux: viewer {} had no room to hear terminal {}'s copy",
-                    watcher.viewer.client, self.key.id
-                );
-                continue;
-            }
-            let copied = api::to_viewer::Event::Copied(api::Copied {
+            };
+            let copied = api::Copied {
                 terminal: Some(self.key.said()),
                 text: text.as_str().to_owned(),
-            });
-            match watcher.viewer.frames.try_send(Ok(api::ToViewer {
-                event: Some(copied),
-            })) {
-                Ok(()) | Err(TrySendError::Closed(_)) => {}
-                Err(TrySendError::Full(_)) => {
-                    eprintln!(
-                        "lune-mux: viewer {} had no room to hear terminal {}'s copy",
-                        watcher.viewer.client, self.key.id
-                    );
+            };
+            match watcher.viewer.frames.try_send_copied(copied) {
+                Sent::Taken => {
+                    watcher.copied = None;
+                    sent_any = true;
                 }
+                Sent::Closed => {
+                    watcher.copied = None;
+                }
+                Sent::Full => {}
             }
+        }
+        if sent_any {
+            self.copied_at = Some(Instant::now());
         }
     }
 
@@ -1864,5 +1987,50 @@ mod tests {
         assert!(wake.try_wake().is_ok());
         drop(woken);
         assert!(wake.try_wake().is_ok());
+    }
+
+    #[test]
+    fn viewer_out_bounds_queued_copies_and_preserves_frame_headroom() {
+        let (out, mut going) = viewer_channel();
+        let copy = || api::Copied {
+            terminal: None,
+            text: "kept".to_owned(),
+        };
+        for _ in 0..CLIENT_COPIES_MAX {
+            assert_eq!(out.try_send_copied(copy()), Sent::Taken);
+        }
+        assert_eq!(
+            out.try_send_copied(copy()),
+            Sent::Full,
+            "queued copies are capped at CLIENT_COPIES_MAX"
+        );
+        assert!(
+            out.capacity() > FOR_WORDS,
+            "capped copies leave room for frames"
+        );
+
+        let first = going.try_recv().unwrap();
+        assert_eq!(
+            out.try_send_copied(copy()),
+            Sent::Full,
+            "the permit stays held until Outgoing drops"
+        );
+        drop(first);
+        assert_eq!(
+            out.try_send_copied(copy()),
+            Sent::Taken,
+            "dropping an Outgoing releases its copy permit"
+        );
+
+        while going.try_recv().is_ok() {}
+        for _ in 0..(CLIENT_MESSAGES - FOR_WORDS) {
+            out.try_send(Ok(api::ToViewer { event: None })).unwrap();
+        }
+        assert_eq!(out.capacity(), FOR_WORDS);
+        assert_eq!(
+            out.try_send_copied(copy()),
+            Sent::Full,
+            "copies never consume FOR_WORDS control headroom"
+        );
     }
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 use lune_protocol::release;
 use lune_protocol::socket::{Bound, Found};
 use tokio::net::UnixListener;
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{oneshot, watch};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream, WatchStream};
 use tokio_stream::{Stream, StreamExt as _};
@@ -23,7 +23,7 @@ use crate::leader::GRACE;
 use crate::mux::{Listed, Mux};
 use crate::pty;
 use crate::screen::Looked;
-use crate::terminal::{CLIENT_MESSAGES, ToTerminal, ViewerOut};
+use crate::terminal::{Outgoing, ToTerminal, ViewerOut, viewer_channel};
 use crate::unread::TYPED_BYTES_MAX;
 
 pub const FIRST_TERMINAL: Duration = Duration::from_secs(30);
@@ -159,7 +159,7 @@ impl mux_server::Mux for Service {
         let first = first.map_err(|_| Status::deadline_exceeded("no hello came in time"))??;
         let first = first.ok_or_else(|| Status::invalid_argument("no hello came"))?;
         let greeting = asked::greeting(first)?;
-        let (out, going) = mpsc::channel(CLIENT_MESSAGES);
+        let (out, going) = viewer_channel();
         let (gone, let_go) = oneshot::channel();
         let client = self.mux.view(greeting, out.clone(), gone)?;
         tokio::spawn(listen_to_viewer(Arc::clone(&self.mux), client, heard, out));
@@ -229,7 +229,7 @@ async fn listen_to_viewer(
 }
 
 pub struct Viewed {
-    going: ReceiverStream<Result<api::ToViewer, Status>>,
+    going: ReceiverStream<Outgoing>,
     let_go: oneshot::Receiver<()>,
     ended: bool,
 }
@@ -242,7 +242,8 @@ impl Stream for Viewed {
             return Poll::Ready(None);
         }
         match Pin::new(&mut self.going).poll_next(context) {
-            Poll::Ready(Some(said)) => {
+            Poll::Ready(Some(outgoing)) => {
+                let said = outgoing.into_message();
                 self.ended = said.is_err();
                 Poll::Ready(Some(said))
             }

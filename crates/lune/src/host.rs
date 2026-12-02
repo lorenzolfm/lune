@@ -2063,8 +2063,9 @@ impl App {
     }
 
     fn heed_seen_copy(&self, heeded: Heeded) -> Heeded {
+        let pane_focused = self.focused && self.holder().reported() == Reported::Focused;
         match heeded {
-            Heeded::Copy(_) if !self.focused => Heeded::Quiet,
+            Heeded::Copy(_) if !pane_focused => Heeded::Quiet,
             other => other,
         }
     }
@@ -10674,8 +10675,16 @@ mod tests {
     }
 
     #[test]
-    fn unfocused_app_drops_pane_copies_regardless_of_desktop_role() {
+    fn unfocused_app_or_non_terminal_holder_drops_pane_copies() {
+        let (mut terminal, _written) = test_terminal(80, 24);
         let (mut app, _inbox, _state) = test_app(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+        assert!(matches!(app.holder(), Holder::Terminal));
+
         let excerpt = Excerpt::of("from pane".to_owned()).unwrap();
         assert!(matches!(
             app.heed_seen_copy(Heeded::Copy(excerpt.clone())),
@@ -10689,6 +10698,27 @@ mod tests {
         ));
 
         let _ = app.focus_window(true);
+        assert!(matches!(
+            app.heed_seen_copy(Heeded::Copy(excerpt.clone())),
+            Heeded::Copy(ref kept) if &**kept == "from pane"
+        ));
+
+        app.give(SplitSide::Sidebar, None, now.system);
+        assert!(matches!(
+            app.heed_seen_copy(Heeded::Copy(excerpt.clone())),
+            Heeded::Quiet
+        ));
+
+        app.give(SplitSide::Session, None, now.system);
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Terminal)));
+        assert!(matches!(
+            app.heed_seen_copy(Heeded::Copy(excerpt.clone())),
+            Heeded::Quiet
+        ));
+
+        app.follow(Asked::Log(LogCommand::Close), now);
+        assert!(matches!(app.holder(), Holder::Terminal));
         assert!(matches!(
             app.heed_seen_copy(Heeded::Copy(excerpt)),
             Heeded::Copy(ref kept) if &**kept == "from pane"
