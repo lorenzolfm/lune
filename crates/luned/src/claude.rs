@@ -20,6 +20,7 @@ use crate::log;
 use crate::mux;
 use crate::process::{self, AgentId, AgentPid};
 use crate::statuses::{self, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX};
+use crate::transcripts::Folder;
 use crate::watch::{self, Troubles};
 
 pub const TORN: Duration = Duration::from_secs(1);
@@ -27,11 +28,12 @@ pub const TORN: Duration = Duration::from_secs(1);
 pub(crate) const READS: Declared = Declared::of(Harness::ClaudeCode, Rung::Feed);
 
 #[must_use]
-pub fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<Folder> {
     let set = |name| std::env::var_os(name).filter(|value: &OsString| !value.is_empty());
-    set("CLAUDE_CONFIG_DIR")
+    let path = set("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".claude")))
+        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".claude")))?;
+    Folder::parse(path)
 }
 
 #[derive(Deserialize)]

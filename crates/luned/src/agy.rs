@@ -24,6 +24,7 @@ use crate::process::{self, AgentId};
 use crate::statuses::{
     self, ActiveStatus, BlockedReason, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX,
 };
+use crate::transcripts::Folder;
 use crate::watch::{self, Troubles};
 use crate::{Directory, log};
 
@@ -110,11 +111,9 @@ const _: () = assert!(DATED_LATE.as_secs() > 0);
 const _: () = assert!(TORN.as_secs() > 0);
 
 #[must_use]
-pub fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<Folder> {
     let home = std::env::var_os("HOME").filter(|value: &OsString| !value.is_empty())?;
-    let home = PathBuf::from(home);
-    home.is_absolute()
-        .then(|| home.join(".gemini/antigravity-cli"))
+    Folder::parse(PathBuf::from(home).join(".gemini/antigravity-cli"))
 }
 
 #[derive(Deserialize)]

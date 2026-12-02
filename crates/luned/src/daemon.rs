@@ -499,7 +499,10 @@ fn follow(
     }
     let any = |_: &Path| true;
     let mode = RecursiveMode::NonRecursive;
-    let mut claude_status_files = claude_status::StatusFiles::new(folder, claude_folder);
+    let mut claude_status_files = claude_status::StatusFiles::new(
+        folder,
+        claude_folder.map(transcripts::Folder::into_path_buf),
+    );
     let dir = claude_status_files.dir().to_owned();
     let read = move || claude_status_files.scan();
     let tell = {
@@ -522,7 +525,7 @@ fn follow(
         claude_status_pids,
         tell,
     )?;
-    let mut files = pi::AgentFiles::new(folder, pi_folder);
+    let mut files = pi::AgentFiles::new(folder, pi_folder.map(transcripts::Folder::into_path_buf));
     let dir = files.dir().to_owned();
     let read = move || files.scan();
     let tell = {
@@ -536,7 +539,8 @@ fn follow(
             .collect()
     };
     watch::watch_ending("pi", dir, mode, any, SWEEP, read, agent::Scan::pids, tell)?;
-    let mut files = agy::AgentFiles::new(folder, agy_folder);
+    let mut files =
+        agy::AgentFiles::new(folder, agy_folder.map(transcripts::Folder::into_path_buf));
     let dir = files.dir().to_owned();
     let read = move || files.scan();
     let tell = {
@@ -548,7 +552,7 @@ fn follow(
         log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
         return Ok(());
     };
-    codex::follow(core.clone(), codex_folder, SWEEP)
+    codex::follow(core.clone(), codex_folder.into_path_buf(), SWEEP)
 }
 
 async fn stand(
@@ -995,8 +999,10 @@ impl Daemon for Host {
             let key = id.as_str().to_owned();
             match end {
                 Ok(end) => {
-                    typed_ends.insert(key.clone(), end.to_api());
-                    ends.insert(key, end.lines().to_owned());
+                    if matches!(end, transcripts::TranscriptEnd::Claude(_)) {
+                        ends.insert(key.clone(), end.lines().to_owned());
+                    }
+                    typed_ends.insert(key, end.to_api());
                 }
                 Err(why) => {
                     unread.insert(key, why);

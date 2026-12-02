@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -101,28 +102,57 @@ const _: () = assert!(STEPS_MAX > 0);
 const _: () = assert!(TURN_CALLS_MAX > 0);
 const _: () = assert!(PATCH_LINES_MAX > 0);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder(PathBuf);
+
+impl Folder {
+    #[must_use]
+    pub fn parse(path: PathBuf) -> Option<Self> {
+        path.is_absolute().then_some(Self(path))
+    }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
+impl Deref for Folder {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Folder {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folders {
-    pub claude: Option<PathBuf>,
-    pub agy: Option<PathBuf>,
-    pub pi: Option<PathBuf>,
-    pub codex: Option<PathBuf>,
+    pub claude: Option<Folder>,
+    pub agy: Option<Folder>,
+    pub pi: Option<Folder>,
+    pub codex: Option<Folder>,
 }
 
 impl Folders {
     #[must_use]
-    pub fn folder(&self, harness: TranscriptHarness) -> Option<&Path> {
-        let path = match harness {
-            TranscriptHarness::Claude => self.claude.as_deref(),
-            TranscriptHarness::Antigravity => self.agy.as_deref(),
-            TranscriptHarness::Pi => self.pi.as_deref(),
-            TranscriptHarness::Codex => self.codex.as_deref(),
-        }?;
-        assert!(
-            !path.as_os_str().is_empty(),
-            "a configured transcript folder is non-empty"
-        );
-        Some(path)
+    pub fn folder(&self, harness: TranscriptHarness) -> Option<&Folder> {
+        match harness {
+            TranscriptHarness::Claude => self.claude.as_ref(),
+            TranscriptHarness::Antigravity => self.agy.as_ref(),
+            TranscriptHarness::Pi => self.pi.as_ref(),
+            TranscriptHarness::Codex => self.codex.as_ref(),
+        }
     }
 
     pub fn find(
@@ -602,6 +632,25 @@ impl Holds {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HarnessRun<'a> {
+    Claude,
+    Antigravity,
+    Pi(Option<&'a TranscriptFile>),
+    Codex,
+}
+
+impl HarnessRun<'_> {
+    const fn harness(&self) -> TranscriptHarness {
+        match self {
+            HarnessRun::Claude => TranscriptHarness::Claude,
+            HarnessRun::Antigravity => TranscriptHarness::Antigravity,
+            HarnessRun::Pi(_) => TranscriptHarness::Pi,
+            HarnessRun::Codex => TranscriptHarness::Codex,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Runs {
     claude: bool,
@@ -611,21 +660,13 @@ struct Runs {
 }
 
 impl Runs {
-    fn run(&mut self, reader: TranscriptHarness, transcript: Option<&TranscriptFile>) {
-        match reader {
-            TranscriptHarness::Claude => {
-                assert!(transcript.is_none(), "only pi names its transcript");
-                self.claude = true;
-            }
-            TranscriptHarness::Antigravity => {
-                assert!(transcript.is_none(), "only pi names its transcript");
-                self.antigravity = true;
-            }
-            TranscriptHarness::Pi => self.pi.run(transcript),
-            TranscriptHarness::Codex => {
-                assert!(transcript.is_none(), "only pi names its transcript");
-                self.codex = true;
-            }
+    fn run(&mut self, run: HarnessRun<'_>) {
+        let reader = run.harness();
+        match run {
+            HarnessRun::Claude => self.claude = true,
+            HarnessRun::Antigravity => self.antigravity = true,
+            HarnessRun::Pi(transcript) => self.pi.run(transcript),
+            HarnessRun::Codex => self.codex = true,
         }
         assert!(
             self.runs_in(reader),
@@ -676,10 +717,17 @@ impl RunsIn {
             else {
                 continue;
             };
-            known
-                .entry(id)
-                .or_default()
-                .run(reader, agent.transcript.as_ref());
+            assert!(
+                agent.transcript.is_none() || reader == TranscriptHarness::Pi,
+                "only pi names its transcript"
+            );
+            let run = match reader {
+                TranscriptHarness::Claude => HarnessRun::Claude,
+                TranscriptHarness::Antigravity => HarnessRun::Antigravity,
+                TranscriptHarness::Pi => HarnessRun::Pi(agent.transcript.as_ref()),
+                TranscriptHarness::Codex => HarnessRun::Codex,
+            };
+            known.entry(id).or_default().run(run);
         }
         assert!(known.len() <= agents.len(), "at most one entry per agent");
         RunsIn { known }
@@ -716,14 +764,10 @@ fn agy_file(agy: &Path, id: &SessionId) -> Option<PathBuf> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Lookup {
-    Whole(HashMap<SessionId, PathBuf>),
+    Resolved(HashMap<SessionId, Result<PathBuf, String>>),
     Partial {
         found: HashMap<SessionId, PathBuf>,
         why: String,
-    },
-    PerId {
-        found: HashMap<SessionId, PathBuf>,
-        unread: HashMap<SessionId, String>,
     },
 }
 
@@ -731,43 +775,31 @@ impl Lookup {
     fn of(found: HashMap<SessionId, PathBuf>, unread: Option<String>, ids: &[SessionId]) -> Self {
         match unread {
             Some(why) if found.len() < ids.len() => Lookup::Partial { found, why },
-            _ => Lookup::Whole(found),
+            _ => Lookup::Resolved(found.into_iter().map(|(id, path)| (id, Ok(path))).collect()),
         }
     }
 
     fn each(ids: &[SessionId], path: impl Fn(&SessionId) -> Option<PathBuf>) -> Self {
-        Lookup::Whole(
+        Lookup::Resolved(
             ids.iter()
-                .filter_map(|id| Some((id.clone(), path(id)?)))
+                .filter_map(|id| Some((id.clone(), Ok(path(id)?))))
                 .collect(),
         )
     }
 
     fn path(&self, id: &SessionId) -> Result<Option<&PathBuf>, &str> {
         match self {
-            Lookup::Whole(found) => Ok(found.get(id)),
+            Lookup::Resolved(entries) => match entries.get(id) {
+                Some(Ok(path)) => Ok(Some(path)),
+                Some(Err(why)) => Err(why.as_str()),
+                None => Ok(None),
+            },
             Lookup::Partial { found, why } => found.get(id).map(Some).ok_or(why.as_str()),
-            Lookup::PerId { found, unread } => {
-                assert!(!unread.is_empty(), "PerId holds at least one unread id");
-                match found.get(id) {
-                    Some(path) => {
-                        assert!(
-                            !unread.contains_key(id),
-                            "an id is not both found and unread"
-                        );
-                        Ok(Some(path))
-                    }
-                    None => match unread.get(id) {
-                        Some(why) => Err(why.as_str()),
-                        None => Ok(None),
-                    },
-                }
-            }
         }
     }
 }
 
-fn lookup(harness: TranscriptHarness, root: &Path, ids: &[SessionId]) -> Lookup {
+fn lookup(harness: TranscriptHarness, root: &Folder, ids: &[SessionId]) -> Lookup {
     match harness {
         TranscriptHarness::Claude => {
             let dirs = project_dirs(&root.join("projects"));
@@ -779,47 +811,26 @@ fn lookup(harness: TranscriptHarness, root: &Path, ids: &[SessionId]) -> Lookup 
     }
 }
 
-fn codex_sessions(codex: &Path, ids: &[SessionId]) -> Lookup {
-    assert!(!codex.as_os_str().is_empty(), "codex folder is named");
+fn codex_sessions(codex: &Folder, ids: &[SessionId]) -> Lookup {
     assert!(ids.len() <= IDS_MAX, "a codex lookup stays within IDS_MAX");
-    let sessions = codex.join(crate::codex_rollout::SESSIONS);
-    let mut days = HashMap::new();
-    let mut found = HashMap::new();
-    let mut unread = HashMap::new();
+    let mut cache = crate::codex_rollout::DayCache::in_codex(codex);
+    let mut entries = HashMap::new();
     for id in ids {
-        if found.contains_key(id) || unread.contains_key(id) {
+        if entries.contains_key(id) {
             continue;
         }
-        match crate::codex_rollout::rollout_of(&sessions, id.as_str(), &mut days) {
+        match cache.rollout_of(id.as_str()) {
             Ok(Some(path)) => {
-                found.insert(id.clone(), path);
+                entries.insert(id.clone(), Ok(path));
             }
             Ok(None) => {}
             Err(why) => {
-                unread.insert(id.clone(), why);
+                entries.insert(id.clone(), Err(why));
             }
         }
     }
-    assert!(days.len() <= crate::codex_rollout::DAYS_SOUGHT * ids.len());
-    assert!(found.len() + unread.len() <= ids.len());
-    assert!(
-        unread.keys().all(|id| !found.contains_key(id)),
-        "found and unread ids are disjoint"
-    );
-    for (id, path) in &found {
-        let ending = format!("-{}.jsonl", id.as_str());
-        assert!(
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&ending)),
-            "each found rollout matches its session id"
-        );
-    }
-    if unread.is_empty() {
-        Lookup::Whole(found)
-    } else {
-        Lookup::PerId { found, unread }
-    }
+    assert!(entries.len() <= ids.len());
+    Lookup::Resolved(entries)
 }
 
 enum Unlisted {
@@ -1640,10 +1651,11 @@ fn note_agy(record: &Value) -> Note {
                 stepped.extend(Said::new(format!("said: {}", one_line(text, STEP_CHARS))));
             }
             for call in record["tool_calls"].as_array().into_iter().flatten() {
-                let Some(name) = call["name"].as_str() else {
+                let Some(name) = call["name"].as_str().and_then(Trimmed::parse) else {
                     continue;
                 };
-                stepped.extend(Said::new(ran(name, &agy_args(&call["args"]))));
+                let what = on_what(&agy_args(&call["args"]));
+                stepped.extend(Said::new(ran(&name, what.as_ref())));
             }
             Note::stepped(stepped)
         }
@@ -1715,7 +1727,11 @@ fn pi_step(block: &Value) -> Option<Said> {
             let text = block["text"].as_str()?.trim();
             (!text.is_empty()).then(|| format!("said: {}", one_line(text, STEP_CHARS)))?
         }
-        "toolCall" => ran(block["name"].as_str()?, &block["arguments"]),
+        "toolCall" => {
+            let name = Trimmed::parse(block["name"].as_str()?)?;
+            let what = on_what(&block["arguments"]);
+            ran(&name, what.as_ref())
+        }
         _ => return None,
     };
     Said::new(text)
@@ -1723,65 +1739,96 @@ fn pi_step(block: &Value) -> Option<Said> {
 
 const CODEX_AGENTS_PREFIX: &str = "# AGENTS.md instructions for ";
 
+enum CodexRecord {
+    UserPrompt(String),
+    AssistantTexts(Vec<Trimmed>),
+    ToolCall { id: Option<String>, tool: ToolCall },
+    CallOutput { id: String },
+    TaskComplete { last_message: Option<Trimmed> },
+    TurnAborted,
+}
+
+fn codex_record(record: &Value) -> Option<CodexRecord> {
+    let payload = &record["payload"];
+    match (record["type"].as_str(), payload["type"].as_str()) {
+        (Some("response_item"), Some("message")) => match payload["role"].as_str() {
+            Some("user") => codex_typed(&payload["content"]).map(CodexRecord::UserPrompt),
+            Some("assistant") if codex_assistant_phase_shown(&payload["phase"]) => {
+                let texts: Vec<Trimmed> = payload["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "output_text")
+                    .filter_map(|block| block["text"].as_str().and_then(Trimmed::parse))
+                    .collect();
+                (!texts.is_empty()).then_some(CodexRecord::AssistantTexts(texts))
+            }
+            _ => None,
+        },
+        (Some("response_item"), Some("function_call")) => {
+            let name = Trimmed::parse(payload["name"].as_str()?)?;
+            let what = codex_function_what(&payload["arguments"]);
+            let id = payload["call_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            Some(CodexRecord::ToolCall {
+                id,
+                tool: ToolCall::new(name, what),
+            })
+        }
+        (Some("response_item"), Some("custom_tool_call")) => {
+            let name = Trimmed::parse(payload["name"].as_str()?)?;
+            let what = codex_custom_what(&name, &payload["input"]);
+            let id = payload["call_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            Some(CodexRecord::ToolCall {
+                id,
+                tool: ToolCall::new(name, what),
+            })
+        }
+        (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
+            let id = payload["call_id"].as_str()?.to_owned();
+            Some(CodexRecord::CallOutput { id })
+        }
+        (Some("event_msg"), Some("task_complete")) => Some(CodexRecord::TaskComplete {
+            last_message: payload["last_agent_message"]
+                .as_str()
+                .and_then(Trimmed::parse),
+        }),
+        (Some("event_msg"), Some("turn_aborted")) => Some(CodexRecord::TurnAborted),
+        _ => None,
+    }
+}
+
 fn note_codex(record: &Value) -> Note {
     assert_ne!(record["isSidechain"].as_bool(), Some(true));
-    if record["type"] != "response_item" {
-        return Note::Silent;
-    }
-    let payload = &record["payload"];
-    match payload["type"].as_str() {
-        Some("message") => match payload["role"].as_str() {
-            Some("user") => codex_typed(&payload["content"])
-                .map_or(Note::Silent, |typed| Note::Typed(Asked::typed(&typed))),
-            Some("assistant") => {
-                if codex_assistant_phase_shown(&payload["phase"]) {
-                    let blocks = payload["content"].as_array().into_iter().flatten();
-                    let steps = blocks
-                        .filter(|block| block["type"] == "output_text")
-                        .filter_map(|block| block["text"].as_str())
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty())
-                        .filter_map(|text| {
-                            Said::new(format!("said: {}", one_line(text, STEP_CHARS)))
-                        })
-                        .collect();
-                    Note::stepped(steps)
-                } else {
-                    Note::Silent
-                }
-            }
-            _ => Note::Silent,
-        },
-        Some("function_call") => {
-            let Some(name) = codex_tool_name(&payload["name"]) else {
-                return Note::Silent;
-            };
-            let args = codex_arguments(&payload["arguments"]);
-            Said::new(ran(name, &args)).map_or(Note::Silent, |step| Note::stepped(vec![step]))
+    match codex_record(record) {
+        Some(CodexRecord::UserPrompt(typed)) => Note::Typed(Asked::typed(&typed)),
+        Some(CodexRecord::AssistantTexts(texts)) => {
+            let steps = texts
+                .into_iter()
+                .filter_map(|text| {
+                    Said::new(format!("said: {}", one_line(text.as_str(), STEP_CHARS)))
+                })
+                .collect();
+            Note::stepped(steps)
         }
-        Some("custom_tool_call") => {
-            let Some(name) = codex_tool_name(&payload["name"]) else {
-                return Note::Silent;
-            };
-            let input = codex_custom_input(name, &payload["input"]);
-            Said::new(ran(name, &input)).map_or(Note::Silent, |step| Note::stepped(vec![step]))
-        }
-        _ => Note::Silent,
+        Some(CodexRecord::ToolCall { tool, .. }) => Said::new(ran(&tool.name, tool.what.as_ref()))
+            .map_or(Note::Silent, |step| Note::stepped(vec![step])),
+        Some(
+            CodexRecord::CallOutput { .. }
+            | CodexRecord::TaskComplete { .. }
+            | CodexRecord::TurnAborted,
+        )
+        | None => Note::Silent,
     }
 }
 
 fn codex_assistant_phase_shown(phase: &Value) -> bool {
     phase.is_null() || matches!(phase.as_str(), Some("commentary" | "final_answer"))
-}
-
-fn codex_tool_name(raw: &Value) -> Option<&str> {
-    let name = raw.as_str()?.trim();
-    if name.is_empty() {
-        return None;
-    }
-    assert_ne!(name, "");
-    assert_eq!(name, name.trim());
-    Some(name)
 }
 
 fn codex_typed(content: &Value) -> Option<String> {
@@ -1805,52 +1852,31 @@ fn codex_typed(content: &Value) -> Option<String> {
     Some(typed)
 }
 
-fn codex_arguments(raw: &Value) -> Value {
-    let parsed = match raw {
+fn codex_function_what(raw: &Value) -> Option<Trimmed> {
+    match raw {
+        Value::Object(map) => on_what_object(map),
         Value::String(text) => match serde_json::from_str::<Value>(text) {
-            Ok(object @ Value::Object(_)) => object,
-            _ => Value::Null,
+            Ok(Value::Object(map)) => on_what_object(&map),
+            _ => None,
         },
-        Value::Object(_) => raw.clone(),
-        _ => Value::Null,
-    };
-    assert!(matches!(parsed, Value::Object(_) | Value::Null));
-    parsed
+        _ => None,
+    }
 }
 
-fn codex_custom_input(name: &str, raw: &Value) -> Value {
-    assert_ne!(name, "");
-    assert_eq!(name, name.trim());
-    let input = match raw {
-        Value::Object(_) => raw.clone(),
+fn codex_custom_what(name: &Trimmed, raw: &Value) -> Option<Trimmed> {
+    match raw {
+        Value::Object(map) => on_what_object(map),
         Value::String(text) => {
-            if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
-                parsed
-            } else {
-                let target = if name == "apply_patch" {
-                    codex_patch_target(text)
-                } else {
-                    None
-                };
-                let chosen = target.unwrap_or(text).trim();
-                if chosen.is_empty() {
-                    Value::Null
-                } else {
-                    Value::String(chosen.to_owned())
-                }
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) {
+                return on_what_object(&map);
             }
+            let target = (name.as_str() == "apply_patch")
+                .then(|| codex_patch_target(text))
+                .flatten();
+            Trimmed::parse(target.unwrap_or(text))
         }
-        _ => Value::Null,
-    };
-    assert!(matches!(
-        input,
-        Value::Object(_) | Value::String(_) | Value::Null
-    ));
-    if let Value::String(text) = &input {
-        assert_ne!(text, "");
-        assert_eq!(text, text.trim());
+        _ => None,
     }
-    input
 }
 
 fn codex_patch_target(patch: &str) -> Option<&str> {
@@ -1867,32 +1893,85 @@ fn codex_patch_target(patch: &str) -> Option<&str> {
     Some(target)
 }
 
-fn ran(name: &str, input: &Value) -> String {
-    match on_what(input) {
-        Some(what) => format!("ran {name}: {}", one_line(what, STEP_CHARS)),
+fn ran(name: &Trimmed, what: Option<&Trimmed>) -> String {
+    match what {
+        Some(what) => format!("ran {name}: {}", one_line(what.as_str(), STEP_CHARS)),
         None => format!("ran {name}"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trimmed(String);
+
+impl Trimmed {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for Trimmed {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Trimmed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    name: Trimmed,
+    what: Option<Trimmed>,
+}
+
+impl ToolCall {
+    #[must_use]
+    pub fn new(name: Trimmed, what: Option<Trimmed>) -> Self {
+        Self { name, what }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    #[must_use]
+    pub fn what(&self) -> Option<&str> {
+        self.what.as_deref()
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Turn {
-    pub tool: Option<(String, Value)>,
-    pub said: Option<String>,
+    pub tool: Option<ToolCall>,
+    pub said: Option<Trimmed>,
 }
 
 struct Call {
     id: String,
-    name: String,
-    input: Value,
+    tool: ToolCall,
 }
 
 impl Call {
     fn of(block: &Value, input: &Value) -> Option<Self> {
-        let (id, name) = (block["id"].as_str()?, block["name"].as_str()?);
+        let id = block["id"].as_str()?;
+        let name = Trimmed::parse(block["name"].as_str()?)?;
+        let what = on_what(input);
         Some(Call {
             id: id.to_owned(),
-            name: name.to_owned(),
-            input: input.clone(),
+            tool: ToolCall::new(name, what),
         })
     }
 }
@@ -1928,11 +2007,8 @@ fn turn_of_claude(end: &str) -> Turn {
                 for block in blocks {
                     match block["type"].as_str() {
                         Some("text") => {
-                            let text = block["text"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty());
-                            said = text.map(str::to_owned).or(said);
+                            let text = block["text"].as_str().and_then(Trimmed::parse);
+                            said = text.or(said);
                         }
                         Some("tool_use") => calls.extend(Call::of(block, &block["input"])),
                         _ => {}
@@ -1949,7 +2025,7 @@ fn turn_of_claude(end: &str) -> Turn {
             _ => {}
         }
     }
-    let tool = calls.pop().map(|call| (call.name, call.input));
+    let tool = calls.pop().map(|call| call.tool);
     Turn { tool, said }
 }
 
@@ -1969,11 +2045,8 @@ fn turn_of_pi(end: &str) -> Turn {
                 for block in message["content"].as_array().into_iter().flatten() {
                     match block["type"].as_str() {
                         Some("text") => {
-                            let text = block["text"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|text| !text.is_empty());
-                            said = text.map(str::to_owned).or(said);
+                            let text = block["text"].as_str().and_then(Trimmed::parse);
+                            said = text.or(said);
                         }
                         Some("toolCall") => calls.extend(Call::of(block, &block["arguments"])),
                         _ => {}
@@ -1989,7 +2062,7 @@ fn turn_of_pi(end: &str) -> Turn {
             _ => {}
         }
     }
-    let tool = calls.pop().map(|call| (call.name, call.input));
+    let tool = calls.pop().map(|call| call.tool);
     Turn { tool, said }
 }
 
@@ -2008,18 +2081,14 @@ fn turn_of_agy(end: &str) -> Turn {
                 tool = None;
             }
             Some("PLANNER_RESPONSE") => {
-                if let Some(text) = record["content"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    said = Some(text.to_owned());
+                if let Some(text) = record["content"].as_str().and_then(Trimmed::parse) {
+                    said = Some(text);
                 }
                 tool = None;
                 for call in record["tool_calls"].as_array().into_iter().flatten() {
-                    if let Some(name) = call["name"].as_str() {
-                        let input = agy_args(&call["args"]);
-                        tool = Some((name.to_owned(), input));
+                    if let Some(name) = call["name"].as_str().and_then(Trimmed::parse) {
+                        let what = on_what(&agy_args(&call["args"]));
+                        tool = Some(ToolCall::new(name, what));
                     }
                 }
             }
@@ -2031,7 +2100,6 @@ fn turn_of_agy(end: &str) -> Turn {
 
 fn push_turn_call(calls: &mut VecDeque<Call>, call: Call) {
     assert!(calls.len() <= TURN_CALLS_MAX);
-    assert_ne!(call.name.trim(), "");
     if calls.len() == TURN_CALLS_MAX {
         calls.pop_front();
     }
@@ -2048,79 +2116,26 @@ fn turn_of_codex(end: &TailLines) -> Turn {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let payload = &record["payload"];
-        match (record["type"].as_str(), payload["type"].as_str()) {
-            (Some("response_item"), Some("message")) => match payload["role"].as_str() {
-                Some("assistant") if codex_assistant_phase_shown(&payload["phase"]) => {
-                    for block in payload["content"].as_array().into_iter().flatten() {
-                        if block["type"] != "output_text" {
-                            continue;
-                        }
-                        let text = block["text"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|text| !text.is_empty());
-                        said = text.map(str::to_owned).or(said);
-                    }
-                }
-                Some("user") if codex_typed(&payload["content"]).is_some() => calls.clear(),
-                _ => {}
-            },
-            (Some("response_item"), Some("function_call")) => {
-                if let (Some(id), Some(name)) = (
-                    payload["call_id"].as_str().filter(|id| !id.is_empty()),
-                    codex_tool_name(&payload["name"]),
-                ) {
-                    push_turn_call(
-                        &mut calls,
-                        Call {
-                            id: id.to_owned(),
-                            name: name.to_owned(),
-                            input: codex_arguments(&payload["arguments"]),
-                        },
-                    );
+        match codex_record(&record) {
+            Some(CodexRecord::AssistantTexts(texts)) => {
+                if let Some(last) = texts.into_iter().last() {
+                    said = Some(last);
                 }
             }
-            (Some("response_item"), Some("custom_tool_call")) => {
-                if let (Some(id), Some(name)) = (
-                    payload["call_id"].as_str().filter(|id| !id.is_empty()),
-                    codex_tool_name(&payload["name"]),
-                ) {
-                    push_turn_call(
-                        &mut calls,
-                        Call {
-                            id: id.to_owned(),
-                            name: name.to_owned(),
-                            input: codex_custom_input(name, &payload["input"]),
-                        },
-                    );
-                }
+            Some(CodexRecord::UserPrompt(_) | CodexRecord::TurnAborted) => calls.clear(),
+            Some(CodexRecord::ToolCall { id: Some(id), tool }) => {
+                push_turn_call(&mut calls, Call { id, tool });
             }
-            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-                if let Some(answered) = payload["call_id"].as_str() {
-                    calls.retain(|call| call.id != answered);
-                }
-            }
-            (Some("event_msg"), Some("task_complete")) => {
+            Some(CodexRecord::ToolCall { id: None, .. }) | None => {}
+            Some(CodexRecord::CallOutput { id }) => calls.retain(|call| call.id != id),
+            Some(CodexRecord::TaskComplete { last_message }) => {
                 calls.clear();
-                let text = payload["last_agent_message"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty());
-                said = text.map(str::to_owned).or(said);
+                said = last_message.or(said);
             }
-            (Some("event_msg"), Some("turn_aborted")) => calls.clear(),
-            _ => {}
         }
     }
     assert!(calls.len() <= TURN_CALLS_MAX);
-    let tool = calls.pop_back().map(|call| (call.name, call.input));
-    if let Some((name, _)) = &tool {
-        assert_ne!(name.trim(), "");
-    }
-    if let Some(text) = &said {
-        assert_ne!(text.trim(), "");
-    }
+    let tool = calls.pop_back().map(|call| call.tool);
     Turn { tool, said }
 }
 
@@ -2267,22 +2282,32 @@ fn step(block: &Value) -> Option<Said> {
             let text = block["text"].as_str()?.trim();
             (!text.is_empty()).then(|| format!("said: {}", one_line(text, STEP_CHARS)))?
         }
-        "tool_use" => ran(block["name"].as_str()?, &block["input"]),
+        "tool_use" => {
+            let name = Trimmed::parse(block["name"].as_str()?)?;
+            let what = on_what(&block["input"]);
+            ran(&name, what.as_ref())
+        }
         _ => return None,
     };
     Said::new(text)
 }
 
-#[must_use]
-pub fn on_what(input: &Value) -> Option<&str> {
-    let non_empty = |text: &&str| !text.trim().is_empty();
-    let what = ON_WHAT_FIELDS
+fn on_what_object(object: &serde_json::Map<String, Value>) -> Option<Trimmed> {
+    ON_WHAT_FIELDS
         .iter()
-        .find_map(|field| input[field].as_str().filter(non_empty))
-        .or_else(|| input["questions"][0]["question"].as_str().filter(non_empty))
-        .or_else(|| input.as_str().filter(non_empty))?;
-    assert_ne!(what.trim(), "");
-    Some(what)
+        .find_map(|field| object.get(*field)?.as_str().and_then(Trimmed::parse))
+        .or_else(|| {
+            object
+                .get("questions")?
+                .get(0)?
+                .get("question")?
+                .as_str()
+                .and_then(Trimmed::parse)
+        })
+}
+
+fn on_what(input: &Value) -> Option<Trimmed> {
+    on_what_object(input.as_object()?)
 }
 
 #[must_use]
@@ -2597,7 +2622,7 @@ mod tests {
         let reading = Reading::new(vec![id.clone()], 4096).unwrap();
         let folders = Folders {
             claude: None,
-            agy: Some(agy),
+            agy: Folder::parse(agy),
             pi: None,
             codex: None,
         };
@@ -2656,7 +2681,7 @@ mod tests {
         assert!(decoded.get("Content").is_none());
 
         let literal_args = agy_args(&json!({"Query": "true", "Description": "123"}));
-        assert_eq!(on_what(&literal_args), Some("123"));
+        assert_eq!(on_what(&literal_args).as_deref(), Some("123"));
         assert_eq!(literal_args["Query"], json!("true"));
     }
 
@@ -2722,7 +2747,10 @@ mod tests {
         let turn = Turn::of(&TranscriptEnd::Pi(TailLines::new(end).unwrap()));
         assert_eq!(
             turn.tool,
-            Some(("bash".to_owned(), json!({"command": "cargo test"})))
+            Some(ToolCall::new(
+                Trimmed::parse("bash").unwrap(),
+                Trimmed::parse("cargo test"),
+            ))
         );
         assert_eq!(turn.said.as_deref(), Some("Reading the sidebar."));
     }
@@ -2814,7 +2842,7 @@ mod tests {
         let folders = Folders {
             claude: None,
             agy: None,
-            pi: Some(pi),
+            pi: Folder::parse(pi),
             codex: None,
         };
         assert_eq!(
@@ -2838,7 +2866,7 @@ mod tests {
         assert!(why.contains("over 5 entries"), "{why}");
         assert_eq!(
             pi_sessions(folders.pi.as_deref().unwrap(), &asked, 6),
-            Lookup::Whole(HashMap::from([(id.clone(), path)]))
+            Lookup::Resolved(HashMap::from([(id.clone(), Ok(path))]))
         );
         let reading = Reading::new(vec![id.clone(), other], 4096).unwrap();
         let ends = reading.ends(&folders, &RunsIn::default());
@@ -2866,7 +2894,7 @@ mod tests {
         let folders = Folders {
             claude: None,
             agy: None,
-            pi: Some(pi),
+            pi: Folder::parse(pi),
             codex: None,
         };
         assert_eq!(
@@ -2892,7 +2920,7 @@ mod tests {
         let claude_dir = scratch.path().join("claude");
         fs::create_dir_all(claude_dir.join("projects")).unwrap();
         let folders = Folders {
-            claude: Some(claude_dir),
+            claude: Folder::parse(claude_dir),
             ..folders
         };
         let runs_in = RunsIn::of(&[
@@ -2951,7 +2979,7 @@ mod tests {
         let folders = Folders {
             claude: None,
             agy: None,
-            pi: Some(pi),
+            pi: Folder::parse(pi),
             codex: None,
         };
         let end_of =
@@ -3030,7 +3058,7 @@ mod tests {
         let folders = Folders {
             claude: None,
             agy: None,
-            pi: Some(pi),
+            pi: Folder::parse(pi),
             codex: None,
         };
 
@@ -3188,17 +3216,18 @@ mod tests {
             ))
         };
 
+        let tool_call = |name: &str, what: Option<&str>| {
+            ToolCall::new(Trimmed::parse(name).unwrap(), what.and_then(Trimmed::parse))
+        };
+
         assert_eq!(
             turn(&[&ask, &subagent]).tool,
-            Some((
-                "request_user_input".to_owned(),
-                json!({"questions": [{"question": "Keep or drop?"}]}),
-            ))
+            Some(tool_call("request_user_input", Some("Keep or drop?")))
         );
         assert_eq!(turn(&[&ask, &ask_done]), Turn::default());
         assert_eq!(
             turn(&[&patch]).tool,
-            Some(("apply_patch".to_owned(), json!("/w/new.rs")))
+            Some(tool_call("apply_patch", Some("/w/new.rs")))
         );
         assert_eq!(turn(&[&patch, &patch_done]), Turn::default());
         assert_eq!(turn(&[&patch, &spoke]), Turn::default());
@@ -3207,14 +3236,14 @@ mod tests {
             turn(&[&patch, &complete]),
             Turn {
                 tool: None,
-                said: Some("All done.".to_owned()),
+                said: Trimmed::parse("All done."),
             }
         );
         assert_eq!(
             turn(&[&unphased, &other_phase]),
             Turn {
                 tool: None,
-                said: Some("Plain reply.".to_owned()),
+                said: Trimmed::parse("Plain reply."),
             }
         );
 
@@ -3236,20 +3265,38 @@ mod tests {
             "arguments": "42",
             "call_id": "c_num",
         }));
+        let string_args = codex_item(&json!({
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": "\"hello\"",
+            "call_id": "c_str",
+        }));
         assert_eq!(turn(&[&blank_call, &blank_custom]), Turn::default());
         assert_eq!(
             turn(&[&non_object_args]).tool,
-            Some(("exec_command".to_owned(), Value::Null))
+            Some(tool_call("exec_command", None))
+        );
+        assert_eq!(
+            turn(&[&string_args]).tool,
+            Some(tool_call("exec_command", None))
         );
         assert_eq!(
             digest_with(&blank_call.to_string(), TranscriptHarness::Codex, 4).steps,
             Vec::<String>::new()
         );
         assert_eq!(
-            on_what(&json!({"description": "   ", "cmd": "cargo test"})),
+            on_what(&json!({"description": "   ", "cmd": "cargo test"})).as_deref(),
             Some("cargo test")
         );
         assert_eq!(on_what(&json!({"cmd": "   "})), None);
+        assert_eq!(on_what(&json!("raw string")), None);
+
+        assert_eq!(Trimmed::parse(""), None);
+        assert_eq!(Trimmed::parse(" \t\n "), None);
+        assert_eq!(Trimmed::parse("  hi  ").as_deref(), Some("hi"));
+        assert_eq!(Folder::parse(PathBuf::new()), None);
+        assert_eq!(Folder::parse(PathBuf::from("relative/path")), None);
+        assert!(Folder::parse(PathBuf::from("/abs/path")).is_some());
 
         let deep_patch = format!(
             "{}*** Update File: /w/late.rs\n",
@@ -3273,7 +3320,7 @@ mod tests {
         ));
         assert_eq!(
             latest.tool,
-            Some((format!("tool_{TURN_CALLS_MAX}"), json!({})))
+            Some(tool_call(&format!("tool_{TURN_CALLS_MAX}"), None))
         );
     }
 
@@ -3316,7 +3363,7 @@ mod tests {
             claude: None,
             agy: None,
             pi: None,
-            codex: Some(codex.clone()),
+            codex: Folder::parse(codex.clone()),
         };
         assert_eq!(
             folders

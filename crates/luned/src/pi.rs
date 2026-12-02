@@ -26,7 +26,7 @@ use crate::process::{self, AgentId};
 use crate::statuses::{
     ActiveStatus, BlockedReason, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX,
 };
-use crate::transcripts::TranscriptFile;
+use crate::transcripts::{Folder, TranscriptFile};
 use crate::watch::{self, Troubles};
 use crate::{Directory, log};
 
@@ -45,11 +45,12 @@ const NAME_BYTES_MAX: usize = 1024;
 pub(crate) const READS: Declared = Declared::of(Harness::Pi, Rung::Extension);
 
 #[must_use]
-pub fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<Folder> {
     let set = |name| std::env::var_os(name).filter(|value: &OsString| !value.is_empty());
-    set("PI_CODING_AGENT_DIR")
+    let path = set("PI_CODING_AGENT_DIR")
         .map(PathBuf::from)
-        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".pi/agent")))
+        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".pi/agent")))?;
+    Folder::parse(path)
 }
 
 #[derive(Deserialize)]

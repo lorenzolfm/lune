@@ -292,7 +292,7 @@ fn luned_reads_codex_rollouts_over_transcript_ends_and_surfaces_unreadable_folde
     );
     assert!(!typed.lines.contains("hidden rules"), "{}", typed.lines);
     assert!(!typed.lines.contains("opaque"), "{}", typed.lines);
-    assert_eq!(response.ends.get(READABLE), Some(&typed.lines));
+    assert!(!response.ends.contains_key(READABLE));
     let dir_why = response
         .unread
         .get(UNREAD_DIR)

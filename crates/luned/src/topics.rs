@@ -603,6 +603,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use lune_domain::mux::TerminalKey;
+
+    use crate::transcripts::Folder;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -740,7 +742,7 @@ mod tests {
         fn topics(&self) -> Topics {
             Topics::new(
                 Folders {
-                    claude: Some(self.0.path().to_owned()),
+                    claude: Folder::parse(self.0.path().to_owned()),
                     agy: None,
                     pi: None,
                     codex: None,
@@ -1355,7 +1357,7 @@ mod tests {
                 Folders {
                     claude: None,
                     agy: None,
-                    pi: Some(pi.clone()),
+                    pi: Folder::parse(pi.clone()),
                     codex: None,
                 },
                 began(),
@@ -1513,7 +1515,7 @@ mod tests {
 
         let folders = Folders {
             claude: None,
-            agy: Some(agy_dir),
+            agy: Folder::parse(agy_dir),
             pi: None,
             codex: None,
         };

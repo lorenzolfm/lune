@@ -23,7 +23,7 @@ mod tests {
     use crate::statuses::tests::decided;
     use crate::statuses::{ActiveStatus, Proof, ReportedAgent, RungUpdate};
     use crate::topics::{Due, TopicKey, Topics, Wrote};
-    use crate::transcripts::{Folders, RunsIn, SessionId, TranscriptHarness};
+    use crate::transcripts::{Folder, Folders, RunsIn, SessionId, TranscriptHarness};
     use crate::{Directory, agy, claude, pi, titles};
 
     const SESSION_ID: &str = "9c696c75-660f-4097-934f-e1cc290e4bd1";
@@ -57,7 +57,7 @@ mod tests {
             session_id: SESSION_ID,
             write_records: write_claude_records,
             folders: |root| Folders {
-                claude: Some(root.to_owned()),
+                claude: Folder::parse(root.to_owned()),
                 agy: None,
                 pi: None,
                 codex: None,
@@ -70,7 +70,7 @@ mod tests {
             write_records: write_agy_records,
             folders: |root| Folders {
                 claude: None,
-                agy: Some(root.to_owned()),
+                agy: Folder::parse(root.to_owned()),
                 pi: None,
                 codex: None,
             },
@@ -83,7 +83,7 @@ mod tests {
             folders: |root| Folders {
                 claude: None,
                 agy: None,
-                pi: Some(root.to_owned()),
+                pi: Folder::parse(root.to_owned()),
                 codex: None,
             },
         },
@@ -96,7 +96,7 @@ mod tests {
                 claude: None,
                 agy: None,
                 pi: None,
-                codex: Some(root.to_owned()),
+                codex: Folder::parse(root.to_owned()),
             },
         },
     ];
