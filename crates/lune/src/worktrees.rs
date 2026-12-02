@@ -705,6 +705,15 @@ pub fn real(cwd: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(cwd).map_err(|error| format!("{}: {error}", cwd.display()))
 }
 
+fn unmade(made: Option<Made>) -> Result<(), Unchanged> {
+    match made {
+        None => Ok(()),
+        Some(made) => Err(Unchanged::InDoubt(format!(
+            "lune can't read luned's answer {made:?} when nothing should be made"
+        ))),
+    }
+}
+
 pub fn renamed_project(
     path: &Path,
     machine: &Machine,
@@ -717,7 +726,7 @@ pub fn renamed_project(
         on(machine),
         Change::RenameProject(RenameProject { project, to }),
     )
-    .map(drop)
+    .and_then(unmade)
 }
 
 pub fn renamed_worktree(
@@ -728,7 +737,7 @@ pub fn renamed_worktree(
 ) -> Result<(), Unchanged> {
     let (worktree, to) = (worktree.get(), to.map(|to| to.as_str().to_owned()));
     let renames = luned::api::change_projects_request::RenameWorktree { worktree, to };
-    changed_on(path, on(machine), Change::RenameWorktree(renames)).map(drop)
+    changed_on(path, on(machine), Change::RenameWorktree(renames)).and_then(unmade)
 }
 
 pub fn renamed_terminal(
@@ -743,7 +752,7 @@ pub fn renamed_terminal(
         on(machine),
         Change::RenameTerminal(RenameTerminal { terminal, to }),
     )
-    .map(drop)
+    .and_then(unmade)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1034,5 +1043,17 @@ mod tests {
             matches!(&both, Unchanged::InDoubt(why) if why.contains("is made")),
             "{both:?}"
         );
+    }
+
+    #[test]
+    fn unmade_accepts_none_and_rejects_any_made_reply() {
+        assert_eq!(unmade(None), Ok(()));
+        for reply in [Made::Project(1), Made::Worktree(2), Made::Found(3)] {
+            let error = unmade(Some(reply)).unwrap_err();
+            assert!(
+                matches!(error, Unchanged::InDoubt(ref why) if why.contains("nothing should be made")),
+                "{error:?}"
+            );
+        }
     }
 }

@@ -538,58 +538,71 @@ pub enum Key {
 
 impl Key {
     fn same(&self, other: &Key) -> bool {
-        match (self, other) {
-            (Key::Worktree { on: a_on, place: a }, Key::Worktree { on: b_on, place: b }) => {
-                a_on == b_on && a.same(b)
-            }
-            (
+        match self {
+            Key::Worktree { on, place } => matches!(
+                other,
+                Key::Worktree {
+                    on: other_on,
+                    place: other_place,
+                } if on == other_on && place.same(other_place)
+            ),
+            Key::Project { on, project, .. } => matches!(
+                other,
                 Key::Project {
-                    on: a_on,
-                    project: a,
+                    on: other_on,
+                    project: other_project,
                     ..
-                },
-                Key::Project {
-                    on: b_on,
-                    project: b,
+                } if on == other_on && project.id() == other_project.id()
+            ),
+            Key::Unopened {
+                on,
+                project,
+                folder,
+            } => matches!(
+                other,
+                Key::Unopened {
+                    on: other_on,
+                    project: other_project,
+                    folder: other_folder,
+                } if on == other_on
+                    && project.id() == other_project.id()
+                    && folder == other_folder
+            ),
+            Key::Agent { on, place } => matches!(
+                other,
+                Key::Agent {
+                    on: other_on,
+                    place: other_place,
+                } if on == other_on && place.same(other_place)
+            ),
+            Key::Housed { on, goes, .. } => matches!(
+                other,
+                Key::Housed {
+                    on: other_on,
+                    goes: other_goes,
                     ..
-                },
-            ) => a_on == b_on && a.id() == b.id(),
-            (
-                Key::Unopened {
-                    on: a_on,
-                    project: a,
-                    folder: a_dir,
-                },
-                Key::Unopened {
-                    on: b_on,
-                    project: b,
-                    folder: b_dir,
-                },
-            ) => a_on == b_on && a.id() == b.id() && a_dir == b_dir,
-            (Key::Agent { on: a_on, place: a }, Key::Agent { on: b_on, place: b }) => {
-                a_on == b_on && a.same(b)
-            }
-            (
-                Key::Housed {
-                    on: a_on, goes: a, ..
-                },
-                Key::Housed {
-                    on: b_on, goes: b, ..
-                },
-            ) => a_on == b_on && a.project().id() == b.project().id(),
-            (
+                } if on == other_on && goes.project().id() == other_goes.project().id()
+            ),
+            Key::New {
+                on,
+                project,
+                branch,
+            } => matches!(
+                other,
                 Key::New {
-                    on: a_on,
-                    project: a,
-                    branch: a_branch,
-                },
-                Key::New {
-                    on: b_on,
-                    project: b,
-                    branch: b_branch,
-                },
-            ) => a_on == b_on && a.id() == b.id() && a_branch == b_branch,
-            _ => self == other,
+                    on: other_on,
+                    project: other_project,
+                    branch: other_branch,
+                } if on == other_on
+                    && project.id() == other_project.id()
+                    && branch == other_branch
+            ),
+            Key::Machine { .. }
+            | Key::Repository { .. }
+            | Key::Folder { .. }
+            | Key::Domain(_)
+            | Key::Action(_)
+            | Key::Pasted { .. } => self == other,
         }
     }
 }
@@ -795,6 +808,11 @@ enum Aimed {
     Palette,
     Project(ProjectRow),
     Worktree { place: WorktreePlace, name: String },
+}
+
+enum RenameRow<'a> {
+    Worktree(&'a Machine, &'a WorktreePlace),
+    Project(&'a Machine, &'a ProjectRow),
 }
 
 struct Shot {
@@ -1848,11 +1866,12 @@ impl Picker {
         if let Some(chain) = Chain::of(&self.palette.context, action) {
             let on = self.palette.context.machine().clone();
             let aimed = match action {
-                Action::RenameProject => self
-                    .palette
-                    .context
-                    .project()
-                    .map_or(Aimed::Palette, Aimed::Project),
+                Action::RenameProject => Aimed::Project(
+                    self.palette
+                        .context
+                        .project()
+                        .expect("RenameProject chains only when palette context has a project"),
+                ),
                 _ => Aimed::Palette,
             };
             self.stage = Stage::Chain { chain, on, aimed };
@@ -2075,35 +2094,15 @@ impl Picker {
         picked
     }
 
-    fn rename(&mut self) {
-        if !matches!(
-            self.mode,
-            Mode::Browse(Browse::Worktrees { .. } | Browse::Projects)
-        ) {
-            return;
+    fn rename_row(&self) -> Option<RenameRow<'_>> {
+        match self.mode {
+            Mode::Browse(Browse::Worktrees { .. } | Browse::Projects) => {}
+            Mode::Commands { .. } | Mode::Browse(Browse::Agents) => return None,
         }
-        let (on, renames, aimed) = match self.rows().selected().map(|row| &row.key) {
-            Some(Key::Worktree { on, place }) => {
-                let name = self.row_worktree(on, place).named.name().to_owned();
-                let renames = menu::Renames::Worktree(place.worktree);
-                (
-                    on.clone(),
-                    renames,
-                    Aimed::Worktree {
-                        place: place.clone(),
-                        name,
-                    },
-                )
-            }
-            Some(Key::Project { on, project, .. }) => {
-                let renames = menu::Renames::Project(project.id());
-                (on.clone(), renames, Aimed::Project(project.clone()))
-            }
-            Some(Key::Housed { on, goes, .. }) => {
-                let project = goes.project();
-                let renames = menu::Renames::Project(project.id());
-                (on.clone(), renames, Aimed::Project(project.clone()))
-            }
+        match self.rows().selected().map(|row| &row.key) {
+            Some(Key::Worktree { on, place }) => Some(RenameRow::Worktree(on, place)),
+            Some(Key::Project { on, project, .. }) => Some(RenameRow::Project(on, project)),
+            Some(Key::Housed { on, goes, .. }) => Some(RenameRow::Project(on, goes.project())),
             Some(
                 Key::Machine { .. }
                 | Key::Agent { .. }
@@ -2115,12 +2114,34 @@ impl Picker {
                 | Key::Action(_)
                 | Key::Pasted { .. },
             )
-            | None => return,
-        };
+            | None => None,
+        }
+    }
+
+    fn rename(&mut self) {
         assert!(
             matches!(self.stage, Stage::Search),
             "Ctrl r chains from the list alone"
         );
+        let (on, renames, aimed) = match self.rename_row() {
+            Some(RenameRow::Worktree(on, place)) => {
+                let name = self.row_worktree(on, place).named.name().to_owned();
+                let renames = menu::Renames::Worktree(place.worktree);
+                (
+                    on.clone(),
+                    renames,
+                    Aimed::Worktree {
+                        place: place.clone(),
+                        name,
+                    },
+                )
+            }
+            Some(RenameRow::Project(on, project)) => {
+                let renames = menu::Renames::Project(project.id());
+                (on.clone(), renames, Aimed::Project(project.clone()))
+            }
+            None => return,
+        };
         self.stage = Stage::Chain {
             chain: Chain::rename(renames),
             on,
@@ -3123,10 +3144,7 @@ impl Picker {
                     (Hint::Enter, "Open"),
                     (Hint::Tab, BrowseKind::Projects.next().title()),
                 ];
-                if matches!(
-                    self.projects.selected().map(|row| &row.key),
-                    Some(Key::Housed { .. })
-                ) {
+                if self.rename_row().is_some() {
                     hints.push((Hint::Ctrl('r'), "Rename"));
                 }
                 hints.push((Hint::Esc, "Close"));
@@ -6612,6 +6630,52 @@ mod tests {
                 menu::Rename::Project(project("api", 3).id(), gateway)
             )
         );
+
+        typed(&mut picker, "/tmp/new-project");
+        assert!(
+            !picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            "a typed folder does not offer Ctrl r: {:?}",
+            picker.keys()
+        );
+        control(&mut picker, 'r');
+        assert_eq!(
+            lit(&picker),
+            "+ /tmp/new-project",
+            "Ctrl r on a typed folder stays on the list"
+        );
+    }
+
+    #[test]
+    fn key_same_matches_by_project_id_and_rejects_mismatched_identities() {
+        let dir = projects::Dir::parse("/home/you/lune").unwrap();
+        let lune = Key::Housed {
+            on: Machine::Local,
+            dir: dir.clone(),
+            goes: Goes::Home(project("lune", 1)),
+        };
+        let renamed = Key::Housed {
+            on: Machine::Local,
+            dir: dir.clone(),
+            goes: Goes::Home(project("moon", 1)),
+        };
+        let other_id = Key::Housed {
+            on: Machine::Local,
+            dir: dir.clone(),
+            goes: Goes::Home(project("lune", 2)),
+        };
+        let remote = Key::Housed {
+            on: nixos(),
+            dir,
+            goes: Goes::Home(project("lune", 1)),
+        };
+        let machine = Key::Machine { on: Machine::Local };
+
+        assert!(lune.same(&renamed));
+        assert!(!lune.same(&other_id));
+        assert!(!lune.same(&remote));
+        assert!(!lune.same(&machine));
+        assert!(machine.same(&Key::Machine { on: Machine::Local }));
+        assert!(!machine.same(&Key::Machine { on: nixos() }));
     }
 
     #[test]
