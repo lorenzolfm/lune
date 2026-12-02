@@ -108,7 +108,10 @@ commands. When they ask you for one, tell them which:
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
   first, then the clones `wt clone` made that are no project yet, and takes a
   folder's path typed in it. Enter goes to a project, or makes one of the clone
-  or the folder.
+  or the folder, and Ctrl+r renames the highlighted project.
+- **Terminal** => "Rename…" (`t r`), **Worktree** => "Rename…" (`w r`) and
+  **Project** => "Rename…" (`p r`) rename the current terminal, worktree or
+  project (Ctrl+r also renames the highlighted row in `Super j` and `Super o`).
 - **Terminal** => "Open" (`t o`) opens a shell beside the terminal they are on;
   **Terminal** => "Revive" (`Super T`, or `t u`) reopens the most recently
   closed terminal; **Terminal** => "Close" (`t d`), **Worktree** => "Close"

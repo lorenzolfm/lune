@@ -536,10 +536,77 @@ pub enum Key {
     },
 }
 
+impl Key {
+    fn same(&self, other: &Key) -> bool {
+        match (self, other) {
+            (Key::Worktree { on: a_on, place: a }, Key::Worktree { on: b_on, place: b }) => {
+                a_on == b_on && a.same(b)
+            }
+            (
+                Key::Project {
+                    on: a_on,
+                    project: a,
+                    ..
+                },
+                Key::Project {
+                    on: b_on,
+                    project: b,
+                    ..
+                },
+            ) => a_on == b_on && a.id() == b.id(),
+            (
+                Key::Unopened {
+                    on: a_on,
+                    project: a,
+                    folder: a_dir,
+                },
+                Key::Unopened {
+                    on: b_on,
+                    project: b,
+                    folder: b_dir,
+                },
+            ) => a_on == b_on && a.id() == b.id() && a_dir == b_dir,
+            (Key::Agent { on: a_on, place: a }, Key::Agent { on: b_on, place: b }) => {
+                a_on == b_on && a.same(b)
+            }
+            (
+                Key::Housed {
+                    on: a_on, goes: a, ..
+                },
+                Key::Housed {
+                    on: b_on, goes: b, ..
+                },
+            ) => a_on == b_on && a.project().id() == b.project().id(),
+            (
+                Key::New {
+                    on: a_on,
+                    project: a,
+                    branch: a_branch,
+                },
+                Key::New {
+                    on: b_on,
+                    project: b,
+                    branch: b_branch,
+                },
+            ) => a_on == b_on && a.id() == b.id() && a_branch == b_branch,
+            _ => self == other,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Goes {
     Home(ProjectRow),
     Last(WorktreePlace),
+}
+
+impl Goes {
+    fn project(&self) -> &ProjectRow {
+        match self {
+            Goes::Home(project) => project,
+            Goes::Last(place) => &place.project,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -643,7 +710,7 @@ struct Rows {
 
 impl Rows {
     fn replace(&mut self, rows: Vec<Row>, held: Option<&Key>, start: usize) {
-        let at = held.and_then(|held| rows.iter().position(|row| row.key == *held));
+        let at = held.and_then(|held| rows.iter().position(|row| row.key.same(held)));
         let over = |rows: &[Row]| {
             usize::from(matches!(
                 rows.first().map(|row| &row.key),
@@ -1050,7 +1117,7 @@ impl Picker {
         self.listing
             .shown
             .as_ref()
-            .is_some_and(|(at, shown)| at == on && shown == place)
+            .is_some_and(|(at, shown)| at == on && shown.same(place))
     }
 
     fn focus(&self, on: &Machine, worktree: &Worktree) -> Option<TerminalKey> {
@@ -1065,7 +1132,7 @@ impl Picker {
         self.runs(on)?
             .agents
             .iter()
-            .find(|seated| seated.place == *place)
+            .find(|seated| seated.place.same(place))
     }
 
     fn ask_repositories(&mut self) {
@@ -1780,11 +1847,15 @@ impl Picker {
         }
         if let Some(chain) = Chain::of(&self.palette.context, action) {
             let on = self.palette.context.machine().clone();
-            self.stage = Stage::Chain {
-                chain,
-                on,
-                aimed: Aimed::Palette,
+            let aimed = match action {
+                Action::RenameProject => self
+                    .palette
+                    .context
+                    .project()
+                    .map_or(Aimed::Palette, Aimed::Project),
+                _ => Aimed::Palette,
             };
+            self.stage = Stage::Chain { chain, on, aimed };
             return Picked::Nothing;
         }
         Picked::Menu {
@@ -2005,10 +2076,13 @@ impl Picker {
     }
 
     fn rename(&mut self) {
-        if !matches!(self.mode, Mode::Browse(Browse::Worktrees { .. })) {
+        if !matches!(
+            self.mode,
+            Mode::Browse(Browse::Worktrees { .. } | Browse::Projects)
+        ) {
             return;
         }
-        let (on, renames, aimed) = match self.worktrees.selected().map(|row| &row.key) {
+        let (on, renames, aimed) = match self.rows().selected().map(|row| &row.key) {
             Some(Key::Worktree { on, place }) => {
                 let name = self.row_worktree(on, place).named.name().to_owned();
                 let renames = menu::Renames::Worktree(place.worktree);
@@ -2025,10 +2099,14 @@ impl Picker {
                 let renames = menu::Renames::Project(project.id());
                 (on.clone(), renames, Aimed::Project(project.clone()))
             }
+            Some(Key::Housed { on, goes, .. }) => {
+                let project = goes.project();
+                let renames = menu::Renames::Project(project.id());
+                (on.clone(), renames, Aimed::Project(project.clone()))
+            }
             Some(
                 Key::Machine { .. }
                 | Key::Agent { .. }
-                | Key::Housed { .. }
                 | Key::Repository { .. }
                 | Key::Folder { .. }
                 | Key::New { .. }
@@ -3039,12 +3117,21 @@ impl Picker {
                 (Hint::Delete, "Close its terminal"),
                 (Hint::Esc, "Close"),
             ],
-            (Stage::Search, Mode::Browse(Browse::Projects)) => vec![
-                (Hint::Moves, "Move"),
-                (Hint::Enter, "Open"),
-                (Hint::Tab, BrowseKind::Projects.next().title()),
-                (Hint::Esc, "Close"),
-            ],
+            (Stage::Search, Mode::Browse(Browse::Projects)) => {
+                let mut hints = vec![
+                    (Hint::Moves, "Move"),
+                    (Hint::Enter, "Open"),
+                    (Hint::Tab, BrowseKind::Projects.next().title()),
+                ];
+                if matches!(
+                    self.projects.selected().map(|row| &row.key),
+                    Some(Key::Housed { .. })
+                ) {
+                    hints.push((Hint::Ctrl('r'), "Rename"));
+                }
+                hints.push((Hint::Esc, "Close"));
+                hints
+            }
         }
     }
 }
@@ -6407,6 +6494,148 @@ mod tests {
         assert!(
             all.iter().any(|row| row.contains("fix")),
             "Super j clears worktree scope and rebuilds all worktrees: {all:?}"
+        );
+    }
+
+    #[test]
+    fn ctrl_r_in_projects_picker_renames_housed_projects_and_ignores_unopened_ones() {
+        let listing = |lune_name: &str| Listing {
+            shelves: vec![
+                shelved(
+                    Machine::Local,
+                    vec![
+                        housed(
+                            lune_name,
+                            1,
+                            vec![worktree(worktree_id(1, 1), "fix", Some(50), &[1])],
+                        ),
+                        housed("notes", 2, Vec::new()),
+                    ],
+                ),
+                shelved(nixos(), vec![housed("api", 3, Vec::new())]),
+            ],
+            ..two_machines()
+        };
+        let mut picker = Picker::open(
+            1,
+            List::Projects,
+            listing("lune"),
+            Machine::Local,
+            at_host(),
+        );
+        picker.heard(heard_here(Ok(vec![repository("/home/you/lune/unopened")])));
+        picker.heard(heard_there(2, Ok(Vec::new())));
+
+        assert_eq!(lit(&picker), "lune");
+        assert!(
+            picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            "a housed project offers Ctrl r: {:?}",
+            picker.keys()
+        );
+        control(&mut picker, 'r');
+        let asked = said(&picker);
+        assert!(asked.contains("─ Rename ─"), "{asked}");
+        assert!(asked.contains("its new name"), "{asked}");
+        assert!(
+            !asked.contains("with none"),
+            "a project keeps a name: {asked}"
+        );
+        picker.listed(listing("moon"));
+        let input = drawn(&picker);
+        let rule = text(&input, Rect::new(0, 0, 200, 50)).join(" ");
+        assert!(
+            rule.contains("─ moon ─"),
+            "the box tracks the project's live name: {rule}"
+        );
+        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
+        assert_eq!(
+            lit(&picker),
+            "moon",
+            "escaping keeps the renamed project selected"
+        );
+
+        control(&mut picker, 'r');
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert!(
+            said(&picker).contains("a project keeps a name"),
+            "{}",
+            said(&picker)
+        );
+        typed(&mut picker, "orbit");
+        let orbit = ProjectName::parse("orbit").unwrap();
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            renamed(
+                Machine::Local,
+                menu::Rename::Project(project("lune", 1).id(), orbit)
+            )
+        );
+
+        down_to(&mut picker, "notes");
+        assert!(
+            picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            "an empty housed project offers Ctrl r: {:?}",
+            picker.keys()
+        );
+        control(&mut picker, 'r');
+        typed(&mut picker, "jots");
+        let jots = ProjectName::parse("jots").unwrap();
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            renamed(
+                Machine::Local,
+                menu::Rename::Project(project("notes", 2).id(), jots)
+            )
+        );
+
+        down_to(&mut picker, "unopened");
+        assert!(
+            !picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            "an unopened repository does not offer Ctrl r: {:?}",
+            picker.keys()
+        );
+        control(&mut picker, 'r');
+        assert_eq!(
+            lit(&picker),
+            "unopened",
+            "Ctrl r on an unopened repository stays on the list"
+        );
+
+        down_to(&mut picker, "api");
+        control(&mut picker, 'r');
+        typed(&mut picker, "gateway");
+        let gateway = ProjectName::parse("gateway").unwrap();
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            renamed(
+                nixos(),
+                menu::Rename::Project(project("api", 3).id(), gateway)
+            )
+        );
+    }
+
+    #[test]
+    fn renaming_a_project_from_the_palette_names_the_project_and_matches_the_projects_picker() {
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "project");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "rename");
+        assert_eq!(keyed_action(&picker).0, "Rename…");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let input = drawn(&picker);
+        let rule = text(&input, Rect::new(0, 0, 200, 50)).join(" ");
+        assert!(
+            rule.contains("─ lune ─"),
+            "palette project rename names the project, not the terminal: {rule}"
+        );
+        typed(&mut picker, "lunar");
+        let lunar = ProjectName::parse("lunar").unwrap();
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            renamed(
+                Machine::Local,
+                menu::Rename::Project(project("lune", 1).id(), lunar)
+            )
         );
     }
 }

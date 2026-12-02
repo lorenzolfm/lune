@@ -4233,16 +4233,18 @@ impl App {
                 return;
             }
         };
-        let events = self.events.to_loop();
+        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         self.keep_change(slot.run(move || {
             let asked = || match &rename {
                 Rename::Terminal(terminal, to) => {
-                    worktrees::renamed_terminal(&on, *terminal, to.as_ref())
+                    worktrees::renamed_terminal(&luned, &on, *terminal, to.as_ref())
                 }
                 Rename::Worktree(worktree, to) => {
-                    worktrees::renamed_worktree(&on, *worktree, to.as_ref())
+                    worktrees::renamed_worktree(&luned, &on, *worktree, to.as_ref())
                 }
-                Rename::Project(project, to) => worktrees::renamed_project(&on, *project, to),
+                Rename::Project(project, to) => {
+                    worktrees::renamed_project(&luned, &on, *project, to)
+                }
             };
             if let Err(unchanged) = doubted(RENAME_PANICKED, asked) {
                 let _ = events.send(Event::Notice(Level::Error, unrenamed(&rename, unchanged)));

@@ -705,48 +705,45 @@ pub fn real(cwd: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(cwd).map_err(|error| format!("{}: {error}", cwd.display()))
 }
 
-fn made_there(machine: &Machine, change: Change) -> Result<Option<Made>, Unchanged> {
-    let unfound = |unfound| Unchanged::Refused(format!("{unfound}, to find luned in"));
-    let path = luned::folder::find().map_err(unfound)?;
-    changed_on(&path, on(machine), change)
-}
-
-fn changed_there(machine: &Machine, change: Change) -> Result<(), Unchanged> {
-    made_there(machine, change).map(drop)
-}
-
 pub fn renamed_project(
+    path: &Path,
     machine: &Machine,
     project: ProjectId,
     to: &ProjectName,
 ) -> Result<(), Unchanged> {
     let (project, to) = (project.get(), to.as_str().to_owned());
-    changed_there(
-        machine,
+    changed_on(
+        path,
+        on(machine),
         Change::RenameProject(RenameProject { project, to }),
     )
+    .map(drop)
 }
 
 pub fn renamed_worktree(
+    path: &Path,
     machine: &Machine,
     worktree: WorktreeId,
     to: Option<&Name>,
 ) -> Result<(), Unchanged> {
     let (worktree, to) = (worktree.get(), to.map(|to| to.as_str().to_owned()));
     let renames = luned::api::change_projects_request::RenameWorktree { worktree, to };
-    changed_there(machine, Change::RenameWorktree(renames))
+    changed_on(path, on(machine), Change::RenameWorktree(renames)).map(drop)
 }
 
 pub fn renamed_terminal(
+    path: &Path,
     machine: &Machine,
     terminal: ViewId,
     to: Option<&Name>,
 ) -> Result<(), Unchanged> {
     let (terminal, to) = (terminal.get(), to.map(|to| to.as_str().to_owned()));
-    changed_there(
-        machine,
+    changed_on(
+        path,
+        on(machine),
         Change::RenameTerminal(RenameTerminal { terminal, to }),
     )
+    .map(drop)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

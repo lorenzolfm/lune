@@ -1190,3 +1190,70 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Replaces 
     assert!(words2.contains("<untrusted-diff-excerpt"), "{words2}");
     assert!(words2.contains("why?"), "{words2}");
 }
+
+#[test]
+fn renaming_a_project_from_the_tui_updates_the_sidebar_and_luned() {
+    const CTRL_R: &str = "\x1b[114;5u";
+
+    let owned = Owned::new();
+    let alpha = work_in(&owned, "alpha");
+    let beta = work_in(&owned, "beta");
+    let mut window = Window::open(&owned.host, &beta, &[]);
+    eventually("lune shows beta", || shown(&owned, &beta.path));
+    window.seated("beta/main");
+
+    let names = || {
+        projects_of(&owned)
+            .into_iter()
+            .map(|project| project.name)
+            .collect::<Vec<String>>()
+    };
+    eventually("luned lists alpha and beta", || {
+        let listed = names();
+        (listed.iter().any(|name| name == "alpha") && listed.iter().any(|name| name == "beta"))
+            .then_some(())
+    });
+
+    let project_row_shows = |window: &Window, name: &str| {
+        let want = format!("● {name}");
+        window.screen().iter().any(|line| {
+            let sidebar = in_sidebar(line);
+            sidebar.contains(&want)
+        })
+    };
+
+    window.send(&format!("{MENU}prgamma\r"));
+    eventually("luned renames beta to gamma", || {
+        let listed = names();
+        (listed.iter().any(|name| name == "gamma") && !listed.iter().any(|name| name == "beta"))
+            .then_some(())
+    });
+    eventually("sidebar shows gamma", || {
+        (project_row_shows(&window, "gamma") && !project_row_shows(&window, "beta")).then_some(())
+    });
+
+    window.send(PROJECTS);
+    eventually("projects picker opens on gamma", || {
+        (window.shows("─ Projects") && window.shows("<Ctrl r>")).then_some(())
+    });
+    window.send(&format!("{CTRL_R}delta\r"));
+    eventually("luned renames gamma to delta via projects picker", || {
+        let listed = names();
+        (listed.iter().any(|name| name == "delta") && !listed.iter().any(|name| name == "gamma"))
+            .then_some(())
+    });
+    eventually("sidebar shows delta", || {
+        (project_row_shows(&window, "delta") && !project_row_shows(&window, "gamma")).then_some(())
+    });
+
+    window.send(&format!("{MENU}pralpha\r"));
+    eventually("duplicate project name surfaces an error toast", || {
+        (window.shows("─ error ")
+            && window.shows("not renamed: a project is named alpha")
+            && window.shows("already"))
+        .then_some(())
+    });
+    assert!(names().iter().any(|name| name == "delta"));
+    assert!(names().iter().any(|name| name == "alpha"));
+    drop(alpha);
+}
