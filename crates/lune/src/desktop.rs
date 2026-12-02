@@ -1697,25 +1697,42 @@ mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
+    fn a_socket_nobody_listens_on(path: &std::path::Path) {
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, socket_with,
+        };
+
+        let socket = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("a socket");
+        let address = SocketAddrUnix::new(path).expect("a socket path");
+        bind(&socket, &address).expect("a socket bound and never listening");
+    }
+
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn live_hypr_signature_picks_the_newest_instance_with_a_socket() {
         use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
         use std::os::unix::net::UnixListener;
 
         let root = tempfile::tempdir().expect("a folder");
-        let mut listeners = Vec::new();
-        let mut make_socket = |name: &str, socket_secs: i64| {
+        let instance = |name: &str| {
             let dir = root.path().join(name);
             fs::create_dir_all(&dir).expect("instance dir");
-            let socket = dir.join(".socket.sock");
-            listeners.push(UnixListener::bind(&socket).expect("socket"));
+            dir.join(".socket.sock")
+        };
+        let modified_at = |socket: &std::path::Path, socket_secs: i64| {
             let at = Timespec {
                 tv_sec: socket_secs,
                 tv_nsec: 0,
             };
             utimensat(
                 CWD,
-                &socket,
+                socket,
                 &Timestamps {
                     last_access: at,
                     last_modification: at,
@@ -1724,14 +1741,15 @@ mod tests {
             )
             .expect("set socket modified time");
         };
-        make_socket("older_live", 10);
-        make_socket("live", 20);
-        make_socket("dead_newer", 40);
-        drop(
-            listeners
-                .pop()
-                .expect("drop newest listener to leave a dead socket"),
-        );
+        let older_live = instance("older_live");
+        let _older_live = UnixListener::bind(&older_live).expect("socket");
+        modified_at(&older_live, 10);
+        let live = instance("live");
+        let _live = UnixListener::bind(&live).expect("socket");
+        modified_at(&live, 20);
+        let dead_newer = instance("dead_newer");
+        a_socket_nobody_listens_on(&dead_newer);
+        modified_at(&dead_newer, 40);
         File::create(root.path().join("stray_file")).expect("stray file");
         fs::create_dir_all(root.path().join("logs_only")).expect("logs_only dir");
         let plain_dir = root.path().join("plain_file");
@@ -1757,10 +1775,7 @@ mod tests {
         File::create(root.path().join("wayland-2")).expect("plain file");
         let _bare =
             std::os::unix::net::UnixListener::bind(root.path().join("wayland-")).expect("socket");
-        drop(
-            std::os::unix::net::UnixListener::bind(root.path().join("wayland-9"))
-                .expect("dead socket"),
-        );
+        a_socket_nobody_listens_on(&root.path().join("wayland-9"));
         assert_eq!(live_wayland_display(root.path()), None);
         let _listener =
             std::os::unix::net::UnixListener::bind(root.path().join("wayland-1")).expect("socket");
@@ -1782,10 +1797,10 @@ mod tests {
         let _hypr_sock = UnixListener::bind(live_hypr.join(".socket.sock")).expect("hypr socket");
         let dead_hypr = root.path().join("hypr/dead_sig");
         fs::create_dir_all(&dead_hypr).expect("dead hypr dir");
-        drop(UnixListener::bind(dead_hypr.join(".socket.sock")).expect("dead hypr socket"));
+        a_socket_nobody_listens_on(&dead_hypr.join(".socket.sock"));
         let _wayland_sock =
             UnixListener::bind(root.path().join("wayland-1")).expect("wayland socket");
-        drop(UnixListener::bind(root.path().join("wayland-dead")).expect("dead wayland socket"));
+        a_socket_nobody_listens_on(&root.path().join("wayland-dead"));
 
         assert_eq!(
             resolve_hypr_signature(Some(OsString::from("stale_sig")), Some(root.path())).as_deref(),
@@ -1841,6 +1856,8 @@ mod tests {
             Some(abs_socket.as_os_str())
         );
         drop(abs_listener);
+        fs::remove_file(&abs_socket).expect("the absolute socket goes");
+        a_socket_nobody_listens_on(&abs_socket);
         assert_eq!(
             resolve_wayland_display(Some(abs_socket.as_os_str().to_owned()), Some(root.path()))
                 .as_deref(),
