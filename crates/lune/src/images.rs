@@ -1,10 +1,9 @@
-use std::thread;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use luned::Destination;
 
 use crate::clipboard;
 use crate::host::{Event, Events, ToLoop};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
 
@@ -21,16 +20,28 @@ pub enum Went {
 pub struct Going(bool);
 
 impl Going {
-    pub fn send(&mut self, on: Destination, key: KeyEvent, events: &Events) {
+    pub fn send(
+        &mut self,
+        on: Destination,
+        key: KeyEvent,
+        events: &Events,
+    ) -> Result<(), jobs::Busy> {
         if self.0 || key.kind != KeyEventKind::Press {
-            return;
+            return Ok(());
         }
+        let slot = jobs::try_slot()?;
+        assert!(!self.0, "only one image paste runs at a time");
         self.0 = true;
-        let events = events.to_loop();
-        thread::spawn(move || {
-            let went = went(on, key, &events);
-            let _ = events.send(Event::Image(went));
-        });
+        let to_loop = events.to_loop();
+        slot.run_due(
+            events,
+            |went: Result<Went, String>| Event::Image(went.unwrap_or_else(Went::Failed)),
+            move |due| {
+                let went = went(on, key, &to_loop);
+                due.pay(Ok(went));
+            },
+        );
+        Ok(())
     }
 
     pub fn heard(&mut self) {

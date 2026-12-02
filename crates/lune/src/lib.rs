@@ -32,6 +32,7 @@ mod icons;
 mod images;
 mod input;
 mod issue;
+mod jobs;
 mod ledger;
 mod live;
 mod log_window;

@@ -21,6 +21,7 @@ use crate::aloud;
 use crate::cadence::Cadence;
 use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
@@ -449,33 +450,53 @@ impl Written {
 
 pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Events) -> Briefing {
     let title = brief.title().to_owned();
-    let due = Due::new(events, move |written: Result<Written, String>| {
-        let unanswered = |why| Written {
-            at: None,
-            said: Err(format!("brief: {why}")),
-        };
-        Event::Briefed {
-            number,
-            written: written.unwrap_or_else(unanswered),
+    let slot = match jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            return Briefing {
+                number,
+                title,
+                stage: Stage::Written {
+                    written: Written {
+                        at: None,
+                        said: Err(format!("brief: {busy}")),
+                    },
+                    read: false,
+                },
+            };
         }
-    });
-    let asking = Asking::on_thread(move |wanted| {
-        let at = clock();
-        let prompt = brief.prompt(&read, SystemTime::now, NOTES_BYTES);
-        if !wanted.still() {
-            return;
-        }
-        let said = match prompt {
-            Ok(prompt) => {
-                let Some(said) = write(harness, &prompt, wanted) else {
-                    return;
-                };
-                said
+    };
+    let asking = Asking::on_slot_due(
+        slot,
+        events,
+        move |written: Result<Written, String>| {
+            let unanswered = |why| Written {
+                at: None,
+                said: Err(format!("brief: {why}")),
+            };
+            Event::Briefed {
+                number,
+                written: written.unwrap_or_else(unanswered),
             }
-            Err(why) => Err(format!("brief: {why}")),
-        };
-        due.pay(Ok(Written { at, said }));
-    });
+        },
+        move |wanted, due| {
+            let at = clock();
+            let prompt = brief.prompt(&read, SystemTime::now, NOTES_BYTES);
+            if !wanted.still() {
+                return;
+            }
+            let said = match prompt {
+                Ok(prompt) => {
+                    let Some(said) = write(harness, &prompt, wanted) else {
+                        return;
+                    };
+                    said
+                }
+                Err(why) => Err(format!("brief: {why}")),
+            };
+            due.pay(Ok(Written { at, said }));
+        },
+    );
     Briefing {
         number,
         title,
@@ -494,13 +515,25 @@ pub struct Asking {
 }
 
 impl Asking {
-    pub fn on_thread(ask: impl FnOnce(&Wanted) + Send + 'static) -> Self {
+    pub fn on_slot_due<T: 'static>(
+        slot: jobs::Slot,
+        events: &Events,
+        answer: impl FnOnce(Result<T, String>) -> Event + Send + 'static,
+        ask: impl FnOnce(&Wanted, Due<T>) + Send + 'static,
+    ) -> Self {
         let (cancel, wanted) = program::cancel();
         let (going, ended) = mpsc::channel();
-        thread::spawn(move || {
+        slot.run_due(events, answer, move |due| {
             let _going: Sender<()> = going;
-            ask(&wanted);
+            ask(&wanted, due);
         });
+        Asking { cancel, ended }
+    }
+
+    #[cfg(test)]
+    pub fn ended() -> Self {
+        let (cancel, _wanted) = program::cancel();
+        let (_going, ended) = mpsc::channel();
         Asking { cancel, ended }
     }
 }

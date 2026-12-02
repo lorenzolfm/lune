@@ -670,7 +670,14 @@ pub fn raise(title: Option<&str>) {
     let Some(title) = title.map(str::to_owned) else {
         return;
     };
-    thread::spawn(move || {
+    let slot = match crate::jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            luned::log::say(&format!("lune did not raise its window: {busy}"));
+            return;
+        }
+    };
+    slot.run(move || {
         let clients = std::process::Command::new("hyprctl")
             .args(["clients", "-j"])
             .output();

@@ -3479,7 +3479,11 @@ impl Sidebar {
         self.edit(|state| state.prunes(menu, plan))
     }
 
-    pub fn pruned(&mut self, menu: MenuId, pruned: Result<prunes::Pruned, String>) -> Asked {
+    pub fn pruned(
+        &mut self,
+        menu: MenuId,
+        pruned: Result<prunes::Pruned, prunes::Unpruned>,
+    ) -> Asked {
         self.edit(|state| state.pruned(menu, pruned))
     }
 
@@ -7283,7 +7287,7 @@ impl SidebarState {
         self.menu_did_after(taken, waiting.swept(plan))
     }
 
-    fn pruned(&mut self, menu: MenuId, pruned: Result<prunes::Pruned, String>) -> Asked {
+    fn pruned(&mut self, menu: MenuId, pruned: Result<prunes::Pruned, prunes::Unpruned>) -> Asked {
         let waiting = self.take_waited(menu, WaitingMenu::pruning);
         match pruned {
             Ok(prunes::Pruned::Changed(plan)) => {
@@ -7304,7 +7308,11 @@ impl SidebarState {
                 }
                 Asked::Nothing
             }
-            Err(why) => {
+            Err(prunes::Unpruned::Refused(why)) => {
+                self.notify(Level::Error, format!("menu: nothing deleted: {why}"));
+                Asked::Nothing
+            }
+            Err(prunes::Unpruned::InDoubt(why)) => {
                 self.notify(
                     Level::Error,
                     format!("menu: it may have deleted some worktrees: {why}"),
@@ -19735,6 +19743,28 @@ mod tests {
         assert!(sidebar.open().is_none());
         let note = "menu: deleted 0 of 1 worktrees; one stays: it has a view";
         assert_eq!(sidebar.notices.newest(), Some(note));
+        assert_eq!(
+            sidebar.pruned(
+                number,
+                Err(prunes::Unpruned::Refused("pool is full".to_owned()))
+            ),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.notices.newest(),
+            Some("menu: nothing deleted: pool is full")
+        );
+        assert_eq!(
+            sidebar.pruned(
+                number,
+                Err(prunes::Unpruned::InDoubt("timed out".to_owned()))
+            ),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.notices.newest(),
+            Some("menu: it may have deleted some worktrees: timed out")
+        );
         type_in(&mut sidebar, "mw");
         let number = sidebar.open().expect("the menu").number();
         sidebar.key(&char('m'), now);

@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -415,8 +414,33 @@ pub enum Ask {
     },
 }
 
-pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) {
-    let events = events.to_loop();
+fn refused_heard(ask: Ask, why: String) -> Heard {
+    match ask {
+        Ask::Peek { on, session, asked } => Heard::Peek {
+            on,
+            session,
+            asked,
+            peek: Err(why),
+        },
+        Ask::Repositories { on, ask } => Heard::Repositories {
+            on,
+            ask,
+            found: Err(why),
+        },
+        Ask::List { on, path } => Heard::Listed {
+            on,
+            path,
+            listed: Err(why),
+        },
+    }
+}
+
+pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Option<Heard> {
+    let slot = match crate::jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => return Some(refused_heard(ask, busy.to_string())),
+    };
+    let fallback = ask.clone();
     let hear: Box<dyn FnOnce() -> Heard + Send> = match ask {
         Ask::Peek { on, session, asked } => {
             let terminal = match asked {
@@ -443,10 +467,17 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) {
             Heard::Listed { on, path, listed }
         }),
     };
-    thread::spawn(move || {
-        let heard = hear();
-        let _ = events.send(Event::Picker { number, heard });
-    });
+    slot.run_due(
+        events,
+        move |heard: Result<Heard, String>| {
+            let heard = heard.unwrap_or_else(|why| refused_heard(fallback, why));
+            Event::Picker { number, heard }
+        },
+        move |due| {
+            due.pay(Ok(hear()));
+        },
+    );
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

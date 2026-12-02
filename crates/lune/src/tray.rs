@@ -491,7 +491,7 @@ mod mac {
     fn watch(folder: PathBuf) {
         thread::spawn(move || {
             let (events, heard) = crate::host::events();
-            crate::watch::start(folder.clone(), events.to_loop(), LocalWatch::Stays);
+            let _watch = crate::watch::start(folder.clone(), events.to_loop(), LocalWatch::Stays);
             let news = News::within(&folder);
             let news_watched = news::watch(&news, events.to_loop());
             if let Err(why) = &news_watched {
@@ -547,7 +547,14 @@ mod mac {
     }
 
     fn go(folder: PathBuf, going: Goes, opens: Option<PathBuf>) {
-        thread::spawn(move || match OPENING.tell(&folder, going) {
+        let slot = match crate::jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                log::say(&format!("the tray tells no lune where to go: {busy}"));
+                return;
+            }
+        };
+        slot.run(move || match OPENING.tell(&folder, going) {
             Ok(Told::Went) => activate(),
             Ok(Told::Redirected) => {}
             Ok(Told::Opens(opener)) => {

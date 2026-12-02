@@ -20,6 +20,17 @@ impl<T> Due<T> {
         }
     }
 
+    pub fn on_worker(
+        events: ToLoop,
+        event: impl FnOnce(Result<T, String>) -> Event + Send + 'static,
+    ) -> Self {
+        ToLoop::assert_off_loop();
+        Due {
+            events,
+            event: Some(Box::new(event)),
+        }
+    }
+
     pub fn pay(mut self, answer: Result<T, String>) {
         self.send(answer);
     }

@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use lune_domain::flows::GitOid;
 use lune_protocol::github::PullNumber;
 #[cfg(test)]
 use lune_protocol::github::State;
+use tonic::Code;
 
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
 use crate::core;
@@ -118,6 +120,35 @@ pub enum Came {
 pub enum Pruned {
     Changed(Plan),
     Went(Vec<Outcome>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unpruned {
+    Refused(String),
+    InDoubt(String),
+}
+
+impl Unpruned {
+    #[must_use]
+    pub fn of(why: String, code: Option<Code>) -> Unpruned {
+        match code {
+            Some(
+                Code::FailedPrecondition
+                | Code::InvalidArgument
+                | Code::NotFound
+                | Code::Unimplemented,
+            ) => Unpruned::Refused(why),
+            _ => Unpruned::InDoubt(why),
+        }
+    }
+}
+
+impl fmt::Display for Unpruned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unpruned::Refused(why) | Unpruned::InDoubt(why) => f.write_str(why),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1884,5 +1915,35 @@ mod tests {
             pruned_of(PruneResponse { answer }),
             Err("luned's answer says nothing of how /w/a went".to_owned())
         );
+    }
+
+    #[test]
+    fn unpruned_distinguishes_refusal_codes_from_in_doubt_failures() {
+        let why = || "boom".to_owned();
+        for code in [
+            Code::FailedPrecondition,
+            Code::InvalidArgument,
+            Code::NotFound,
+            Code::Unimplemented,
+        ] {
+            assert_eq!(
+                Unpruned::of(why(), Some(code)),
+                Unpruned::Refused(why()),
+                "{code:?} refuses before deleting"
+            );
+        }
+        for code in [
+            None,
+            Some(Code::Aborted),
+            Some(Code::DeadlineExceeded),
+            Some(Code::Unavailable),
+            Some(Code::Unknown),
+        ] {
+            assert_eq!(
+                Unpruned::of(why(), code),
+                Unpruned::InDoubt(why()),
+                "{code:?} leaves deletion in doubt"
+            );
+        }
     }
 }

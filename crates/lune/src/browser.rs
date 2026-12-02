@@ -1,12 +1,12 @@
 use std::io::ErrorKind;
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::BrowserUrl;
 
 use crate::desktop;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::notices::Level;
 use crate::pull::Link;
 
@@ -65,6 +65,7 @@ impl Browser {
 }
 
 fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String> {
+    let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
     let program = opener.get_program().to_string_lossy().into_owned();
     opener
         .arg(url)
@@ -78,7 +79,7 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
             _ => format!("{program}: {error}"),
         })?;
     let events = events.to_loop();
-    thread::spawn(move || {
+    slot.run(move || {
         let why = match opening.wait() {
             Ok(status) if status.success() => return,
             Ok(status) => format!("{program} did not open the link: {status}"),
@@ -167,5 +168,30 @@ mod tests {
         let pressed_again = next_repeat + HELD;
         assert!(asks(&page, pressed_again), "the same page, later");
         assert!(asks(&page, pressed_again), "what could not start");
+    }
+
+    #[test]
+    fn open_by_refuses_without_spawning_when_the_job_pool_is_full() {
+        let dir = tempfile::tempdir().expect("a temp folder");
+        let marker = dir.path().join("ran");
+        let script = format!("touch '{}'", marker.display());
+        let (events, _heard) = crate::host::events();
+        let started = jobs::with_full_pool(|| {
+            open_by(
+                shell(&script),
+                &Link::parse(URL).expect("a link").url(),
+                &events,
+            )
+        });
+
+        let err = started.expect_err("a full job pool refuses before spawning");
+        assert!(
+            err.contains(&format!("at most {} background jobs", jobs::JOBS_MAX)),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !marker.exists(),
+            "opener process must not spawn when no job slot is available"
+        );
     }
 }

@@ -20,7 +20,6 @@ use tokio::io::{
 use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError};
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 use tokio_stream::Stream;
 use tonic::transport::{Channel, Endpoint, Error, Uri};
@@ -1262,14 +1261,6 @@ fn keep(socket: &Path, fresh: Kept) -> Option<Shared> {
     Some(shared)
 }
 
-struct AbortOnDrop<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 enum Opened {
     Connected {
         channel: Channel,
@@ -1300,12 +1291,12 @@ pub async fn reach(folder: &Folder) -> Result<Reached, Unreached> {
             return Ok(Reached::Matched(shared));
         }
         let at = socket.clone();
-        let mut connected = AbortOnDrop(tasks::shared().spawn(async move {
+        let mut connected = tasks::AbortOnDrop::new(tasks::shared().spawn(async move {
             let held = connecting;
             let answered = connect_matched(at, ANSWER).await;
             (held, answered)
         }));
-        let (returned, answered) = (&mut connected.0).await.unwrap_or_else(|ended| {
+        let (returned, answered) = (&mut connected).await.unwrap_or_else(|ended| {
             assert!(
                 ended.is_panic(),
                 "a connect task spawned by reach is never cancelled"
@@ -1360,12 +1351,15 @@ async fn connect_matched(socket: PathBuf, verify: Answer) -> Result<Connected, U
     }
 }
 
-fn endpoint() -> Endpoint {
+fn http2_endpoint() -> Endpoint {
     Endpoint::from_static("http://luned")
-        .connect_timeout(CONNECT)
         .http2_adaptive_window(false)
         .initial_stream_window_size(STREAM_WINDOW_BYTES)
         .initial_connection_window_size(CONNECTION_WINDOW_BYTES)
+}
+
+fn endpoint() -> Endpoint {
+    http2_endpoint().connect_timeout(CONNECT)
 }
 
 async fn open(socket: PathBuf) -> Result<Opened, Error> {
@@ -1617,7 +1611,7 @@ pub async fn through(
     round_trip: RoundTrip,
 ) -> Result<Daemon, Error> {
     let mut command = Some(command);
-    let channel = Endpoint::from_static("http://luned")
+    let channel = http2_endpoint()
         .http2_keep_alive_interval(QUIET)
         .keep_alive_timeout(round_trip.pong)
         .keep_alive_while_idle(true)

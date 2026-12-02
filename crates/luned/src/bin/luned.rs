@@ -76,18 +76,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            log::say(&format!("no runtime: {error}"));
-            return ExitCode::FAILURE;
-        }
-    };
-    let served = runtime.block_on(luned::serve(hooked, &claim, kept, unkept, args.detached));
-    runtime.shutdown_background();
+    let served =
+        tasks::shared().block_on(luned::serve(hooked, &claim, kept, unkept, args.detached));
     if let Err(error) = served {
         log::say(&format!("{}: {error}", claim.socket().display()));
         return ExitCode::FAILURE;

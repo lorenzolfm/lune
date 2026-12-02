@@ -1,12 +1,11 @@
 use std::path::Path;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use luned::hardware::Use;
 use luned::log;
 
-use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
 
@@ -104,13 +103,18 @@ impl Poll {
     }
 }
 
-pub fn fetch(folder: &Path, on: &Machine, events: &Events) {
+pub fn fetch(folder: &Path, on: &Machine, events: &Events) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let (folder, on) = (folder.to_owned(), on.clone());
     let asked = on.clone();
-    let due = Due::new(events, move |used| Event::Hardware { on: asked, used });
-    thread::spawn(move || {
-        due.pay(Luned::at(&folder, &on, reach::ANSWER).and_then(|mut luned| luned.hardware()));
-    });
+    slot.run_due(
+        events,
+        move |used| Event::Hardware { on: asked, used },
+        move |due| {
+            due.pay(Luned::at(&folder, &on, reach::ANSWER).and_then(|mut luned| luned.hardware()));
+        },
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -18,8 +18,8 @@ use ratatui::text::Line;
 use crate::brief::{self, Asking, BoxRoom};
 use crate::cadence::Cadence;
 use crate::copied::Excerpt;
-use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::menu::{self, Context, Focus, Hint, ProjectTarget};
 use crate::moonlight;
@@ -634,32 +634,40 @@ impl Ask {
             Ok(asked) => asked,
             Err(why) => return self.talk.push(Said::Wrong(format!("ask: {why}"))),
         };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => return self.talk.push(Said::Wrong(format!("ask: {busy}"))),
+        };
         let number = self.number;
-        let due = Due::new(events, move |ended: Result<Result<(), String>, String>| {
-            let ended = ended
-                .and_then(|ended| ended)
-                .map_err(|why| format!("ask: {why}"));
-            Event::Heard {
-                number,
-                heard: Heard::Ended(ended),
-            }
-        });
-        let events = events.to_loop();
-        let asking = Asking::on_thread(move |wanted| {
-            let hear = |step| {
-                let _ = events.send(Event::Heard {
+        let to_loop = events.to_loop();
+        let asking = Asking::on_slot_due(
+            slot,
+            events,
+            move |ended: Result<Result<(), String>, String>| {
+                let ended = ended
+                    .and_then(|ended| ended)
+                    .map_err(|why| format!("ask: {why}"));
+                Event::Heard {
                     number,
-                    heard: Heard::Step(step),
-                });
-            };
-            let ended = match Luned::on(&on, reach::ANSWER) {
-                Ok(mut luned) => luned.talk(&asked, wanted, &hear),
-                Err(why) => Some(Err(why)),
-            };
-            if let Some(ended) = ended {
-                due.pay(Ok(ended));
-            }
-        });
+                    heard: Heard::Ended(ended),
+                }
+            },
+            move |wanted, due| {
+                let hear = |step| {
+                    let _ = to_loop.send(Event::Heard {
+                        number,
+                        heard: Heard::Step(step),
+                    });
+                };
+                let ended = match Luned::on(&on, reach::ANSWER) {
+                    Ok(mut luned) => luned.talk(&asked, wanted, &hear),
+                    Err(why) => Some(Err(why)),
+                };
+                if let Some(ended) = ended {
+                    due.pay(Ok(ended));
+                }
+            },
+        );
         self.turn = Some(ActiveTurn {
             harness: runner,
             turn_key: next_turn,
@@ -742,7 +750,7 @@ impl Ask {
         self.turn = Some(ActiveTurn {
             harness,
             turn_key,
-            _asking: Asking::on_thread(|_| {}),
+            _asking: Asking::ended(),
         });
     }
 

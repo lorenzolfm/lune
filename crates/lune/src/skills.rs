@@ -1,11 +1,10 @@
-use std::thread;
-
 use luned::Directory;
 pub use luned::skills::{Name, Runs, Skill};
 
 use crate::agents::Harness;
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
 
@@ -15,13 +14,15 @@ pub fn find(
     harness: Harness,
     events: &Events,
     said: impl FnOnce(Result<Vec<Skill>, String>) -> Event + Send + 'static,
-) {
-    let (on, dir, events) = (on.clone(), dir.clone(), events.to_loop());
-    thread::spawn(move || {
+) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    let (on, dir) = (on.clone(), dir.clone());
+    slot.run_due(events, said, move |due| {
         let skills =
             Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.skills(&dir, harness));
-        let _ = events.send(said(skills));
+        due.pay(skills);
     });
+    Ok(())
 }
 
 type Fit = (bool, bool, Score);

@@ -1,8 +1,9 @@
 use std::path::PathBuf;
-use std::thread;
 use std::time::Duration;
 
 use luned::LocalWatch;
+use luned::tasks::AbortOnDrop;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::time::Instant;
 
 use crate::commands::causes;
@@ -15,13 +16,20 @@ const MAKING_WAY: Duration = Duration::from_millis(50);
 
 const _: () = assert!(MAKING_WAY.as_millis() < AGAIN.as_millis());
 
-pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
-    thread::spawn(move || {
-        luned::tasks::shared().block_on(watch(folder, events, waiter));
-    });
+pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) -> AbortOnDrop<()> {
+    assert!(
+        !folder.as_os_str().is_empty(),
+        "watch starts with a daemon folder"
+    );
+    AbortOnDrop::new(luned::tasks::shared().spawn(watch(folder, events, waiter)))
 }
 
 async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
+    assert_eq!(
+        Handle::current().runtime_flavor(),
+        RuntimeFlavor::MultiThread,
+        "watch blocks in place to send events"
+    );
     loop {
         let reaching = Instant::now();
         let failure = match daemon::current(&folder).await {
@@ -29,7 +37,10 @@ async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
                 Ok(mut watching) => loop {
                     match watching.next().await {
                         Ok(watched) => {
-                            if events.send(Event::Daemon(Ok(watched.host))).is_err() {
+                            let sent = tokio::task::block_in_place(|| {
+                                events.send(Event::Daemon(Ok(watched.host)))
+                            });
+                            if sent.is_err() {
                                 return;
                             }
                         }
@@ -40,9 +51,14 @@ async fn watch(folder: PathBuf, events: ToLoop, waiter: LocalWatch) {
             },
             Err(why) => why,
         };
-        if events.send(Event::Daemon(Err(failure))).is_err() {
+        if tokio::task::block_in_place(|| events.send(Event::Daemon(Err(failure)))).is_err() {
             return;
         }
-        tokio::time::sleep_until((reaching + AGAIN).max(Instant::now() + MAKING_WAY)).await;
+        let next_attempt = (reaching + AGAIN).max(Instant::now() + MAKING_WAY);
+        assert!(
+            next_attempt >= reaching + AGAIN,
+            "watch paces reconnect attempts by at least AGAIN"
+        );
+        tokio::time::sleep_until(next_attempt).await;
     }
 }

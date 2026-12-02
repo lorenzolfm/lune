@@ -57,7 +57,7 @@ pub fn fetched() -> bool {
     models::fetched(&PINS)
 }
 
-pub fn fetch(voiced: Voiced, events: &Events) -> Asking {
+pub fn fetch(voiced: Voiced, events: &Events) -> Result<Asking, crate::jobs::Busy> {
     models::fetch(&PINS, events, Event::VoiceFetched, move || {
         voiced::speakers_there(voiced)
     })

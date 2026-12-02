@@ -1,13 +1,11 @@
-use std::thread;
-
 use lune_protocol::github::IssueNumber;
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
 pub use luned::links::{At, Kind, Link, Progress, Readied, Wanted, Work};
 use luned::log;
 
-use crate::due::Due;
 use crate::host::{Event, Events};
+use crate::jobs;
 use crate::machines::Machine;
 use crate::menu::MenuId;
 use crate::reach::{self, Luned};
@@ -40,8 +38,8 @@ pub struct Asking {
     pub others: Others,
 }
 
-pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
-    let due = Due::new(events, move |found| Event::Pulled { menu, found });
+pub fn prepare(menu: MenuId, asking: Asking, events: &Events) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
     let telling = events.to_loop();
     let asked = move |on: &Machine, pasted: &Pasted| {
         let told = |told: Progress| {
@@ -60,7 +58,12 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
         worked,
         others,
     } = asking;
-    thread::spawn(move || due.pay(first_found(on, &work, wanted, worked, others, asked)));
+    slot.run_due(
+        events,
+        move |found| Event::Pulled { menu, found },
+        move |due| due.pay(first_found(on, &work, wanted, worked, others, asked)),
+    );
+    Ok(())
 }
 
 pub fn resolve_issue(
@@ -69,12 +72,14 @@ pub fn resolve_issue(
     dir: Directory,
     number: IssueNumber,
     events: &Events,
-) {
-    let due = Due::new(events, move |resolved| Event::IssueResolved {
-        menu,
-        resolved,
-    });
-    thread::spawn(move || due.pay(issue_link(&on, &dir, number)));
+) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    slot.run_due(
+        events,
+        move |resolved| Event::IssueResolved { menu, resolved },
+        move |due| due.pay(issue_link(&on, &dir, number)),
+    );
+    Ok(())
 }
 
 fn issue_link(on: &Machine, dir: &Directory, number: IssueNumber) -> Result<Link, String> {

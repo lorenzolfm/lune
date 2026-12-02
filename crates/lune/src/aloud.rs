@@ -71,6 +71,12 @@ impl fmt::Display for NothingToRead {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unread {
+    Nothing(NothingToRead),
+    Refused(String),
+}
+
 const WAITING: usize = 16;
 
 const SHOWN_CHARS: usize = 200;
@@ -414,11 +420,16 @@ pub struct Aloud {
     voiced: Voiced,
     queue: Queue,
     voice: Option<Voice>,
-    fetching: Option<Fetching>,
-    fetched: bool,
+    model: VoiceModel,
     dictating: bool,
     held: Arc<AtomicBool>,
     events: Events,
+}
+
+enum VoiceModel {
+    Unfetched,
+    Fetching(Fetching),
+    Fetched,
 }
 
 struct Fetching {
@@ -432,20 +443,24 @@ impl Aloud {
             voiced,
             queue: Queue::default(),
             voice: None,
-            fetching: None,
-            fetched: false,
+            model: VoiceModel::Unfetched,
             dictating: false,
             held: Arc::default(),
             events,
         }
     }
 
-    pub fn hear(&mut self, machines: Vec<(Machine, Option<Vec<Saying>>)>, read: bool) {
+    #[must_use]
+    pub fn hear(
+        &mut self,
+        machines: Vec<(Machine, Option<Vec<Saying>>)>,
+        read: bool,
+    ) -> Option<String> {
         self.queue.hear(machines, read, Instant::now());
-        self.go_on();
+        self.go_on()
     }
 
-    pub fn key(&mut self, selected: Option<&str>) -> Result<(), NothingToRead> {
+    pub fn key(&mut self, selected: Option<&str>) -> Result<(), Unread> {
         if self.queue.busy() {
             self.press(if self.queue.paused {
                 Button::GoOn
@@ -455,21 +470,23 @@ impl Aloud {
             return Ok(());
         }
         let selected = selected.map(plain).filter(|text| !text.is_empty());
-        let text = selected.ok_or(NothingToRead)?;
+        let text = selected.ok_or(Unread::Nothing(NothingToRead))?;
         let came = Some(Instant::now());
         self.queue.after(Waiting {
             whose: Whose::Selection,
             text,
             came,
         });
-        self.go_on();
+        if let Some(why) = self.go_on() {
+            return Err(Unread::Refused(why));
+        }
         Ok(())
     }
 
-    pub fn brief(&mut self, written: &str) -> Result<(), NothingToRead> {
+    pub fn brief(&mut self, written: &str) -> Result<(), Unread> {
         let text = sentences(written);
         if text.is_empty() {
-            return Err(NothingToRead);
+            return Err(Unread::Nothing(NothingToRead));
         }
         self.queue.unpause();
         let came = Some(Instant::now());
@@ -478,7 +495,9 @@ impl Aloud {
             text,
             came,
         });
-        self.go_on();
+        if let Some(why) = self.go_on() {
+            return Err(Unread::Refused(why));
+        }
         Ok(())
     }
 
@@ -501,65 +520,74 @@ impl Aloud {
             .store(self.dictating || self.queue.paused, Ordering::Relaxed);
     }
 
+    #[must_use]
     pub fn ended(&mut self, number: u64, ended: Result<(), String>) -> Option<String> {
         let reading = self.queue.ended(number);
-        self.go_on();
-        ended.err().filter(|_| reading)
+        let refused = self.go_on();
+        ended.err().filter(|_| reading).or(refused)
     }
 
+    #[must_use]
     pub fn fetch_went(&mut self, fetched: Fetched) -> Option<String> {
         match fetched {
             Fetched::Got(got) => {
-                if let Some(fetching) = &mut self.fetching {
+                if let VoiceModel::Fetching(fetching) = &mut self.model {
                     fetching.got = got;
                 }
                 None
             }
-            Fetched::Ended(ended) => {
-                self.fetching = None;
-                match ended {
-                    Ok(()) => {
-                        self.fetched = true;
-                        self.go_on();
-                        None
-                    }
-                    Err(why) => {
-                        self.press(Button::Stop);
-                        Some(format!("the voice did not come: {why}"))
-                    }
+            Fetched::Ended(ended) => match ended {
+                Ok(()) => {
+                    self.model = VoiceModel::Fetched;
+                    self.go_on()
                 }
-            }
+                Err(why) => {
+                    self.model = VoiceModel::Unfetched;
+                    self.press(Button::Stop);
+                    Some(format!("the voice did not come: {why}"))
+                }
+            },
         }
     }
 
-    fn go_on(&mut self) {
-        self.read_next();
+    #[must_use]
+    fn go_on(&mut self) -> Option<String> {
+        let refused = self.read_next();
         self.keep_held();
+        refused
     }
 
-    fn read_next(&mut self) {
+    #[must_use]
+    fn read_next(&mut self) -> Option<String> {
         if self.queue.now.is_some() || !self.queue.waits() {
-            return;
+            return None;
         }
         let voiced = self.voiced;
-        self.fetched = self.fetched || voice::fetched();
-        if !self.fetched {
-            if self.fetching.is_none() {
-                self.fetching = Some(Fetching {
-                    _asking: voice::fetch(voiced, &self.events),
-                    got: 0,
-                });
-            }
-            return;
+        if matches!(self.model, VoiceModel::Unfetched) && voice::fetched() {
+            self.model = VoiceModel::Fetched;
         }
-        let Some(Next {
+        match self.model {
+            VoiceModel::Unfetched => match voice::fetch(voiced, &self.events) {
+                Ok(asking) => {
+                    self.model = VoiceModel::Fetching(Fetching {
+                        _asking: asking,
+                        got: 0,
+                    });
+                    return None;
+                }
+                Err(busy) => {
+                    self.press(Button::Stop);
+                    return Some(format!("the voice did not come: {busy}"));
+                }
+            },
+            VoiceModel::Fetching(_) => return None,
+            VoiceModel::Fetched => {}
+        }
+        let Next {
             spoken,
             whose,
             text,
-        }) = self.queue.next(Instant::now())
-        else {
-            return;
-        };
+        } = self.queue.next(Instant::now())?;
         let held = &self.held;
         let voice = self
             .voice
@@ -574,6 +602,7 @@ impl Aloud {
             text,
             _reading: reading,
         });
+        None
     }
 
     pub fn shown(&self) -> Option<Shown> {
@@ -585,11 +614,15 @@ impl Aloud {
                 paused,
             });
         }
-        let fetching = self.fetching.as_ref().filter(|_| self.queue.waits());
-        fetching.map(|fetching| Shown::Fetching {
-            got: fetching.got,
-            paused,
-        })
+        if let VoiceModel::Fetching(fetching) = &self.model
+            && self.queue.waits()
+        {
+            return Some(Shown::Fetching {
+                got: fetching.got,
+                paused,
+            });
+        }
+        None
     }
 }
 
@@ -920,8 +953,8 @@ mod tests {
             |aloud| aloud.press(Button::Stop),
             |aloud| drop(aloud.ended(1, Ok(()))),
             |aloud| {
-                aloud.hear(here(Vec::new()), true);
-                aloud.hear(here(vec![saying(1, Does::Stop(()))]), true);
+                let _ = aloud.hear(here(Vec::new()), true);
+                let _ = aloud.hear(here(vec![saying(1, Does::Stop(()))]), true);
             },
         ];
         for ends in ended {
@@ -1238,7 +1271,7 @@ mod tests {
         let next = aloud.queue.next(Instant::now()).expect("the brief waits");
         assert_eq!(next.whose, Whose::Brief);
         assert_eq!(next.spoken, "lune: done.");
-        assert_eq!(aloud.brief("──"), Err(NothingToRead));
+        assert_eq!(aloud.brief("──"), Err(Unread::Nothing(NothingToRead)));
         assert!(
             !aloud.queue.waits(),
             "a brief with nothing to say waits for nothing"
