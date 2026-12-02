@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lune_protocol::github::{issue_number, pull_number};
 use lune_protocol::said::Said;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -690,10 +691,11 @@ impl Marked {
                 return Err(format!("marked: at most {} {kind}", work::LISTED_MAX));
             }
             if !self.marked.insert(item) {
-                return Err(format!(
-                    "marked: #{} is among the {kind} twice",
-                    item.number()
-                ));
+                let numbered = match item {
+                    Item::Issue(number) => issue_number(number.get()),
+                    Item::Pull(number) => pull_number(number.get()),
+                };
+                return Err(format!("marked: {numbered} is among the {kind} twice"));
             }
         }
         Ok(())
@@ -765,16 +767,16 @@ impl Marked {
     }
 
     fn line(&self) -> Option<String> {
-        let listed = |kind: &str, numbers: Vec<NonZeroU32>| {
-            let numbers: Vec<String> = numbers.iter().map(|number| format!("#{number}")).collect();
+        let listed = |kind: &str, format: fn(u32) -> String, numbers: Vec<NonZeroU32>| {
+            let numbers: Vec<String> = numbers.iter().map(|number| format(number.get())).collect();
             let (last, rest) = numbers.split_last()?;
             Some(match rest {
                 [] => format!("{kind} {last}"),
                 rest => format!("{kind}s {} and {last}", rest.join(", ")),
             })
         };
-        let issues = listed("issue", self.issues().collect());
-        let pulls = listed("pull request", self.pulls().collect());
+        let issues = listed("issue", issue_number, self.issues().collect());
+        let pulls = listed("pull request", pull_number, self.pulls().collect());
         let marked = match (issues, pulls) {
             (None, None) => return None,
             (Some(one), None) | (None, Some(one)) => one,
@@ -3351,7 +3353,7 @@ console.log(JSON.stringify({ entries, results }));
         let twice = Marked::new(numbers(1..=1), [NonZeroU32::MIN, NonZeroU32::MIN]);
         assert_eq!(
             twice,
-            Err("marked: #1 is among the pull requests twice".to_owned())
+            Err("marked: !1 is among the pull requests twice".to_owned())
         );
     }
 
@@ -3377,12 +3379,12 @@ console.log(JSON.stringify({ entries, results }));
         let told = |marked: Marked| told(&marked, "tackle these");
         let said = told(marked(&[14, 12], &[20]));
         let line = "[lune: in the project's work view the user marked issues #12 and #14, and \
-                    pull request #20: \"these\" or \"them\" may mean them.]";
+                    pull request !20: \"these\" or \"them\" may mean them.]";
         assert_eq!(said, format!("{line}\n\ntackle these"));
         let marks = |said: String| said.lines().next().map(str::to_owned).unwrap();
         assert!(marks(told(marked(&[3], &[]))).contains("marked issue #3:"));
         assert!(marks(told(marked(&[1, 2, 3], &[]))).contains("marked issues #1, #2 and #3:"));
-        assert!(marks(told(marked(&[], &[7, 9]))).contains("marked pull requests #7 and #9:"));
+        assert!(marks(told(marked(&[], &[7, 9]))).contains("marked pull requests !7 and !9:"));
         assert_eq!(
             told(Marked::default()),
             "tackle these",

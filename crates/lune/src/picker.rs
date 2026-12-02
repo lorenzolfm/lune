@@ -6218,7 +6218,7 @@ mod tests {
         typed(&mut picker, pr);
         assert_eq!(
             every_action(&mut picker),
-            ["/thermo-nuclear-review #650", "Ship #650", "Worktree #650"]
+            ["/thermo-nuclear-review !650", "Ship !650", "Worktree !650"]
         );
         press(&mut picker, KeyCode::Up);
         press(&mut picker, KeyCode::Up);

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
-use lune_protocol::github::{IssuePage, NameWithOwner, PullPage};
+use lune_protocol::github::{IssuePage, NameWithOwner, PullPage, issue_number, pull_number};
 use lune_protocol::said::Said;
 use tokio::time::timeout_at;
 use tonic::{Code, Status};
@@ -166,7 +166,10 @@ impl Link {
 
     #[must_use]
     pub fn tab(&self) -> String {
-        format!("#{}", self.number)
+        match self.kind {
+            Kind::Pull => pull_number(self.number.get()),
+            Kind::Issue => issue_number(self.number.get()),
+        }
     }
 
     #[must_use]
@@ -226,7 +229,7 @@ fn url_is_of(
 
 impl fmt::Display for Link {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}#{}", self.repository(), self.number)
+        write!(f, "{}{}", self.repository(), self.tab())
     }
 }
 
@@ -2375,7 +2378,7 @@ mod tests {
     fn a_link_is_of_a_pull_request_or_of_a_page_of_one() {
         let pulled = |text: &str| Link::parse(text).map(|link| (link.to_string(), link.url()));
         let cdk = Some((
-            "cashubtc/cdk#2736".to_owned(),
+            "cashubtc/cdk!2736".to_owned(),
             "https://github.com/cashubtc/cdk/pull/2736".to_owned(),
         ));
         for text in [
@@ -2403,7 +2406,7 @@ mod tests {
         ] {
             assert_eq!(pulled(text), None, "{text:?}");
         }
-        assert_eq!(link().tab(), "#2736");
+        assert_eq!(link().tab(), "!2736");
         assert_eq!(link().number().get(), 2736);
         assert_eq!(link().wt(), Of::Pull(link()));
     }

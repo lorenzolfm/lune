@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::thread::{self, JoinHandle};
 
+use lune_protocol::github;
 use luned::Directory;
 use luned::asks::Turn;
 use luned::prunes::{Came, Deleting, Goes, Outcome, Plan, Pruned, Pushed, name_of};
@@ -166,18 +167,18 @@ fn listed(plan: &Plan) -> Vec<String> {
         .max()
         .unwrap_or(0);
     let goes = plan.goes.iter().map(|goes| {
-        let (name, number) = (name_of(&goes.folder), goes.number);
+        let (name, number) = (name_of(&goes.folder), github::pull_number(goes.number));
         let bytes = goes.bytes.map_or("?".to_owned(), size);
         format!(
-            "delete {name:<width$}  #{number}  {bytes}  {}",
+            "delete {name:<width$}  {number}  {bytes}  {}",
             with_it(goes)
         )
     });
     let kept = plan.kept.iter().map(|kept| {
         format!(
-            "keep {} #{}: {}",
+            "keep {} {}: {}",
             name_of(&kept.folder),
-            kept.number,
+            github::pull_number(kept.number),
             kept.why
         )
     });
@@ -314,10 +315,10 @@ mod tests {
         assert_eq!(
             listed(&plan),
             [
-                "delete one       #7  4 KB  branch one, and one on origin",
-                "delete two-long  #7  ?  branch two-long; what is pushed of it stays: moved",
-                "delete tre       #7  4 KB  branch tre",
-                "keep k #8: it has a view",
+                "delete one       !7  4 KB  branch one, and one on origin",
+                "delete two-long  !7  ?  branch two-long; what is pushed of it stays: moved",
+                "delete tre       !7  4 KB  branch tre",
+                "keep k !8: it has a view",
                 "keep u: gh failed",
             ]
         );

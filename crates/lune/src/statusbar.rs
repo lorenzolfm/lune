@@ -1020,7 +1020,7 @@ mod tests {
                 git_status: "!⇡".to_owned(),
                 changed: Some(Changed::new(12, 3).unwrap()),
                 pull_request: Some(PullRequestInfo {
-                    label: "#334".to_owned(),
+                    label: "!334".to_owned(),
                     link: Link::parse("https://github.com/lorenzolfm/lune/pull/334"),
                     colour: moonlight::GREEN,
                     verdict: Some(Verdict::Passing),
@@ -1052,7 +1052,7 @@ mod tests {
         assert!(rendered.contains("☾ › "), "{rendered}");
         assert!(rendered.contains("Opus 4.7 · high"), "{rendered}");
         assert!(
-            rendered.contains(" › lune › statusbar !⇡ +12 -3 #334✓ › "),
+            rendered.contains(" › lune › statusbar !⇡ +12 -3 !334✓ › "),
             "{rendered}"
         );
         assert!(rendered.contains("⠹ "), "{rendered}");
@@ -1064,7 +1064,7 @@ mod tests {
         );
 
         let pr_start = rendered
-            .find("#334")
+            .find("!334")
             .expect("PR label is rendered")
             .checked_sub(0)
             .unwrap();

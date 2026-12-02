@@ -3,8 +3,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Deref;
 
 use base64::Engine as _;
+use lune_protocol::github;
 use luned::issues::Filed;
-use luned::links::Link;
+use luned::links::{Kind, Link};
 
 use crate::sidebar::cut;
 use crate::sweep::cells;
@@ -28,7 +29,7 @@ pub struct Copies {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Copied {
-    Link(NonZeroU32),
+    Link(Kind, NonZeroU32),
     Text(Text),
 }
 
@@ -57,7 +58,7 @@ impl Copies {
         match clip {
             Clip::Link(link) => {
                 write(out, &link.url())?;
-                Ok(Some(Copied::Link(link.number())))
+                Ok(Some(Copied::Link(link.kind(), link.number())))
             }
             Clip::Filed(filed) => {
                 write(out, &filed.link().url())?;
@@ -99,7 +100,12 @@ impl Copied {
 
     pub fn said(&self, room: usize) -> String {
         match self {
-            Copied::Link(number) => format!("copied #{number}"),
+            Copied::Link(Kind::Pull, number) => {
+                format!("copied {}", github::pull_number(number.get()))
+            }
+            Copied::Link(Kind::Issue, number) => {
+                format!("copied {}", github::issue_number(number.get()))
+            }
             Copied::Text(text) => text.said(room),
         }
     }
@@ -189,7 +195,10 @@ mod tests {
         let mut out = Vec::new();
         let mut copies = Copies::default();
         let note = copies.clip(&mut out, Clip::Link(link())).unwrap();
-        assert_eq!(note, Some(Copied::Link(NonZeroU32::new(246).unwrap())));
+        assert_eq!(
+            note,
+            Some(Copied::Link(Kind::Pull, NonZeroU32::new(246).unwrap()))
+        );
         let spelled = "aHR0cHM6Ly9naXRodWIuY29tL28vci9wdWxsLzI0Ng==";
         assert_eq!(
             String::from_utf8(out).unwrap(),
@@ -201,7 +210,7 @@ mod tests {
     fn alt_u_reads_only_an_excerpt_of_the_screen() {
         let mut copies = Copies::default();
         let mut out = Vec::new();
-        let pull = Some(Copied::Link(NonZeroU32::new(246).unwrap()));
+        let pull = Some(Copied::Link(Kind::Pull, NonZeroU32::new(246).unwrap()));
         let mut clip = |copies: &mut Copies, clip| copies.clip(&mut out, clip).unwrap();
         assert_eq!(clip(&mut copies, Clip::Link(link())), pull);
         assert_eq!(copies.excerpt(), None, "a link lune made is not read");
@@ -246,9 +255,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_link_is_said_by_its_number() {
-        let copied = Copied::Link(NonZeroU32::new(246).unwrap());
-        assert_eq!(copied.said(30), "copied #246");
+    fn a_pull_request_link_and_an_issue_link_are_said_differently() {
+        let number = NonZeroU32::new(246).unwrap();
+        let pull = Copied::Link(Kind::Pull, number);
+        let issue = Copied::Link(Kind::Issue, number);
+        assert_eq!(pull.said(30), "copied !246");
+        assert_eq!(issue.said(30), "copied #246");
     }
 
     #[test]

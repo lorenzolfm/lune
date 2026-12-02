@@ -3,6 +3,7 @@ use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use lune_protocol::github;
 use luned::Directory;
 use luned::headless::{self, Harness};
 use luned::issues::{self, Filed, Filing, OnGitHub, Remote, Unfiled};
@@ -382,7 +383,10 @@ pub fn on_quit(to: &OnGitHub, words: &str, filed: &Result<Filed, Unfiled>) -> St
     match filed {
         Ok(filed) => {
             let (number, title, url) = (filed.number(), filed.title(), filed.link().url());
-            format!("lune: filed #{number} in {to}: {title}\n{url}")
+            format!(
+                "lune: filed {} in {to}: {title}\n{url}",
+                github::issue_number(number.get())
+            )
         }
         Err(Unfiled::Refused(why)) => {
             format!("lune: the issue in {to} is not filed: {why}. Its words:\n{words}")

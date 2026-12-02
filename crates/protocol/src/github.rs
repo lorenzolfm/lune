@@ -31,7 +31,22 @@ pub const ISSUE_PAGE_BYTES_MAX: usize =
 
 pub const ISSUES_MAX: usize = PULL_REQUESTS_MAX;
 
+pub const PULL_PREFIX: char = '!';
+
+pub const ISSUE_PREFIX: char = '#';
+
 const _: () = assert!(PULL_REQUESTS_MAX > 0);
+const _: () = assert!(PULL_PREFIX != ISSUE_PREFIX);
+
+#[must_use]
+pub fn pull_number(number: u32) -> String {
+    format!("{PULL_PREFIX}{number}")
+}
+
+#[must_use]
+pub fn issue_number(number: u32) -> String {
+    format!("{ISSUE_PREFIX}{number}")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mergeability {
@@ -225,6 +240,11 @@ impl PullPage {
     #[must_use]
     pub fn number(&self) -> NonZeroU32 {
         self.number
+    }
+
+    #[must_use]
+    pub fn short(&self) -> String {
+        pull_number(self.number.get())
     }
 
     #[must_use]
@@ -509,6 +529,11 @@ impl IssuePage {
     }
 
     #[must_use]
+    pub fn short(&self) -> String {
+        issue_number(self.number.get())
+    }
+
+    #[must_use]
     pub fn repository(&self) -> &NameWithOwner {
         &self.repository
     }
@@ -712,7 +737,7 @@ mod tests {
     use super::{
         Checks, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssuePage, IssueState, Mergeability,
         NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues,
-        ParsedPullRequests, PullPage, PullRequest, State, Verdict, v1,
+        ParsedPullRequests, PullPage, PullRequest, State, Verdict, issue_number, pull_number, v1,
     };
 
     #[test]
@@ -1243,5 +1268,17 @@ mod tests {
         let bounded = ParsedIssues::of_api(&many);
         assert_eq!(bounded.by_dir.len(), ISSUES_MAX);
         assert_eq!(bounded.truncated, 1);
+    }
+
+    #[test]
+    fn a_pull_request_number_and_an_issue_number_look_different() {
+        assert_eq!(pull_number(123), "!123");
+        assert_eq!(issue_number(123), "#123");
+        assert_ne!(pull_number(123), issue_number(123));
+        let pull = PullPage::parse("https://github.com/o/r/pull/123").unwrap();
+        let issue = IssuePage::parse("https://github.com/o/r/issues/123").unwrap();
+        assert_eq!(pull.short(), "!123");
+        assert_eq!(issue.short(), "#123");
+        assert_ne!(pull.short(), issue.short());
     }
 }

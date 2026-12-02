@@ -913,7 +913,7 @@ fn the_phone_asks_in_turns_and_tackles_what_it_marked() {
         "{words}"
     );
     assert!(
-        words.contains("the user marked issue #7, and pull request #12"),
+        words.contains("the user marked issue #7, and pull request !12"),
         "{words}"
     );
 

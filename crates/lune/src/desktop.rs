@@ -4,6 +4,7 @@ use std::thread::{self, JoinHandle};
 
 use tokio::sync::mpsc::{self as channel, UnboundedReceiver, UnboundedSender};
 
+use lune_protocol::github;
 use luned::issues::{Filed, Unfiled};
 use luned::links::Link;
 
@@ -60,7 +61,10 @@ impl Told {
         };
         match filed {
             Ok(filed) => Told {
-                title: format!("Filed #{} in {repository}", filed.number()),
+                title: format!(
+                    "Filed {} in {repository}",
+                    github::issue_number(filed.number().get())
+                ),
                 body: filed.title().to_owned(),
                 came: Came::Filed(filed.link().clone()),
             },

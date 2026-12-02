@@ -457,7 +457,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Started b
                 "#507",
                 "Open a project on a home view",
                 "enhancement",
-                "#524",
+                "!524",
                 "issue-511",
             ];
             listed.iter().all(|it| window.shows(it)).then_some(())
@@ -481,7 +481,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"Started b
     );
     let words = fs::read_to_string(owned.host.home.path().join("words")).unwrap();
     let marked = "[lune: in the project's work view the user marked issues #498 and #507, and \
-                  pull request #524:";
+                  pull request !524:";
     assert!(words.contains(marked), "{words}");
     assert!(words.ends_with("\n\ntackle these"), "{words}");
 }

@@ -6,7 +6,7 @@ use crate::api::{
     prunes_response, rebase_response, waiting_response,
 };
 use lune_protocol::CONFLICTED_NAMED_MAX;
-use lune_protocol::github::Mergeability as WireMergeability;
+use lune_protocol::github::{Mergeability as WireMergeability, issue_number, pull_number};
 use lune_protocol::work::{LABELS_MAX, check_full, check_name, check_title};
 
 use crate::model::TerminalKey;
@@ -193,14 +193,15 @@ impl Issue {
     fn of(said: list_work_response::Issue) -> Result<Issue, Unanswered> {
         let number = NonZeroU32::new(said.number)
             .ok_or_else(|| Unanswered::unread("an issue or pull request of number 0"))?;
-        check_title(number, &said.title).map_err(Unanswered::unread)?;
+        let numbered = issue_number(number.get());
+        check_title(&numbered, &said.title).map_err(Unanswered::unread)?;
         if said.labels.len() > LABELS_MAX {
             return Err(Unanswered::unread(format!(
-                "#{number} has more than {LABELS_MAX} labels"
+                "{numbered} has more than {LABELS_MAX} labels"
             )));
         }
         for label in &said.labels {
-            check_name(number, "a label", label).map_err(Unanswered::unread)?;
+            check_name(&numbered, "a label", label).map_err(Unanswered::unread)?;
         }
         Ok(Issue {
             number: number.get(),
@@ -222,10 +223,11 @@ impl Pull {
         } = said;
         let number = NonZeroU32::new(number)
             .ok_or_else(|| Unanswered::unread("an issue or pull request of number 0"))?;
-        check_title(number, &title).map_err(Unanswered::unread)?;
-        check_name(number, "its branch", &branch).map_err(Unanswered::unread)?;
+        let numbered = pull_number(number.get());
+        check_title(&numbered, &title).map_err(Unanswered::unread)?;
+        check_name(&numbered, "its branch", &branch).map_err(Unanswered::unread)?;
         if let Some(author) = &author {
-            check_name(number, "its author", author).map_err(Unanswered::unread)?;
+            check_name(&numbered, "its author", author).map_err(Unanswered::unread)?;
         }
         let mergeability = Mergeability::of(mergeability)?;
         Ok(Pull {

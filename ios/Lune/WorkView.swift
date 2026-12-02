@@ -22,7 +22,7 @@ struct WorkView: View {
                     case .open(let shown, let more):
                         ForEach(shown, id: \.number) { issue in
                             Marking(
-                                number: issue.number, title: issue.title,
+                                kind: .issue, number: issue.number, title: issue.title,
                                 detail: issue.labels.joined(separator: ", "),
                                 marked: marks(\.issues))
                         }
@@ -45,7 +45,7 @@ struct WorkView: View {
                             "\(pull.branch)\(author)",
                         ].compactMap { $0 }.joined(separator: " · ")
                         Marking(
-                            number: pull.number, title: pull.title,
+                            kind: .pull, number: pull.number, title: pull.title,
                             detail: detail,
                             marked: marks(\.pulls))
                     }
@@ -118,9 +118,25 @@ private struct Listing {
     var marked: Marked { Marked(issues: issues.sorted(), pulls: pulls.sorted()) }
 }
 
+private enum WorkKind {
+    case issue
+    case pull
+
+    var prefix: String {
+        switch self {
+        case .issue: "#"
+        case .pull: "!"
+        }
+    }
+
+    func format(_ number: UInt32) -> String {
+        "\(prefix)\(number)"
+    }
+}
+
 extension Marked {
     fileprivate var asked: String {
-        let named = issues.map { "#\($0)" } + pulls.map { "!\($0)" }
+        let named = issues.map(WorkKind.issue.format) + pulls.map(WorkKind.pull.format)
         return "Tackle \(named.joined(separator: ", "))"
     }
 }
@@ -138,6 +154,7 @@ extension Listed {
 }
 
 private struct Marking: View {
+    let kind: WorkKind
     let number: UInt32
     let title: String
     let detail: String
@@ -155,7 +172,7 @@ private struct Marking: View {
                 Image(systemName: marked.contains(number) ? "checkmark.circle.fill" : "circle")
                     .accessibilityLabel(marked.contains(number) ? "Marked" : "Not marked")
                 VStack(alignment: .leading) {
-                    Text("#\(number) \(title)")
+                    Text("\(kind.format(number)) \(title)")
                     if !detail.isEmpty {
                         Text(detail).font(.caption).foregroundStyle(Palette.mute)
                     }

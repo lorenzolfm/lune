@@ -2888,7 +2888,7 @@ fn r_on_a_view_gone_to_another_branch_starts_no_review() {
     let refused = pasted_here(&host, &reviewing_pull_7(vec![view])).unwrap_err();
     assert_eq!(refused.code(), Code::Aborted, "{refused:?}");
     assert!(
-        refused.message().contains("and the head of o/n#7 is"),
+        refused.message().contains("and the head of o/n!7 is"),
         "{refused:?}"
     );
     let up_main = git_said(&scratch.join("up"), &["rev-parse", "main"]);

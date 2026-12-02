@@ -1,5 +1,3 @@
-use std::num::NonZeroU32;
-
 pub const LISTED_MAX: usize = 50;
 
 pub const LABELS_MAX: usize = 16;
@@ -25,22 +23,22 @@ pub fn check_full(kind: &str, listed: usize, more: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn check_title(number: NonZeroU32, title: &str) -> Result<(), String> {
+pub fn check_title(numbered: &str, title: &str) -> Result<(), String> {
     if title.len() <= TITLE_BYTES_MAX {
         return Ok(());
     }
     Err(format!(
-        "#{number} has a title longer than {TITLE_BYTES_MAX} bytes"
+        "{numbered} has a title longer than {TITLE_BYTES_MAX} bytes"
     ))
 }
 
-pub fn check_name(number: NonZeroU32, what: &str, name: &str) -> Result<(), String> {
+pub fn check_name(numbered: &str, what: &str, name: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err(format!("#{number}: {what} is empty"));
+        return Err(format!("{numbered}: {what} is empty"));
     }
     if name.len() > NAME_BYTES_MAX {
         return Err(format!(
-            "#{number}: {what} is longer than {NAME_BYTES_MAX} bytes"
+            "{numbered}: {what} is longer than {NAME_BYTES_MAX} bytes"
         ));
     }
     Ok(())

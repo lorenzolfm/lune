@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::thread;
 
+use lune_protocol::github;
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
 pub use luned::links::{At, Kind, Link, Progress, Readied, Wanted, Work};
@@ -79,10 +80,12 @@ pub fn resolve_issue(
 
 fn issue_link(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link, String> {
     let remotes = Luned::on(on, reach::ANSWER)?.issue_remotes(dir)?;
-    let remote = remotes
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("no GitHub remote in {dir} for #{number}"))?;
+    let remote = remotes.into_iter().next().ok_or_else(|| {
+        format!(
+            "no GitHub remote in {dir} for {}",
+            github::issue_number(number.get())
+        )
+    })?;
     Ok(remote.on.issue(number))
 }
 

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::{Dir, PROJECTS_MAX};
-use lune_protocol::github::Mergeability;
+use lune_protocol::github::{Mergeability, issue_number, pull_number};
 use lune_protocol::said::Said;
 pub use lune_protocol::work::{LABELS_MAX, LISTED_MAX, NAME_BYTES_MAX, TITLE_BYTES_MAX};
 use lune_protocol::work::{check_full, check_name, check_title};
@@ -141,22 +141,21 @@ impl Work {
         check_full("issues", issues.open().len(), more.issues)?;
         check_full("pull requests", pulls.len(), more.pulls)?;
         for issue in issues.open() {
-            check_title(issue.number, &issue.title)?;
+            let numbered = issue_number(issue.number.get());
+            check_title(&numbered, &issue.title)?;
             if issue.labels.len() > LABELS_MAX {
-                return Err(format!(
-                    "#{} has more than {LABELS_MAX} labels",
-                    issue.number
-                ));
+                return Err(format!("{numbered} has more than {LABELS_MAX} labels"));
             }
             for label in &issue.labels {
-                check_name(issue.number, "a label", label)?;
+                check_name(&numbered, "a label", label)?;
             }
         }
         for pull in &pulls {
-            check_title(pull.number, &pull.title)?;
-            check_name(pull.number, "its branch", pull.branch.as_str())?;
+            let numbered = pull_number(pull.number.get());
+            check_title(&numbered, &pull.title)?;
+            check_name(&numbered, "its branch", pull.branch.as_str())?;
             if let Some(author) = &pull.author {
-                check_name(pull.number, "its author", author)?;
+                check_name(&numbered, "its author", author)?;
             }
         }
         Ok(Work {
@@ -260,8 +259,8 @@ impl Work {
                  mergeability,
              }| {
                 let number = number(at)?;
-                let branch =
-                    Said::new(branch).ok_or_else(|| format!("#{number}: its branch is empty"))?;
+                let branch = Said::new(branch)
+                    .ok_or_else(|| format!("{}: its branch is empty", pull_number(number.get())))?;
                 let mergeability = Mergeability::of_api(mergeability)?;
                 Ok(Pull {
                     number,
@@ -524,8 +523,12 @@ fn listed_by_gh(dir: &Dir) -> Result<Listed, String> {
     let (issues, more_issues) = issues?;
     let (pulls, more_pulls) = pulls?;
     let pulls = pulls.into_iter().map(|pull| {
-        let branch = Said::new(cut(pull.head_ref_name, NAME_BYTES_MAX))
-            .ok_or_else(|| format!("gh lists pull request #{} with no branch", pull.number))?;
+        let branch = Said::new(cut(pull.head_ref_name, NAME_BYTES_MAX)).ok_or_else(|| {
+            format!(
+                "gh lists pull request {} with no branch",
+                pull_number(pull.number.get())
+            )
+        })?;
         let author = pull.author.map(|author| cut(author.login, NAME_BYTES_MAX));
         Ok(Pull {
             number: pull.number,
@@ -761,8 +764,8 @@ mod tests {
         };
         let long = "b".repeat(NAME_BYTES_MAX + 1);
         let refused = [
-            (pull(&long, None), "#9: its branch is longer than 256 bytes"),
-            (pull("b", Some("")), "#9: its author is empty"),
+            (pull(&long, None), "!9: its branch is longer than 256 bytes"),
+            (pull("b", Some("")), "!9: its author is empty"),
         ];
         let work = |issues, pulls| Work::new(issues, pulls, More::default());
         for (pull, why) in refused {
@@ -782,7 +785,7 @@ mod tests {
         };
         assert_eq!(
             Work::of(empty_branch),
-            Err("#9: its branch is empty".to_owned())
+            Err("!9: its branch is empty".to_owned())
         );
         let labelled = |label: &str| {
             Issues::Open(vec![Issue {

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use lune_domain::projects::{Dir, ProjectId};
-use lune_protocol::github::Mergeability;
+use lune_protocol::github::{self, Mergeability};
 use lune_protocol::said::Said;
 use luned::asks::Marked;
 use luned::headless::Harness;
@@ -486,15 +486,14 @@ impl Home {
             }
             Shown::Listed { work, .. } => work,
         };
-        let numbered = |number: NonZeroU32| format!("#{number}");
-        let numbers = work
+        let pull_numbered = |number: NonZeroU32| github::pull_number(number.get());
+        let issue_numbered = |number: NonZeroU32| github::issue_number(number.get());
+        let number_width = work
             .issues()
             .open()
             .iter()
-            .map(|it| it.number)
-            .chain(work.pulls().iter().map(|it| it.number));
-        let number_width = numbers
-            .map(|number| numbered(number).len())
+            .map(|it| issue_numbered(it.number).len())
+            .chain(work.pulls().iter().map(|it| pull_numbered(it.number).len()))
             .max()
             .unwrap_or(0);
         let (mut lines, mut at) = (Vec::new(), None);
@@ -535,7 +534,7 @@ impl Home {
             lines.push(row(
                 width,
                 (here, marked),
-                (&numbered(pull.number), number_width),
+                (&pull_numbered(pull.number), number_width),
                 &pull.title,
                 side,
             ));
@@ -564,7 +563,7 @@ impl Home {
             lines.push(row(
                 width,
                 (here, marked),
-                (&numbered(issue.number), number_width),
+                (&issue_numbered(issue.number), number_width),
                 &issue.title,
                 Side::Plain(&side),
             ));
@@ -855,7 +854,7 @@ mod tests {
                 " lune  w/lune",
                 "",
                 " Pull requests · 1",
-                "   ◆ #524  Say view, not pane                issue-511 · d…",
+                "   ◆ !524  Say view, not pane                issue-511 · d…",
                 "",
                 " Issues · 2",
                 " › ◇ #507  Open a project on a home view        enhancement",
@@ -925,7 +924,7 @@ mod tests {
         home.listed(Err("HTTP 502".to_owned()), now + AGAIN * 2);
         let lines = shown(&mut home, 60, 14);
         assert_eq!(lines[1], " not listed again: HTTP 502");
-        assert!(lines[4].contains("#524"), "{lines:?}");
+        assert!(lines[4].contains("!524"), "{lines:?}");
         home.relist(now + AGAIN * 3);
         let issues: [(u32, &str, &[&str]); 1] = [(98, "Menu says no", &[])];
         home.listed(
@@ -1005,7 +1004,7 @@ mod tests {
         let lines = shown(&mut home, 60, 14);
         assert_eq!(lines[2], " Pull requests · 1");
         assert!(
-            lines[3].starts_with(" › ◇ #524  Say view, not pane")
+            lines[3].starts_with(" › ◇ !524  Say view, not pane")
                 && lines[3].ends_with("issue-511"),
             "{lines:?}"
         );

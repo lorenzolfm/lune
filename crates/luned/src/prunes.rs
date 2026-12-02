@@ -11,6 +11,7 @@ use std::time::Duration;
 use lune_domain::flows::GitOid;
 #[cfg(test)]
 use lune_protocol::github::State;
+use lune_protocol::github::pull_number;
 
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
 use crate::core;
@@ -654,7 +655,7 @@ pub(crate) fn plan(
         };
         let pushed = match (remotes.pushed(target.as_ref(), &pulled), merged_into) {
             (Pushed::Goes(_), Some(merged)) => {
-                Pushed::Stays(format!("#{merged} was merged into it"))
+                Pushed::Stays(format!("{} was merged into it", pull_number(merged)))
             }
             (pushed, _) => pushed,
         };
@@ -693,14 +694,17 @@ fn others_of(
 ) -> Result<Others, String> {
     let dir = &on.listed.path;
     if let Some(open) = asker.open_on_parent(dir, common, on.branch)? {
-        return Ok(Others::Need(format!("#{open} is open on its parent")));
+        return Ok(Others::Need(format!(
+            "{} is open on its parent",
+            pull_number(open)
+        )));
     }
     let Some(repository) = &pulled.head_repository else {
         return Ok(Others::Leave);
     };
     Ok(
         match github::based_on(dir, repository, &pulled.head_name)? {
-            Based::Open(open) => Others::Need(format!("#{open} is based on it")),
+            Based::Open(open) => Others::Need(format!("{} is based on it", pull_number(open))),
             Based::Merged(merged) => Others::MergedInto(merged),
             Based::Neither => Others::Leave,
         },

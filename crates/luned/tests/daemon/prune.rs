@@ -256,13 +256,13 @@ fn it_lists_what_is_merged_at_its_head_and_deletes_only_that_once_told_yes() {
     let (said, plan) = planned(&asked);
     let lines: Vec<&str> = said.lines().collect();
     let wanted = [
-        "keep changed #5: it has modified or untracked files",
-        "keep from #8: a lune runs from it",
-        "keep locked #9: it is locked",
-        "keep main #10: it is the default branch",
-        "keep viewed #6: it has a view",
-        "keep renamed #4: its HEAD is not its pull request's head",
-        "keep based #7: #70 is based on it",
+        "keep changed !5: it has modified or untracked files",
+        "keep from !8: a lune runs from it",
+        "keep locked !9: it is locked",
+        "keep main !10: it is the default branch",
+        "keep viewed !6: it has a view",
+        "keep renamed !4: its HEAD is not its pull request's head",
+        "keep based !7: !70 is based on it",
     ];
     for keep in wanted {
         assert!(lines.contains(&keep), "{keep:?} in {said}");
@@ -283,7 +283,7 @@ fn it_lists_what_is_merged_at_its_head_and_deletes_only_that_once_told_yes() {
         line_of("mine").ends_with("branch mine, and mine on origin"),
         "{said}"
     );
-    assert!(line_of("mine").contains(" #1  "), "{said}");
+    assert!(line_of("mine").contains(" !1  "), "{said}");
     assert!(
         line_of("theirs")
             .ends_with("what is pushed of it stays: someone else wrote its pull request"),
@@ -295,7 +295,7 @@ fn it_lists_what_is_merged_at_its_head_and_deletes_only_that_once_told_yes() {
         "{said}"
     );
     assert!(
-        line_of("lasting").ends_with("what is pushed of it stays: #120 was merged into it"),
+        line_of("lasting").ends_with("what is pushed of it stays: !120 was merged into it"),
         "{said}"
     );
     assert!(!said.contains("open"), "{said}");
@@ -372,7 +372,7 @@ fn a_plan_that_changed_deletes_nothing_and_says_the_new_one() {
     let told = prune(&host, &scratch, &repository.at("main"), &["--yes", &plan]);
     let (said, now) = planned(&told);
     assert_ne!(now, plan);
-    assert!(said.contains("keep one #1: it has a view"), "{said}");
+    assert!(said.contains("keep one !1: it has a view"), "{said}");
     assert!(said.contains("delete two"), "{said}");
     let why = String::from_utf8_lossy(&told.stderr);
     assert!(why.contains("told yes to another plan"), "{why}");
@@ -618,11 +618,11 @@ fn a_branch_that_pushes_to_the_default_under_another_name_stays() {
         String::from_utf8_lossy(&said.stderr)
     );
     assert!(
-        listed.contains("keep my-main #1: it is the default branch"),
+        listed.contains("keep my-main !1: it is the default branch"),
         "{listed}"
     );
     assert!(
-        listed.contains("keep my-dev #2: it is the default branch"),
+        listed.contains("keep my-dev !2: it is the default branch"),
         "{listed}"
     );
     assert!(!listed.contains("delete "), "{listed}");
@@ -653,7 +653,7 @@ fn a_branch_that_is_the_default_of_a_remote_never_fetched_stays() {
         String::from_utf8_lossy(&said.stderr)
     );
     assert!(
-        listed.contains("keep dev #1: it is the default branch"),
+        listed.contains("keep dev !1: it is the default branch"),
         "{listed}"
     );
 
@@ -685,7 +685,7 @@ fn an_untracked_file_keeps_its_worktree_whatever_git_is_set_to_show() {
     let said = prune(&host, &scratch, &repository.at("main"), &[]);
     let listed = String::from_utf8_lossy(&said.stdout);
     assert!(
-        listed.contains("keep one #1: it has modified or untracked files"),
+        listed.contains("keep one !1: it has modified or untracked files"),
         "{listed}"
     );
     assert!(
@@ -726,7 +726,7 @@ fn a_worktree_with_another_in_it_stays_until_that_one_has_gone() {
     let said = prune(&host, &scratch, &repository.at("main"), &[]);
     let listed = String::from_utf8_lossy(&said.stdout);
     assert!(
-        listed.contains("keep outer #1: another worktree is in it"),
+        listed.contains("keep outer !1: another worktree is in it"),
         "{listed}"
     );
     assert!(
@@ -1087,11 +1087,11 @@ fn a_pull_request_open_on_the_parent_keeps_a_worktree_merged_on_the_fork() {
 
     let (said, plan) = planned(&prune(&host, &scratch, &repository.at("main"), &[]));
     assert!(
-        said.contains("keep open-there #1: #10 is open on its parent"),
+        said.contains("keep open-there !1: !10 is open on its parent"),
         "{said}"
     );
     assert!(
-        said.contains("keep draft-there #2: #20 is open on its parent"),
+        said.contains("keep draft-there !2: !20 is open on its parent"),
         "{said}"
     );
     assert!(said.contains("delete closed-there"), "{said}");
