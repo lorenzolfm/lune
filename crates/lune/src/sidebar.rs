@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroUsize};
+#[cfg(test)]
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1193,7 +1195,7 @@ fn changed_shown(changed: Changed) -> (Vec<Span<'static>>, usize) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Numbered {
-    number: Number,
+    number: Attached<github::PullNumber>,
     state: NumberedState,
 }
 
@@ -1209,44 +1211,52 @@ enum NumberedState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Number {
-    Linked(Box<Link>),
-    Unlinked(NonZeroU32),
+struct Attached<T> {
+    number: T,
+    repository: Option<github::NameWithOwner>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IssueNumbered {
-    number: Number,
+    number: Attached<github::IssueNumber>,
     state: IssueState,
     others: github::Others,
 }
 
-impl Number {
-    fn of(number: NonZeroU32, link: Option<Link>) -> Number {
-        link.map_or(Number::Unlinked(number), |link| {
-            Number::Linked(Box::new(link))
-        })
-    }
-
-    fn get(&self) -> NonZeroU32 {
-        match self {
-            Number::Linked(link) => link.number(),
-            Number::Unlinked(number) => *number,
+impl Attached<github::PullNumber> {
+    fn of_pull(page: &github::PullPage) -> Self {
+        Attached {
+            number: page.number(),
+            repository: page.is_on_github().then(|| page.repository().clone()),
         }
     }
 
-    fn link(&self) -> Option<&Link> {
-        match self {
-            Number::Linked(link) => Some(link),
-            Number::Unlinked(_) => None,
+    fn link(&self) -> Option<Link> {
+        self.repository
+            .as_ref()
+            .map(|repository| Link::pull(repository.clone(), self.number))
+    }
+}
+
+impl Attached<github::IssueNumber> {
+    fn of_issue(page: &github::IssuePage) -> Self {
+        Attached {
+            number: page.number(),
+            repository: page.is_on_github().then(|| page.repository().clone()),
         }
+    }
+
+    fn link(&self) -> Option<Link> {
+        self.repository
+            .as_ref()
+            .map(|repository| Link::issue(repository.clone(), self.number))
     }
 }
 
 impl IssueNumbered {
     fn of(issue: &Issue) -> IssueNumbered {
         IssueNumbered {
-            number: Number::of(issue.number(), Link::of_issue(&issue.page)),
+            number: Attached::of_issue(&issue.page),
             state: issue.state,
             others: issue.others,
         }
@@ -1260,11 +1270,8 @@ impl IssueNumbered {
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
-        if let Some(link) = self.number.link() {
-            assert_eq!(link.kind(), links::Kind::Issue);
-        }
         let shown = Span::styled(
-            github::IssueNumber::new(self.number.get()).to_string(),
+            self.number.number.to_string(),
             Style::new().fg(self.colour()),
         );
         let others = (self.others != github::Others::NONE).then(|| {
@@ -1276,14 +1283,15 @@ impl IssueNumbered {
 }
 
 impl Numbered {
-    fn shown(&self) -> String {
-        if let Some(link) = self.number.link() {
-            assert_eq!(link.kind(), links::Kind::Pull);
-        }
-        github::PullNumber::new(self.number.get()).to_string()
+    fn number(&self) -> github::PullNumber {
+        self.number.number
     }
 
-    fn link(&self) -> Option<&Link> {
+    fn shown(&self) -> String {
+        self.number.number.to_string()
+    }
+
+    fn link(&self) -> Option<Link> {
         self.number.link()
     }
 
@@ -2230,7 +2238,7 @@ pub enum Asked {
         menu: MenuId,
         on: Machine,
         dir: Directory,
-        number: NonZeroU32,
+        number: github::IssueNumber,
     },
     Find {
         menu: MenuId,
@@ -2281,7 +2289,7 @@ pub enum MakingFirst {
     ResolveIssue {
         on: Machine,
         dir: Directory,
-        number: NonZeroU32,
+        number: github::IssueNumber,
     },
 }
 
@@ -4821,8 +4829,7 @@ impl SidebarState {
                 log::say(&format!("issue: filed {}", filed.link().url()));
                 let (number, title) = (filed.number(), filed.title());
                 self.filed = Some(format!(
-                    "filed {} in {repository}: {title}; link copied",
-                    github::IssueNumber::new(number)
+                    "filed {number} in {repository}: {title}; link copied"
                 ));
             }
             Err(Unfiled::Refused(why)) => {
@@ -6910,11 +6917,11 @@ impl SidebarState {
             .then(|| format!("{} is on its way", work.tab()))
     }
 
-    fn resolving_on_its_way(&self, dir: &Directory, number: NonZeroU32) -> Option<String> {
+    fn resolving_on_its_way(&self, dir: &Directory, number: github::IssueNumber) -> Option<String> {
         self.waiting_menus()
             .filter_map(WaitingMenu::resolving)
             .any(|(at, issue)| at == dir && issue == number)
-            .then(|| format!("{} is on its way", github::IssueNumber::new(number)))
+            .then(|| format!("{number} is on its way"))
     }
 
     fn shown_on_its_way(&self, is: impl Fn(&WaitingMenu) -> bool) -> Asked {
@@ -7330,10 +7337,7 @@ impl SidebarState {
                 return self.making_did(
                     number,
                     taken,
-                    Did::Closed(Done::Wrong(format!(
-                        "menu: {}: {why}",
-                        github::IssueNumber::new(issue)
-                    ))),
+                    Did::Closed(Done::Wrong(format!("menu: {issue}: {why}"))),
                     room,
                 );
             }
@@ -8402,7 +8406,7 @@ impl SidebarState {
         } in numbers
         {
             if shown.contains(&line) {
-                spots.add(HEADER + line - top, columns, link.clone());
+                spots.add(HEADER + line - top, columns, link);
             }
         }
         for CutAt { line, column, took } in cuts {
@@ -9080,8 +9084,8 @@ fn build_worktree_status(
                 NumberedState::Merged => (None, false, false),
             };
             statusbar::PullRequestInfo {
-                label: pr.shown(),
-                link: pr.link().cloned(),
+                number: pr.number(),
+                link: pr.link(),
                 colour: pr.colour(),
                 verdict,
                 conflicting,
@@ -9500,7 +9504,7 @@ fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
         State::Merged => NumberedState::Merged,
         State::Closed => return None,
     };
-    let number = Number::of(pull_request.number(), Link::of_pull(&pull_request.page));
+    let number = Attached::of_pull(&pull_request.page);
     Some(Numbered { number, state })
 }
 
@@ -9612,10 +9616,10 @@ pub fn next_spin(wall: SystemTime) -> Duration {
     wait
 }
 
-struct NumberAt<'a> {
+struct NumberAt {
     line: usize,
     columns: Range<usize>,
-    link: &'a Link,
+    link: Link,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9686,19 +9690,14 @@ fn machine_label(name: &str, shown: &str) -> String {
     label
 }
 
-struct RowLines<'a> {
+struct RowLines {
     lines: Vec<Line<'static>>,
-    numbers: Vec<NumberAt<'a>>,
+    numbers: Vec<NumberAt>,
     cuts: Vec<CutAt>,
     spinner_visible: bool,
 }
 
-fn row_lines(
-    row: &Row,
-    width: usize,
-    spinner_frame: SpinnerFrame,
-    now: SystemTime,
-) -> RowLines<'_> {
+fn row_lines(row: &Row, width: usize, spinner_frame: SpinnerFrame, now: SystemTime) -> RowLines {
     let dim = Style::new().add_modifier(Modifier::DIM);
     match row {
         Row::Machine {
@@ -10160,14 +10159,14 @@ impl Keeps {
     }
 }
 
-struct Beside<'a> {
+struct Beside {
     spans: Vec<Span<'static>>,
-    numbers: Vec<(Range<usize>, &'a Link)>,
+    numbers: Vec<(Range<usize>, Link)>,
     status: String,
 }
 
-impl<'a> Beside<'a> {
-    fn of(checkout: &'a Checkout, keeps: Keeps) -> Beside<'a> {
+impl Beside {
+    fn of(checkout: &Checkout, keeps: Keeps) -> Beside {
         let mut spans = Vec::new();
         if let Some(changed) = checkout.changed.filter(|_| keeps.changed()) {
             spans.push(Span::raw(" "));
@@ -10215,16 +10214,16 @@ impl<'a> Beside<'a> {
         }
     }
 
-    fn fitting(checkout: &'a Checkout, name: &str, room: usize) -> Beside<'a> {
+    fn fitting(checkout: &Checkout, name: &str, room: usize) -> Beside {
         Beside::first_fitting(checkout, name, room, &Keeps::WIDEST_FIRST)
     }
 
     fn first_fitting(
-        checkout: &'a Checkout,
+        checkout: &Checkout,
         name: &str,
         room: usize,
         widest_first: &[Keeps],
-    ) -> Beside<'a> {
+    ) -> Beside {
         let kept = name.width().min(NAME_KEPT);
         let (&narrowest, _) = widest_first
             .split_last()
@@ -10247,11 +10246,11 @@ impl<'a> Beside<'a> {
         self.width() + status
     }
 
-    fn numbers_at(&self, at: usize, start: usize) -> impl Iterator<Item = NumberAt<'a>> {
+    fn numbers_at(&self, at: usize, start: usize) -> impl Iterator<Item = NumberAt> + '_ {
         self.numbers.iter().map(move |(columns, link)| NumberAt {
             line: at,
             columns: start + columns.start..start + columns.end,
-            link,
+            link: link.clone(),
         })
     }
 }
@@ -10261,7 +10260,7 @@ fn checkout_line(
     checkout: &Checkout,
     at: usize,
     width: usize,
-) -> (Line<'static>, Vec<NumberAt<'_>>, usize) {
+) -> (Line<'static>, Vec<NumberAt>, usize) {
     let line_room = width.saturating_sub(LABEL + 1);
     let branch = checkout.branch.as_str();
     let beside = Beside::first_fitting(checkout, branch, line_room, &Keeps::UNDER_A_LABEL);
@@ -15454,7 +15453,7 @@ mod tests {
     fn a_copy_s_note_names_what_went_until_three_seconds_pass_or_a_key() {
         let mut sidebar = pulls();
         let now = moment(160_000);
-        sidebar.copied(Copied::Link(link().kind(), link().number()), now.steady);
+        sidebar.copied(Copied::Link(link().label()), now.steady);
         let buffer = drawn_at(&mut sidebar, true, 32, 24, now);
         let (lines, _) = seen_at(&mut sidebar, true, 32, 24, now);
         let note = lines
@@ -15491,7 +15490,7 @@ mod tests {
     fn a_copy_s_note_goes_after_three_seconds_though_the_wall_clock_steps_back() {
         let mut sidebar = pulls();
         let now = moment(160_000);
-        sidebar.copied(Copied::Link(link().kind(), link().number()), now.steady);
+        sidebar.copied(Copied::Link(link().label()), now.steady);
         let shown = |sidebar: &mut Sidebar, at: Moment| {
             let _ = sidebar.ticked(at, true);
             seen_at(sidebar, false, 32, 24, at)
@@ -15508,7 +15507,7 @@ mod tests {
     fn ticking_before_a_copy_s_steady_time_panics() {
         let mut sidebar = pulls();
         let now = moment(160_000);
-        sidebar.copied(Copied::Link(link().kind(), link().number()), now.steady);
+        sidebar.copied(Copied::Link(link().label()), now.steady);
         let _ = sidebar.ticked(now - Duration::from_millis(1), true);
     }
 
@@ -16834,7 +16833,7 @@ mod tests {
         );
 
         let dir = directory("/w/lune/main");
-        let number = NonZeroU32::new(892).unwrap();
+        let number = github::IssueNumber::of(892).unwrap();
         let second = sidebar.chained(
             Done::Pull {
                 on: Machine::Local,
@@ -16867,7 +16866,7 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         let harness = sidebar.kept_harness();
         let dir = directory("/w/lune/main");
-        let number = NonZeroU32::new(892).unwrap();
+        let number = github::IssueNumber::of(892).unwrap();
         let started = sidebar.chained(
             Done::Pull {
                 on: vps,
@@ -19591,7 +19590,7 @@ mod tests {
             folder: "/w/one".to_owned(),
             branch: "one".to_owned(),
             head: "abc".to_owned(),
-            number: 1,
+            number: github::PullNumber::of(1).unwrap(),
             pushed: prunes::Pushed::Nowhere,
             bytes: None,
         };

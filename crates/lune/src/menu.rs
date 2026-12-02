@@ -662,6 +662,7 @@ impl LinkKind {
                 .parse::<NonZeroU32>()
                 .ok()
                 .filter(|_| digits)
+                .map(github::IssueNumber::new)
                 .ok_or_else(|| format!("{trimmed} is no issue number"))?;
             let dir = from.ok_or_else(|| {
                 format!("no repository in context for {trimmed}: paste the full link")
@@ -685,7 +686,10 @@ impl LinkKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PullTarget {
     Work(Work),
-    Issue { dir: Directory, number: NonZeroU32 },
+    Issue {
+        dir: Directory,
+        number: github::IssueNumber,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2025,7 +2029,7 @@ fn open_pull_page(pull_request: Option<&PullRequest>, subject: &str) -> Result<P
             "menu: gh has found no pull request of {subject}'s branch"
         ));
     };
-    let pull = page.label();
+    let pull = page.number();
     match state {
         State::Open { .. } => Ok(page.clone()),
         State::Merged => Err(format!("menu: {pull} is merged")),
@@ -2042,7 +2046,7 @@ fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<Link, String> 
     Link::of_pull(&pull_request.page).ok_or_else(|| {
         format!(
             "{}: luned says no link of it on github.com",
-            pull_request.page.label()
+            pull_request.page.number()
         )
     })
 }
@@ -2054,7 +2058,7 @@ fn github_issue_link(issue: Option<&Issue>) -> Result<Link, String> {
     Link::of_issue(&issue.page).ok_or_else(|| {
         format!(
             "{}: luned says no link of it on github.com",
-            issue.page.label()
+            issue.page.number()
         )
     })
 }
@@ -2094,7 +2098,10 @@ pub enum Watched {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PullWants {
     Pull(Work, Wanted),
-    ResolveIssue { dir: Directory, number: NonZeroU32 },
+    ResolveIssue {
+        dir: Directory,
+        number: github::IssueNumber,
+    },
 }
 
 pub struct Pulling {
@@ -2361,7 +2368,7 @@ enum WaitingStage {
     },
     ResolvingIssue {
         dir: Directory,
-        number: NonZeroU32,
+        number: github::IssueNumber,
         pulls: Pulls,
     },
     Pulling {
@@ -3157,7 +3164,7 @@ impl WaitingMenu {
         number: MenuId,
         context: Context,
         dir: Directory,
-        issue: NonZeroU32,
+        issue: github::IssueNumber,
         pulls: Pulls,
     ) -> Pulling {
         let first = PullWants::ResolveIssue {
@@ -3174,7 +3181,7 @@ impl WaitingMenu {
             context,
             stage,
         };
-        let of = github::IssueNumber::new(issue).to_string();
+        let of = issue.to_string();
         Pulling { waiting, first, of }
     }
 
@@ -3254,7 +3261,7 @@ impl WaitingMenu {
     }
 
     #[must_use]
-    pub fn resolving(&self) -> Option<(&Directory, NonZeroU32)> {
+    pub fn resolving(&self) -> Option<(&Directory, github::IssueNumber)> {
         match &self.stage {
             WaitingStage::ResolvingIssue { dir, number, .. } => Some((dir, *number)),
             WaitingStage::Sweeping { .. }
@@ -3267,7 +3274,9 @@ impl WaitingMenu {
         }
     }
 
-    pub fn into_resolved_issue(self) -> Result<(MenuId, Context, NonZeroU32, Pulls), Self> {
+    pub fn into_resolved_issue(
+        self,
+    ) -> Result<(MenuId, Context, github::IssueNumber, Pulls), Self> {
         match self.stage {
             WaitingStage::ResolvingIssue { number, pulls, .. } => {
                 Ok((self.number, self.context, number, pulls))
@@ -3288,9 +3297,7 @@ impl WaitingMenu {
             WaitingStage::Reading { ended, .. } => reading(ended),
             WaitingStage::Fetching { page, .. } => fetching(page),
             WaitingStage::Rebasing { branch, .. } => rebasing(branch),
-            WaitingStage::ResolvingIssue { number, .. } => {
-                format!("Finding {}…", github::IssueNumber::new(*number))
-            }
+            WaitingStage::ResolvingIssue { number, .. } => format!("Finding {number}…"),
             WaitingStage::Pulling { work, pulls } => match pulls.pull().wanted(Asks::of(work)) {
                 Wanted::AtHead => format!("Syncing {}…", work.tab()),
                 Wanted::AsItIs => format!("Making a worktree of {}…", work.tab()),
@@ -3588,7 +3595,7 @@ impl WaitingMenu {
                 Wants::Nothing,
             );
         };
-        let pull = page.label();
+        let pull = page.number();
         let failing = match checks {
             Ok(failing) => failing,
             Err(why) => {
@@ -3716,7 +3723,7 @@ impl WaitingMenu {
             WaitingStage::ResolvingIssue { dir, number, .. } => {
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
                 (
-                    github::IssueNumber::new(*number).to_string(),
+                    number.to_string(),
                     sidebar::short_cwd(dir.as_str()),
                     body,
                     keyed(width, &[(Hint::Esc, "Close")]),
@@ -4048,7 +4055,7 @@ fn reading(ended: &Ended) -> String {
 }
 
 fn fetching(page: &PullPage) -> String {
-    format!("Asking gh about the checks of {}…", page.label())
+    format!("Asking gh about the checks of {}…", page.number())
 }
 
 fn rebasing(branch: &Said) -> String {
@@ -4151,10 +4158,7 @@ fn goes_lines(goes: &[prunes::Goes], width: usize, room: usize) -> Vec<Line<'sta
     } else {
         room.saturating_sub(1)
     };
-    let numbers: Vec<String> = goes
-        .iter()
-        .map(|goes| github::PullNumber::of(goes.number).to_string())
-        .collect();
+    let numbers: Vec<String> = goes.iter().map(|goes| goes.number.to_string()).collect();
     let size = |goes: &prunes::Goes| goes.bytes.map_or("?".to_owned(), prune::size);
     let sizes: Vec<String> = goes.iter().map(size).collect();
     let widest = |all: &[String]| {
@@ -6102,7 +6106,7 @@ mod tests {
             folder: format!("/w/lune/{name}"),
             branch: (*name).to_owned(),
             head: "abc".to_owned(),
-            number: *number,
+            number: github::PullNumber::of(*number).unwrap(),
             pushed: prunes::Pushed::Nowhere,
             bytes: Some(megabytes * 1024 * 1024),
         });
@@ -6155,7 +6159,7 @@ mod tests {
         let mut plan = merged_plan(&goes);
         plan.kept.push(prunes::Kept {
             folder: "/w/lune/issue-308".to_owned(),
-            number: 310,
+            number: github::PullNumber::of(310).unwrap(),
             why: "it has a view".to_owned(),
         });
         let (menu, _) = stays(opened(view_row(), Some('w')));
@@ -6193,7 +6197,7 @@ mod tests {
         for name in ["k1", "k2", "k3"] {
             plan.kept.push(prunes::Kept {
                 folder: format!("/w/lune/{name}"),
-                number: 1,
+                number: github::PullNumber::of(1).unwrap(),
                 why: "it is locked".to_owned(),
             });
         }
@@ -7598,7 +7602,7 @@ mod tests {
                 on: Machine::Local,
                 target: PullTarget::Issue {
                     dir: main_dir(),
-                    number: NonZeroU32::new(892).unwrap(),
+                    number: github::IssueNumber::of(892).unwrap(),
                 },
                 pulls: Pulls::Agent(CLAUDE),
             }

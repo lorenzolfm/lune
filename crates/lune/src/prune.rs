@@ -3,7 +3,6 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::thread::{self, JoinHandle};
 
-use lune_protocol::github;
 use luned::Directory;
 use luned::asks::Turn;
 use luned::prunes::{Came, Deleting, Goes, Outcome, Plan, Pruned, Pushed, name_of};
@@ -167,7 +166,7 @@ fn listed(plan: &Plan) -> Vec<String> {
         .max()
         .unwrap_or(0);
     let goes = plan.goes.iter().map(|goes| {
-        let (name, pull) = (name_of(&goes.folder), github::PullNumber::of(goes.number));
+        let (name, pull) = (name_of(&goes.folder), goes.number);
         let bytes = goes.bytes.map_or("?".to_owned(), size);
         format!("delete {name:<width$}  {pull}  {bytes}  {}", with_it(goes))
     });
@@ -175,7 +174,7 @@ fn listed(plan: &Plan) -> Vec<String> {
         format!(
             "keep {} {}: {}",
             name_of(&kept.folder),
-            github::PullNumber::of(kept.number),
+            kept.number,
             kept.why
         )
     });
@@ -277,11 +276,12 @@ mod tests {
 
     #[test]
     fn the_list_says_what_goes_and_why_the_rest_stay() {
+        let pull = |number| lune_protocol::github::PullNumber::of(number).unwrap();
         let goes = |name: &str, pushed, bytes| Goes {
             folder: format!("/w/{name}"),
             branch: name.to_owned(),
             head: "abc".to_owned(),
-            number: 7,
+            number: pull(7),
             pushed,
             bytes,
         };
@@ -301,7 +301,7 @@ mod tests {
             ],
             kept: vec![prunes::Kept {
                 folder: "/w/k".to_owned(),
-                number: 8,
+                number: pull(8),
                 why: "it has a view".to_owned(),
             }],
             unasked: vec![prunes::Unasked {

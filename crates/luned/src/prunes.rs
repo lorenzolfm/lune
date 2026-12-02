@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,7 +63,7 @@ pub struct Goes {
     pub folder: String,
     pub branch: String,
     pub head: String,
-    pub number: u32,
+    pub number: PullNumber,
     pub pushed: Pushed,
     pub bytes: Option<u64>,
 }
@@ -79,7 +78,7 @@ pub enum Pushed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
     pub folder: String,
-    pub number: u32,
+    pub number: PullNumber,
     pub why: String,
 }
 
@@ -126,7 +125,7 @@ pub struct Deleting {
     pub folder: String,
     pub branch: String,
     pub head: String,
-    pub number: u32,
+    pub number: PullNumber,
     pub remote: Option<RemoteBranch>,
 }
 
@@ -637,7 +636,7 @@ pub(crate) fn plan(
     };
     let mut goes = Vec::new();
     for ((on, pulled, target), others) in going.into_iter().zip(others) {
-        let (folder, number) = (on.listed.path.clone(), pulled.pull_request.number().get());
+        let (folder, number) = (on.listed.path.clone(), pulled.pull_request.number());
         let merged_into = match others {
             Ok(Others::Leave) => None,
             Ok(Others::MergedInto(merged)) => Some(merged),
@@ -656,7 +655,7 @@ pub(crate) fn plan(
         };
         let pushed = match (remotes.pushed(target.as_ref(), &pulled), merged_into) {
             (Pushed::Goes(_), Some(merged)) => {
-                Pushed::Stays(format!("{} was merged into it", PullNumber::new(merged)))
+                Pushed::Stays(format!("{merged} was merged into it"))
             }
             (pushed, _) => pushed,
         };
@@ -683,7 +682,7 @@ type Going<'a> = (OnBranch<'a>, Pulled, Option<RemoteBranch>);
 
 enum Others {
     Need(String),
-    MergedInto(NonZeroU32),
+    MergedInto(PullNumber),
     Leave,
 }
 
@@ -695,17 +694,14 @@ fn others_of(
 ) -> Result<Others, String> {
     let dir = &on.listed.path;
     if let Some(open) = asker.open_on_parent(dir, common, on.branch)? {
-        return Ok(Others::Need(format!(
-            "{} is open on its parent",
-            PullNumber::new(open)
-        )));
+        return Ok(Others::Need(format!("{open} is open on its parent")));
     }
     let Some(repository) = &pulled.head_repository else {
         return Ok(Others::Leave);
     };
     Ok(
         match github::based_on(dir, repository, &pulled.head_name)? {
-            Based::Open(open) => Others::Need(format!("{} is based on it", PullNumber::new(open))),
+            Based::Open(open) => Others::Need(format!("{open} is based on it")),
             Based::Merged(merged) => Others::MergedInto(merged),
             Based::Neither => Others::Leave,
         },
@@ -723,7 +719,7 @@ fn sorted_out<'a>(
     let mut defaults: HashMap<String, Result<Option<String>, String>> = HashMap::new();
     let mut going = Vec::new();
     for (on, pulled) in merged {
-        let (folder, number) = (on.listed.path.clone(), pulled.pull_request.number().get());
+        let (folder, number) = (on.listed.path.clone(), pulled.pull_request.number());
         let why = match stays(on.listed, all, pulled.head.as_str(), occupied) {
             Ok(why) => why,
             Err(why) => {
@@ -919,6 +915,10 @@ impl From<api::prunes_response::RemoteBranch> for RemoteBranch {
     }
 }
 
+fn pull_number(number: u32) -> Result<PullNumber, String> {
+    PullNumber::of(number).ok_or_else(|| "a pruned pull request of number 0".to_owned())
+}
+
 impl From<&Goes> for api::prunes_response::Goes {
     fn from(goes: &Goes) -> Self {
         use api::prunes_response::goes::Pushed as Said;
@@ -931,29 +931,32 @@ impl From<&Goes> for api::prunes_response::Goes {
             folder: goes.folder.clone(),
             branch: goes.branch.clone(),
             head: goes.head.clone(),
-            number: goes.number,
+            number: goes.number.get().get(),
             pushed,
             bytes: goes.bytes,
         }
     }
 }
 
-impl From<api::prunes_response::Goes> for Goes {
-    fn from(goes: api::prunes_response::Goes) -> Self {
+impl TryFrom<api::prunes_response::Goes> for Goes {
+    type Error = String;
+
+    fn try_from(goes: api::prunes_response::Goes) -> Result<Self, String> {
         use api::prunes_response::goes::Pushed as Said;
+        let number = pull_number(goes.number)?;
         let pushed = match goes.pushed {
             None => Pushed::Nowhere,
             Some(Said::Remote(far)) => Pushed::Goes(far.into()),
             Some(Said::Stays(why)) => Pushed::Stays(why),
         };
-        Goes {
+        Ok(Goes {
             folder: goes.folder,
             branch: goes.branch,
             head: goes.head,
-            number: goes.number,
+            number,
             pushed,
             bytes: goes.bytes,
-        }
+        })
     }
 }
 
@@ -961,7 +964,7 @@ impl From<&Plan> for PrunesResponse {
     fn from(plan: &Plan) -> Self {
         let kept = plan.kept.iter().map(|kept| api::prunes_response::Kept {
             folder: kept.folder.clone(),
-            number: kept.number,
+            number: kept.number.get().get(),
             why: kept.why.clone(),
         });
         let unasked = plan
@@ -980,23 +983,40 @@ impl From<&Plan> for PrunesResponse {
     }
 }
 
-impl From<PrunesResponse> for Plan {
-    fn from(said: PrunesResponse) -> Self {
-        let kept = said.kept.into_iter().map(|kept| Kept {
-            folder: kept.folder,
-            number: kept.number,
-            why: kept.why,
-        });
-        let unasked = said.unasked.into_iter().map(|unasked| Unasked {
-            folder: unasked.folder,
-            why: unasked.why,
-        });
-        Plan {
+impl TryFrom<PrunesResponse> for Plan {
+    type Error = String;
+
+    fn try_from(said: PrunesResponse) -> Result<Self, String> {
+        let goes = said
+            .goes
+            .into_iter()
+            .map(Goes::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let kept = said
+            .kept
+            .into_iter()
+            .map(|kept| {
+                Ok(Kept {
+                    folder: kept.folder,
+                    number: pull_number(kept.number)?,
+                    why: kept.why,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let unasked = said
+            .unasked
+            .into_iter()
+            .map(|unasked| Unasked {
+                folder: unasked.folder,
+                why: unasked.why,
+            })
+            .collect();
+        Ok(Plan {
             repository: said.repository,
-            goes: said.goes.into_iter().map(Into::into).collect(),
-            kept: kept.collect(),
-            unasked: unasked.collect(),
-        }
+            goes,
+            kept,
+            unasked,
+        })
     }
 }
 
@@ -1006,21 +1026,23 @@ impl From<&Deleting> for api::prune_request::Deleting {
             folder: deleting.folder.clone(),
             branch: deleting.branch.clone(),
             head: deleting.head.clone(),
-            number: deleting.number,
+            number: deleting.number.get().get(),
             remote: deleting.remote.as_ref().map(Into::into),
         }
     }
 }
 
-impl From<api::prune_request::Deleting> for Deleting {
-    fn from(said: api::prune_request::Deleting) -> Self {
-        Deleting {
+impl TryFrom<api::prune_request::Deleting> for Deleting {
+    type Error = String;
+
+    fn try_from(said: api::prune_request::Deleting) -> Result<Self, String> {
+        Ok(Deleting {
             folder: said.folder,
             branch: said.branch,
             head: said.head,
-            number: said.number,
+            number: pull_number(said.number)?,
             remote: said.remote.map(Into::into),
-        }
+        })
     }
 }
 
@@ -1051,7 +1073,7 @@ impl From<&Pruned> for PruneResponse {
 pub fn pruned_of(said: PruneResponse) -> Result<Pruned, String> {
     use api::prune_response::Answer;
     match said.answer {
-        Some(Answer::Changed(plan)) => Ok(Pruned::Changed(plan.into())),
+        Some(Answer::Changed(plan)) => Plan::try_from(plan).map(Pruned::Changed),
         Some(Answer::Deleted(deleted)) => {
             let outcomes = deleted.outcomes.into_iter().map(outcome_of);
             outcomes.collect::<Result<_, _>>().map(Pruned::Went)
@@ -1106,7 +1128,7 @@ mod tests {
             folder: folder.to_owned(),
             branch,
             head,
-            number: 1,
+            number: PullNumber::of(1).unwrap(),
             pushed,
             bytes,
         }
@@ -1765,7 +1787,7 @@ mod tests {
         ];
         let kept = vec![Kept {
             folder: "/w/d".to_owned(),
-            number: 2,
+            number: PullNumber::of(2).unwrap(),
             why: "view".to_owned(),
         }];
         let unasked = vec![Unasked {
@@ -1778,11 +1800,18 @@ mod tests {
             kept,
             unasked,
         };
-        assert_eq!(Plan::from(PrunesResponse::from(&plan)), plan);
+        assert_eq!(
+            Plan::try_from(PrunesResponse::from(&plan)),
+            Ok(plan.clone())
+        );
         let agreed = plan.deletes();
         let dir = Directory::parse("/w".to_owned()).unwrap();
-        let said = told(None, &dir, &agreed).agreed.into_iter().map(Into::into);
-        assert_eq!(said.collect::<BTreeSet<Deleting>>(), agreed);
+        let said = told(None, &dir, &agreed)
+            .agreed
+            .into_iter()
+            .map(Deleting::try_from)
+            .collect::<Result<BTreeSet<Deleting>, _>>();
+        assert_eq!(said, Ok(agreed));
         let outcome = |folder: &str, came| Outcome {
             folder: folder.to_owned(),
             came,
@@ -1797,6 +1826,48 @@ mod tests {
         assert_eq!(
             pruned_of(PruneResponse::from(&changed)).as_ref(),
             Ok(&changed)
+        );
+    }
+
+    #[test]
+    fn a_pruned_pull_request_of_number_0_does_not_read() {
+        let mut zero_goes =
+            PrunesResponse::from(&plan_of(vec![goes("/w/a", Pushed::Nowhere, None)]));
+        zero_goes.goes[0].number = 0;
+        assert_eq!(
+            Plan::try_from(zero_goes.clone()),
+            Err("a pruned pull request of number 0".to_owned())
+        );
+        assert_eq!(
+            pruned_of(PruneResponse {
+                answer: Some(api::prune_response::Answer::Changed(zero_goes)),
+            }),
+            Err("a pruned pull request of number 0".to_owned())
+        );
+        let zero_kept = PrunesResponse {
+            repository: "/w".to_owned(),
+            goes: Vec::new(),
+            kept: vec![api::prunes_response::Kept {
+                folder: "/w/d".to_owned(),
+                number: 0,
+                why: "view".to_owned(),
+            }],
+            unasked: Vec::new(),
+        };
+        assert_eq!(
+            Plan::try_from(zero_kept),
+            Err("a pruned pull request of number 0".to_owned())
+        );
+        let zero_deleting = api::prune_request::Deleting {
+            folder: "/w/a".to_owned(),
+            branch: "fix".to_owned(),
+            head: "abc".to_owned(),
+            number: 0,
+            remote: None,
+        };
+        assert_eq!(
+            Deleting::try_from(zero_deleting),
+            Err("a pruned pull request of number 0".to_owned())
         );
     }
 

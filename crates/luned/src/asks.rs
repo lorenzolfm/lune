@@ -5,14 +5,13 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::mem;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_protocol::github::WorkNumber;
+use lune_protocol::github::{IssueNumber, PullNumber, WorkNumber};
 use lune_protocol::said::Said;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -676,8 +675,8 @@ pub struct Marked {
 
 impl Marked {
     pub fn new(
-        issues: impl IntoIterator<Item = NonZeroU32>,
-        pulls: impl IntoIterator<Item = NonZeroU32>,
+        issues: impl IntoIterator<Item = IssueNumber>,
+        pulls: impl IntoIterator<Item = PullNumber>,
     ) -> Result<Marked, String> {
         let mut marked = Marked::default();
         marked.of_kind("issues", issues.into_iter().map(Item::Issue))?;
@@ -691,11 +690,7 @@ impl Marked {
                 return Err(format!("marked: at most {} {kind}", work::LISTED_MAX));
             }
             if !self.marked.insert(item) {
-                let numbered = match item {
-                    Item::Issue(number) => WorkNumber::issue(number),
-                    Item::Pull(number) => WorkNumber::pull(number),
-                };
-                return Err(format!("marked: {numbered} is among the {kind} twice"));
+                return Err(format!("marked: {item} is among the {kind} twice"));
             }
         }
         Ok(())
@@ -742,14 +737,14 @@ impl Marked {
             .count()
     }
 
-    fn issues(&self) -> impl Iterator<Item = NonZeroU32> + '_ {
+    fn issues(&self) -> impl Iterator<Item = IssueNumber> + '_ {
         self.marked.iter().filter_map(|item| match item {
             Item::Issue(number) => Some(*number),
             Item::Pull(_) => None,
         })
     }
 
-    fn pulls(&self) -> impl Iterator<Item = NonZeroU32> + '_ {
+    fn pulls(&self) -> impl Iterator<Item = PullNumber> + '_ {
         self.marked.iter().filter_map(|item| match item {
             Item::Pull(number) => Some(*number),
             Item::Issue(_) => None,
@@ -757,13 +752,17 @@ impl Marked {
     }
 
     fn read(issues: Vec<u32>, pulls: Vec<u32>) -> Result<Marked, String> {
-        let numbered = |numbers: Vec<u32>| {
-            let numbers = numbers.into_iter().map(NonZeroU32::new);
-            numbers
-                .collect::<Option<Vec<_>>>()
-                .ok_or("marked: no issue or pull request is #0")
-        };
-        Marked::new(numbered(issues)?, numbered(pulls)?)
+        let issues = issues
+            .into_iter()
+            .map(IssueNumber::of)
+            .collect::<Option<Vec<_>>>()
+            .ok_or("marked: no issue or pull request is #0")?;
+        let pulls = pulls
+            .into_iter()
+            .map(PullNumber::of)
+            .collect::<Option<Vec<_>>>()
+            .ok_or("marked: no issue or pull request is #0")?;
+        Marked::new(issues, pulls)
     }
 
     fn line(&self) -> Option<String> {
@@ -777,8 +776,8 @@ impl Marked {
                 }
             })
         };
-        let issues = listed("issue", self.issues().map(WorkNumber::issue).collect());
-        let pulls = listed("pull request", self.pulls().map(WorkNumber::pull).collect());
+        let issues = listed("issue", self.issues().map(WorkNumber::Issue).collect());
+        let pulls = listed("pull request", self.pulls().map(WorkNumber::Pull).collect());
         let marked = match (issues, pulls) {
             (None, None) => return None,
             (Some(one), None) | (None, Some(one)) => one,
@@ -1091,8 +1090,8 @@ impl Asked {
                     .map_or_else(String::new, |text| text.as_str().to_owned()),
                 turn: turn.key(),
                 before: turn.before(),
-                marked_issues: marked.issues().map(NonZeroU32::get).collect(),
-                marked_pulls: marked.pulls().map(NonZeroU32::get).collect(),
+                marked_issues: marked.issues().map(|number| number.get().get()).collect(),
+                marked_pulls: marked.pulls().map(|number| number.get().get()).collect(),
                 review_only: false,
                 harness: Some(harness.harness().to_api().into()),
             }),
@@ -3336,23 +3335,22 @@ console.log(JSON.stringify({ entries, results }));
     }
 
     fn marked(issues: &[u32], pulls: &[u32]) -> Marked {
-        let numbers = |numbers: &[u32]| {
-            numbers
-                .iter()
-                .map(|it| NonZeroU32::new(*it).unwrap())
-                .collect::<Vec<_>>()
-        };
-        Marked::new(numbers(issues), numbers(pulls)).unwrap()
+        let issues = issues.iter().map(|it| IssueNumber::of(*it).unwrap());
+        let pulls = pulls.iter().map(|it| PullNumber::of(*it).unwrap());
+        Marked::new(issues, pulls).unwrap()
     }
 
     #[test]
     fn marks_go_to_the_most_listed_and_none_twice() {
-        let numbers =
-            |numbers: std::ops::RangeInclusive<u32>| numbers.map(|it| NonZeroU32::new(it).unwrap());
-        assert!(Marked::new(numbers(1..=50), numbers(1..=50)).is_ok());
+        let issues =
+            |numbers: std::ops::RangeInclusive<u32>| numbers.map(|it| IssueNumber::of(it).unwrap());
+        let pulls =
+            |numbers: std::ops::RangeInclusive<u32>| numbers.map(|it| PullNumber::of(it).unwrap());
+        assert!(Marked::new(issues(1..=50), pulls(1..=50)).is_ok());
         let refused = Err("marked: at most 50 issues".to_owned());
-        assert_eq!(Marked::new(numbers(1..=51), numbers(1..=1)), refused);
-        let twice = Marked::new(numbers(1..=1), [NonZeroU32::MIN, NonZeroU32::MIN]);
+        assert_eq!(Marked::new(issues(1..=51), pulls(1..=1)), refused);
+        let one = PullNumber::of(1).unwrap();
+        let twice = Marked::new(issues(1..=1), [one, one]);
         assert_eq!(
             twice,
             Err("marked: !1 is among the pull requests twice".to_owned())
@@ -3361,15 +3359,16 @@ console.log(JSON.stringify({ entries, results }));
 
     #[test]
     fn a_mark_made_again_is_taken_off_and_an_issue_and_a_pull_request_of_one_number_are_two() {
-        let one = NonZeroU32::MIN;
+        let issue = IssueNumber::of(1).unwrap();
+        let pull = PullNumber::of(1).unwrap();
         let mut marked = Marked::default();
-        marked.toggle(Item::Issue(one));
-        marked.toggle(Item::Pull(one));
-        assert_eq!(marked, Marked::new([one], [one]).unwrap());
-        marked.toggle(Item::Issue(one));
+        marked.toggle(Item::Issue(issue));
+        marked.toggle(Item::Pull(pull));
+        assert_eq!(marked, Marked::new([issue], [pull]).unwrap());
+        marked.toggle(Item::Issue(issue));
         assert_eq!(
             marked,
-            Marked::new([], [one]).unwrap(),
+            Marked::new([], [pull]).unwrap(),
             "a second mark takes it off"
         );
         marked.retain(|item| matches!(item, Item::Issue(_)));

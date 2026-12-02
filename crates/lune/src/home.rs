@@ -1,11 +1,9 @@
 use std::collections::HashMap;
-#[cfg(test)]
-use std::num::NonZeroU32;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use lune_domain::projects::{Dir, ProjectId};
-use lune_protocol::github::{self, Mergeability};
+use lune_protocol::github::Mergeability;
 use lune_protocol::said::Said;
 use luned::asks::Marked;
 use luned::headless::Harness;
@@ -491,12 +489,8 @@ impl Home {
             .issues()
             .open()
             .iter()
-            .map(|it| github::IssueNumber::new(it.number).width())
-            .chain(
-                work.pulls()
-                    .iter()
-                    .map(|it| github::PullNumber::new(it.number).width()),
-            )
+            .map(|it| it.number.width())
+            .chain(work.pulls().iter().map(|it| it.number.width()))
             .max()
             .unwrap_or(0);
         let (mut lines, mut at) = (Vec::new(), None);
@@ -534,7 +528,7 @@ impl Home {
             } else {
                 Side::Plain(pull.branch.as_str())
             };
-            let pull_label = github::PullNumber::new(pull.number).to_string();
+            let pull_label = pull.number.to_string();
             lines.push(row(
                 width,
                 (here, marked),
@@ -564,7 +558,7 @@ impl Home {
             at = at.or(here.then_some(lines.len()));
             let marked = self.marked.contains(&Item::Issue(issue.number));
             let side = issue.labels.join(", ");
-            let issue_label = github::IssueNumber::new(issue.number).to_string();
+            let issue_label = issue.number.to_string();
             lines.push(row(
                 width,
                 (here, marked),
@@ -742,12 +736,16 @@ fn row(
 #[cfg(test)]
 mod tests {
 
-    use luned::work::{Issue, More, Pull};
+    use luned::work::{Issue, IssueNumber, More, Pull, PullNumber};
 
     use super::*;
 
-    fn number(at: u32) -> NonZeroU32 {
-        NonZeroU32::new(at).unwrap()
+    fn issue_num(at: u32) -> IssueNumber {
+        IssueNumber::of(at).unwrap()
+    }
+
+    fn pull_num(at: u32) -> PullNumber {
+        PullNumber::of(at).unwrap()
     }
 
     fn said(text: &str) -> Said {
@@ -756,12 +754,12 @@ mod tests {
 
     fn work(issues: &[(u32, &str, &[&str])], pulls: &[(u32, &str, &str, bool)]) -> Listed {
         let issues = issues.iter().map(|(at, title, labels)| Issue {
-            number: number(*at),
+            number: issue_num(*at),
             title: (*title).to_owned(),
             labels: labels.iter().map(|it| (*it).to_owned()).collect(),
         });
         let pulls = pulls.iter().map(|(at, title, branch, draft)| Pull {
-            number: number(*at),
+            number: pull_num(*at),
             title: (*title).to_owned(),
             draft: *draft,
             branch: said(branch),
@@ -843,13 +841,13 @@ mod tests {
         press(&mut home, KeyCode::Tab);
         assert_eq!(
             home.marked,
-            Marked::new([number(507)], [number(524)]).unwrap()
+            Marked::new([issue_num(507)], [pull_num(524)]).unwrap()
         );
         press(&mut home, KeyCode::Up);
         press(&mut home, KeyCode::BackTab);
         assert_eq!(
             home.marked,
-            Marked::new([], [number(524)]).unwrap(),
+            Marked::new([], [pull_num(524)]).unwrap(),
             "a second mark takes it off"
         );
         press(&mut home, KeyCode::Down);
@@ -923,7 +921,7 @@ mod tests {
         press(&mut home, KeyCode::Tab);
         assert_eq!(
             home.marked,
-            Marked::new([number(507)], [number(524)]).unwrap()
+            Marked::new([issue_num(507)], [pull_num(524)]).unwrap()
         );
         home.relist(now + AGAIN * 2);
         home.listed(Err("HTTP 502".to_owned()), now + AGAIN * 2);
@@ -938,18 +936,18 @@ mod tests {
         );
         assert_eq!(
             home.marked,
-            Marked::new([], [number(524)]).unwrap(),
+            Marked::new([], [pull_num(524)]).unwrap(),
             "#507 was closed"
         );
         assert_eq!(
             home.cursor,
-            Some(Item::Issue(number(98))),
+            Some(Item::Issue(issue_num(98))),
             "the cursor stays on its row"
         );
         press(&mut home, KeyCode::Down);
         assert_eq!(
             home.cursor,
-            Some(Item::Issue(number(98))),
+            Some(Item::Issue(issue_num(98))),
             "and no further than the last"
         );
     }
@@ -960,7 +958,7 @@ mod tests {
         let (mut home, now) = (home(), Instant::now());
         home.listed(Ok(listed()), now);
         press(&mut home, KeyCode::Down);
-        assert_eq!(home.cursor, Some(Item::Issue(number(507))));
+        assert_eq!(home.cursor, Some(Item::Issue(issue_num(507))));
         home.relist(now + AGAIN);
         let pulls = [
             (545, "Fresh", "issue-544", false),
@@ -971,19 +969,19 @@ mod tests {
         home.listed(Ok(work(&issues, &pulls)), now + AGAIN);
         assert_eq!(
             home.cursor,
-            Some(Item::Issue(number(507))),
+            Some(Item::Issue(issue_num(507))),
             "a row above came, and the cursor kept #507"
         );
         press(&mut home, KeyCode::Tab);
-        assert_eq!(home.marked, Marked::new([number(507)], []).unwrap());
-        assert_eq!(home.cursor, Some(Item::Issue(number(98))));
+        assert_eq!(home.marked, Marked::new([issue_num(507)], []).unwrap());
+        assert_eq!(home.cursor, Some(Item::Issue(issue_num(98))));
         press(&mut home, KeyCode::Up);
         home.relist(now + AGAIN * 2);
         let issues: [(u32, &str, &[&str]); 1] = [(98, "Menu says no", &[])];
         home.listed(Ok(work(&issues, &pulls)), now + AGAIN * 2);
         assert_eq!(
             home.cursor,
-            Some(Item::Issue(number(98))),
+            Some(Item::Issue(issue_num(98))),
             "#507 closed, and #98 took its place"
         );
         assert_eq!(home.marked, Marked::default());
@@ -993,7 +991,7 @@ mod tests {
     fn a_repository_with_its_issues_off_lists_its_pull_requests_and_says_its_issues_are_off() {
         let (mut home, now) = (home(), Instant::now());
         let pull = Pull {
-            number: number(524),
+            number: pull_num(524),
             title: "Say view, not pane".to_owned(),
             draft: false,
             branch: said("issue-511"),
@@ -1015,11 +1013,11 @@ mod tests {
         );
         assert_eq!(lines[5..7], [" Issues", ISSUES_OFF]);
         press(&mut home, KeyCode::Tab);
-        assert_eq!(home.marked, Marked::new([], [number(524)]).unwrap());
+        assert_eq!(home.marked, Marked::new([], [pull_num(524)]).unwrap());
         press(&mut home, KeyCode::Down);
         assert_eq!(
             home.cursor,
-            Some(Item::Pull(number(524))),
+            Some(Item::Pull(pull_num(524))),
             "no issue is listed to go down to"
         );
     }
@@ -1028,7 +1026,7 @@ mod tests {
     fn a_full_list_says_there_are_more_and_a_project_off_github_says_it_lists_nothing() {
         let (mut home, now) = (home(), Instant::now());
         let issues = (1..=50).map(|at| Issue {
-            number: number(at),
+            number: issue_num(at),
             title: "many".to_owned(),
             labels: vec![],
         });
@@ -1256,7 +1254,7 @@ mod tests {
         let (mut home, now) = (home(), Instant::now());
         let pulls = vec![
             Pull {
-                number: number(524),
+                number: pull_num(524),
                 title: "Fix merge".to_owned(),
                 draft: false,
                 branch: said("issue-511"),
@@ -1264,7 +1262,7 @@ mod tests {
                 mergeability: Some(Mergeability::Conflicting),
             },
             Pull {
-                number: number(526),
+                number: pull_num(526),
                 title: "Clean change".to_owned(),
                 draft: false,
                 branch: said("issue-520"),

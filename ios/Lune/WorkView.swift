@@ -22,7 +22,7 @@ struct WorkView: View {
                     case .open(let shown, let more):
                         ForEach(shown, id: \.number) { issue in
                             Marking(
-                                kind: .issue, number: issue.number, title: issue.title,
+                                number: issue.number, title: issue.title,
                                 detail: issue.labels.joined(separator: ", "),
                                 marked: marks(\.issues))
                         }
@@ -45,7 +45,7 @@ struct WorkView: View {
                             "\(pull.branch)\(author)",
                         ].compactMap { $0 }.joined(separator: " · ")
                         Marking(
-                            kind: .pull, number: pull.number, title: pull.title,
+                            number: pull.number, title: pull.title,
                             detail: detail,
                             marked: marks(\.pulls))
                     }
@@ -85,7 +85,9 @@ struct WorkView: View {
         .task { await load() }
     }
 
-    private func marks(_ kind: WritableKeyPath<Listing, Set<UInt32>>) -> Binding<Set<UInt32>> {
+    private func marks<Number: Hashable>(
+        _ kind: WritableKeyPath<Listing, Set<Number>>
+    ) -> Binding<Set<Number>> {
         Binding(
             get: { listing?[keyPath: kind] ?? [] },
             set: { listing?[keyPath: kind] = $0 })
@@ -104,8 +106,8 @@ struct WorkView: View {
 
 private struct Listing {
     let listed: Listed
-    var issues: Set<UInt32>
-    var pulls: Set<UInt32>
+    var issues: Set<IssueNumber>
+    var pulls: Set<PullNumber>
 
     init(_ listed: Listed, keeping kept: Listing?) {
         self.listed = listed
@@ -115,47 +117,44 @@ private struct Listing {
 
     var marks: Bool { !issues.isEmpty || !pulls.isEmpty }
 
-    var marked: Marked { Marked(issues: issues.sorted(), pulls: pulls.sorted()) }
-}
-
-private enum WorkKind {
-    case issue
-    case pull
-
-    func format(_ number: UInt32) -> String {
-        precondition(number > 0, "work item number must be non-zero")
-        switch self {
-        case .issue: return issueNumber(number: number)
-        case .pull: return pullNumber(number: number)
-        }
+    var marked: Marked {
+        Marked(
+            issues: issues.sorted { $0.raw() < $1.raw() },
+            pulls: pulls.sorted { $0.raw() < $1.raw() })
     }
 }
 
+private protocol WorkItemNumber: Hashable {
+    func label() -> String
+}
+
+extension IssueNumber: WorkItemNumber {}
+extension PullNumber: WorkItemNumber {}
+
 extension Marked {
     fileprivate var asked: String {
-        let named = issues.map(WorkKind.issue.format) + pulls.map(WorkKind.pull.format)
+        let named = issues.map { $0.label() } + pulls.map { $0.label() }
         return "Tackle \(named.joined(separator: ", "))"
     }
 }
 
 extension Listed {
-    fileprivate var issueNumbers: Set<UInt32> {
+    fileprivate var issueNumbers: Set<IssueNumber> {
         guard case .work(.open(let shown, _), _, _) = self else { return [] }
         return Set(shown.map(\.number))
     }
 
-    fileprivate var pullNumbers: Set<UInt32> {
+    fileprivate var pullNumbers: Set<PullNumber> {
         guard case .work(_, let shown, _) = self else { return [] }
         return Set(shown.map(\.number))
     }
 }
 
-private struct Marking: View {
-    let kind: WorkKind
-    let number: UInt32
+private struct Marking<Number: WorkItemNumber>: View {
+    let number: Number
     let title: String
     let detail: String
-    @Binding var marked: Set<UInt32>
+    @Binding var marked: Set<Number>
 
     var body: some View {
         Button {
@@ -169,7 +168,7 @@ private struct Marking: View {
                 Image(systemName: marked.contains(number) ? "checkmark.circle.fill" : "circle")
                     .accessibilityLabel(marked.contains(number) ? "Marked" : "Not marked")
                 VStack(alignment: .leading) {
-                    Text("\(kind.format(number)) \(title)")
+                    Text("\(number.label()) \(title)")
                     if !detail.isEmpty {
                         Text(detail).font(.caption).foregroundStyle(Palette.mute)
                     }

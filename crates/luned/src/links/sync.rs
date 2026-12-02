@@ -72,7 +72,7 @@ fn remote_of(dir: &str, link: &Link) -> Result<Option<String>, String> {
 }
 
 fn viewed(link: &Link) -> Result<Viewed, String> {
-    let number = link.number.to_string();
+    let number = link.number().to_string();
     let repository = format!("{GITHUB}/{}", link.repository());
     let mut gh = Command::new("gh");
     gh.args([

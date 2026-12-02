@@ -773,7 +773,7 @@ fn a_plan_does_not_need_the_directory_it_runs_in() {
             .into_inner()
             .message()
             .await;
-        let plan: Plan = answer.unwrap().unwrap().into();
+        let plan = Plan::try_from(answer.unwrap().unwrap()).unwrap();
         let goes: Vec<&str> = plan.goes.iter().map(|goes| goes.branch.as_str()).collect();
         assert_eq!(goes, ["one"]);
     });
@@ -822,27 +822,31 @@ fn a_plan_keeps_each_worktree_a_lune_runs_from_and_not_luned_s() {
         let mut daemon: DaemonClient<_> = luned::connect(&folder, PATIENT).await.unwrap();
         let main = Directory::parse(repository.at("main").display().to_string()).unwrap();
         let answer = daemon.prunes(prunes::asked(None, &main)).await;
-        let all: Plan = answer
-            .unwrap()
-            .into_inner()
-            .message()
-            .await
-            .unwrap()
-            .unwrap()
-            .into();
+        let all = Plan::try_from(
+            answer
+                .unwrap()
+                .into_inner()
+                .message()
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let goes: Vec<&str> = all.goes.iter().map(|goes| goes.branch.as_str()).collect();
         assert_eq!(goes, ["one", "two"], "luned's own directory keeps nothing");
 
         let mut lune = a_lune_in(&host, &repository.at("two"));
         let answer = daemon.prunes(prunes::asked(None, &main)).await;
-        let plan: Plan = answer
-            .unwrap()
-            .into_inner()
-            .message()
-            .await
-            .unwrap()
-            .unwrap()
-            .into();
+        let plan = Plan::try_from(
+            answer
+                .unwrap()
+                .into_inner()
+                .message()
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let goes: Vec<&str> = plan.goes.iter().map(|goes| goes.branch.as_str()).collect();
         assert_eq!(goes, ["one"]);
         let kept: Vec<(&str, &str)> = plan
@@ -903,7 +907,7 @@ fn the_daemon_deletes_only_what_it_would_plan_itself() {
             folder: repository.at(name).display().to_string(),
             branch: name.to_owned(),
             head: head.to_owned(),
-            number: 1,
+            number: lune_protocol::github::PullNumber::of(1).unwrap(),
             remote: remote.map(|branch| RemoteBranch {
                 remote: "origin".to_owned(),
                 branch: branch.to_owned(),
@@ -1027,7 +1031,7 @@ fn what_was_agreed_goes_in_whatever_order_it_is_told() {
             .into_inner()
             .message()
             .await;
-        let plan: Plan = answer.unwrap().unwrap().into();
+        let plan = Plan::try_from(answer.unwrap().unwrap()).unwrap();
         let mut told = prunes::told(None, &main, &plan.deletes());
         told.agreed.reverse();
         let answer = daemon
@@ -1160,7 +1164,7 @@ fn a_far_row_lists_and_deletes_on_its_own_machine() {
             .into_inner()
             .message()
             .await;
-        let plan: Plan = answer.unwrap().unwrap().into();
+        let plan = Plan::try_from(answer.unwrap().unwrap()).unwrap();
         let goes: Vec<&str> = plan.goes.iter().map(|goes| goes.branch.as_str()).collect();
         assert_eq!(goes, ["one"]);
         assert_eq!(plan.kept[0].why, "it has a view");

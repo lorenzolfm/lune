@@ -4559,7 +4559,7 @@ impl FlowRegistry {
         worktree: WorktreeId,
         page: &PullPage,
         ticket: (u64, WorktreeId),
-    ) -> (Option<(std::num::NonZeroU32, bool)>, usize) {
+    ) -> (Option<(lune_protocol::github::PullNumber, bool)>, usize) {
         assert!(self.flows.len() <= FLOWS_MAX);
         let mut holder = None;
         let mut ahead_count = 0_usize;
@@ -4587,9 +4587,11 @@ impl FlowRegistry {
         (holder, ahead_count)
     }
 
-    fn describe_ahead(holder: Option<(std::num::NonZeroU32, bool)>, ahead_count: usize) -> String {
-        let first = |number: std::num::NonZeroU32, asks| {
-            let pull = lune_protocol::github::PullNumber::new(number);
+    fn describe_ahead(
+        holder: Option<(lune_protocol::github::PullNumber, bool)>,
+        ahead_count: usize,
+    ) -> String {
+        let first = |pull: lune_protocol::github::PullNumber, asks| {
             if asks {
                 format!("{pull} lands first, once you merge it")
             } else {

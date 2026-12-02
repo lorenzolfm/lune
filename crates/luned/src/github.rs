@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_protocol::github::{
-    Issue, IssuePage, IssueState, Mergeability, NameWithOwner, Others, PullPage, PullRequest,
-    State, Verdict,
+    Issue, IssuePage, IssueState, Mergeability, NameWithOwner, Others, PullNumber, PullPage,
+    PullRequest, State, Verdict,
 };
 use lune_protocol::said;
 use serde::Deserialize;
@@ -504,7 +504,7 @@ impl Asker {
         dir: &str,
         repository: &Directory,
         branch: &str,
-    ) -> Result<Option<NonZeroU32>, String> {
+    ) -> Result<Option<PullNumber>, String> {
         let found = in_parent(dir, repository, branch, &self.forks)?;
         let open = |found: &Pulled| found.pull_request.is_open();
         Ok(found.filter(open).map(|found| found.pull_request.number()))
@@ -535,8 +535,8 @@ struct Numbered {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Based {
-    Open(NonZeroU32),
-    Merged(NonZeroU32),
+    Open(PullNumber),
+    Merged(PullNumber),
     Neither,
 }
 
@@ -562,8 +562,8 @@ pub fn based_on(dir: &str, repository: &RepositoryName, branch: &str) -> Result<
         .iter()
         .find(|pull| matches!(pull.state, Stands::Merged));
     Ok(match (open, merged) {
-        (Some(open), _) => Based::Open(open.number),
-        (None, Some(merged)) => Based::Merged(merged.number),
+        (Some(open), _) => Based::Open(PullNumber::new(open.number)),
+        (None, Some(merged)) => Based::Merged(PullNumber::new(merged.number)),
         (None, None) => Based::Neither,
     })
 }

@@ -1130,7 +1130,11 @@ impl Daemon for Host {
             let answer = daemon.prune(told).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let agreed: BTreeSet<prunes::Deleting> = agreed.into_iter().map(Into::into).collect();
+        let agreed: BTreeSet<prunes::Deleting> = agreed
+            .into_iter()
+            .map(prunes::Deleting::try_from)
+            .collect::<Result<_, _>>()
+            .map_err(Status::invalid_argument)?;
         let core = self.core.clone();
         let answer = late(move || {
             let occupied = || {

@@ -615,7 +615,7 @@ fn the_phone_plans_a_prune_and_deletes_what_it_agreed_to_once_the_plan_stands() 
     let mine_at = repository.at("mine").to_str().unwrap().to_owned();
     assert_eq!(
         goes.iter()
-            .map(|it| (it.folder.as_str(), it.number))
+            .map(|it| (it.folder.as_str(), it.number.raw()))
             .collect::<Vec<_>>(),
         [(mine_at.as_str(), 1)]
     );
@@ -892,8 +892,8 @@ fn the_phone_asks_in_turns_and_tackles_what_it_marked() {
     );
 
     let these = Marked {
-        issues: vec![7],
-        pulls: vec![12],
+        issues: vec![lune_phone::IssueNumber::of(7).unwrap()],
+        pulls: vec![lune_phone::PullNumber::of(12).unwrap()],
     };
     let tackled = phone
         .core
