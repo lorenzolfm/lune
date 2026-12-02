@@ -1,6 +1,8 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
+use crate::pty::Device;
+
 #[cfg(target_os = "linux")]
 #[path = "process/linux.rs"]
 mod os;
@@ -65,6 +67,9 @@ pub struct ProcessId(NonZeroU32);
 impl ProcessId {
     #[must_use]
     pub const fn new(raw: u32) -> Option<ProcessId> {
+        if raw > i32::MAX.cast_unsigned() {
+            return None;
+        }
         match NonZeroU32::new(raw) {
             Some(pid) => Some(ProcessId(pid)),
             None => None,
@@ -72,14 +77,27 @@ impl ProcessId {
     }
 
     #[must_use]
+    pub const fn from_signed(raw: i32) -> Option<ProcessId> {
+        if raw <= 0 {
+            return None;
+        }
+        Self::new(raw.cast_unsigned())
+    }
+
+    #[must_use]
     pub fn of(pid: rustix::process::Pid) -> ProcessId {
-        let raw = u32::try_from(pid.as_raw_nonzero().get()).expect("a Unix pid is positive");
-        ProcessId(NonZeroU32::new(raw).expect("a Unix pid is non-zero"))
+        Self::from_signed(pid.as_raw_nonzero().get()).expect("a Unix pid is positive")
     }
 
     #[must_use]
     pub const fn get(self) -> u32 {
         self.0.get()
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    #[must_use]
+    pub const fn as_signed(self) -> i32 {
+        self.0.get().cast_signed()
     }
 }
 
@@ -120,7 +138,7 @@ pub struct Process {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Terminal {
-    pub device: u64,
+    pub device: Device,
     pub front: Option<Group>,
 }
 
@@ -130,6 +148,9 @@ pub struct Group(NonZeroU32);
 impl Group {
     #[must_use]
     pub const fn new(raw: u32) -> Option<Group> {
+        if raw > i32::MAX.cast_unsigned() {
+            return None;
+        }
         match NonZeroU32::new(raw) {
             Some(group) => Some(Group(group)),
             None => None,
@@ -195,8 +216,7 @@ mod tests {
         let read = process(child_pid).expect("the child reads");
         assert_eq!(read.parent, Some(pid(std::process::id())));
         assert!(["sh", "bash"].contains(&read.name.as_str()), "{read:?}");
-        let raw =
-            rustix::process::Pid::from_raw(child_pid.get().cast_signed()).expect("a pid is not 0");
+        let raw = rustix::process::Pid::from_raw(child_pid.as_signed()).expect("a pid is not 0");
         rustix::process::kill_process(raw, rustix::process::Signal::STOP).expect("it stops");
         eventually("it reads as stopped", || {
             process(child_pid).filter(|read| read.stopped)
@@ -277,6 +297,30 @@ mod tests {
             .write_all(b"\n")
             .expect("it reads a line");
         child.wait().expect("it ends");
+    }
+
+    #[test]
+    fn negative_and_zero_ids_and_groups_read_as_none() {
+        assert_eq!(ProcessId::new(0), None);
+        assert_eq!(ProcessId::new(u32::MAX), None);
+        assert_eq!(ProcessId::new(i32::MIN.cast_unsigned()), None);
+        assert_eq!(ProcessId::from_signed(0), None);
+        assert_eq!(ProcessId::from_signed(-1), None);
+        assert_eq!(ProcessId::from_signed(i32::MIN), None);
+        assert_eq!(ProcessId::new(1).map(ProcessId::as_signed), Some(1));
+        assert_eq!(
+            ProcessId::new(i32::MAX.cast_unsigned()).map(ProcessId::as_signed),
+            Some(i32::MAX)
+        );
+
+        assert_eq!(Group::new(0), None);
+        assert_eq!(Group::new(u32::MAX), None);
+        assert_eq!(Group::new(i32::MIN.cast_unsigned()), None);
+        assert_eq!(Group::new(1).map(|group| group.leader().get()), Some(1));
+        assert_eq!(
+            Group::new(i32::MAX.cast_unsigned()).map(|group| group.leader().get()),
+            Some(i32::MAX.cast_unsigned())
+        );
     }
 
     #[test]
