@@ -19,7 +19,7 @@ use luned::checks::{self, Failed, Failing, Log, PullPage};
 use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::{self, Filed, Filing, Remote, Unfiled};
-use luned::links::{Pasted, Ready, Unready};
+use luned::links::{Pasted, Progress, Ready, Unready};
 use luned::printed::{self, Kept, Printed};
 use luned::program::Wanted;
 use luned::prunes::{self, Deleting, Plan, Pruned};
@@ -244,10 +244,14 @@ impl Luned {
         })
     }
 
-    pub fn paste(&mut self, pasted: &Pasted) -> Result<Ready<usize>, Unready> {
+    pub fn paste(
+        &mut self,
+        pasted: &Pasted,
+        told: impl FnMut(Progress),
+    ) -> Result<Ready<usize>, Unready> {
         let (patience, daemon, on) = (self.patience, self.daemon.clone(), self.on.destination());
         self.tasks
-            .block_on(pasted.ready_through(&daemon, on, patience))
+            .block_on(pasted.ready_through(&daemon, on, patience, told))
     }
 
     pub fn issue_remotes(&mut self, dir: &Directory) -> Result<Vec<Remote>, String> {

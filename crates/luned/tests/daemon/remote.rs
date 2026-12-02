@@ -28,7 +28,9 @@ use luned::asks::{Asked, ReviewAsk, Step, Turn};
 use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::Filed;
-use luned::links::{self, At, Link, Pasted, Readied, Ready, Unready, Wanted, Work};
+use luned::links::{
+    self, At, Link, Pasted, Progress, Readied, Ready, Telling, Unready, Wanted, Work,
+};
 use luned::transcripts::SessionId;
 use luned::{ALONE, Daemon, Directory, KEPT, SWEEP, release};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
@@ -2109,9 +2111,10 @@ fn a_daemon_that_starts_takes_away_the_files_past_their_day() {
 }
 
 async fn pasted_on(daemon: &mut Daemon, on: &str, pasted: &Pasted) -> Result<Ready<usize>, Status> {
-    let request = pasted.asked(Some(On {
+    let on = Some(On {
         destination: on.to_owned(),
-    }));
+    });
+    let request = pasted.asked(on, Telling::Quiet);
     let mut answer = daemon.paste(request).await?.into_inner();
     let ready = answer.message().await?.expect("an answer");
     assert_eq!(
@@ -2195,9 +2198,10 @@ fn a_link_pasted_on_another_machine_s_row_is_found_and_made_there() {
             "the clone zoxide knows, with no view in it"
         );
 
-        let mut relative = session.asked(Some(On {
+        let on = Some(On {
             destination: "far".to_owned(),
-        }));
+        });
+        let mut relative = session.asked(on, Telling::Quiet);
         relative.worked[1].dir = "n/main".to_owned();
         let relative = daemon.paste(relative).await.unwrap_err();
         assert_eq!(relative.code(), Code::InvalidArgument, "{relative:?}");
@@ -2207,6 +2211,59 @@ fn a_link_pasted_on_another_machine_s_row_is_found_and_made_there() {
         assert_eq!(nowhere.code(), Code::FailedPrecondition, "{nowhere:?}");
         assert_eq!(far.gh.issues().len(), 2);
     });
+}
+
+#[test]
+fn a_paste_through_another_machine_tells_what_its_luned_does_until_it_answers() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = scratch.path().canonicalize().unwrap();
+    let clone = clone_with_issue_7(&far, &scratch);
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut told: Vec<Progress> = Vec::new();
+    let ready = runtime.block_on(async {
+        let luned::Reached::Matched(daemon) = luned::reach(&folder).await.unwrap() else {
+            panic!("the own build did not match");
+        };
+        let issue = Link::parse("https://github.com/o/n/issues/7").unwrap();
+        let pasted = Pasted::new(Work::Link(issue), Vec::new());
+        let far = Some(&"far".parse().unwrap());
+        pasted
+            .ready_through(&daemon, far, PATIENT, |now| told.push(now))
+            .await
+    });
+    let ready = ready.unwrap();
+    assert_eq!(ready.at, At::Unopened);
+    assert!(clone.join("issue-7").join(".git").is_file());
+    let begun = |said: &str| {
+        told.iter()
+            .position(|it| it.now().iter().any(|it| it.as_str() == said))
+    };
+    let looking = begun("looking for a clone of o/n").expect("it looked for the clone");
+    let asking = begun("asking GitHub what #7 is").expect("it asked GitHub");
+    let making = begun("making the worktree").expect("it made the worktree");
+    assert!(looking < asking && asking < making, "{told:?}");
+    let branched = told
+        .iter()
+        .flat_map(Progress::now)
+        .any(|said| said.starts_with("making the branch issue-7 from "));
+    assert!(branched, "{told:?}");
+    assert_eq!(
+        told.last(),
+        Some(&Progress::default()),
+        "nothing is left being done, and nothing stopped"
+    );
 }
 
 #[test]
@@ -2525,7 +2582,7 @@ fn ssh_says_what_host_a_remote_names_and_is_asked_of_no_option() {
         ];
         for (dir, code, says) in answers {
             let view = view_in(dir);
-            let asked = Pasted::new(link.clone(), vec![view]).asked(None);
+            let asked = Pasted::new(link.clone(), vec![view]).asked(None, Telling::Quiet);
             let mut answer = daemon.paste(asked).await.unwrap().into_inner();
             let why = answer.message().await.unwrap_err();
             assert_eq!(why.code(), code, "{why:?}");
@@ -2615,7 +2672,10 @@ fn pasted_here(host: &Host, pasted: &Pasted) -> Result<Ready<usize>, Status> {
         .unwrap();
     runtime.block_on(async {
         let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
-        let mut answer = daemon.paste(pasted.asked(None)).await?.into_inner();
+        let mut answer = daemon
+            .paste(pasted.asked(None, Telling::Quiet))
+            .await?
+            .into_inner();
         let ready = answer.message().await?.expect("an answer");
         Ok(pasted.answered(ready).expect("an answer lune reads"))
     })
@@ -3171,6 +3231,7 @@ fn a_machine_whose_answer_stalls_may_have_made_the_worktree() {
                 &daemon,
                 Some(&"far".parse().unwrap()),
                 luned::Answer::of(GIVES_UP),
+                drop,
             )
             .await
     });
@@ -3475,7 +3536,7 @@ fn a_worktree_where_an_issue_s_would_go_is_said_to_have_moved_off_its_branch() {
         });
         let older = PasteRequest {
             reads_moved_off: false,
-            ..other.asked(on)
+            ..other.asked(on, Telling::Quiet)
         };
         let mut answer = daemon.paste(older).await.unwrap().into_inner();
         let refused = answer.message().await.unwrap_err();
@@ -3593,7 +3654,7 @@ fn a_worktree_where_a_pull_request_s_would_go_is_taken_off_its_head_branch() {
         });
         let older = PasteRequest {
             reads_moved_off: false,
-            ..w.asked(on)
+            ..w.asked(on, Telling::Quiet)
         };
         let mut answer = daemon.paste(older).await.unwrap().into_inner();
         let refused = answer.message().await.unwrap_err();

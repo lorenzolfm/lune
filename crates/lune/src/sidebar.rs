@@ -69,10 +69,11 @@ use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
+use crate::making::{Making, Shown, Unmade};
 use crate::menu::{
     self, AllKeys, Begun, Briefed, Choice, Context, Cwd, Did, Done, Focus, Folder, Hint,
-    InteractiveMenu, Label, Menu, MenuId, Origin, ProjectTarget, PullTarget, Pulls, Ran, Rename,
-    Top, ViewKind, ViewRow, WaitingMenu, Wants, WorktreeRow,
+    InteractiveMenu, Label, Menu, MenuId, Origin, ProjectTarget, PullTarget, PullWants, Pulling,
+    Pulls, Ran, Rename, Top, ViewKind, ViewRow, WaitingMenu, Wants, Watched, WorktreeRow,
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
@@ -81,7 +82,7 @@ use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
 use crate::prune;
-use crate::pull::{Found, Link, Others, Wanted, Work, Worked};
+use crate::pull::{Asking, Found, Link, Others, Progress, Wanted, Work, Worked};
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
@@ -124,6 +125,12 @@ const MOON: &str = "☾";
 const PROJECT_DOT: &str = "●";
 const MACHINE_LEAD: usize = 5;
 const MISSING: &str = " missing";
+
+const UNMADE: &str = "✗";
+
+const BEING_MADE: &str = " · being made";
+
+const NOT_MADE: &str = " · not made";
 const NO_PROJECTS: &str = "no projects";
 const BROWSER_LABEL: &str = "browser";
 const COMPUTER: &str = "\u{f108}";
@@ -135,6 +142,8 @@ pub const ROWS_MAX: usize = 8192;
 const FILING_MAX: usize = 64;
 const PAUSED_NOTES_MAX: usize = 3;
 const WORKING_MAX: usize = 64;
+
+const MAKINGS_MAX: usize = 8;
 const NOTES_SPINNERS_MAX: usize = FILING_MAX + WORKING_MAX + 1;
 const NOTES_LINES_MAX: usize = ROWS_MAX;
 const TALLIES_MAX: usize = 3;
@@ -519,6 +528,7 @@ pub enum Spot {
     Machine(Machine),
     Local(Place),
     Remote(Destination, Place),
+    Making(Machine, MenuId),
 }
 
 impl Spot {
@@ -531,7 +541,7 @@ impl Spot {
 
     fn machine(&self) -> Machine {
         match self {
-            Spot::Machine(machine) => machine.clone(),
+            Spot::Machine(machine) | Spot::Making(machine, _) => machine.clone(),
             Spot::Local(_) => Machine::Local,
             Spot::Remote(destination, _) => Machine::Remote(destination.clone()),
         }
@@ -539,7 +549,9 @@ impl Spot {
 
     fn is_on(&self, machine: &Machine) -> bool {
         match (self, machine) {
-            (Spot::Machine(spot_machine), machine) => spot_machine == machine,
+            (Spot::Machine(spot_machine) | Spot::Making(spot_machine, _), machine) => {
+                spot_machine == machine
+            }
             (Spot::Local(_), Machine::Local) => true,
             (Spot::Remote(destination, _), Machine::Remote(other)) => destination == other,
             (Spot::Local(_), Machine::Remote(_)) | (Spot::Remote(..), Machine::Local) => false,
@@ -548,7 +560,7 @@ impl Spot {
 
     fn place(&self) -> Option<&Place> {
         match self {
-            Spot::Machine(_) => None,
+            Spot::Machine(_) | Spot::Making(..) => None,
             Spot::Local(place) | Spot::Remote(_, place) => Some(place),
         }
     }
@@ -575,7 +587,7 @@ impl Spot {
 
     fn placed(self) -> Option<(Machine, Place)> {
         match self {
-            Spot::Machine(_) => None,
+            Spot::Machine(_) | Spot::Making(..) => None,
             Spot::Local(place) => Some((Machine::Local, place)),
             Spot::Remote(destination, place) => Some((Machine::Remote(destination), place)),
         }
@@ -1052,6 +1064,13 @@ enum Row {
         label: String,
         hits: Vec<usize>,
     },
+    Making {
+        machine: Machine,
+        menu: MenuId,
+        of: String,
+        failed: bool,
+        here: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1279,6 +1298,7 @@ impl Row {
                 Spot::on(machine, Place::Worktree(place.clone()))
             }
             Row::View { machine, place, .. } => Spot::on(machine, Place::View(place.clone())),
+            Row::Making { machine, menu, .. } => Spot::Making(machine.clone(), *menu),
         }
     }
 
@@ -1301,12 +1321,15 @@ impl Row {
                 spot.is_on(machine)
                     && matches!(spot.place(), Some(Place::View(other)) if other == place)
             }
+            Row::Making { machine, menu, .. } => {
+                matches!(spot, Spot::Making(on, of) if on == machine && of == menu)
+            }
         }
     }
 
     fn gap(&self) -> usize {
         match self {
-            Row::Project { .. } => 1,
+            Row::Project { .. } | Row::Making { .. } => 1,
             Row::Machine { .. } | Row::Worktree { .. } | Row::View { .. } => 0,
         }
     }
@@ -1314,7 +1337,7 @@ impl Row {
     fn own(&self) -> usize {
         match self {
             Row::Worktree { named, flow, .. } => named.height() + usize::from(flow.is_some()),
-            Row::Machine { .. } | Row::Project { .. } | Row::View { .. } => 1,
+            Row::Machine { .. } | Row::Project { .. } | Row::View { .. } | Row::Making { .. } => 1,
         }
     }
 
@@ -1338,6 +1361,7 @@ impl Row {
             Row::View { marked, .. } => marked
                 .as_ref()
                 .is_some_and(|marked| marked.mark == Mark::Busy),
+            Row::Making { failed, .. } => !failed,
         }
     }
 
@@ -1361,6 +1385,7 @@ impl Row {
             Row::View { marked, .. } => marked
                 .as_ref()
                 .is_some_and(|marked| marked.mark.needs_you()),
+            Row::Making { failed, .. } => *failed,
         }
     }
 
@@ -1368,7 +1393,7 @@ impl Row {
         match self {
             Row::Machine { away, .. } => away.as_ref().and_then(|away| away.said().1),
             Row::View { marked, .. } => marked.as_ref().and_then(|marked| marked.since),
-            Row::Project { .. } | Row::Worktree { .. } => None,
+            Row::Project { .. } | Row::Worktree { .. } | Row::Making { .. } => None,
         }
     }
 }
@@ -2227,13 +2252,62 @@ pub enum Asked {
         order: Reorder,
         ticket: u64,
     },
+    Making {
+        menu: MenuId,
+        then: MakingFirst,
+    },
+    ShowMaking(MenuId),
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    Free,
+    Boxed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MakingFirst {
+    Pull(Asking),
+    ResolveIssue {
+        on: Machine,
+        dir: Directory,
+        number: NonZeroU32,
+    },
+}
+
+impl MakingFirst {
+    fn asked(self, menu: MenuId) -> Asked {
+        match self {
+            MakingFirst::Pull(Asking {
+                on,
+                work,
+                wanted,
+                worked,
+                others,
+            }) => Asked::Pull {
+                menu,
+                on,
+                work,
+                wanted,
+                worked,
+                others,
+            },
+            MakingFirst::ResolveIssue { on, dir, number } => Asked::ResolveIssue {
+                menu,
+                on,
+                dir,
+                number,
+            },
+        }
+    }
 }
 
 impl Asked {
     fn menu(&self) -> Option<MenuId> {
         match self {
-            Asked::Prunes { menu, .. }
+            Asked::Making { menu, .. }
+            | Asked::Prunes { menu, .. }
             | Asked::Prune { menu, .. }
             | Asked::Rebase { menu, .. }
             | Asked::Make { menu, .. }
@@ -2270,6 +2344,7 @@ impl Asked {
             | Asked::Ssh(_)
             | Asked::Forget(_)
             | Asked::Move { .. }
+            | Asked::ShowMaking(_)
             | Asked::Quit => None,
         }
     }
@@ -2311,7 +2386,30 @@ impl Taken {
     }
 }
 
+enum MakingHere {
+    Making(MenuId),
+    Unmade(MenuId, Unmade),
+}
+
+impl MakingHere {
+    fn menu(&self) -> MenuId {
+        match self {
+            MakingHere::Making(menu) | MakingHere::Unmade(menu, _) => *menu,
+        }
+    }
+}
+
 const HEADER: usize = 2;
+
+const SAID_BY_MENU: &str = "menu: ";
+
+const MAKING_ASKS: &str = "menu: it asks more of you; paste it again";
+
+const OPENING: &str = "opening the worktree";
+
+const OPENING_AGENT: &str = "opening the worktree and starting its agent";
+
+const OPENING_FLOW: &str = "opening the worktree and starting its flow";
 
 const TRAILING: usize = 1;
 
@@ -2526,6 +2624,8 @@ pub struct SidebarState {
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
     working: BTreeMap<MenuId, WaitingMenu>,
+    making: BTreeMap<MenuId, Making>,
+    making_here: Option<MakingHere>,
     filing: BTreeMap<u64, String>,
     filed: Option<String>,
     menus: Option<MenuId>,
@@ -2777,7 +2877,7 @@ impl Movable {
     fn of(spot: Spot) -> Option<Movable> {
         let machine = spot.machine();
         match spot {
-            Spot::Machine(_) => None,
+            Spot::Machine(_) | Spot::Making(..) => None,
             Spot::Local(place) | Spot::Remote(_, place) => match place {
                 Place::Session(session) => Some(Movable::Project(machine, ProjectRow::of(session))),
                 Place::Worktree(place) => Some(Movable::Worktree(machine, place)),
@@ -3100,10 +3200,6 @@ impl Sidebar {
         let _ = self.edit_if(SidebarState::close_menu);
     }
 
-    pub fn drop_menu(&mut self, menu: MenuId) {
-        let _ = self.edit_if(|state| state.drop_menu(menu));
-    }
-
     pub fn sit(&mut self, seat: Seat, now: SystemTime) {
         let _ = self.edit_if(|state| state.sit(seat, now));
     }
@@ -3372,12 +3468,17 @@ impl Sidebar {
         self.edit(|state| state.pruned(menu, pruned))
     }
 
-    pub fn pulled(&mut self, menu: MenuId, found: Result<Found, String>) -> Asked {
-        self.edit(|state| state.pulled(menu, found))
+    pub fn pulled(&mut self, menu: MenuId, found: Result<Found, String>, room: Room) -> Asked {
+        self.edit(|state| state.pulled(menu, found, room))
     }
 
-    pub fn issue_resolved(&mut self, menu: MenuId, resolved: Result<Link, String>) -> Asked {
-        self.edit(|state| state.issue_resolved(menu, resolved))
+    pub fn issue_resolved(
+        &mut self,
+        menu: MenuId,
+        resolved: Result<Link, String>,
+        room: Room,
+    ) -> Asked {
+        self.edit(|state| state.issue_resolved(menu, resolved, room))
     }
 
     pub fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
@@ -3406,6 +3507,40 @@ impl Sidebar {
 
     pub fn made_for(&mut self, menu: MenuId) -> Option<Held> {
         self.edit(|state| state.made_for(menu))
+    }
+
+    #[must_use]
+    pub fn making(&self, menu: MenuId) -> Option<Shown<'_>> {
+        let state = self.state();
+        match &state.making_here {
+            Some(MakingHere::Unmade(at, unmade)) if *at == menu => Some(Shown::Unmade(unmade)),
+            Some(MakingHere::Unmade(..) | MakingHere::Making(_)) | None => {
+                state.making.get(&menu).map(Shown::Going)
+            }
+        }
+    }
+
+    pub fn forget_making(&mut self, menu: MenuId) {
+        self.edit(|state| state.forget_making(menu));
+    }
+
+    pub fn unmade(&mut self, menu: MenuId, why: String) {
+        self.edit(|state| state.unmade(menu, why));
+    }
+
+    #[must_use]
+    pub fn shown_making(&mut self, shown: Option<MenuId>) -> bool {
+        self.edit_if(|state| state.shown_making(shown))
+    }
+
+    #[must_use]
+    pub fn told_doing(&mut self, menu: MenuId, told: Progress) -> bool {
+        self.edit_without_layout(|state| state.told_doing(menu, told))
+    }
+
+    #[must_use]
+    pub fn making_here(&self) -> Option<MenuId> {
+        self.state().making_here.as_ref().map(MakingHere::menu)
     }
 
     #[must_use]
@@ -3486,6 +3621,8 @@ impl SidebarState {
             image_going: None,
             aloud: None,
             working: BTreeMap::new(),
+            making: BTreeMap::new(),
+            making_here: None,
             filing: BTreeMap::new(),
             filed: None,
             menus: None,
@@ -3978,6 +4115,27 @@ impl SidebarState {
         Some((waited, taken))
     }
 
+    fn take_into<T>(
+        &mut self,
+        menu: MenuId,
+        into: impl FnOnce(WaitingMenu) -> Result<T, WaitingMenu>,
+    ) -> Option<(T, Taken)> {
+        let (waiting, taken, ()) = self.take_seen(menu, |_| Some(()))?;
+        match into(waiting) {
+            Ok(it) => Some((it, taken)),
+            Err(waiting) => {
+                match taken {
+                    Taken::Open(placed) => self.put(Menu::Waiting(waiting), placed),
+                    Taken::Kept => {
+                        let kept = self.working.insert(menu, waiting);
+                        assert!(kept.is_none(), "a menu waits once");
+                    }
+                }
+                None
+            }
+        }
+    }
+
     fn take_seen<T>(
         &mut self,
         menu: MenuId,
@@ -4085,7 +4243,7 @@ impl SidebarState {
         let mut worktrees: Vec<tray::Worktree> = Vec::new();
         for row in &self.rows {
             match row {
-                Row::Machine { .. } | Row::Project { .. } => {}
+                Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => {}
                 Row::Worktree {
                     machine,
                     place,
@@ -4450,7 +4608,7 @@ impl SidebarState {
     fn on_header(&self) -> Option<Machine> {
         match self.lit_spot()? {
             Spot::Machine(machine) => Some(machine.clone()),
-            Spot::Local(_) | Spot::Remote(..) => None,
+            Spot::Local(_) | Spot::Remote(..) | Spot::Making(..) => None,
         }
     }
 
@@ -5194,6 +5352,7 @@ impl SidebarState {
         self.finished = finished;
         let here_spot = here_view.map(|place| Spot::on(self.on(), Place::View(place)));
         self.here_row = here_spot.and_then(|spot| self.row_for(&spot));
+        self.place_making();
         let gone = |spot: Spot| self.row_of(&spot).is_none();
         let reordered_gone = matches!(&self.mode, Mode::Reorder(movable) if gone(movable.spot()));
         let lifted_gone = matches!(
@@ -5276,16 +5435,22 @@ impl SidebarState {
     }
 
     fn machine_row(&self, machine: &Machine) -> (&str, Option<&Away>, Heads) {
-        let found = self.rows.iter().find_map(|row| match row {
+        let found = self.listed_machine_row(machine);
+        found.expect("a machine's rows sit under its own")
+    }
+
+    fn listed_machine_row(&self, machine: &Machine) -> Option<(&str, Option<&Away>, Heads)> {
+        self.rows.iter().find_map(|row| match row {
             Row::Machine {
                 machine: of,
                 name,
                 away,
                 heads,
             } => (of == machine).then_some((name.as_str(), away.as_ref(), *heads)),
-            Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } => None,
-        });
-        found.expect("a machine's rows sit under its own")
+            Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } | Row::Making { .. } => {
+                None
+            }
+        })
     }
 
     fn home_row(&self, at: usize) -> Option<usize> {
@@ -5345,7 +5510,8 @@ impl SidebarState {
                     under: Under::Folded(_) | Under::Empty(_),
                     ..
                 }
-                | Row::View { .. } => true,
+                | Row::View { .. }
+                | Row::Making { .. } => true,
             },
         }
     }
@@ -5446,9 +5612,11 @@ impl SidebarState {
                     return None;
                 }
             },
-            Row::Machine { .. } | Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } => {
-                at
-            }
+            Row::Machine { .. }
+            | Row::Project { .. }
+            | Row::Worktree { .. }
+            | Row::View { .. }
+            | Row::Making { .. } => at,
         };
         assert!(self.stops(stop), "a row that needs you leads to a stop");
         Some(stop)
@@ -5481,6 +5649,9 @@ impl SidebarState {
     }
 
     fn set_fold(&mut self, spot: &Spot, folding: Folding, folded: bool, now: SystemTime) {
+        if let Spot::Making(..) = spot {
+            return;
+        }
         let machine = spot.machine();
         if folding == Folding::Machine {
             let (_, _, heads) = self.machine_row(&machine);
@@ -5794,7 +5965,7 @@ impl SidebarState {
                 let end = |start: usize| {
                     let after = self.rows.iter().enumerate().skip(start + 1);
                     let mut after = after.filter(|(_, row)| match row {
-                        Row::Machine { .. } | Row::Project { .. } => true,
+                        Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => true,
                         Row::Worktree { .. } | Row::View { .. } => false,
                     });
                     after.next().map_or(self.rows.len(), |(at, _)| at)
@@ -5810,7 +5981,7 @@ impl SidebarState {
                 let rows = self.rows.iter().enumerate().skip(first);
                 let rows = rows.take_while(|(_, row)| match row {
                     Row::Worktree { .. } | Row::View { .. } => true,
-                    Row::Machine { .. } | Row::Project { .. } => false,
+                    Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => false,
                 });
                 let rows: Vec<(usize, &Row)> = rows.collect();
                 let end = rows.last().map_or(first, |(at, _)| at + 1);
@@ -6019,7 +6190,9 @@ impl SidebarState {
         let context = self.lit_spot().cloned().and_then(|spot| {
             self.row_of(&spot)?;
             match spot {
-                Spot::Machine(machine) => Some(Context::of_machine(machine, Origin::Sidebar)),
+                Spot::Machine(machine) | Spot::Making(machine, _) => {
+                    Some(Context::of_machine(machine, Origin::Sidebar))
+                }
                 Spot::Local(place) => self.context_at(&Machine::Local, place, Origin::Sidebar),
                 Spot::Remote(destination, place) => {
                     self.context_at(&Machine::Remote(destination), place, Origin::Sidebar)
@@ -6275,7 +6448,7 @@ impl SidebarState {
         let menu_afloat = matches!(self.mode, Mode::Afloat { .. });
         if let Some(notice) = self.on_its_way(&work) {
             self.notify(Level::Info, notice);
-            return Asked::Nothing;
+            return self.shown_making_of(&work);
         }
         let checked_out = match &work {
             Work::Link(link) => self.checked_out_worktree(link, Some(context.machine())),
@@ -6354,18 +6527,15 @@ impl SidebarState {
                 self.end_mode();
             }
             self.notify(Level::Info, notice);
-            return Asked::Nothing;
+            return self.shown_making_of(&work);
         }
         self.end_mode();
         let number = self.next_menu();
-        let (waiting, wants) = WaitingMenu::start_pull(number, context, work, pulls);
+        let pulling = WaitingMenu::start_pull(number, context, work, pulls);
         if origin == Origin::Views {
             let _ = self.let_go();
         }
-        self.menu_did(
-            Placed::of(origin),
-            Did::Stays(Menu::Waiting(waiting), wants),
-        )
+        self.begin_making(pulling)
     }
 
     fn start_pull(&mut self, taken: Taken, on: Machine, target: PullTarget, pulls: Pulls) -> Asked {
@@ -6378,11 +6548,11 @@ impl SidebarState {
             Placed::Afloat => Origin::Views,
         };
         let context = Context::of_machine(on, origin);
-        let (waiting, wants) = match target {
+        let pulling = match target {
             PullTarget::Work(work) => {
                 if let Some(notice) = self.on_its_way(&work) {
                     self.notify(Level::Info, notice);
-                    return Asked::Nothing;
+                    return self.shown_making_of(&work);
                 }
                 let number = self.next_menu();
                 WaitingMenu::start_pull(number, context, work, pulls)
@@ -6390,7 +6560,7 @@ impl SidebarState {
             PullTarget::Issue { dir, number: issue } => {
                 if let Some(notice) = self.resolving_on_its_way(&dir, issue) {
                     self.notify(Level::Info, notice);
-                    return Asked::Nothing;
+                    return self.shown_on_its_way(|it| it.resolving() == Some((&dir, issue)));
                 }
                 let number = self.next_menu();
                 WaitingMenu::start_resolve_issue(number, context, dir, issue, pulls)
@@ -6399,7 +6569,320 @@ impl SidebarState {
         if origin == Origin::Views {
             let _ = self.let_go();
         }
-        self.menu_did(placed, Did::Stays(Menu::Waiting(waiting), wants))
+        self.begin_making(pulling)
+    }
+
+    fn begin_making(&mut self, pulling: Pulling) -> Asked {
+        let number = pulling.number();
+        let on = pulling.context().machine().clone();
+        if self.making.len() == MAKINGS_MAX {
+            let of = pulling.of();
+            self.notify(
+                Level::Warn,
+                format!(
+                    "menu: {MAKINGS_MAX} worktrees are being made; paste {of} again once one is"
+                ),
+            );
+            return Asked::Nothing;
+        }
+        let making = Making::new(on.clone(), pulling.of().to_owned());
+        let (waiting, first) = pulling.into_parts();
+        let replaced = self.making.insert(number, making);
+        assert!(replaced.is_none(), "a menu makes one worktree at a time");
+        assert!(
+            self.making.len() <= MAKINGS_MAX,
+            "a bounded number are made at once"
+        );
+        if let Some(MakingHere::Unmade(at, _)) = &self.making_here
+            && *at == number
+        {
+            self.making_here = Some(MakingHere::Making(number));
+        }
+        let then = match self.making_first(on, first) {
+            Ok(then) => then,
+            Err(why) => {
+                self.fail_in_view(number, why);
+                return Asked::ShowMaking(number);
+            }
+        };
+        let kept = self.working.insert(number, waiting);
+        assert!(kept.is_none(), "a making's menu waits once");
+        Asked::Making { menu: number, then }
+    }
+
+    fn making_first(&self, on: Machine, first: PullWants) -> Result<MakingFirst, String> {
+        match first {
+            PullWants::Pull(work, wanted) => match self.worked(&on) {
+                Ok(worked) => {
+                    let others = self.others(&on);
+                    Ok(MakingFirst::Pull(Asking {
+                        on,
+                        work,
+                        wanted,
+                        worked,
+                        others,
+                    }))
+                }
+                Err(why) => Err(format!("menu: {work}: {why}")),
+            },
+            PullWants::ResolveIssue { dir, number } => {
+                Ok(MakingFirst::ResolveIssue { on, dir, number })
+            }
+        }
+    }
+
+    fn making_did(&mut self, menu: MenuId, taken: Taken, did: Did, room: Room) -> Asked {
+        if let Did::Stays(stays, _) = &did {
+            assert_eq!(stays.number(), menu, "a making's menu stays its own");
+        }
+        assert!(
+            self.making.contains_key(&menu),
+            "a pull's menu is a making that goes on"
+        );
+        let shown = self.making_here() == Some(menu);
+        match did {
+            Did::Closed(Done::Wrong(why)) => {
+                self.fail_making(menu, why);
+                Asked::Nothing
+            }
+            Did::Stays(Menu::Interactive(asks), wants) => {
+                let free = matches!(self.mode, Mode::Idle);
+                let floats = shown && free && room == Room::Free;
+                match asks.wrong().map(str::to_owned) {
+                    Some(wrong) if floats => {
+                        self.unmake_here(menu, wrong);
+                        let on = asks.context().machine().clone();
+                        self.put(Menu::Interactive(asks), Placed::Afloat);
+                        self.menu_wants(menu, on, wants)
+                    }
+                    Some(_) | None => {
+                        let why = asks.left().unwrap_or_else(|| MAKING_ASKS.to_owned());
+                        self.fail_making(menu, why);
+                        Asked::Nothing
+                    }
+                }
+            }
+            Did::Stays(Menu::Waiting(waiting), wants) => {
+                let opening = match &wants {
+                    Wants::Make { agent: None, .. } => Some(OPENING),
+                    Wants::Make { agent: Some(_), .. } => Some(OPENING_AGENT),
+                    Wants::MakeAndShip { .. } => Some(OPENING_FLOW),
+                    Wants::Nothing
+                    | Wants::Cloned(_)
+                    | Wants::Keep(_)
+                    | Wants::Skills { .. }
+                    | Wants::Refind { .. }
+                    | Wants::Plan { .. }
+                    | Wants::Prunes { .. }
+                    | Wants::Prune { .. }
+                    | Wants::Rebase { .. }
+                    | Wants::Printed { .. }
+                    | Wants::Checks { .. } => None,
+                };
+                if let Some(opening) = opening {
+                    let making = self
+                        .making
+                        .get_mut(&menu)
+                        .expect("the making was looked up");
+                    making.opens(opening);
+                }
+                self.menu_did_after(taken, Did::Stays(Menu::Waiting(waiting), wants))
+            }
+            Did::Pulls(pulling) => {
+                assert_eq!(pulling.number(), menu, "a making's menu pulls for itself");
+                let on = pulling.context().machine().clone();
+                let (waiting, first) = pulling.into_parts();
+                match self.making_first(on, first) {
+                    Ok(then) => {
+                        self.keep_waiting(taken, waiting);
+                        then.asked(menu)
+                    }
+                    Err(why) => self.making_did(menu, taken, Did::Closed(Done::Wrong(why)), room),
+                }
+            }
+            Did::Closed(Done::Go(on, place)) if shown => {
+                self.forget_making(menu);
+                Asked::Go { on, place }
+            }
+            did => {
+                self.forget_making(menu);
+                self.menu_did_after(taken, did)
+            }
+        }
+    }
+
+    fn keep_waiting(&mut self, taken: Taken, waiting: WaitingMenu) {
+        match taken {
+            Taken::Open(placed) => self.put(Menu::Waiting(waiting), placed),
+            Taken::Kept => {
+                let kept = self.working.insert(waiting.number(), waiting);
+                assert!(kept.is_none(), "a menu waits once");
+            }
+        }
+    }
+
+    fn fail_making(&mut self, menu: MenuId, why: String) {
+        assert!(
+            self.making.contains_key(&menu),
+            "only a making that goes on fails"
+        );
+        if self.making_here() == Some(menu) {
+            self.fail_in_view(menu, why);
+        } else {
+            self.forget_making(menu);
+            self.notify(Level::Error, why);
+        }
+    }
+
+    fn fail_in_view(&mut self, menu: MenuId, why: String) {
+        log::say(&why);
+        let why = match why.strip_prefix(SAID_BY_MENU) {
+            Some(said) => said.to_owned(),
+            None => why,
+        };
+        self.unmake_here(menu, why);
+    }
+
+    fn unmake_here(&mut self, menu: MenuId, why: String) {
+        let making = self
+            .making
+            .remove(&menu)
+            .expect("only a making that goes on fails");
+        self.making_here = Some(MakingHere::Unmade(menu, making.fail(why)));
+    }
+
+    fn forget_making(&mut self, menu: MenuId) {
+        let _ = self.making.remove(&menu);
+        if matches!(self.making_here, Some(MakingHere::Making(here)) if here == menu) {
+            self.making_here = None;
+        }
+    }
+
+    fn unmade(&mut self, menu: MenuId, why: String) {
+        let _ = self.drop_menu(menu);
+        if self.making.contains_key(&menu) {
+            self.fail_making(menu, why);
+        } else {
+            self.notify(Level::Error, why);
+        }
+    }
+
+    fn shown_making(&mut self, shown: Option<MenuId>) -> bool {
+        if self.making_here() == shown {
+            return false;
+        }
+        self.making_here = shown.map(|menu| {
+            assert!(
+                self.making.contains_key(&menu),
+                "lune shows only a making there is"
+            );
+            MakingHere::Making(menu)
+        });
+        true
+    }
+
+    fn told_doing(&mut self, menu: MenuId, told: Progress) -> bool {
+        self.making
+            .get_mut(&menu)
+            .is_some_and(|making| making.told(told))
+    }
+
+    fn place_making(&mut self) {
+        let searching = matches!(self.mode, Mode::Search(_));
+        self.rows.retain(|row| !matches!(row, Row::Making { .. }));
+        let unmade = match &self.making_here {
+            Some(MakingHere::Unmade(menu, unmade)) => {
+                assert!(
+                    !self.making.contains_key(menu),
+                    "a making goes on or is unmade, not both"
+                );
+                Some((*menu, Shown::Unmade(unmade)))
+            }
+            Some(MakingHere::Making(_)) | None => None,
+        };
+        let going = self
+            .making
+            .iter()
+            .map(|(menu, it)| (*menu, Shown::Going(it)));
+        let mut makings: Vec<(MenuId, Machine, Row)> = going
+            .chain(unmade)
+            .map(|(menu, shown)| {
+                let row = Row::Making {
+                    machine: shown.on().clone(),
+                    menu,
+                    of: shown.of().to_owned(),
+                    failed: matches!(shown, Shown::Unmade(_)),
+                    here: self.making_here() == Some(menu),
+                };
+                (menu, shown.on().clone(), row)
+            })
+            .collect();
+        makings.sort_by_key(|(menu, ..)| *menu);
+        let made = makings.len();
+        assert!(made <= MAKINGS_MAX + 1, "a bounded number are made at once");
+        if !searching {
+            for (_, on, row) in makings {
+                if self.rows.len() >= ROWS_MAX {
+                    break;
+                }
+                let below = self
+                    .rows
+                    .iter()
+                    .position(|row| matches!(row, Row::Machine { machine, .. } if *machine == on));
+                let at = below.map_or(self.rows.len(), |below| {
+                    let next = self.rows[below + 1..]
+                        .iter()
+                        .position(|row| matches!(row, Row::Machine { .. }));
+                    next.map_or(self.rows.len(), |next| below + 1 + next)
+                });
+                self.rows.insert(at, row);
+            }
+        }
+        let shown = self.making_here().and_then(|menu| {
+            let on = self.shown_making_on(menu)?;
+            let spot = Spot::Making(on.clone(), menu);
+            self.row_of(&spot).map(|_| spot)
+        });
+        match shown {
+            Some(spot) => self.here_row = Some(spot),
+            None if matches!(self.here_row, Some(Spot::Making(..))) => self.here_row = None,
+            None => {}
+        }
+        let lit_gone = self.lit.as_ref().is_some_and(|lit| {
+            matches!(lit.spot(), Spot::Making(..)) && self.row_of(lit.spot()).is_none()
+        });
+        if lit_gone {
+            self.lit = self.here_row.clone().map(Lit::On);
+        }
+        let rowed = self
+            .rows
+            .iter()
+            .filter(|row| matches!(row, Row::Making { .. }));
+        let rowed = rowed.count();
+        assert!(rowed <= made, "a making has one row at most");
+        if !searching && self.rows.len() < ROWS_MAX {
+            assert_eq!(rowed, made, "each making has its row");
+        }
+        if let Some(Spot::Making(_, menu)) = &self.here_row {
+            assert_eq!(
+                self.making_here(),
+                Some(*menu),
+                "the making row lune is on is the making it shows"
+            );
+        }
+    }
+
+    fn shown_making_on(&self, menu: MenuId) -> Option<&Machine> {
+        match &self.making_here {
+            Some(MakingHere::Unmade(at, unmade)) if *at == menu => Some(unmade.on()),
+            Some(MakingHere::Unmade(..) | MakingHere::Making(_)) | None => {
+                self.making.get(&menu).map(Making::on)
+            }
+        }
+    }
+
+    fn making_here(&self) -> Option<MenuId> {
+        self.making_here.as_ref().map(MakingHere::menu)
     }
 
     fn waiting_menus(&self) -> impl Iterator<Item = &WaitingMenu> {
@@ -6422,6 +6905,16 @@ impl SidebarState {
             .filter_map(WaitingMenu::resolving)
             .any(|(at, issue)| at == dir && issue == number)
             .then(|| format!("#{number} is on its way"))
+    }
+
+    fn shown_on_its_way(&self, is: impl Fn(&WaitingMenu) -> bool) -> Asked {
+        let mut waiting = self.waiting_menus().filter(|it| is(it));
+        let made = waiting.find(|it| self.making.contains_key(&it.number()));
+        made.map_or(Asked::Nothing, |it| Asked::ShowMaking(it.number()))
+    }
+
+    fn shown_making_of(&self, work: &Work) -> Asked {
+        self.shown_on_its_way(|it| it.making() == Some(work))
     }
 
     fn chose(&mut self, menu: MenuId, choice: Choice, now: Moment) -> Asked {
@@ -6501,6 +6994,13 @@ impl SidebarState {
     fn menu_did_after(&mut self, taken: Taken, did: Did) -> Asked {
         let (menu, wants) = match did {
             Did::Stays(menu, wants) => (menu, wants),
+            Did::Pulls(pulling) => {
+                assert!(
+                    matches!(taken, Taken::Open(_)),
+                    "only an open menu starts a pull"
+                );
+                return self.begin_making(pulling);
+            }
             Did::Closed(done) => {
                 return match done {
                     Done::Nothing => Asked::Nothing,
@@ -6677,26 +7177,6 @@ impl SidebarState {
                     agent,
                 }
             }
-            Wants::Pull(work, wanted) => match self.worked(&on) {
-                Ok(worked) => {
-                    let others = self.others(&on);
-                    Asked::Pull {
-                        menu: number,
-                        on,
-                        work,
-                        wanted,
-                        worked,
-                        others,
-                    }
-                }
-                Err(why) => self.pulled(number, Err(why)),
-            },
-            Wants::ResolveIssue { dir, number: issue } => Asked::ResolveIssue {
-                menu: number,
-                on,
-                dir,
-                number: issue,
-            },
             Wants::Printed {
                 session,
                 terminal,
@@ -6808,45 +7288,55 @@ impl SidebarState {
         }
     }
 
-    fn pulled(&mut self, menu: MenuId, found: Result<Found, String>) -> Asked {
+    fn pulled(&mut self, menu: MenuId, found: Result<Found, String>, room: Room) -> Asked {
         let Some((waiting, taken)) = self.take_waited(menu, WaitingMenu::pulling) else {
             return Asked::Nothing;
         };
         if let Some(off_branch) = waiting.off_branch(&found) {
             self.notify(Level::Warn, off_branch);
         }
-        self.menu_did_after(taken, waiting.pulled(found))
+        let watched = if self.making_here() == Some(menu) {
+            Watched::Shown
+        } else {
+            Watched::Behind
+        };
+        let did = waiting.pulled(found, watched);
+        self.making_did(menu, taken, did, room)
     }
 
-    fn issue_resolved(&mut self, menu: MenuId, resolved: Result<Link, String>) -> Asked {
-        let Some((waiting, taken)) = self.take_waited(menu, WaitingMenu::resolving_issue) else {
-            return Asked::Nothing;
-        };
-        let Ok((number, context, issue, pulls)) = waiting.into_resolved_issue() else {
+    fn issue_resolved(
+        &mut self,
+        menu: MenuId,
+        resolved: Result<Link, String>,
+        room: Room,
+    ) -> Asked {
+        let resolved_issue = self.take_into(menu, WaitingMenu::into_resolved_issue);
+        let Some(((number, context, issue, pulls), taken)) = resolved_issue else {
             return Asked::Nothing;
         };
         let link = match resolved {
             Ok(link) => link,
             Err(why) => {
-                return self.menu_did_after(
+                return self.making_did(
+                    number,
                     taken,
                     Did::Closed(Done::Wrong(format!("menu: #{issue}: {why}"))),
+                    room,
                 );
             }
         };
         let work = Work::Link(link);
         if let Some(notice) = self.on_its_way(&work) {
+            let here = self.making_here() == Some(number);
+            self.forget_making(number);
             self.notify(Level::Info, notice);
-            return Asked::Nothing;
+            return match self.shown_making_of(&work) {
+                shown @ Asked::ShowMaking(_) if here => shown,
+                _ => Asked::Nothing,
+            };
         }
-        if let Err(why) = self.worked(context.machine()) {
-            return self.menu_did_after(
-                taken,
-                Did::Closed(Done::Wrong(format!("menu: {work}: {why}"))),
-            );
-        }
-        let (waiting, wants) = WaitingMenu::start_pull(number, context, work, pulls);
-        self.menu_did_after(taken, Did::Stays(Menu::Waiting(waiting), wants))
+        let pulling = WaitingMenu::start_pull(number, context, work, pulls);
+        self.making_did(number, taken, Did::Pulls(pulling), room)
     }
 
     fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
@@ -7231,6 +7721,10 @@ impl SidebarState {
         let Some(spot) = self.lit_spot().cloned() else {
             return Asked::Nothing;
         };
+        if let Spot::Making(_, menu) = spot {
+            self.close_search(now);
+            return Asked::ShowMaking(menu);
+        }
         let Some((on, place)) = spot.placed() else {
             self.toggle(now);
             return Asked::Nothing;
@@ -7408,8 +7902,12 @@ impl SidebarState {
         let triangle = match row {
             Row::Project { .. } => Some(2),
             Row::Worktree { .. } => Some(3),
-            Row::Machine { .. } | Row::View { .. } => None,
+            Row::Machine { .. } | Row::View { .. } | Row::Making { .. } => None,
         };
+        if let Spot::Making(_, menu) = spot {
+            self.light(spot);
+            return Asked::ShowMaking(menu);
+        }
         let typed = self.typed();
         let Some((on, place)) = spot.clone().placed() else {
             if !typed {
@@ -7589,6 +8087,7 @@ impl SidebarState {
     }
 
     fn relayout(&mut self) {
+        self.place_making();
         if let Some(area) = self.viewport.expanded_area() {
             self.relayout_at(area);
         }
@@ -8107,7 +8606,8 @@ impl SidebarState {
             let going = format!("image on its way to {to}");
             notes.say(&going, width, Style::new().fg(NAME));
         }
-        for working in self.working.values().take(WORKING_MAX) {
+        let unrowed = |menu: &&WaitingMenu| !self.making.contains_key(&menu.number());
+        for working in self.working.values().filter(unrowed).take(WORKING_MAX) {
             notes.wait(
                 &working.doing(),
                 width,
@@ -8115,7 +8615,12 @@ impl SidebarState {
                 spinner_frame,
             );
         }
-        let working_extra = self.working.len().saturating_sub(WORKING_MAX);
+        let working_extra = self
+            .working
+            .values()
+            .filter(unrowed)
+            .count()
+            .saturating_sub(WORKING_MAX);
         if working_extra > 0 {
             let noun = if working_extra == 1 { "task" } else { "tasks" };
             let more = format!("…and {working_extra} more {noun} running");
@@ -8231,7 +8736,7 @@ impl SidebarState {
             return None;
         }
         let machine = self.lit_spot()?.machine();
-        match self.machine_row(&machine) {
+        match self.listed_machine_row(&machine)? {
             (
                 name,
                 Some(Away::Unreached {
@@ -9488,6 +9993,46 @@ fn row_lines(
                 spinner_visible,
             }
         }
+        Row::Making {
+            of, failed, here, ..
+        } => {
+            let (glyph, glyph_style, word, word_style) = if *failed {
+                let red = Style::new().fg(ERROR);
+                (UNMADE.to_owned(), red, NOT_MADE, red)
+            } else {
+                let (glyph, style) = Mark::Busy.glyph(spinner_frame);
+                (glyph, style, BEING_MADE, dim)
+            };
+            let style = Style::new().fg(moonlight::TEXT);
+            let style = if *here {
+                style.add_modifier(Modifier::BOLD)
+            } else {
+                style
+            };
+            let room = width.saturating_sub(WORKTREE + 1);
+            let named = cells(of).min(room);
+            let shown = cut(of, room);
+            let worded = if named + cells(word) <= room {
+                word
+            } else {
+                ""
+            };
+            let cuts = cut_at(0, WORKTREE, of, room).into_iter().collect();
+            let spans = vec![
+                margin(*here),
+                Span::raw(" "),
+                Span::styled(glyph, glyph_style),
+                Span::raw(" "),
+                Span::styled(shown, style),
+                Span::styled(worded, word_style),
+            ];
+            RowLines {
+                lines: vec![Line::from(spans)],
+                numbers: Vec::new(),
+                cuts,
+                spinner_visible: !failed && WORKTREE < width,
+            }
+        }
     }
 }
 
@@ -10040,6 +10585,19 @@ mod tests {
         }
     }
 
+    fn unmade_why(sidebar: &Sidebar, menu: MenuId) -> Option<String> {
+        let Some(Shown::Unmade(unmade)) = sidebar.making(menu) else {
+            return None;
+        };
+        let area = Rect::new(0, 0, 120, 12);
+        let mut buffer = Buffer::empty(area);
+        let _ = unmade.draw(&mut buffer, area, SpinnerFrame::REST);
+        (0..area.height).find_map(|y| {
+            let line: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+            line.trim().strip_prefix("✗ ").map(str::to_owned)
+        })
+    }
+
     fn directory(path: &str) -> Directory {
         Directory::parse(path.to_owned()).unwrap()
     }
@@ -10234,7 +10792,7 @@ mod tests {
     fn lit_place(sidebar: &Sidebar) -> Option<Place> {
         match sidebar.lit_spot()? {
             Spot::Local(place) => Some(place.clone()),
-            Spot::Machine(_) | Spot::Remote(..) => None,
+            Spot::Machine(_) | Spot::Remote(..) | Spot::Making(..) => None,
         }
     }
 
@@ -10590,6 +11148,13 @@ mod tests {
             Some(Floating::Menu(menu)) => Some(menu),
             Some(Floating::Waiting(_)) | None => None,
         }
+    }
+
+    fn making_then(asked: Asked) -> Asked {
+        let Asked::Making { menu, then } = asked else {
+            panic!("a pull makes a worktree: {asked:?}");
+        };
+        then.asked(menu)
     }
 
     fn open_waiting(sidebar: &Sidebar) -> Option<&WaitingMenu> {
@@ -15667,7 +16232,8 @@ mod tests {
         let asked = sidebar.paste("https://github.com/lorenzolfm/lune/pull/5", test_wall());
         assert_eq!(asked, Asked::Nothing);
         assert!(sidebar.open().is_some());
-        sidebar.drop_menu(sidebar.menus.expect("a menu was opened"));
+        let menu = sidebar.menus.expect("a menu was opened");
+        let _ = sidebar.edit_if(|state| state.drop_menu(menu));
         assert!(sidebar.open().is_none());
         assert!(!shows_at(&mut sidebar, now, shows));
     }
@@ -15980,7 +16546,8 @@ mod tests {
                 "{elsewhere}"
             );
             assert!(sidebar.open().is_some(), "{elsewhere}");
-            sidebar.drop_menu(sidebar.menus.expect("a menu was opened"));
+            let menu = sidebar.menus.expect("a menu was opened");
+            let _ = sidebar.edit_if(|state| state.drop_menu(menu));
         }
     }
 
@@ -16047,7 +16614,7 @@ mod tests {
             worked,
             others,
         };
-        assert_eq!(sidebar.key(&char('w'), moment(160_000)), pull);
+        assert_eq!(making_then(sidebar.key(&char('w'), moment(160_000))), pull);
 
         let at = At::Unopened;
         let work = Readied::Link(link);
@@ -16072,11 +16639,12 @@ mod tests {
                 Ok(Found {
                     on: Machine::Local,
                     ready
-                })
+                }),
+                Room::Free,
             ),
             asked
         );
-        assert_eq!(sidebar.made_for(MenuId::of(1)), Some(Held::Open));
+        assert_eq!(sidebar.made_for(MenuId::of(1)), Some(Held::Kept));
         assert!(sidebar.open().is_none());
         assert_eq!(sidebar.made_for(MenuId::of(1)), None);
         sidebar.focus(Keys::Terminal, test_wall());
@@ -16084,84 +16652,62 @@ mod tests {
     }
 
     #[test]
-    fn what_a_key_of_a_pasted_link_started_goes_on_once_the_keys_leave_the_menu() {
+    fn what_a_key_of_a_pasted_link_started_goes_on_behind_its_row() {
         let page = "https://github.com/lorenzolfm/lune/pull/5";
         let link = || Link::parse(page).unwrap();
         let number = MenuId::of(1);
-        let pulling = || {
+        let pulling = |key: char| {
             let mut sidebar = own_two_sessions();
             sidebar.focus(Keys::Sidebar, test_wall());
             assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
-            let Asked::Pull { .. } = sidebar.key(&char('r'), moment(160_000)) else {
+            let Asked::Pull { .. } = making_then(sidebar.key(&char(key), moment(160_000))) else {
                 panic!("no job for the key");
             };
-            assert!(open_waiting(&sidebar).is_some_and(WaitingMenu::pulling));
+            assert!(sidebar.shown_making(Some(number)), "lune shows the making");
+            assert!(sidebar.open().is_none(), "no menu waits open");
+            assert!(sidebar.working.contains_key(&number));
             sidebar
         };
-        let ready = || {
-            let work = Readied::Link(link());
-            let at = At::Unopened;
-            let folder = directory("/w/lune/feat");
-            Ready {
-                at,
-                folder,
-                branch: None,
-                moved_off: false,
-                work,
-            }
+        let ready = |at| Ready {
+            at,
+            folder: directory("/w/lune/feat"),
+            branch: None,
+            moved_off: false,
+            work: Readied::Link(link()),
+        };
+        let found = |at| Found {
+            on: Machine::Local,
+            ready: ready(at),
         };
 
-        let mut sidebar = pulling();
+        let mut sidebar = pulling('r');
         sidebar.focus(Keys::Terminal, test_wall());
-        assert!(sidebar.open().is_none());
-        assert_eq!(sidebar.working.len(), 1);
         let lines = screen(&mut sidebar, false, 32, 17);
         assert!(
-            lines.iter().any(|line| line.contains("Syncing #5…")),
+            lines.iter().any(|line| line.contains("#5 · being made")),
             "{lines:?}"
         );
-        let found = || Found {
-            on: Machine::Local,
-            ready: ready(),
-        };
         let made = |asked: &Asked| matches!(asked, Asked::Make { menu, .. } if *menu == number);
-        let asked = sidebar.pulled(number, Ok(found()));
+        let asked = sidebar.pulled(number, Ok(found(At::Unopened)), Room::Free);
         assert!(made(&asked), "{asked:?}");
         assert_eq!(sidebar.made_for(number), Some(Held::Kept));
         assert!(sidebar.working.is_empty());
 
-        let mut sidebar = pulling();
-        let asked = sidebar.pulled(number, Ok(found()));
-        assert!(made(&asked), "{asked:?}");
-        assert_eq!(sidebar.made_for(number), Some(Held::Open));
-        assert!(sidebar.open().is_none());
-
-        let mut sidebar = own_two_sessions();
-        sidebar.focus(Keys::Sidebar, test_wall());
-        assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
-        let Asked::Pull { .. } = sidebar.key(&char('w'), moment(160_000)) else {
-            panic!("no job for the key");
-        };
-        sidebar.focus(Keys::Terminal, test_wall());
-        let there = || {
-            let work = Readied::Link(link());
-            let at = At::There(terminal_place("older", 1, 0, 4));
-            Ready {
-                at,
-                folder: directory("/w/lune/feat"),
-                branch: None,
-                moved_off: false,
-                work,
-            }
-        };
-        let asked = sidebar.pulled(
-            number,
-            Ok(Found {
-                on: Machine::Local,
-                ready: there(),
-            }),
+        let there = || At::There(terminal_place("older", 1, 0, 4));
+        let mut sidebar = pulling('w');
+        let asked = sidebar.pulled(number, Ok(found(there())), Room::Free);
+        assert!(
+            matches!(asked, Asked::Go { .. }),
+            "its view goes there: {asked:?}"
         );
-        assert_eq!(asked, Asked::Nothing);
+        assert!(sidebar.making(number).is_none());
+
+        let mut sidebar = pulling('w');
+        assert!(sidebar.shown_making(None));
+        assert_eq!(
+            sidebar.pulled(number, Ok(found(there())), Room::Free),
+            Asked::Nothing
+        );
         assert_eq!(
             sidebar.notices.newest(),
             Some("menu: older:4 has it; nobody went")
@@ -16170,16 +16716,14 @@ mod tests {
 
     #[test]
     fn esc_closes_a_menu_that_waits_and_what_it_started_goes_on() {
-        let mut sidebar = two_sessions();
+        let mut sidebar = fresh();
+        let shell = in_shell(1, ended("cargo test", Some(101), 3000));
+        sidebar.hear(host(vec![own_session("s", 1, vec![shell])], Vec::new()));
         sidebar.focus(Keys::Sidebar, test_wall());
-        assert_eq!(
-            sidebar.paste("https://github.com/lorenzolfm/lune/pull/5", test_wall()),
-            Asked::Nothing
-        );
-        let Asked::Pull { .. } = sidebar.key(&char('w'), moment(160_000)) else {
+        type_in(&mut sidebar, "Gmc");
+        let Asked::Printed { menu: number, .. } = sidebar.key(&char('f'), moment(160_000)) else {
             panic!("no job for the key");
         };
-        let number = sidebar.open().expect("the menu").number();
         assert_eq!(
             sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(161_000)),
             Asked::Nothing
@@ -16201,17 +16745,18 @@ mod tests {
         let mut sidebar = two_sessions();
         sidebar.focus(Keys::Sidebar, test_wall());
         assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
-        let Asked::Pull { .. } = sidebar.key(&char('w'), moment(160_000)) else {
+        let Asked::Pull { menu: number, .. } =
+            making_then(sidebar.key(&char('w'), moment(160_000)))
+        else {
             panic!("no job for the key");
         };
-        let number = sidebar.open().expect("the menu").number();
-        assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
-        assert_eq!(sidebar.open().map(Menu::number), Some(number));
-        sidebar.focus(Keys::Terminal, test_wall());
         assert!(sidebar.working.contains_key(&number));
+        assert_eq!(sidebar.paste(page, test_wall()), Asked::ShowMaking(number));
+        assert!(sidebar.open().is_none());
+        assert_eq!(sidebar.notices.newest(), Some("#5 is on its way"));
         sidebar.dismiss_every_notice();
         sidebar.focus(Keys::Terminal, test_wall());
-        assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
+        assert_eq!(sidebar.paste(page, test_wall()), Asked::ShowMaking(number));
         assert!(sidebar.open().is_none());
         assert_eq!(sidebar.notices.newest(), Some("#5 is on its way"));
         assert_eq!(
@@ -16240,7 +16785,10 @@ mod tests {
         pasted.focus(Keys::Sidebar, test_wall());
         assert_eq!(pasted.paste(page, test_wall()), Asked::Nothing);
         let keyed = pasted.key(&char('r'), moment(160_000));
-        assert!(matches!(keyed, Asked::Pull { .. }), "{keyed:?}");
+        let Asked::Making { menu, then } = &keyed else {
+            panic!("the pull makes a worktree: {keyed:?}");
+        };
+        assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
         let mut picked = own_two_sessions();
         picked.focus(Keys::Sidebar, test_wall());
         let context = picked.row_context();
@@ -16250,7 +16798,7 @@ mod tests {
             sidebar.pull_in_menu(context.clone(), work.clone(), Pulls::Agent(harness))
         };
         assert_eq!(pull(&mut picked), keyed);
-        assert_eq!(pull(&mut picked), Asked::Nothing);
+        assert_eq!(pull(&mut picked), Asked::ShowMaking(*menu));
         assert_eq!(picked.notices.newest(), Some("#5 is on its way"));
     }
 
@@ -16264,8 +16812,13 @@ mod tests {
         let context = sidebar.row_context();
         let harness = sidebar.kept_harness();
         let first = sidebar.pull_in_menu(context.clone(), work, Pulls::Agent(harness));
-        assert!(matches!(first, Asked::Pull { .. }), "{first:?}");
-        sidebar.close_menu();
+        let Asked::Making { menu: first, .. } = first else {
+            panic!("expected Making, got {first:?}");
+        };
+        assert!(
+            sidebar.open().is_none(),
+            "no menu stays open over the making"
+        );
 
         let dir = directory("/w/lune/main");
         let number = NonZeroU32::new(892).unwrap();
@@ -16277,11 +16830,18 @@ mod tests {
             },
             Origin::Sidebar,
         );
-        let Asked::ResolveIssue { menu, .. } = second else {
-            panic!("expected ResolveIssue, got {second:?}");
+        let Asked::Making { menu, then } = second else {
+            panic!("expected Making, got {second:?}");
         };
-        assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
+        assert!(matches!(then, MakingFirst::ResolveIssue { .. }), "{then:?}");
+        assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
+        assert_eq!(
+            sidebar.issue_resolved(menu, Ok(link), Room::Free),
+            Asked::ShowMaking(first),
+            "the second goes to the first's view"
+        );
         assert_eq!(sidebar.notices.newest(), Some("#892 is on its way"));
+        assert!(sidebar.making(menu).is_none());
         assert!(sidebar.open().is_none());
     }
 
@@ -16303,13 +16863,19 @@ mod tests {
             },
             Origin::Sidebar,
         );
-        let Asked::ResolveIssue { menu, .. } = started else {
-            panic!("expected ResolveIssue, got {started:?}");
+        let Asked::Making { menu, .. } = started else {
+            panic!("expected Making, got {started:?}");
         };
-        sidebar.close_menu();
-        assert!(sidebar.working_on(), "closing menu tucks issue resolution");
+        assert!(
+            sidebar.working_on(),
+            "the issue is resolved behind its view"
+        );
+        assert_eq!(sidebar.making_here(), None, "lune shows another view");
 
-        assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
+        assert_eq!(
+            sidebar.issue_resolved(menu, Ok(link), Room::Free),
+            Asked::Nothing
+        );
         assert!(
             sidebar
                 .notices
@@ -16322,6 +16888,7 @@ mod tests {
             !sidebar.working_on(),
             "failed tucked issue resolution leaves no dangling work"
         );
+        assert!(sidebar.making(menu).is_none(), "nor a row of it");
     }
 
     #[test]
@@ -16454,7 +17021,7 @@ mod tests {
             sidebar.focus(Keys::Sidebar, test_wall());
             let asked = sidebar.paste("https://github.com/lorenzolfm/lune/pull/5", test_wall());
             assert_eq!(asked, Asked::Nothing);
-            let Asked::Pull { .. } = sidebar.key(&char('w'), moment(160_000)) else {
+            let Asked::Pull { .. } = making_then(sidebar.key(&char('w'), moment(160_000))) else {
                 panic!("no job for the key");
             };
             sidebar
@@ -16482,17 +17049,15 @@ mod tests {
             sidebar.paste("https://github.com/lorenzolfm/lune/pull/5", test_wall()),
             Asked::Nothing
         );
-        let Asked::Pull { .. } = sidebar.key(&char('w'), moment(160_000)) else {
+        let Asked::Pull { .. } = making_then(sidebar.key(&char('w'), moment(160_000))) else {
             panic!("no job for the key");
         };
-        sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(161_000));
+        assert_eq!(sidebar.making_here(), None, "lune shows another view");
         let page = "https://github.com/lorenzolfm/lune/issues/6";
         assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
-        let Asked::Pull { .. } = sidebar.key(&char('w'), moment(162_000)) else {
-            panic!("no job for the key");
-        };
+        assert_eq!(sidebar.open().map(Menu::number), Some(MenuId::of(2)));
         assert_eq!(
-            sidebar.pulled(MenuId::of(1), Err("gh failed".to_owned())),
+            sidebar.pulled(MenuId::of(1), Err("gh failed".to_owned()), Room::Free),
             Asked::Nothing
         );
         assert_eq!(
@@ -16500,30 +17065,8 @@ mod tests {
             Some("menu: lorenzolfm/lune#5: gh failed")
         );
         assert!(sidebar.working.is_empty());
+        assert!(sidebar.making(MenuId::of(1)).is_none());
         assert_eq!(sidebar.open().map(Menu::number), Some(MenuId::of(2)));
-        let work = Readied::Link(Link::parse(page).unwrap());
-        let at = At::Unopened;
-        let folder = directory("/w/lune/issue-6");
-        let ready = Ready {
-            at,
-            folder,
-            branch: None,
-            moved_off: false,
-            work,
-        };
-        let asked = sidebar.pulled(
-            MenuId::of(2),
-            Ok(Found {
-                on: Machine::Local,
-                ready,
-            }),
-        );
-        assert!(
-            matches!(asked, Asked::Make { menu, .. } if menu == MenuId::of(2)),
-            "{asked:?}"
-        );
-        assert_eq!(sidebar.made_for(MenuId::of(2)), Some(Held::Open));
-        assert!(sidebar.open().is_none());
     }
 
     #[test]
@@ -16562,7 +17105,7 @@ mod tests {
         );
         let Asked::Pull {
             on: asked_on, work, ..
-        } = sidebar.key(&char('t'), moment(160_000))
+        } = making_then(sidebar.key(&char('t'), moment(160_000)))
         else {
             panic!("no job for the key");
         };
@@ -16573,7 +17116,7 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Local(Place::Session(listed("older", 10))));
         assert_eq!(sidebar.paste("/w/plan.md", test_wall()), Asked::Nothing);
-        let Asked::Pull { work, .. } = sidebar.key(&char('w'), moment(160_000)) else {
+        let Asked::Pull { work, .. } = making_then(sidebar.key(&char('w'), moment(160_000))) else {
             panic!("no job for the key");
         };
         assert_eq!(Some(work), Work::parse("/w/plan.md", None));
@@ -16587,9 +17130,11 @@ mod tests {
             sidebar.focus(Keys::Sidebar, test_wall());
             assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
             let number = sidebar.open().expect("the menu").number();
-            let Asked::Pull { wanted, .. } = sidebar.key(&char(key), moment(160_000)) else {
+            let Asked::Pull { wanted, .. } = making_then(sidebar.key(&char(key), moment(160_000)))
+            else {
                 panic!("no job for the key");
             };
+            assert!(sidebar.shown_making(Some(number)), "lune shows the making");
             assert_eq!(wanted, Wanted::AsItIs);
             let at = At::Unopened;
             let (folder, work) = ("/w/lune/issue-5", Readied::Link(Link::parse(page).unwrap()));
@@ -16607,6 +17152,7 @@ mod tests {
                     on: Machine::Local,
                     ready,
                 }),
+                Room::Free,
             );
             (
                 matches!(asked, Asked::Make { .. }),
@@ -16640,9 +17186,10 @@ mod tests {
             }
             assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
             let number = sidebar.open().expect("the menu").number();
-            let Asked::Pull { .. } = sidebar.key(&char('t'), moment(160_000)) else {
+            let Asked::Pull { .. } = making_then(sidebar.key(&char('t'), moment(160_000))) else {
                 panic!("no job for the key");
             };
+            assert!(sidebar.shown_making(Some(number)), "lune shows the making");
             let at = At::Unopened;
             let branch = Said::new("dev-docs".to_owned());
             let (folder, work) = ("/w/lune/issue-5", Readied::Link(Link::parse(page).unwrap()));
@@ -16659,17 +17206,27 @@ mod tests {
                     on: Machine::Local,
                     ready,
                 }),
+                Room::Free,
             );
             assert_eq!(asked, Asked::Nothing);
-            assert_eq!(floating_menu(&sidebar).is_some(), floats);
+            assert!(
+                floating_menu(&sidebar).is_some(),
+                "the menu floats over the view of what it made"
+            );
             assert_eq!(sidebar.notices.newest(), None);
+            let failed = unmade_why(&sidebar, number).expect("the view says no agent starts");
+            assert!(
+                failed.ends_with("so no agent starts there; w opens it"),
+                "{failed}"
+            );
             let Asked::Pull {
                 wanted: Wanted::AsItIs,
                 ..
-            } = sidebar.key(&char('w'), moment(161_000))
+            } = making_then(sidebar.key(&char('w'), moment(161_000)))
             else {
                 panic!("no job for the key");
             };
+            assert!(matches!(sidebar.making(number), Some(Shown::Going(_))));
         }
     }
 
@@ -16820,7 +17377,7 @@ mod tests {
             sidebar.focus(Keys::Sidebar, test_wall());
             assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
             let number = sidebar.open().expect("the menu").number();
-            let Asked::Pull { .. } = sidebar.key(&char('w'), moment(160_000)) else {
+            let Asked::Pull { .. } = making_then(sidebar.key(&char('w'), moment(160_000))) else {
                 panic!("no job for the key");
             };
             sidebar.focus(Keys::Terminal, test_wall());
@@ -16839,6 +17396,7 @@ mod tests {
                     on: Machine::Local,
                     ready,
                 }),
+                Room::Free,
             );
             (sidebar, number, asked)
         };
@@ -16858,10 +17416,11 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
         let number = sidebar.open().expect("the menu").number();
-        let Asked::Pull { .. } = sidebar.key(&char('t'), moment(160_000)) else {
+        let Asked::Pull { .. } = making_then(sidebar.key(&char('t'), moment(160_000))) else {
             panic!("no job for the key");
         };
         sidebar.focus(Keys::Terminal, test_wall());
+        assert_eq!(sidebar.making_here(), None, "lune shows another view");
         let at = At::Unopened;
         let branch = Said::new("dev-docs".to_owned());
         let (folder, work) = ("/w/lune/issue-5", Readied::Link(Link::parse(page).unwrap()));
@@ -16878,6 +17437,7 @@ mod tests {
                 on: Machine::Local,
                 ready,
             }),
+            Room::Free,
         );
         assert_eq!(asked, Asked::Nothing);
         assert!(sidebar.working.is_empty());
@@ -19252,7 +19812,7 @@ mod tests {
             worked,
             others,
         };
-        assert_eq!(sidebar.key(&char('w'), moment(160_000)), pull);
+        assert_eq!(making_then(sidebar.key(&char('w'), moment(160_000))), pull);
         let at = At::Unopened;
         let folder = directory("/w/n/feat");
         let of_link = Readied::Link(link);
@@ -19269,12 +19829,13 @@ mod tests {
                 on: on.clone(),
                 ready,
             }),
+            Room::Free,
         );
         assert!(
             matches!(&asked, Asked::Make { on: there, .. } if *there == on),
             "{asked:?}"
         );
-        assert_eq!(sidebar.made_for(number), Some(Held::Open));
+        assert_eq!(sidebar.made_for(number), Some(Held::Kept));
     }
 
     #[test]
@@ -19303,7 +19864,7 @@ mod tests {
             Asked::Nothing
         );
         let number = sidebar.open().expect("the menu").number();
-        let asked = sidebar.key(&char('r'), moment(160_000));
+        let asked = making_then(sidebar.key(&char('r'), moment(160_000)));
         let Asked::Pull {
             on, wanted, others, ..
         } = asked
@@ -19349,6 +19910,7 @@ mod tests {
                 on: nixos.clone(),
                 ready,
             }),
+            Room::Free,
         );
         let there = |asked: &Asked| matches!(asked, Asked::Make { on, .. } if *on == nixos);
         assert!(there(&asked), "{asked:?}");
@@ -19365,10 +19927,15 @@ mod tests {
             Asked::Nothing
         );
         assert!(sidebar.open().is_some());
-        assert_eq!(sidebar.key(&char('w'), moment(160_000)), Asked::Nothing);
+        let Asked::ShowMaking(menu) = sidebar.key(&char('w'), moment(160_000)) else {
+            panic!("the failed making is shown, and nothing is asked of luned");
+        };
         assert!(sidebar.open().is_none());
-        let why = "menu: lorenzolfm/lune#5: luned does not reach me@vps now";
-        assert_eq!(sidebar.notices.newest(), Some(why));
+        assert_eq!(
+            unmade_why(&sidebar, menu).as_deref(),
+            Some("lorenzolfm/lune#5: luned does not reach me@vps now")
+        );
+        assert!(sidebar.working.is_empty());
     }
 
     #[test]
@@ -20977,24 +21544,30 @@ mod tests {
     }
 
     #[test]
-    fn moving_in_the_sidebar_while_tackle_or_worktree_loads_tucks_it_and_moves_at_once() {
+    fn moving_in_the_sidebar_while_a_menu_waits_tucks_it_and_moves_at_once() {
         use crossterm::event::ModifierKeyCode;
 
-        let mut sidebar = own_two_sessions();
+        let mut sidebar = fresh();
+        let shell = in_shell(1, ended("cargo test", Some(101), 3000));
+        let other = in_shell(2, ended("make", Some(2), 3000));
+        sidebar.hear(host(
+            vec![own_session("s", 1, vec![shell, other])],
+            Vec::new(),
+        ));
         sidebar.focus(Keys::Sidebar, test_wall());
+        type_in(&mut sidebar, "Gk");
         let first = sidebar.lit_spot().cloned();
-        let issue = "https://github.com/lorenzolfm/lune/issues/5";
-        assert_eq!(sidebar.paste(issue, test_wall()), Asked::Nothing);
-        let Asked::Pull { menu: tackle, .. } = sidebar.key(&char('t'), moment(160_000)) else {
-            panic!("tackle did not start");
+        type_in(&mut sidebar, "mc");
+        let Asked::Printed { menu: reading, .. } = sidebar.key(&char('f'), moment(160_000)) else {
+            panic!("reading did not start");
         };
-        assert!(open_waiting(&sidebar).is_some_and(WaitingMenu::pulling));
+        assert!(open_waiting(&sidebar).is_some_and(WaitingMenu::reading));
 
         let repeat_j =
             KeyEvent::new_with_kind(KeyCode::Char('j'), KeyModifiers::NONE, KeyEventKind::Repeat);
         assert_eq!(sidebar.key(&repeat_j, moment(160_025)), Asked::Nothing);
         assert!(
-            open_waiting(&sidebar).is_some_and(WaitingMenu::pulling),
+            open_waiting(&sidebar).is_some_and(WaitingMenu::reading),
             "a repeated key leaves a waiting sidebar menu open"
         );
         assert!(sidebar.working.is_empty());
@@ -21003,7 +21576,7 @@ mod tests {
         let shift = KeyEvent::from(KeyCode::Modifier(ModifierKeyCode::LeftShift));
         assert_eq!(sidebar.key(&shift, moment(160_050)), Asked::Nothing);
         assert!(
-            open_waiting(&sidebar).is_some_and(WaitingMenu::pulling),
+            open_waiting(&sidebar).is_some_and(WaitingMenu::reading),
             "a bare modifier leaves a waiting sidebar menu open"
         );
         assert!(sidebar.working.is_empty());
@@ -21011,7 +21584,7 @@ mod tests {
         let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
         assert_eq!(sidebar.key(&ctrl_x, moment(160_075)), Asked::Nothing);
         assert!(
-            open_waiting(&sidebar).is_some_and(WaitingMenu::pulling),
+            open_waiting(&sidebar).is_some_and(WaitingMenu::reading),
             "a modified non-closing key leaves a waiting sidebar menu open"
         );
         assert!(sidebar.working.is_empty());
@@ -21023,89 +21596,31 @@ mod tests {
             first,
             "j moves the highlight on the first press"
         );
-        assert!(sidebar.open().is_none(), "the loading box tucks away");
+        assert!(sidebar.open().is_none(), "the waiting box tucks away");
         assert!(
-            sidebar.working.contains_key(&tackle),
-            "tackle keeps running in the background"
+            sidebar.working.contains_key(&reading),
+            "the reading goes on in the background"
         );
         let lines = screen(&mut sidebar, true, 40, 17);
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("Making a worktree of #5…")),
+                .any(|line| line.contains("Reading what `cargo test` printed…")),
             "{lines:?}"
         );
-
-        let found = Found {
-            on: Machine::Local,
-            ready: Ready {
-                at: At::Unopened,
-                folder: directory("/w/lune/issue-5"),
-                branch: None,
-                moved_off: false,
-                work: Readied::Link(Link::parse(issue).unwrap()),
-            },
-        };
-        let asked = sidebar.pulled(tackle, Ok(found));
-        assert!(
-            matches!(asked, Asked::Make { menu, .. } if menu == tackle),
-            "{asked:?}"
-        );
-        assert_eq!(sidebar.made_for(tackle), Some(Held::Kept));
-        assert!(sidebar.working.is_empty());
-
-        let pull = "https://github.com/lorenzolfm/lune/pull/6";
-        assert_eq!(sidebar.paste(pull, test_wall()), Asked::Nothing);
-        let Asked::Pull { menu: worktree, .. } = sidebar.key(&char('w'), moment(161_000)) else {
-            panic!("worktree did not start");
-        };
-        let found = Found {
-            on: Machine::Local,
-            ready: Ready {
-                at: At::Unopened,
-                folder: directory("/w/lune/pr-6"),
-                branch: None,
-                moved_off: false,
-                work: Readied::Link(Link::parse(pull).unwrap()),
-            },
-        };
-        let asked = sidebar.pulled(worktree, Ok(found));
-        assert!(
-            matches!(asked, Asked::Make { menu, .. } if menu == worktree),
-            "{asked:?}"
-        );
-        assert!(open_waiting(&sidebar).is_some_and(WaitingMenu::opens_pulled));
-
-        let entered = sidebar.key(&KeyEvent::from(KeyCode::Enter), moment(161_100));
-        assert!(matches!(entered, Asked::Go { .. }), "{entered:?}");
-        assert!(sidebar.open().is_none());
-        assert!(sidebar.working.contains_key(&worktree));
-        let lines = screen(&mut sidebar, true, 40, 17);
-        assert!(
-            lines.iter().any(|line| line.contains("Opening #6…")),
-            "{lines:?}"
-        );
-        sidebar.drop_menu(worktree);
+        let _ = sidebar.edit_if(|state| state.drop_menu(reading));
         assert!(
             sidebar.working.is_empty(),
             "dropping a tucked menu clears its background spinner"
         );
-
-        let extra = "https://github.com/lorenzolfm/lune/issues/7";
-        assert_eq!(sidebar.paste(extra, test_wall()), Asked::Nothing);
-        let Asked::Pull { menu: open, .. } = sidebar.key(&char('t'), moment(162_000)) else {
-            panic!("open tackle did not start");
-        };
-        assert!(sidebar.open().is_some_and(|menu| menu.number() == open));
-        sidebar.drop_menu(open);
-        assert!(sidebar.open().is_none());
-        assert!(sidebar.working.is_empty());
     }
 
     #[test]
     fn leave_floating_waiting_tucks_only_waiting_floating_menus_and_keeps_their_notice() {
-        let mut sidebar = own_two_sessions();
-        sit(&mut sidebar, &own_view_of("older", 1, 1));
+        let mut sidebar = fresh();
+        let shell = in_shell(1, ended("cargo test", Some(101), 3000));
+        sidebar.hear(host(vec![own_session("s", 1, vec![shell])], Vec::new()));
+        sit(&mut sidebar, &own_view_of("s", 1, 1));
         float_a_menu(&mut sidebar);
         assert!(!sidebar.floating_waits());
         assert_eq!(
@@ -21115,15 +21630,9 @@ mod tests {
         );
         assert!(sidebar.floating().is_some());
 
-        let issue = "https://github.com/lorenzolfm/lune/issues/9";
-        let work = Work::parse(issue, None).unwrap();
-        let context = sidebar
-            .context_at(&Machine::Local, own_view_of("older", 1, 1), Origin::Views)
-            .unwrap();
-        let harness = sidebar.kept_harness();
-        let Asked::Pull { menu, .. } = sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
-        else {
-            panic!("floating tackle did not start");
+        assert_eq!(sidebar.key(&char('c'), moment(160_000)), Asked::Nothing);
+        let Asked::Printed { menu, .. } = sidebar.key(&char('f'), moment(160_000)) else {
+            panic!("floating reading did not start");
         };
         assert!(sidebar.floating_waits());
         sidebar.edit(|state| state.notify(Level::Error, "background note".to_owned()));
@@ -21135,7 +21644,7 @@ mod tests {
 
         sidebar.focus(Keys::Sidebar, test_wall());
         let before = sidebar.lit_spot().cloned();
-        assert_eq!(sidebar.key(&char('j'), moment(163_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&char('k'), moment(163_000)), Asked::Nothing);
         assert_ne!(sidebar.lit_spot().cloned(), before);
         assert_eq!(
             sidebar.notices.newest(),
@@ -21145,10 +21654,9 @@ mod tests {
         assert_eq!(sidebar.key(&char('x'), moment(163_100)), Asked::Nothing);
         assert_eq!(sidebar.notices.newest(), None, "x dismisses the notice");
 
-        let docked = "https://github.com/lorenzolfm/lune/issues/10";
-        assert_eq!(sidebar.paste(docked, test_wall()), Asked::Nothing);
-        let Asked::Pull { .. } = sidebar.key(&char('t'), moment(163_200)) else {
-            panic!("sidebar tackle did not start");
+        type_in(&mut sidebar, "Gmc");
+        let Asked::Printed { .. } = sidebar.key(&char('f'), moment(163_200)) else {
+            panic!("sidebar reading did not start");
         };
         assert!(!sidebar.floating_waits());
         assert_eq!(
@@ -21156,7 +21664,100 @@ mod tests {
             LeftFloating::Stayed,
             "a sidebar-docked waiting menu is not a floating menu"
         );
-        assert!(open_waiting(&sidebar).is_some_and(WaitingMenu::pulling));
+        assert!(open_waiting(&sidebar).is_some_and(WaitingMenu::reading));
+    }
+
+    #[test]
+    fn a_pull_makes_its_worktree_behind_a_row_and_never_floats_a_box() {
+        let mut sidebar = own_two_sessions();
+        sit(&mut sidebar, &own_view_of("older", 1, 1));
+        let issue = "https://github.com/lorenzolfm/lune/issues/9";
+        let work = Work::parse(issue, None).unwrap();
+        let context = sidebar
+            .context_at(&Machine::Local, own_view_of("older", 1, 1), Origin::Views)
+            .unwrap();
+        let harness = sidebar.kept_harness();
+        let Asked::Making { menu, .. } = sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
+        else {
+            panic!("the tackle did not start");
+        };
+        assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
+        assert!(sidebar.floating().is_none());
+        assert!(sidebar.working.contains_key(&menu));
+        let row = |sidebar: &Sidebar| {
+            sidebar.rows.iter().find_map(|row| match row {
+                Row::Making {
+                    menu: of,
+                    failed,
+                    here,
+                    ..
+                } if *of == menu => Some((*failed, *here)),
+                _ => None,
+            })
+        };
+        assert_eq!(row(&sidebar), Some((false, true)));
+        assert_eq!(sidebar.here_row, Some(Spot::Making(Machine::Local, menu)));
+        let last = sidebar.rows.last().map(Row::spot);
+        assert_eq!(
+            last,
+            Some(Spot::Making(Machine::Local, menu)),
+            "it ends its machine's rows"
+        );
+
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Making(Machine::Local, menu));
+        let enter = KeyEvent::from(KeyCode::Enter);
+        assert_eq!(
+            sidebar.key(&enter, moment(160_000)),
+            Asked::ShowMaking(menu)
+        );
+
+        assert_eq!(
+            sidebar.pulled(menu, Err("it failed".to_owned()), Room::Free),
+            Asked::Nothing
+        );
+        assert_eq!(row(&sidebar), Some((true, true)));
+        assert!(sidebar.working.is_empty());
+        assert!(sidebar.shown_making(None));
+        assert_eq!(row(&sidebar), None, "a failure left goes");
+        assert!(sidebar.making(menu).is_none());
+    }
+
+    #[test]
+    fn a_making_whose_machine_leaves_the_list_stays_lit_without_its_machine_row() {
+        let mut sidebar = fresh();
+        let far = Machine::Remote("far".parse().unwrap());
+        sidebar.hear(Host {
+            remotes: vec![remote("far", up(Vec::new(), Vec::new()))],
+            ..host(Vec::new(), Vec::new())
+        });
+        let work = Work::parse("https://github.com/lorenzolfm/lune/issues/9", None).unwrap();
+        let context = Context::of_machine(far.clone(), Origin::Sidebar);
+        let harness = sidebar.kept_harness();
+        let Asked::Making { menu, .. } = sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
+        else {
+            panic!("the tackle did not start");
+        };
+        assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
+        sidebar.hear(host(Vec::new(), Vec::new()));
+        let spot = Spot::Making(far, menu);
+        let header =
+            |row: &Row| matches!(row, Row::Machine { machine, .. } if *machine != Machine::Local);
+        assert!(!sidebar.rows.iter().any(header), "far has no row now");
+        assert_eq!(sidebar.rows.last().map(Row::spot), Some(spot.clone()));
+
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(spot.clone());
+        let lines = screen(&mut sidebar, true, 32, 12);
+        assert!(
+            lines.iter().any(|line| line.contains("#9 · being made")),
+            "{lines:?}"
+        );
+        for fold in [KeyCode::Left, KeyCode::Right] {
+            let asked = sidebar.key(&KeyEvent::from(fold), moment(160_000));
+            assert_eq!(asked, Asked::Nothing, "a making's row folds nothing");
+            assert_eq!(sidebar.lit_spot(), Some(&spot));
+        }
     }
 
     #[test]
@@ -22080,11 +22681,11 @@ mod tests {
         for c in link.chars() {
             assert_eq!(sidebar.key(&char(c), moment(160_002)), Asked::Nothing);
         }
-        assert!(matches!(
-            sidebar.key(&KeyEvent::from(KeyCode::Enter), moment(160_003)),
-            Asked::Pull { .. }
-        ));
-        sidebar.close_menu();
+        let Asked::Making { menu, .. } =
+            sidebar.key(&KeyEvent::from(KeyCode::Enter), moment(160_003))
+        else {
+            panic!("the review did not start");
+        };
 
         sidebar.float_menu(context);
         assert_eq!(sidebar.key(&char('r'), moment(160_010)), Asked::Nothing);
@@ -22094,7 +22695,7 @@ mod tests {
         }
         assert_eq!(
             sidebar.key(&KeyEvent::from(KeyCode::Enter), moment(160_013)),
-            Asked::Nothing
+            Asked::ShowMaking(menu)
         );
         let toast = sidebar
             .notices()

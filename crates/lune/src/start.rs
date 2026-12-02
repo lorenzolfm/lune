@@ -300,7 +300,7 @@ fn linked(
     let worked = std::iter::once(here).chain(others).collect();
     let pasted = Pasted::new(Work::Link(link.clone()), worked);
     let ready = Luned::at(path, &Machine::Local, reach::ANSWER)?
-        .paste(&pasted)
+        .paste(&pasted, drop)
         .map_err(said)?;
     let folder = PathBuf::from(ready.folder.as_str());
     let off = ready

@@ -66,7 +66,7 @@ use crate::hardware;
 use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Filing, Remote, Unfiled};
 use crate::layouts::{self, Root, Rooted, Unrooted};
-use crate::links::{self, Branch, Of, Pasted, Unready};
+use crate::links::{self, Branch, Doings, Of, Pasted, Telling, Unready};
 use crate::mux::Failure;
 use crate::mux::own::api::{FromViewer, ToViewer};
 use crate::mux::own::viewer;
@@ -1064,14 +1064,31 @@ impl Daemon for Host {
         &self,
         request: Request<PasteRequest>,
     ) -> Result<Response<Self::PasteStream>, Status> {
-        let (on, pasted) = Pasted::of(request.into_inner()).map_err(Status::invalid_argument)?;
+        let (on, telling, pasted) =
+            Pasted::of(request.into_inner()).map_err(Status::invalid_argument)?;
         let unasked = |why: Status| Status::failed_precondition(why.message());
         if let Some(mut daemon) = self.bridged(on).await.map_err(unasked)? {
-            let answer = daemon.paste(pasted.asked(None)).await?.into_inner();
+            let answer = daemon
+                .paste(pasted.asked(None, telling))
+                .await?
+                .into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
         let holders = holders(&self.host_local().await?.into_local().projects)?;
-        let answer = late(move || pasted.answer(&holders).map_err(unready));
+        let answer = match telling {
+            Telling::Quiet => {
+                late(move || pasted.answer(&holders, &Doings::quiet()).map_err(unready))
+            }
+            Telling::Doing => late_telling(move |tell| {
+                let doings = Doings::telling(move |doing| {
+                    tell(PasteResponse {
+                        doing: Some(doing),
+                        ..PasteResponse::default()
+                    });
+                });
+                pasted.answer(&holders, &doings).map_err(unready)
+            }),
+        };
         Ok(Response::new(self.counted(answer)))
     }
 
@@ -1920,12 +1937,36 @@ where
 
 fn late<T, J>(job: J) -> ReceiverStream<Result<T, Status>>
 where
-    T: Send + 'static,
+    T: Clone + Send + Sync + 'static,
     J: FnOnce() -> Result<T, Status> + Send + 'static,
 {
+    late_telling(|_untold| job())
+}
+
+fn late_telling<T, J>(job: J) -> ReceiverStream<Result<T, Status>>
+where
+    T: Clone + Send + Sync + 'static,
+    J: FnOnce(Box<dyn Fn(T) + Send + Sync>) -> Result<T, Status> + Send + 'static,
+{
     let (answer, answered) = tokio::sync::mpsc::channel(1);
+    let (telling, mut told) = tokio::sync::watch::channel(None);
+    let tell = Box::new(move |latest: T| {
+        let _older = telling.send_replace(Some(latest));
+    });
     task::spawn(async move {
-        let done = match task::spawn_blocking(job).await {
+        let job = task::spawn_blocking(move || job(tell));
+        for _ in 0..links::TELLS_MAX {
+            if told.changed().await.is_err() {
+                break;
+            }
+            let latest = told.borrow_and_update().clone();
+            let latest = latest.expect("a change tells what is done now");
+            if answer.send(Ok(latest)).await.is_err() {
+                break;
+            }
+        }
+        drop(told);
+        let done = match job.await {
             Ok(done) => done,
             Err(error) => Err(unfinished(&error)),
         };

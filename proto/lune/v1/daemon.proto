@@ -226,6 +226,7 @@ message PasteRequest {
   repeated Worked worked = 4;
   bool at_head = 5;
   bool reads_moved_off = 6;
+  bool tells_doing = 7;
 
   message File {
     string path = 1;
@@ -249,6 +250,12 @@ message PasteResponse {
   optional string file = 5;
   bool at_head = 6;
   bool moved_off = 7;
+  Doing doing = 8;
+
+  message Doing {
+    repeated string now = 1;
+    repeated string stopped = 2;
+  }
 }
 
 message WatchRequest {

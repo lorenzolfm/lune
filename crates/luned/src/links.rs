@@ -15,7 +15,7 @@ use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
 use lune_protocol::github::{IssuePage, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
-use tokio::time::timeout;
+use tokio::time::timeout_at;
 use tonic::{Code, Status};
 use wt::cmd::add::{self, Fetch, Plan};
 use wt::cmd::follow::Upstream;
@@ -29,7 +29,10 @@ use crate::program::{self, Ran};
 use crate::projects::{self, SPOT_LOOK};
 use crate::{Destination, Directory, github, log, remote, zoxide};
 
+mod doing;
 pub(crate) mod sync;
+
+pub use doing::{DOINGS_MAX, Doing, Doings, STEP_BYTES_MAX};
 
 const GITHUB: &str = "github.com";
 
@@ -50,6 +53,10 @@ pub const WORKTREE_PATIENCE: Duration = Duration::from_secs(MAKING.as_secs() + 6
 const WORKED_MAX: usize = 1024;
 
 const ORIGIN: &str = "origin";
+
+const MAKING_WORKTREE: &str = "making the worktree";
+
+pub(crate) const TELLS_MAX: u32 = 64;
 
 pub const WHY: &str = "luned: ";
 
@@ -703,6 +710,7 @@ impl Ready<usize> {
             file,
             at_head: false,
             moved_off,
+            doing: None,
         }
     }
 }
@@ -754,6 +762,12 @@ pub struct Pasted {
     reads_moved_off: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Telling {
+    Quiet,
+    Doing,
+}
+
 impl Pasted {
     #[must_use]
     pub fn new(work: Work, worked: Vec<Worked>) -> Self {
@@ -773,13 +787,14 @@ impl Pasted {
         Ok(Pasted { wanted, ..self })
     }
 
-    pub fn of(request: PasteRequest) -> Result<(Option<On>, Pasted), String> {
+    pub fn of(request: PasteRequest) -> Result<(Option<On>, Telling, Pasted), String> {
         let PasteRequest {
             on,
             work,
             worked,
             at_head,
             reads_moved_off,
+            tells_doing,
         } = request;
         let work = match work {
             Some(paste_request::Work::Link(link)) => {
@@ -823,11 +838,16 @@ impl Pasted {
             worked,
             reads_moved_off,
         };
-        Ok((on, pasted.wanting(wanted)?))
+        let telling = if tells_doing {
+            Telling::Doing
+        } else {
+            Telling::Quiet
+        };
+        Ok((on, telling, pasted.wanting(wanted)?))
     }
 
     #[must_use]
-    pub fn asked(&self, on: Option<On>) -> PasteRequest {
+    pub fn asked(&self, on: Option<On>, telling: Telling) -> PasteRequest {
         let view = |Worked { dir, pull, here }: &Worked| AskedWorked {
             dir: dir.clone().into(),
             pull: pull.as_ref().map(Link::url),
@@ -851,19 +871,27 @@ impl Pasted {
             worked,
             at_head,
             reads_moved_off,
+            tells_doing: telling == Telling::Doing,
         }
     }
 
-    pub(crate) fn ready(&self, holders: &Holders) -> Result<Ready<usize>, Unready> {
+    pub(crate) fn ready(
+        &self,
+        holders: &Holders,
+        doings: &Doings,
+    ) -> Result<Ready<usize>, Unready> {
         let (worked, reads_moved_off) = (self.worked.as_slice(), self.reads_moved_off);
         match &self.work {
-            Work::Link(link) => ready(link, self.wanted, reads_moved_off, worked, holders),
-            Work::File(file) => ready_file(file, reads_moved_off, worked, holders),
+            Work::Link(link) => {
+                let wanted = self.wanted;
+                ready(link, wanted, reads_moved_off, worked, holders, doings)
+            }
+            Work::File(file) => ready_file(file, reads_moved_off, worked, holders, doings),
         }
     }
 
-    pub fn answer(&self, holders: &Holders) -> Result<PasteResponse, Unready> {
-        let answer = self.ready(holders)?.answer();
+    pub fn answer(&self, holders: &Holders, doings: &Doings) -> Result<PasteResponse, Unready> {
+        let answer = self.ready(holders, doings)?.answer();
         Ok(PasteResponse {
             at_head: self.wanted == Wanted::AtHead,
             ..answer
@@ -875,22 +903,46 @@ impl Pasted {
         daemon: &crate::Shared,
         on: Option<&Destination>,
         patience: crate::Answer,
+        mut told: impl FnMut(Progress),
     ) -> Result<Ready<usize>, Unready> {
-        let request = self.asked(on.map(|on| On {
+        let asked_on = on.map(|on| On {
             destination: on.to_string(),
-        }));
+        });
+        let request = self.asked(asked_on, Telling::Doing);
         let minutes = PATIENCE.as_secs() / 60;
         let in_doubt = |why: String| Err(Unready::InDoubt(remote::told_by(on, &why)));
         let mut answer = daemon
             .paste(patience, request)
             .await
             .map_err(|unasked| Unready::of_asked(on, &unasked))?;
-        match timeout(PATIENCE + patience.waits(), answer.message()).await {
-            Ok(Ok(Some(ready))) => self.answered(ready).or_else(in_doubt),
-            Ok(Ok(None)) => in_doubt("luned's answer ended with nothing in it".to_owned()),
-            Ok(Err(status)) => Err(Unready::of(on, &status)),
-            Err(_) => in_doubt(format!("luned had found nothing after {minutes} minutes")),
+        let until = tokio::time::Instant::now() + PATIENCE + patience.waits();
+        let mut tells: u32 = 0;
+        for _ in 0..=TELLS_MAX {
+            match timeout_at(until, answer.message()).await {
+                Ok(Ok(Some(response))) => match heard(response) {
+                    Ok(Heard::Doing(now)) => {
+                        if tells == TELLS_MAX {
+                            break;
+                        }
+                        tells += 1;
+                        told(now);
+                    }
+                    Ok(Heard::Answered(answer)) => return self.answered(answer).or_else(in_doubt),
+                    Err(why) => return in_doubt(why),
+                },
+                Ok(Ok(None)) => {
+                    return in_doubt("luned's answer ended with nothing in it".to_owned());
+                }
+                Ok(Err(status)) => return Err(Unready::of(on, &status)),
+                Err(_) => {
+                    return in_doubt(format!("luned had found nothing after {minutes} minutes"));
+                }
+            }
         }
+        assert_eq!(tells, TELLS_MAX, "only telling too much ends the reading");
+        in_doubt(format!(
+            "luned told what it does more than {TELLS_MAX} times without answering"
+        ))
     }
 
     pub fn answered(&self, answer: PasteResponse) -> Result<Ready<usize>, String> {
@@ -901,6 +953,7 @@ impl Pasted {
             file,
             at_head,
             moved_off,
+            doing: _,
         } = answer;
         if self.wanted == Wanted::AtHead && !at_head {
             return Err(
@@ -945,13 +998,111 @@ impl Pasted {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    now: Vec<Said>,
+    stopped: Vec<Said>,
+}
+
+impl Progress {
+    pub fn heard(now: Vec<String>, stopped: Vec<String>) -> Result<Progress, String> {
+        let now = heard_steps(now, "done at once")?;
+        let stopped = heard_steps(stopped, "stopped")?;
+        if let Some(both) = stopped.iter().find(|it| now.contains(it)) {
+            return Err(format!("luned told that {both} goes on and stopped"));
+        }
+        let twice = stopped
+            .iter()
+            .enumerate()
+            .find(|(at, it)| stopped[..*at].contains(it));
+        if let Some((_, twice)) = twice {
+            return Err(format!("luned told twice that {twice} stopped"));
+        }
+        Ok(Progress { now, stopped })
+    }
+
+    #[must_use]
+    pub fn doing(said: Said) -> Progress {
+        Progress {
+            now: vec![said],
+            stopped: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn on(self, destination: &Destination) -> Progress {
+        let on = |said: Vec<Said>| -> Vec<Said> {
+            let on = said
+                .into_iter()
+                .map(|it| Said::new(format!("{destination}: {it}")));
+            on.collect::<Option<_>>()
+                .expect("what luned does stays said with its machine before it")
+        };
+        Progress {
+            now: on(self.now),
+            stopped: on(self.stopped),
+        }
+    }
+
+    #[must_use]
+    pub fn now(&self) -> &[Said] {
+        &self.now
+    }
+
+    #[must_use]
+    pub fn parts(self) -> (Vec<Said>, Vec<Said>) {
+        (self.now, self.stopped)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Heard {
+    Doing(Progress),
+    Answered(PasteResponse),
+}
+
+fn heard(mut response: PasteResponse) -> Result<Heard, String> {
+    let Some(doing) = response.doing.take() else {
+        return Ok(Heard::Answered(response));
+    };
+    if response != PasteResponse::default() {
+        return Err("luned told what it does and answered in one message".to_owned());
+    }
+    let paste_response::Doing { now, stopped } = doing;
+    Progress::heard(now, stopped).map(Heard::Doing)
+}
+
+fn heard_steps(steps: Vec<String>, how: &str) -> Result<Vec<Said>, String> {
+    let count = steps.len();
+    if count > DOINGS_MAX {
+        return Err(format!(
+            "luned told of {count} things {how}, more than {DOINGS_MAX}"
+        ));
+    }
+    if let Some(long) = steps.iter().find(|it| it.len() > STEP_BYTES_MAX) {
+        let bytes = long.len();
+        return Err(format!(
+            "luned told of a thing {how} in {bytes} bytes, more than {STEP_BYTES_MAX}"
+        ));
+    }
+    let said = |text: String| {
+        (!text.trim().is_empty())
+            .then_some(text)
+            .and_then(Said::new)
+    };
+    let steps: Option<Vec<Said>> = steps.into_iter().map(said).collect();
+    steps.ok_or_else(|| "luned told of a thing it does without saying what".to_owned())
+}
+
 fn ready(
     link: &Link,
     wanted: Wanted,
     reads_moved_off: bool,
     worked: &[Worked],
     holders: &Holders,
+    doings: &Doings,
 ) -> Result<Ready<usize>, Unready> {
+    let looking = doings.doing(format!("looking for a clone of {}", link.repository()));
     let mut seen: HashMap<String, Looked> = HashMap::new();
     let mut hosts: HashMap<String, Option<String>> = HashMap::new();
     let mut repository_of = |dir: &str| {
@@ -968,9 +1119,10 @@ fn ready(
     };
     let (repository, root) = match found(link, worked, &mut repository_of) {
         Some(Found::There(at)) => {
-            kind_holds(link)?;
+            looking.finished();
+            kind_holds(link, doings)?;
             let dir = &worked[at].dir;
-            synced(dir.as_str(), link, wanted, None)?;
+            synced(dir.as_str(), link, wanted, None, doings)?;
             let (folder, branch) = (dir.clone(), branch_of(dir.as_str())?);
             let work = Readied::Link(link.clone());
             return Ok(Ready {
@@ -987,13 +1139,15 @@ fn ready(
             None => return Err(no_clone(link, &seen)),
         },
     };
+    looking.finished();
     lands(&root, holders)?;
     let work = Readied::Link(link.clone());
     let remote = seen.get(&repository).and_then(Looked::remote);
     if let Some(branch) = link.branch() {
         let refusal = Refusal::default();
         let moved = thread::scope(|scope| {
-            let vetting = scope.spawn(|| kind_holds(link).inspect_err(|_| BASING.refuse(&refusal)));
+            let vetting =
+                scope.spawn(|| kind_holds(link, doings).inspect_err(|_| BASING.refuse(&refusal)));
             let footing = footing(
                 &repository,
                 &root,
@@ -1002,6 +1156,7 @@ fn ready(
                 link,
                 reads_moved_off,
                 &refusal,
+                doings,
             );
             joined(vetting)?;
             match footing? {
@@ -1013,21 +1168,26 @@ fn ready(
             return Ok(moved.ready(worked, work));
         }
     } else {
-        kind_holds(link)?;
+        kind_holds(link, doings)?;
     }
-    let folder = match link.kind() {
-        Kind::Pull if reads_moved_off => match worktree_or_moved_off(&repository, &link.wt())? {
-            Taken::OnBranch(folder) => folder,
-            Taken::MovedOff(folder) => {
-                let on = branch_of(folder.as_str())?;
-                return Ok(MovedOff { folder, on }.ready(worked, work));
-            }
-        },
-        Kind::Pull | Kind::Issue => worktree(&repository, &link.wt())?,
+    let making = doings.doing(match link.kind() {
+        Kind::Pull => format!("fetching {} and making its worktree", link.tab()),
+        Kind::Issue => MAKING_WORKTREE.to_owned(),
+    });
+    let taken = making.ended(match link.kind() {
+        Kind::Pull if reads_moved_off => worktree_or_moved_off(&repository, &link.wt()),
+        Kind::Pull | Kind::Issue => worktree(&repository, &link.wt()).map(Taken::OnBranch),
+    })?;
+    let folder = match taken {
+        Taken::OnBranch(folder) => folder,
+        Taken::MovedOff(folder) => {
+            let on = branch_of(folder.as_str())?;
+            return Ok(MovedOff { folder, on }.ready(worked, work));
+        }
     };
     let ready = opened_worktree(folder, worked, work)?;
     remember(&ready, link);
-    synced(ready.folder.as_str(), link, wanted, remote)?;
+    synced(ready.folder.as_str(), link, wanted, remote, doings)?;
     Ok(ready)
 }
 
@@ -1047,11 +1207,21 @@ fn remember(ready: &Ready<usize>, link: &Link) {
     }
 }
 
-fn synced(dir: &str, link: &Link, wanted: Wanted, remote: Option<&str>) -> Result<(), Unready> {
+fn synced(
+    dir: &str,
+    link: &Link,
+    wanted: Wanted,
+    remote: Option<&str>,
+    doings: &Doings,
+) -> Result<(), Unready> {
     match wanted {
         Wanted::AsItIs => Ok(()),
-        Wanted::AtHead => sync::to_head(dir, link, remote)
-            .map_err(|why| Unready::InDoubt(format!("started no review in {dir}: {why}"))),
+        Wanted::AtHead => {
+            let syncing = doings.doing(format!("syncing with {}'s head", link.tab()));
+            syncing
+                .ended(sync::to_head(dir, link, remote))
+                .map_err(|why| Unready::InDoubt(format!("started no review in {dir}: {why}")))
+        }
     }
 }
 
@@ -1072,9 +1242,10 @@ fn lands(root: &Dir, holders: &Holders) -> Result<(), String> {
     }
 }
 
-fn kind_holds(link: &Link) -> Result<(), String> {
+fn kind_holds(link: &Link, doings: &Doings) -> Result<(), String> {
     if link.kind() == Kind::Issue {
-        let page = page(link)?;
+        let asking = doings.doing(format!("asking GitHub what {} is", link.tab()));
+        let page = asking.ended(page(link))?;
         if page.kind() == Kind::Pull {
             return Err(format!(
                 "it is a pull request on GitHub: paste {}",
@@ -1090,6 +1261,7 @@ fn ready_file(
     reads_moved_off: bool,
     worked: &[Worked],
     holders: &Holders,
+    doings: &Doings,
 ) -> Result<Ready<usize>, Unready> {
     let real = file.real()?;
     let repository = file.repository(&real)?;
@@ -1100,8 +1272,18 @@ fn ready_file(
     if reads_moved_off && let Some(moved) = moved_off(&repository, &root, &branch)? {
         return Ok(moved.ready(worked, work));
     }
-    base(&repository, ORIGIN, &branch)?;
-    let folder = worktree(&repository, &Of::Branch(Branch(branch)))?;
+    let until = Instant::now() + BASING_MOST;
+    asked(
+        &repository,
+        ORIGIN,
+        &branch,
+        until,
+        &Refusal::default(),
+        doings,
+    )?
+    .map_or(Ok(()), branched)?;
+    let making = doings.doing(MAKING_WORKTREE);
+    let folder = making.ended(worktree(&repository, &Of::Branch(Branch(branch))))?;
     opened_worktree(folder, worked, work)
 }
 
@@ -1512,6 +1694,7 @@ fn footing<'a>(
     link: &Link,
     reads_moved_off: bool,
     refusal: &Refusal,
+    doings: &'a Doings,
 ) -> Result<Footing<'a>, String> {
     if reads_moved_off && let Some(moved) = moved_off(dir, root, branch)? {
         return Ok(Footing::MovedOff(moved));
@@ -1522,15 +1705,18 @@ fn footing<'a>(
             link.repository()
         )
     })?;
-    asked(dir, remote, branch, Instant::now() + BASING_MOST, refusal).map(Footing::Asked)
+    let until = Instant::now() + BASING_MOST;
+    asked(dir, remote, branch, until, refusal, doings).map(Footing::Asked)
 }
 
 struct Asked<'a> {
     dir: &'a str,
     remote: &'a str,
+    branch: String,
     head: String,
     until: Instant,
     base: Base,
+    doings: &'a Doings,
 }
 
 enum Base {
@@ -1539,20 +1725,13 @@ enum Base {
     Untracked { default: NamedBranch },
 }
 
-fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
-    base_by(dir, remote, branch, Instant::now() + BASING_MOST)
-}
-
-fn base_by(dir: &str, remote: &str, branch: &str, until: Instant) -> Result<(), String> {
-    asked(dir, remote, branch, until, &Refusal::default())?.map_or(Ok(()), branched)
-}
-
 fn asked<'a>(
     dir: &'a str,
     remote: &'a str,
     branch: &str,
     until: Instant,
     refusal: &Refusal,
+    doings: &'a Doings,
 ) -> Result<Option<Asked<'a>>, String> {
     let _based = BASING.taken_unless(until, refusal)?;
     let head = format!("refs/heads/{branch}");
@@ -1570,16 +1749,22 @@ fn asked<'a>(
     let (said_by_remote, said_by_origin, refreshed) = thread::scope(|scope| {
         let refreshing = known.map(|known| {
             let tracked = tracking(remote, &known);
-            scope.spawn(
-                move || match fetch_all_or_none(dir, &[remote, tracked.as_str()], limit) {
+            scope.spawn(move || {
+                let fetching = doings.doing(format!("fetching {remote}/{known}"));
+                match fetching.ended(fetch_all_or_none(dir, &[remote, tracked.as_str()], limit)) {
                     Ok(()) => Some(known),
                     Err(_) => None,
-                },
-            )
+                }
+            })
         });
-        let by_origin =
-            (!from_origin).then(|| scope.spawn(|| advertised(dir, ORIGIN, &[&head], limit)));
-        let by_remote = advertised(dir, remote, &names, limit);
+        let by_origin = (!from_origin).then(|| {
+            scope.spawn(|| {
+                let asking = doings.doing(format!("asking {ORIGIN} whether {branch} is pushed"));
+                asking.ended(advertised(dir, ORIGIN, &[&head], limit))
+            })
+        });
+        let asking = doings.doing(format!("asking {remote} for its default branch"));
+        let by_remote = asking.ended(advertised(dir, remote, &names, limit));
         let by_origin = by_origin.map(joined);
         let refreshed = refreshing.and_then(joined);
         (by_remote, by_origin, refreshed)
@@ -1596,9 +1781,11 @@ fn asked<'a>(
     Ok(Some(Asked {
         dir,
         remote,
+        branch: branch.to_owned(),
         head,
         until,
         base,
+        doings,
     }))
 }
 
@@ -1646,34 +1833,43 @@ fn branched(asked: Asked<'_>) -> Result<(), String> {
     let Asked {
         dir,
         remote,
+        branch,
         head,
         until,
         base,
+        doings,
     } = asked;
     let _based = BASING.taken(until)?;
     if branch_made(dir, &head) {
         return Ok(());
     }
-    let default = match base {
+    let (default, at) = match base {
         Base::Pushed { untracked: None } => return Ok(()),
         Base::Pushed {
             untracked: Some(default),
         } => {
+            let fetching = doings.doing(format!("fetching {remote}/{default}"));
             let tracked = tracking(remote, &default);
-            return fetch_all_or_none(dir, &[remote, tracked.as_str()], basing_left(until)?);
+            let limit = basing_left(until)?;
+            return fetching.ended(fetch_all_or_none(dir, &[remote, tracked.as_str()], limit));
         }
-        Base::Tracked { default, at } => {
-            if made_at(dir, remote, &default, &head, &at).is_ok() || branch_made(dir, &head) {
-                return Ok(());
-            }
-            default
-        }
-        Base::Untracked { default } => default,
+        Base::Tracked { default, at } => (default, Some(at)),
+        Base::Untracked { default } => (default, None),
     };
+    let making = doings.doing(format!(
+        "making the branch {branch} from {remote}/{default}"
+    ));
+    if let Some(at) = at
+        && (made_at(dir, remote, &default, &head, &at).is_ok() || branch_made(dir, &head))
+    {
+        making.finished();
+        return Ok(());
+    }
     let tracked = tracking(remote, &default);
     let made = format!("refs/heads/{default}:{head}");
     let fetched = [remote, tracked.as_str(), made.as_str()];
-    fetch_all_or_none(dir, &fetched, basing_left(until)?)
+    let limit = basing_left(until)?;
+    making.ended(fetch_all_or_none(dir, &fetched, limit))
 }
 
 fn advertised(dir: &str, remote: &str, names: &[&str], limit: Duration) -> Result<String, String> {
@@ -2035,8 +2231,92 @@ mod tests {
 
     use super::*;
 
+    fn base(dir: &str, remote: &str, branch: &str) -> Result<(), String> {
+        base_by(dir, remote, branch, Instant::now() + BASING_MOST)
+    }
+
+    fn base_by(dir: &str, remote: &str, branch: &str, until: Instant) -> Result<(), String> {
+        let quiet = Doings::quiet();
+        asked(dir, remote, branch, until, &Refusal::default(), &quiet)?.map_or(Ok(()), branched)
+    }
+
     fn link() -> Link {
         Link::parse("https://github.com/cashubtc/cdk/pull/2736").expect("a link")
+    }
+
+    fn telling(now: &[&str]) -> PasteResponse {
+        telling_stopped(now, &[])
+    }
+
+    fn telling_stopped(now: &[&str], stopped: &[&str]) -> PasteResponse {
+        let texts = |said: &[&str]| said.iter().map(|it| (*it).to_owned()).collect();
+        PasteResponse {
+            doing: Some(paste_response::Doing {
+                now: texts(now),
+                stopped: texts(stopped),
+            }),
+            ..PasteResponse::default()
+        }
+    }
+
+    #[test]
+    fn what_luned_tells_is_either_what_it_does_or_its_answer() {
+        let said = |text: &str| Said::new(text.to_owned()).unwrap();
+        assert_eq!(
+            heard(telling(&["fetching origin/main"])),
+            Ok(Heard::Doing(Progress {
+                now: vec![said("fetching origin/main")],
+                stopped: Vec::new(),
+            }))
+        );
+        assert_eq!(heard(telling(&[])), Ok(Heard::Doing(Progress::default())));
+        assert_eq!(
+            heard(telling_stopped(
+                &["asking origin"],
+                &["fetching origin/main"]
+            )),
+            Ok(Heard::Doing(Progress {
+                now: vec![said("asking origin")],
+                stopped: vec![said("fetching origin/main")],
+            }))
+        );
+        assert_eq!(
+            heard(telling_stopped(
+                &["fetching origin/main"],
+                &["fetching origin/main"]
+            )),
+            Err("luned told that fetching origin/main goes on and stopped".to_owned())
+        );
+        let answer = PasteResponse {
+            folder: "/w/cdk".to_owned(),
+            at: Some(paste_response::At::Unopened(())),
+            ..PasteResponse::default()
+        };
+        assert_eq!(heard(answer.clone()), Ok(Heard::Answered(answer.clone())));
+        let both = PasteResponse {
+            doing: telling(&["fetching origin/main"]).doing,
+            ..answer
+        };
+        assert_eq!(
+            heard(both),
+            Err("luned told what it does and answered in one message".to_owned())
+        );
+        let unsaid = Err("luned told of a thing it does without saying what".to_owned());
+        assert_eq!(heard(telling(&["fetching origin/main", ""])), unsaid);
+        assert_eq!(heard(telling(&["fetching origin/main", "  "])), unsaid);
+        assert_eq!(
+            heard(telling_stopped(&[], &["asking origin", "asking origin"])),
+            Err("luned told twice that asking origin stopped".to_owned())
+        );
+        let many: Vec<String> = (0..=DOINGS_MAX).map(|at| format!("step {at}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(heard(telling(&many)).is_err());
+        assert!(heard(telling_stopped(&[], &many)).is_err());
+        let long = "x".repeat(STEP_BYTES_MAX + 1);
+        assert!(heard(telling(&[long.as_str()])).is_err());
+        assert!(heard(telling_stopped(&[], &[long.as_str()])).is_err());
+        let longest = "x".repeat(STEP_BYTES_MAX);
+        assert!(heard(telling(&[longest.as_str()])).is_ok());
     }
 
     fn worked(dir: &str, pull: Option<&str>, here: bool) -> Worked {
@@ -2696,17 +2976,32 @@ mod tests {
 
     #[test]
     fn a_branch_two_pastes_ask_for_before_either_makes_it_is_made_once() {
+        let quiet = Doings::quiet();
         let scratch = tempfile::tempdir().unwrap();
         let (up, clone) = moved_clone(scratch.path());
         let until = || Instant::now() + BASING_MOST;
         let issue = "refs/heads/issue-1";
         let made_now = || git(&clone, &["rev-parse", "--verify", "-q", issue]);
-        let first = asked(&clone, ORIGIN, "issue-1", until(), &Refusal::default())
-            .unwrap()
-            .unwrap();
-        let second = asked(&clone, ORIGIN, "issue-1", until(), &Refusal::default())
-            .unwrap()
-            .unwrap();
+        let first = asked(
+            &clone,
+            ORIGIN,
+            "issue-1",
+            until(),
+            &Refusal::default(),
+            &quiet,
+        )
+        .unwrap()
+        .unwrap();
+        let second = asked(
+            &clone,
+            ORIGIN,
+            "issue-1",
+            until(),
+            &Refusal::default(),
+            &quiet,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(made_now(), None);
         let now = git(&up, &["rev-parse", "HEAD"]);
         assert_eq!(branched(first), Ok(()));
@@ -2714,24 +3009,46 @@ mod tests {
         assert_eq!(branched(second), Ok(()));
         assert_eq!(made_now(), now);
         assert!(
-            asked(&clone, ORIGIN, "issue-1", until(), &Refusal::default())
-                .unwrap()
-                .is_none()
+            asked(
+                &clone,
+                ORIGIN,
+                "issue-1",
+                until(),
+                &Refusal::default(),
+                &quiet
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
     #[test]
     fn a_paste_asked_before_the_remote_renamed_its_default_does_not_point_its_head_back() {
+        let quiet = Doings::quiet();
         let scratch = tempfile::tempdir().unwrap();
         let (up, clone) = moved_clone(scratch.path());
         let until = || Instant::now() + BASING_MOST;
-        let earlier = asked(&clone, ORIGIN, "issue-1", until(), &Refusal::default())
-            .unwrap()
-            .unwrap();
+        let earlier = asked(
+            &clone,
+            ORIGIN,
+            "issue-1",
+            until(),
+            &Refusal::default(),
+            &quiet,
+        )
+        .unwrap()
+        .unwrap();
         assert!(git(&up, &["branch", "-m", "main", "trunk"]).is_some());
-        let later = asked(&clone, ORIGIN, "issue-2", until(), &Refusal::default())
-            .unwrap()
-            .unwrap();
+        let later = asked(
+            &clone,
+            ORIGIN,
+            "issue-2",
+            until(),
+            &Refusal::default(),
+            &quiet,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(branched(later), Ok(()));
         assert_eq!(branched(earlier), Ok(()));
         let at = |command| Git::at(&clone, command);
@@ -2741,12 +3058,20 @@ mod tests {
 
     #[test]
     fn a_branch_whose_tracking_ref_moved_after_the_ask_is_made_where_it_agrees_with_it() {
+        let quiet = Doings::quiet();
         let scratch = tempfile::tempdir().unwrap();
         let (up, clone) = moved_clone(scratch.path());
         let until = Instant::now() + BASING_MOST;
-        let asked = asked(&clone, ORIGIN, "issue-1", until, &Refusal::default())
-            .unwrap()
-            .unwrap();
+        let asked = asked(
+            &clone,
+            ORIGIN,
+            "issue-1",
+            until,
+            &Refusal::default(),
+            &quiet,
+        )
+        .unwrap()
+        .unwrap();
         assert!(matches!(asked.base, Base::Tracked { .. }));
         let tracked = "refs/remotes/origin/main";
         let before = git(&clone, &["rev-parse", "refs/heads/main"]).unwrap();
@@ -2759,13 +3084,15 @@ mod tests {
 
     #[test]
     fn a_paste_refused_while_it_waits_behind_another_stops_waiting() {
+        let quiet = Doings::quiet();
         let scratch = tempfile::tempdir().unwrap();
         let (_, clone) = moved_clone(scratch.path());
         let held = BASING.taken(Instant::now() + BASING_MOST).unwrap();
         let refusal = Refusal::default();
         let until = Instant::now() + BASING_MOST;
         let refused = thread::scope(|scope| {
-            let waiting = scope.spawn(|| asked(&clone, ORIGIN, "issue-1", until, &refusal).err());
+            let waiting =
+                scope.spawn(|| asked(&clone, ORIGIN, "issue-1", until, &refusal, &quiet).err());
             BASING.refuse(&refusal);
             joined(waiting)
         });
@@ -2861,14 +3188,16 @@ mod tests {
         let on = Some(On {
             destination: "nixos".to_owned(),
         });
-        assert_eq!(
-            Pasted::of(pasted.asked(on.clone())),
-            Ok((on, pasted.clone()))
-        );
+        for telling in [Telling::Quiet, Telling::Doing] {
+            assert_eq!(
+                Pasted::of(pasted.asked(on.clone(), telling)),
+                Ok((on.clone(), telling, pasted.clone()))
+            );
+        }
         let refused = |request: PasteRequest| Pasted::of(request).map(drop).unwrap_err();
         let asked = |worked: Vec<AskedWorked>| PasteRequest {
             worked,
-            ..pasted.asked(None)
+            ..pasted.asked(None, Telling::Quiet)
         };
         let link = paste_request::Work::Link("github.com/cashubtc".to_owned());
         let unlinked = PasteRequest {
@@ -2908,7 +3237,8 @@ mod tests {
         for from in [Some(directory("/w/cdk/main")), None] {
             let file = File::parse("~/notes/plan.md", from).unwrap();
             let pasted = Pasted::new(Work::File(file), Vec::new());
-            assert_eq!(Pasted::of(pasted.asked(None)), Ok((None, pasted)));
+            let asked = pasted.asked(None, Telling::Quiet);
+            assert_eq!(Pasted::of(asked), Ok((None, Telling::Quiet, pasted)));
         }
         let refused = |path: &str, from: Option<&str>| {
             let file = AskedFile {
@@ -2922,6 +3252,7 @@ mod tests {
                 worked: Vec::new(),
                 at_head: false,
                 reads_moved_off: false,
+                tells_doing: false,
             };
             Pasted::of(request).map(drop).unwrap_err()
         };
@@ -3332,9 +3663,9 @@ mod tests {
         let pasted = |work: Work| Pasted::new(work, Vec::new());
         let at_head = |work: Work| PasteRequest {
             at_head: true,
-            ..pasted(work).asked(None)
+            ..pasted(work).asked(None, Telling::Quiet)
         };
-        let (on, asked) = Pasted::of(at_head(Work::Link(link()))).unwrap();
+        let (on, _, asked) = Pasted::of(at_head(Work::Link(link()))).unwrap();
         assert_eq!(on, None);
         assert_eq!(asked.wanted, Wanted::AtHead);
         let plan = File::parse("/w/plan.md", None).unwrap();

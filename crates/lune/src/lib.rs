@@ -36,6 +36,7 @@ mod ledger;
 mod live;
 mod log_window;
 mod machines;
+mod making;
 mod menu;
 mod models;
 mod moonlight;

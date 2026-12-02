@@ -3,7 +3,7 @@ use std::thread;
 
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
-pub use luned::links::{At, Kind, Link, Readied, Wanted, Work};
+pub use luned::links::{At, Kind, Link, Progress, Readied, Wanted, Work};
 use luned::log;
 
 use crate::due::Due;
@@ -31,6 +31,7 @@ pub type Others = Vec<(Machine, Result<Vec<Worked>, String>)>;
 
 const THIS: &str = "this machine";
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Asking {
     pub on: Machine,
     pub work: Work,
@@ -41,6 +42,17 @@ pub struct Asking {
 
 pub fn prepare(menu: MenuId, asking: Asking, events: &Events) {
     let due = Due::new(events, move |found| Event::Pulled { menu, found });
+    let telling = events.to_loop();
+    let asked = move |on: &Machine, pasted: &Pasted| {
+        let told = |told: Progress| {
+            let told = match on {
+                Machine::Local => told,
+                Machine::Remote(destination) => told.on(destination),
+            };
+            let _app_gone = telling.send(Event::Progress { menu, told });
+        };
+        asked(on, pasted, told)
+    };
     let Asking {
         on,
         work,
@@ -74,10 +86,14 @@ fn issue_link(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link,
     Ok(remote.on.issue(number))
 }
 
-fn asked(on: &Machine, pasted: &Pasted) -> Result<links::Ready<usize>, Unready> {
+fn asked(
+    on: &Machine,
+    pasted: &Pasted,
+    told: impl FnMut(Progress),
+) -> Result<links::Ready<usize>, Unready> {
     Luned::on(on, reach::ANSWER)
         .map_err(Unready::Failed)?
-        .paste(pasted)
+        .paste(pasted, told)
 }
 
 fn first_found(
@@ -164,6 +180,7 @@ const UNASKED: &str = "luned says the key goes to a view lune did not ask of";
 mod tests {
     use std::cell::RefCell;
 
+    use luned::links::Telling;
     use luned::{Destination, Directory};
 
     use super::*;
@@ -284,7 +301,9 @@ mod tests {
                 Vec::new(),
                 others,
                 |on, it| {
-                    heard.borrow_mut().push(it.asked(None).at_head);
+                    heard
+                        .borrow_mut()
+                        .push(it.asked(None, Telling::Quiet).at_head);
                     if *on == Machine::Local {
                         nowhere()
                     } else {
