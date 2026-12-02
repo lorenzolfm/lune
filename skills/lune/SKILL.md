@@ -130,7 +130,7 @@ commands. When they ask you for one, tell them which:
   "Abort" (`s x`) control it.
 - "Issue" (`i`) runs "File…" (`i f`) or "Tackle link…" (`i l`), and "Open"
   (`i o`) or "Yank link" (`i y`) the issue a worktree works on: the one it was
-  made for, else the one its PR closes, shown as `#299` beside the PR's number.
+  made for, else the one its PR closes, shown as `#299` beside the PR's `!328`.
   **Worktree** => "From link…" (`w l`) opens a worktree from an issue or PR
   link.
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` for
@@ -214,8 +214,8 @@ each worktree that would go and each that stays with why, and exits 3. Its last
 line, on stderr, names the plan:
 
 ```text
-delete issue-282  #297  4.5 GB  branch issue-282, and issue-282 on origin
-keep issue-308 #310: it has a view
+delete issue-282  !297  4.5 GB  branch issue-282, and issue-282 on origin
+keep issue-308 !310: it has a view
 lune: deleted nothing; run it again with --yes 9c41d07e3b2a5f18 to delete what it says
 ```
 

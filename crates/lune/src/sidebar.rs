@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::num::{NonZeroU32, NonZeroUsize};
+#[cfg(test)]
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1193,7 +1195,7 @@ fn changed_shown(changed: Changed) -> (Vec<Span<'static>>, usize) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Numbered {
-    number: Number,
+    number: Attached<github::PullNumber>,
     state: NumberedState,
 }
 
@@ -1209,44 +1211,52 @@ enum NumberedState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Number {
-    Linked(Box<Link>),
-    Unlinked(NonZeroU32),
+struct Attached<T> {
+    number: T,
+    repository: Option<github::NameWithOwner>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IssueNumbered {
-    number: Number,
+    number: Attached<github::IssueNumber>,
     state: IssueState,
     others: github::Others,
 }
 
-impl Number {
-    fn of(number: NonZeroU32, link: Option<Link>) -> Number {
-        link.map_or(Number::Unlinked(number), |link| {
-            Number::Linked(Box::new(link))
-        })
-    }
-
-    fn shown(&self) -> String {
-        match self {
-            Number::Linked(link) => link.tab(),
-            Number::Unlinked(number) => format!("#{number}"),
+impl Attached<github::PullNumber> {
+    fn of_pull(page: &github::PullPage) -> Self {
+        Attached {
+            number: page.number(),
+            repository: page.is_on_github().then(|| page.repository().clone()),
         }
     }
 
-    fn link(&self) -> Option<&Link> {
-        match self {
-            Number::Linked(link) => Some(link),
-            Number::Unlinked(_) => None,
+    fn link(&self) -> Option<Link> {
+        self.repository
+            .as_ref()
+            .map(|repository| Link::pull(repository.clone(), self.number))
+    }
+}
+
+impl Attached<github::IssueNumber> {
+    fn of_issue(page: &github::IssuePage) -> Self {
+        Attached {
+            number: page.number(),
+            repository: page.is_on_github().then(|| page.repository().clone()),
         }
+    }
+
+    fn link(&self) -> Option<Link> {
+        self.repository
+            .as_ref()
+            .map(|repository| Link::issue(repository.clone(), self.number))
     }
 }
 
 impl IssueNumbered {
     fn of(issue: &Issue) -> IssueNumbered {
         IssueNumbered {
-            number: Number::of(issue.number(), Link::of_issue(&issue.page)),
+            number: Attached::of_issue(&issue.page),
             state: issue.state,
             others: issue.others,
         }
@@ -1260,7 +1270,10 @@ impl IssueNumbered {
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
-        let shown = Span::styled(self.number.shown(), Style::new().fg(self.colour()));
+        let shown = Span::styled(
+            self.number.number.to_string(),
+            Style::new().fg(self.colour()),
+        );
         let others = (self.others != github::Others::NONE).then(|| {
             let others = format!("+{}", self.others.get());
             Span::styled(others, Style::new().fg(moonlight::MUTE))
@@ -1270,11 +1283,15 @@ impl IssueNumbered {
 }
 
 impl Numbered {
-    fn shown(&self) -> String {
-        self.number.shown()
+    fn number(&self) -> github::PullNumber {
+        self.number.number
     }
 
-    fn link(&self) -> Option<&Link> {
+    fn shown(&self) -> String {
+        self.number.number.to_string()
+    }
+
+    fn link(&self) -> Option<Link> {
         self.number.link()
     }
 
@@ -2221,7 +2238,7 @@ pub enum Asked {
         menu: MenuId,
         on: Machine,
         dir: Directory,
-        number: NonZeroU32,
+        number: github::IssueNumber,
     },
     Find {
         menu: MenuId,
@@ -2272,7 +2289,7 @@ pub enum MakingFirst {
     ResolveIssue {
         on: Machine,
         dir: Directory,
-        number: NonZeroU32,
+        number: github::IssueNumber,
     },
 }
 
@@ -4812,7 +4829,7 @@ impl SidebarState {
                 log::say(&format!("issue: filed {}", filed.link().url()));
                 let (number, title) = (filed.number(), filed.title());
                 self.filed = Some(format!(
-                    "filed #{number} in {repository}: {title}; link copied"
+                    "filed {number} in {repository}: {title}; link copied"
                 ));
             }
             Err(Unfiled::Refused(why)) => {
@@ -6900,11 +6917,11 @@ impl SidebarState {
             .then(|| format!("{} is on its way", work.tab()))
     }
 
-    fn resolving_on_its_way(&self, dir: &Directory, number: NonZeroU32) -> Option<String> {
+    fn resolving_on_its_way(&self, dir: &Directory, number: github::IssueNumber) -> Option<String> {
         self.waiting_menus()
             .filter_map(WaitingMenu::resolving)
             .any(|(at, issue)| at == dir && issue == number)
-            .then(|| format!("#{number} is on its way"))
+            .then(|| format!("{number} is on its way"))
     }
 
     fn shown_on_its_way(&self, is: impl Fn(&WaitingMenu) -> bool) -> Asked {
@@ -7320,7 +7337,7 @@ impl SidebarState {
                 return self.making_did(
                     number,
                     taken,
-                    Did::Closed(Done::Wrong(format!("menu: #{issue}: {why}"))),
+                    Did::Closed(Done::Wrong(format!("menu: {issue}: {why}"))),
                     room,
                 );
             }
@@ -8389,7 +8406,7 @@ impl SidebarState {
         } in numbers
         {
             if shown.contains(&line) {
-                spots.add(HEADER + line - top, columns, link.clone());
+                spots.add(HEADER + line - top, columns, link);
             }
         }
         for CutAt { line, column, took } in cuts {
@@ -9067,8 +9084,8 @@ fn build_worktree_status(
                 NumberedState::Merged => (None, false, false),
             };
             statusbar::PullRequestInfo {
-                label: pr.shown(),
-                link: pr.link().cloned(),
+                number: pr.number(),
+                link: pr.link(),
                 colour: pr.colour(),
                 verdict,
                 conflicting,
@@ -9487,7 +9504,7 @@ fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
         State::Merged => NumberedState::Merged,
         State::Closed => return None,
     };
-    let number = Number::of(pull_request.number(), Link::of_pull(&pull_request.page));
+    let number = Attached::of_pull(&pull_request.page);
     Some(Numbered { number, state })
 }
 
@@ -9599,10 +9616,10 @@ pub fn next_spin(wall: SystemTime) -> Duration {
     wait
 }
 
-struct NumberAt<'a> {
+struct NumberAt {
     line: usize,
     columns: Range<usize>,
-    link: &'a Link,
+    link: Link,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9673,19 +9690,14 @@ fn machine_label(name: &str, shown: &str) -> String {
     label
 }
 
-struct RowLines<'a> {
+struct RowLines {
     lines: Vec<Line<'static>>,
-    numbers: Vec<NumberAt<'a>>,
+    numbers: Vec<NumberAt>,
     cuts: Vec<CutAt>,
     spinner_visible: bool,
 }
 
-fn row_lines(
-    row: &Row,
-    width: usize,
-    spinner_frame: SpinnerFrame,
-    now: SystemTime,
-) -> RowLines<'_> {
+fn row_lines(row: &Row, width: usize, spinner_frame: SpinnerFrame, now: SystemTime) -> RowLines {
     let dim = Style::new().add_modifier(Modifier::DIM);
     match row {
         Row::Machine {
@@ -10147,14 +10159,14 @@ impl Keeps {
     }
 }
 
-struct Beside<'a> {
+struct Beside {
     spans: Vec<Span<'static>>,
-    numbers: Vec<(Range<usize>, &'a Link)>,
+    numbers: Vec<(Range<usize>, Link)>,
     status: String,
 }
 
-impl<'a> Beside<'a> {
-    fn of(checkout: &'a Checkout, keeps: Keeps) -> Beside<'a> {
+impl Beside {
+    fn of(checkout: &Checkout, keeps: Keeps) -> Beside {
         let mut spans = Vec::new();
         if let Some(changed) = checkout.changed.filter(|_| keeps.changed()) {
             spans.push(Span::raw(" "));
@@ -10202,16 +10214,16 @@ impl<'a> Beside<'a> {
         }
     }
 
-    fn fitting(checkout: &'a Checkout, name: &str, room: usize) -> Beside<'a> {
+    fn fitting(checkout: &Checkout, name: &str, room: usize) -> Beside {
         Beside::first_fitting(checkout, name, room, &Keeps::WIDEST_FIRST)
     }
 
     fn first_fitting(
-        checkout: &'a Checkout,
+        checkout: &Checkout,
         name: &str,
         room: usize,
         widest_first: &[Keeps],
-    ) -> Beside<'a> {
+    ) -> Beside {
         let kept = name.width().min(NAME_KEPT);
         let (&narrowest, _) = widest_first
             .split_last()
@@ -10234,11 +10246,11 @@ impl<'a> Beside<'a> {
         self.width() + status
     }
 
-    fn numbers_at(&self, at: usize, start: usize) -> impl Iterator<Item = NumberAt<'a>> {
+    fn numbers_at(&self, at: usize, start: usize) -> impl Iterator<Item = NumberAt> + '_ {
         self.numbers.iter().map(move |(columns, link)| NumberAt {
             line: at,
             columns: start + columns.start..start + columns.end,
-            link,
+            link: link.clone(),
         })
     }
 }
@@ -10248,7 +10260,7 @@ fn checkout_line(
     checkout: &Checkout,
     at: usize,
     width: usize,
-) -> (Line<'static>, Vec<NumberAt<'_>>, usize) {
+) -> (Line<'static>, Vec<NumberAt>, usize) {
     let line_room = width.saturating_sub(LABEL + 1);
     let branch = checkout.branch.as_str();
     let beside = Beside::first_fitting(checkout, branch, line_room, &Keeps::UNDER_A_LABEL);
@@ -14081,15 +14093,15 @@ mod tests {
             let line: String = (0..31).map(|x| buffer[(x, y)].symbol()).collect();
             line.trim_end().to_owned()
         };
-        let number = |y: u16| (0..32).find(|x| buffer[(*x, y)].symbol() == "#");
+        let number = |y: u16| (0..32).find(|x| buffer[(*x, y)].symbol() == "!");
         let colour = |y: u16| number(y).map(|x| buffer[(x, y)].fg);
         let branches: Vec<String> = [6, 9, 12, 15].into_iter().map(line).collect();
         assert_eq!(
             branches,
             [
-                "       main #126",
-                "       handoff-eng-11… #4321 !",
-                "       fold #7",
+                "       main !126",
+                "       handoff-eng-11… !4321 !",
+                "       fold !7",
                 "       old",
             ]
         );
@@ -14151,9 +14163,9 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       issue-299 #328 #299+2",
+                "       issue-299 !328 #299+2",
                 "       issue-5 #5",
-                "       main #14",
+                "       main !14",
             ]
         );
         let colour = |y: u16, mark: &str| {
@@ -14164,7 +14176,7 @@ mod tests {
             let at = u16::try_from(at.expect(mark)).unwrap();
             buffer[(at, y)].fg
         };
-        assert_eq!(colour(6, "#328"), moonlight::GREEN);
+        assert_eq!(colour(6, "!328"), moonlight::GREEN);
         assert_eq!(colour(6, "#299"), moonlight::GREEN);
         assert_eq!(colour(6, "+2"), moonlight::MUTE);
         assert_eq!(colour(9, "#5"), moonlight::MAUVE);
@@ -14175,7 +14187,7 @@ mod tests {
         let mut sidebar = issues_sidebar();
         let buffer = drawn(&mut sidebar, false, 24, 14);
         let line: String = (0..23).map(|x| buffer[(x, 6)].symbol()).collect();
-        assert_eq!(line.trim_end(), "       issue-299 #328");
+        assert_eq!(line.trim_end(), "       issue-299 !328");
     }
 
     #[test]
@@ -14194,7 +14206,7 @@ mod tests {
             let start = u16::try_from(start.expect(number)).unwrap();
             (start..start + u16::try_from(number.len()).unwrap()).collect::<Vec<_>>()
         };
-        let both = [columns(6, "#328"), columns(6, "#299")].concat();
+        let both = [columns(6, "!328"), columns(6, "#299")].concat();
         assert_eq!(number_spot(&drawn, 6), both, "the count takes no click");
         assert_eq!(number_spot(&drawn, 9), columns(9, "#5"));
         let issue = |number| {
@@ -14318,11 +14330,11 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       issue-299 +120 -34 #328",
-                "       fix +7 #12",
-                "       tidy -5 #13",
-                "       main #14",
-                "       handoff-eng-… +9 -8 #4321",
+                "       issue-299 +120 -34 !328",
+                "       fix +7 !12",
+                "       tidy -5 !13",
+                "       main !14",
+                "       handoff-eng-… +9 -8 !4321",
                 "       gone",
             ]
         );
@@ -14393,7 +14405,7 @@ mod tests {
             lines,
             [
                 "  ▾ Tab #2",
-                "       fix +5 #12             ↻=",
+                "       fix +5 !12             ↻=",
                 "     \u{e795} w/a",
                 "  ▾ Tab #3",
                 "     \u{e795} w/b",
@@ -14467,13 +14479,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main #126✗",
-                "       fold #7●",
-                "       handoff-eng-112… #4321✓",
-                "       none #8",
-                "       old #9",
-                "       gone #10",
-                "       late #11●",
+                "       main !126✗",
+                "       fold !7●",
+                "       handoff-eng-112… !4321✓",
+                "       none !8",
+                "       old !9",
+                "       gone !10",
+                "       late !11●",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -14592,13 +14604,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main #126✓≠",
-                "       fail #7✗≠",
-                "       wait #4321●≠",
-                "       draft #8≠",
-                "       clean #9✓",
-                "       gone #10",
-                "       late #11✓≠",
+                "       main !126✓≠",
+                "       fail !7✗≠",
+                "       wait !4321●≠",
+                "       draft !8≠",
+                "       clean !9✓",
+                "       gone !10",
+                "       late !11✓≠",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -14662,9 +14674,9 @@ mod tests {
         );
         sidebar.heard(host, SystemTime::UNIX_EPOCH);
 
-        let one = "  ▾ issue-489 +120 -34 #538  !";
+        let one = "  ▾ issue-489 +120 -34 !538  !";
         let lines = screen(&mut sidebar, false, 32, 12);
-        let tidy = ["  ▾ tidy", "       fix #246", "     \u{e795} w/fix"];
+        let tidy = ["  ▾ tidy", "       fix !246", "     \u{e795} w/fix"];
         assert_eq!(
             lines[5..10],
             [&[one, "     \u{e795} w/issue-489"][..], &tidy[..]].concat()
@@ -14681,9 +14693,9 @@ mod tests {
             let start = u16::try_from(start.expect(number)).unwrap();
             (start..start + u16::try_from(number.len()).unwrap()).collect::<Vec<_>>()
         };
-        assert_eq!(number_spot(&drawn, 5), columns(5, "#538"));
-        assert_eq!(number_spot(&drawn, 8), columns(8, "#246"));
-        let on = drawn.at(Position::new(columns(8, "#246")[0], 8));
+        assert_eq!(number_spot(&drawn, 5), columns(5, "!538"));
+        assert_eq!(number_spot(&drawn, 8), columns(8, "!246"));
+        let on = drawn.at(Position::new(columns(8, "!246")[0], 8));
         assert_eq!(on, Some(Hit::Number(link())));
         let project = project_row("lune", 7);
         let view = |id| {
@@ -14719,17 +14731,17 @@ mod tests {
         type_in(&mut sidebar, " ");
         let lines = screen(&mut sidebar, false, 32, 12);
         let folded = [
-            "  ▸ issue-489 +120 -34 #538  !",
+            "  ▸ issue-489 +120 -34 !538  !",
             "  ▸ tidy",
-            "       fix #246",
+            "       fix !246",
             "",
         ];
         assert_eq!(lines[5..9], folded);
         assert_eq!(
             screen(&mut sidebar, false, 22, 12)[5],
-            "  ▸ issue-489 #538 !"
+            "  ▸ issue-489 !538 !"
         );
-        assert_eq!(screen(&mut sidebar, false, 20, 12)[5], "  ▸ issue-489 #538");
+        assert_eq!(screen(&mut sidebar, false, 20, 12)[5], "  ▸ issue-489 !538");
         assert_eq!(screen(&mut sidebar, false, 16, 12)[5], "  ▸ issue-489");
     }
 
@@ -15441,12 +15453,12 @@ mod tests {
     fn a_copy_s_note_names_what_went_until_three_seconds_pass_or_a_key() {
         let mut sidebar = pulls();
         let now = moment(160_000);
-        sidebar.copied(Copied::Link(link().number()), now.steady);
+        sidebar.copied(Copied::Link(link().label()), now.steady);
         let buffer = drawn_at(&mut sidebar, true, 32, 24, now);
         let (lines, _) = seen_at(&mut sidebar, true, 32, 24, now);
         let note = lines
             .iter()
-            .position(|line| line == " copied #246")
+            .position(|line| line == " copied !246")
             .expect("the note");
         assert_eq!(buffer[(1, u16::try_from(note).unwrap())].fg, NAME);
 
@@ -15455,7 +15467,7 @@ mod tests {
             let _ = sidebar.ticked(at, true);
             seen_at(sidebar, false, 32, 24, at)
                 .0
-                .contains(&" copied #246".to_owned())
+                .contains(&" copied !246".to_owned())
         };
         assert!(shown(&mut sidebar, 162_999));
         assert!(!shown(&mut sidebar, 163_000));
@@ -15478,12 +15490,12 @@ mod tests {
     fn a_copy_s_note_goes_after_three_seconds_though_the_wall_clock_steps_back() {
         let mut sidebar = pulls();
         let now = moment(160_000);
-        sidebar.copied(Copied::Link(link().number()), now.steady);
+        sidebar.copied(Copied::Link(link().label()), now.steady);
         let shown = |sidebar: &mut Sidebar, at: Moment| {
             let _ = sidebar.ticked(at, true);
             seen_at(sidebar, false, 32, 24, at)
                 .0
-                .contains(&" copied #246".to_owned())
+                .contains(&" copied !246".to_owned())
         };
         let gone = stepped_back(now, COPIED_SHOWS);
         assert!(shown(&mut sidebar, gone - Duration::from_millis(1)));
@@ -15495,7 +15507,7 @@ mod tests {
     fn ticking_before_a_copy_s_steady_time_panics() {
         let mut sidebar = pulls();
         let now = moment(160_000);
-        sidebar.copied(Copied::Link(link().number()), now.steady);
+        sidebar.copied(Copied::Link(link().label()), now.steady);
         let _ = sidebar.ticked(now - Duration::from_millis(1), true);
     }
 
@@ -15558,7 +15570,7 @@ mod tests {
     #[test]
     fn the_keys_only_leave_a_note_on_a_row_with_no_link() {
         let none = "no pull request on this branch";
-        let old = "#7: luned says no link of it on github.com";
+        let old = "!7: luned says no link of it on github.com";
         let rows = [
             (Spot::Local(tab_view_of("s", 10, 2, 2)), old),
             (Spot::Local(tab_view_of("s", 10, 3, 3)), none),
@@ -15614,10 +15626,10 @@ mod tests {
         sidebar.place_rows(area);
         let drawn = sidebar.draw_rows(&mut buffer, area, now.system);
         let line: String = (0..31).map(|x| buffer[(x, 6)].symbol()).collect();
-        assert!(line.contains("fix #5"), "{line}");
+        assert!(line.contains("fix !5"), "{line}");
         assert_eq!(number_spot(&drawn, 6), [] as [u16; 0]);
 
-        let note = "#5: luned says no link of it on github.com";
+        let note = "!5: luned says no link of it on github.com";
         type_in(&mut sidebar, "mg");
         assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
         assert_eq!(sidebar.notices.newest(), Some(note));
@@ -15763,7 +15775,7 @@ mod tests {
                 let start = u16::try_from(start.expect(number)).unwrap();
                 (start..start + u16::try_from(number.len()).unwrap()).collect::<Vec<_>>()
             };
-            assert_eq!(number_spot(&drawn, 6), columns(6, "#246"));
+            assert_eq!(number_spot(&drawn, 6), columns(6, "!246"));
             for (y, why) in [
                 (9, "old: no link"),
                 (12, "gone: closed"),
@@ -15771,9 +15783,9 @@ mod tests {
             ] {
                 assert!(number_spot(&drawn, y).is_empty(), "{why}");
             }
-            assert_eq!(number_spot(&drawn, 18), columns(18, "#4321"));
-            assert_eq!(number_spot(&drawn, 21), columns(21, "#12"));
-            let on = drawn.at(Position::new(columns(6, "#246")[0], 6));
+            assert_eq!(number_spot(&drawn, 18), columns(18, "!4321"));
+            assert_eq!(number_spot(&drawn, 21), columns(21, "!12"));
+            let on = drawn.at(Position::new(columns(6, "!246")[0], 6));
             assert_eq!(on, Some(Hit::Number(link())));
         }
     }
@@ -16249,7 +16261,7 @@ mod tests {
             Asked::Nothing
         );
         let soon = now + Duration::from_millis(1);
-        assert!(shows_at(&mut sidebar, soon, "─ #5 "));
+        assert!(shows_at(&mut sidebar, soon, "─ !5 "));
         assert_eq!(sidebar.due(soon), None);
     }
 
@@ -16579,7 +16591,7 @@ mod tests {
         assert_eq!(
             lines[11..],
             [
-                "─ #5 ──────── lorenzolfm/lune ─",
+                "─ !5 ──────── lorenzolfm/lune ─",
                 " r  /thermo-nuclear-review",
                 " s  Ship",
                 " w  Worktree",
@@ -16630,7 +16642,7 @@ mod tests {
             menu: MenuId::of(1),
             on: Machine::Local,
             cwd: directory("/w/n/feat"),
-            name: "#5".to_owned(),
+            name: "!5".to_owned(),
             agent: None,
         };
         assert_eq!(
@@ -16684,7 +16696,7 @@ mod tests {
         sidebar.focus(Keys::Terminal, test_wall());
         let lines = screen(&mut sidebar, false, 32, 17);
         assert!(
-            lines.iter().any(|line| line.contains("#5 · being made")),
+            lines.iter().any(|line| line.contains("!5 · being made")),
             "{lines:?}"
         );
         let made = |asked: &Asked| matches!(asked, Asked::Make { menu, .. } if *menu == number);
@@ -16753,12 +16765,12 @@ mod tests {
         assert!(sidebar.working.contains_key(&number));
         assert_eq!(sidebar.paste(page, test_wall()), Asked::ShowMaking(number));
         assert!(sidebar.open().is_none());
-        assert_eq!(sidebar.notices.newest(), Some("#5 is on its way"));
+        assert_eq!(sidebar.notices.newest(), Some("!5 is on its way"));
         sidebar.dismiss_every_notice();
         sidebar.focus(Keys::Terminal, test_wall());
         assert_eq!(sidebar.paste(page, test_wall()), Asked::ShowMaking(number));
         assert!(sidebar.open().is_none());
-        assert_eq!(sidebar.notices.newest(), Some("#5 is on its way"));
+        assert_eq!(sidebar.notices.newest(), Some("!5 is on its way"));
         assert_eq!(
             sidebar.paste("https://github.com/lorenzolfm/lune/issues/6", test_wall()),
             Asked::Nothing
@@ -16799,7 +16811,7 @@ mod tests {
         };
         assert_eq!(pull(&mut picked), keyed);
         assert_eq!(pull(&mut picked), Asked::ShowMaking(*menu));
-        assert_eq!(picked.notices.newest(), Some("#5 is on its way"));
+        assert_eq!(picked.notices.newest(), Some("!5 is on its way"));
     }
 
     #[test]
@@ -16821,7 +16833,7 @@ mod tests {
         );
 
         let dir = directory("/w/lune/main");
-        let number = NonZeroU32::new(892).unwrap();
+        let number = github::IssueNumber::of(892).unwrap();
         let second = sidebar.chained(
             Done::Pull {
                 on: Machine::Local,
@@ -16854,7 +16866,7 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         let harness = sidebar.kept_harness();
         let dir = directory("/w/lune/main");
-        let number = NonZeroU32::new(892).unwrap();
+        let number = github::IssueNumber::of(892).unwrap();
         let started = sidebar.chained(
             Done::Pull {
                 on: vps,
@@ -17062,7 +17074,7 @@ mod tests {
         );
         assert_eq!(
             sidebar.notices.newest(),
-            Some("menu: lorenzolfm/lune#5: gh failed")
+            Some("menu: lorenzolfm/lune!5: gh failed")
         );
         assert!(sidebar.working.is_empty());
         assert!(sidebar.making(MenuId::of(1)).is_none());
@@ -19162,7 +19174,7 @@ mod tests {
         for (line, from, whole) in [
             (2, 5, long.to_owned()),
             (4, 3, long.to_owned()),
-            (6, 7, format!("{long} #246")),
+            (6, 7, format!("{long} !246")),
             (7, 7, long.to_owned()),
             (
                 8,
@@ -19578,7 +19590,7 @@ mod tests {
             folder: "/w/one".to_owned(),
             branch: "one".to_owned(),
             head: "abc".to_owned(),
-            number: 1,
+            number: github::PullNumber::of(1).unwrap(),
             pushed: prunes::Pushed::Nowhere,
             bytes: None,
         };
@@ -19933,7 +19945,7 @@ mod tests {
         assert!(sidebar.open().is_none());
         assert_eq!(
             unmade_why(&sidebar, menu).as_deref(),
-            Some("lorenzolfm/lune#5: luned does not reach me@vps now")
+            Some("lorenzolfm/lune!5: luned does not reach me@vps now")
         );
         assert!(sidebar.working.is_empty());
     }

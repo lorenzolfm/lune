@@ -1,12 +1,11 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Write as _};
-use std::num::NonZeroU32;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-use lune_protocol::github::NameWithOwner;
+use lune_protocol::github::{IssueNumber, NameWithOwner, WorkNumber};
 use lune_protocol::said::Said;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +15,7 @@ use tonic::{Code, Status};
 use crate::api::{FileIssueRequest, FileIssueResponse, IssueRepository, On};
 use crate::directory::Directory;
 use crate::headless::{self, Harness, NonEmpty};
-use crate::links::{self, Kind, Link, Remotes};
+use crate::links::{self, Link, Remotes};
 use crate::mux;
 use crate::program::{self, Ran};
 use crate::{asks, git, log};
@@ -139,7 +138,8 @@ pub struct Filing {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filed {
-    link: Link,
+    repository: NameWithOwner,
+    number: IssueNumber,
     title: String,
 }
 
@@ -194,8 +194,8 @@ impl OnGitHub {
     }
 
     #[must_use]
-    pub fn issue(&self, number: std::num::NonZeroU32) -> Link {
-        Link::new(self.0.clone(), links::Kind::Issue, number)
+    pub fn issue(&self, number: IssueNumber) -> Link {
+        Link::issue(self.0.clone(), number)
     }
 
     fn repo(&self) -> String {
@@ -528,18 +528,26 @@ impl Filing {
 
 impl Filed {
     pub fn page(url: &str, title: &str) -> Result<Filed, String> {
-        let link = Link::parse(url).filter(|link| link.kind() == Kind::Issue);
-        let link = link.ok_or_else(|| format!("gh said {url:?}, no issue's page"))?;
+        let Some(link) = Link::parse(url) else {
+            return Err(format!("gh said {url:?}, no issue's page"));
+        };
+        let WorkNumber::Issue(number) = link.label() else {
+            return Err(format!("gh said {url:?}, no issue's page"));
+        };
         let title = one_line(title);
         if title.is_empty() {
-            return Err(format!("issue #{} has no title", link.number()));
+            return Err(format!("issue {number} has no title"));
         }
-        Ok(Filed { link, title })
+        Ok(Filed {
+            repository: link.name_with_owner().clone(),
+            number,
+            title,
+        })
     }
 
     #[must_use]
-    pub fn number(&self) -> NonZeroU32 {
-        self.link.number()
+    pub const fn number(&self) -> IssueNumber {
+        self.number
     }
 
     #[must_use]
@@ -548,14 +556,14 @@ impl Filed {
     }
 
     #[must_use]
-    pub fn link(&self) -> &Link {
-        &self.link
+    pub fn link(&self) -> Link {
+        Link::issue(self.repository.clone(), self.number)
     }
 
     #[must_use]
     pub fn answer(self) -> FileIssueResponse {
         FileIssueResponse {
-            url: self.link.url(),
+            url: self.link().url(),
             title: self.title,
         }
     }
@@ -1351,7 +1359,7 @@ mod tests {
 
     #[test]
     fn the_issue_s_number_is_the_last_part_of_its_page() {
-        let number = |url: &str| Filed::page(url, "Red").ok().map(|f| f.number().get());
+        let number = |url: &str| Filed::page(url, "Red").ok().map(|f| f.number().get().get());
         assert_eq!(number("https://github.com/o/n/issues/355"), Some(355));
         for url in [
             "https://ghe.example.com/o/n/issues/7",
@@ -1446,7 +1454,11 @@ mod tests {
     fn a_daemon_s_answer_reads_as_the_issue_filed() {
         let url = "https://github.com/o/n/issues/355".to_owned();
         let filed = Filed::page(&url, " Red\n button ").unwrap();
-        let said = (filed.number().get(), filed.title(), filed.link().url());
+        let said = (
+            filed.number().get().get(),
+            filed.title(),
+            filed.link().url(),
+        );
         assert_eq!(said, (355, "Red button", url.clone()));
         assert_eq!(Filed::of(filed.clone().answer()), Ok(filed.clone()));
         let pull = "https://github.com/o/n/pull/355".to_owned();

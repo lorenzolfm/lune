@@ -155,13 +155,13 @@ fn a_click_on_a_pull_request_s_number_copies_its_link_and_says_so() {
     let pull = json!({ "number": 7, "state": "OPEN", "isDraft": false, "url": page });
     owned.host.gh.open("main", &pull);
     let mut window = Window::open(&owned.host, &dir, &[]);
-    let at = window.spot_of("#7");
+    let at = window.spot_of("!7");
     window.send(&[mouse(0, at, 'M'), mouse(0, at, 'm')].concat());
     eventually("the click copies the pull request's link", || {
         window.copied().contains(&page.to_owned()).then_some(())
     });
     eventually("the sidebar says what was copied", || {
-        window.shows(" copied #7").then_some(())
+        window.shows(" copied !7").then_some(())
     });
 }
 

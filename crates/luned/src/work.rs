@@ -7,10 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::{Dir, PROJECTS_MAX};
-use lune_protocol::github::Mergeability;
+pub use lune_protocol::github::{IssueNumber, Mergeability, PullNumber, WorkNumber as Item};
 use lune_protocol::said::Said;
 pub use lune_protocol::work::{LABELS_MAX, LISTED_MAX, NAME_BYTES_MAX, TITLE_BYTES_MAX};
-use lune_protocol::work::{check_full, check_name, check_title};
+use lune_protocol::work::{WorkField, check_full, check_name, check_title};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -49,31 +49,16 @@ const PULL_FIELDS: &str = "number,title,isDraft,headRefName,author,mergeable";
 
 const REPOSITORY: [&str; 4] = ["repo", "view", "--json", "hasIssuesEnabled"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Item {
-    Issue(NonZeroU32),
-    Pull(NonZeroU32),
-}
-
-impl Item {
-    #[must_use]
-    pub fn number(self) -> NonZeroU32 {
-        match self {
-            Item::Issue(number) | Item::Pull(number) => number,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issue {
-    pub number: NonZeroU32,
+    pub number: IssueNumber,
     pub title: String,
     pub labels: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pull {
-    pub number: NonZeroU32,
+    pub number: PullNumber,
     pub title: String,
     pub draft: bool,
     pub branch: Said,
@@ -144,19 +129,19 @@ impl Work {
             check_title(issue.number, &issue.title)?;
             if issue.labels.len() > LABELS_MAX {
                 return Err(format!(
-                    "#{} has more than {LABELS_MAX} labels",
+                    "{} has more than {LABELS_MAX} labels",
                     issue.number
                 ));
             }
             for label in &issue.labels {
-                check_name(issue.number, "a label", label)?;
+                check_name(WorkField::Label(issue.number), label)?;
             }
         }
         for pull in &pulls {
             check_title(pull.number, &pull.title)?;
-            check_name(pull.number, "its branch", pull.branch.as_str())?;
+            check_name(WorkField::Branch(pull.number), pull.branch.as_str())?;
             if let Some(author) = &pull.author {
-                check_name(pull.number, "its author", author)?;
+                check_name(WorkField::Author(pull.number), author)?;
             }
         }
         Ok(Work {
@@ -190,7 +175,7 @@ impl Work {
         let issues = match issues {
             Issues::Open(open) => {
                 let open = open.iter().map(|issue| SaidIssue {
-                    number: issue.number.get(),
+                    number: issue.number.get().get(),
                     title: issue.title.clone(),
                     labels: issue.labels.clone(),
                 });
@@ -202,7 +187,7 @@ impl Work {
             Issues::Off => SaidIssues::Off(()),
         };
         let pulls = pulls.iter().map(|pull| SaidPull {
-            number: pull.number.get(),
+            number: pull.number.get().get(),
             title: pull.title.clone(),
             draft: pull.draft,
             branch: pull.branch.as_str().to_owned(),
@@ -225,9 +210,6 @@ impl Work {
             pulls,
             more_pulls,
         } = said;
-        let number = |number| {
-            NonZeroU32::new(number).ok_or_else(|| "an issue or pull request of number 0".to_owned())
-        };
         let (issues, more_issues) = match issues.ok_or("issues: neither open nor off")? {
             SaidIssues::Open(SaidOpenIssues { issues, more }) => {
                 let open = issues.into_iter().map(
@@ -236,8 +218,10 @@ impl Work {
                          title,
                          labels,
                      }| {
+                        let number = IssueNumber::of(at)
+                            .ok_or_else(|| "an issue or pull request of number 0".to_owned())?;
                         Ok(Issue {
-                            number: number(at)?,
+                            number,
                             title,
                             labels,
                         })
@@ -259,9 +243,10 @@ impl Work {
                  author,
                  mergeability,
              }| {
-                let number = number(at)?;
+                let number = PullNumber::of(at)
+                    .ok_or_else(|| "an issue or pull request of number 0".to_owned())?;
                 let branch =
-                    Said::new(branch).ok_or_else(|| format!("#{number}: its branch is empty"))?;
+                    Said::new(branch).ok_or_else(|| format!("{number}: its branch is empty"))?;
                 let mergeability = Mergeability::of_api(mergeability)?;
                 Ok(Pull {
                     number,
@@ -506,7 +491,7 @@ fn listed_by_gh(dir: &Dir) -> Result<Listed, String> {
             .take(LABELS_MAX)
             .collect();
         Issue {
-            number,
+            number: IssueNumber::new(number),
             title: cut(title, TITLE_BYTES_MAX),
             labels,
         }
@@ -524,11 +509,12 @@ fn listed_by_gh(dir: &Dir) -> Result<Listed, String> {
     let (issues, more_issues) = issues?;
     let (pulls, more_pulls) = pulls?;
     let pulls = pulls.into_iter().map(|pull| {
+        let number = PullNumber::new(pull.number);
         let branch = Said::new(cut(pull.head_ref_name, NAME_BYTES_MAX))
-            .ok_or_else(|| format!("gh lists pull request #{} with no branch", pull.number))?;
+            .ok_or_else(|| format!("gh lists pull request {number} with no branch"))?;
         let author = pull.author.map(|author| cut(author.login, NAME_BYTES_MAX));
         Ok(Pull {
-            number: pull.number,
+            number,
             title: cut(pull.title, TITLE_BYTES_MAX),
             draft: pull.is_draft,
             branch,
@@ -611,7 +597,7 @@ mod tests {
 
     fn issue(number: u32, title: &str) -> Issue {
         Issue {
-            number: NonZeroU32::new(number).unwrap(),
+            number: IssueNumber::of(number).unwrap(),
             title: title.to_owned(),
             labels: vec![],
         }
@@ -624,7 +610,7 @@ mod tests {
     #[test]
     fn work_goes_over_the_wire_and_back_as_it_was() {
         let pull = |number: u32, author: Option<&str>, mergeability| Pull {
-            number: NonZeroU32::new(number).unwrap(),
+            number: PullNumber::of(number).unwrap(),
             title: "Say view, not pane".to_owned(),
             draft: true,
             branch: said("issue-511"),
@@ -752,7 +738,7 @@ mod tests {
     #[test]
     fn work_holds_no_name_that_is_empty_or_past_its_most() {
         let pull = |branch: &str, author: Option<&str>| Pull {
-            number: NonZeroU32::new(9).unwrap(),
+            number: PullNumber::of(9).unwrap(),
             title: "t".to_owned(),
             draft: false,
             branch: said(branch),
@@ -761,8 +747,8 @@ mod tests {
         };
         let long = "b".repeat(NAME_BYTES_MAX + 1);
         let refused = [
-            (pull(&long, None), "#9: its branch is longer than 256 bytes"),
-            (pull("b", Some("")), "#9: its author is empty"),
+            (pull(&long, None), "!9: its branch is longer than 256 bytes"),
+            (pull("b", Some("")), "!9: its author is empty"),
         ];
         let work = |issues, pulls| Work::new(issues, pulls, More::default());
         for (pull, why) in refused {
@@ -782,7 +768,7 @@ mod tests {
         };
         assert_eq!(
             Work::of(empty_branch),
-            Err("#9: its branch is empty".to_owned())
+            Err("!9: its branch is empty".to_owned())
         );
         let labelled = |label: &str| {
             Issues::Open(vec![Issue {
@@ -958,7 +944,7 @@ mod tests {
     fn a_listing_with_unknown_mergeability_coalesces_and_expires_sooner() {
         let listed = |mergeability| {
             let pull = Pull {
-                number: NonZeroU32::new(12).unwrap(),
+                number: PullNumber::of(12).unwrap(),
                 title: "Fix".to_owned(),
                 draft: false,
                 branch: said("fix"),

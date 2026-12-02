@@ -1,6 +1,6 @@
-use std::num::NonZeroU32;
 use std::thread;
 
+use lune_protocol::github::IssueNumber;
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
 pub use luned::links::{At, Kind, Link, Progress, Readied, Wanted, Work};
@@ -67,7 +67,7 @@ pub fn resolve_issue(
     menu: MenuId,
     on: Machine,
     dir: Directory,
-    number: NonZeroU32,
+    number: IssueNumber,
     events: &Events,
 ) {
     let due = Due::new(events, move |resolved| Event::IssueResolved {
@@ -77,12 +77,12 @@ pub fn resolve_issue(
     thread::spawn(move || due.pay(issue_link(&on, &dir, number)));
 }
 
-fn issue_link(on: &Machine, dir: &Directory, number: NonZeroU32) -> Result<Link, String> {
+fn issue_link(on: &Machine, dir: &Directory, number: IssueNumber) -> Result<Link, String> {
     let remotes = Luned::on(on, reach::ANSWER)?.issue_remotes(dir)?;
     let remote = remotes
         .into_iter()
         .next()
-        .ok_or_else(|| format!("no GitHub remote in {dir} for #{number}"))?;
+        .ok_or_else(|| format!("no GitHub remote in {dir} for {number}"))?;
     Ok(remote.on.issue(number))
 }
 

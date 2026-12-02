@@ -16,8 +16,8 @@ pub fn prompt(page: &PullPage, failing: &Failing) -> String {
         pending,
         ..
     } = failing;
-    let (number, url) = (page.number(), page.url());
-    let asks = format!("Fix the checks that failed on pull request #{number}, {url}, at its head");
+    let (pull, url) = (page.number(), page.url());
+    let asks = format!("Fix the checks that failed on pull request {pull}, {url}, at its head");
     let mut said = vec![format!("{asks} {head}.")];
     said.extend(failed.iter().map(|Failed { name, link, log }| match log {
         Log::Kept(Kept {
@@ -110,7 +110,7 @@ mod tests {
         };
         assert_eq!(
             prompt(&page, &failing),
-            "Fix the checks that failed on pull request #328, \
+            "Fix the checks that failed on pull request !328, \
              https://github.com/owner/repo/pull/328, at its head abc123. `ci / clippy` failed: \
              its log is in /run/checks/1.log. `ci / mac` failed: the last 2000 of the 2007 \
              lines of its log are in /run/checks/2.log. `ext` failed, with no log: no job. Its \

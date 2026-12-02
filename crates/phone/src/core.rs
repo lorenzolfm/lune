@@ -788,8 +788,8 @@ impl Core {
                     |mut daemon| async move { daemon.prunes(request).await },
                 )
                 .await?;
-            said.map(Plan::of)
-                .ok_or_else(|| Unanswered::unread("it ended with no plan"))
+            let said = said.ok_or_else(|| Unanswered::unread("it ended with no plan"))?;
+            Plan::of(said)
         })
         .await
     }
@@ -1189,8 +1189,8 @@ impl Conversation {
             highlighted: String::new(),
             turn: turn.key(),
             before: turn.before(),
-            marked_issues: marked.issues,
-            marked_pulls: marked.pulls,
+            marked_issues: marked.issues.into_iter().map(|n| n.raw()).collect(),
+            marked_pulls: marked.pulls.into_iter().map(|n| n.raw()).collect(),
             review_only: false,
             harness: None,
         };
@@ -1219,6 +1219,7 @@ impl Conversation {
         if marked.is_empty() {
             return Err(Unanswered::refused("nothing is marked to tackle"));
         }
+        marked.validate()?;
         self.asked(TACKLE.to_owned(), marked)
     }
 

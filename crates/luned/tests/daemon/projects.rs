@@ -1226,7 +1226,7 @@ fn a_branch_s_worktree_is_made_in_a_clone_on_its_machine_and_opens_with_a_shell(
         "{refused:?}"
     );
     let refused = branched(lune, "https://github.com/o/r/pull/3").unwrap_err();
-    let pasted = "o/r#3 is a pull request: paste its link to make its worktree";
+    let pasted = "o/r!3 is a pull request: paste its link to make its worktree";
     assert_eq!(
         (refused.code(), refused.message()),
         (Code::InvalidArgument, pasted)

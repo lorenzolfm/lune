@@ -166,16 +166,13 @@ fn listed(plan: &Plan) -> Vec<String> {
         .max()
         .unwrap_or(0);
     let goes = plan.goes.iter().map(|goes| {
-        let (name, number) = (name_of(&goes.folder), goes.number);
+        let (name, pull) = (name_of(&goes.folder), goes.number);
         let bytes = goes.bytes.map_or("?".to_owned(), size);
-        format!(
-            "delete {name:<width$}  #{number}  {bytes}  {}",
-            with_it(goes)
-        )
+        format!("delete {name:<width$}  {pull}  {bytes}  {}", with_it(goes))
     });
     let kept = plan.kept.iter().map(|kept| {
         format!(
-            "keep {} #{}: {}",
+            "keep {} {}: {}",
             name_of(&kept.folder),
             kept.number,
             kept.why
@@ -279,11 +276,12 @@ mod tests {
 
     #[test]
     fn the_list_says_what_goes_and_why_the_rest_stay() {
+        let pull = |number| lune_protocol::github::PullNumber::of(number).unwrap();
         let goes = |name: &str, pushed, bytes| Goes {
             folder: format!("/w/{name}"),
             branch: name.to_owned(),
             head: "abc".to_owned(),
-            number: 7,
+            number: pull(7),
             pushed,
             bytes,
         };
@@ -303,7 +301,7 @@ mod tests {
             ],
             kept: vec![prunes::Kept {
                 folder: "/w/k".to_owned(),
-                number: 8,
+                number: pull(8),
                 why: "it has a view".to_owned(),
             }],
             unasked: vec![prunes::Unasked {
@@ -314,10 +312,10 @@ mod tests {
         assert_eq!(
             listed(&plan),
             [
-                "delete one       #7  4 KB  branch one, and one on origin",
-                "delete two-long  #7  ?  branch two-long; what is pushed of it stays: moved",
-                "delete tre       #7  4 KB  branch tre",
-                "keep k #8: it has a view",
+                "delete one       !7  4 KB  branch one, and one on origin",
+                "delete two-long  !7  ?  branch two-long; what is pushed of it stays: moved",
+                "delete tre       !7  4 KB  branch tre",
+                "keep k !8: it has a view",
                 "keep u: gh failed",
             ]
         );

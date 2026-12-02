@@ -12,7 +12,7 @@ use lune_domain::projects::{
     self, Argv, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId,
 };
 use lune_domain::rows::FlowRow;
-use lune_protocol::github::{Issue, PullRequest, State};
+use lune_protocol::github::{self, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 use luned::links::Branch;
@@ -653,7 +653,7 @@ impl LinkKind {
                 _ => Ok(PullTarget::Work(Work::Link(link))),
             };
         }
-        if let Some(rest) = trimmed.strip_prefix('#') {
+        if let Some(rest) = trimmed.strip_prefix(github::ISSUE_PREFIX) {
             if self == LinkKind::Review {
                 return Err("paste a full GitHub pull request link".to_owned());
             }
@@ -662,11 +662,15 @@ impl LinkKind {
                 .parse::<NonZeroU32>()
                 .ok()
                 .filter(|_| digits)
+                .map(github::IssueNumber::new)
                 .ok_or_else(|| format!("{trimmed} is no issue number"))?;
             let dir = from.ok_or_else(|| {
                 format!("no repository in context for {trimmed}: paste the full link")
             })?;
             return Ok(PullTarget::Issue { dir, number });
+        }
+        if self == LinkKind::Review && trimmed.starts_with(github::PULL_PREFIX) {
+            return Err("paste a full GitHub pull request link".to_owned());
         }
         if matches!(self, LinkKind::Ship | LinkKind::Tackle)
             && let Some(work) = Work::parse(trimmed, from)
@@ -685,7 +689,10 @@ impl LinkKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PullTarget {
     Work(Work),
-    Issue { dir: Directory, number: NonZeroU32 },
+    Issue {
+        dir: Directory,
+        number: github::IssueNumber,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2025,11 +2032,11 @@ fn open_pull_page(pull_request: Option<&PullRequest>, subject: &str) -> Result<P
             "menu: gh has found no pull request of {subject}'s branch"
         ));
     };
-    let number = page.number();
+    let pull = page.number();
     match state {
         State::Open { .. } => Ok(page.clone()),
-        State::Merged => Err(format!("menu: #{number} is merged")),
-        State::Closed => Err(format!("menu: #{number} is closed")),
+        State::Merged => Err(format!("menu: {pull} is merged")),
+        State::Closed => Err(format!("menu: {pull} is closed")),
     }
 }
 
@@ -2041,7 +2048,7 @@ fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<Link, String> 
     };
     Link::of_pull(&pull_request.page).ok_or_else(|| {
         format!(
-            "#{}: luned says no link of it on github.com",
+            "{}: luned says no link of it on github.com",
             pull_request.page.number()
         )
     })
@@ -2053,8 +2060,8 @@ fn github_issue_link(issue: Option<&Issue>) -> Result<Link, String> {
     };
     Link::of_issue(&issue.page).ok_or_else(|| {
         format!(
-            "#{}: luned says no link of it on github.com",
-            issue.number()
+            "{}: luned says no link of it on github.com",
+            issue.page.number()
         )
     })
 }
@@ -2094,7 +2101,10 @@ pub enum Watched {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PullWants {
     Pull(Work, Wanted),
-    ResolveIssue { dir: Directory, number: NonZeroU32 },
+    ResolveIssue {
+        dir: Directory,
+        number: github::IssueNumber,
+    },
 }
 
 pub struct Pulling {
@@ -2361,7 +2371,7 @@ enum WaitingStage {
     },
     ResolvingIssue {
         dir: Directory,
-        number: NonZeroU32,
+        number: github::IssueNumber,
         pulls: Pulls,
     },
     Pulling {
@@ -3157,7 +3167,7 @@ impl WaitingMenu {
         number: MenuId,
         context: Context,
         dir: Directory,
-        issue: NonZeroU32,
+        issue: github::IssueNumber,
         pulls: Pulls,
     ) -> Pulling {
         let first = PullWants::ResolveIssue {
@@ -3174,7 +3184,7 @@ impl WaitingMenu {
             context,
             stage,
         };
-        let of = format!("#{issue}");
+        let of = issue.to_string();
         Pulling { waiting, first, of }
     }
 
@@ -3254,7 +3264,7 @@ impl WaitingMenu {
     }
 
     #[must_use]
-    pub fn resolving(&self) -> Option<(&Directory, NonZeroU32)> {
+    pub fn resolving(&self) -> Option<(&Directory, github::IssueNumber)> {
         match &self.stage {
             WaitingStage::ResolvingIssue { dir, number, .. } => Some((dir, *number)),
             WaitingStage::Sweeping { .. }
@@ -3267,7 +3277,9 @@ impl WaitingMenu {
         }
     }
 
-    pub fn into_resolved_issue(self) -> Result<(MenuId, Context, NonZeroU32, Pulls), Self> {
+    pub fn into_resolved_issue(
+        self,
+    ) -> Result<(MenuId, Context, github::IssueNumber, Pulls), Self> {
         match self.stage {
             WaitingStage::ResolvingIssue { number, pulls, .. } => {
                 Ok((self.number, self.context, number, pulls))
@@ -3286,9 +3298,9 @@ impl WaitingMenu {
             WaitingStage::Sweeping { .. } => sweeping(self.context.repository_name()),
             WaitingStage::Pruning { count, .. } => pruning(*count),
             WaitingStage::Reading { ended, .. } => reading(ended),
-            WaitingStage::Fetching { page, .. } => fetching(page.number()),
+            WaitingStage::Fetching { page, .. } => fetching(page),
             WaitingStage::Rebasing { branch, .. } => rebasing(branch),
-            WaitingStage::ResolvingIssue { number, .. } => format!("Finding #{number}…"),
+            WaitingStage::ResolvingIssue { number, .. } => format!("Finding {number}…"),
             WaitingStage::Pulling { work, pulls } => match pulls.pull().wanted(Asks::of(work)) {
                 Wanted::AtHead => format!("Syncing {}…", work.tab()),
                 Wanted::AsItIs => format!("Making a worktree of {}…", work.tab()),
@@ -3586,11 +3598,11 @@ impl WaitingMenu {
                 Wants::Nothing,
             );
         };
-        let number = page.number();
+        let pull = page.number();
         let failing = match checks {
             Ok(failing) => failing,
             Err(why) => {
-                return Did::Closed(Done::Wrong(format!("menu: the checks of #{number}: {why}")));
+                return Did::Closed(Done::Wrong(format!("menu: the checks of {pull}: {why}")));
             }
         };
         if failing.failed.is_empty() {
@@ -3600,14 +3612,14 @@ impl WaitingMenu {
                 pending => format!(", and {pending} have yet to end"),
             };
             return Did::Closed(Done::Wrong(format!(
-                "menu: no check failed on the head of #{number}{pending}"
+                "menu: no check failed on the head of {pull}{pending}"
             )));
         }
         let prompt = checks::prompt(&page, &failing);
         let files = checks::files(&failing);
         let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
             Ok(argv) => Opens::Command(argv),
-            Err(why) => return unstarted(format!("the checks of #{number}"), &why),
+            Err(why) => return unstarted(format!("the checks of {pull}"), &why),
         };
         let on = context.machine().clone();
         match resolves {
@@ -3714,7 +3726,7 @@ impl WaitingMenu {
             WaitingStage::ResolvingIssue { dir, number, .. } => {
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
                 (
-                    format!("#{number}"),
+                    number.to_string(),
                     sidebar::short_cwd(dir.as_str()),
                     body,
                     keyed(width, &[(Hint::Esc, "Close")]),
@@ -4045,8 +4057,8 @@ fn reading(ended: &Ended) -> String {
     format!("Reading what `{}` printed…", ended.command.as_str())
 }
 
-fn fetching(number: NonZeroU32) -> String {
-    format!("Asking gh about the checks of #{number}…")
+fn fetching(page: &PullPage) -> String {
+    format!("Asking gh about the checks of {}…", page.number())
 }
 
 fn rebasing(branch: &Said) -> String {
@@ -4149,10 +4161,7 @@ fn goes_lines(goes: &[prunes::Goes], width: usize, room: usize) -> Vec<Line<'sta
     } else {
         room.saturating_sub(1)
     };
-    let numbers: Vec<String> = goes
-        .iter()
-        .map(|goes| format!("#{}", goes.number))
-        .collect();
+    let numbers: Vec<String> = goes.iter().map(|goes| goes.number.to_string()).collect();
     let size = |goes: &prunes::Goes| goes.bytes.map_or("?".to_owned(), prune::size);
     let sizes: Vec<String> = goes.iter().map(size).collect();
     let widest = |all: &[String]| {
@@ -5562,7 +5571,7 @@ mod tests {
         let body = text(&menu.lines(40, 4, SpinnerFrame::REST).0);
         assert!(
             body.iter()
-                .any(|line| line.ends_with("Asking gh about the checks of #328…"))
+                .any(|line| line.ends_with("Asking gh about the checks of !328…"))
         );
         let done = closed(menu.checked(Ok(failing(2, 0))));
         let prompt = checks::prompt(&PullPage::parse(PULL).unwrap(), &failing(2, 0));
@@ -5579,19 +5588,19 @@ mod tests {
         let wrong = |why: &str| Done::Wrong(why.to_owned());
         assert_eq!(
             fetched(Err("gh: not logged in".to_owned())),
-            wrong("menu: the checks of #328: gh: not logged in")
+            wrong("menu: the checks of !328: gh: not logged in")
         );
         assert_eq!(
             fetched(Ok(failing(0, 0))),
-            wrong("menu: no check failed on the head of #328")
+            wrong("menu: no check failed on the head of !328")
         );
         assert_eq!(
             fetched(Ok(failing(0, 1))),
-            wrong("menu: no check failed on the head of #328, and one has yet to end")
+            wrong("menu: no check failed on the head of !328, and one has yet to end")
         );
         assert_eq!(
             fetched(Ok(failing(0, 3))),
-            wrong("menu: no check failed on the head of #328, and 3 have yet to end")
+            wrong("menu: no check failed on the head of !328, and 3 have yet to end")
         );
     }
 
@@ -5728,11 +5737,11 @@ mod tests {
         assert_eq!(refused(view_row()), wrong(none));
         assert_eq!(
             refused(pull_row(State::Merged)),
-            wrong("menu: #328 is merged")
+            wrong("menu: !328 is merged")
         );
         assert_eq!(
             refused(pull_row(State::Closed)),
-            wrong("menu: #328 is closed")
+            wrong("menu: !328 is closed")
         );
         let unsaid = view_context_of(
             Machine::Local,
@@ -6100,7 +6109,7 @@ mod tests {
             folder: format!("/w/lune/{name}"),
             branch: (*name).to_owned(),
             head: "abc".to_owned(),
-            number: *number,
+            number: github::PullNumber::of(*number).unwrap(),
             pushed: prunes::Pushed::Nowhere,
             bytes: Some(megabytes * 1024 * 1024),
         });
@@ -6153,7 +6162,7 @@ mod tests {
         let mut plan = merged_plan(&goes);
         plan.kept.push(prunes::Kept {
             folder: "/w/lune/issue-308".to_owned(),
-            number: 310,
+            number: github::PullNumber::of(310).unwrap(),
             why: "it has a view".to_owned(),
         });
         let (menu, _) = stays(opened(view_row(), Some('w')));
@@ -6166,9 +6175,9 @@ mod tests {
                 "─ Worktree ─────────────── lune ─",
                 " Delete 3 merged worktrees?",
                 "",
-                " issue-282  #297  4.5 GB",
-                " dev-check  #293  916 MB",
-                " dev-ci     #303    6 MB",
+                " issue-282  !297  4.5 GB",
+                " dev-check  !293  916 MB",
+                " dev-ci     !303    6 MB",
                 " Keeps issue-308: it has a view",
                 " <y> Yes  <BS> Back  <ESC> Close",
             ]
@@ -6179,7 +6188,7 @@ mod tests {
                 "─ Worktree ─────────────── lune ─",
                 " Delete 3 merged worktrees?",
                 "",
-                " issue-282  #297  4.5 GB",
+                " issue-282  !297  4.5 GB",
                 " …and 2 more",
                 " Keeps issue-308: it has a view",
                 " <y> Yes  <BS> Back  <ESC> Close",
@@ -6191,7 +6200,7 @@ mod tests {
         for name in ["k1", "k2", "k3"] {
             plan.kept.push(prunes::Kept {
                 folder: format!("/w/lune/{name}"),
-                number: 1,
+                number: github::PullNumber::of(1).unwrap(),
                 why: "it is locked".to_owned(),
             });
         }
@@ -6978,7 +6987,7 @@ mod tests {
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
-                "─ #2736 ──────── cashubtc/cdk ─",
+                "─ !2736 ──────── cashubtc/cdk ─",
                 " r  /thermo-nuclear-review",
                 " s  Ship",
                 " w  Worktree",
@@ -6993,21 +7002,21 @@ mod tests {
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AtHead));
         assert_eq!(
             text(&syncing.lines(31, 9, SpinnerFrame::REST).0)[1],
-            " ⠋ Syncing #2736…"
+            " ⠋ Syncing !2736…"
         );
         let (menu, wants) = pulls(menu.key(&char('w')));
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
-                "─ #2736 ──────── cashubtc/cdk ─",
-                " ⠋ Making a worktree of #2736…",
+                "─ !2736 ──────── cashubtc/cdk ─",
+                " ⠋ Making a worktree of !2736…",
                 " <ESC> - Close"
             ]
         );
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::F3).0)[1],
-            " ⠸ Making a worktree of #2736…"
+            " ⠸ Making a worktree of !2736…"
         );
         assert!(menu.turning() && menu.pulling());
     }
@@ -7036,7 +7045,7 @@ mod tests {
         .to_vec();
         for (key, agent) in [('w', None), ('r', Some(argv(review.clone())))] {
             let (menu, wants) = waits(pulling(key).pulled(ready(At::Unopened), Watched::Shown));
-            let (cwd, name) = (directory(&folder), "#2736".to_owned());
+            let (cwd, name) = (directory(&folder), "!2736".to_owned());
             assert_eq!(wants, Wants::Make { cwd, name, agent });
             assert_eq!(
                 menu.context(),
@@ -7046,7 +7055,7 @@ mod tests {
             assert!(menu.opens_pulled());
             assert_eq!(
                 text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1],
-                " ⠋ Opening #2736…"
+                " ⠋ Opening !2736…"
             );
             assert!(menu.turning());
         }
@@ -7104,7 +7113,7 @@ mod tests {
             "/skill:thermo-nuclear-review https://github.com/cashubtc/cdk/pull/2736",
         ];
         let agent = Some(argv(review.map(str::to_owned).to_vec()));
-        let (cwd, name) = (directory(&folder), "#2736".to_owned());
+        let (cwd, name) = (directory(&folder), "!2736".to_owned());
         assert_eq!(wants, Wants::Make { cwd, name, agent });
     }
 
@@ -7204,7 +7213,7 @@ mod tests {
         assert_eq!(
             text(&menu.lines(31, 12, SpinnerFrame::REST).0),
             [
-                "─ #2736 ──────── cashubtc/cdk ─",
+                "─ !2736 ──────── cashubtc/cdk ─",
                 " r  /thermo-nuclear-review",
                 " s  Ship",
                 " w  Worktree",
@@ -7220,10 +7229,10 @@ mod tests {
         let (menu, wants) = pulls(menu.key(&char('w')));
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
         let found = Ok(here(ready));
-        let note = "#2736's worktree is on stacked, not the pull request's head branch";
+        let note = "!2736's worktree is on stacked, not the pull request's head branch";
         assert_eq!(menu.off_branch(&found).as_deref(), Some(note));
         let (_, wants) = waits(menu.pulled(found, Watched::Shown));
-        let (cwd, name) = (directory("/w/cdk/feat"), "#2736".to_owned());
+        let (cwd, name) = (directory("/w/cdk/feat"), "!2736".to_owned());
         assert_eq!(
             wants,
             Wants::Make {
@@ -7252,7 +7261,7 @@ mod tests {
             wants,
             Wants::MakeAndShip {
                 cwd: directory("/w/cdk/feat"),
-                name: "#2736".to_owned(),
+                name: "!2736".to_owned(),
                 harness: FlowHarness::Pi,
                 prompt: None,
             }
@@ -7543,6 +7552,14 @@ mod tests {
             menu
         };
 
+        for shorthand in ["#42", "!42"] {
+            assert_eq!(
+                LinkKind::Review.parse(shorthand, Some(main_dir())),
+                Err("paste a full GitHub pull request link".to_owned()),
+                "Review => From link asks for a full link on {shorthand}"
+            );
+        }
+
         let (menu, _) = stays(opened(view_row(), Some('r')));
         let (menu, _) = stays(menu.key(&char('l')));
         let menu = type_in(menu, "https://github.com/cashubtc/cdk/issues/42");
@@ -7596,7 +7613,7 @@ mod tests {
                 on: Machine::Local,
                 target: PullTarget::Issue {
                     dir: main_dir(),
-                    number: NonZeroU32::new(892).unwrap(),
+                    number: github::IssueNumber::of(892).unwrap(),
                 },
                 pulls: Pulls::Agent(CLAUDE),
             }

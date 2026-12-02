@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
 use lune_protocol::git::Changed;
-use lune_protocol::github::Verdict;
+use lune_protocol::github::{PullNumber, Verdict};
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
 };
@@ -64,7 +64,7 @@ pub struct ProjectInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullRequestInfo {
-    pub label: String,
+    pub number: PullNumber,
     pub link: Option<Link>,
     pub colour: Color,
     pub verdict: Option<Verdict>,
@@ -594,7 +594,10 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
     {
         spans.push(Span::raw(" "));
         let start = spans_width(&spans);
-        spans.push(Span::styled(pr.label.clone(), Style::new().fg(pr.colour)));
+        spans.push(Span::styled(
+            pr.number.to_string(),
+            Style::new().fg(pr.colour),
+        ));
         let end = spans_width(&spans);
         if let Some(link) = &pr.link {
             pr_spot = Some((start..end, link.clone()));
@@ -1020,7 +1023,7 @@ mod tests {
                 git_status: "!⇡".to_owned(),
                 changed: Some(Changed::new(12, 3).unwrap()),
                 pull_request: Some(PullRequestInfo {
-                    label: "#334".to_owned(),
+                    number: PullNumber::of(334).unwrap(),
                     link: Link::parse("https://github.com/lorenzolfm/lune/pull/334"),
                     colour: moonlight::GREEN,
                     verdict: Some(Verdict::Passing),
@@ -1052,7 +1055,7 @@ mod tests {
         assert!(rendered.contains("☾ › "), "{rendered}");
         assert!(rendered.contains("Opus 4.7 · high"), "{rendered}");
         assert!(
-            rendered.contains(" › lune › statusbar !⇡ +12 -3 #334✓ › "),
+            rendered.contains(" › lune › statusbar !⇡ +12 -3 !334✓ › "),
             "{rendered}"
         );
         assert!(rendered.contains("⠹ "), "{rendered}");
@@ -1064,7 +1067,7 @@ mod tests {
         );
 
         let pr_start = rendered
-            .find("#334")
+            .find("!334")
             .expect("PR label is rendered")
             .checked_sub(0)
             .unwrap();

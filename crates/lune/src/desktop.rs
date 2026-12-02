@@ -60,9 +60,9 @@ impl Told {
         };
         match filed {
             Ok(filed) => Told {
-                title: format!("Filed #{} in {repository}", filed.number()),
+                title: format!("Filed {} in {repository}", filed.number()),
                 body: filed.title().to_owned(),
-                came: Came::Filed(filed.link().clone()),
+                came: Came::Filed(filed.link()),
             },
             Err(Unfiled::Refused(why)) => unfiled(
                 format!("No issue filed in {repository}"),

@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
-use lune_protocol::github::{IssuePage, NameWithOwner, PullPage};
+use lune_protocol::github::{
+    ISSUE_PREFIX, IssueNumber, IssuePage, NameWithOwner, PULL_PREFIX, PullNumber, PullPage,
+    WorkNumber,
+};
 use lune_protocol::said::Said;
 use tokio::time::timeout_at;
 use tonic::{Code, Status};
@@ -63,8 +66,7 @@ pub const WHY: &str = "luned: ";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     repository: NameWithOwner,
-    kind: Kind,
-    number: NonZeroU32,
+    number: WorkNumber,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,31 +88,40 @@ impl Kind {
 
 impl Link {
     #[must_use]
-    pub(crate) fn new(repository: NameWithOwner, kind: Kind, number: NonZeroU32) -> Link {
+    pub fn pull(repository: NameWithOwner, number: PullNumber) -> Link {
         Link {
             repository,
-            kind,
-            number,
+            number: WorkNumber::Pull(number),
+        }
+    }
+
+    #[must_use]
+    pub fn issue(repository: NameWithOwner, number: IssueNumber) -> Link {
+        Link {
+            repository,
+            number: WorkNumber::Issue(number),
         }
     }
 
     #[must_use]
     pub fn of_issue(page: &IssuePage) -> Option<Link> {
         let on_github = page.is_on_github();
-        on_github.then(|| Link::new(page.repository().clone(), Kind::Issue, page.number()))
+        on_github.then(|| Link::issue(page.repository().clone(), page.number()))
     }
 
     #[must_use]
     pub fn of_pull(page: &PullPage) -> Option<Link> {
         let on_github = page.is_on_github();
-        on_github.then(|| Link::new(page.repository().clone(), Kind::Pull, page.number()))
+        on_github.then(|| Link::pull(page.repository().clone(), page.number()))
     }
 
     #[must_use]
     pub fn issue_page(&self) -> Option<IssuePage> {
-        match self.kind {
-            Kind::Pull => None,
-            Kind::Issue => Some(IssuePage::on_github(self.repository.clone(), self.number)),
+        match self.number {
+            WorkNumber::Pull(_) => None,
+            WorkNumber::Issue(number) => {
+                Some(IssuePage::on_github(self.repository.clone(), number))
+            }
         }
     }
 
@@ -127,33 +138,40 @@ impl Link {
             return None;
         }
         let repository = NameWithOwner::parse(owner, name).ok()?;
-        Some(Link::new(repository, kind, number.parse().ok()?))
+        let number: NonZeroU32 = number.parse().ok()?;
+        Some(match kind {
+            Kind::Pull => Link::pull(repository, PullNumber::new(number)),
+            Kind::Issue => Link::issue(repository, IssueNumber::new(number)),
+        })
     }
 
     #[must_use]
     pub fn url(&self) -> String {
-        let Link {
-            repository,
-            kind,
-            number,
-        } = self;
-        format!("https://{GITHUB}/{repository}/{}/{number}", kind.path())
+        format!(
+            "https://{GITHUB}/{}/{}/{}",
+            self.repository,
+            self.kind().path(),
+            self.number()
+        )
     }
 
     #[must_use]
-    pub fn kind(&self) -> Kind {
-        self.kind
+    pub const fn kind(&self) -> Kind {
+        match self.number {
+            WorkNumber::Pull(_) => Kind::Pull,
+            WorkNumber::Issue(_) => Kind::Issue,
+        }
     }
 
     #[must_use]
-    pub fn number(&self) -> NonZeroU32 {
-        self.number
+    pub const fn number(&self) -> NonZeroU32 {
+        self.number.number()
     }
 
     fn branch(&self) -> Option<String> {
-        match self.kind {
-            Kind::Pull => None,
-            Kind::Issue => Some(format!("issue-{}", self.number)),
+        match self.number {
+            WorkNumber::Pull(_) => None,
+            WorkNumber::Issue(number) => Some(format!("issue-{}", number.get())),
         }
     }
 
@@ -165,8 +183,13 @@ impl Link {
     }
 
     #[must_use]
+    pub const fn label(&self) -> WorkNumber {
+        self.number
+    }
+
+    #[must_use]
     pub fn tab(&self) -> String {
-        format!("#{}", self.number)
+        self.label().to_string()
     }
 
     #[must_use]
@@ -175,8 +198,13 @@ impl Link {
     }
 
     #[must_use]
+    pub fn name_with_owner(&self) -> &NameWithOwner {
+        &self.repository
+    }
+
+    #[must_use]
     pub fn is(&self, other: &Link) -> bool {
-        self.number == other.number && self.repository == other.repository
+        self.number() == other.number() && self.repository == other.repository
     }
 
     fn of(&self, url: &str, ssh_host: impl FnOnce(&str) -> Option<String>) -> bool {
@@ -226,7 +254,7 @@ fn url_is_of(
 
 impl fmt::Display for Link {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}#{}", self.repository(), self.number)
+        write!(f, "{}{}", self.repository, self.label())
     }
 }
 
@@ -412,9 +440,11 @@ impl Branch {
         if text.is_empty() {
             return Err("it names no branch".to_owned());
         }
-        let numbered = text.rsplit_once('#').is_some_and(|(_, number)| {
-            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-        });
+        let numbered = text
+            .rsplit_once([ISSUE_PREFIX, PULL_PREFIX])
+            .is_some_and(|(_, number)| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            });
         if numbered {
             return Err(format!(
                 "{text} names an issue or a pull request: paste its link"
@@ -1580,7 +1610,7 @@ fn said(ran: io::Result<Ran>) -> Option<String> {
 }
 
 fn page(link: &Link) -> Result<Link, String> {
-    let number = link.number.to_string();
+    let number = link.number().to_string();
     let repository = format!("{GITHUB}/{}", link.repository());
     let mut gh = Command::new("gh");
     gh.args([
@@ -2375,7 +2405,7 @@ mod tests {
     fn a_link_is_of_a_pull_request_or_of_a_page_of_one() {
         let pulled = |text: &str| Link::parse(text).map(|link| (link.to_string(), link.url()));
         let cdk = Some((
-            "cashubtc/cdk#2736".to_owned(),
+            "cashubtc/cdk!2736".to_owned(),
             "https://github.com/cashubtc/cdk/pull/2736".to_owned(),
         ));
         for text in [
@@ -2403,7 +2433,7 @@ mod tests {
         ] {
             assert_eq!(pulled(text), None, "{text:?}");
         }
-        assert_eq!(link().tab(), "#2736");
+        assert_eq!(link().tab(), "!2736");
         assert_eq!(link().number().get(), 2736);
         assert_eq!(link().wt(), Of::Pull(link()));
     }
@@ -2495,8 +2525,20 @@ mod tests {
             Ok("feat#".to_owned()),
             "git takes a # with no number"
         );
+        assert_eq!(
+            handed("feat!"),
+            Ok("feat!".to_owned()),
+            "git takes a ! with no number"
+        );
         assert_eq!(handed("  "), Err("it names no branch".to_owned()));
-        for text in ["#12", "cashubtc/cdk#2736", "fix#3"] {
+        for text in [
+            "#12",
+            "cashubtc/cdk#2736",
+            "fix#3",
+            "!12",
+            "cashubtc/cdk!2736",
+            "fix!3",
+        ] {
             let said = format!("{text} names an issue or a pull request: paste its link");
             assert_eq!(
                 handed(text),

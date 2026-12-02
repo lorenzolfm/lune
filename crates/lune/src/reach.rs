@@ -286,7 +286,7 @@ impl Luned {
         let answer = self.answer_of(prunes::PLANNING, |daemon, patience| async move {
             daemon.prunes(patience, request).await
         })?;
-        Ok(answer.into())
+        Plan::try_from(answer)
     }
 
     pub fn prune(

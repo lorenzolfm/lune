@@ -4559,7 +4559,7 @@ impl FlowRegistry {
         worktree: WorktreeId,
         page: &PullPage,
         ticket: (u64, WorktreeId),
-    ) -> (Option<(std::num::NonZeroU32, bool)>, usize) {
+    ) -> (Option<(lune_protocol::github::PullNumber, bool)>, usize) {
         assert!(self.flows.len() <= FLOWS_MAX);
         let mut holder = None;
         let mut ahead_count = 0_usize;
@@ -4587,12 +4587,15 @@ impl FlowRegistry {
         (holder, ahead_count)
     }
 
-    fn describe_ahead(holder: Option<(std::num::NonZeroU32, bool)>, ahead_count: usize) -> String {
-        let first = |number, asks| {
+    fn describe_ahead(
+        holder: Option<(lune_protocol::github::PullNumber, bool)>,
+        ahead_count: usize,
+    ) -> String {
+        let first = |pull: lune_protocol::github::PullNumber, asks| {
             if asks {
-                format!("#{number} lands first, once you merge it")
+                format!("{pull} lands first, once you merge it")
             } else {
-                format!("#{number} lands first")
+                format!("{pull} lands first")
             }
         };
         match (holder, ahead_count) {
@@ -6568,12 +6571,12 @@ mod tests {
         assert_eq!(first.pause_reason, None);
         assert_eq!(
             first.detail.as_deref(),
-            Some("waiting its turn to land: #42 lands first")
+            Some("waiting its turn to land: !42 lands first")
         );
         let last = registry.summary(wt(3)).unwrap();
         assert_eq!(
             last.detail.as_deref(),
-            Some("waiting its turn to land: #42 lands first, then 1 more")
+            Some("waiting its turn to land: !42 lands first, then 1 more")
         );
         assert_eq!(registry.summaries()[&wt(3)], last);
 
@@ -6902,7 +6905,7 @@ mod tests {
         );
         assert_eq!(
             registry.summary(wt(2)).unwrap().detail.as_deref(),
-            Some("waiting its turn to land: #42 lands first, once you merge it")
+            Some("waiting its turn to land: !42 lands first, once you merge it")
         );
         assert!(registry.get(wt(1)).unwrap().expects_pr_snapshots());
         let merged = pr(
@@ -7182,7 +7185,7 @@ mod tests {
         assert_eq!(queued.badge, "1/1 in line");
         assert_eq!(
             queued.detail.as_deref(),
-            Some("waiting its turn to land: #42 lands first")
+            Some("waiting its turn to land: !42 lands first")
         );
         assert_eq!(
             registry.get(wt(1)).unwrap().phase.in_line_turn(),

@@ -1,4 +1,4 @@
-use std::num::NonZeroU32;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::api::{
@@ -6,8 +6,10 @@ use crate::api::{
     prunes_response, rebase_response, waiting_response,
 };
 use lune_protocol::CONFLICTED_NAMED_MAX;
-use lune_protocol::github::Mergeability as WireMergeability;
-use lune_protocol::work::{LABELS_MAX, check_full, check_name, check_title};
+use lune_protocol::github::{
+    IssueNumber as WireIssueNumber, Mergeability as WireMergeability, PullNumber as WirePullNumber,
+};
+use lune_protocol::work::{LABELS_MAX, LISTED_MAX, WorkField, check_full, check_name, check_title};
 
 use crate::model::TerminalKey;
 use crate::unanswered::Unanswered;
@@ -98,7 +100,8 @@ impl Landed {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+#[uniffi::export(Eq, Hash)]
 pub enum Listed {
     Work {
         issues: Issues,
@@ -108,20 +111,70 @@ pub enum Listed {
     Unhosted,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+#[uniffi::export(Eq, Hash)]
 pub enum Issues {
     Open { issues: Vec<Issue>, more: bool },
     Off,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Object)]
+#[uniffi::export(Eq, Hash)]
+pub struct IssueNumber(WireIssueNumber);
+
+#[uniffi::export]
+impl IssueNumber {
+    #[must_use]
+    pub fn raw(&self) -> u32 {
+        self.0.get().get()
+    }
+
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl IssueNumber {
+    #[must_use]
+    pub fn of(number: u32) -> Option<Arc<IssueNumber>> {
+        WireIssueNumber::of(number).map(|number| Arc::new(IssueNumber(number)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Object)]
+#[uniffi::export(Eq, Hash)]
+pub struct PullNumber(WirePullNumber);
+
+#[uniffi::export]
+impl PullNumber {
+    #[must_use]
+    pub fn raw(&self) -> u32 {
+        self.0.get().get()
+    }
+
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl PullNumber {
+    #[must_use]
+    pub fn of(number: u32) -> Option<Arc<PullNumber>> {
+        WirePullNumber::of(number).map(|number| Arc::new(PullNumber(number)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+#[uniffi::export(Eq, Hash)]
 pub struct Issue {
-    pub number: u32,
+    pub number: Arc<IssueNumber>,
     pub title: String,
     pub labels: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum Mergeability {
     Mergeable,
     Conflicting,
@@ -141,9 +194,10 @@ impl Mergeability {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+#[uniffi::export(Eq, Hash)]
 pub struct Pull {
-    pub number: u32,
+    pub number: Arc<PullNumber>,
     pub title: String,
     pub draft: bool,
     pub branch: String,
@@ -191,19 +245,19 @@ impl Listed {
 
 impl Issue {
     fn of(said: list_work_response::Issue) -> Result<Issue, Unanswered> {
-        let number = NonZeroU32::new(said.number)
+        let number = WireIssueNumber::of(said.number)
             .ok_or_else(|| Unanswered::unread("an issue or pull request of number 0"))?;
         check_title(number, &said.title).map_err(Unanswered::unread)?;
         if said.labels.len() > LABELS_MAX {
             return Err(Unanswered::unread(format!(
-                "#{number} has more than {LABELS_MAX} labels"
+                "{number} has more than {LABELS_MAX} labels"
             )));
         }
         for label in &said.labels {
-            check_name(number, "a label", label).map_err(Unanswered::unread)?;
+            check_name(WorkField::Label(number), label).map_err(Unanswered::unread)?;
         }
         Ok(Issue {
-            number: number.get(),
+            number: Arc::new(IssueNumber(number)),
             title: said.title,
             labels: said.labels,
         })
@@ -220,16 +274,16 @@ impl Pull {
             author,
             mergeability,
         } = said;
-        let number = NonZeroU32::new(number)
+        let number = WirePullNumber::of(number)
             .ok_or_else(|| Unanswered::unread("an issue or pull request of number 0"))?;
         check_title(number, &title).map_err(Unanswered::unread)?;
-        check_name(number, "its branch", &branch).map_err(Unanswered::unread)?;
+        check_name(WorkField::Branch(number), &branch).map_err(Unanswered::unread)?;
         if let Some(author) = &author {
-            check_name(number, "its author", author).map_err(Unanswered::unread)?;
+            check_name(WorkField::Author(number), author).map_err(Unanswered::unread)?;
         }
         let mergeability = Mergeability::of(mergeability)?;
         Ok(Pull {
-            number: number.get(),
+            number: Arc::new(PullNumber(number)),
             title,
             draft,
             branch,
@@ -239,10 +293,11 @@ impl Pull {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+#[uniffi::export(Eq, Hash)]
 pub struct Marked {
-    pub issues: Vec<u32>,
-    pub pulls: Vec<u32>,
+    pub issues: Vec<Arc<IssueNumber>>,
+    pub pulls: Vec<Arc<PullNumber>>,
 }
 
 impl Marked {
@@ -255,6 +310,38 @@ impl Marked {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.issues.is_empty() && self.pulls.is_empty()
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Unanswered> {
+        if self.issues.len() > LISTED_MAX {
+            return Err(Unanswered::refused(format!(
+                "marked: at most {LISTED_MAX} issues"
+            )));
+        }
+        if self.pulls.len() > LISTED_MAX {
+            return Err(Unanswered::refused(format!(
+                "marked: at most {LISTED_MAX} pull requests"
+            )));
+        }
+        let mut seen_issues = BTreeSet::new();
+        for issue in &self.issues {
+            if !seen_issues.insert(issue.0) {
+                return Err(Unanswered::refused(format!(
+                    "marked: {} is among the issues twice",
+                    issue.0
+                )));
+            }
+        }
+        let mut seen_pulls = BTreeSet::new();
+        for pull in &self.pulls {
+            if !seen_pulls.insert(pull.0) {
+                return Err(Unanswered::refused(format!(
+                    "marked: {} is among the pull requests twice",
+                    pull.0
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -292,7 +379,8 @@ impl Heard {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+#[uniffi::export(Eq, Hash)]
 pub struct Plan {
     pub repository: String,
     pub goes: Vec<Goes>,
@@ -300,64 +388,82 @@ pub struct Plan {
     pub unasked: Vec<Unasked>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+#[uniffi::export(Eq, Hash)]
 pub struct Goes {
     pub folder: String,
     pub branch: String,
     pub head: String,
-    pub number: u32,
+    pub number: Arc<PullNumber>,
     pub pushed: Pushed,
     pub bytes: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum Pushed {
     Nowhere,
     Goes { remote: String, branch: String },
     Stays { why: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+#[uniffi::export(Eq, Hash)]
 pub struct Kept {
     pub folder: String,
-    pub number: u32,
+    pub number: Arc<PullNumber>,
     pub why: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct Unasked {
     pub folder: String,
     pub why: String,
 }
 
+fn pruned_number(number: u32) -> Result<Arc<PullNumber>, Unanswered> {
+    PullNumber::of(number).ok_or_else(|| Unanswered::unread("a pruned pull request of number 0"))
+}
+
 impl Plan {
-    pub(crate) fn of(said: api::PrunesResponse) -> Plan {
+    pub(crate) fn of(said: api::PrunesResponse) -> Result<Plan, Unanswered> {
         let api::PrunesResponse {
             repository,
             goes,
             kept,
             unasked,
         } = said;
-        let kept = kept.into_iter().map(|it| Kept {
-            folder: it.folder,
-            number: it.number,
-            why: it.why,
-        });
-        let unasked = unasked.into_iter().map(|it| Unasked {
-            folder: it.folder,
-            why: it.why,
-        });
-        Plan {
+        let goes = goes
+            .into_iter()
+            .map(Goes::of)
+            .collect::<Result<Vec<_>, _>>()?;
+        let kept = kept
+            .into_iter()
+            .map(|it| {
+                Ok(Kept {
+                    folder: it.folder,
+                    number: pruned_number(it.number)?,
+                    why: it.why,
+                })
+            })
+            .collect::<Result<Vec<_>, Unanswered>>()?;
+        let unasked = unasked
+            .into_iter()
+            .map(|it| Unasked {
+                folder: it.folder,
+                why: it.why,
+            })
+            .collect();
+        Ok(Plan {
             repository,
-            goes: goes.into_iter().map(Goes::of).collect(),
-            kept: kept.collect(),
-            unasked: unasked.collect(),
-        }
+            goes,
+            kept,
+            unasked,
+        })
     }
 }
 
 impl Goes {
-    fn of(said: prunes_response::Goes) -> Goes {
+    fn of(said: prunes_response::Goes) -> Result<Goes, Unanswered> {
         let pushed = match said.pushed {
             Some(prunes_response::goes::Pushed::Remote(far)) => Pushed::Goes {
                 remote: far.remote,
@@ -374,14 +480,14 @@ impl Goes {
             bytes,
             ..
         } = said;
-        Goes {
+        Ok(Goes {
             folder,
             branch,
             head,
-            number,
+            number: pruned_number(number)?,
             pushed,
             bytes,
-        }
+        })
     }
 
     pub(crate) fn deleting(self) -> prune_request::Deleting {
@@ -402,25 +508,26 @@ impl Goes {
             folder,
             branch,
             head,
-            number,
+            number: number.raw(),
             remote,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+#[uniffi::export(Eq, Hash)]
 pub enum Pruned {
     Changed { plan: Plan },
     Went { outcomes: Vec<Outcome> },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct Outcome {
     pub folder: String,
     pub came: Came,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum Came {
     Gone,
     WentBut { why: String },
@@ -432,7 +539,7 @@ impl Pruned {
         let answer = said.and_then(|said| said.answer);
         match answer.ok_or_else(|| Unanswered::unread("it says nothing of how it went"))? {
             prune_response::Answer::Changed(plan) => Ok(Pruned::Changed {
-                plan: Plan::of(plan),
+                plan: Plan::of(plan)?,
             }),
             prune_response::Answer::Deleted(deleted) => {
                 let outcomes = deleted.outcomes.into_iter().map(Outcome::of);
@@ -574,7 +681,8 @@ mod tests {
         };
         let pushed = Goes::of(said(Some(prunes_response::goes::Pushed::Remote(
             far.clone(),
-        ))));
+        ))))
+        .unwrap();
         assert_eq!(
             pushed.pushed,
             Pushed::Goes {
@@ -585,13 +693,33 @@ mod tests {
         assert_eq!(pushed.deleting().remote, Some(far));
         let stays = Goes::of(said(Some(prunes_response::goes::Pushed::Stays(
             "forked".to_owned(),
-        ))));
+        ))))
+        .unwrap();
         assert_eq!(stays.deleting().remote, None);
-        let local = Goes::of(said(None)).deleting();
+        let local = Goes::of(said(None)).unwrap().deleting();
         assert_eq!(
             (local.folder.as_str(), local.number, local.remote),
             ("/w/lune/fix", 7, None)
         );
+        let zero = prunes_response::Goes {
+            number: 0,
+            ..said(None)
+        };
+        assert!(matches!(Goes::of(zero), Err(Unanswered::InDoubt { .. })));
+        let zero_kept = api::PrunesResponse {
+            repository: "/w".to_owned(),
+            goes: Vec::new(),
+            kept: vec![prunes_response::Kept {
+                folder: "/w/lune/fix".to_owned(),
+                number: 0,
+                why: "view".to_owned(),
+            }],
+            unasked: Vec::new(),
+        };
+        assert!(matches!(
+            Plan::of(zero_kept),
+            Err(Unanswered::InDoubt { .. })
+        ));
     }
 
     #[test]
@@ -700,7 +828,7 @@ mod tests {
                 issues: Issues::Off,
                 pulls: vec![
                     Pull {
-                        number: 12,
+                        number: PullNumber::of(12).unwrap(),
                         title: "Fix".to_owned(),
                         draft: false,
                         branch: "a".to_owned(),
@@ -708,7 +836,7 @@ mod tests {
                         mergeability: Mergeability::Conflicting,
                     },
                     Pull {
-                        number: 13,
+                        number: PullNumber::of(13).unwrap(),
                         title: "Fix".to_owned(),
                         draft: false,
                         branch: "b".to_owned(),
@@ -716,7 +844,7 @@ mod tests {
                         mergeability: Mergeability::Mergeable,
                     },
                     Pull {
-                        number: 14,
+                        number: PullNumber::of(14).unwrap(),
                         title: "Fix".to_owned(),
                         draft: false,
                         branch: "c".to_owned(),
@@ -724,7 +852,7 @@ mod tests {
                         mergeability: Mergeability::Unknown,
                     },
                     Pull {
-                        number: 15,
+                        number: PullNumber::of(15).unwrap(),
                         title: "Fix".to_owned(),
                         draft: false,
                         branch: "d".to_owned(),
@@ -748,5 +876,18 @@ mod tests {
                 "expected unread error, got {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn phone_formats_typed_pull_and_issue_numbers_and_rejects_zero() {
+        assert_eq!(PullNumber::of(42).unwrap().label(), "!42");
+        assert_eq!(IssueNumber::of(42).unwrap().label(), "#42");
+        assert_eq!(PullNumber::of(0), None);
+        assert_eq!(IssueNumber::of(0), None);
+        let dup = Marked {
+            issues: vec![IssueNumber::of(5).unwrap(), IssueNumber::of(5).unwrap()],
+            pulls: Vec::new(),
+        };
+        assert!(matches!(dup.validate(), Err(Unanswered::Refused { .. })));
     }
 }

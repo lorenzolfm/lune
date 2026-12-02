@@ -31,7 +31,129 @@ pub const ISSUE_PAGE_BYTES_MAX: usize =
 
 pub const ISSUES_MAX: usize = PULL_REQUESTS_MAX;
 
+pub const PULL_PREFIX: char = '!';
+
+pub const ISSUE_PREFIX: char = '#';
+
 const _: () = assert!(PULL_REQUESTS_MAX > 0);
+const _: () = assert!(PULL_PREFIX != ISSUE_PREFIX);
+const _: () = assert!(PULL_PREFIX.is_ascii_graphic());
+const _: () = assert!(ISSUE_PREFIX.is_ascii_graphic());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PullNumber(NonZeroU32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IssueNumber(NonZeroU32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkNumber {
+    Issue(IssueNumber),
+    Pull(PullNumber),
+}
+
+impl PullNumber {
+    #[must_use]
+    pub const fn new(number: NonZeroU32) -> PullNumber {
+        PullNumber(number)
+    }
+
+    #[must_use]
+    pub const fn of(number: u32) -> Option<PullNumber> {
+        match NonZeroU32::new(number) {
+            Some(number) => Some(PullNumber(number)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn width(self) -> usize {
+        1 + self.0.get().ilog10() as usize + 1
+    }
+}
+
+impl IssueNumber {
+    #[must_use]
+    pub const fn new(number: NonZeroU32) -> IssueNumber {
+        IssueNumber(number)
+    }
+
+    #[must_use]
+    pub const fn of(number: u32) -> Option<IssueNumber> {
+        match NonZeroU32::new(number) {
+            Some(number) => Some(IssueNumber(number)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn width(self) -> usize {
+        1 + self.0.get().ilog10() as usize + 1
+    }
+}
+
+impl WorkNumber {
+    #[must_use]
+    pub const fn issue(number: NonZeroU32) -> WorkNumber {
+        WorkNumber::Issue(IssueNumber::new(number))
+    }
+
+    #[must_use]
+    pub const fn pull(number: NonZeroU32) -> WorkNumber {
+        WorkNumber::Pull(PullNumber::new(number))
+    }
+
+    #[must_use]
+    pub const fn number(self) -> NonZeroU32 {
+        match self {
+            WorkNumber::Issue(number) => number.get(),
+            WorkNumber::Pull(number) => number.get(),
+        }
+    }
+}
+
+impl From<IssueNumber> for WorkNumber {
+    fn from(number: IssueNumber) -> WorkNumber {
+        WorkNumber::Issue(number)
+    }
+}
+
+impl From<PullNumber> for WorkNumber {
+    fn from(number: PullNumber) -> WorkNumber {
+        WorkNumber::Pull(number)
+    }
+}
+
+impl fmt::Display for PullNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{PULL_PREFIX}{}", self.0)
+    }
+}
+
+impl fmt::Display for IssueNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{ISSUE_PREFIX}{}", self.0)
+    }
+}
+
+impl fmt::Display for WorkNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WorkNumber::Issue(number) => fmt::Display::fmt(number, f),
+            WorkNumber::Pull(number) => fmt::Display::fmt(number, f),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mergeability {
@@ -78,7 +200,7 @@ pub struct PullPage {
     url: String,
     host: String,
     repository: NameWithOwner,
-    number: NonZeroU32,
+    number: PullNumber,
 }
 
 const HTTPS: &str = "https://";
@@ -213,7 +335,7 @@ impl PullPage {
             url: url.to_owned(),
             host,
             repository,
-            number,
+            number: PullNumber::new(number),
         })
     }
 
@@ -223,7 +345,7 @@ impl PullPage {
     }
 
     #[must_use]
-    pub fn number(&self) -> NonZeroU32 {
+    pub const fn number(&self) -> PullNumber {
         self.number
     }
 
@@ -308,7 +430,7 @@ pub enum State {
 
 impl PullRequest {
     #[must_use]
-    pub fn number(&self) -> NonZeroU32 {
+    pub const fn number(&self) -> PullNumber {
         self.page.number()
     }
 
@@ -468,7 +590,7 @@ pub struct IssuePage {
     url: String,
     host: String,
     repository: NameWithOwner,
-    number: NonZeroU32,
+    number: IssueNumber,
 }
 
 impl IssuePage {
@@ -482,13 +604,13 @@ impl IssuePage {
             url: url.to_owned(),
             host,
             repository,
-            number,
+            number: IssueNumber::new(number),
         })
     }
 
     #[must_use]
-    pub fn on_github(repository: NameWithOwner, number: NonZeroU32) -> IssuePage {
-        let url = format!("{HTTPS}{GITHUB}/{repository}{ISSUES}{number}");
+    pub fn on_github(repository: NameWithOwner, number: IssueNumber) -> IssuePage {
+        let url = format!("{HTTPS}{GITHUB}/{repository}{ISSUES}{}", number.get());
         assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
         IssuePage {
             url,
@@ -504,7 +626,7 @@ impl IssuePage {
     }
 
     #[must_use]
-    pub fn number(&self) -> NonZeroU32 {
+    pub const fn number(&self) -> IssueNumber {
         self.number
     }
 
@@ -580,7 +702,7 @@ pub struct Issue {
 
 impl Issue {
     #[must_use]
-    pub fn number(&self) -> NonZeroU32 {
+    pub const fn number(&self) -> IssueNumber {
         self.page.number()
     }
 
@@ -710,9 +832,9 @@ impl<'a, T: ByDir> Parsed<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Checks, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssuePage, IssueState, Mergeability,
-        NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues,
-        ParsedPullRequests, PullPage, PullRequest, State, Verdict, v1,
+        Checks, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssueNumber, IssuePage, IssueState,
+        Mergeability, NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues,
+        ParsedPullRequests, PullNumber, PullPage, PullRequest, State, Verdict, WorkNumber, v1,
     };
 
     #[test]
@@ -937,7 +1059,7 @@ mod tests {
     fn only_a_pull_request_s_page_is_asked_of() {
         let url = "https://github.com/owner/repo/pull/328";
         let page = PullPage::parse(url).unwrap();
-        assert_eq!((page.url(), page.number().get()), (url, 328));
+        assert_eq!((page.url(), page.number().get().get()), (url, 328));
         let repository = page.repository();
         assert_eq!(
             (repository.owner(), repository.name(), page.host()),
@@ -1122,7 +1244,7 @@ mod tests {
     fn only_an_issue_s_page_is_an_issue_s() {
         let url = "https://github.com/owner/repo/issues/299";
         let page = IssuePage::parse(url).unwrap();
-        assert_eq!((page.url(), page.number().get()), (url, 299));
+        assert_eq!((page.url(), page.number().get().get()), (url, 299));
         for url in [
             "https://github.com/owner/repo/pull/299",
             "https://github.com/owner/repo/issues/299/x",
@@ -1177,13 +1299,13 @@ mod tests {
     #[test]
     fn an_issue_on_github_is_the_page_its_link_names() {
         let repository = NameWithOwner::parse("lorenzolfm", "lune").unwrap();
-        let number = std::num::NonZeroU32::new(299).unwrap();
+        let number = IssueNumber::of(299).unwrap();
         let made = IssuePage::on_github(repository, number);
         let url = "https://github.com/lorenzolfm/lune/issues/299";
         assert_eq!((made.url(), made.is_on_github()), (url, true));
         assert_eq!(IssuePage::parse(url), Ok(made));
         let longest = NameWithOwner::parse(&"o".repeat(39), &"r".repeat(100)).unwrap();
-        let longest = IssuePage::on_github(longest, std::num::NonZeroU32::MAX);
+        let longest = IssuePage::on_github(longest, IssueNumber::new(std::num::NonZeroU32::MAX));
         assert_eq!(IssuePage::parse(longest.url()), Ok(longest));
         let elsewhere = page_of("https://ghe.example/lorenzolfm/lune/issues/299");
         assert!(!elsewhere.is_on_github());
@@ -1243,5 +1365,30 @@ mod tests {
         let bounded = ParsedIssues::of_api(&many);
         assert_eq!(bounded.by_dir.len(), ISSUES_MAX);
         assert_eq!(bounded.truncated, 1);
+    }
+
+    #[test]
+    fn a_pull_request_number_and_an_issue_number_look_different() {
+        let pull_id = PullNumber::of(123).unwrap();
+        let issue_id = IssueNumber::of(123).unwrap();
+        assert_eq!(pull_id.to_string(), "!123");
+        assert_eq!(issue_id.to_string(), "#123");
+        assert_ne!(pull_id.to_string(), issue_id.to_string());
+        assert_eq!(pull_id.width(), pull_id.to_string().len());
+        assert_eq!(issue_id.width(), issue_id.to_string().len());
+        assert_eq!(PullNumber::of(1).unwrap().width(), 2);
+        let max_pull = PullNumber::of(u32::MAX).unwrap();
+        assert_eq!(max_pull.width(), max_pull.to_string().len());
+        assert_eq!(WorkNumber::Pull(pull_id).to_string(), "!123");
+        assert_eq!(WorkNumber::Issue(issue_id).to_string(), "#123");
+        let pull = PullPage::parse("https://github.com/o/r/pull/123").unwrap();
+        let issue = IssuePage::parse("https://github.com/o/r/issues/123").unwrap();
+        assert_eq!(pull.number(), pull_id);
+        assert_eq!(issue.number(), issue_id);
+        assert_eq!(pull.number().to_string(), "!123");
+        assert_eq!(issue.number().to_string(), "#123");
+        assert_ne!(pull.number().to_string(), issue.number().to_string());
+        assert_eq!(PullNumber::of(0), None);
+        assert_eq!(IssueNumber::of(0), None);
     }
 }

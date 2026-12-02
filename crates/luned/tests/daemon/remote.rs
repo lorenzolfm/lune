@@ -1639,7 +1639,10 @@ fn an_issue_is_written_and_filed_on_the_machine_it_is_for() {
             .unwrap()
             .unwrap();
         let filed = Filed::of(filed).unwrap();
-        assert_eq!((filed.number().get(), filed.title()), (360, "A red button"));
+        assert_eq!(
+            (filed.number().get().get(), filed.title()),
+            (360, "A red button")
+        );
         assert_eq!(filed.link().url(), "https://github.com/o/n/issues/360");
         let wrote = fs::read_to_string(far.home.path().join("wrote")).unwrap();
         let wrote: Vec<&str> = wrote.lines().collect();
@@ -2888,7 +2891,7 @@ fn r_on_a_view_gone_to_another_branch_starts_no_review() {
     let refused = pasted_here(&host, &reviewing_pull_7(vec![view])).unwrap_err();
     assert_eq!(refused.code(), Code::Aborted, "{refused:?}");
     assert!(
-        refused.message().contains("and the head of o/n#7 is"),
+        refused.message().contains("and the head of o/n!7 is"),
         "{refused:?}"
     );
     let up_main = git_said(&scratch.join("up"), &["rev-parse", "main"]);

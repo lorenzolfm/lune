@@ -382,7 +382,7 @@ pub fn on_quit(to: &OnGitHub, words: &str, filed: &Result<Filed, Unfiled>) -> St
     match filed {
         Ok(filed) => {
             let (number, title, url) = (filed.number(), filed.title(), filed.link().url());
-            format!("lune: filed #{number} in {to}: {title}\n{url}")
+            format!("lune: filed {number} in {to}: {title}\n{url}")
         }
         Err(Unfiled::Refused(why)) => {
             format!("lune: the issue in {to} is not filed: {why}. Its words:\n{words}")
