@@ -83,7 +83,41 @@ impl Pool {
 
 static SHARED: LazyLock<Pool> = LazyLock::new(|| Pool::new(JOBS_MAX_NONZERO));
 
+#[cfg(test)]
+thread_local! {
+    static TEST_POOL: std::cell::RefCell<Option<Pool>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_full_pool<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<Pool>);
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_POOL.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    let pool = Pool::new(JOBS_MAX_NONZERO);
+    let mut held = Vec::with_capacity(JOBS_MAX);
+    while let Ok(slot) = pool.try_slot() {
+        held.push(slot);
+    }
+    assert_eq!(held.len(), JOBS_MAX, "a fresh pool fills to JOBS_MAX");
+    let previous = TEST_POOL.with(|cell| cell.borrow_mut().replace(pool));
+    let _reset = Reset(previous);
+    let result = f();
+    drop(held);
+    result
+}
+
 pub fn try_slot() -> Result<Slot, Busy> {
+    #[cfg(test)]
+    if let Some(result) = TEST_POOL.with(|cell| cell.borrow().as_ref().map(Pool::try_slot)) {
+        return result;
+    }
     SHARED.try_slot()
 }
 

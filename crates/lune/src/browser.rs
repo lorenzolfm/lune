@@ -175,19 +175,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temp folder");
         let marker = dir.path().join("ran");
         let script = format!("touch '{}'", marker.display());
-        let mut held = Vec::with_capacity(jobs::JOBS_MAX);
-        while let Ok(slot) = jobs::try_slot() {
-            held.push(slot);
-        }
-        assert_eq!(held.len(), jobs::JOBS_MAX);
-
         let (events, _heard) = crate::host::events();
-        let started = open_by(
-            shell(&script),
-            &Link::parse(URL).expect("a link").url(),
-            &events,
-        );
-        drop(held);
+        let started = jobs::with_full_pool(|| {
+            open_by(
+                shell(&script),
+                &Link::parse(URL).expect("a link").url(),
+                &events,
+            )
+        });
 
         let err = started.expect_err("a full job pool refuses before spawning");
         assert!(

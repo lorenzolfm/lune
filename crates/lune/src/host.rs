@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{self, Write as _};
 use std::iter;
@@ -920,6 +920,7 @@ struct Hover {
 enum ImageKey {
     Unhandled,
     Handled,
+    Refused,
 }
 
 #[derive(Debug)]
@@ -1688,6 +1689,50 @@ impl Movers {
         self.slots.len()
     }
 
+    fn has_remote(&self) -> bool {
+        self.slots
+            .keys()
+            .any(|machine| matches!(machine, Machine::Remote(_)))
+    }
+
+    fn reap_finished(&mut self) {
+        self.slots
+            .retain(|_, slot| !matches!(slot, MoverSlot::Draining(job) if job.is_finished()));
+    }
+
+    fn retire(&mut self, on: &Machine) {
+        self.reap_finished();
+        if matches!(self.slots.get(on), Some(MoverSlot::Active(_)))
+            && let Some(MoverSlot::Active(mover)) = self.slots.remove(on)
+        {
+            let job = mover.stopped();
+            if !job.is_finished() {
+                self.slots.insert(on.clone(), MoverSlot::Draining(job));
+            }
+        }
+        assert!(self.slots.len() <= MOVERS_MAX);
+    }
+
+    fn retain_remotes(&mut self, configured: &HashSet<Destination>) {
+        self.reap_finished();
+        let gone: Vec<Machine> = self
+            .slots
+            .iter()
+            .filter_map(|(machine, slot)| match (machine, slot) {
+                (Machine::Remote(destination), MoverSlot::Active(_))
+                    if !configured.contains(destination) =>
+                {
+                    Some(machine.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for machine in gone {
+            self.retire(&machine);
+        }
+        assert!(self.slots.len() <= MOVERS_MAX);
+    }
+
     fn send(
         &mut self,
         luned: &Path,
@@ -1695,8 +1740,7 @@ impl Movers {
         events: &Events,
         movement: Move,
     ) -> Result<(), (Move, MoveRefused)> {
-        self.slots
-            .retain(|_, slot| !matches!(slot, MoverSlot::Draining(job) if job.is_finished()));
+        self.reap_finished();
         match self.slots.get(on) {
             Some(MoverSlot::Draining(_)) => return Err((movement, MoveRefused::Draining)),
             None if self.slots.len() == MOVERS_MAX => {
@@ -1968,6 +2012,13 @@ impl App {
                 }
                 let projected = &self.projected;
                 self.homes.forget(|home| gone(projected, home));
+                if self.movers.has_remote() {
+                    let configured: HashSet<Destination> = machines::named_once(&host.remotes)
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    self.movers.retain_remotes(&configured);
+                }
                 let review_status = self.review_git_status(&host);
                 self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
@@ -2803,6 +2854,7 @@ impl App {
                 if chord == images::KEY {
                     match self.key_for_image(key) {
                         ImageKey::Handled => return dirty,
+                        ImageKey::Refused => return true,
                         ImageKey::Unhandled => {}
                     }
                 }
@@ -3266,6 +3318,7 @@ impl App {
         }
         if let Err(busy) = self.image.send(on.clone(), *key, &self.events) {
             self.image_not_pasted(&busy.to_string());
+            return ImageKey::Refused;
         }
         ImageKey::Handled
     }
@@ -4133,12 +4186,12 @@ impl App {
                 }
                 Err(why) => self.sidebar.notify(Level::Error, format!("ssh: {why}")),
             },
-            Asked::Forget(destination) => {
-                if let Err(why) = machines::forget(&destination) {
-                    self.sidebar
-                        .notify(Level::Error, format!("forget {destination}: {why}"));
-                }
-            }
+            Asked::Forget(destination) => match machines::forget(&destination) {
+                Ok(_) => self.movers.retire(&Machine::Remote(destination)),
+                Err(why) => self
+                    .sidebar
+                    .notify(Level::Error, format!("forget {destination}: {why}")),
+            },
             Asked::Move { on, order, ticket } => {
                 let sent = self
                     .movers
@@ -7996,99 +8049,94 @@ mod tests {
 
     #[test]
     fn full_job_pool_refusals_do_not_call_to_loop_on_the_event_loop_thread() {
-        let mut held = Vec::with_capacity(jobs::JOBS_MAX);
-        while let Ok(slot) = jobs::try_slot() {
-            held.push(slot);
-        }
-        assert_eq!(held.len(), jobs::JOBS_MAX);
-
         let (events, heard) = events();
         let _looping = Looping::begun();
 
         let dir = luned::Directory::parse("/tmp".to_owned()).expect("a directory");
         let menu = MenuId::of(1);
-        assert!(hardware::fetch(Path::new("/tmp"), &Machine::Local, &events).is_err());
-        assert!(prune::plan(menu, Machine::Local, dir.clone(), &events).is_err());
-        assert!(
-            prune::delete(
-                menu,
-                Machine::Local,
-                dir.clone(),
-                std::collections::BTreeSet::new(),
-                &events,
-            )
-            .is_err()
-        );
-        assert!(
-            rebase::start(
-                menu,
-                Machine::Local,
-                dir.clone(),
-                lune_protocol::said::Said::new("main".to_owned()).expect("a branch"),
-                &events,
-            )
-            .is_err()
-        );
-        assert!(
-            skills::find(
-                &Machine::Local,
-                &dir,
-                agents::Harness::ClaudeCode,
-                &events,
-                move |skills| Event::Skills {
+        jobs::with_full_pool(|| {
+            assert!(hardware::fetch(Path::new("/tmp"), &Machine::Local, &events).is_err());
+            assert!(prune::plan(menu, Machine::Local, dir.clone(), &events).is_err());
+            assert!(
+                prune::delete(
                     menu,
-                    agent: agents::Harness::ClaudeCode,
-                    skills,
+                    Machine::Local,
+                    dir.clone(),
+                    std::collections::BTreeSet::new(),
+                    &events,
+                )
+                .is_err()
+            );
+            assert!(
+                rebase::start(
+                    menu,
+                    Machine::Local,
+                    dir.clone(),
+                    lune_protocol::said::Said::new("main".to_owned()).expect("a branch"),
+                    &events,
+                )
+                .is_err()
+            );
+            assert!(
+                skills::find(
+                    &Machine::Local,
+                    &dir,
+                    agents::Harness::ClaudeCode,
+                    &events,
+                    move |skills| Event::Skills {
+                        menu,
+                        agent: agents::Harness::ClaudeCode,
+                        skills,
+                    },
+                )
+                .is_err()
+            );
+            assert!(
+                pull::resolve_issue(
+                    menu,
+                    Machine::Local,
+                    dir.clone(),
+                    lune_protocol::github::IssueNumber::new(std::num::NonZeroU32::MIN),
+                    &events,
+                )
+                .is_err()
+            );
+            let picker_refused = picker::ask(
+                1,
+                picker::Ask::List {
+                    on: Machine::Local,
+                    path: dir.clone(),
                 },
-            )
-            .is_err()
-        );
-        assert!(
-            pull::resolve_issue(
-                menu,
-                Machine::Local,
-                dir.clone(),
-                lune_protocol::github::IssueNumber::new(std::num::NonZeroU32::MIN),
+                &Projected::default(),
                 &events,
-            )
-            .is_err()
-        );
-        let picker_refused = picker::ask(
-            1,
-            picker::Ask::List {
-                on: Machine::Local,
-                path: dir.clone(),
-            },
-            &Projected::default(),
-            &events,
-        );
-        assert!(matches!(
-            picker_refused,
-            Some(picker::Heard::Listed { listed: Err(_), .. })
-        ));
-        let issue = Issue::open(
-            1,
-            issue::Repository {
-                on: Machine::Local,
-                name: "lune".to_owned(),
-                home: "/tmp".to_owned(),
-                dir: dir.clone(),
-            },
-            agents::Harness::ClaudeCode,
-            &issue::Kept::default(),
-            &events,
-        );
-        assert!(
-            !issue.turning(),
-            "refused Issue::open does not stay listing"
-        );
+            );
+            assert!(matches!(
+                picker_refused,
+                Some(picker::Heard::Listed { listed: Err(_), .. })
+            ));
+            let issue = Issue::open(
+                1,
+                issue::Repository {
+                    on: Machine::Local,
+                    name: "lune".to_owned(),
+                    home: "/tmp".to_owned(),
+                    dir: dir.clone(),
+                },
+                agents::Harness::ClaudeCode,
+                &issue::Kept::default(),
+                &events,
+            );
+            assert!(
+                !issue.turning(),
+                "refused Issue::open does not stay listing"
+            );
 
-        let mut image = images::Going::default();
-        let destination: luned::Destination = "box".parse().expect("a destination");
-        let press = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
-        assert!(image.send(destination, press, &events).is_err());
+            let mut image = images::Going::default();
+            let destination: luned::Destination = "box".parse().expect("a destination");
+            let press = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+            assert!(image.send(destination, press, &events).is_err());
+        });
 
-        drop(held);
         assert!(
             heard.try_recv().is_err(),
             "synchronous refusals send no events to the loop channel"
@@ -8156,6 +8204,50 @@ mod tests {
         assert_eq!(movers.len(), MOVERS_MAX);
 
         drop(release_tx);
+        for job in movers.drain() {
+            assert_eq!(job.wait(), Ok(()));
+        }
+        assert_eq!(movers.len(), 0);
+    }
+
+    #[test]
+    fn movers_retire_forgotten_and_absent_remotes_to_free_capacity() {
+        let mut movers = Movers::default();
+        let active_idle = |movers: &mut Movers, machine: Machine| {
+            let (tx, rx) = mpsc::sync_channel::<Move>(1);
+            let handle = thread::spawn(move || while rx.recv().is_ok() {});
+            movers.slots.insert(
+                machine,
+                MoverSlot::Active(Mover {
+                    moves: tx,
+                    moving: handle,
+                }),
+            );
+        };
+
+        active_idle(&mut movers, Machine::Local);
+        let kept_dest: Destination = "host-kept".parse().expect("a destination");
+        let forgotten_dest: Destination = "host-forgotten".parse().expect("a destination");
+        let absent_dest: Destination = "host-absent".parse().expect("a destination");
+        active_idle(&mut movers, Machine::Remote(kept_dest.clone()));
+        active_idle(&mut movers, Machine::Remote(forgotten_dest.clone()));
+        active_idle(&mut movers, Machine::Remote(absent_dest.clone()));
+        assert_eq!(movers.len(), 4);
+
+        movers.retire(&Machine::Remote(forgotten_dest));
+        let configured = HashSet::from([kept_dest]);
+        movers.retain_remotes(&configured);
+
+        lune_waits::eventually("retired idle movers finish and reap", || {
+            movers.reap_finished();
+            (movers.len() == 2).then_some(())
+        });
+        assert!(matches!(
+            movers.slots.get(&Machine::Local),
+            Some(MoverSlot::Active(_))
+        ));
+        assert!(movers.has_remote());
+
         for job in movers.drain() {
             assert_eq!(job.wait(), Ok(()));
         }
