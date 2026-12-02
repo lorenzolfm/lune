@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use lune_waits::{QUIET, Span, eventually};
+use lune_waits::{QUIET, Span, eventually, eventually_showing};
 use luned::api::Arrangement;
 use luned::api::terminal::Found;
 use serde_json::json;
@@ -867,40 +867,36 @@ fn a_tie_for_the_worktree_used_last_goes_to_the_first_listed_wherever_lune_picks
     });
     window.seated("sleep 600");
     window.send(CLOSE);
-    eventually(
-        "one's last pane closed, lune goes to the first open of those left",
+    let row = eventually(
+        "one's last pane closed, lune leaves one and seats two in the sidebar",
         || {
             if gone_to() != [two] {
                 return None;
             }
             let screen = window.screen();
-            let work_row = screen
-                .iter()
-                .position(|line| in_sidebar(line).contains("● work"))?;
-            let next = in_sidebar(screen.get(work_row + 1)?);
-            (next.starts_with('▌') && next.contains("▾ two")).then_some(())
+            let rows: Vec<String> = screen.iter().map(|line| in_sidebar(line)).collect();
+            let work = rows.iter().position(|row| row.contains("● work"))?;
+            let other = rows.iter().position(|row| row.contains("● other"))?;
+            assert!(
+                work < other,
+                "work precedes other in sidebar ({work} >= {other}): {rows:?}"
+            );
+            let work_rows = &rows[work + 1..other];
+            let next = work_rows.first()?;
+            let seats_two_row = next.starts_with('▌') && next.contains("▾ two");
+            let seats_two_view = seats_in(&screen[work + 1..other], "sleep 600");
+            let dropped_main = work_rows.iter().all(|row| !row.contains("▾ main"));
+            (seats_two_row && seats_two_view && dropped_main).then_some(other)
         },
     );
-    let row = eventually("one, with no pane left, leaves lune's sidebar", || {
-        let rows: Vec<String> = window
-            .screen()
-            .iter()
-            .map(|line| in_sidebar(line))
-            .collect();
-        let work = rows.iter().position(|row| row.contains("● work"))?;
-        let other = rows.iter().position(|row| row.contains("● other"))?;
-        assert!(
-            work < other,
-            "work precedes other in sidebar ({work} >= {other}): {rows:?}"
-        );
-        let work_rows = &rows[work + 1..other];
-        let keeps_two = work_rows.iter().any(|row| row.contains("▾ two"));
-        let dropped_main = work_rows.iter().all(|row| !row.contains("▾ main"));
-        (keeps_two && dropped_main).then_some(other)
-    });
     click(&mut window, row);
-    eventually("a click on other's row shows its home", || {
-        window.shows(UNHOSTED).then_some(())
+    eventually_showing("a click on other's row shows its home", || {
+        let screen = window.screen();
+        if screen.iter().any(|line| line.contains(UNHOSTED)) {
+            Ok(())
+        } else {
+            Err(screen)
+        }
     });
     assert_eq!(gone_to(), [two], "and goes to none of other's worktrees");
     drop(window);
