@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::layout::{Leaf as _, NODES_MAX, Preordered, Towards};
-use super::{Arranged, Browser, BrowserUrl, Focus, Layout, Shape, Worktree, WorktreeId};
+use super::{Arranged, Browser, BrowserUrl, Focus, Laid, Layout, Shape, Worktree, WorktreeId};
 use super::{Below, Dir, Holds, Id, Line, Listed, Name, Project, ProjectId, ProjectName, Projects};
 use super::{
     LINE_BYTES_MAX, NAME_CHARS_MAX, PATH_BYTES_MAX, PROJECTS_MAX, SESSION_BYTES_MAX, URL_BYTES_MAX,
@@ -14,27 +14,123 @@ use super::{Runs, Session, Spot, Subfolder, Terminal, TerminalViewId, Used, View
 use super::{VIEWS_MAX, WORKTREES_MAX};
 use crate::agent::Harness;
 
-const VERSION: u32 = 13;
+const VERSION_FIRST: u32 = UnrootedVersion::V1 as u32;
 
-const WITHOUT_LAYOUTS: u32 = 1;
+const VERSION: u32 = LaidVersion::V13 as u32;
 
-const WITHOUT_UNRUN: u32 = 2;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchemaVersion {
+    Unrooted(UnrootedVersion),
+    Unopened(UnopenedVersion),
+    Laid(LaidVersion),
+}
 
-const WITHOUT_NAMES_OR_USE: u32 = 3;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum UnrootedVersion {
+    V1 = 1,
+    V2 = 2,
+    V3 = 3,
+    V4 = 4,
+    V5 = 5,
+}
 
-const UNROOTED: u32 = 5;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum UnopenedVersion {
+    V6 = 6,
+    V7 = 7,
+    V8 = 8,
+}
 
-const LAID_AS_VIEW: u32 = 6;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum LaidVersion {
+    V9 = 9,
+    V10 = 10,
+    V11 = 11,
+    V12 = 12,
+    V13 = 13,
+}
 
-const WITHOUT_WELCOMES: u32 = 7;
+impl SchemaVersion {
+    fn of(version: u32) -> Result<SchemaVersion, String> {
+        match version {
+            1 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V1)),
+            2 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V2)),
+            3 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V3)),
+            4 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V4)),
+            5 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V5)),
+            6 => Ok(SchemaVersion::Unopened(UnopenedVersion::V6)),
+            7 => Ok(SchemaVersion::Unopened(UnopenedVersion::V7)),
+            8 => Ok(SchemaVersion::Unopened(UnopenedVersion::V8)),
+            9 => Ok(SchemaVersion::Laid(LaidVersion::V9)),
+            10 => Ok(SchemaVersion::Laid(LaidVersion::V10)),
+            11 => Ok(SchemaVersion::Laid(LaidVersion::V11)),
+            12 => Ok(SchemaVersion::Laid(LaidVersion::V12)),
+            13 => Ok(SchemaVersion::Laid(LaidVersion::V13)),
+            _ => {
+                let read = format!("this luned reads only {VERSION_FIRST} to {VERSION}");
+                Err(format!("it is of version {version}, and {read}"))
+            }
+        }
+    }
 
-const ROWS_UNOPENED: u32 = 8;
+    fn number(self) -> u32 {
+        match self {
+            SchemaVersion::Unrooted(version) => version as u32,
+            SchemaVersion::Unopened(version) => version as u32,
+            SchemaVersion::Laid(version) => version as u32,
+        }
+    }
 
-const WITHOUT_LAST_FOCUS: u32 = 9;
+    fn allows_layouts(self) -> bool {
+        !matches!(self, SchemaVersion::Unrooted(UnrootedVersion::V1))
+    }
 
-const WITHOUT_REVIEWS: u32 = 11;
+    fn allows_unrun(self) -> bool {
+        !matches!(
+            self,
+            SchemaVersion::Unrooted(UnrootedVersion::V1 | UnrootedVersion::V2)
+        )
+    }
 
-const WITHOUT_BROWSERS: u32 = 12;
+    fn allows_names_or_use(self) -> bool {
+        !matches!(
+            self,
+            SchemaVersion::Unrooted(
+                UnrootedVersion::V1 | UnrootedVersion::V2 | UnrootedVersion::V3
+            )
+        )
+    }
+
+    fn allows_welcomes(self) -> bool {
+        matches!(
+            self,
+            SchemaVersion::Unopened(UnopenedVersion::V8) | SchemaVersion::Laid(_)
+        )
+    }
+
+    fn allows_last_focus(self) -> bool {
+        matches!(
+            self,
+            SchemaVersion::Laid(
+                LaidVersion::V10 | LaidVersion::V11 | LaidVersion::V12 | LaidVersion::V13
+            )
+        )
+    }
+
+    fn allows_reviews(self) -> bool {
+        matches!(
+            self,
+            SchemaVersion::Laid(LaidVersion::V12 | LaidVersion::V13)
+        )
+    }
+
+    fn allows_browsers(self) -> bool {
+        matches!(self, SchemaVersion::Laid(LaidVersion::V13))
+    }
+}
 
 const CHAR_BYTES_MAX: usize = 4;
 
@@ -75,10 +171,12 @@ struct Kept<P> {
     projects: Vec<P>,
 }
 
-type Laid = KeptProject<KeptFolderWorktree<KeptLayout>, KeptCloneWorktree<KeptLayout>>;
+type Current = KeptProject<KeptFolderWorktree<KeptLayout>, KeptCloneWorktree<KeptLayout>>;
 
 type LaidBefore =
     KeptProject<KeptFolderWorktree<KeptOlderLayout>, KeptCloneWorktree<KeptOlderLayout>>;
+
+type Unopened = KeptProject<KeptFolderWorktree<KeptOlderLayout>, UnopenedCloneWorktree>;
 
 type Viewed = KeptProject<ViewedFolderWorktree, ViewedCloneWorktree>;
 
@@ -118,9 +216,22 @@ struct KeptCloneWorktree<L> {
     name: Option<String>,
     #[serde(rename = "worktree")]
     subfolder: String,
+    layout: L,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    layout: Option<L>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    used_millis: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnopenedCloneWorktree {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "worktree")]
+    subfolder: String,
+    #[serde(default)]
+    layout: Option<KeptOlderLayout>,
+    #[serde(default)]
     used_millis: Option<u64>,
 }
 
@@ -192,7 +303,7 @@ trait KeptLaid: Sized {
 
     fn focuses_last(&self) -> bool;
 
-    fn read(self) -> Result<Layout, String>;
+    fn read(self) -> Result<Laid, String>;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -322,33 +433,43 @@ pub fn parse(
     draw: &mut impl FnMut() -> io::Result<Id>,
 ) -> Result<Parsed, String> {
     let Versioned { version } = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    if !(WITHOUT_LAYOUTS..=VERSION).contains(&version) {
-        let read = format!("this luned reads only {WITHOUT_LAYOUTS} to {VERSION}");
-        return Err(format!("it is of version {version}, and {read}"));
+    let schema = SchemaVersion::of(version)?;
+    match schema {
+        SchemaVersion::Laid(laid @ (LaidVersion::V11 | LaidVersion::V12 | LaidVersion::V13)) => {
+            read_laid(laid, parsed::<Current>(text, version)?)
+        }
+        SchemaVersion::Laid(laid @ (LaidVersion::V9 | LaidVersion::V10)) => {
+            read_laid(laid, parsed::<LaidBefore>(text, version)?)
+        }
+        SchemaVersion::Unopened(unopened @ (UnopenedVersion::V7 | UnopenedVersion::V8)) => {
+            read_unopened(unopened, parsed::<Unopened>(text, version)?)
+        }
+        SchemaVersion::Unopened(UnopenedVersion::V6) => {
+            let viewed = parsed::<Viewed>(text, version)?;
+            read_unopened(
+                UnopenedVersion::V6,
+                viewed.into_iter().map(Viewed::unopened).collect(),
+            )
+        }
+        SchemaVersion::Unrooted(unrooted_version) => {
+            let kept: KeptUnrooted =
+                serde_json::from_str(text).map_err(|error| error.to_string())?;
+            assert_eq!(kept.version, version, "a file says one version");
+            let worktrees = || kept.projects.iter().flat_map(|project| &project.worktrees);
+            bounded(
+                SchemaVersion::Unrooted(unrooted_version),
+                kept.projects.len(),
+                || worktrees().map(UnrootedWorktree::counted),
+            )?;
+            let unrooted = kept.projects.into_iter().map(UnrootedProject::read);
+            let unrooted: Vec<Unrooted> = unrooted.collect::<Result<_, _>>()?;
+            let projects = root_projects(unrooted, root, draw)?;
+            Ok(Parsed {
+                projects: Projects::checked(projects)?,
+                migrated: true,
+            })
+        }
     }
-    if version > UNROOTED {
-        return match version {
-            WITHOUT_REVIEWS..=VERSION => read_laid(version, parsed::<Laid>(text, version)?),
-            LAID_AS_VIEW => {
-                let viewed = parsed::<Viewed>(text, version)?;
-                read_laid(version, viewed.into_iter().map(Viewed::laid).collect())
-            }
-            _ => read_laid(version, parsed::<LaidBefore>(text, version)?),
-        };
-    }
-    let kept: KeptUnrooted = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    assert_eq!(kept.version, version, "a file says one version");
-    let worktrees = || kept.projects.iter().flat_map(|project| &project.worktrees);
-    bounded(version, kept.projects.len(), || {
-        worktrees().map(UnrootedWorktree::counted)
-    })?;
-    let unrooted = kept.projects.into_iter().map(UnrootedProject::read);
-    let unrooted: Vec<Unrooted> = unrooted.collect::<Result<_, _>>()?;
-    let projects = root_projects(unrooted, root, draw)?;
-    Ok(Parsed {
-        projects: Projects::checked(projects)?,
-        migrated: true,
-    })
 }
 
 fn parsed<P: DeserializeOwned>(text: &str, version: u32) -> Result<Vec<P>, String> {
@@ -358,45 +479,130 @@ fn parsed<P: DeserializeOwned>(text: &str, version: u32) -> Result<Vec<P>, Strin
 }
 
 fn read_laid<L: KeptLaid>(
-    version: u32,
-    mut kept: Vec<KeptProject<KeptFolderWorktree<L>, KeptCloneWorktree<L>>>,
+    version: LaidVersion,
+    kept: Vec<KeptProject<KeptFolderWorktree<L>, KeptCloneWorktree<L>>>,
 ) -> Result<Parsed, String> {
-    bounded(version, kept.len(), || {
+    bounded(SchemaVersion::Laid(version), kept.len(), || {
         kept.iter().flat_map(KeptProject::counted)
     })?;
-    let unopened = if version <= ROWS_UNOPENED {
-        unopened_forgotten(&mut kept)
-    } else {
-        0
-    };
     let projects = kept.into_iter().map(KeptProject::read);
     let projects = projects.collect::<Result<_, String>>()?;
     Ok(Parsed {
         projects: Projects::checked(projects)?,
-        migrated: unopened > 0,
+        migrated: false,
     })
 }
 
-fn unopened_forgotten<L>(
-    projects: &mut [KeptProject<KeptFolderWorktree<L>, KeptCloneWorktree<L>>],
-) -> usize {
-    let mut forgotten = 0;
-    for project in projects {
-        let KeptHolds::Clone(rows) = &mut project.holds else {
-            continue;
-        };
-        let before = rows.len();
-        rows.retain(|it| it.layout.is_some());
-        forgotten += before - rows.len();
+fn read_unopened(version: UnopenedVersion, kept: Vec<Unopened>) -> Result<Parsed, String> {
+    bounded(SchemaVersion::Unopened(version), kept.len(), || {
+        kept.iter().flat_map(KeptProject::counted)
+    })?;
+    let (laid, dropped_ids) = unopened_forgotten(kept)?;
+    let projects = laid.into_iter().map(KeptProject::read);
+    let projects = projects.collect::<Result<_, String>>()?;
+    let projects = Projects::checked(projects)?;
+    for id in &dropped_ids {
+        if projects.holds(*id) {
+            return Err(format!("the id {id} comes twice"));
+        }
     }
-    forgotten
+    Ok(Parsed {
+        projects,
+        migrated: !dropped_ids.is_empty(),
+    })
+}
+
+fn unopened_forgotten(projects: Vec<Unopened>) -> Result<(Vec<LaidBefore>, BTreeSet<Id>), String> {
+    let projects_count = projects.len();
+    assert!(
+        projects_count <= PROJECTS_MAX,
+        "projects stay within PROJECTS_MAX"
+    );
+    let mut dropped_ids = BTreeSet::new();
+    let mut rows_before = 0;
+    let mut rows_after = 0;
+    let mut laid = Vec::with_capacity(projects_count);
+    for project in projects {
+        let KeptProject {
+            id,
+            name,
+            dir,
+            holds,
+        } = project;
+        let holds = match holds {
+            KeptHolds::Folder(own) => KeptHolds::Folder(own),
+            KeptHolds::Clone(rows) => {
+                assert!(
+                    rows.len() <= WORKTREES_MAX,
+                    "clone worktrees stay within WORKTREES_MAX"
+                );
+                let project_dir = Dir::parse(&dir)?;
+                rows_before += rows.len();
+                let mut kept = Vec::with_capacity(rows.len());
+                let mut seen_subfolders = BTreeSet::new();
+                for row in rows {
+                    let UnopenedCloneWorktree {
+                        id,
+                        name: row_name,
+                        subfolder,
+                        layout,
+                        used_millis,
+                    } = row;
+                    let parsed_id: WorktreeId = id.parse()?;
+                    let parsed_subfolder = Subfolder::parse(&subfolder)
+                        .map_err(|why| format!("worktree {parsed_id}: {why}"))?;
+                    let folder = project_dir.try_at(&parsed_subfolder)?;
+                    if !seen_subfolders.insert(parsed_subfolder) {
+                        return Err(format!(
+                            "{} holds two of project {name}'s worktrees",
+                            folder.0
+                        ));
+                    }
+                    let Some(layout) = layout else {
+                        let _ = read_worktree(parsed_id, row_name.as_deref(), (), used_millis)?;
+                        if !dropped_ids.insert(parsed_id.id()) {
+                            return Err(format!("the id {} comes twice", parsed_id.id()));
+                        }
+                        continue;
+                    };
+                    kept.push(KeptCloneWorktree {
+                        id,
+                        name: row_name,
+                        subfolder,
+                        layout,
+                        used_millis,
+                    });
+                }
+                rows_after += kept.len();
+                KeptHolds::Clone(kept)
+            }
+        };
+        laid.push(KeptProject {
+            id,
+            name,
+            dir,
+            holds,
+        });
+    }
+    assert_eq!(
+        laid.len(),
+        projects_count,
+        "forgetting unopened rows keeps every project"
+    );
+    assert_eq!(
+        rows_before,
+        rows_after + dropped_ids.len(),
+        "every clone row is either kept or forgotten"
+    );
+    Ok((laid, dropped_ids))
 }
 
 fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
-    version: u32,
+    version: SchemaVersion,
     projects: usize,
     worktrees: impl Fn() -> I,
 ) -> Result<(), String> {
+    let number = version.number();
     let laid = || worktrees().filter_map(|it| it.tree);
     let nodes = || laid().flatten();
     if projects > PROJECTS_MAX {
@@ -412,10 +618,8 @@ fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
     {
         return Err(format!("it holds over {VIEWS_MAX} views"));
     }
-    if version == WITHOUT_LAYOUTS && laid().next().is_some() {
-        return Err(format!(
-            "it is of version {WITHOUT_LAYOUTS}, which holds no layouts"
-        ));
+    if !version.allows_layouts() && laid().next().is_some() {
+        return Err(format!("it is of version {number}, which holds no layouts"));
     }
     let unrun = |node: &KeptNode| {
         matches!(
@@ -426,40 +630,36 @@ fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
             })
         )
     };
-    if version <= WITHOUT_LAST_FOCUS && worktrees().any(|it| it.last_focus) {
+    if !version.allows_last_focus() && worktrees().any(|it| it.last_focus) {
         return Err(format!(
-            "it is of version {version}, which keeps no last focus"
+            "it is of version {number}, which keeps no last focus"
         ));
     }
-    if version <= WITHOUT_WELCOMES && nodes().any(|it| matches!(it, KeptNode::Welcome(_))) {
-        return Err(format!(
-            "it is of version {version}, which holds no welcome"
-        ));
+    if !version.allows_welcomes() && nodes().any(|it| matches!(it, KeptNode::Welcome(_))) {
+        return Err(format!("it is of version {number}, which holds no welcome"));
     }
-    if version <= WITHOUT_BROWSERS && nodes().any(|it| matches!(it, KeptNode::Browser(_))) {
-        return Err(format!(
-            "it is of version {version}, which holds no browser"
-        ));
+    if !version.allows_browsers() && nodes().any(|it| matches!(it, KeptNode::Browser(_))) {
+        return Err(format!("it is of version {number}, which holds no browser"));
     }
-    if version <= WITHOUT_REVIEWS && nodes().any(|it| matches!(it, KeptNode::Review(_))) {
-        return Err(format!("it is of version {version}, which holds no review"));
+    if !version.allows_reviews() && nodes().any(|it| matches!(it, KeptNode::Review(_))) {
+        return Err(format!("it is of version {number}, which holds no review"));
     }
-    if version <= WITHOUT_UNRUN && nodes().any(unrun) {
+    if !version.allows_unrun() && nodes().any(unrun) {
         return Err(format!(
-            "it is of version {version}, which holds no line left unrun"
+            "it is of version {number}, which holds no line left unrun"
         ));
     }
     let named =
         |node: &KeptNode| matches!(node, KeptNode::Terminal(KeptTerminal { name: Some(_), .. }));
-    if version <= WITHOUT_NAMES_OR_USE {
+    if !version.allows_names_or_use() {
         if nodes().any(named) {
             return Err(format!(
-                "it is of version {version}, which holds no terminal's name"
+                "it is of version {number}, which holds no terminal's name"
             ));
         }
         if worktrees().any(|it| it.used_millis.is_some()) {
             return Err(format!(
-                "it is of version {version}, which holds no worktree's use"
+                "it is of version {number}, which holds no worktree's use"
             ));
         }
     }
@@ -578,7 +778,7 @@ fn root_projects(
     let projects: Vec<Project> = shaped.collect::<Result<_, _>>()?;
     let rooted: usize = projects
         .iter()
-        .map(|it| view_count(&mut it.worktrees()))
+        .map(|it| it.worktrees().map(|it| it.layout().len()).sum::<usize>())
         .sum();
     assert_eq!(rooted, views, "rooting keeps every view");
     Ok(projects)
@@ -632,7 +832,8 @@ fn root_project(
     let root = spot.dir().clone();
     let (mut own, mut rows) = (Vec::new(), Vec::new());
     for (below, worktree) in worktrees {
-        match subfolder_holding(&root, subfolders, &dir.join(&below)) {
+        let folder = dir.try_join(&below)?;
+        match subfolder_holding(&root, subfolders, &folder) {
             Some(subfolder) => rows.push((subfolder, worktree)),
             None => own.push(worktree),
         }
@@ -657,7 +858,7 @@ fn subfolder_holding(
 ) -> Option<Subfolder> {
     let holding = subfolders
         .iter()
-        .filter(|it| root.at(it).below(folder).is_some());
+        .filter(|it| root.try_at(it).is_ok_and(|at| at.below(folder).is_some()));
     let listed = holding.max_by_key(|it| it.as_str().len()).cloned();
     listed.or_else(|| {
         let below = root.below(folder)?;
@@ -730,8 +931,11 @@ fn shape_clone(
             into.layout = std::mem::take(&mut into.layout).joined(worktree.layout)?;
         }
     }
-    merged.retain(|(_, it)| !it.layout.is_empty());
-    Ok(Holds::Clone(merged))
+    let rows = merged
+        .into_iter()
+        .filter_map(|(subfolder, worktree)| Some((subfolder, worktree.into_laid()?)))
+        .collect();
+    Ok(Holds::Clone(rows))
 }
 
 fn one_of(
@@ -760,6 +964,20 @@ fn join(held: &mut Worktree, other: Worktree) -> Result<(), String> {
     Ok(())
 }
 
+trait CountedWorktree {
+    fn counted(&self) -> Counted<'_>;
+}
+
+impl<F: CountedWorktree, C: CountedWorktree> KeptProject<F, C> {
+    fn counted(&self) -> impl Iterator<Item = Counted<'_>> {
+        let (own, rows): (_, &[C]) = match &self.holds {
+            KeptHolds::Folder(own) => (Some(own.counted()), &[]),
+            KeptHolds::Clone(rows) => (None, rows),
+        };
+        own.into_iter().chain(rows.iter().map(C::counted))
+    }
+}
+
 impl<L: KeptLaid> KeptProject<KeptFolderWorktree<L>, KeptCloneWorktree<L>> {
     fn read(self) -> Result<Project, String> {
         let (id, name) = (self.id.parse()?, ProjectName::parse(&self.name)?);
@@ -778,19 +996,10 @@ impl<L: KeptLaid> KeptProject<KeptFolderWorktree<L>, KeptCloneWorktree<L>> {
             holds,
         })
     }
-
-    fn counted(&self) -> impl Iterator<Item = Counted<'_>> {
-        let (own, rows): (_, &[KeptCloneWorktree<L>]) = match &self.holds {
-            KeptHolds::Folder(own) => (Some(own.counted()), &[]),
-            KeptHolds::Clone(rows) => (None, rows),
-        };
-        own.into_iter()
-            .chain(rows.iter().map(KeptCloneWorktree::counted))
-    }
 }
 
-impl Laid {
-    fn of(project: &Project) -> Laid {
+impl Current {
+    fn of(project: &Project) -> Current {
         let holds = match &project.holds {
             Holds::Folder(own) => KeptHolds::Folder(KeptFolderWorktree::of(own)),
             Holds::Clone(rows) => {
@@ -810,7 +1019,7 @@ impl Laid {
 }
 
 impl Viewed {
-    fn laid(self) -> LaidBefore {
+    fn unopened(self) -> Unopened {
         let KeptProject {
             id,
             name,
@@ -819,9 +1028,11 @@ impl Viewed {
         } = self;
         let holds = match holds {
             KeptHolds::Folder(own) => KeptHolds::Folder(own.laid()),
-            KeptHolds::Clone(rows) => {
-                KeptHolds::Clone(rows.into_iter().map(ViewedCloneWorktree::laid).collect())
-            }
+            KeptHolds::Clone(rows) => KeptHolds::Clone(
+                rows.into_iter()
+                    .map(ViewedCloneWorktree::unopened)
+                    .collect(),
+            ),
         };
         KeptProject {
             id,
@@ -850,7 +1061,7 @@ impl ViewedFolderWorktree {
 }
 
 impl ViewedCloneWorktree {
-    fn laid(self) -> KeptCloneWorktree<KeptOlderLayout> {
+    fn unopened(self) -> UnopenedCloneWorktree {
         let ViewedCloneWorktree {
             id,
             name,
@@ -858,7 +1069,7 @@ impl ViewedCloneWorktree {
             view,
             used_millis,
         } = self;
-        KeptCloneWorktree {
+        UnopenedCloneWorktree {
             id,
             name,
             subfolder,
@@ -868,19 +1079,12 @@ impl ViewedCloneWorktree {
     }
 }
 
-fn read_worktree<L: KeptLaid>(
-    id: &str,
+fn read_worktree<L>(
+    id: WorktreeId,
     name: Option<&str>,
-    layout: Option<L>,
+    layout: L,
     used_millis: Option<u64>,
-) -> Result<Worktree, String> {
-    let id: WorktreeId = id.parse()?;
-    let layout = match layout {
-        None => Layout::default(),
-        Some(layout) => layout
-            .read()
-            .map_err(|why| format!("worktree {id}'s layout: {why}"))?,
-    };
+) -> Result<Worktree<L>, String> {
     Ok(Worktree {
         id,
         renamed: name.map(Name::parse).transpose()?,
@@ -890,6 +1094,23 @@ fn read_worktree<L: KeptLaid>(
             .transpose()
             .map_err(|why| format!("worktree {id}: {why}"))?,
     })
+}
+
+fn read_folder_worktree<L: KeptLaid>(
+    id: &str,
+    name: Option<&str>,
+    layout: Option<L>,
+    used_millis: Option<u64>,
+) -> Result<Worktree<Layout>, String> {
+    let id: WorktreeId = id.parse()?;
+    let layout = layout
+        .map(|layout| {
+            layout
+                .read()
+                .map_err(|why| format!("worktree {id}'s layout: {why}"))
+        })
+        .transpose()?;
+    read_worktree(id, name, Layout::of(layout), used_millis)
 }
 
 fn counted<L: KeptLaid>(layout: Option<&L>, used_millis: Option<u64>) -> Counted<'_> {
@@ -902,59 +1123,66 @@ fn counted<L: KeptLaid>(layout: Option<&L>, used_millis: Option<u64>) -> Counted
 }
 
 impl<L: KeptLaid> KeptFolderWorktree<L> {
-    fn read(self) -> Result<Worktree, String> {
-        read_worktree(
+    fn read(self) -> Result<Worktree<Layout>, String> {
+        read_folder_worktree(
             &self.id,
             self.name.as_deref(),
             self.layout,
             self.used_millis,
         )
     }
+}
 
+impl<L: KeptLaid> CountedWorktree for KeptFolderWorktree<L> {
     fn counted(&self) -> Counted<'_> {
         counted(self.layout.as_ref(), self.used_millis)
     }
 }
 
 impl KeptFolderWorktree<KeptLayout> {
-    fn of(worktree: &Worktree) -> KeptFolderWorktree<KeptLayout> {
+    fn of(worktree: &Worktree<Layout>) -> KeptFolderWorktree<KeptLayout> {
         KeptFolderWorktree {
             id: worktree.id.to_string(),
             name: worktree.renamed.as_ref().map(|name| name.0.clone()),
-            layout: KeptLayout::of(&worktree.layout),
+            layout: worktree.layout.laid().map(KeptLayout::of),
             used_millis: worktree.used.map(Used::millis),
         }
     }
 }
 
 impl<L: KeptLaid> KeptCloneWorktree<L> {
-    fn read(self) -> Result<(Subfolder, Worktree), String> {
-        let (name, used_millis) = (self.name.as_deref(), self.used_millis);
-        let worktree = read_worktree(&self.id, name, self.layout, used_millis)?;
+    fn read(self) -> Result<(Subfolder, Worktree<Laid>), String> {
+        let id: WorktreeId = self.id.parse()?;
+        let layout = self
+            .layout
+            .read()
+            .map_err(|why| format!("worktree {id}'s layout: {why}"))?;
+        let worktree = read_worktree(id, self.name.as_deref(), layout, self.used_millis)?;
         let at = |why: String| format!("worktree {}: {why}", worktree.id);
         Ok((Subfolder::parse(&self.subfolder).map_err(at)?, worktree))
     }
+}
 
+impl<L: KeptLaid> CountedWorktree for KeptCloneWorktree<L> {
+    fn counted(&self) -> Counted<'_> {
+        counted(Some(&self.layout), self.used_millis)
+    }
+}
+
+impl CountedWorktree for UnopenedCloneWorktree {
     fn counted(&self) -> Counted<'_> {
         counted(self.layout.as_ref(), self.used_millis)
     }
 }
 
 impl KeptCloneWorktree<KeptLayout> {
-    fn of(subfolder: &Subfolder, worktree: &Worktree) -> KeptCloneWorktree<KeptLayout> {
-        let KeptFolderWorktree {
-            id,
-            name,
-            layout,
-            used_millis,
-        } = KeptFolderWorktree::of(worktree);
-        let subfolder = subfolder.as_str().to_owned();
+    fn of(subfolder: &Subfolder, worktree: &Worktree<Laid>) -> KeptCloneWorktree<KeptLayout> {
         KeptCloneWorktree {
-            id,
-            name,
-            subfolder,
-            layout,
-            used_millis,
+            id: worktree.id.to_string(),
+            name: worktree.renamed.as_ref().map(|name| name.0.clone()),
+            subfolder: subfolder.as_str().to_owned(),
+            layout: KeptLayout::of(&worktree.layout),
+            used_millis: worktree.used.map(Used::millis),
         }
     }
 }
@@ -974,8 +1202,9 @@ impl UnrootedProject {
 }
 
 impl UnrootedWorktree {
-    fn read(self) -> Result<(Below, Worktree), String> {
-        let worktree = read_worktree(&self.id, self.name.as_deref(), self.view, self.used_millis)?;
+    fn read(self) -> Result<(Below, Worktree<Layout>), String> {
+        let worktree =
+            read_folder_worktree(&self.id, self.name.as_deref(), self.view, self.used_millis)?;
         Ok((Below::parse(&self.below)?, worktree))
     }
 
@@ -1025,41 +1254,36 @@ impl KeptLaid for KeptLayout {
         }
     }
 
-    fn read(self) -> Result<Layout, String> {
-        Layout::read(read_tree(self.tree)?, self.shown.read()?)
+    fn read(self) -> Result<Laid, String> {
+        Laid::read(read_tree(self.tree)?, self.shown.read()?)
     }
 }
 
 impl KeptLayout {
-    fn of(layout: &Layout) -> Option<KeptLayout> {
-        let tree = layout
-            .tree()?
-            .preorder()
-            .into_iter()
-            .map(|node| match node {
-                Preordered::Split { towards, share } => KeptNode::Split(KeptSplit {
-                    towards: KeptTowards::of(towards),
-                    share,
-                }),
-                Preordered::View(View::Terminal(terminal)) => {
-                    KeptNode::Terminal(KeptTerminal::of(terminal))
-                }
-                Preordered::View(View::Welcome(id)) => {
-                    KeptNode::Welcome(KeptWelcome { id: id.to_string() })
-                }
-                Preordered::View(View::Browser(browser)) => KeptNode::Browser(KeptBrowser {
-                    id: browser.id().to_string(),
-                    url: browser.url().map(|url| url.as_str().to_owned()),
-                }),
-                Preordered::View(View::Review(id)) => {
-                    KeptNode::Review(KeptReview { id: id.to_string() })
-                }
-            });
-        let shown = KeptShown::of(layout.shape()?);
-        Some(KeptLayout {
-            shown,
+    fn of(layout: &Laid) -> KeptLayout {
+        let tree = layout.tree().preorder().into_iter().map(|node| match node {
+            Preordered::Split { towards, share } => KeptNode::Split(KeptSplit {
+                towards: KeptTowards::of(towards),
+                share,
+            }),
+            Preordered::View(View::Terminal(terminal)) => {
+                KeptNode::Terminal(KeptTerminal::of(terminal))
+            }
+            Preordered::View(View::Welcome(id)) => {
+                KeptNode::Welcome(KeptWelcome { id: id.to_string() })
+            }
+            Preordered::View(View::Browser(browser)) => KeptNode::Browser(KeptBrowser {
+                id: browser.id().to_string(),
+                url: browser.url().map(|url| url.as_str().to_owned()),
+            }),
+            Preordered::View(View::Review(id)) => {
+                KeptNode::Review(KeptReview { id: id.to_string() })
+            }
+        });
+        KeptLayout {
+            shown: KeptShown::of(layout.shape()),
             tree: tree.collect(),
-        })
+        }
     }
 }
 
@@ -1112,12 +1336,12 @@ impl KeptLaid for KeptOlderLayout {
         self.last_focus.is_some()
     }
 
-    fn read(self) -> Result<Layout, String> {
+    fn read(self) -> Result<Laid, String> {
         let full: Option<ViewId> = self.full.as_deref().map(str::parse).transpose()?;
         let last_focus: Option<ViewId> = self.last_focus.as_deref().map(str::parse).transpose()?;
         let tree = read_tree(self.tree)?;
         let full = match (full, last_focus) {
-            (None, last) => return Layout::read(tree, Shape::Tabs { last }),
+            (None, last) => return Laid::read(tree, Shape::Tabs { last }),
             (Some(full), None) => full,
             (Some(full), Some(last_focus)) => {
                 let one = format!("the layout is filled by view {full}");
@@ -1126,14 +1350,14 @@ impl KeptLaid for KeptOlderLayout {
                 ));
             }
         };
-        let mut layout = Layout::read(
+        let mut layout = Laid::read(
             tree,
             Shape::Panes {
                 focus: Some(Focus::Full(full)),
             },
         )?;
-        layout.arranged_as(Arranged::Tabs)?;
-        let shape = Some(Shape::Tabs { last: Some(full) });
+        layout.arranged_as(Arranged::Tabs);
+        let shape = Shape::Tabs { last: Some(full) };
         assert_eq!(
             layout.shape(),
             shape,
@@ -1222,7 +1446,7 @@ impl KeptHarness {
 }
 
 pub fn written(projects: &Projects) -> String {
-    let projects = projects.projects.iter().map(Laid::of).collect();
+    let projects = projects.projects.iter().map(Current::of).collect();
     let kept = Kept {
         version: VERSION,
         projects,
@@ -1287,14 +1511,14 @@ mod tests {
         matches!(project.holds(), Holds::Clone(_))
     }
 
-    fn rows(project: &Project) -> &[(Subfolder, Worktree)] {
+    fn rows(project: &Project) -> &[(Subfolder, Worktree<Laid>)] {
         let Holds::Clone(rows) = project.holds() else {
             panic!("{project:?} is a clone")
         };
         rows
     }
 
-    fn row<'a>(project: &'a Project, at: &str) -> &'a Worktree {
+    fn row<'a>(project: &'a Project, at: &str) -> &'a Worktree<Laid> {
         let found = rows(project).iter().find(|(it, _)| *it == tree(at));
         &found
             .unwrap_or_else(|| panic!("{at} is a worktree of {project:?}"))
@@ -1477,10 +1701,35 @@ mod tests {
             );
             assert!(read.migrated, "and the file is written again at once");
         }
-        let refused = parse(&want.replace(r#""clone": ["#, unopened)).unwrap_err();
+        for since in [9, 10] {
+            let version = format!(r#""version": {since}"#);
+            let missing = with_unopened.replace(r#""version": 13"#, &version);
+            let refused = parse(&missing).unwrap_err();
+            assert!(
+                refused.contains("missing field `layout`"),
+                "version {since}: {refused}"
+            );
+        }
+        let with_unopened_current = want.replace(r#""clone": ["#, unopened);
+        for since in [11, 12, 13] {
+            let version = format!(r#""version": {since}"#);
+            let missing = with_unopened_current.replace(r#""version": 13"#, &version);
+            let refused = parse(&missing).unwrap_err();
+            assert!(
+                refused.contains("missing field `layout`"),
+                "version {since}: {refused}"
+            );
+        }
+        let null_layout = r#""clone": [
+          {
+            "id": "0000000000000008",
+            "worktree": "old",
+            "layout": null
+          },"#;
+        let refused = parse(&want.replace(r#""clone": ["#, null_layout)).unwrap_err();
         assert!(
-            refused.contains("holds no view, as no clone's may"),
-            "{refused}"
+            refused.contains("invalid type: null"),
+            "null layout on clone row: {refused}"
         );
     }
 
@@ -2040,5 +2289,53 @@ mod tests {
             refused.contains("worktree 0000000000000002: a use at"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn an_old_file_s_unopened_clone_rows_are_validated_before_being_forgotten() {
+        let with_row = |version: u32, extra_row: &str| {
+            format!(
+                r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
+                "dir": "/a", "holds": {{"clone": [{extra_row},
+                {{"id": "0000000000000002", "worktree": "main",
+                "layout": {{"tree": [{{"terminal": {{"id": "0000000000000003", "folder": "/a/main",
+                "runs": "shell"}}}}]}}}}]}}}}]}}"#
+            )
+        };
+        let long_sub = "a".repeat(PATH_BYTES_MAX - 1);
+        let overlong_row = format!(r#"{{"id": "0000000000000008", "worktree": "{long_sub}"}}"#);
+        let bad_rows = [
+            (r#"{"id": "not-an-id", "worktree": "old"}"#, "is no id"),
+            (
+                r#"{"id": "0000000000000002", "worktree": "old"}"#,
+                "comes twice",
+            ),
+            (
+                r#"{"id": "0000000000000008", "worktree": "main"}"#,
+                "holds two of project a's worktrees",
+            ),
+            (
+                r#"{"id": "0000000000000008", "worktree": "../bad"}"#,
+                "part",
+            ),
+            (
+                r#"{"id": "0000000000000008", "worktree": "old", "name": ""}"#,
+                "a name is empty",
+            ),
+            (
+                r#"{"id": "0000000000000008", "worktree": "old", "used_millis": 18446744073709551615}"#,
+                "a use at",
+            ),
+            (overlong_row.as_str(), "longer than"),
+        ];
+        for version in [7, 8] {
+            for (row, expected) in bad_rows {
+                let refused = parse(&with_row(version, row)).unwrap_err();
+                assert!(
+                    refused.contains(expected),
+                    "version {version}, row {row}: expected {expected:?}, got {refused:?}"
+                );
+            }
+        }
     }
 }

@@ -62,7 +62,7 @@ enum Place {
 impl Spot {
     #[must_use]
     pub fn in_clone(root: Dir, listed: Listed, at: Option<Subfolder>) -> Spot {
-        let subfolder = at.filter(|it| listed.0.contains(it));
+        let subfolder = at.filter(|it| listed.0.contains(it) && root.try_at(it).is_ok());
         Spot(Place::Clone {
             root,
             subfolder,

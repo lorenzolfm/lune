@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 use lune_domain::agent::{Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    Dir, Holds, LAYOUT_VIEWS_MAX, Listed, Name, Project, Projects, Seen, Stage, Subfolder,
-    Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, Worktree, WorktreeId,
+    Arranged, Dir, Holds, LAYOUT_VIEWS_MAX, Laid, Listed, Name, Project, Projects, Seen, Stage,
+    Subfolder, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, Worktree, WorktreeId, WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::git::{GitStatus, Head};
@@ -1440,37 +1440,46 @@ impl Known {
             Ok(projects) => projects,
             Err(why) => return api::projects::Held::Unkept(why.clone()),
         };
-        let worktree = |folder: Dir, given: &str, worktree: &Worktree| {
-            let renamed = worktree.renamed().map(Name::as_str);
-            let (terminals, views) = self.built_views_and_terminals(worktree);
-            api::Worktree {
-                id: worktree.id().get(),
-                name: renamed.unwrap_or(given).to_owned(),
-                renamed: renamed.is_some(),
-                seen: Some(self.seen(&folder).to_api()),
-                folder: folder.as_str().to_owned(),
-                terminals,
-                views: Some(api::worktree::Views { items: views }),
-                used_at: worktree.used().map(|used| used.time().into()),
-                arranged: worktree.layout().arranged().map(|it| it.to_api().into()),
-                flow: self.flows.get(&worktree.id()).cloned(),
-            }
-        };
+        let worktree =
+            |folder: Dir, given: &str, worktree: WorktreeRef<'_>, arranged: Option<Arranged>| {
+                let renamed = worktree.renamed().map(Name::as_str);
+                let (terminals, views) = self.built_views_and_terminals(worktree);
+                api::Worktree {
+                    id: worktree.id().get(),
+                    name: renamed.unwrap_or(given).to_owned(),
+                    renamed: renamed.is_some(),
+                    seen: Some(self.seen(&folder).to_api()),
+                    folder: folder.as_str().to_owned(),
+                    terminals,
+                    views: Some(api::worktree::Views { items: views }),
+                    used_at: worktree.used().map(|used| used.time().into()),
+                    arranged: arranged.map(|it| it.to_api().into()),
+                    flow: self.flows.get(&worktree.id()).cloned(),
+                }
+            };
         let holds = |project: &Project| match project.holds() {
             Holds::Folder(own) => {
                 let dir = project.dir();
                 let given = self.branch(dir).unwrap_or_else(|| dir.last());
-                api::project::Holds::Folder(worktree(dir.clone(), given, own))
+                api::project::Holds::Folder(worktree(
+                    dir.clone(),
+                    given,
+                    own.as_ref(),
+                    own.layout().arranged(),
+                ))
             }
             Holds::Clone(rows) => {
                 let listing = Some(self.listing(project.dir(), rows));
                 let rows = rows.iter().map(|(subfolder, it)| {
-                    let folder = project.dir().at(subfolder);
+                    let folder = project
+                        .dir()
+                        .try_at(subfolder)
+                        .expect("a held clone worktree's folder fits PATH_BYTES_MAX");
                     let given = match self.branch(&folder) {
                         Some(branch) if subfolder.named_for(branch) => branch,
                         Some(_) | None => subfolder.as_str(),
                     };
-                    worktree(folder, given, it)
+                    worktree(folder, given, it.as_ref(), Some(it.layout().arranged()))
                 });
                 let clone = api::project::Clone {
                     worktrees: rows.collect(),
@@ -1494,7 +1503,11 @@ impl Known {
         api::projects::Held::Kept(kept)
     }
 
-    fn listing(&self, dir: &Dir, rows: &[(Subfolder, Worktree)]) -> api::project::clone::Listing {
+    fn listing(
+        &self,
+        dir: &Dir,
+        rows: &[(Subfolder, Worktree<Laid>)],
+    ) -> api::project::clone::Listing {
         use api::project::clone::Listing as Said;
         let listed = match self.listed.get(dir) {
             None => return Said::Unlisted("not listed yet".to_owned()),
@@ -1509,7 +1522,7 @@ impl Known {
 
     fn built_views_and_terminals(
         &self,
-        worktree: &Worktree,
+        worktree: WorktreeRef<'_>,
     ) -> (Vec<api::Terminal>, Vec<api::worktree::View>) {
         use api::worktree::view::Kind;
         let mut terminals = Vec::new();
@@ -1682,15 +1695,8 @@ impl Known {
         let projects = self.projects.as_ref().ok()?;
         let mut dirs = BTreeMap::new();
         for project in projects.all() {
-            match project.holds() {
-                Holds::Folder(own) => {
-                    dirs.insert(own.id(), project.dir().clone());
-                }
-                Holds::Clone(rows) => {
-                    for (subfolder, worktree) in rows {
-                        dirs.insert(worktree.id(), project.dir().at(subfolder));
-                    }
-                }
+            for (folder, worktree) in project.placed() {
+                dirs.insert(worktree.id(), folder);
             }
         }
         Some(dirs)
