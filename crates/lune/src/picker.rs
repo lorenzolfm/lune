@@ -599,8 +599,15 @@ impl Key {
                     && project.id() == other_project.id()
                     && branch == other_branch
             ),
+            Key::Repository { on, repository, .. } => matches!(
+                other,
+                Key::Repository {
+                    on: other_on,
+                    repository: other_repository,
+                    ..
+                } if on == other_on && repository == other_repository
+            ),
             Key::Machine { .. }
-            | Key::Repository { .. }
             | Key::Folder { .. }
             | Key::Domain(_)
             | Key::Action(_)
@@ -6657,6 +6664,27 @@ mod tests {
             goes: Goes::Home(project("lune", 1)),
         };
         let machine = Key::Machine { on: Machine::Local };
+        let repo = repository("/home/you/lune/alpha");
+        let repo_alpha = Key::Repository {
+            on: Machine::Local,
+            repository: repo.clone(),
+            name: ProjectName::parse("alpha").unwrap(),
+        };
+        let repo_disambiguated = Key::Repository {
+            on: Machine::Local,
+            repository: repo.clone(),
+            name: ProjectName::parse("alpha-2").unwrap(),
+        };
+        let repo_other = Key::Repository {
+            on: Machine::Local,
+            repository: repository("/home/you/lune/beta"),
+            name: ProjectName::parse("alpha").unwrap(),
+        };
+        let repo_remote = Key::Repository {
+            on: nixos(),
+            repository: repo,
+            name: ProjectName::parse("alpha").unwrap(),
+        };
 
         assert!(lune.same(&renamed));
         assert!(!lune.same(&other_id));
@@ -6664,6 +6692,10 @@ mod tests {
         assert!(!lune.same(&machine));
         assert!(machine.same(&Key::Machine { on: Machine::Local }));
         assert!(!machine.same(&Key::Machine { on: nixos() }));
+        assert!(repo_alpha.same(&repo_disambiguated));
+        assert!(!repo_alpha.same(&repo_other));
+        assert!(!repo_alpha.same(&repo_remote));
+        assert!(!repo_alpha.same(&lune));
     }
 
     #[test]

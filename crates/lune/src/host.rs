@@ -1647,12 +1647,8 @@ impl Renamer {
                         worktrees::renamed_project(&luned, &on, *project, to)
                     }
                 };
-                if let Err(unchanged) = doubted(RENAME_PANICKED, asked)
-                    && events
-                        .send(Event::Notice(Level::Error, unrenamed(&rename, unchanged)))
-                        .is_err()
-                {
-                    return;
+                if let Err(unchanged) = doubted(RENAME_PANICKED, asked) {
+                    let _ = events.send(Event::Notice(Level::Error, unrenamed(&rename, unchanged)));
                 }
             }
         });
