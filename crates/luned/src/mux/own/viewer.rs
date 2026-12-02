@@ -14,7 +14,7 @@ use tokio_stream::{Stream, StreamExt as _};
 use tonic::{Status, Streaming};
 
 use super::api::{self, from_viewer, to_viewer, typed};
-use super::frames::{Frame, colours};
+use super::frames::{Copied, Frame, colours};
 use super::server::{Reached, Room, Roomed, reached_at, refused, socket, unreached_at};
 use crate::api::{FramesRequest, On, frames_request};
 use crate::folder::Folder;
@@ -68,6 +68,7 @@ impl Framed {
 #[derive(Debug)]
 pub enum Seen {
     Frame(Framed),
+    Copied(Copied),
     Refused(String),
     Lost(String),
 }
@@ -294,6 +295,10 @@ async fn stream(
                     Ok(taken) => told(Seen::Frame(Framed { frame, taken })),
                     Err(_closed) => return Err(Dropped),
                 },
+                Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
+            },
+            Some(to_viewer::Event::Copied(copied)) => match Copied::heard(copied) {
+                Ok(copied) => told(Seen::Copied(copied)),
                 Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
             },
             Some(to_viewer::Event::Refused(api::Refused { reason })) => told(Seen::Refused(reason)),

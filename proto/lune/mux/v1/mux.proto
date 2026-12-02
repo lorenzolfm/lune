@@ -462,6 +462,7 @@ message ToViewer {
     Frame frame = 1;
     Refused refused = 2;
     Closed closed = 3;
+    Copied copied = 4;
   }
 }
 
@@ -471,6 +472,11 @@ message Refused {
 
 message Closed {
   TerminalKey terminal = 1;
+}
+
+message Copied {
+  TerminalKey terminal = 1;
+  string text = 2;
 }
 
 message Frame {

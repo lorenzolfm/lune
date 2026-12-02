@@ -148,6 +148,28 @@ fn lune_shows_its_worktree_and_what_its_shell_prints() {
 }
 
 #[test]
+fn a_program_s_osc_52_copy_in_a_pane_reaches_lune_s_terminal_and_shows_the_note() {
+    let owned = Owned::new();
+    let dir = work_in(&owned, "work");
+    let mut window = Window::open(&owned.host, &dir, &[]);
+    eventually("lune shows work", || shown(&owned, &dir.path));
+
+    window.send("printf '\\033]52;c;ZnJvbS1wYW5l\\007' && echo osc-done\r");
+    eventually("the pane finishes printing the osc 52 sequence", || {
+        window.shows("osc-done").then_some(())
+    });
+    eventually("the osc 52 copy reaches lune's own terminal", || {
+        window
+            .copied()
+            .contains(&"from-pane".to_owned())
+            .then_some(())
+    });
+    eventually("the sidebar shows the copy note", || {
+        window.shows(" copied \"from-pane\"").then_some(())
+    });
+}
+
+#[test]
 fn a_click_on_a_pull_request_s_number_copies_its_link_and_says_so() {
     let owned = Owned::new();
     let dir = work_in(&owned, "work");

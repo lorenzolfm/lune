@@ -2093,8 +2093,12 @@ impl App {
                 watcher,
                 seen,
             } => {
+                let another_focused = !self.focused && self.desktop.another_focused();
                 if let Some(right) = self.viewed_mut().filter(|it| it.number() == number) {
-                    let heeded = right.seen(watcher, seen);
+                    let heeded = match right.seen(watcher, seen) {
+                        Heeded::Copy(_) if another_focused => Heeded::Quiet,
+                        other => other,
+                    };
                     self.heeded(heeded, now.system)
                 } else {
                     false

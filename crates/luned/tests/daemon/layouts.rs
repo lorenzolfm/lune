@@ -2996,6 +2996,7 @@ fn the_shows_and_viewers_lune_drops_give_their_places_on_a_bridge_back() {
         viewer.show(keys.clone());
         match lune_waits::heard("the viewer sees sh", &seeing) {
             Seen::Frame(_) => viewer,
+            Seen::Copied(copied) => panic!("the shell copied unexpectedly: {copied:?}"),
             Seen::Refused(why) | Seen::Lost(why) => panic!("a viewer within the most sees: {why}"),
         }
     };
@@ -3271,6 +3272,7 @@ fn seen_and_typed_into(folder: Folder, at: Where, reach: Reach, worktree: Worktr
         let waited = fmt::from_fn(|f| write!(f, "{what}, not only {:?}", last.rows()));
         let framed = match patience.heard(waited, &seeing) {
             Seen::Frame(framed) => framed,
+            Seen::Copied(copied) => panic!("the terminal copied unexpectedly: {copied:?}"),
             Seen::Refused(why) | Seen::Lost(why) => panic!("the terminal is not seen: {why}"),
         };
         framed.take(|frame| {
@@ -3375,6 +3377,7 @@ fn a_viewer_reads_no_more_frames_than_lune_has_taken() {
     viewer.show(opened.keys());
     let frame = |patience: Patience, what: &str| match patience.heard(what, &seeing) {
         Seen::Frame(framed) => framed,
+        Seen::Copied(copied) => panic!("the terminal copied unexpectedly: {copied:?}"),
         Seen::Refused(why) | Seen::Lost(why) => panic!("the terminal is not seen: {why}"),
     };
     let unheld = || seeing.try_recv().ok().map(|seen| format!("{seen:?}"));
@@ -3448,6 +3451,7 @@ fn a_viewer_is_seen_while_others_on_the_same_lune_mux_hold_their_frames() {
             .heard(what, seeing)
         {
             Seen::Frame(framed) => framed,
+            Seen::Copied(copied) => panic!("the terminal copied unexpectedly: {copied:?}"),
             Seen::Refused(why) | Seen::Lost(why) => panic!("the terminal is not seen: {why}"),
         };
     let mut holding = Vec::new();

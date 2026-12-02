@@ -290,7 +290,9 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<Streaming<FramesRequest>>,
     ) -> Result<Response<Self::FramesStream>, Status> {
-        self.0.frames_served(request, served_said).await
+        self.0
+            .frames_served(request, served_said, super::Copies::Drop)
+            .await
     }
 
     async fn list_resume(

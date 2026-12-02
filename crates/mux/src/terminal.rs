@@ -66,7 +66,10 @@ pub const CLIENT_MESSAGES: usize = 64;
 
 const FOR_WORDS: usize = 8;
 
+const FOR_CONTROL: usize = FOR_WORDS / 2;
+
 const _: () = assert!(FOR_WORDS < CLIENT_MESSAGES);
+const _: () = assert!(FOR_CONTROL > 0 && FOR_CONTROL < FOR_WORDS);
 const _: () = assert!(MESSAGES_PER_TURN <= MESSAGES_MAX);
 
 pub type ViewerOut = mpsc::Sender<Result<api::ToViewer, Status>>;
@@ -1254,6 +1257,7 @@ impl Thread {
         let mut total = 0;
         let mut marks: Vec<Mark> = Vec::new();
         let mut resume_reports: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut copied: Option<String> = None;
         let mut pushed = Pushed::Rows(0);
         let mut too_long = 0;
         let mut oldest = Oldest::Kept;
@@ -1274,6 +1278,9 @@ impl Thread {
                     marks.extend(written.marks);
                     for body in written.resume_reports {
                         push_bounded_resume_report(&mut resume_reports, body);
+                    }
+                    if let Some(text) = written.copied {
+                        copied = Some(text);
                     }
                     pushed = pushed.then(written.pushed);
                 }
@@ -1319,6 +1326,9 @@ impl Thread {
             );
             self.resumes.tell(self.key.id, &self.mux);
         }
+        if let Some(text) = copied {
+            self.tell_copied(&text);
+        }
         self.dirty = true;
         let scrollback = self.screen.scrollback();
         for watcher in &mut self.watchers {
@@ -1330,6 +1340,40 @@ impl Thread {
             (false, _) => None,
         };
         Ok(true)
+    }
+
+    fn tell_copied(&self, text: &str) {
+        assert!(!text.is_empty(), "a terminal copy has text");
+        assert!(
+            text.len() <= lune_protocol::CLIPBOARD_BYTES_MAX,
+            "a terminal copy of {} bytes exceeds {}",
+            text.len(),
+            lune_protocol::CLIPBOARD_BYTES_MAX
+        );
+        for watcher in &self.watchers {
+            if watcher.viewer.frames.is_closed() {
+                continue;
+            }
+            if watcher.viewer.frames.capacity() <= FOR_CONTROL {
+                eprintln!(
+                    "lune-mux: viewer {} had no room to hear terminal {}'s copy",
+                    watcher.viewer.client, self.key.id
+                );
+                continue;
+            }
+            let copied = api::to_viewer::Event::Copied(api::Copied {
+                terminal: Some(self.key.said()),
+                text: text.to_owned(),
+            });
+            if let Err(TrySendError::Full(_)) = watcher.viewer.frames.try_send(Ok(api::ToViewer {
+                event: Some(copied),
+            })) {
+                eprintln!(
+                    "lune-mux: viewer {} had no room to hear terminal {}'s copy",
+                    watcher.viewer.client, self.key.id
+                );
+            }
+        }
     }
 
     fn write(&mut self) -> io::Result<()> {

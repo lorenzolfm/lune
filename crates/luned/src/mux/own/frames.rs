@@ -277,6 +277,48 @@ pub struct Cursor {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copied {
+    terminal: TerminalKey,
+    text: String,
+}
+
+impl Copied {
+    pub fn new(terminal: TerminalKey, text: String) -> Result<Copied, String> {
+        if text.is_empty() {
+            return Err("a copy has no text".to_owned());
+        }
+        if text.len() > lune_protocol::CLIPBOARD_BYTES_MAX {
+            return Err(format!(
+                "a copy is {} bytes, over {}",
+                text.len(),
+                lune_protocol::CLIPBOARD_BYTES_MAX
+            ));
+        }
+        Ok(Copied { terminal, text })
+    }
+
+    #[must_use]
+    pub fn terminal(&self) -> TerminalKey {
+        self.terminal
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (TerminalKey, String) {
+        (self.terminal, self.text)
+    }
+
+    pub(super) fn heard(copied: api::Copied) -> Result<Copied, String> {
+        let terminal = TerminalKey::read(copied.terminal)?;
+        Copied::new(terminal, copied.text)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parts {
     pub terminal: TerminalKey,
     pub size: Size,
@@ -768,5 +810,35 @@ mod tests {
         let cells = |count| NonZeroU16::new(count).unwrap();
         let size = Size::within(cells(4000), cells(30));
         assert_eq!((size.columns.get(), size.rows.get()), (SIDE_MAX, 30));
+    }
+
+    #[test]
+    fn a_copied_event_requires_a_key_and_bounded_non_empty_text() {
+        let heard = Copied::heard(api::Copied {
+            terminal: Some(key().said()),
+            text: "copied text".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(heard.terminal(), key());
+        assert_eq!(heard.text(), "copied text");
+        assert_eq!(heard.into_parts(), (key(), "copied text".to_owned()));
+
+        let missing = Copied::heard(api::Copied {
+            terminal: None,
+            text: "x".to_owned(),
+        });
+        assert_eq!(missing.unwrap_err(), "a terminal with no key");
+
+        let empty = Copied::heard(api::Copied {
+            terminal: Some(key().said()),
+            text: String::new(),
+        });
+        assert_eq!(empty.unwrap_err(), "a copy has no text");
+
+        let huge = Copied::heard(api::Copied {
+            terminal: Some(key().said()),
+            text: "a".repeat(lune_protocol::CLIPBOARD_BYTES_MAX + 1),
+        });
+        assert!(huge.unwrap_err().contains("over"));
     }
 }

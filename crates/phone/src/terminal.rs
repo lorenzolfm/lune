@@ -710,6 +710,7 @@ async fn read(
             mux::to_viewer::Event::Refused(mux::Refused { reason }) => {
                 return End::Refused { why: reason };
             }
+            mux::to_viewer::Event::Copied(_) => {}
         }
     }
 }

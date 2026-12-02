@@ -222,6 +222,7 @@ type Screens = BTreeMap<u32, (Vec<String>, api::Frame)>;
 pub struct Viewer {
     pub refused: Vec<String>,
     pub closed: Vec<u32>,
+    pub copied: Vec<(u32, String)>,
     screens: Screens,
     to: mpsc::Sender<api::FromViewer>,
     from: Streaming<api::ToViewer>,
@@ -244,6 +245,7 @@ impl Viewer {
         Ok(Viewer {
             refused: Vec::new(),
             closed: Vec::new(),
+            copied: Vec::new(),
             screens: BTreeMap::new(),
             to,
             from,
@@ -312,6 +314,9 @@ impl Viewer {
             api::to_viewer::Event::Frame(frame) => applied(&mut self.screens, frame),
             api::to_viewer::Event::Refused(refused) => self.refused.push(refused.reason.clone()),
             api::to_viewer::Event::Closed(closed) => self.closed.push(closed.terminal.unwrap().id),
+            api::to_viewer::Event::Copied(copied) => self
+                .copied
+                .push((copied.terminal.unwrap().id, copied.text.clone())),
         }
         Ok(Some(event))
     }

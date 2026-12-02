@@ -495,6 +495,11 @@ impl Layout {
         }
     }
 
+    fn focused_terminal(&self) -> Option<TerminalKey> {
+        let key = self.laid()?.focused()?.key()?;
+        (Some(key) != self.runs_in).then_some(key)
+    }
+
     fn typing(&self) -> Typing {
         if self.awaiting.is_some() {
             return Typing::Later;
@@ -1880,6 +1885,15 @@ impl Viewed {
         };
         let framed = match seen {
             Seen::Frame(framed) => framed,
+            Seen::Copied(copied) => {
+                let (terminal, text) = copied.into_parts();
+                if watching.showing.contains(&terminal)
+                    && self.layout.focused_terminal() == Some(terminal)
+                {
+                    return Heeded::Copy(text);
+                }
+                return Heeded::Quiet;
+            }
             Seen::Refused(why) => return Heeded::Note(format!("lune-mux refused: {why}")),
             Seen::Lost(why) => {
                 self.unwatch();
@@ -4306,5 +4320,60 @@ diff --git a/src/lib.rs b/src/lib.rs
             "let_go keeps a completed selection highlight"
         );
         assert_eq!(viewed.layout.pointer, shown);
+    }
+
+    #[test]
+    fn pane_copy_goes_through_only_for_the_active_watcher_and_focused_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (events, _heard) = crate::host::events();
+        let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(4).unwrap());
+        let greeting = Greeting {
+            foreground: None,
+            background: None,
+        };
+        let browser_config = embedded::Config {
+            mode: embedded::Mode::Unsupported,
+            cell: CellPixels {
+                width: NonZeroU16::new(10).unwrap(),
+                height: NonZeroU16::new(20).unwrap(),
+            },
+            colours: Colours::default(),
+        };
+        let (mut viewed, _) = Viewed::start(
+            1,
+            dir.path().to_owned(),
+            Machine::Local,
+            worktree(1),
+            size,
+            greeting,
+            None,
+            browser_config,
+            &events,
+        );
+        let two = vec![
+            view(11, (0, 0, 10, 4), Some(1)),
+            view(12, (10, 0, 10, 4), Some(2)),
+        ];
+        assert!(matches!(viewed.heard(laid_in(1, two)), Heeded::Changed));
+        let watcher = viewed
+            .watcher
+            .as_ref()
+            .expect("a watcher watches the views")
+            .number;
+        let copy = |id, text: &str| {
+            Seen::Copied(luned::mux::own::frames::Copied::new(key(id), text.to_owned()).unwrap())
+        };
+        assert!(matches!(
+            viewed.seen(watcher, copy(1, "focused copy")),
+            Heeded::Copy(ref text) if text == "focused copy"
+        ));
+        assert!(matches!(
+            viewed.seen(watcher, copy(2, "unfocused copy")),
+            Heeded::Quiet
+        ));
+        assert!(matches!(
+            viewed.seen(watcher + 1, copy(1, "stale watcher")),
+            Heeded::Quiet
+        ));
     }
 }
