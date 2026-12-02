@@ -4,6 +4,8 @@ use std::ptr;
 
 use lune_protocol::process::{EXEC_STRINGS_BYTES_MAX, laid_in_procargs};
 
+use crate::pty::Device;
+
 use super::{CHILDREN_MAX, Group, OwnerInfo, Process, ProcessId, Terminal};
 
 const NO_DEVICE: u32 = u32::MAX;
@@ -18,7 +20,7 @@ pub fn process(pid: ProcessId) -> Option<Process> {
     )]
     let written = unsafe {
         libc::proc_pidinfo(
-            c_int::try_from(pid.get()).ok()?,
+            pid.as_signed(),
             libc::PROC_PIDTBSDINFO,
             0,
             info.as_mut_ptr().cast::<c_void>(),
@@ -41,9 +43,9 @@ pub fn process(pid: ProcessId) -> Option<Process> {
         .iter()
         .map(|byte| byte.cast_unsigned())
         .take_while(|byte| *byte != 0);
-    let terminal = (info.e_tdev != NO_DEVICE).then(|| Terminal {
-        device: u64::from(info.e_tdev),
-        front: front_group(info.e_tpgid),
+    let terminal = Device::new(u64::from(info.e_tdev)).map(|device| Terminal {
+        device,
+        front: Group::new(info.e_tpgid),
     });
     Some(Process {
         pid: read_pid,
@@ -57,9 +59,6 @@ pub fn process(pid: ProcessId) -> Option<Process> {
 }
 
 pub fn children(pid: ProcessId) -> Vec<ProcessId> {
-    let Ok(pid) = c_int::try_from(pid.get()) else {
-        return Vec::new();
-    };
     let mut pids: Vec<libc::pid_t> = vec![0; CHILDREN_MAX];
     let bytes = c_int::try_from(pids.len() * size_of::<libc::pid_t>()).expect("a few KiB");
     #[expect(
@@ -67,22 +66,20 @@ pub fn children(pid: ProcessId) -> Vec<ProcessId> {
         reason = "libproc is C, which libc only declares. `pids` has room for the `bytes` it is \
                   given as"
     )]
-    let count = unsafe { libc::proc_listchildpids(pid, pids.as_mut_ptr().cast::<c_void>(), bytes) };
+    let count = unsafe {
+        libc::proc_listchildpids(pid.as_signed(), pids.as_mut_ptr().cast::<c_void>(), bytes)
+    };
     let Ok(count) = usize::try_from(count) else {
         return Vec::new();
     };
     pids.truncate(count.min(CHILDREN_MAX));
     pids.into_iter()
-        .filter_map(|pid| u32::try_from(pid).ok().and_then(ProcessId::new))
+        .filter_map(ProcessId::from_signed)
         .collect()
 }
 
 pub fn argv(pid: ProcessId) -> Option<Vec<String>> {
-    let mut name = [
-        libc::CTL_KERN,
-        libc::KERN_PROCARGS2,
-        c_int::try_from(pid.get()).ok()?,
-    ];
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.as_signed()];
     let mut size = 0;
     #[expect(
         unsafe_code,
@@ -250,10 +247,6 @@ fn vnode_paths(pid: u32) -> Option<(String, String)> {
     Some((cwd, root))
 }
 
-fn front_group(raw: u32) -> Option<Group> {
-    u32::try_from(raw.cast_signed()).ok().and_then(Group::new)
-}
-
 fn c_char_array_to_string(chars: &[libc::c_char]) -> String {
     let bytes: Vec<u8> = chars
         .iter()
@@ -261,21 +254,4 @@ fn c_char_array_to_string(chars: &[libc::c_char]) -> String {
         .take_while(|b| *b != 0)
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn negative_and_zero_terminal_groups_read_as_none() {
-        assert_eq!(front_group(0), None);
-        assert_eq!(front_group(u32::MAX), None);
-        assert_eq!(front_group(i32::MIN.cast_unsigned()), None);
-        assert_eq!(front_group(1), Group::new(1));
-        assert_eq!(
-            front_group(i32::MAX.cast_unsigned()),
-            Group::new(i32::MAX.cast_unsigned())
-        );
-    }
 }

@@ -4,6 +4,8 @@ use std::os::unix::fs::MetadataExt as _;
 
 use lune_protocol::process::arguments;
 
+use crate::pty::Device;
+
 use super::{ARGV_BYTES_MAX, CHILDREN_MAX, Group, OwnerInfo, Process, ProcessId, Terminal};
 
 const TASKS_MAX: usize = 256;
@@ -40,7 +42,7 @@ fn stat_of(stat: &[u8]) -> Option<Process> {
     let device: u64 = fields.next()?.parse::<i64>().ok()?.try_into().ok()?;
     let front: i64 = fields.next()?.parse().ok()?;
     let front = u32::try_from(front).ok().and_then(Group::new);
-    let terminal = (device != 0).then_some(Terminal { device, front });
+    let terminal = Device::new(device).map(|device| Terminal { device, front });
     Some(Process {
         pid,
         parent,
@@ -202,7 +204,7 @@ mod tests {
         assert_eq!(
             read.terminal,
             Some(Terminal {
-                device: 34817,
+                device: Device::new(34817).unwrap(),
                 front: Group::new(51)
             })
         );
@@ -214,7 +216,7 @@ mod tests {
         assert_eq!(
             read.terminal,
             Some(Terminal {
-                device: 34817,
+                device: Device::new(34817).unwrap(),
                 front: None
             })
         );

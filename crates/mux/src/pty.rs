@@ -1,6 +1,9 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
+#[cfg(target_os = "macos")]
+use std::num::NonZeroU32;
+#[cfg(target_os = "linux")]
 use std::num::NonZeroU64;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -304,30 +307,69 @@ impl Modes {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Device(NonZeroU64);
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Device(NonZeroU32);
+
 impl Device {
+    #[must_use]
+    pub fn new(raw: u64) -> Option<Device> {
+        #[cfg(target_os = "linux")]
+        {
+            NonZeroU64::new(raw).map(Device)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let raw = u32::try_from(raw).ok()?;
+            if raw == u32::MAX {
+                return None;
+            }
+            NonZeroU32::new(raw).map(Device)
+        }
+    }
+
     pub fn of(terminal: impl AsFd) -> io::Result<Device> {
         let raw = device_of(terminal)?;
-        NonZeroU64::new(raw)
-            .map(Device)
-            .ok_or_else(|| io::Error::other("an opened pseudoterminal has no device"))
+        Device::new(raw).ok_or_else(|| io::Error::other("an opened pseudoterminal has no device"))
     }
 
     #[must_use]
-    pub const fn raw(self) -> u64 {
-        self.0.get()
+    pub fn raw(self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            self.0.get()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            u64::from(self.0.get())
+        }
+    }
+
+    #[must_use]
+    pub fn minor(self) -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            rustix::fs::minor(self.0.get())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let device = rustix::fs::Dev::from_ne_bytes(self.0.get().to_ne_bytes());
+            rustix::fs::minor(device)
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-pub fn device_of(terminal: impl AsFd) -> rustix::io::Result<u64> {
+fn device_of(terminal: impl AsFd) -> rustix::io::Result<u64> {
     Ok(rustix::fs::fstat(terminal)?.st_rdev)
 }
 
 #[cfg(target_os = "macos")]
-pub fn device_of(terminal: impl AsFd) -> rustix::io::Result<u64> {
+fn device_of(terminal: impl AsFd) -> rustix::io::Result<u64> {
     Ok(u64::from(
         rustix::fs::fstat(terminal)?.st_rdev.cast_unsigned(),
     ))
@@ -512,6 +554,17 @@ mod tests {
         rustix::process::kill_process_group(group, Signal::KILL).unwrap();
         child.wait().unwrap();
         left.len() - 1
+    }
+
+    #[test]
+    fn a_device_rejects_zero_and_platform_sentinels() {
+        assert_eq!(Device::new(0), None);
+        assert_eq!(Device::new(1).map(Device::raw), Some(1));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(Device::new(u64::from(u32::MAX)), None);
+            assert_eq!(Device::new(u64::from(u32::MAX) + 1), None);
+        }
     }
 
     #[cfg(target_os = "linux")]

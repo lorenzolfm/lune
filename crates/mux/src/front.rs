@@ -9,57 +9,82 @@ use crate::pty::{self, Modes};
 
 const READING: [&str; 2] = ["wait_woken", "n_tty_read"];
 
-const SHELLS: [&str; 8] = ["sh", "bash", "dash", "zsh", "fish", "nu", "ksh", "tcsh"];
-
-const INTERACTIVE: [&str; 14] = [
-    "vi", "vim", "nvim", "nano", "emacs", "hx", "less", "more", "man", "top", "htop", "btop",
-    "ssh", "mosh",
-];
-
-const RELAYS: [&str; 2] = ["sudo", "script"];
-
 const RELAYS_MAX: usize = 4;
 
 const PROCESSES_MAX: usize = 512;
 
-const fn same_bytes(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-const fn lists_disjoint(first: &[&str], second: &[&str]) -> bool {
-    let mut first_index = 0;
-    while first_index < first.len() {
-        let mut second_index = 0;
-        while second_index < second.len() {
-            if same_bytes(first[first_index], second[second_index]) {
-                return false;
-            }
-            second_index += 1;
-        }
-        first_index += 1;
-    }
-    true
-}
-
 const _: () = {
     assert!(RELAYS_MAX > 0);
     assert!(PROCESSES_MAX > 0);
-    assert!(lists_disjoint(&SHELLS, &INTERACTIVE));
-    assert!(lists_disjoint(&SHELLS, &RELAYS));
-    assert!(lists_disjoint(&INTERACTIVE, &RELAYS));
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgramRole {
+    Shell,
+    Interactive,
+    Relay,
+    Other,
+}
+
+impl ProgramRole {
+    fn of(name: &str) -> ProgramRole {
+        match name {
+            "sh" | "bash" | "dash" | "zsh" | "fish" | "nu" | "ksh" | "tcsh" => Self::Shell,
+            "vi" | "vim" | "nvim" | "nano" | "emacs" | "hx" | "less" | "more" | "man" | "top"
+            | "htop" | "btop" | "ssh" | "mosh" => Self::Interactive,
+            "sudo" | "script" => Self::Relay,
+            _ => Self::Other,
+        }
+    }
+}
+
+struct ProcessTree(Vec<Process>);
+
+impl ProcessTree {
+    fn bounded(mut processes: Vec<Process>) -> ProcessTree {
+        processes.truncate(PROCESSES_MAX);
+        ProcessTree(processes)
+    }
+
+    fn in_front(&self, group: Group) -> Vec<&Process> {
+        self.0
+            .iter()
+            .filter(|process| process.group == group)
+            .collect()
+    }
+
+    fn inner_behind(&self, group: Group, visited: &[pty::Device]) -> Option<(ProcessId, Terminal)> {
+        let mut pending = Vec::new();
+        for process in &self.0 {
+            if process.group == group
+                && ProgramRole::of(&process.name) == ProgramRole::Relay
+                && !pending.contains(&process.pid)
+            {
+                pending.push(process.pid);
+            }
+        }
+        let mut pending_index = 0;
+        while pending_index < pending.len() {
+            let parent = pending[pending_index];
+            pending_index += 1;
+            for child in self
+                .0
+                .iter()
+                .filter(|process| process.parent == Some(parent))
+            {
+                if let Some(terminal) = child.terminal
+                    && !visited.contains(&terminal.device)
+                {
+                    return Some((child.pid, terminal));
+                }
+                if !pending.contains(&child.pid) {
+                    pending.push(child.pid);
+                }
+            }
+        }
+        None
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -71,7 +96,7 @@ pub struct Snapshot {
 pub fn of_terminal(snapshot: Snapshot, program: ProcessId, group: Group) -> Front {
     of_terminal_with(
         snapshot.modes,
-        snapshot.device.raw(),
+        snapshot.device,
         program,
         group,
         &tree,
@@ -81,91 +106,43 @@ pub fn of_terminal(snapshot: Snapshot, program: ProcessId, group: Group) -> Fron
 
 fn of_terminal_with(
     initial_modes: Modes,
-    mut device: u64,
+    initial_device: pty::Device,
     program: ProcessId,
     group: Group,
-    walk: &dyn Fn(ProcessId) -> Vec<Process>,
-    read_modes: &dyn Fn(u64) -> Option<Modes>,
+    walk: &dyn Fn(ProcessId) -> ProcessTree,
+    read_modes: &dyn Fn(pty::Device) -> Option<Modes>,
 ) -> Front {
-    assert_ne!(device, 0);
     let mut processes = walk(program);
-    assert!(processes.len() <= PROCESSES_MAX);
-    let mut front_group = group;
-    let mut modes = Some(initial_modes);
-    let mut shell = group.leader() == program;
-    for hop in 0..=RELAYS_MAX {
-        if hop > 0 {
-            assert!(!shell);
-        }
-        let front = in_front(&processes, front_group);
-        let said = match modes {
-            Some(current_modes) => match of(current_modes, &front, shell) {
-                Front::Interactive => Front::Interactive,
-                other => return other,
-            },
-            None => {
-                if takes_over(&front) {
-                    Front::Interactive
-                } else {
-                    Front::Working
-                }
-            }
-        };
-        let Some((child, terminal)) = inner_behind(&processes, &front, device) else {
-            return said;
-        };
-        assert_ne!(terminal.device, device);
-        if hop == RELAYS_MAX {
-            break;
-        }
-        device = terminal.device;
-        modes = read_modes(terminal.device);
-        shell = false;
+    let front = processes.in_front(group);
+    let said = of(initial_modes, &front, group.leader() == program);
+    if said != Front::Interactive {
+        return said;
+    }
+    let mut visited = [initial_device; RELAYS_MAX + 1];
+    let Some((mut child_pid, mut terminal)) = processes.inner_behind(group, &visited[..1]) else {
+        return Front::Interactive;
+    };
+    for hop in 1..=RELAYS_MAX {
+        let modes = read_modes(terminal.device);
         let Some(inner) = terminal.front else {
             return behind(modes, &[]);
         };
-        processes = walk(child.pid);
-        assert!(processes.len() <= PROCESSES_MAX);
-        front_group = inner;
+        visited[hop] = terminal.device;
+        processes = walk(child_pid);
+        let front = processes.in_front(inner);
+        let said = match modes {
+            Some(current_modes) => match by_modes(current_modes, &front) {
+                Front::Interactive => Front::Interactive,
+                other => return other,
+            },
+            None => behind(None, &front),
+        };
+        let Some(next) = processes.inner_behind(inner, &visited[..=hop]) else {
+            return said;
+        };
+        (child_pid, terminal) = next;
     }
     Front::Interactive
-}
-
-fn inner_behind<'a>(
-    processes: &'a [Process],
-    front: &[&Process],
-    outer: u64,
-) -> Option<(&'a Process, Terminal)> {
-    assert!(processes.len() <= PROCESSES_MAX);
-    assert!(front.len() <= processes.len());
-    let mut pending = Vec::with_capacity(front.len());
-    for process in front {
-        if RELAYS.contains(&process.name.as_str()) && !pending.contains(&process.pid) {
-            pending.push(process.pid);
-        }
-    }
-    assert!(pending.len() <= PROCESSES_MAX);
-    let mut pending_index = 0;
-    while pending_index < pending.len() {
-        assert!(pending_index < PROCESSES_MAX);
-        let parent = pending[pending_index];
-        pending_index += 1;
-        for child in processes
-            .iter()
-            .filter(|process| process.parent == Some(parent))
-        {
-            if let Some(terminal) = child.terminal
-                && terminal.device != outer
-            {
-                return Some((child, terminal));
-            }
-            if !pending.contains(&child.pid) {
-                assert!(pending.len() < PROCESSES_MAX);
-                pending.push(child.pid);
-            }
-        }
-    }
-    None
 }
 
 fn of(modes: Modes, front: &[&Process], shell: bool) -> Front {
@@ -192,7 +169,6 @@ fn by_modes(modes: Modes, front: &[&Process]) -> Front {
 }
 
 fn behind(modes: Option<Modes>, front: &[&Process]) -> Front {
-    assert!(front.len() <= PROCESSES_MAX);
     if let Some(modes) = modes {
         return by_modes(modes, front);
     }
@@ -204,24 +180,23 @@ fn behind(modes: Option<Modes>, front: &[&Process]) -> Front {
 }
 
 fn takes_over(front: &[&Process]) -> bool {
-    assert!(front.len() <= PROCESSES_MAX);
     if front.is_empty() {
         return false;
     }
-    if front
-        .iter()
-        .any(|process| INTERACTIVE.contains(&process.name.as_str()))
-    {
-        return true;
+    let mut all_shells = true;
+    for process in front {
+        match ProgramRole::of(&process.name) {
+            ProgramRole::Interactive => return true,
+            ProgramRole::Shell => {}
+            ProgramRole::Relay | ProgramRole::Other => all_shells = false,
+        }
     }
-    front
-        .iter()
-        .all(|process| SHELLS.contains(&process.name.as_str()))
+    all_shells
 }
 
-fn tree(root: ProcessId) -> Vec<Process> {
+fn tree(root: ProcessId) -> ProcessTree {
     let Some(first) = process::process(root) else {
-        return Vec::new();
+        return ProcessTree::bounded(Vec::new());
     };
     let mut processes = vec![first];
     let mut next = 0;
@@ -230,44 +205,37 @@ fn tree(root: ProcessId) -> Vec<Process> {
         next += 1;
         for child in process::children(pid) {
             if processes.len() == PROCESSES_MAX {
-                return processes;
+                return ProcessTree::bounded(processes);
+            }
+            if processes.iter().any(|seen| seen.pid == child) {
+                continue;
             }
             if let Some(child) = process::process(child).filter(|child| child.parent == Some(pid)) {
                 processes.push(child);
             }
         }
     }
-    assert!(processes.len() <= PROCESSES_MAX);
-    processes
+    ProcessTree::bounded(processes)
 }
 
-fn in_front(processes: &[Process], group: Group) -> Vec<&Process> {
-    processes
-        .iter()
-        .filter(|process| process.group == group)
-        .collect()
-}
-
-fn modes_at(device: u64) -> Option<Modes> {
+fn modes_at(device: pty::Device) -> Option<Modes> {
     let path = path_of(device);
     let flags = OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let terminal = rustix::fs::open(&path, flags, Mode::empty()).ok()?;
-    if pty::device_of(&terminal).ok()? != device {
+    if pty::Device::of(&terminal).ok()? != device {
         return None;
     }
     Modes::of(&terminal).ok()
 }
 
 #[cfg(target_os = "linux")]
-fn path_of(device: u64) -> PathBuf {
-    PathBuf::from(format!("/dev/pts/{}", rustix::fs::minor(device)))
+fn path_of(device: pty::Device) -> PathBuf {
+    PathBuf::from(format!("/dev/pts/{}", device.minor()))
 }
 
 #[cfg(target_os = "macos")]
-fn path_of(device: u64) -> PathBuf {
-    let device = u32::try_from(device).expect("macOS device numbers are 32 bits");
-    let device = rustix::fs::Dev::from_ne_bytes(device.to_ne_bytes());
-    PathBuf::from(format!("/dev/ttys{:03}", rustix::fs::minor(device)))
+fn path_of(device: pty::Device) -> PathBuf {
+    PathBuf::from(format!("/dev/ttys{:03}", device.minor()))
 }
 
 #[cfg(test)]
@@ -350,6 +318,10 @@ mod tests {
         Group::new(raw).unwrap()
     }
 
+    fn device(raw: u64) -> pty::Device {
+        pty::Device::new(raw).unwrap()
+    }
+
     fn node(
         raw_pid: u32,
         parent: u32,
@@ -368,31 +340,28 @@ mod tests {
         }
     }
 
-    fn subtree(all: &[Process], root: ProcessId) -> Vec<Process> {
-        assert!(all.len() <= PROCESSES_MAX);
+    fn subtree(all: &[Process], root: ProcessId) -> ProcessTree {
         let Some(first) = all.iter().find(|process| process.pid == root).cloned() else {
-            return Vec::new();
+            return ProcessTree::bounded(Vec::new());
         };
         let mut found = vec![first];
         let mut found_index = 0;
         while found_index < found.len() {
-            assert!(found_index < PROCESSES_MAX);
             let parent = found[found_index].pid;
             found_index += 1;
             for child in all.iter().filter(|process| process.parent == Some(parent)) {
                 if !found.iter().any(|seen| seen.pid == child.pid) {
-                    assert!(found.len() < all.len());
                     found.push(child.clone());
                 }
             }
         }
-        found
+        ProcessTree::bounded(found)
     }
 
     #[test]
     fn behind_sudo_a_shell_script_running_a_command_reads_as_working() {
-        let outer = 100;
-        let inner = 200;
+        let outer = device(100);
+        let inner = device(200);
         let inner_terminal = Some(Terminal {
             device: inner,
             front: Some(group(202)),
@@ -441,9 +410,9 @@ mod tests {
 
     #[test]
     fn nested_relays_and_indirect_relay_descendants_unwrap_to_the_inner_command() {
-        let outer = 100;
-        let middle = 200;
-        let inner = 300;
+        let outer = device(100);
+        let middle = device(200);
+        let inner = device(300);
         let outer_terminal = Some(Terminal {
             device: outer,
             front: Some(group(110)),
@@ -472,7 +441,7 @@ mod tests {
                 pid(100),
                 group(110),
                 &|root| subtree(&nested_working, root),
-                &|device| (device == middle).then_some(KEYS),
+                &|seen| (seen == middle).then_some(KEYS),
             ),
             Front::Working
         );
@@ -502,9 +471,9 @@ mod tests {
     fn relay_unwrapping_stops_at_relays_max_without_extra_walks() {
         use std::cell::Cell;
 
-        let terminal_at = |device: u64, front: Option<u32>| {
+        let terminal_at = |raw: u64, front: Option<u32>| {
             Some(Terminal {
-                device,
+                device: device(raw),
                 front: front.map(group),
             })
         };
@@ -523,7 +492,7 @@ mod tests {
         assert_eq!(
             of_terminal_with(
                 KEYS,
-                100,
+                device(100),
                 pid(10),
                 group(11),
                 &|root| {
@@ -555,7 +524,7 @@ mod tests {
             assert_eq!(
                 of_terminal_with(
                     KEYS,
-                    100,
+                    device(100),
                     pid(10),
                     group(11),
                     &|root| {
@@ -575,9 +544,52 @@ mod tests {
     }
 
     #[test]
+    fn relay_unwrapping_does_not_revisit_an_earlier_terminal() {
+        use std::cell::Cell;
+
+        let outer = device(100);
+        let inner = device(200);
+        let outer_terminal = Some(Terminal {
+            device: outer,
+            front: Some(group(200)),
+        });
+        let inner_terminal = Some(Terminal {
+            device: inner,
+            front: Some(group(201)),
+        });
+        let cyclic = vec![
+            node(100, 1, 100, "fish", outer_terminal),
+            node(200, 100, 200, "sudo", outer_terminal),
+            node(201, 200, 201, "sudo", inner_terminal),
+            node(202, 201, 202, "sudo", outer_terminal),
+        ];
+        let walks = Cell::new(0usize);
+        let mode_reads = Cell::new(0usize);
+        assert_eq!(
+            of_terminal_with(
+                KEYS,
+                outer,
+                pid(100),
+                group(200),
+                &|root| {
+                    walks.set(walks.get() + 1);
+                    subtree(&cyclic, root)
+                },
+                &|_| {
+                    mode_reads.set(mode_reads.get() + 1);
+                    None
+                },
+            ),
+            Front::Working
+        );
+        assert_eq!(walks.get(), 2);
+        assert_eq!(mode_reads.get(), 1);
+    }
+
+    #[test]
     fn relay_with_no_inner_front_group_reads_from_modes_alone() {
-        let outer = 100;
-        let inner = 200;
+        let outer = device(100);
+        let inner = device(200);
         let outer_terminal = Some(Terminal {
             device: outer,
             front: Some(group(200)),
