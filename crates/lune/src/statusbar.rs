@@ -255,7 +255,18 @@ impl FitPolicy {
 const _: () = {
     let mut index = 0;
     while index < FitTier::WHOLE.len() {
-        assert!(FitTier::WHOLE[index].show_view());
+        let tier = FitTier::WHOLE[index];
+        assert!(tier.show_view());
+        assert!(tier.show_flow());
+        assert!(tier.show_flow_skill());
+        index += 1;
+    }
+    let mut index = 0;
+    while index < FitTier::DEGRADED.len() {
+        let tier = FitTier::DEGRADED[index];
+        if tier.show_flow_skill() {
+            assert!(tier.show_flow());
+        }
         index += 1;
     }
 };
@@ -680,11 +691,14 @@ fn build_taken_over_flow(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<S
         .fg(moonlight::colour_of(FlowBadgeKind::Paused.hue()))
         .add_modifier(Modifier::BOLD);
     let label = whole(&flow.stage_label);
-    let mut spans = vec![Span::styled(format!("⏸ {} {label}", flow.step), style)];
+    assert!(!label.is_empty(), "a taken-over flow names its stage");
+    let mut spans = Vec::with_capacity(3);
+    spans.push(Span::styled(format!("⏸ {} {label}", flow.step), style));
     if policy.tier().show_flow_skill()
         && let Some(skill) = flow.stage_skill.as_deref()
     {
         let skill = whole(skill);
+        assert!(!skill.is_empty(), "a taken-over flow skill is non-empty");
         spans.push(Span::styled(DOT_SEP, Style::new().fg(moonlight::MUTE)));
         spans.push(Span::styled(format!("skill {skill}"), style));
     }

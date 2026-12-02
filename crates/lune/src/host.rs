@@ -4021,8 +4021,14 @@ impl App {
             });
             match result {
                 Ok(Some(summary)) if control == FlowControl::TakeOver => {
-                    if let Some(note) = takeover_notice(&summary) {
-                        let _ = events.send(Event::Notice(Level::Info, note));
+                    match take_over_notice(&summary) {
+                        Ok(note) => {
+                            let _ = events.send(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let _ =
+                                events.send(Event::Notice(Level::Error, format!("flow: {why}")));
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -4044,8 +4050,14 @@ impl App {
                 let kind_before = before.map(|(kind, _)| *kind);
                 let tells = match flow.badge_kind {
                     FlowBadgeKind::Paused => {
-                        before != Some(&next)
-                            && !(flow.taken_over && kind_before == Some(FlowBadgeKind::Paused))
+                        let stayed_paused = kind_before == Some(FlowBadgeKind::Paused);
+                        if before == Some(&next) {
+                            false
+                        } else if stayed_paused {
+                            !flow.taken_over
+                        } else {
+                            true
+                        }
                     }
                     FlowBadgeKind::ConfirmMerge
                     | FlowBadgeKind::Merged
@@ -5796,10 +5808,13 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
     }
 }
 
-fn takeover_notice(summary: &luned::api::FlowSummary) -> Option<String> {
-    let row = rows::FlowRow::of_api(summary).ok()?;
+fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String> {
+    let row = rows::FlowRow::of_api(summary)?;
+    if !row.taken_over {
+        return Err("take over returned a flow that is not taken over".to_owned());
+    }
     let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skill.as_deref());
-    Some(format!("ship: took over {what}"))
+    Ok(format!("ship: took over {what}"))
 }
 
 fn ignores_repeat(chord: Chord) -> bool {
@@ -9851,7 +9866,7 @@ mod tests {
     }
 
     #[test]
-    fn takeover_notice_names_the_step_and_skill() {
+    fn take_over_notice_names_the_step_and_skill() {
         let summary =
             |step_number, stage_label: &str, stage_skill: Option<&str>| luned::api::FlowSummary {
                 worktree: 1,
@@ -9873,20 +9888,25 @@ mod tests {
                 taken_over: true,
             };
         assert_eq!(
-            takeover_notice(&summary(
+            take_over_notice(&summary(
                 3,
                 "illegal-states",
                 Some("make-illegal-states-unrepresentable")
             ))
             .as_deref(),
-            Some(
-                "ship: took over step 3/5 illegal-states \
-                 (skill make-illegal-states-unrepresentable)"
-            )
+            Ok("ship: took over step 3/5 illegal-states \
+                 (skill make-illegal-states-unrepresentable)")
         );
         assert_eq!(
-            takeover_notice(&summary(1, "implement", None)).as_deref(),
-            Some("ship: took over step 1/5 implement")
+            take_over_notice(&summary(1, "implement", None)).as_deref(),
+            Ok("ship: took over step 1/5 implement")
         );
+
+        let mut not_taken = summary(1, "implement", None);
+        not_taken.taken_over = false;
+        assert!(take_over_notice(&not_taken).is_err());
+
+        let blank_skill = summary(2, "illegal-states", Some(" "));
+        assert!(take_over_notice(&blank_skill).is_err());
     }
 }

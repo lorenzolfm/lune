@@ -10322,12 +10322,25 @@ fn flow_glyph(kind: FlowBadgeKind) -> (&'static str, bool) {
 }
 
 fn flow_line_text(flow: &FlowRow) -> String {
-    if !flow.taken_over {
-        return flow.badge.clone();
-    }
-    match flow.stage_skill.as_deref() {
-        Some(skill) => format!("{} {} · skill {skill}", flow.step, flow.stage_label),
-        None => format!("{} {}", flow.step, flow.stage_label),
+    if flow.taken_over {
+        assert_eq!(
+            flow.badge_kind,
+            FlowBadgeKind::Paused,
+            "only a paused flow is taken over"
+        );
+        assert!(
+            !flow.stage_label.trim().is_empty(),
+            "a flow stage has a label"
+        );
+        match flow.stage_skill.as_deref() {
+            Some(skill) => {
+                assert!(!skill.trim().is_empty(), "a flow skill is non-empty");
+                format!("{} {} · skill {skill}", flow.step, flow.stage_label)
+            }
+            None => format!("{} {}", flow.step, flow.stage_label),
+        }
+    } else {
+        flow.badge.clone()
     }
 }
 

@@ -352,8 +352,15 @@ fn alerts_said(effects: Vec<FlowEffect>) -> Vec<(WorktreeId, String)> {
 }
 
 fn stage_said(summary: &FlowSummary) -> String {
+    assert!(
+        !summary.stage_label.trim().is_empty(),
+        "a flow stage has a label"
+    );
     match summary.stage_skill.as_deref() {
-        Some(skill) => format!("{} {} (skill {skill})", summary.step, summary.stage_label),
+        Some(skill) => {
+            assert!(!skill.trim().is_empty(), "a flow skill is non-empty");
+            format!("{} {} (skill {skill})", summary.step, summary.stage_label)
+        }
         None => format!("{} {}", summary.step, summary.stage_label),
     }
 }
@@ -792,15 +799,18 @@ impl Actor {
         let before = run.phase().clone();
         let effects = self.registry.control(worktree, control, unix_now_secs())?;
         let now = match self.registry.summary(worktree) {
-            Some(summary) if control == FlowControl::TakeOver => format!(
-                "{} ({})",
-                summary.badge,
-                step_and_skill(
-                    summary.step,
-                    &summary.stage_label,
-                    summary.stage_skill.as_deref()
+            Some(summary) if control == FlowControl::TakeOver => {
+                assert!(summary.taken_over, "TakeOver leaves the flow taken over");
+                format!(
+                    "{} ({})",
+                    summary.badge,
+                    step_and_skill(
+                        summary.step,
+                        &summary.stage_label,
+                        summary.stage_skill.as_deref()
+                    )
                 )
-            ),
+            }
             Some(summary) => summary.badge,
             None => "the flow is gone".to_owned(),
         };

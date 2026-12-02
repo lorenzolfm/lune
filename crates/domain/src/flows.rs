@@ -106,8 +106,13 @@ const _: () = assert!(
     ADVICE_LEAD.len() + ADVICE_BYTES_MAX + PAGE_LEAD.len() + PULL_PAGE_BYTES_MAX + ELLIPSIS.len()
         < REASON_BYTES_MAX
 );
+const STEP_DIGITS_MAX: usize = STAGES_MAX.ilog10() as usize + 1;
 const _: () = assert!(
-    "you took over at step 16/16 ".len()
+    "you took over at step ".len()
+        + STEP_DIGITS_MAX
+        + "/".len()
+        + STEP_DIGITS_MAX
+        + " ".len()
         + NAME_BYTES_MAX
         + " (skill ".len()
         + NAME_BYTES_MAX
@@ -1630,8 +1635,12 @@ struct PauseStateOnDisk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_name: Option<String>,
     resumes: Resumes,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    taken_over: bool,
+    #[serde(
+        rename = "taken_over",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    taken_over_paused_view: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     taken_over_agent: bool,
 }
@@ -1640,7 +1649,7 @@ impl TryFrom<PauseStateOnDisk> for PauseState {
     type Error = String;
 
     fn try_from(said: PauseStateOnDisk) -> Result<PauseState, String> {
-        let take_over = match (said.taken_over, said.taken_over_agent) {
+        let take_over = match (said.taken_over_paused_view, said.taken_over_agent) {
             (false, false) => PauseTakeOver::None,
             (true, false) => PauseTakeOver::PausedView,
             (false, true) => PauseTakeOver::Agent,
@@ -1686,7 +1695,7 @@ impl From<PauseState> for PauseStateOnDisk {
             Some(step) => (step.view, Some(step.view_name), step.session_id),
             None => (None, None, None),
         };
-        let (taken_over, taken_over_agent) = match paused.take_over {
+        let (taken_over_paused_view, taken_over_agent) = match paused.take_over {
             PauseTakeOver::None => (false, false),
             PauseTakeOver::PausedView => (true, false),
             PauseTakeOver::Agent => (false, true),
@@ -1698,7 +1707,7 @@ impl From<PauseState> for PauseStateOnDisk {
             view,
             view_name,
             resumes: paused.resumes,
-            taken_over,
+            taken_over_paused_view,
             taken_over_agent,
         }
     }
@@ -2911,10 +2920,13 @@ impl FlowRun {
             }
         };
         assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
-        assert!(
-            !taken_over || badge_kind == FlowBadgeKind::Paused,
-            "only a paused flow is taken over"
-        );
+        if taken_over {
+            assert_eq!(
+                badge_kind,
+                FlowBadgeKind::Paused,
+                "only a paused flow is taken over"
+            );
+        }
         FlowSummary {
             worktree: self.worktree,
             flow_name: self.flow_name.clone(),
@@ -4318,8 +4330,11 @@ impl FlowRun {
             paused.take_over = PauseTakeOver::PausedView;
             TakeOverOpens::PausedView(view)
         } else {
-            if !paused.take_over.holds_paused_view() {
-                paused.take_over = PauseTakeOver::Agent;
+            match paused.take_over {
+                PauseTakeOver::PausedView => {}
+                PauseTakeOver::None | PauseTakeOver::Agent => {
+                    paused.take_over = PauseTakeOver::Agent;
+                }
             }
             TakeOverOpens::Agent {
                 view_name,
@@ -4328,6 +4343,10 @@ impl FlowRun {
                 after_stopping: stopped_view,
             }
         };
+        assert!(
+            paused.take_over.is_taken_over(),
+            "a take-over marks the pause taken over"
+        );
         effects.push(FlowEffect::OpenTakeOver {
             worktree: self.worktree,
             opens,
