@@ -660,7 +660,9 @@ fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result
     let mut unopened = Vec::new();
     for said in listed {
         let subfolder = Subfolder::parse(said).map_err(|why| format!("{said}: {why}"))?;
-        let folder = dir.at(&subfolder);
+        let folder = dir
+            .try_at(&subfolder)
+            .map_err(|why| format!("{said}: {why}"))?;
         if open.contains(&folder) {
             return Err(format!(
                 "{said} is said not open, and a worktree is open there"
@@ -1419,5 +1421,18 @@ mod tests {
             VIEWS_MAX + 1
         );
         assert_eq!(read(&too_many), Err(expected));
+
+        let mut overlong_unopened = kept();
+        let long_sub = "a".repeat(crate::projects::PATH_BYTES_MAX - 1);
+        let Some(api::project::Holds::Clone(clone)) = &mut overlong_unopened.holds else {
+            panic!("the project is a clone");
+        };
+        clone.listing = Some(api::project::clone::Listing::Unopened(
+            api::project::Unopened {
+                subfolders: vec![long_sub],
+            },
+        ));
+        let refused = read(&overlong_unopened).unwrap_err();
+        assert!(refused.contains("longer than"), "{refused}");
     }
 }

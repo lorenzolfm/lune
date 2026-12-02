@@ -302,6 +302,7 @@ mod tests {
                     .layout()
                     .room_for(id.view(), None, size)
                     .unwrap()
+                    .placed()
             };
             let terminal = Terminal::new(id, dir(folder), Runs::Shell);
             let open = Change::Open {

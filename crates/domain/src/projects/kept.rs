@@ -14,35 +14,123 @@ use super::{Runs, Session, Spot, Subfolder, Terminal, TerminalViewId, Used, View
 use super::{VIEWS_MAX, WORKTREES_MAX};
 use crate::agent::Harness;
 
-const VERSION: u32 = 13;
+const VERSION_FIRST: u32 = UnrootedVersion::V1 as u32;
 
-const WITHOUT_LAYOUTS: u32 = 1;
+const VERSION: u32 = LaidVersion::V13 as u32;
 
-const WITHOUT_UNRUN: u32 = 2;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchemaVersion {
+    Unrooted(UnrootedVersion),
+    Unopened(UnopenedVersion),
+    Laid(LaidVersion),
+}
 
-const WITHOUT_NAMES_OR_USE: u32 = 3;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum UnrootedVersion {
+    V1 = 1,
+    V2 = 2,
+    V3 = 3,
+    V4 = 4,
+    V5 = 5,
+}
 
-const UNROOTED: u32 = 5;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum UnopenedVersion {
+    V6 = 6,
+    V7 = 7,
+    V8 = 8,
+}
 
-const LAID_AS_VIEW: u32 = 6;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum LaidVersion {
+    V9 = 9,
+    V10 = 10,
+    V11 = 11,
+    V12 = 12,
+    V13 = 13,
+}
 
-const WITHOUT_WELCOMES: u32 = 7;
+impl SchemaVersion {
+    fn of(version: u32) -> Result<SchemaVersion, String> {
+        match version {
+            1 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V1)),
+            2 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V2)),
+            3 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V3)),
+            4 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V4)),
+            5 => Ok(SchemaVersion::Unrooted(UnrootedVersion::V5)),
+            6 => Ok(SchemaVersion::Unopened(UnopenedVersion::V6)),
+            7 => Ok(SchemaVersion::Unopened(UnopenedVersion::V7)),
+            8 => Ok(SchemaVersion::Unopened(UnopenedVersion::V8)),
+            9 => Ok(SchemaVersion::Laid(LaidVersion::V9)),
+            10 => Ok(SchemaVersion::Laid(LaidVersion::V10)),
+            11 => Ok(SchemaVersion::Laid(LaidVersion::V11)),
+            12 => Ok(SchemaVersion::Laid(LaidVersion::V12)),
+            13 => Ok(SchemaVersion::Laid(LaidVersion::V13)),
+            _ => {
+                let read = format!("this luned reads only {VERSION_FIRST} to {VERSION}");
+                Err(format!("it is of version {version}, and {read}"))
+            }
+        }
+    }
 
-const ROWS_UNOPENED: u32 = 8;
+    fn number(self) -> u32 {
+        match self {
+            SchemaVersion::Unrooted(version) => version as u32,
+            SchemaVersion::Unopened(version) => version as u32,
+            SchemaVersion::Laid(version) => version as u32,
+        }
+    }
 
-const WITHOUT_LAST_FOCUS: u32 = 9;
+    fn allows_layouts(self) -> bool {
+        !matches!(self, SchemaVersion::Unrooted(UnrootedVersion::V1))
+    }
 
-const WITHOUT_REVIEWS: u32 = 11;
+    fn allows_unrun(self) -> bool {
+        !matches!(
+            self,
+            SchemaVersion::Unrooted(UnrootedVersion::V1 | UnrootedVersion::V2)
+        )
+    }
 
-const WITHOUT_BROWSERS: u32 = 12;
+    fn allows_names_or_use(self) -> bool {
+        !matches!(
+            self,
+            SchemaVersion::Unrooted(
+                UnrootedVersion::V1 | UnrootedVersion::V2 | UnrootedVersion::V3
+            )
+        )
+    }
 
-const _: () = assert!(WITHOUT_LAYOUTS < UNROOTED);
-const _: () = assert!(UNROOTED + 1 == LAID_AS_VIEW);
-const _: () = assert!(LAID_AS_VIEW + 1 == WITHOUT_WELCOMES);
-const _: () = assert!(WITHOUT_WELCOMES <= ROWS_UNOPENED);
-const _: () = assert!(ROWS_UNOPENED + 1 == WITHOUT_LAST_FOCUS);
-const _: () = assert!(WITHOUT_LAST_FOCUS < WITHOUT_REVIEWS);
-const _: () = assert!(WITHOUT_REVIEWS <= VERSION);
+    fn allows_welcomes(self) -> bool {
+        matches!(
+            self,
+            SchemaVersion::Unopened(UnopenedVersion::V8) | SchemaVersion::Laid(_)
+        )
+    }
+
+    fn allows_last_focus(self) -> bool {
+        matches!(
+            self,
+            SchemaVersion::Laid(
+                LaidVersion::V10 | LaidVersion::V11 | LaidVersion::V12 | LaidVersion::V13
+            )
+        )
+    }
+
+    fn allows_reviews(self) -> bool {
+        matches!(
+            self,
+            SchemaVersion::Laid(LaidVersion::V12 | LaidVersion::V13)
+        )
+    }
+
+    fn allows_browsers(self) -> bool {
+        matches!(self, SchemaVersion::Laid(LaidVersion::V13))
+    }
+}
 
 const CHAR_BYTES_MAX: usize = 4;
 
@@ -345,39 +433,43 @@ pub fn parse(
     draw: &mut impl FnMut() -> io::Result<Id>,
 ) -> Result<Parsed, String> {
     let Versioned { version } = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    if !(WITHOUT_LAYOUTS..=VERSION).contains(&version) {
-        let read = format!("this luned reads only {WITHOUT_LAYOUTS} to {VERSION}");
-        return Err(format!("it is of version {version}, and {read}"));
+    let schema = SchemaVersion::of(version)?;
+    match schema {
+        SchemaVersion::Laid(laid @ (LaidVersion::V11 | LaidVersion::V12 | LaidVersion::V13)) => {
+            read_laid(laid, parsed::<Current>(text, version)?)
+        }
+        SchemaVersion::Laid(laid @ (LaidVersion::V9 | LaidVersion::V10)) => {
+            read_laid(laid, parsed::<LaidBefore>(text, version)?)
+        }
+        SchemaVersion::Unopened(unopened @ (UnopenedVersion::V7 | UnopenedVersion::V8)) => {
+            read_unopened(unopened, parsed::<Unopened>(text, version)?)
+        }
+        SchemaVersion::Unopened(UnopenedVersion::V6) => {
+            let viewed = parsed::<Viewed>(text, version)?;
+            read_unopened(
+                UnopenedVersion::V6,
+                viewed.into_iter().map(Viewed::unopened).collect(),
+            )
+        }
+        SchemaVersion::Unrooted(unrooted_version) => {
+            let kept: KeptUnrooted =
+                serde_json::from_str(text).map_err(|error| error.to_string())?;
+            assert_eq!(kept.version, version, "a file says one version");
+            let worktrees = || kept.projects.iter().flat_map(|project| &project.worktrees);
+            bounded(
+                SchemaVersion::Unrooted(unrooted_version),
+                kept.projects.len(),
+                || worktrees().map(UnrootedWorktree::counted),
+            )?;
+            let unrooted = kept.projects.into_iter().map(UnrootedProject::read);
+            let unrooted: Vec<Unrooted> = unrooted.collect::<Result<_, _>>()?;
+            let projects = root_projects(unrooted, root, draw)?;
+            Ok(Parsed {
+                projects: Projects::checked(projects)?,
+                migrated: true,
+            })
+        }
     }
-    if version > UNROOTED {
-        return match version {
-            WITHOUT_REVIEWS..=VERSION => read_laid(version, parsed::<Current>(text, version)?),
-            WITHOUT_LAST_FOCUS..WITHOUT_REVIEWS => {
-                read_laid(version, parsed::<LaidBefore>(text, version)?)
-            }
-            WITHOUT_WELCOMES..=ROWS_UNOPENED => {
-                read_unopened(version, parsed::<Unopened>(text, version)?)
-            }
-            LAID_AS_VIEW => {
-                let viewed = parsed::<Viewed>(text, version)?;
-                read_unopened(version, viewed.into_iter().map(Viewed::unopened).collect())
-            }
-            _ => unreachable!("version {version} was checked to be in (UNROOTED..=VERSION]"),
-        };
-    }
-    let kept: KeptUnrooted = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    assert_eq!(kept.version, version, "a file says one version");
-    let worktrees = || kept.projects.iter().flat_map(|project| &project.worktrees);
-    bounded(version, kept.projects.len(), || {
-        worktrees().map(UnrootedWorktree::counted)
-    })?;
-    let unrooted = kept.projects.into_iter().map(UnrootedProject::read);
-    let unrooted: Vec<Unrooted> = unrooted.collect::<Result<_, _>>()?;
-    let projects = root_projects(unrooted, root, draw)?;
-    Ok(Parsed {
-        projects: Projects::checked(projects)?,
-        migrated: true,
-    })
 }
 
 fn parsed<P: DeserializeOwned>(text: &str, version: u32) -> Result<Vec<P>, String> {
@@ -387,15 +479,10 @@ fn parsed<P: DeserializeOwned>(text: &str, version: u32) -> Result<Vec<P>, Strin
 }
 
 fn read_laid<L: KeptLaid>(
-    version: u32,
+    version: LaidVersion,
     kept: Vec<KeptProject<KeptFolderWorktree<L>, KeptCloneWorktree<L>>>,
 ) -> Result<Parsed, String> {
-    assert!(
-        version > ROWS_UNOPENED,
-        "version {version} forbids unopened clone rows"
-    );
-    assert!(version <= VERSION, "version {version} is at most {VERSION}");
-    bounded(version, kept.len(), || {
+    bounded(SchemaVersion::Laid(version), kept.len(), || {
         kept.iter().flat_map(KeptProject::counted)
     })?;
     let projects = kept.into_iter().map(KeptProject::read);
@@ -406,31 +493,32 @@ fn read_laid<L: KeptLaid>(
     })
 }
 
-fn read_unopened(version: u32, kept: Vec<Unopened>) -> Result<Parsed, String> {
-    assert!(version > UNROOTED, "version {version} is rooted");
-    assert!(
-        version <= ROWS_UNOPENED,
-        "version {version} allows unopened clone rows"
-    );
-    bounded(version, kept.len(), || {
+fn read_unopened(version: UnopenedVersion, kept: Vec<Unopened>) -> Result<Parsed, String> {
+    bounded(SchemaVersion::Unopened(version), kept.len(), || {
         kept.iter().flat_map(KeptProject::counted)
     })?;
-    let (laid, unopened) = unopened_forgotten(kept);
+    let (laid, dropped_ids) = unopened_forgotten(kept)?;
     let projects = laid.into_iter().map(KeptProject::read);
     let projects = projects.collect::<Result<_, String>>()?;
+    let projects = Projects::checked(projects)?;
+    for id in &dropped_ids {
+        if projects.holds(*id) {
+            return Err(format!("the id {id} comes twice"));
+        }
+    }
     Ok(Parsed {
-        projects: Projects::checked(projects)?,
-        migrated: unopened > 0,
+        projects,
+        migrated: !dropped_ids.is_empty(),
     })
 }
 
-fn unopened_forgotten(projects: Vec<Unopened>) -> (Vec<LaidBefore>, usize) {
+fn unopened_forgotten(projects: Vec<Unopened>) -> Result<(Vec<LaidBefore>, BTreeSet<Id>), String> {
     let projects_count = projects.len();
     assert!(
         projects_count <= PROJECTS_MAX,
         "projects stay within PROJECTS_MAX"
     );
-    let mut forgotten = 0;
+    let mut dropped_ids = BTreeSet::new();
     let mut rows_before = 0;
     let mut rows_after = 0;
     let mut laid = Vec::with_capacity(projects_count);
@@ -448,23 +536,38 @@ fn unopened_forgotten(projects: Vec<Unopened>) -> (Vec<LaidBefore>, usize) {
                     rows.len() <= WORKTREES_MAX,
                     "clone worktrees stay within WORKTREES_MAX"
                 );
+                let project_dir = Dir::parse(&dir)?;
                 rows_before += rows.len();
                 let mut kept = Vec::with_capacity(rows.len());
+                let mut seen_subfolders = BTreeSet::new();
                 for row in rows {
                     let UnopenedCloneWorktree {
                         id,
-                        name,
+                        name: row_name,
                         subfolder,
                         layout,
                         used_millis,
                     } = row;
+                    let parsed_id: WorktreeId = id.parse()?;
+                    let parsed_subfolder = Subfolder::parse(&subfolder)
+                        .map_err(|why| format!("worktree {parsed_id}: {why}"))?;
+                    let folder = project_dir.try_at(&parsed_subfolder)?;
+                    if !seen_subfolders.insert(parsed_subfolder) {
+                        return Err(format!(
+                            "{} holds two of project {name}'s worktrees",
+                            folder.0
+                        ));
+                    }
                     let Some(layout) = layout else {
-                        forgotten += 1;
+                        let _ = read_worktree(parsed_id, row_name.as_deref(), (), used_millis)?;
+                        if !dropped_ids.insert(parsed_id.id()) {
+                            return Err(format!("the id {} comes twice", parsed_id.id()));
+                        }
                         continue;
                     };
                     kept.push(KeptCloneWorktree {
                         id,
-                        name,
+                        name: row_name,
                         subfolder,
                         layout,
                         used_millis,
@@ -488,17 +591,18 @@ fn unopened_forgotten(projects: Vec<Unopened>) -> (Vec<LaidBefore>, usize) {
     );
     assert_eq!(
         rows_before,
-        rows_after + forgotten,
+        rows_after + dropped_ids.len(),
         "every clone row is either kept or forgotten"
     );
-    (laid, forgotten)
+    Ok((laid, dropped_ids))
 }
 
 fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
-    version: u32,
+    version: SchemaVersion,
     projects: usize,
     worktrees: impl Fn() -> I,
 ) -> Result<(), String> {
+    let number = version.number();
     let laid = || worktrees().filter_map(|it| it.tree);
     let nodes = || laid().flatten();
     if projects > PROJECTS_MAX {
@@ -514,10 +618,8 @@ fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
     {
         return Err(format!("it holds over {VIEWS_MAX} views"));
     }
-    if version == WITHOUT_LAYOUTS && laid().next().is_some() {
-        return Err(format!(
-            "it is of version {WITHOUT_LAYOUTS}, which holds no layouts"
-        ));
+    if !version.allows_layouts() && laid().next().is_some() {
+        return Err(format!("it is of version {number}, which holds no layouts"));
     }
     let unrun = |node: &KeptNode| {
         matches!(
@@ -528,40 +630,36 @@ fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
             })
         )
     };
-    if version <= WITHOUT_LAST_FOCUS && worktrees().any(|it| it.last_focus) {
+    if !version.allows_last_focus() && worktrees().any(|it| it.last_focus) {
         return Err(format!(
-            "it is of version {version}, which keeps no last focus"
+            "it is of version {number}, which keeps no last focus"
         ));
     }
-    if version <= WITHOUT_WELCOMES && nodes().any(|it| matches!(it, KeptNode::Welcome(_))) {
-        return Err(format!(
-            "it is of version {version}, which holds no welcome"
-        ));
+    if !version.allows_welcomes() && nodes().any(|it| matches!(it, KeptNode::Welcome(_))) {
+        return Err(format!("it is of version {number}, which holds no welcome"));
     }
-    if version <= WITHOUT_BROWSERS && nodes().any(|it| matches!(it, KeptNode::Browser(_))) {
-        return Err(format!(
-            "it is of version {version}, which holds no browser"
-        ));
+    if !version.allows_browsers() && nodes().any(|it| matches!(it, KeptNode::Browser(_))) {
+        return Err(format!("it is of version {number}, which holds no browser"));
     }
-    if version <= WITHOUT_REVIEWS && nodes().any(|it| matches!(it, KeptNode::Review(_))) {
-        return Err(format!("it is of version {version}, which holds no review"));
+    if !version.allows_reviews() && nodes().any(|it| matches!(it, KeptNode::Review(_))) {
+        return Err(format!("it is of version {number}, which holds no review"));
     }
-    if version <= WITHOUT_UNRUN && nodes().any(unrun) {
+    if !version.allows_unrun() && nodes().any(unrun) {
         return Err(format!(
-            "it is of version {version}, which holds no line left unrun"
+            "it is of version {number}, which holds no line left unrun"
         ));
     }
     let named =
         |node: &KeptNode| matches!(node, KeptNode::Terminal(KeptTerminal { name: Some(_), .. }));
-    if version <= WITHOUT_NAMES_OR_USE {
+    if !version.allows_names_or_use() {
         if nodes().any(named) {
             return Err(format!(
-                "it is of version {version}, which holds no terminal's name"
+                "it is of version {number}, which holds no terminal's name"
             ));
         }
         if worktrees().any(|it| it.used_millis.is_some()) {
             return Err(format!(
-                "it is of version {version}, which holds no worktree's use"
+                "it is of version {number}, which holds no worktree's use"
             ));
         }
     }
@@ -734,7 +832,8 @@ fn root_project(
     let root = spot.dir().clone();
     let (mut own, mut rows) = (Vec::new(), Vec::new());
     for (below, worktree) in worktrees {
-        match subfolder_holding(&root, subfolders, &dir.join(&below)) {
+        let folder = dir.try_join(&below)?;
+        match subfolder_holding(&root, subfolders, &folder) {
             Some(subfolder) => rows.push((subfolder, worktree)),
             None => own.push(worktree),
         }
@@ -759,7 +858,7 @@ fn subfolder_holding(
 ) -> Option<Subfolder> {
     let holding = subfolders
         .iter()
-        .filter(|it| root.at(it).below(folder).is_some());
+        .filter(|it| root.try_at(it).is_ok_and(|at| at.below(folder).is_some()));
     let listed = holding.max_by_key(|it| it.as_str().len()).cloned();
     listed.or_else(|| {
         let below = root.below(folder)?;
@@ -2190,5 +2289,53 @@ mod tests {
             refused.contains("worktree 0000000000000002: a use at"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn an_old_file_s_unopened_clone_rows_are_validated_before_being_forgotten() {
+        let with_row = |version: u32, extra_row: &str| {
+            format!(
+                r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
+                "dir": "/a", "holds": {{"clone": [{extra_row},
+                {{"id": "0000000000000002", "worktree": "main",
+                "layout": {{"tree": [{{"terminal": {{"id": "0000000000000003", "folder": "/a/main",
+                "runs": "shell"}}}}]}}}}]}}}}]}}"#
+            )
+        };
+        let long_sub = "a".repeat(PATH_BYTES_MAX - 1);
+        let overlong_row = format!(r#"{{"id": "0000000000000008", "worktree": "{long_sub}"}}"#);
+        let bad_rows = [
+            (r#"{"id": "not-an-id", "worktree": "old"}"#, "is no id"),
+            (
+                r#"{"id": "0000000000000002", "worktree": "old"}"#,
+                "comes twice",
+            ),
+            (
+                r#"{"id": "0000000000000008", "worktree": "main"}"#,
+                "holds two of project a's worktrees",
+            ),
+            (
+                r#"{"id": "0000000000000008", "worktree": "../bad"}"#,
+                "part",
+            ),
+            (
+                r#"{"id": "0000000000000008", "worktree": "old", "name": ""}"#,
+                "a name is empty",
+            ),
+            (
+                r#"{"id": "0000000000000008", "worktree": "old", "used_millis": 18446744073709551615}"#,
+                "a use at",
+            ),
+            (overlong_row.as_str(), "longer than"),
+        ];
+        for version in [7, 8] {
+            for (row, expected) in bad_rows {
+                let refused = parse(&with_row(version, row)).unwrap_err();
+                assert!(
+                    refused.contains(expected),
+                    "version {version}, row {row}: expected {expected:?}, got {refused:?}"
+                );
+            }
+        }
     }
 }

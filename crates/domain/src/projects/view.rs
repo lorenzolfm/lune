@@ -630,16 +630,32 @@ impl Shape {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitAt {
+    pub at: ViewId,
+    pub towards: Towards,
+}
+
+impl SplitAt {
+    #[must_use]
+    pub fn placed(self) -> Placed {
+        Placed::Beside {
+            at: self.at,
+            towards: self.towards,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placed {
     Alone(Arranged),
     Beside { at: ViewId, towards: Towards },
 }
 
 #[must_use]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Closed {
     Last,
-    Kept(ViewId),
+    Kept { laid: Laid, heir: ViewId },
 }
 
 impl Laid {
@@ -787,7 +803,7 @@ impl Laid {
     }
 
     #[must_use]
-    pub fn room_for(&self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<Placed> {
+    pub fn room_for(&self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<SplitAt> {
         assert!(
             !self.tree.holds(new),
             "view {new} is placed in a layout that holds it"
@@ -798,7 +814,7 @@ impl Laid {
         let towards = rect.longer();
         let mut ways = [towards, towards.across()].into_iter();
         let towards = ways.find(|towards| self.room_towards(at, *towards, new, size))?;
-        Some(Placed::Beside { at, towards })
+        Some(SplitAt { at, towards })
     }
 
     #[must_use]
@@ -910,13 +926,11 @@ impl Laid {
         first
     }
 
-    pub(super) fn opened(&mut self, view: View, placed: Placed, size: Size) -> Result<(), String> {
+    pub(super) fn opened(&mut self, view: View, placed: SplitAt, size: Size) -> Result<(), String> {
+        let SplitAt { at, towards } = placed;
         let id = view.id();
         let count = self.len();
         let size = self.room_in(size);
-        let Placed::Beside { at, towards } = placed else {
-            return Err("the layout holds views already".to_owned());
-        };
         if !self.tree.holds(at) {
             return Err(format!("the layout holds no view {at}"));
         }
@@ -934,20 +948,9 @@ impl Laid {
         Ok(())
     }
 
-    pub(super) fn closed(&mut self, view: ViewId) -> Closed {
+    pub(super) fn closed(mut self, view: ViewId) -> Closed {
         match self.tree.remove(view) {
-            Removed::Last => {
-                assert_eq!(
-                    self.len(),
-                    1,
-                    "the last view closed is the layout's lone view"
-                );
-                assert!(
-                    self.holds(view),
-                    "view {view} stays in its layout until the caller drops it"
-                );
-                Closed::Last
-            }
+            Removed::Last => Closed::Last,
             Removed::Out { heir, .. } => {
                 self.shape = match self.shape.last_focus() {
                     Some(focus) if focus == view => self.shape.focused_on(heir),
@@ -958,7 +961,7 @@ impl Laid {
                 assert!(self.holds(heir), "view {heir} took the room of view {view}");
                 let held = self.last_focus().is_none_or(|focus| self.holds(focus));
                 assert!(held, "a layout's last focus is a view of its own");
-                Closed::Kept(heir)
+                Closed::Kept { laid: self, heir }
             }
         }
     }
@@ -1125,7 +1128,7 @@ impl<'a> LayoutRef<'a> {
     }
 
     #[must_use]
-    pub fn room_for(self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<Placed> {
+    pub fn room_for(self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<SplitAt> {
         self.0?.room_for(new, beside, size)
     }
 
@@ -1254,7 +1257,7 @@ impl Layout {
     }
 
     #[must_use]
-    pub fn room_for(&self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<Placed> {
+    pub fn room_for(&self, new: ViewId, beside: Option<ViewId>, size: Size) -> Option<SplitAt> {
         self.as_ref().room_for(new, beside, size)
     }
 
@@ -1292,7 +1295,12 @@ impl Layout {
             (None, Placed::Beside { at, .. }) => {
                 return Err(format!("the layout is empty, and so holds no view {at}"));
             }
-            (Some(laid), placed) => laid.opened(view, placed, size)?,
+            (Some(_), Placed::Alone(_)) => {
+                return Err("the layout holds views already".to_owned());
+            }
+            (Some(laid), Placed::Beside { at, towards }) => {
+                laid.opened(view, SplitAt { at, towards }, size)?;
+            }
         }
         assert!(self.holds(id), "view {id} is in the layout it opened in");
         assert_eq!(self.len(), count + 1, "a layout opens one view at a time");
@@ -1300,13 +1308,13 @@ impl Layout {
     }
 
     pub(super) fn closed(&mut self, view: ViewId) -> Option<ViewId> {
-        let laid = self.0.as_mut().expect("a closed view is in the layout");
+        let laid = self.0.take().expect("a closed view is in the layout");
         let heir = match laid.closed(view) {
-            Closed::Last => {
-                self.0 = None;
-                None
+            Closed::Last => None,
+            Closed::Kept { laid, heir } => {
+                self.0 = Some(laid);
+                Some(heir)
             }
-            Closed::Kept(heir) => Some(heir),
         };
         assert!(!self.holds(view), "view {view} left its layout");
         assert_eq!(
