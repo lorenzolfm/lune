@@ -882,6 +882,13 @@ pub enum Chained {
     Done(Done),
 }
 
+#[derive(Debug)]
+pub enum ChainTarget {
+    Palette,
+    Project(ProjectRow),
+    Worktree { place: WorktreePlace, name: String },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Says<'a> {
     Hint(&'static str),
@@ -898,7 +905,7 @@ impl Chain {
     }
 
     #[must_use]
-    pub fn of(context: &Context, action: Action) -> Option<Chain> {
+    pub fn of(context: &Context, action: Action) -> Option<(Chain, ChainTarget)> {
         Chain::offered(&context.offer(action)?)
     }
 
@@ -917,10 +924,27 @@ impl Chain {
         self.typing.launches_agent()
     }
 
-    fn offered(offer: &Offer<'_>) -> Option<Chain> {
+    fn offered(offer: &Offer<'_>) -> Option<(Chain, ChainTarget)> {
         match offer {
-            Offer::NewWorktree(project) => Some(Chain::branch(*project)),
-            Offer::Typed(typing) => Some(Chain::new(typing.clone(), String::new())),
+            Offer::NewWorktree(project) => Some((
+                Chain::branch(project.id()),
+                ChainTarget::Project((*project).clone()),
+            )),
+            Offer::RenameProject(project) => Some((
+                Chain::rename(Renames::Project(project.id())),
+                ChainTarget::Project((*project).clone()),
+            )),
+            Offer::RenameWorktree(worktree) => Some((
+                Chain::rename(Renames::Worktree(worktree.place.worktree)),
+                ChainTarget::Worktree {
+                    place: worktree.place.clone(),
+                    name: worktree.name.clone(),
+                },
+            )),
+            Offer::Typed(typing) => Some((
+                Chain::new(typing.clone(), String::new()),
+                ChainTarget::Palette,
+            )),
             Offer::FlowStartPr { .. }
             | Offer::FlowControl(..)
             | Offer::SearchSkills(_)
@@ -1189,7 +1213,9 @@ enum Offer<'t> {
     NewWelcome(WorktreeId, Option<ViewKey>),
     NewReview(WorktreeId, Option<ViewKey>),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
-    NewWorktree(ProjectId),
+    NewWorktree(&'t ProjectRow),
+    RenameProject(&'t ProjectRow),
+    RenameWorktree(&'t WorktreeRow),
     OpenWorktree(ProjectRow),
     Typed(Typing),
     CloseView(ViewAt<'t>),
@@ -1508,21 +1534,17 @@ impl Context {
                 Focus::Machine | Focus::Project(_) => return None,
             },
             Action::Worktrees => Offer::Shortcut(Shortcut::Worktrees),
-            Action::NewWorktree => Offer::NewWorktree(self.project()?.id()),
+            Action::NewWorktree => Offer::NewWorktree(self.project_row()?),
             Action::OpenWorktree => Offer::OpenWorktree(self.project()?),
             Action::WorktreeFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Worktree,
                 from: self.link_dir(),
             }),
-            Action::RenameWorktree => Offer::Typed(Typing::Rename(Renames::Worktree(
-                self.worktree_row()?.place.worktree,
-            ))),
+            Action::RenameWorktree => Offer::RenameWorktree(self.worktree_row()?),
             Action::CloseWorktree => Offer::CloseWorktree(self.worktree_row()?),
             Action::DeleteMerged => Offer::DeleteMerged(self.merged_in()?),
             Action::Projects => Offer::Shortcut(Shortcut::Projects),
-            Action::RenameProject => {
-                Offer::Typed(Typing::Rename(Renames::Project(self.project()?.id())))
-            }
+            Action::RenameProject => Offer::RenameProject(self.project_row()?),
             Action::CloseProject => Offer::CloseProject(self.project_row()?.listed()),
             Action::ShipFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Ship,
@@ -2660,9 +2682,23 @@ impl InteractiveMenu {
             Offer::NewWorktree(project) => stays(
                 InteractiveStage::Typing {
                     keys,
-                    chain: Chain::branch(project),
+                    chain: Chain::branch(project.id()),
                 },
-                Wants::Cloned(project),
+                Wants::Cloned(project.id()),
+            ),
+            Offer::RenameProject(project) => stays(
+                InteractiveStage::Typing {
+                    keys,
+                    chain: Chain::rename(Renames::Project(project.id())),
+                },
+                Wants::Nothing,
+            ),
+            Offer::RenameWorktree(worktree) => stays(
+                InteractiveStage::Typing {
+                    keys,
+                    chain: Chain::rename(Renames::Worktree(worktree.place.worktree)),
+                },
+                Wants::Nothing,
             ),
             Offer::OpenWorktree(project) => {
                 Did::Closed(Done::OpenWorktree(context.machine().clone(), project))

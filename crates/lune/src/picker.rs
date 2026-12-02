@@ -31,7 +31,9 @@ use crate::close::{self, Act, Plan};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::host::{Event, Events};
 use crate::machines::Machine;
-use crate::menu::{self, Chain, Chained, Context, Done, Focus, Hint, Origin, Pull, Pulls};
+use crate::menu::{
+    self, Chain, ChainTarget, Chained, Context, Done, Focus, Hint, Origin, Pull, Pulls,
+};
 use crate::moonlight;
 use crate::projected::{self, Projected};
 use crate::reach::{self, Luned};
@@ -381,7 +383,7 @@ pub enum Picked {
 pub enum Heard {
     Peek {
         on: Machine,
-        session: Listed,
+        project: ProjectId,
         asked: Option<TerminalKey>,
         peek: Result<(u32, ScreenDump), String>,
     },
@@ -401,7 +403,7 @@ pub enum Heard {
 pub enum Ask {
     Peek {
         on: Machine,
-        session: Listed,
+        project: ProjectId,
         asked: Option<TerminalKey>,
     },
     Repositories {
@@ -416,9 +418,9 @@ pub enum Ask {
 
 fn refused_heard(ask: Ask, why: String) -> Heard {
     match ask {
-        Ask::Peek { on, session, asked } => Heard::Peek {
+        Ask::Peek { on, project, asked } => Heard::Peek {
             on,
-            session,
+            project,
             asked,
             peek: Err(why),
         },
@@ -442,17 +444,17 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Opt
     };
     let fallback = ask.clone();
     let hear: Box<dyn FnOnce() -> Heard + Send> = match ask {
-        Ask::Peek { on, session, asked } => {
+        Ask::Peek { on, project, asked } => {
             let terminal = match asked {
                 Some(terminal) => projected::route_terminal(&on, terminal),
-                None => projected.whole(&on, &session),
+                None => projected.whole(&on, project),
             };
             Box::new(move || {
                 let peek = terminal
                     .and_then(|key| screens::terminal(key).map(|screen| (key.id.get(), screen)));
                 Heard::Peek {
                     on,
-                    session,
+                    project,
                     asked,
                     peek,
                 }
@@ -799,15 +801,8 @@ enum Stage {
     Chain {
         chain: Chain,
         on: Machine,
-        aimed: Aimed,
+        aimed: ChainTarget,
     },
-}
-
-#[derive(Debug)]
-enum Aimed {
-    Palette,
-    Project(ProjectRow),
-    Worktree { place: WorktreePlace, name: String },
 }
 
 enum RenameRow<'a> {
@@ -918,7 +913,7 @@ impl Contents {
     }
 }
 
-type Looked = (Machine, Listed, Option<TerminalKey>);
+type Looked = (Machine, ProjectId, Option<TerminalKey>);
 
 type Located = (Machine, Directory);
 
@@ -1168,7 +1163,7 @@ impl Picker {
         match heard {
             Heard::Peek {
                 on,
-                session,
+                project,
                 asked,
                 peek,
             } => {
@@ -1176,7 +1171,7 @@ impl Picker {
                     Ok((_, dump)) => Peek::of(&dump),
                     Err(why) => Peek::Failed(why),
                 };
-                self.peeks.insert((on, session, asked), peek);
+                self.peeks.insert((on, project, asked), peek);
             }
             Heard::Repositories { on, ask, found } => {
                 if !matches!(self.lookups.get(&on), Some(Lookup::Asking(asked)) if *asked == ask) {
@@ -1294,7 +1289,7 @@ impl Picker {
             Pick::Key(key) => return self.key(&key),
             Pick::Row(row) => row,
         };
-        let at = self.rows().rows.iter().position(|it| it.key == row);
+        let at = self.rows().rows.iter().position(|it| it.key.same(&row));
         let Some(at) = at.filter(|_| self.picks()) else {
             return Picked::Nothing;
         };
@@ -1365,8 +1360,8 @@ impl Picker {
                     self.peeks.clear();
                 }
                 self.peeks.insert(looked.clone(), Peek::Reading);
-                let (on, session, asked) = looked;
-                self.asking.push(Ask::Peek { on, session, asked });
+                let (on, project, asked) = looked;
+                self.asking.push(Ask::Peek { on, project, asked });
             }
             Preview::Dir((on, path)) => {
                 if self.contents.len() >= PEEKS_MAX {
@@ -1441,12 +1436,12 @@ impl Picker {
         };
         if let Stage::Chain { chain, on, aimed } = &self.stage {
             let aimed = match aimed {
-                Aimed::Palette => self.aimed_at(),
-                Aimed::Project(project) => {
+                ChainTarget::Palette => self.aimed_at(),
+                ChainTarget::Project(project) => {
                     let named = self.housed(on, project).map_or(project, |it| &it.project);
                     there(named.listed().name().as_str(), on)
                 }
-                Aimed::Worktree { place, name } => {
+                ChainTarget::Worktree { place, name } => {
                     let worktree = self.worktree(on, place);
                     there(worktree.map_or(name.as_str(), |it| it.named.name()), on)
                 }
@@ -1650,7 +1645,9 @@ impl Picker {
                 Picked::Nothing
             }
             KeyCode::Char('r') if control => {
-                self.rename();
+                if let Some(stage) = self.rename_stage() {
+                    self.stage = stage;
+                }
                 Picked::Nothing
             }
             KeyCode::Enter => self.enter(),
@@ -1733,7 +1730,7 @@ impl Picker {
             Key::Project { on, project, lone } => match lone {
                 Lone::Clone => {
                     let (chain, on) = (Chain::branch(project.id()), on.clone());
-                    let aimed = Aimed::Project(project.clone());
+                    let aimed = ChainTarget::Project(project.clone());
                     self.stage = Stage::Chain { chain, on, aimed };
                     Picked::Nothing
                 }
@@ -1863,17 +1860,8 @@ impl Picker {
             self.error = Some(why);
             return Picked::Nothing;
         }
-        if let Some(chain) = Chain::of(&self.palette.context, action) {
+        if let Some((chain, aimed)) = Chain::of(&self.palette.context, action) {
             let on = self.palette.context.machine().clone();
-            let aimed = match action {
-                Action::RenameProject => Aimed::Project(
-                    self.palette
-                        .context
-                        .project()
-                        .expect("RenameProject chains only when palette context has a project"),
-                ),
-                _ => Aimed::Palette,
-            };
             self.stage = Stage::Chain { chain, on, aimed };
             return Picked::Nothing;
         }
@@ -2118,35 +2106,30 @@ impl Picker {
         }
     }
 
-    fn rename(&mut self) {
-        assert!(
-            matches!(self.stage, Stage::Search),
-            "Ctrl r chains from the list alone"
-        );
-        let (on, renames, aimed) = match self.rename_row() {
-            Some(RenameRow::Worktree(on, place)) => {
+    fn rename_stage(&self) -> Option<Stage> {
+        let (on, renames, aimed) = match self.rename_row()? {
+            RenameRow::Worktree(on, place) => {
                 let name = self.row_worktree(on, place).named.name().to_owned();
                 let renames = menu::Renames::Worktree(place.worktree);
                 (
                     on.clone(),
                     renames,
-                    Aimed::Worktree {
+                    ChainTarget::Worktree {
                         place: place.clone(),
                         name,
                     },
                 )
             }
-            Some(RenameRow::Project(on, project)) => {
+            RenameRow::Project(on, project) => {
                 let renames = menu::Renames::Project(project.id());
-                (on.clone(), renames, Aimed::Project(project.clone()))
+                (on.clone(), renames, ChainTarget::Project(project.clone()))
             }
-            None => return,
         };
-        self.stage = Stage::Chain {
+        Some(Stage::Chain {
             chain: Chain::rename(renames),
             on,
             aimed,
-        };
+        })
     }
 
     fn taken(&self, on: &Machine) -> Vec<&str> {
@@ -2398,12 +2381,12 @@ impl Picker {
         let preview = match selected.map(|row| &row.key) {
             Some(Key::Worktree { on, place }) => {
                 let focus = self.focus(on, self.row_worktree(on, place));
-                let looked = |focus| (on.clone(), place.project.listed().clone(), Some(focus));
+                let looked = |focus| (on.clone(), place.project.id(), Some(focus));
                 focus.map(|focus| Preview::Screen(looked(focus)))
             }
             Some(Key::Agent { on, place }) => Some(Preview::Screen((
                 on.clone(),
-                place.listed().clone(),
+                place.listed().project(),
                 Some(place.terminal()),
             ))),
             Some(Key::Housed { on, dir, .. }) => Some(Preview::Dir((on.clone(), dir.into()))),
@@ -2915,7 +2898,7 @@ impl Picker {
                     framed(buffer, area, &title, &right, lines);
                     return cadence;
                 };
-                let looked = (on.clone(), place.project.listed().clone(), Some(focus));
+                let looked = (on.clone(), place.project.id(), Some(focus));
                 (title, right, Line::from(caption), looked)
             }
             Key::Domain(_) | Key::Action(_) | Key::Pasted { .. } => {
@@ -2944,7 +2927,7 @@ impl Picker {
                         Span::styled(seated.dir.clone(), grey),
                     ]);
                 }
-                let looked = (on.clone(), place.listed().clone(), Some(place.terminal()));
+                let looked = (on.clone(), place.listed().project(), Some(place.terminal()));
                 (
                     row.shown().to_owned(),
                     String::new(),
@@ -3123,14 +3106,19 @@ impl Picker {
                 hints.push((Hint::Esc, if domain.is_some() { "Back" } else { "Close" }));
                 hints
             }
-            (Stage::Search, Mode::Browse(Browse::Worktrees { .. })) => vec![
-                (Hint::Moves, "Move"),
-                (Hint::Enter, "Go"),
-                (Hint::Tab, BrowseKind::Worktrees.next().title()),
-                (Hint::Ctrl('r'), "Rename"),
-                (Hint::Delete, "Close it"),
-                (Hint::Esc, "Close"),
-            ],
+            (Stage::Search, Mode::Browse(Browse::Worktrees { .. })) => {
+                let mut hints = vec![
+                    (Hint::Moves, "Move"),
+                    (Hint::Enter, "Go"),
+                    (Hint::Tab, BrowseKind::Worktrees.next().title()),
+                ];
+                if self.rename_row().is_some() {
+                    hints.push((Hint::Ctrl('r'), "Rename"));
+                }
+                hints.push((Hint::Delete, "Close it"));
+                hints.push((Hint::Esc, "Close"));
+                hints
+            }
             (Stage::Search, Mode::Browse(Browse::Agents)) => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Enter, "Go"),
@@ -5130,26 +5118,26 @@ mod tests {
     #[test]
     fn the_preview_shows_the_terminal_lune_is_on_else_the_worktree_s_first() {
         let mut picker = opened(works());
-        let peek = |session: Listed, view| Ask::Peek {
+        let peek = |project: ProjectId, view| Ask::Peek {
             on: Machine::Local,
-            session,
+            project,
             asked: Some(terminal_key(view)),
         };
         let due = picker.due().unwrap();
         picker.ticked(due.checked_sub(Duration::from_millis(1)).unwrap());
         assert_eq!(picker.asks(), [] as [Ask; 0]);
         picker.ticked(due);
-        let web = || api().project.listed().clone();
-        assert_eq!(picker.asks(), [peek(web(), 4)]);
+        let web = api().project.id();
+        assert_eq!(picker.asks(), [peek(web, 4)]);
         assert_eq!(picker.due(), None);
         press(&mut picker, KeyCode::Up);
         picker.ticked(picker.due().unwrap());
-        let lune = || fix().project.listed().clone();
-        assert_eq!(picker.asks(), [peek(lune(), 3)]);
+        let lune = fix().project.id();
+        assert_eq!(picker.asks(), [peek(lune, 3)]);
         press(&mut picker, KeyCode::Down);
         press(&mut picker, KeyCode::Down);
         picker.ticked(picker.due().unwrap());
-        assert_eq!(picker.asks(), [peek(lune(), 1)]);
+        assert_eq!(picker.asks(), [peek(lune, 1)]);
         press(&mut picker, KeyCode::Down);
         assert_eq!(picker.due(), None);
         let (_, preview) = parts();
@@ -5168,10 +5156,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\r\n");
         let peek = Ok((4, dump(20, 45, &format!("{dumped}\r\n\r\n\r\n"))));
-        let (session, asked) = (api().project.listed().clone(), Some(terminal_key(4)));
+        let (project, asked) = (api().project.id(), Some(terminal_key(4)));
         picker.heard(Heard::Peek {
             on: Machine::Local,
-            session,
+            project,
             asked,
             peek,
         });
@@ -5252,32 +5240,32 @@ mod tests {
     fn the_preview_of_another_machine_s_worktree_is_its_screen_there() {
         let mut picker = opened(machines());
         picker.ticked(picker.due().unwrap());
-        let session = place("api", 4, 1).project.listed().clone();
+        let project = place("api", 4, 1).project.id();
         let asked = Some(terminal_key(6));
         assert_eq!(
             picker.asks(),
             [Ask::Peek {
                 on: nixos(),
-                session: session.clone(),
+                project,
                 asked
             }]
         );
-        let peek = |on, session, screen: &str| {
+        let peek = |on, project, screen: &str| {
             let peek = Ok((6, dump(20, 4, screen)));
             Heard::Peek {
                 on,
-                session,
+                project,
                 asked,
                 peek,
             }
         };
         let shown = |picker: &Picker| text(&drawn(picker), parts().1);
-        picker.heard(peek(Machine::Local, session.clone(), "here"));
+        picker.heard(peek(Machine::Local, project, "here"));
         assert_eq!(
             shown(&picker)[..3],
             ["nixos · /home/you/gateway", "", "reading…"]
         );
-        picker.heard(peek(nixos(), session, "there"));
+        picker.heard(peek(nixos(), project, "there"));
         assert_eq!(
             shown(&picker)[..3],
             ["nixos · /home/you/gateway", "", "there"]
@@ -5288,10 +5276,10 @@ mod tests {
     fn a_preview_that_failed_is_asked_for_again_as_the_highlight_comes_back() {
         let mut picker = opened(works());
         picker.ticked(picker.due().unwrap());
-        let (session, asked) = (api().project.listed().clone(), Some(terminal_key(4)));
+        let (project, asked) = (api().project.id(), Some(terminal_key(4)));
         let peek = || Ask::Peek {
             on: Machine::Local,
-            session: session.clone(),
+            project,
             asked,
         };
         assert_eq!(picker.asks(), [peek()]);
@@ -5299,7 +5287,7 @@ mod tests {
         let on = Machine::Local;
         picker.heard(Heard::Peek {
             on,
-            session: session.clone(),
+            project,
             asked,
             peek: failed,
         });
@@ -5974,11 +5962,11 @@ mod tests {
     #[test]
     fn a_peek_at_another_machine_s_view_is_not_done_yet() {
         let projected = Projected::default();
-        let session = Listed::new_project("work", 7);
+        let project = ProjectId::of(7).unwrap();
         let far = Machine::Remote("far".parse().unwrap());
         let peek = Ask::Peek {
             on: far,
-            session,
+            project,
             asked: Some(terminal_key(4)),
         };
         let peeked = asked(peek, &projected);
@@ -6700,6 +6688,118 @@ mod tests {
                 Machine::Local,
                 menu::Rename::Project(project("lune", 1).id(), lunar)
             )
+        );
+    }
+
+    #[test]
+    fn preview_cache_and_row_clicks_survive_a_project_rename() {
+        let listing = |name: &str| Listing {
+            shelves: vec![shelved(
+                Machine::Local,
+                vec![housed(
+                    name,
+                    1,
+                    vec![worktree(worktree_id(1, 1), "fix", Some(50), &[4])],
+                )],
+            )],
+            ..Listing::default()
+        };
+        let mut picker = opened(listing("lune"));
+        let stale_key = picker.rows().selected().unwrap().key.clone();
+        picker.ticked(picker.due().unwrap());
+        let project_id = project("lune", 1).id();
+        assert_eq!(
+            picker.asks(),
+            [Ask::Peek {
+                on: Machine::Local,
+                project: project_id,
+                asked: Some(terminal_key(4)),
+            }]
+        );
+        picker.heard(Heard::Peek {
+            on: Machine::Local,
+            project: project_id,
+            asked: Some(terminal_key(4)),
+            peek: Ok((4, dump(20, 4, "hello"))),
+        });
+
+        picker.listed(listing("moon"));
+        assert_eq!(
+            picker.due(),
+            None,
+            "preview cache keeps the peek across rename"
+        );
+        let (_, preview) = parts();
+        let shown = text(&drawn(&picker), preview);
+        assert_eq!(shown[2], "hello");
+
+        assert_eq!(
+            picker.click(Pick::Row(stale_key)),
+            Picked::Go {
+                on: Machine::Local,
+                place: Place::Worktree(WorktreePlace {
+                    project: project("moon", 1),
+                    worktree: worktree_id(1, 1),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn palette_worktree_rename_and_new_worktree_name_their_targets() {
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "worktree");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "rename");
+        assert_eq!(keyed_action(&picker).0, "Rename…");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let rule = text(&drawn(&picker), Rect::new(0, 0, 200, 50)).join(" ");
+        assert!(
+            rule.contains("─ fix ─") && !rule.contains("terminal"),
+            "palette worktree rename names the worktree, not the terminal: {rule}"
+        );
+        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
+
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "worktree");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "new");
+        assert_eq!(keyed_action(&picker).0, "New…");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let rule = text(&drawn(&picker), Rect::new(0, 0, 200, 50)).join(" ");
+        assert!(
+            rule.contains("─ lune ─") && !rule.contains("terminal"),
+            "palette new worktree names the project, not the terminal: {rule}"
+        );
+    }
+
+    #[test]
+    fn worktrees_picker_shows_rename_hint_only_on_renameable_rows() {
+        let mut picker = opened(works());
+        assert!(
+            picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            "a worktree row offers Ctrl r: {:?}",
+            picker.keys()
+        );
+        typed(&mut picker, "new-branch");
+        assert!(
+            !picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            "a typed new branch does not offer Ctrl r: {:?}",
+            picker.keys()
+        );
+
+        let empty_machine = Listing {
+            shelves: vec![
+                shelved(Machine::Local, Vec::new()),
+                shelved(nixos(), Vec::new()),
+            ],
+            ..two_machines()
+        };
+        let machine_picker = opened(empty_machine);
+        assert!(
+            !machine_picker.keys().contains(&(Hint::Ctrl('r'), "Rename")),
+            "a machine row does not offer Ctrl r: {:?}",
+            machine_picker.keys()
         );
     }
 }

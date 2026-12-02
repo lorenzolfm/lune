@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
+use lune_domain::projects::ProjectId;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::program_status::Message;
 use lune_protocol::said::Said;
@@ -14,7 +15,7 @@ use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
 use crate::picker::{Here, Seated};
-use crate::sidebar::{Listed, TerminalPlace, ViewPlace};
+use crate::sidebar::{TerminalPlace, ViewPlace};
 
 pub const HELD: Duration = Duration::from_secs(6);
 
@@ -116,8 +117,8 @@ pub enum Act {
 pub enum Reach {
     Heard {
         agents: Vec<Seated>,
-        listed: Vec<Listed>,
-        unlisted: Vec<Listed>,
+        listed: Vec<ProjectId>,
+        unlisted: Vec<ProjectId>,
     },
     Away,
 }
@@ -362,7 +363,7 @@ impl Followed {
 #[derive(Debug, Default)]
 pub struct Alerts {
     followed: HashMap<Key, Followed>,
-    listed: HashMap<Machine, HashSet<Listed>>,
+    listed: HashMap<Machine, HashSet<ProjectId>>,
     numbered: u64,
     focused: bool,
 }
@@ -438,7 +439,7 @@ impl Alerts {
                 } else {
                     let placed = before
                         .as_ref()
-                        .is_some_and(|was| was.contains(place.listed()));
+                        .is_some_and(|was| was.contains(&place.listed().project()));
                     let state = State::new(doing, now, !placed);
                     self.followed.insert(
                         key.clone(),
@@ -455,7 +456,7 @@ impl Alerts {
             self.followed.retain(|key, followed| {
                 let ended = key.on == on
                     && !running.contains(key)
-                    && !unlisted.contains(followed.place.listed());
+                    && !unlisted.contains(&followed.place.listed().project());
                 if ended && followed.state.is_up() {
                     acts.push(Act::Close(key.clone()));
                 }
@@ -775,8 +776,8 @@ mod tests {
     use super::*;
     use crate::sidebar::Mark;
 
-    fn work() -> Listed {
-        Listed::new_project("work", 10)
+    fn work() -> ProjectId {
+        ProjectId::of(10).expect("non-zero project id")
     }
 
     fn place(view: u32) -> TerminalPlace {
@@ -907,6 +908,47 @@ mod tests {
         let again = here(vec![seated(2, Doing::Idle)]);
         assert_eq!(alerts.heard(again, now), [], "it is as it was");
         assert_eq!(closes(&alerts.heard(here(Vec::new()), now)), [key(2)]);
+    }
+
+    #[test]
+    fn renaming_a_project_keeps_alert_placement_and_unlisted_tracking_by_project_id() {
+        let mut alerts = Alerts::default();
+        let now = Instant::now();
+        let renamed_agent = |pid: u32, name: &str, doing: Doing| Seated {
+            place: TerminalPlace::new_in(name, 10, 1, pid),
+            ..seated(pid, doing)
+        };
+
+        assert_eq!(alerts.heard(here(Vec::new()), now), []);
+        let acts = alerts.heard(
+            here(vec![renamed_agent(
+                1,
+                "renamed",
+                waits(Wait::Permission, 5),
+            )]),
+            now,
+        );
+        assert_eq!(acts, []);
+        let due = alerts
+            .due()
+            .expect("renamed project stays seen so a new wait arms");
+        let acts = alerts.ticked(due);
+        assert_eq!(reads(&acts), [(1, Want::Wait(Wait::Permission))]);
+        shown(&mut alerts, &acts);
+
+        let unlisted = vec![(
+            Machine::Local,
+            Reach::Heard {
+                agents: Vec::new(),
+                listed: Vec::new(),
+                unlisted: vec![work()],
+            },
+        )];
+        assert_eq!(
+            alerts.heard(unlisted, now),
+            [],
+            "an unlisted project keeps its followed alert across rename"
+        );
     }
 
     #[test]

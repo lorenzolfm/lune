@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::{
-    Change, Closing, Dir, Made, MoveTo, Parsed, Projects, ReviveWorktree, parse, written,
+    Change, Closing, Dir, Made, MoveTo, Parsed, ProjectId, Projects, ReviveWorktree, parse, written,
 };
 use lune_domain::projects::{FILE_BYTES_MAX, PATH_BYTES_MAX};
 use lune_domain::projects::{Refused, Relaid, Size, Spot, TerminalViewId, ViewId, WorktreeId};
@@ -64,9 +64,82 @@ impl Revision {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Project(ProjectId),
+    Worktree {
+        worktree: WorktreeId,
+        opened: Option<ViewId>,
+    },
+    Found {
+        worktree: WorktreeId,
+        opened: Option<Opened>,
+    },
+    Taken {
+        worktree: WorktreeId,
+        opened: Option<ViewId>,
+    },
+    Untaken {
+        opened: Option<ViewId>,
+    },
+}
+
+impl Outcome {
+    #[must_use]
+    pub fn of_made(made: Option<Made>) -> Outcome {
+        match made {
+            None => Outcome::Done,
+            Some(Made::Project(project)) => Outcome::Project(project),
+            Some(Made::Worktree(worktree)) => Outcome::Worktree {
+                worktree,
+                opened: None,
+            },
+            Some(Made::Found(worktree)) => Outcome::Found {
+                worktree,
+                opened: None,
+            },
+            Some(Made::Taken(worktree)) => Outcome::Taken {
+                worktree,
+                opened: None,
+            },
+            Some(Made::Untaken) => Outcome::Untaken { opened: None },
+        }
+    }
+
+    #[must_use]
+    pub fn to_api(
+        self,
+    ) -> (
+        Option<api::change_projects_response::Made>,
+        Option<api::change_projects_response::Opened>,
+    ) {
+        use api::change_projects_response::Made as Said;
+        match self {
+            Outcome::Done => (None, None),
+            Outcome::Project(project) => (Some(Said::Project(project.get())), None),
+            Outcome::Worktree { worktree, opened } => (
+                Some(Said::Worktree(worktree.get())),
+                opened.map(Opened::View).map(Opened::to_api),
+            ),
+            Outcome::Found { worktree, opened } => (
+                Some(Said::Found(worktree.get())),
+                opened.map(Opened::to_api),
+            ),
+            Outcome::Taken { worktree, opened } => (
+                Some(Said::Taken(worktree.get())),
+                opened.map(Opened::View).map(Opened::to_api),
+            ),
+            Outcome::Untaken { opened } => (
+                Some(Said::Untaken(())),
+                opened.map(Opened::View).map(Opened::to_api),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct Changed {
-    pub made: Option<Made>,
-    pub opened: Option<Opened>,
+    pub outcome: Outcome,
     pub kept: Revision,
 }
 

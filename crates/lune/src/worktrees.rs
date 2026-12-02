@@ -206,7 +206,13 @@ fn change_answered<E: From<Unchanged>>(
 }
 
 fn changed_on(path: &Path, on: Option<On>, change: Change) -> Result<Option<Made>, Unchanged> {
-    change_answered(path, on, change, Unchanged::of_asked).map(|answered| answered.made)
+    let answered = change_answered(path, on, change, Unchanged::of_asked)?;
+    if let Some(opened) = answered.opened {
+        return Err(Unchanged::InDoubt(format!(
+            "lune can't read luned's answer {opened:?} when nothing should be opened"
+        )));
+    }
+    Ok(answered.made)
 }
 
 fn add_project(path: &Path, dir: &str, name: Option<&str>) -> Result<ProjectId, Unadded> {
@@ -705,11 +711,14 @@ pub fn real(cwd: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(cwd).map_err(|error| format!("{}: {error}", cwd.display()))
 }
 
-fn unmade(made: Option<Made>) -> Result<(), Unchanged> {
-    match made {
-        None => Ok(()),
-        Some(made) => Err(Unchanged::InDoubt(format!(
+fn unmade(answered: ChangeProjectsResponse) -> Result<(), Unchanged> {
+    match (answered.made, answered.opened) {
+        (None, None) => Ok(()),
+        (Some(made), _) => Err(Unchanged::InDoubt(format!(
             "lune can't read luned's answer {made:?} when nothing should be made"
+        ))),
+        (None, Some(opened)) => Err(Unchanged::InDoubt(format!(
+            "lune can't read luned's answer {opened:?} when nothing should be opened"
         ))),
     }
 }
@@ -721,10 +730,11 @@ pub fn renamed_project(
     to: &ProjectName,
 ) -> Result<(), Unchanged> {
     let (project, to) = (project.get(), to.as_str().to_owned());
-    changed_on(
+    change_answered(
         path,
         on(machine),
         Change::RenameProject(RenameProject { project, to }),
+        Unchanged::of_asked,
     )
     .and_then(unmade)
 }
@@ -737,7 +747,13 @@ pub fn renamed_worktree(
 ) -> Result<(), Unchanged> {
     let (worktree, to) = (worktree.get(), to.map(|to| to.as_str().to_owned()));
     let renames = luned::api::change_projects_request::RenameWorktree { worktree, to };
-    changed_on(path, on(machine), Change::RenameWorktree(renames)).and_then(unmade)
+    change_answered(
+        path,
+        on(machine),
+        Change::RenameWorktree(renames),
+        Unchanged::of_asked,
+    )
+    .and_then(unmade)
 }
 
 pub fn renamed_terminal(
@@ -747,10 +763,11 @@ pub fn renamed_terminal(
     to: Option<&Name>,
 ) -> Result<(), Unchanged> {
     let (terminal, to) = (terminal.get(), to.map(|to| to.as_str().to_owned()));
-    changed_on(
+    change_answered(
         path,
         on(machine),
         Change::RenameTerminal(RenameTerminal { terminal, to }),
+        Unchanged::of_asked,
     )
     .and_then(unmade)
 }
@@ -1046,12 +1063,26 @@ mod tests {
     }
 
     #[test]
-    fn unmade_accepts_none_and_rejects_any_made_reply() {
-        assert_eq!(unmade(None), Ok(()));
+    fn unmade_accepts_empty_reply_and_rejects_made_or_opened_replies() {
+        use luned::api::change_projects_response::Opened as Said;
+
+        let answer = |made, opened| ChangeProjectsResponse {
+            made,
+            kept: None,
+            opened,
+        };
+        assert_eq!(unmade(answer(None, None)), Ok(()));
         for reply in [Made::Project(1), Made::Worktree(2), Made::Found(3)] {
-            let error = unmade(Some(reply)).unwrap_err();
+            let error = unmade(answer(Some(reply), None)).unwrap_err();
             assert!(
                 matches!(error, Unchanged::InDoubt(ref why) if why.contains("nothing should be made")),
+                "{error:?}"
+            );
+        }
+        for opened in [Said::View(9), Said::Unopened("no terminal".to_owned())] {
+            let error = unmade(answer(None, Some(opened))).unwrap_err();
+            assert!(
+                matches!(error, Unchanged::InDoubt(ref why) if why.contains("nothing should be opened")),
                 "{error:?}"
             );
         }

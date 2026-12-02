@@ -192,14 +192,12 @@ pub struct Listed {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProjectRow {
     listed: Listed,
-    id: ProjectId,
 }
 
 impl ProjectRow {
     #[must_use]
     pub fn of(listed: Listed) -> Self {
-        let id = listed.project();
-        ProjectRow { listed, id }
+        ProjectRow { listed }
     }
 
     #[must_use]
@@ -209,7 +207,7 @@ impl ProjectRow {
 
     #[must_use]
     pub fn id(&self) -> ProjectId {
-        self.id
+        self.listed.project()
     }
 
     #[cfg(test)]
@@ -4767,7 +4765,7 @@ impl SidebarState {
             let listed = seen
                 .projects
                 .iter()
-                .map(|known| known.listed().clone())
+                .map(|known| known.project.id())
                 .collect();
             Reach::Heard {
                 agents,

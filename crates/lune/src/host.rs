@@ -188,13 +188,16 @@ const WAITS: &str = "ends once the changes it sent are done; Ctrl c ends it now"
 
 const MOVERS_MAX: usize = luned::HOSTS_MAX + 1;
 
+const RENAMERS_MAX: usize = luned::HOSTS_MAX + 1;
+
 const CHANGES_MAX: usize = jobs::JOBS_MAX * 2;
 
-const SENT_CHANGES_MAX: usize = CHANGES_MAX + MOVERS_MAX;
+const SENT_CHANGES_MAX: usize = CHANGES_MAX + MOVERS_MAX + RENAMERS_MAX;
 
 const _: () = assert!(MOVERS_MAX > 0);
+const _: () = assert!(RENAMERS_MAX > 0);
 const _: () = assert!(CHANGES_MAX >= jobs::JOBS_MAX);
-const _: () = assert!(SENT_CHANGES_MAX == CHANGES_MAX + MOVERS_MAX);
+const _: () = assert!(SENT_CHANGES_MAX == CHANGES_MAX + MOVERS_MAX + RENAMERS_MAX);
 
 pub enum Event {
     Input(Input),
@@ -979,6 +982,7 @@ pub struct App {
     tabs_synced: Option<SyncedTabs>,
     luned: PathBuf,
     movers: Movers,
+    renamers: Renamers,
     sidebar: Sidebar,
     frame: Rect,
     width: Width,
@@ -1471,6 +1475,7 @@ impl App {
             tabs_synced: None,
             luned,
             movers: Movers::default(),
+            renamers: Renamers::default(),
             sidebar,
             frame,
             width,
@@ -1616,6 +1621,163 @@ fn fetch_work(luned: &Path, events: &Events, home: &mut Home, now: Instant) -> b
         let _ = events.send(Event::Work { number, listed });
     });
     false
+}
+
+const RENAMES_MAX: usize = 16;
+
+struct Renamer {
+    renames: SyncSender<Rename>,
+    renaming: JoinHandle<()>,
+}
+
+impl Renamer {
+    fn on(luned: &Path, on: &Machine, events: &Events) -> Renamer {
+        let (renames, asked) = mpsc::sync_channel::<Rename>(RENAMES_MAX);
+        let (luned, on, events) = (luned.to_owned(), on.clone(), events.to_loop());
+        let renaming = thread::spawn(move || {
+            for rename in asked {
+                let asked = || match &rename {
+                    Rename::Terminal(terminal, to) => {
+                        worktrees::renamed_terminal(&luned, &on, *terminal, to.as_ref())
+                    }
+                    Rename::Worktree(worktree, to) => {
+                        worktrees::renamed_worktree(&luned, &on, *worktree, to.as_ref())
+                    }
+                    Rename::Project(project, to) => {
+                        worktrees::renamed_project(&luned, &on, *project, to)
+                    }
+                };
+                if let Err(unchanged) = doubted(RENAME_PANICKED, asked)
+                    && events
+                        .send(Event::Notice(Level::Error, unrenamed(&rename, unchanged)))
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Renamer { renames, renaming }
+    }
+
+    fn stopped(self) -> Job {
+        drop(self.renames);
+        Job::from_thread(self.renaming)
+    }
+}
+
+enum RenamerSlot {
+    Active(Renamer),
+    Draining(Job),
+}
+
+enum RenameRefused {
+    Full,
+    Disconnected,
+    Draining,
+    AtCapacity,
+}
+
+#[derive(Default)]
+struct Renamers {
+    slots: HashMap<Machine, RenamerSlot>,
+}
+
+impl Renamers {
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn has_remote(&self) -> bool {
+        self.slots
+            .keys()
+            .any(|machine| matches!(machine, Machine::Remote(_)))
+    }
+
+    fn reap_finished(&mut self) {
+        self.slots
+            .retain(|_, slot| !matches!(slot, RenamerSlot::Draining(job) if job.is_finished()));
+    }
+
+    fn retire(&mut self, on: &Machine) {
+        self.reap_finished();
+        if matches!(self.slots.get(on), Some(RenamerSlot::Active(_)))
+            && let Some(RenamerSlot::Active(renamer)) = self.slots.remove(on)
+        {
+            let job = renamer.stopped();
+            if !job.is_finished() {
+                self.slots.insert(on.clone(), RenamerSlot::Draining(job));
+            }
+        }
+        assert!(self.slots.len() <= RENAMERS_MAX);
+    }
+
+    fn retain_remotes(&mut self, configured: &HashSet<Destination>) {
+        self.reap_finished();
+        let gone: Vec<Machine> = self
+            .slots
+            .iter()
+            .filter_map(|(machine, slot)| match (machine, slot) {
+                (Machine::Remote(destination), RenamerSlot::Active(_))
+                    if !configured.contains(destination) =>
+                {
+                    Some(machine.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for machine in gone {
+            self.retire(&machine);
+        }
+        assert!(self.slots.len() <= RENAMERS_MAX);
+    }
+
+    fn send(
+        &mut self,
+        luned: &Path,
+        on: &Machine,
+        events: &Events,
+        rename: Rename,
+    ) -> Result<(), (Rename, RenameRefused)> {
+        self.reap_finished();
+        match self.slots.get(on) {
+            Some(RenamerSlot::Draining(_)) => return Err((rename, RenameRefused::Draining)),
+            None if self.slots.len() == RENAMERS_MAX => {
+                return Err((rename, RenameRefused::AtCapacity));
+            }
+            Some(RenamerSlot::Active(_)) | None => {}
+        }
+        assert!(
+            self.slots.contains_key(on) || self.slots.len() < RENAMERS_MAX,
+            "lune keeps at most {RENAMERS_MAX} active renamers"
+        );
+        let entry = self
+            .slots
+            .entry(on.clone())
+            .or_insert_with(|| RenamerSlot::Active(Renamer::on(luned, on, events)));
+        let RenamerSlot::Active(renamer) = entry else {
+            unreachable!("draining entries return early above");
+        };
+        let sent = renamer.renames.try_send(rename);
+        assert!(self.slots.len() <= RENAMERS_MAX);
+        match sent {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(rename)) => Err((rename, RenameRefused::Full)),
+            Err(TrySendError::Disconnected(rename)) => {
+                if let Some(RenamerSlot::Active(renamer)) = self.slots.remove(on) {
+                    self.slots
+                        .insert(on.clone(), RenamerSlot::Draining(renamer.stopped()));
+                }
+                Err((rename, RenameRefused::Disconnected))
+            }
+        }
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Job> + '_ {
+        self.slots.drain().map(|(_, slot)| match slot {
+            RenamerSlot::Active(renamer) => renamer.stopped(),
+            RenamerSlot::Draining(job) => job,
+        })
+    }
 }
 
 struct Move {
@@ -2012,12 +2174,13 @@ impl App {
                 }
                 let projected = &self.projected;
                 self.homes.forget(|home| gone(projected, home));
-                if self.movers.has_remote() {
+                if self.movers.has_remote() || self.renamers.has_remote() {
                     let configured: HashSet<Destination> = machines::named_once(&host.remotes)
                         .into_iter()
                         .flatten()
                         .collect();
                     self.movers.retain_remotes(&configured);
+                    self.renamers.retain_remotes(&configured);
                 }
                 let review_status = self.review_git_status(&host);
                 self.check_flow_transitions();
@@ -3934,7 +4097,7 @@ impl App {
                 self.leave(wall);
             }
             Asked::Rename { on, rename } => {
-                self.rename(on, rename);
+                self.rename(&on, rename);
             }
             Asked::Make {
                 menu,
@@ -4187,7 +4350,11 @@ impl App {
                 Err(why) => self.sidebar.notify(Level::Error, format!("ssh: {why}")),
             },
             Asked::Forget(destination) => match machines::forget(&destination) {
-                Ok(_) => self.movers.retire(&Machine::Remote(destination)),
+                Ok(_) => {
+                    let machine = Machine::Remote(destination);
+                    self.movers.retire(&machine);
+                    self.renamers.retire(&machine);
+                }
                 Err(why) => self
                     .sidebar
                     .notify(Level::Error, format!("forget {destination}: {why}")),
@@ -4224,32 +4391,31 @@ impl App {
         None
     }
 
-    fn rename(&mut self, on: Machine, rename: Rename) {
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                let why = unrenamed(&rename, Unchanged::Refused(busy.to_string()));
-                self.sidebar.notify(Level::Error, why);
-                return;
+    fn rename(&mut self, on: &Machine, rename: Rename) {
+        let sent = self.renamers.send(&self.luned, on, &self.events, rename);
+        match sent {
+            Ok(()) => {}
+            Err((rename, RenameRefused::Full)) => {
+                let why = format!("{RENAMES_MAX} renames are on their way already");
+                let notice = unrenamed(&rename, Unchanged::Refused(why));
+                self.sidebar.notify(Level::Error, notice);
             }
-        };
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
-        self.keep_change(slot.run(move || {
-            let asked = || match &rename {
-                Rename::Terminal(terminal, to) => {
-                    worktrees::renamed_terminal(&luned, &on, *terminal, to.as_ref())
-                }
-                Rename::Worktree(worktree, to) => {
-                    worktrees::renamed_worktree(&luned, &on, *worktree, to.as_ref())
-                }
-                Rename::Project(project, to) => {
-                    worktrees::renamed_project(&luned, &on, *project, to)
-                }
-            };
-            if let Err(unchanged) = doubted(RENAME_PANICKED, asked) {
-                let _ = events.send(Event::Notice(Level::Error, unrenamed(&rename, unchanged)));
+            Err((rename, RenameRefused::Disconnected)) => {
+                let why = "the renames have stopped: rename it again".to_owned();
+                let notice = unrenamed(&rename, Unchanged::Refused(why));
+                self.sidebar.notify(Level::Error, notice);
             }
-        }));
+            Err((rename, RenameRefused::Draining)) => {
+                let why = "previous renames for this machine are still finishing".to_owned();
+                let notice = unrenamed(&rename, Unchanged::Refused(why));
+                self.sidebar.notify(Level::Error, notice);
+            }
+            Err((rename, RenameRefused::AtCapacity)) => {
+                let why = format!("lune renames on at most {RENAMERS_MAX} machines at once");
+                let notice = unrenamed(&rename, Unchanged::Refused(why));
+                self.sidebar.notify(Level::Error, notice);
+            }
+        }
     }
 
     fn start_flow(
@@ -4399,8 +4565,14 @@ impl App {
 
     fn sent(&mut self) -> Vec<Job> {
         assert!(self.movers.len() <= MOVERS_MAX);
+        assert!(self.renamers.len() <= RENAMERS_MAX);
         assert!(self.changes.len() <= CHANGES_MAX);
-        let sent: Vec<Job> = self.movers.drain().chain(self.changes.drain(..)).collect();
+        let sent: Vec<Job> = self
+            .movers
+            .drain()
+            .chain(self.renamers.drain())
+            .chain(self.changes.drain(..))
+            .collect();
         assert!(sent.len() <= SENT_CHANGES_MAX);
         sent
     }
