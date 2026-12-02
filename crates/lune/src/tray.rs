@@ -128,13 +128,6 @@ impl View {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Reach {
-    Reaching,
-    Reached,
-    Lost(String),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
     Quiet,
@@ -151,31 +144,35 @@ impl Badge {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shown {
-    pub reach: Reach,
-    pub worktrees: Vec<Worktree>,
+pub enum Shown {
+    Reaching,
+    Reached {
+        worktrees: Vec<Worktree>,
+    },
+    Lost {
+        why: String,
+        worktrees: Vec<Worktree>,
+    },
+}
+
+fn waiting_in(worktrees: &[Worktree]) -> usize {
+    worktrees.iter().map(|worktree| worktree.waiting).sum()
 }
 
 impl Shown {
     #[must_use]
-    pub fn reaching() -> Shown {
-        Shown {
-            reach: Reach::Reaching,
-            worktrees: Vec::new(),
-        }
-    }
-
-    #[must_use]
-    pub fn waiting(&self) -> usize {
-        self.worktrees.iter().map(|worktree| worktree.waiting).sum()
+    pub const fn reaching() -> Shown {
+        Shown::Reaching
     }
 
     #[must_use]
     pub fn badge(&self) -> Badge {
-        match (&self.reach, NonZeroUsize::new(self.waiting())) {
-            (Reach::Lost(_), _) => Badge::Lost,
-            (Reach::Reaching | Reach::Reached, None) => Badge::Quiet,
-            (Reach::Reaching | Reach::Reached, Some(waiting)) => Badge::Waiting(waiting),
+        match self {
+            Shown::Reaching => Badge::Quiet,
+            Shown::Lost { .. } => Badge::Lost,
+            Shown::Reached { worktrees } => {
+                NonZeroUsize::new(waiting_in(worktrees)).map_or(Badge::Quiet, Badge::Waiting)
+            }
         }
     }
 
@@ -192,26 +189,34 @@ impl Shown {
     #[must_use]
     pub fn entries(&self) -> Vec<Entry> {
         let mut entries = Vec::new();
-        match &self.reach {
-            Reach::Reaching => entries.push(Entry::Line("Reaching luned…".to_owned())),
-            Reach::Lost(why) => entries.push(Entry::Line(format!("luned is not reached: {why}"))),
-            Reach::Reached => {}
-        }
-        if !entries.is_empty() && !self.worktrees.is_empty() {
-            entries.push(Entry::Gap);
-        }
-        let (first, rest): (Vec<_>, Vec<_>) = self
-            .worktrees
-            .iter()
-            .partition(|worktree| worktree.needs_you);
+        let worktrees = match self {
+            Shown::Reaching => {
+                entries.push(Entry::Line("Reaching luned…".to_owned()));
+                entries.push(Entry::Gap);
+                entries.push(Entry::Pick("Quit the tray".to_owned(), Pick::Quit));
+                return entries;
+            }
+            Shown::Lost { why, worktrees } => {
+                entries.push(Entry::Line(format!("luned is not reached: {why}")));
+                if !worktrees.is_empty() {
+                    entries.push(Entry::Gap);
+                }
+                worktrees.as_slice()
+            }
+            Shown::Reached { worktrees } => {
+                if worktrees.is_empty() {
+                    entries.push(Entry::Line("No worktree is open".to_owned()));
+                }
+                worktrees.as_slice()
+            }
+        };
+        let (first, rest): (Vec<_>, Vec<_>) =
+            worktrees.iter().partition(|worktree| worktree.needs_you);
         entries.extend(first.iter().map(|worktree| submenu(worktree)));
         if !first.is_empty() && !rest.is_empty() {
             entries.push(Entry::Gap);
         }
         entries.extend(rest.iter().map(|worktree| submenu(worktree)));
-        if self.worktrees.is_empty() && self.reach == Reach::Reached {
-            entries.push(Entry::Line("No worktree is open".to_owned()));
-        }
         entries.push(Entry::Gap);
         entries.push(Entry::Pick("Quit the tray".to_owned(), Pick::Quit));
         entries
@@ -266,13 +271,16 @@ impl Pick {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub struct Latest<T> {
     waiting: Mutex<Option<T>>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub struct Due(());
 
+#[cfg(any(target_os = "macos", test))]
 impl<T> Latest<T> {
     #[must_use]
     pub const fn new() -> Self {
@@ -380,6 +388,12 @@ fn start_logging() {
     }));
 }
 
+enum Link {
+    Reaching,
+    Reached,
+    Lost(String),
+}
+
 fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
     thread::spawn(move || {
         let (events, heard) = crate::host::events();
@@ -398,7 +412,7 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
             FRAMED,
             Moment::now(),
         );
-        let mut reach = Reach::Reaching;
+        let mut link = Link::Reaching;
         let mut told: Option<Shown> = None;
         loop {
             let now = Moment::now();
@@ -409,11 +423,11 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
             match heard.recv_timeout(wait) {
                 Ok(Event::Daemon(Ok(host))) => {
                     sidebar.heard(host, SystemTime::now());
-                    reach = Reach::Reached;
+                    link = Link::Reached;
                 }
                 Ok(Event::Daemon(Err(why))) => {
                     let _ = sidebar.lost(why.clone());
-                    reach = Reach::Lost(why);
+                    link = Link::Lost(why);
                 }
                 Ok(Event::News) => {
                     let _ = sidebar.reread(SystemTime::now());
@@ -426,9 +440,15 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
                     unreachable!("the watch of luned holds a sender for as long as it runs")
                 }
             }
-            let shown = Shown {
-                reach: reach.clone(),
-                worktrees: sidebar.tray(SystemTime::now()),
+            let shown = match &link {
+                Link::Reaching => Shown::Reaching,
+                Link::Reached => Shown::Reached {
+                    worktrees: sidebar.tray(SystemTime::now()),
+                },
+                Link::Lost(why) => Shown::Lost {
+                    why: why.clone(),
+                    worktrees: sidebar.tray(SystemTime::now()),
+                },
             };
             if told.as_ref() != Some(&shown) {
                 tell(shown.clone());
@@ -542,6 +562,7 @@ pub fn moon() -> Vec<u8> {
 
 #[cfg(any(not(target_os = "macos"), test))]
 mod pixmap {
+    use std::num::{NonZeroU32, NonZeroUsize};
     use std::sync::OnceLock;
 
     use lune_protocol::moonlight::{self, Rgb};
@@ -571,7 +592,9 @@ mod pixmap {
     const _: () = assert!(HEIGHT > 0);
     const _: () = assert!(HEIGHT <= PIXELS_MAX);
     const _: () = assert!(WIDTH_MAX >= HEIGHT);
+    const _: () = assert!(WIDTH_MAX <= i32::MAX as u32);
     const _: () = assert!(BADGE_GLYPHS_MAX > 0);
+    const _: () = assert!((usize::MAX.ilog10() as usize) < BADGE_GLYPHS_MAX);
     const _: () = assert!(GLYPH_BOTTOM_PX > GLYPH_TOP_PX);
     const _: () = assert!(STROKE_RADIUS_PX > 0.0);
     const _: () = assert!(BADGE_GAP_PX > STROKE_RADIUS_PX);
@@ -579,15 +602,145 @@ mod pixmap {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Pixmap {
-        pub width: u32,
-        pub height: u32,
-        pub argb32: Vec<u8>,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        argb32: Vec<u8>,
+    }
+
+    impl Pixmap {
+        #[cfg(test)]
+        #[must_use]
+        pub const fn width(&self) -> u32 {
+            self.width.get()
+        }
+
+        #[cfg(test)]
+        #[must_use]
+        pub const fn height(&self) -> u32 {
+            self.height.get()
+        }
+
+        #[cfg(test)]
+        #[must_use]
+        pub fn argb32(&self) -> &[u8] {
+            &self.argb32
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[must_use]
+        pub fn into_icon(self) -> ksni::Icon {
+            ksni::Icon {
+                width: i32::try_from(self.width.get()).expect("WIDTH_MAX fits i32"),
+                height: i32::try_from(self.height.get()).expect("HEIGHT fits i32"),
+                data: self.argb32,
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Digit {
+        Zero,
+        One,
+        Two,
+        Three,
+        Four,
+        Five,
+        Six,
+        Seven,
+        Eight,
+        Nine,
+    }
+
+    const DIGITS: [Digit; 10] = [
+        Digit::Zero,
+        Digit::One,
+        Digit::Two,
+        Digit::Three,
+        Digit::Four,
+        Digit::Five,
+        Digit::Six,
+        Digit::Seven,
+        Digit::Eight,
+        Digit::Nine,
+    ];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Glyph {
-        Digit(u8),
+        Digit(Digit),
         Lost,
+    }
+
+    enum BadgeStrip {
+        Lost,
+        Waiting {
+            digits: [Digit; BADGE_GLYPHS_MAX],
+            len: NonZeroUsize,
+        },
+    }
+
+    impl BadgeStrip {
+        fn of(badge: Badge) -> Option<Self> {
+            match badge {
+                Badge::Quiet => None,
+                Badge::Lost => Some(Self::Lost),
+                Badge::Waiting(count) => {
+                    let mut digits = [Digit::Zero; BADGE_GLYPHS_MAX];
+                    let mut remaining = count.get();
+                    let mut len = 0_usize;
+                    for slot in &mut digits {
+                        *slot = DIGITS[remaining % 10];
+                        len += 1;
+                        remaining /= 10;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                    assert_eq!(remaining, 0, "waiting count fits within BADGE_GLYPHS_MAX");
+                    let len = NonZeroUsize::new(len)
+                        .expect("NonZeroUsize yields at least one decimal digit");
+                    digits[..len.get()].reverse();
+                    Some(Self::Waiting { digits, len })
+                }
+            }
+        }
+
+        const fn colour(&self) -> Rgb {
+            match self {
+                Self::Lost => UNREACHED_COLOUR,
+                Self::Waiting { .. } => WAITING_COLOUR,
+            }
+        }
+
+        fn advance(&self) -> f64 {
+            match self {
+                Self::Lost => glyph_width(Glyph::Lost),
+                Self::Waiting { digits, len } => digits[..len.get()]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &digit)| {
+                        let gap = if index == 0 { 0.0 } else { DIGIT_SPACING_PX };
+                        gap + glyph_width(Glyph::Digit(digit))
+                    })
+                    .sum(),
+            }
+        }
+
+        fn draw(&self, width: u32, argb32: &mut [u8]) {
+            let colour = self.colour();
+            let mut cursor_x = f64::from(HEIGHT) + BADGE_GAP_PX;
+            match self {
+                Self::Lost => {
+                    let _ = rasterize_glyph(Glyph::Lost, cursor_x, colour, width, argb32);
+                }
+                Self::Waiting { digits, len } => {
+                    for &digit in &digits[..len.get()] {
+                        let advance =
+                            rasterize_glyph(Glyph::Digit(digit), cursor_x, colour, width, argb32);
+                        cursor_x += advance + DIGIT_SPACING_PX;
+                    }
+                }
+            }
+        }
     }
 
     fn cached_moon_mask() -> &'static [u8] {
@@ -595,31 +748,6 @@ mod pixmap {
         let mask = MASK.get_or_init(|| moon_mask(HEIGHT));
         assert_eq!(mask.len(), HEIGHT as usize * HEIGHT as usize);
         mask
-    }
-
-    fn badge_glyphs(badge: Badge) -> ([Glyph; BADGE_GLYPHS_MAX], usize, Option<Rgb>) {
-        let mut glyphs = [Glyph::Lost; BADGE_GLYPHS_MAX];
-        match badge {
-            Badge::Quiet => (glyphs, 0, None),
-            Badge::Lost => (glyphs, 1, Some(UNREACHED_COLOUR)),
-            Badge::Waiting(count) => {
-                let mut remaining = count.get();
-                let mut glyph_count = 0_usize;
-                for slot in &mut glyphs {
-                    let digit = u8::try_from(remaining % 10).expect("decimal digit fits u8");
-                    *slot = Glyph::Digit(digit);
-                    glyph_count += 1;
-                    remaining /= 10;
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-                assert_eq!(remaining, 0, "waiting count fits within BADGE_GLYPHS_MAX");
-                assert!(glyph_count > 0);
-                glyphs[..glyph_count].reverse();
-                (glyphs, glyph_count, Some(WAITING_COLOUR))
-            }
-        }
     }
 
     fn put_pixel(argb32: &mut [u8], width: u32, x: u32, y: u32, alpha: u8, colour: Rgb) {
@@ -684,24 +812,10 @@ mod pixmap {
     #[must_use]
     pub fn render(badge: Badge) -> Pixmap {
         let mask = cached_moon_mask();
-        let (glyphs_buf, glyph_count, badge_colour) = badge_glyphs(badge);
-        let glyphs = &glyphs_buf[..glyph_count];
-
-        let width = if badge_colour.is_some() {
-            assert_ne!(glyphs, []);
-            let advance: f64 = glyphs
-                .iter()
-                .enumerate()
-                .map(|(index, &glyph)| {
-                    let gap = if index == 0 { 0.0 } else { DIGIT_SPACING_PX };
-                    gap + glyph_width(glyph)
-                })
-                .sum();
-            (f64::from(HEIGHT) + BADGE_GAP_PX + advance + BADGE_TAIL_PX).ceil() as u32
-        } else {
-            assert_eq!(glyphs, []);
-            HEIGHT
-        };
+        let strip = BadgeStrip::of(badge);
+        let width = strip.as_ref().map_or(HEIGHT, |strip| {
+            (f64::from(HEIGHT) + BADGE_GAP_PX + strip.advance() + BADGE_TAIL_PX).ceil() as u32
+        });
         assert!(width >= HEIGHT);
         assert!(width <= WIDTH_MAX);
 
@@ -715,12 +829,8 @@ mod pixmap {
             }
         }
 
-        if let Some(colour) = badge_colour {
-            let mut cursor_x = f64::from(HEIGHT) + BADGE_GAP_PX;
-            for &glyph in glyphs {
-                let advance = rasterize_glyph(glyph, cursor_x, colour, width, &mut argb32);
-                cursor_x += advance + DIGIT_SPACING_PX;
-            }
+        if let Some(strip) = strip {
+            strip.draw(width, &mut argb32);
         }
 
         assert_eq!(
@@ -729,19 +839,16 @@ mod pixmap {
             "four bytes a pixel"
         );
         Pixmap {
-            width,
-            height: HEIGHT,
+            width: NonZeroU32::new(width).expect("width >= HEIGHT > 0"),
+            height: const { NonZeroU32::new(HEIGHT).expect("HEIGHT > 0") },
             argb32,
         }
     }
 
     fn glyph_width(glyph: Glyph) -> f64 {
         let width = match glyph {
-            Glyph::Digit(1) => ONE_WIDTH_PX,
-            Glyph::Digit(digit) => {
-                assert!(digit <= 9, "digit glyph must be in 0..=9");
-                DIGIT_WIDTH_PX
-            }
+            Glyph::Digit(Digit::One) => ONE_WIDTH_PX,
+            Glyph::Digit(_) => DIGIT_WIDTH_PX,
             Glyph::Lost => LOST_WIDTH_PX,
         };
         assert!(width > 0.0);
@@ -755,129 +862,127 @@ mod pixmap {
         let center_x = width * 0.5;
         let top = GLYPH_TOP_PX;
         let bottom = GLYPH_BOTTOM_PX;
-        let distance =
-            match glyph {
-                Glyph::Digit(0) => {
-                    let radius = center_x;
-                    arc_distance(x, y, center_x, top + radius, radius, 180.0, 360.0)
-                        .min(arc_distance(
-                            x,
-                            y,
-                            center_x,
-                            bottom - radius,
-                            radius,
-                            0.0,
-                            180.0,
-                        ))
-                        .min(segment_distance(
-                            x,
-                            y,
-                            0.0,
-                            top + radius,
-                            0.0,
-                            bottom - radius,
-                        ))
-                        .min(segment_distance(
-                            x,
-                            y,
-                            width,
-                            top + radius,
-                            width,
-                            bottom - radius,
-                        ))
-                }
-                Glyph::Digit(1) => {
-                    let stem = ONE_WIDTH_PX * 0.55;
-                    segment_distance(x, y, stem, top, stem, bottom)
-                        .min(segment_distance(x, y, stem, top, stem - 2.3, top + 2.2))
-                        .min(segment_distance(
-                            x,
-                            y,
-                            stem - 2.2,
-                            bottom,
-                            stem + 2.1,
-                            bottom,
-                        ))
-                }
-                Glyph::Digit(2) => {
-                    let radius = 3.2;
-                    let center_y = top + radius;
-                    let end_radians = 28.0_f64.to_radians();
-                    let end_x = center_x + radius * end_radians.cos();
-                    let end_y = center_y + radius * end_radians.sin();
-                    arc_distance(x, y, center_x, center_y, radius, 195.0, 388.0)
-                        .min(segment_distance(x, y, end_x, end_y, 0.1, bottom))
-                        .min(segment_distance(x, y, 0.1, bottom, width, bottom))
-                }
-                Glyph::Digit(3) => {
-                    let radius_top = 2.65;
-                    let radius_bottom = 2.95;
-                    let mid = top + radius_top * 2.0;
-                    arc_distance(x, y, center_x, top + radius_top, radius_top, 205.0, 450.0)
-                        .min(arc_distance(
-                            x,
-                            y,
-                            center_x,
-                            bottom - radius_bottom,
-                            radius_bottom,
-                            270.0,
-                            515.0,
-                        ))
-                        .min(segment_distance(x, y, center_x - 0.9, mid, center_x, mid))
-                }
-                Glyph::Digit(4) => {
-                    let stem = width * 0.72;
-                    let bar = top + GLYPH_HEIGHT_PX * 0.66;
-                    segment_distance(x, y, stem, top, stem, bottom)
-                        .min(segment_distance(x, y, stem, top, 0.0, bar))
-                        .min(segment_distance(x, y, 0.0, bar, width, bar))
-                }
-                Glyph::Digit(5) => {
-                    let radius = 3.25;
-                    let center_y = bottom - radius;
-                    let start_radians = 225.0_f64.to_radians();
-                    let start_x = center_x + radius * start_radians.cos();
-                    let start_y = center_y + radius * start_radians.sin();
-                    segment_distance(x, y, 0.6, top, width - 0.2, top)
-                        .min(segment_distance(x, y, 0.6, top, start_x, start_y))
-                        .min(arc_distance(x, y, center_x, center_y, radius, 225.0, 515.0))
-                }
-                Glyph::Digit(6) => six_distance(x, y),
-                Glyph::Digit(7) => segment_distance(x, y, 0.0, top, width, top)
-                    .min(segment_distance(x, y, width, top, width * 0.30, bottom)),
-                Glyph::Digit(8) => {
-                    let radius_top = 2.6;
-                    let radius_bottom = 3.0;
-                    arc_distance(x, y, center_x, top + radius_top, radius_top, 0.0, 360.0).min(
-                        arc_distance(
-                            x,
-                            y,
-                            center_x,
-                            bottom - radius_bottom,
-                            radius_bottom,
-                            0.0,
-                            360.0,
-                        ),
-                    )
-                }
-                Glyph::Digit(9) => six_distance(width - x, top + bottom - y),
-                Glyph::Digit(_) => unreachable!("digit glyph must be in 0..=9"),
-                Glyph::Lost => {
-                    let lost_center_x = LOST_WIDTH_PX * 0.5;
-                    let radius = 4.8;
-                    let slash = radius * std::f64::consts::FRAC_1_SQRT_2;
-                    arc_distance(x, y, lost_center_x, GLYPH_MID_PX, radius, 0.0, 360.0).min(
-                        segment_distance(
-                            x,
-                            y,
-                            lost_center_x + slash,
-                            GLYPH_MID_PX - slash,
-                            lost_center_x - slash,
-                            GLYPH_MID_PX + slash,
-                        ),
-                    )
-                }
-            };
+        let distance = match glyph {
+            Glyph::Digit(Digit::Zero) => {
+                let radius = center_x;
+                arc_distance(x, y, center_x, top + radius, radius, 180.0, 360.0)
+                    .min(arc_distance(
+                        x,
+                        y,
+                        center_x,
+                        bottom - radius,
+                        radius,
+                        0.0,
+                        180.0,
+                    ))
+                    .min(segment_distance(
+                        x,
+                        y,
+                        0.0,
+                        top + radius,
+                        0.0,
+                        bottom - radius,
+                    ))
+                    .min(segment_distance(
+                        x,
+                        y,
+                        width,
+                        top + radius,
+                        width,
+                        bottom - radius,
+                    ))
+            }
+            Glyph::Digit(Digit::One) => {
+                let stem = ONE_WIDTH_PX * 0.55;
+                segment_distance(x, y, stem, top, stem, bottom)
+                    .min(segment_distance(x, y, stem, top, stem - 2.3, top + 2.2))
+                    .min(segment_distance(
+                        x,
+                        y,
+                        stem - 2.2,
+                        bottom,
+                        stem + 2.1,
+                        bottom,
+                    ))
+            }
+            Glyph::Digit(Digit::Two) => {
+                let radius = 3.2;
+                let center_y = top + radius;
+                let end_radians = 28.0_f64.to_radians();
+                let end_x = center_x + radius * end_radians.cos();
+                let end_y = center_y + radius * end_radians.sin();
+                arc_distance(x, y, center_x, center_y, radius, 195.0, 388.0)
+                    .min(segment_distance(x, y, end_x, end_y, 0.1, bottom))
+                    .min(segment_distance(x, y, 0.1, bottom, width, bottom))
+            }
+            Glyph::Digit(Digit::Three) => {
+                let radius_top = 2.65;
+                let radius_bottom = 2.95;
+                let mid = top + radius_top * 2.0;
+                arc_distance(x, y, center_x, top + radius_top, radius_top, 205.0, 450.0)
+                    .min(arc_distance(
+                        x,
+                        y,
+                        center_x,
+                        bottom - radius_bottom,
+                        radius_bottom,
+                        270.0,
+                        515.0,
+                    ))
+                    .min(segment_distance(x, y, center_x - 0.9, mid, center_x, mid))
+            }
+            Glyph::Digit(Digit::Four) => {
+                let stem = width * 0.72;
+                let bar = top + GLYPH_HEIGHT_PX * 0.66;
+                segment_distance(x, y, stem, top, stem, bottom)
+                    .min(segment_distance(x, y, stem, top, 0.0, bar))
+                    .min(segment_distance(x, y, 0.0, bar, width, bar))
+            }
+            Glyph::Digit(Digit::Five) => {
+                let radius = 3.25;
+                let center_y = bottom - radius;
+                let start_radians = 225.0_f64.to_radians();
+                let start_x = center_x + radius * start_radians.cos();
+                let start_y = center_y + radius * start_radians.sin();
+                segment_distance(x, y, 0.6, top, width - 0.2, top)
+                    .min(segment_distance(x, y, 0.6, top, start_x, start_y))
+                    .min(arc_distance(x, y, center_x, center_y, radius, 225.0, 515.0))
+            }
+            Glyph::Digit(Digit::Six) => six_distance(x, y),
+            Glyph::Digit(Digit::Seven) => segment_distance(x, y, 0.0, top, width, top)
+                .min(segment_distance(x, y, width, top, width * 0.30, bottom)),
+            Glyph::Digit(Digit::Eight) => {
+                let radius_top = 2.6;
+                let radius_bottom = 3.0;
+                arc_distance(x, y, center_x, top + radius_top, radius_top, 0.0, 360.0).min(
+                    arc_distance(
+                        x,
+                        y,
+                        center_x,
+                        bottom - radius_bottom,
+                        radius_bottom,
+                        0.0,
+                        360.0,
+                    ),
+                )
+            }
+            Glyph::Digit(Digit::Nine) => six_distance(width - x, top + bottom - y),
+            Glyph::Lost => {
+                let lost_center_x = LOST_WIDTH_PX * 0.5;
+                let radius = 4.8;
+                let slash = radius * std::f64::consts::FRAC_1_SQRT_2;
+                arc_distance(x, y, lost_center_x, GLYPH_MID_PX, radius, 0.0, 360.0).min(
+                    segment_distance(
+                        x,
+                        y,
+                        lost_center_x + slash,
+                        GLYPH_MID_PX - slash,
+                        lost_center_x - slash,
+                        GLYPH_MID_PX + slash,
+                    ),
+                )
+            }
+        };
         assert!(distance >= 0.0);
         distance
     }
@@ -1167,61 +1272,165 @@ mod mac {
 
 #[cfg(not(target_os = "macos"))]
 mod linux {
+    use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, Stdio};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     use ksni::menu::{StandardItem, SubMenu};
     use ksni::{Icon, MenuItem, OfflineReason, Status, Tray, TrayMethods as _};
     use luned::log;
-    use tokio::sync::mpsc::{self, Sender, error::TrySendError};
 
-    use super::pixmap::{self, Pixmap};
-    use super::{Badge, Due, Entry, Latest, Pick, Reach, Shown, SubEntry, dbusmenu_label};
+    use super::pixmap;
+    use super::{Badge, Entry, Pick, Shown, SubEntry, dbusmenu_label, waiting_in};
     use crate::desktop;
 
     const TERMINAL: &str = "ghostty";
 
-    const WAKE_QUEUE_MAX: usize = 2;
-    const _: () = assert!(WAKE_QUEUE_MAX >= 2);
+    mod signal {
+        use std::sync::{Arc, Mutex};
 
-    enum Wake {
-        Show(Due),
-        Quit,
+        use tokio::sync::Notify;
+
+        use super::super::{Shown, UNPOISONED};
+
+        enum Pending {
+            Idle,
+            Show(Shown),
+            Quit,
+        }
+
+        pub(super) enum Action {
+            Show(Shown),
+            Quit,
+        }
+
+        pub(super) struct Signal {
+            pending: Mutex<Pending>,
+            notify: Notify,
+        }
+
+        #[derive(Clone)]
+        pub(super) struct QuitHandle(Arc<Signal>);
+
+        impl Signal {
+            pub(super) fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    pending: Mutex::new(Pending::Idle),
+                    notify: Notify::new(),
+                })
+            }
+
+            pub(super) fn quit_handle(self: &Arc<Self>) -> QuitHandle {
+                QuitHandle(Arc::clone(self))
+            }
+
+            pub(super) fn put(&self, shown: Shown) {
+                let mut slot = self.pending.lock().expect(UNPOISONED);
+                match &mut *slot {
+                    Pending::Idle => {
+                        *slot = Pending::Show(shown);
+                        drop(slot);
+                        self.notify.notify_one();
+                    }
+                    Pending::Show(waiting) => *waiting = shown,
+                    Pending::Quit => {}
+                }
+            }
+
+            pub(super) async fn next(&self) -> Action {
+                loop {
+                    {
+                        let mut slot = self.pending.lock().expect(UNPOISONED);
+                        match std::mem::replace(&mut *slot, Pending::Idle) {
+                            Pending::Idle => {}
+                            Pending::Show(shown) => return Action::Show(shown),
+                            Pending::Quit => {
+                                *slot = Pending::Quit;
+                                return Action::Quit;
+                            }
+                        }
+                    }
+                    self.notify.notified().await;
+                }
+            }
+        }
+
+        impl QuitHandle {
+            pub(super) fn quit(&self) {
+                let mut slot = self.0.pending.lock().expect(UNPOISONED);
+                if !matches!(*slot, Pending::Quit) {
+                    *slot = Pending::Quit;
+                    drop(slot);
+                    self.0.notify.notify_one();
+                }
+            }
+        }
     }
 
+    mod presented {
+        use ksni::Icon;
+
+        use super::super::{Badge, Shown};
+        use super::icon_of;
+
+        pub(super) struct Presented {
+            shown: Shown,
+            badge: Badge,
+            icon: Icon,
+        }
+
+        impl Presented {
+            pub(super) fn new(shown: Shown) -> Self {
+                let badge = shown.badge();
+                let icon = icon_of(badge);
+                Self { shown, badge, icon }
+            }
+
+            pub(super) fn update(&mut self, shown: Shown) {
+                let next_badge = shown.badge();
+                if next_badge != self.badge {
+                    self.icon = icon_of(next_badge);
+                    self.badge = next_badge;
+                }
+                self.shown = shown;
+            }
+
+            pub(super) fn shown(&self) -> &Shown {
+                &self.shown
+            }
+
+            pub(super) const fn badge(&self) -> Badge {
+                self.badge
+            }
+
+            pub(super) fn icon(&self) -> &Icon {
+                &self.icon
+            }
+        }
+    }
+
+    use presented::Presented;
+    use signal::{Action, QuitHandle, Signal};
+
     struct LuneTray {
-        shown: Shown,
-        cached_badge: Badge,
-        cached_icon: Icon,
+        presented: Presented,
         folder: PathBuf,
-        wake_sender: Sender<Wake>,
-        quitting: AtomicBool,
+        quit: QuitHandle,
     }
 
     impl LuneTray {
-        fn new(shown: Shown, folder: PathBuf, wake_sender: Sender<Wake>) -> Self {
-            let cached_badge = shown.badge();
-            let cached_icon = icon_of(cached_badge);
+        fn new(shown: Shown, folder: PathBuf, quit: QuitHandle) -> Self {
             Self {
-                shown,
-                cached_badge,
-                cached_icon,
+                presented: Presented::new(shown),
                 folder,
-                wake_sender,
-                quitting: AtomicBool::new(false),
+                quit,
             }
         }
 
         fn update_shown(&mut self, shown: Shown) {
-            let next_badge = shown.badge();
-            if next_badge != self.cached_badge {
-                self.cached_icon = icon_of(next_badge);
-                self.cached_badge = next_badge;
-            }
-            self.shown = shown;
+            self.presented.update(shown);
         }
 
         fn pick(&self, pick: Pick) {
@@ -1229,20 +1438,7 @@ mod linux {
                 Pick::Go { going, opens } => {
                     super::go(self.folder.clone(), going, opens, || {}, open);
                 }
-                Pick::Quit => {
-                    if self.quitting.swap(true, Ordering::AcqRel) {
-                        return;
-                    }
-                    match self.wake_sender.try_send(Wake::Quit) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            unreachable!("at most one Show and one Quit can be queued at once")
-                        }
-                        Err(TrySendError::Closed(_)) => {
-                            log::say("the tray quit signal reached a closed loop");
-                        }
-                    }
-                }
+                Pick::Quit => self.quit.quit(),
             }
         }
     }
@@ -1259,20 +1455,15 @@ mod linux {
         }
 
         fn icon_pixmap(&self) -> Vec<Icon> {
-            assert_eq!(
-                self.cached_badge,
-                self.shown.badge(),
-                "cached tray icon must stay in sync with shown badge"
-            );
-            vec![self.cached_icon.clone()]
+            vec![self.presented.icon().clone()]
         }
 
         fn title(&self) -> String {
-            tray_title(&self.shown)
+            tray_title(self.presented.shown())
         }
 
         fn status(&self) -> Status {
-            if self.shown.badge().needs_attention() {
+            if self.presented.badge().needs_attention() {
                 Status::NeedsAttention
             } else {
                 Status::Active
@@ -1291,15 +1482,14 @@ mod linux {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            menu_items(&self.shown.entries())
+            menu_items(&self.presented.shown().entries())
         }
     }
 
     pub fn run(folder: &Path) -> ExitCode {
         super::start_logging();
-        let latest = Arc::new(Latest::new());
-        let (wake_sender, mut wake_receiver) = mpsc::channel(WAKE_QUEUE_MAX);
-        let tray = LuneTray::new(Shown::reaching(), folder.to_owned(), wake_sender.clone());
+        let signal = Signal::new();
+        let tray = LuneTray::new(Shown::reaching(), folder.to_owned(), signal.quit_handle());
         luned::tasks::shared().block_on(async move {
             let handle = match tray.assume_sni_available(true).spawn().await {
                 Ok(handle) => handle,
@@ -1309,28 +1499,13 @@ mod linux {
                     return ExitCode::FAILURE;
                 }
             };
-            let latest_for_watch = Arc::clone(&latest);
-            let mut closed_logged = false;
+            let signal_for_watch = Arc::clone(&signal);
             super::watch(folder.to_owned(), move |shown| {
-                if let Some(due) = latest_for_watch.put(shown) {
-                    match wake_sender.try_send(Wake::Show(due)) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            unreachable!("at most one Show and one Quit can be queued at once")
-                        }
-                        Err(TrySendError::Closed(_)) => {
-                            if !closed_logged {
-                                log::say("the tray watch stopped delivering updates: loop closed");
-                                closed_logged = true;
-                            }
-                        }
-                    }
-                }
+                signal_for_watch.put(shown);
             });
-            while let Some(wake) = wake_receiver.recv().await {
-                match wake {
-                    Wake::Show(due) => {
-                        let shown = latest.take(due);
+            loop {
+                match signal.next().await {
+                    Action::Show(shown) => {
                         if handle
                             .update(move |tray| tray.update_shown(shown))
                             .await
@@ -1341,44 +1516,26 @@ mod linux {
                             return ExitCode::FAILURE;
                         }
                     }
-                    Wake::Quit => {
+                    Action::Quit => {
                         handle.shutdown().await;
                         return ExitCode::SUCCESS;
                     }
                 }
             }
-            unreachable!("the watch thread holds a wake sender for as long as the tray runs")
         })
     }
 
     fn icon_of(badge: Badge) -> Icon {
-        let Pixmap {
-            width,
-            height,
-            argb32,
-        } = pixmap::render(badge);
-        assert!(width > 0, "icon width must be positive");
-        assert!(height > 0, "icon height must be positive");
-        assert_eq!(
-            argb32.len(),
-            width as usize * height as usize * 4,
-            "icon pixmap must carry four bytes per pixel"
-        );
-        Icon {
-            width: i32::try_from(width).expect("icon width fits i32"),
-            height: i32::try_from(height).expect("icon height fits i32"),
-            data: argb32,
-        }
+        pixmap::render(badge).into_icon()
     }
 
     fn tray_title(shown: &Shown) -> String {
-        match &shown.reach {
-            Reach::Reaching => "lune — reaching luned".to_owned(),
-            Reach::Lost(why) => format!("lune — {why}"),
-            Reach::Reached => match shown.badge() {
-                Badge::Waiting(count) => format!("lune — {count} waiting"),
-                Badge::Quiet => "lune — nothing waiting".to_owned(),
-                Badge::Lost => unreachable!("a reached luned never yields a Lost badge"),
+        match shown {
+            Shown::Reaching => "lune — reaching luned".to_owned(),
+            Shown::Lost { why, .. } => format!("lune — {why}"),
+            Shown::Reached { worktrees } => match NonZeroUsize::new(waiting_in(worktrees)) {
+                Some(count) => format!("lune — {count} waiting"),
+                None => "lune — nothing waiting".to_owned(),
             },
         }
     }
@@ -1469,8 +1626,8 @@ mod linux {
         use super::*;
 
         fn sample_tray(shown: Shown) -> LuneTray {
-            let (wake_sender, _) = mpsc::channel(WAKE_QUEUE_MAX);
-            LuneTray::new(shown, PathBuf::from("/tmp"), wake_sender)
+            let signal = Signal::new();
+            LuneTray::new(shown, PathBuf::from("/tmp"), signal.quit_handle())
         }
 
         fn icon_bytes(icons: &[Icon]) -> (i32, i32, &[u8]) {
@@ -1487,15 +1644,15 @@ mod linux {
             assert_eq!(tray.title(), "lune — reaching luned");
             let quiet_icons = tray.icon_pixmap();
 
-            let mut shown = Shown::reaching();
-            shown.reach = Reach::Reached;
-            tray.update_shown(shown.clone());
+            tray.update_shown(Shown::Reached {
+                worktrees: Vec::new(),
+            });
             assert_eq!(tray.icon_name(), "");
             assert_eq!(tray.status(), Status::Active);
             assert_eq!(tray.title(), "lune — nothing waiting");
             assert_eq!(icon_bytes(&tray.icon_pixmap()), icon_bytes(&quiet_icons));
 
-            shown.worktrees.push(super::super::Worktree {
+            let worktrees = vec![super::super::Worktree {
                 on: crate::machines::Machine::Local,
                 project: lune_domain::projects::ProjectId::of(1).expect("a project id"),
                 id: lune_domain::projects::WorktreeId::of(2).expect("a worktree id"),
@@ -1506,14 +1663,18 @@ mod linux {
                 needs_you: true,
                 folder: None,
                 views: Vec::new(),
+            }];
+            tray.update_shown(Shown::Reached {
+                worktrees: worktrees.clone(),
             });
-            tray.update_shown(shown.clone());
             assert_eq!(tray.status(), Status::NeedsAttention);
             assert_eq!(tray.title(), "lune — 2 waiting");
             assert_ne!(icon_bytes(&tray.icon_pixmap()), icon_bytes(&quiet_icons));
 
-            shown.reach = Reach::Lost("no socket".to_owned());
-            tray.update_shown(shown);
+            tray.update_shown(Shown::Lost {
+                why: "no socket".to_owned(),
+                worktrees,
+            });
             assert_eq!(tray.status(), Status::NeedsAttention);
             assert_eq!(tray.title(), "lune — no socket");
             let lost = [icon_of(Badge::Lost)];
@@ -1521,20 +1682,40 @@ mod linux {
         }
 
         #[test]
-        fn duplicate_quit_picks_queue_only_once() {
-            let (wake_sender, mut wake_receiver) = mpsc::channel(WAKE_QUEUE_MAX);
-            let tray = LuneTray::new(Shown::reaching(), PathBuf::from("/tmp"), wake_sender);
-            tray.pick(Pick::Quit);
-            tray.pick(Pick::Quit);
-            tray.pick(Pick::Quit);
-            assert!(matches!(wake_receiver.try_recv(), Ok(Wake::Quit)));
-            assert!(wake_receiver.try_recv().is_err());
+        fn signal_coalesces_updates_and_makes_quit_preemptive_and_terminal() {
+            luned::tasks::shared().block_on(async {
+                let signal = Signal::new();
+                signal.put(Shown::Reaching);
+                signal.put(Shown::Reached {
+                    worktrees: Vec::new(),
+                });
+                assert!(matches!(
+                    signal.next().await,
+                    Action::Show(Shown::Reached { .. })
+                ));
+
+                let tray = LuneTray::new(
+                    Shown::reaching(),
+                    PathBuf::from("/tmp"),
+                    signal.quit_handle(),
+                );
+                signal.put(Shown::Reached {
+                    worktrees: Vec::new(),
+                });
+                tray.pick(Pick::Quit);
+                tray.pick(Pick::Quit);
+                signal.put(Shown::Lost {
+                    why: "after quit".to_owned(),
+                    worktrees: Vec::new(),
+                });
+                assert!(matches!(signal.next().await, Action::Quit));
+                assert!(matches!(signal.next().await, Action::Quit));
+            });
         }
 
         #[test]
         fn dbusmenu_builds_submenus_separators_notes_and_escapes_underscores() {
-            let shown = Shown {
-                reach: Reach::Reached,
+            let shown = Shown::Reached {
                 worktrees: vec![super::super::Worktree {
                     on: crate::machines::Machine::Local,
                     project: lune_domain::projects::ProjectId::of(1).expect("a project id"),
@@ -1643,8 +1824,7 @@ mod tests {
 
     #[test]
     fn the_worktrees_that_need_you_come_first_apart_from_the_rest() {
-        let shown = Shown {
-            reach: Reach::Reached,
+        let shown = Shown::Reached {
             worktrees: vec![
                 worktree(3, "lune/main", false, Vec::new()),
                 worktree(
@@ -1693,8 +1873,7 @@ mod tests {
     #[test]
     fn each_pick_keeps_a_key_of_its_own_from_one_menu_to_the_next() {
         let fish = |id| view(id, "$", "fish");
-        let shown = Shown {
-            reach: Reach::Reached,
+        let shown = Shown::Reached {
             worktrees: vec![
                 worktree(2, "lune/issue-129", false, vec![fish(5), fish(6)]),
                 worktree(3, "lune/main", false, vec![fish(5)]),
@@ -1709,30 +1888,42 @@ mod tests {
 
     #[test]
     fn the_title_counts_what_waits_and_crosses_out_a_lost_luned() {
-        let mut shown = Shown::reaching();
+        let shown = Shown::reaching();
         assert_eq!(shown.title(), None);
         assert_eq!(shown.badge(), Badge::Quiet);
         assert!(!shown.badge().needs_attention());
         assert_eq!(titles(&shown.entries())[0], "Reaching luned…");
-        shown.reach = Reach::Reached;
+
+        let shown = Shown::Reached {
+            worktrees: Vec::new(),
+        };
         assert_eq!(
             titles(&shown.entries()),
             ["No worktree is open", "─", "Quit the tray"]
         );
+
+        let mut worktrees = Vec::new();
         let mut waits = |id, waiting| {
             let mut waits = worktree(id, "lune/main", true, Vec::new());
             waits.waiting = waiting;
-            shown.worktrees.push(waits);
+            worktrees.push(waits);
         };
         waits(2, 1);
         waits(3, 2);
+        let shown = Shown::Reached {
+            worktrees: worktrees.clone(),
+        };
         assert_eq!(shown.title().as_deref(), Some("3"));
         assert_eq!(
             shown.badge(),
             Badge::Waiting(NonZeroUsize::new(3).expect("nonzero"))
         );
         assert!(shown.badge().needs_attention());
-        shown.reach = Reach::Lost("no socket".to_owned());
+
+        let shown = Shown::Lost {
+            why: "no socket".to_owned(),
+            worktrees,
+        };
         assert_eq!(shown.title().as_deref(), Some(UNREACHED));
         assert_eq!(shown.badge(), Badge::Lost);
         assert!(shown.badge().needs_attention());
@@ -1841,14 +2032,14 @@ mod tests {
         let twelve = pixmap::render(Badge::Waiting(NonZeroUsize::new(12).expect("nonzero")));
         let lost = pixmap::render(Badge::Lost);
 
-        assert_eq!(quiet.height, pixmap::HEIGHT);
-        assert_eq!(quiet.width, pixmap::HEIGHT);
-        assert_eq!(one.height, pixmap::HEIGHT);
-        assert_eq!(twelve.height, pixmap::HEIGHT);
-        assert_eq!(lost.height, pixmap::HEIGHT);
-        assert!(one.width > quiet.width);
-        assert!(twelve.width > one.width);
-        assert!(lost.width > quiet.width);
+        assert_eq!(quiet.height(), pixmap::HEIGHT);
+        assert_eq!(quiet.width(), pixmap::HEIGHT);
+        assert_eq!(one.height(), pixmap::HEIGHT);
+        assert_eq!(twelve.height(), pixmap::HEIGHT);
+        assert_eq!(lost.height(), pixmap::HEIGHT);
+        assert!(one.width() > quiet.width());
+        assert!(twelve.width() > one.width());
+        assert!(lost.width() > quiet.width());
     }
 
     #[test]
@@ -1857,7 +2048,7 @@ mod tests {
         let lost = pixmap::render(Badge::Lost);
 
         let has_colour = |icon: &pixmap::Pixmap, want: lune_protocol::moonlight::Rgb| {
-            icon.argb32.as_chunks::<4>().0.iter().any(|px| {
+            icon.argb32().as_chunks::<4>().0.iter().any(|px| {
                 px[0] > 128 && px[1] == want.red && px[2] == want.green && px[3] == want.blue
             })
         };
@@ -1870,7 +2061,7 @@ mod tests {
         assert!(!has_colour(&lost, pixmap::WAITING_COLOUR));
 
         let semi_transparent_uses_unpremultiplied_rgb =
-            waiting.argb32.as_chunks::<4>().0.iter().any(|px| {
+            waiting.argb32().as_chunks::<4>().0.iter().any(|px| {
                 let a = px[0];
                 a > 0
                     && a < 255
@@ -1898,11 +2089,11 @@ mod tests {
             let badged = pixmap::render(badge);
             for y in 0..pixmap::HEIGHT as usize {
                 for x in 0..pixmap::HEIGHT as usize {
-                    let a = (y * quiet.width as usize + x) * 4;
-                    let b = (y * badged.width as usize + x) * 4;
+                    let a = (y * quiet.width() as usize + x) * 4;
+                    let b = (y * badged.width() as usize + x) * 4;
                     assert_eq!(
-                        quiet.argb32[a..a + 4],
-                        badged.argb32[b..b + 4],
+                        quiet.argb32()[a..a + 4],
+                        badged.argb32()[b..b + 4],
                         "at {x},{y} for {badge:?}"
                     );
                 }
@@ -1915,18 +2106,16 @@ mod tests {
         let mut rendered = Vec::new();
         for n in [10, 23, 45, 67, 89] {
             let icon = pixmap::render(Badge::Waiting(NonZeroUsize::new(n).expect("nonzero")));
-            let badge_pixels: usize = (0..icon.height as usize)
-                .flat_map(|y| {
-                    (pixmap::HEIGHT as usize..icon.width as usize)
-                        .map(move |x| (y * icon.width as usize + x) * 4)
-                })
-                .filter(|&offset| icon.argb32[offset] > 128)
+            let width = icon.width() as usize;
+            let badge_pixels: usize = (0..icon.height() as usize)
+                .flat_map(|y| (pixmap::HEIGHT as usize..width).map(move |x| (y * width + x) * 4))
+                .filter(|&offset| icon.argb32()[offset] > 128)
                 .count();
             assert!(
                 badge_pixels >= 20,
                 "badge {n} drew only {badge_pixels} solid pixels"
             );
-            rendered.push(icon.argb32);
+            rendered.push(icon.argb32().to_vec());
         }
         let distinct: std::collections::HashSet<_> = rendered.iter().collect();
         assert_eq!(distinct.len(), rendered.len());

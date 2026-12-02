@@ -809,22 +809,73 @@ fn runtime_dir() -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn hypr_signature() -> Option<std::ffi::OsString> {
-    if let Some(signature) = std::env::var_os(HYPRLAND_SIGNATURE).filter(|value| !value.is_empty())
+fn single_name(value: std::ffi::OsString) -> Option<std::ffi::OsString> {
+    let mut components = std::path::Path::new(&value).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(value),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    match fs::metadata(path) {
+        Ok(meta) => meta.file_type().is_socket(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            luned::log::say(&format!("cannot stat runtime socket: {error}"));
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_hypr_signature(
+    env: Option<std::ffi::OsString>,
+    runtime: Option<&std::path::Path>,
+) -> Option<std::ffi::OsString> {
+    let env = env.and_then(single_name);
+    let Some(runtime) = runtime else {
+        return env;
+    };
+    let hypr = runtime.join("hypr");
+    if let Some(signature) = env
+        && is_socket(&hypr.join(&signature).join(".socket.sock"))
     {
         return Some(signature);
     }
-    let runtime = runtime_dir()?;
-    live_hypr_signature(&runtime.join("hypr"))
+    live_hypr_signature(&hypr)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_wayland_display(
+    env: Option<std::ffi::OsString>,
+    runtime: Option<&std::path::Path>,
+) -> Option<std::ffi::OsString> {
+    let env = env.and_then(single_name);
+    let Some(runtime) = runtime else {
+        return env;
+    };
+    if let Some(display) = env
+        && is_socket(&runtime.join(&display))
+    {
+        return Some(display);
+    }
+    live_wayland_display(runtime)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hypr_signature() -> Option<std::ffi::OsString> {
+    let runtime = runtime_dir();
+    resolve_hypr_signature(std::env::var_os(HYPRLAND_SIGNATURE), runtime.as_deref())
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn wayland_display() -> Option<std::ffi::OsString> {
-    if let Some(display) = std::env::var_os(WAYLAND_DISPLAY).filter(|value| !value.is_empty()) {
-        return Some(display);
-    }
-    let runtime = runtime_dir()?;
-    live_wayland_display(&runtime)
+    let runtime = runtime_dir();
+    resolve_wayland_display(std::env::var_os(WAYLAND_DISPLAY), runtime.as_deref())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -919,7 +970,14 @@ fn live_wayland_display(runtime: &std::path::Path) -> Option<std::ffi::OsString>
         };
         let name = entry.file_name();
         let named = name.to_string_lossy();
-        if !named.starts_with("wayland-") || named.ends_with(".lock") {
+        let Some(suffix) = named.strip_prefix("wayland-") else {
+            continue;
+        };
+        if suffix.is_empty()
+            || std::path::Path::new(suffix)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        {
             continue;
         }
         let file_type = match entry.file_type() {
@@ -953,6 +1011,54 @@ fn live_wayland_display(runtime: &std::path::Path) -> Option<std::ffi::OsString>
         assert!(!name.is_empty(), "wayland display name is empty");
         name
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, PartialEq, Eq)]
+struct HyprAddress(String);
+
+#[cfg(not(target_os = "macos"))]
+impl HyprAddress {
+    fn parse(raw: String) -> Result<Self, &'static str> {
+        let hex = raw
+            .strip_prefix("0x")
+            .ok_or("hyprland window address must start with 0x")?;
+        if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("hyprland window address must carry non-empty hex digits");
+        }
+        Ok(Self(raw))
+    }
+
+    fn dispatch_target(&self) -> String {
+        format!("address:{}", self.0)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl<'de> serde::Deserialize<'de> for HyprAddress {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(serde::Deserialize)]
+struct HyprClient {
+    title: String,
+    address: HyprAddress,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hypr_window_target(
+    clients_json: &[u8],
+    title: &str,
+) -> Result<Option<String>, serde_json::Error> {
+    let clients: Vec<HyprClient> = serde_json::from_slice(clients_json)?;
+    Ok(clients
+        .iter()
+        .find(|client| client.title == title)
+        .map(|window| window.address.dispatch_target()))
 }
 
 pub fn raise(title: Option<&str>) {
@@ -991,20 +1097,14 @@ pub fn raise(title: Option<&str>) {
                 luned::log::say(&format!("hyprctl clients exited with {}", clients.status));
                 return;
             }
-            let clients: Vec<serde_json::Value> = match serde_json::from_slice(&clients.stdout) {
-                Ok(clients) => clients,
+            let at = match hypr_window_target(&clients.stdout, &title) {
+                Ok(Some(at)) => at,
+                Ok(None) => return,
                 Err(error) => {
                     luned::log::say(&format!("hyprctl clients json invalid: {error}"));
                     return;
                 }
             };
-            let window = clients
-                .iter()
-                .find(|client| client["title"].as_str() == Some(&title));
-            let Some(address) = window.and_then(|window| window["address"].as_str()) else {
-                return;
-            };
-            let at = format!("address:{address}");
             match std::process::Command::new("hyprctl")
                 .env(HYPRLAND_SIGNATURE, &signature)
                 .args(["dispatch", "focuswindow", &at])
@@ -1605,6 +1705,8 @@ mod tests {
         let root = tempfile::tempdir().expect("a folder");
         File::create(root.path().join("wayland-1.lock")).expect("lock file");
         File::create(root.path().join("wayland-2")).expect("plain file");
+        let _bare =
+            std::os::unix::net::UnixListener::bind(root.path().join("wayland-")).expect("socket");
         assert_eq!(live_wayland_display(root.path()), None);
         let _listener =
             std::os::unix::net::UnixListener::bind(root.path().join("wayland-1")).expect("socket");
@@ -1612,5 +1714,84 @@ mod tests {
             live_wayland_display(root.path()).as_deref(),
             Some(std::ffi::OsStr::new("wayland-1"))
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn compositor_discovery_falls_back_when_env_points_to_stale_or_invalid_name() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::net::UnixListener;
+
+        let root = tempfile::tempdir().expect("a folder");
+        let live_hypr = root.path().join("hypr/live_sig");
+        fs::create_dir_all(&live_hypr).expect("hypr dir");
+        let _hypr_sock = UnixListener::bind(live_hypr.join(".socket.sock")).expect("hypr socket");
+        let _wayland_sock =
+            UnixListener::bind(root.path().join("wayland-1")).expect("wayland socket");
+
+        assert_eq!(
+            resolve_hypr_signature(Some(OsString::from("stale_sig")), Some(root.path())).as_deref(),
+            Some(OsStr::new("live_sig"))
+        );
+        assert_eq!(
+            resolve_hypr_signature(Some(OsString::from("../escape")), Some(root.path())).as_deref(),
+            Some(OsStr::new("live_sig"))
+        );
+        assert_eq!(
+            resolve_hypr_signature(Some(OsString::from("live_sig")), Some(root.path())).as_deref(),
+            Some(OsStr::new("live_sig"))
+        );
+        assert_eq!(
+            resolve_hypr_signature(Some(OsString::from("only_env")), None).as_deref(),
+            Some(OsStr::new("only_env"))
+        );
+        assert_eq!(
+            resolve_hypr_signature(Some(OsString::from("../escape")), None),
+            None
+        );
+
+        assert_eq!(
+            resolve_wayland_display(Some(OsString::from("wayland-9")), Some(root.path()))
+                .as_deref(),
+            Some(OsStr::new("wayland-1"))
+        );
+        assert_eq!(
+            resolve_wayland_display(Some(OsString::from("wayland-1")), Some(root.path()))
+                .as_deref(),
+            Some(OsStr::new("wayland-1"))
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn hypr_window_target_parses_typed_clients_and_rejects_malformed_addresses() {
+        let valid = r#"[
+            {"title": "other", "address": "0x10aB", "workspace": {"id": 1}},
+            {"title": "lune — main", "address": "0x55a1b2c3d4e0", "floating": false}
+        ]"#
+        .as_bytes();
+        assert_eq!(
+            hypr_window_target(valid, "lune — main").expect("valid json"),
+            Some("address:0x55a1b2c3d4e0".to_owned())
+        );
+        assert_eq!(
+            hypr_window_target(valid, "missing").expect("valid json"),
+            None
+        );
+
+        for invalid in [
+            br#"[{"title": "lune", "address": ""}]"#.as_slice(),
+            br#"[{"title": "lune", "address": "0x"}]"#.as_slice(),
+            br#"[{"title": "lune", "address": "0x123,floating"}]"#.as_slice(),
+            br#"[{"title": "lune", "address": "deadbeef"}]"#.as_slice(),
+            br#"[{"title": "lune"}]"#.as_slice(),
+            b"[null]".as_slice(),
+        ] {
+            assert!(
+                hypr_window_target(invalid, "lune").is_err(),
+                "expected parse failure for {}",
+                String::from_utf8_lossy(invalid)
+            );
+        }
     }
 }
