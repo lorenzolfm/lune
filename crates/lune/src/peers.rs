@@ -17,6 +17,7 @@ use crate::alerts::Key;
 use crate::aloud::NothingToRead;
 use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
+use crate::notices::Level;
 use crate::voiced::Voiced;
 
 const LOCK: &str = "alerts.lock";
@@ -276,7 +277,7 @@ pub fn wait(events: ToLoop, luned: Result<PathBuf, String>) {
     thread::spawn(move || {
         if let Err(why) = luned.and_then(|folder| take(&folder, &events)) {
             let why = format!("no notifications: {why}");
-            let _ = events.send(Event::Notice(why));
+            let _ = events.send(Event::Notice(Level::Warn, why));
         }
     });
 }
@@ -285,7 +286,7 @@ pub fn wait_voice(voiced: Voiced, events: ToLoop, luned: Result<PathBuf, String>
     thread::spawn(move || {
         if let Err(why) = luned.and_then(|folder| take_voice(voiced, &folder, &events)) {
             let why = format!("nothing read aloud: {why}");
-            let _ = events.send(Event::Notice(why));
+            let _ = events.send(Event::Notice(Level::Warn, why));
         }
     });
 }
@@ -717,7 +718,7 @@ impl VoiceReaching {
 }
 
 fn unreached(events: &ToLoop) {
-    let _ = events.send(Event::Notice(NO_READER.to_owned()));
+    let _ = events.send(Event::Notice(Level::Info, NO_READER.to_owned()));
 }
 
 fn reach(socket: &Path, telling: &Receiver<Tell>, mut focused: bool, events: &ToLoop) {
@@ -822,7 +823,9 @@ fn talk_voice(
         thread::spawn(move || {
             for line in lines(reads, FromVoiceHolder::parse) {
                 let event = match line {
-                    FromVoiceHolder::NothingToRead => Event::Notice(NothingToRead.to_string()),
+                    FromVoiceHolder::NothingToRead => {
+                        Event::Notice(Level::Info, NothingToRead.to_string())
+                    }
                 };
                 if events.send(event).is_err() {
                     break;
@@ -1219,7 +1222,7 @@ mod tests {
     #[cfg(feature = "voice")]
     fn note(heard: &Receiver<Event>) -> String {
         Patience::begun().heard_first("it says why", heard, |event| match event {
-            Event::Notice(note) => Some(note),
+            Event::Notice(_, note) => Some(note),
             _ => None,
         })
     }

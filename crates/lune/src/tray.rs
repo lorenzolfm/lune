@@ -498,7 +498,14 @@ mod mac {
                 log::say(&format!("the tray watches no news: {why}"));
             }
             let this = machines::local_name();
-            let mut sidebar = Sidebar::new(Folds::default(), news, Kept::default(), this, FRAMED);
+            let mut sidebar = Sidebar::new(
+                Folds::default(),
+                news,
+                Kept::default(),
+                this,
+                FRAMED,
+                Moment::now(),
+            );
             let mut reach = Reach::Reaching;
             let mut told: Option<Shown> = None;
             loop {

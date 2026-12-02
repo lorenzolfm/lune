@@ -34,6 +34,7 @@ mod input;
 mod issue;
 mod ledger;
 mod live;
+mod log_window;
 mod machines;
 mod menu;
 mod models;
@@ -62,6 +63,7 @@ mod statusbar;
 pub mod step;
 mod sweep;
 mod terminate;
+mod toasts;
 #[cfg(any(target_os = "macos", test))]
 mod tray;
 mod viewed;

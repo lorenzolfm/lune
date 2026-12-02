@@ -610,9 +610,11 @@ fn g_r_over_a_view_rebases_its_worktree_and_starts_an_agent_beside_it_on_conflic
         (screen_shows(&screen, " fix") && screen_shows(&screen, " work/main")).then_some(())
     });
     open_menu_and_rebase(&mut window);
-    let clean = "fix is rebased onto origin/main, one commit on top";
-    eventually("a note says it is rebased", || {
-        window.shows(clean).then_some(())
+    let clean = "menu: fix is rebased onto origin/main, one commit on top";
+    let log = host.home.path().join(".local/state/lune/lune.log");
+    eventually("a notice says it is rebased", || {
+        let logged = fs::read_to_string(&log).unwrap_or_default();
+        logged.contains(clean).then_some(())
     });
     assert!(!asked.exists(), "a clean rebase starts no agent");
     let work_dir = fs::canonicalize(&dir.path).unwrap();

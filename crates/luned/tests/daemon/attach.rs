@@ -1088,6 +1088,9 @@ fn a_lune_started_in_a_shell_of_the_view_it_shows_leaves_the_view_its_size() {
         (Some(sized) == drawn_inside(&window.screen())).then_some(sized)
     });
     window.send(&format!("{}\r", LUNE.as_str()));
+    let inner_sidebar = (30, 45);
+    let click = [mouse(0, inner_sidebar, 'M'), mouse(0, inner_sidebar, 'm')].concat();
+    window.past_the_session_bus(&format!("{click}x"));
     eventually("the inner lune says it runs there", || {
         window.shows(HERE).then_some(())
     });

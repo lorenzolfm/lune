@@ -34,6 +34,10 @@ pub const UNSHOWN: &str = "No worktree to show yet.";
 
 pub const SPLIT: &str = "\x1b[97;3uto";
 
+const NO_BUS: &str = "no notifications:";
+
+const DISMISS_NOTICE: &str = "\x1b[97;3unx";
+
 const FRAME_BEGINS: &[u8] = b"\x1b[?2026h";
 
 const FRAME_ENDS: &[u8] = b"\x1b[?2026l";
@@ -133,10 +137,7 @@ pub fn lune(vars: Vars, dir: &Path) -> Command {
 
 fn lune_at(program: &str, vars: Vars, dir: &Path) -> Command {
     let mut command = vars.command(program);
-    command
-        .current_dir(dir)
-        .env_remove("SSH_CONNECTION")
-        .env_remove("SSH_TTY");
+    command.current_dir(dir);
     command
 }
 
@@ -160,11 +161,25 @@ impl Window {
     }
 
     pub fn running(command: Command) -> Window {
-        let window = Window::started(command);
+        let mut window = Window::started(command);
         eventually("lune draws its sidebar", || {
             window.shows("☾ lune").then_some(())
         });
+        window.past_the_session_bus(DISMISS_NOTICE);
         window
+    }
+
+    pub fn past_the_session_bus(&mut self, dismissing: &str) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        eventually("lune warns that it has no session bus", || {
+            self.shows(NO_BUS).then_some(())
+        });
+        self.send(dismissing);
+        eventually("the warning is dismissed", || {
+            (!self.shows(NO_BUS)).then_some(())
+        });
     }
 
     fn started(mut command: Command) -> Window {

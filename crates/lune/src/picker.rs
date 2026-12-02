@@ -72,7 +72,7 @@ const BORDER_LINES: u16 = 2;
 
 const HELP_LINES: u16 = 1;
 
-const PALETTE_ROWS: u16 = 15;
+const PALETTE_ROWS: u16 = 16;
 
 const PALETTE_HEIGHT: u16 = BORDER_LINES + PALETTE_ROWS + BORDER_LINES + INPUT_HEIGHT + HELP_LINES;
 
@@ -5864,7 +5864,7 @@ mod tests {
             names,
             [
                 "Terminal", "Worktree", "Project", "Ship", "Review", "Ask", "Issue", "Agent",
-                "Browser", "Brief", "Machine", "Git", "Voice", "Layout", "Quit",
+                "Browser", "Brief", "Machine", "Git", "Voice", "Layout", "Log", "Quit",
             ]
         );
         assert!(
@@ -5883,9 +5883,9 @@ mod tests {
             shown[8]
         );
         assert!(
-            shown[14].ends_with("Alt a q"),
+            shown[15].ends_with("Alt a q"),
             "Quit is a direct leaf: {}",
-            shown[14]
+            shown[15]
         );
 
         typed(&mut picker, "fix");

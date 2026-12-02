@@ -16,7 +16,7 @@ pub const NAME: &str = "lune.log";
 
 pub const MAX: u64 = 1024 * 1024;
 
-const SAID_MAX: usize = 4096;
+pub const SAID_MAX: usize = 4096;
 
 static STARTED: OnceLock<Started> = OnceLock::new();
 
@@ -56,11 +56,15 @@ pub fn start(process: Process) -> Result<(), String> {
 }
 
 pub fn say(what: &str) {
+    say_at(what, SystemTime::now());
+}
+
+pub fn say_at(what: &str, at: SystemTime) {
     let Some(started) = STARTED.get() else {
         return;
     };
     if let Some(log) = &started.log {
-        let _ = log.write(what, SystemTime::now());
+        let _ = log.write(what, at);
     }
     match started.process {
         Process::Lune => {}
@@ -198,7 +202,8 @@ fn said(what: &str) -> String {
     said
 }
 
-fn utc(at: SystemTime) -> String {
+#[must_use]
+pub fn utc(at: SystemTime) -> String {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let seconds = since.as_secs();
     let (year, month, day) = date(seconds / 86_400);

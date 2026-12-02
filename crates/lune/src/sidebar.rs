@@ -50,7 +50,7 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::actions::{Action, Command, DISMISS, QUIT, Shortcut};
+use crate::actions::{Action, Command, QUIT, Shortcut};
 use crate::agents::{self, Kept};
 use crate::alerts::{self, Reach};
 use crate::aloud;
@@ -67,6 +67,7 @@ use crate::icons;
 use crate::issue::Repository;
 use crate::ledger::{self, Key};
 use crate::live::Lists;
+use crate::log_window::LogCommand;
 use crate::machines::{self, Machine};
 use crate::menu::{
     self, AllKeys, Begun, Briefed, Choice, Context, Cwd, Did, Done, Focus, Folder, Hint,
@@ -75,7 +76,7 @@ use crate::menu::{
 };
 use crate::moonlight;
 use crate::news::{Dwell, News};
-use crate::notices::{self, Notices};
+use crate::notices::{Level, NOTHING_TO_DISMISS, Notices};
 use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
@@ -2100,6 +2101,7 @@ pub enum Asked {
     Take,
     Copy(Link),
     CopyText(Excerpt),
+    Log(LogCommand),
     Browse(Link),
     Leave,
     Close {
@@ -2247,6 +2249,7 @@ impl Asked {
             | Asked::Take
             | Asked::Copy(_)
             | Asked::CopyText(_)
+            | Asked::Log(_)
             | Asked::Browse(_)
             | Asked::Leave
             | Asked::Close { .. }
@@ -2352,15 +2355,12 @@ enum Mode {
     Menu(Menu),
     Afloat {
         menu: Menu,
-        said: Option<String>,
     },
-    AfloatNote(String),
 }
 
 pub enum Floating<'a> {
     Menu(&'a InteractiveMenu),
     Waiting(&'a WaitingMenu),
-    Note(&'a str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2522,7 +2522,6 @@ pub struct SidebarState {
     viewport: Viewport,
     revealed: Option<Spot>,
     notices: Notices,
-    menu_over: Option<(MenuId, notices::Mark)>,
     copied: Option<(Copied, Instant)>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
@@ -3008,8 +3007,15 @@ impl Sidebar {
         self.state().agent.harness()
     }
 
-    pub fn new(folds: Folds, news: News, agent: Kept, this: String, framed: Rect) -> Self {
-        Sidebar::from_state(SidebarState::new(folds, news, agent, this, framed))
+    pub fn new(
+        folds: Folds,
+        news: News,
+        agent: Kept,
+        this: String,
+        framed: Rect,
+        now: Moment,
+    ) -> Self {
+        Sidebar::from_state(SidebarState::new(folds, news, agent, this, framed, now))
     }
 
     pub fn place(&mut self, framed: Rect) {
@@ -3088,14 +3094,6 @@ impl Sidebar {
     #[must_use]
     pub fn leave_floating_waiting(&mut self) -> LeftFloating {
         self.edit(SidebarState::leave_floating_waiting)
-    }
-
-    pub fn float_note(&mut self, note: String) {
-        self.edit(|state| state.float_note(note));
-    }
-
-    pub fn close_note(&mut self) {
-        let _ = self.edit_if(SidebarState::close_note);
     }
 
     pub fn close_menu(&mut self) {
@@ -3222,13 +3220,26 @@ impl Sidebar {
         self.state().aloud_buttons()
     }
 
-    pub fn notify(&mut self, notice: String) {
-        self.edit(|state| state.notify(notice));
+    pub fn notify(&mut self, level: Level, notice: String) {
+        self.edit_without_layout(|state| state.notify(level, notice));
     }
 
     #[must_use]
     pub fn unsay(&mut self, notice: &str) -> bool {
-        self.edit_if(|state| state.unsay(notice))
+        self.edit_without_layout(|state| state.unsay(notice))
+    }
+
+    pub fn clock(&mut self, now: Moment) {
+        self.edit_without_layout(|state| state.notices.clock(now));
+    }
+
+    pub fn dismiss_notice(&mut self) {
+        self.edit_without_layout(SidebarState::dismiss_notice);
+    }
+
+    #[must_use]
+    pub fn notices(&self) -> &Notices {
+        &self.state().notices
     }
 
     pub fn filing(&mut self, number: u64, repository: &str) {
@@ -3251,10 +3262,8 @@ impl Sidebar {
 
     #[cfg(test)]
     pub fn dismiss_every_notice(&mut self) {
-        self.edit(|state| {
-            for _ in 0..crate::notices::NOTICES_MAX {
-                state.notices.dismiss();
-            }
+        self.edit_without_layout(|state| {
+            while state.notices.dismiss() {}
             assert!(
                 state.notices.newest().is_none(),
                 "every notice is dismissed"
@@ -3441,7 +3450,7 @@ impl Sidebar {
 }
 
 impl SidebarState {
-    fn new(folds: Folds, news: News, agent: Kept, this: String, framed: Rect) -> Self {
+    fn new(folds: Folds, news: News, agent: Kept, this: String, framed: Rect, now: Moment) -> Self {
         let mut state = SidebarState {
             host: None,
             this,
@@ -3472,8 +3481,7 @@ impl SidebarState {
                 top: 0,
             },
             revealed: None,
-            notices: Notices::default(),
-            menu_over: None,
+            notices: Notices::new(now),
             copied: None,
             image_going: None,
             aloud: None,
@@ -3510,7 +3518,7 @@ impl SidebarState {
 
     fn reagent(&mut self) -> bool {
         if let Err(why) = self.agent.reload() {
-            self.notify(format!("agent: {why}"));
+            self.notify(Level::Warn, format!("agent: {why}"));
             return true;
         }
         false
@@ -3603,7 +3611,7 @@ impl SidebarState {
     }
 
     fn unsent(&mut self, ticket: u64, order: &Reorder, why: &str, wall: SystemTime) {
-        self.notify(format!("not moved: {why}"));
+        self.notify(Level::Error, format!("not moved: {why}"));
         let Some(at) = self
             .unheard
             .iter()
@@ -3641,7 +3649,7 @@ impl SidebarState {
             .iter()
             .filter(|it| it.on == *on && it.shown.of() == of);
         if !newer.any(|it| it.ticket > ticket) {
-            self.notify(note);
+            self.notify(Level::Error, note);
         }
         let before = self.unheard.len();
         self.unheard.retain(|unheard| unheard.ticket != ticket);
@@ -3655,8 +3663,10 @@ impl SidebarState {
     }
 
     fn ticked(&mut self, now: Moment, watched: bool) -> bool {
+        self.notices.clock(now);
         let mut changed = self.hold(now.steady);
         changed |= self.advance_timers(now.steady);
+        changed |= self.notices.fade();
         if self.due.is_some_and(|due| due <= now.system) {
             self.rebuild(now.system);
             changed = true;
@@ -3712,8 +3722,7 @@ impl SidebarState {
             | Mode::Search(_)
             | Mode::Reorder(_)
             | Mode::Menu(_)
-            | Mode::Afloat { .. }
-            | Mode::AfloatNote(_) => {}
+            | Mode::Afloat { .. } => {}
         }
         changed
     }
@@ -3729,7 +3738,7 @@ impl SidebarState {
     }
 
     fn focus(&mut self, keys: Keys, wall: SystemTime) {
-        if let Mode::Afloat { .. } | Mode::AfloatNote(_) = self.mode {
+        if let Mode::Afloat { .. } = self.mode {
             self.end_mode();
         }
         let (had, holds) = (self.keys.held(), keys.held());
@@ -3753,7 +3762,7 @@ impl SidebarState {
 
     fn holding(&self) -> Holding {
         match (&self.mode, self.pressed()) {
-            (Mode::Afloat { .. } | Mode::AfloatNote(_), _) => Holding::Afloat,
+            (Mode::Afloat { .. }, _) => Holding::Afloat,
             (_, true) => Holding::Press,
             (Mode::Idle | Mode::Pending(Pending::AllKeys(_)), false) => Holding::Nothing,
             (Mode::Pending(Pending::Chord(..)), false) => Holding::Chord,
@@ -3773,7 +3782,6 @@ impl SidebarState {
                 menu: Menu::Waiting(menu),
                 ..
             } => Some(Floating::Waiting(menu)),
-            Mode::AfloatNote(note) => Some(Floating::Note(note)),
             Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Reorder(_) | Mode::Menu(_) => {
                 None
             }
@@ -3804,8 +3812,7 @@ impl SidebarState {
             | Mode::Afloat {
                 menu: Menu::Interactive(_),
                 ..
-            }
-            | Mode::AfloatNote(_) => return LeftFloating::Stayed,
+            } => return LeftFloating::Stayed,
         };
         assert!(
             !self.working.contains_key(&number),
@@ -3827,21 +3834,6 @@ impl SidebarState {
         let next = self.menus.map_or_else(MenuId::first, MenuId::next);
         self.menus = Some(next);
         next
-    }
-
-    fn float_note(&mut self, note: String) {
-        self.end_mode();
-        let _ = self.let_go();
-        self.notify(note.clone());
-        self.mode = Mode::AfloatNote(note);
-    }
-
-    fn close_note(&mut self) -> bool {
-        if let Mode::AfloatNote(_) = self.mode {
-            self.mode = Mode::Idle;
-            return true;
-        }
-        false
     }
 
     fn close_menu(&mut self) -> bool {
@@ -3874,48 +3866,32 @@ impl SidebarState {
         dropped
     }
 
-    fn drop_menu_saying(&mut self, menu: MenuId, notice: String) {
-        let open = self.open().is_some_and(|open| open.number() == menu);
-        let taken = if open {
-            let (_, placed) = self.take_open().expect("the menu is open");
-            Taken::Open(placed)
-        } else {
-            Taken::Kept
-        };
-        self.say_of(taken, notice);
+    fn drop_menu_saying(&mut self, menu: MenuId, why: String) {
+        if self.open().is_some_and(|open| open.number() == menu) {
+            let taken = self.take_open();
+            assert!(taken.is_some(), "the menu is open");
+        }
+        self.notify(Level::Error, why);
     }
 
     fn open(&self) -> Option<&Menu> {
         match &self.mode {
             Mode::Menu(menu) | Mode::Afloat { menu, .. } => Some(menu),
-            Mode::Idle
-            | Mode::Pending(_)
-            | Mode::Search(_)
-            | Mode::Reorder(_)
-            | Mode::AfloatNote(_) => None,
+            Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Reorder(_) => None,
         }
     }
 
     fn open_mut(&mut self) -> Option<&mut Menu> {
         match &mut self.mode {
             Mode::Menu(menu) | Mode::Afloat { menu, .. } => Some(menu),
-            Mode::Idle
-            | Mode::Pending(_)
-            | Mode::Search(_)
-            | Mode::Reorder(_)
-            | Mode::AfloatNote(_) => None,
+            Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Reorder(_) => None,
         }
     }
 
     fn take_open(&mut self) -> Option<(Menu, Placed)> {
         match std::mem::take(&mut self.mode) {
             Mode::Menu(menu) => Some((menu, Placed::Sidebar)),
-            Mode::Afloat { menu, said } => {
-                if let Some(said) = said {
-                    self.mode = Mode::AfloatNote(said);
-                }
-                Some((menu, Placed::Afloat))
-            }
+            Mode::Afloat { menu } => Some((menu, Placed::Afloat)),
             other => {
                 self.mode = other;
                 None
@@ -3924,25 +3900,16 @@ impl SidebarState {
     }
 
     fn put(&mut self, menu: Menu, placed: Placed) {
-        if placed == Placed::Sidebar && self.menu_over.is_none_or(|(over, _)| over != menu.number())
-        {
-            self.menu_over = Some((menu.number(), self.notices.said()));
-        }
         self.mode = match (placed, std::mem::take(&mut self.mode)) {
             (Placed::Sidebar, Mode::Idle) => Mode::Menu(menu),
-            (Placed::Afloat, Mode::Idle) => Mode::Afloat { menu, said: None },
-            (Placed::Afloat, Mode::AfloatNote(said)) => Mode::Afloat {
-                menu,
-                said: Some(said),
-            },
+            (Placed::Afloat, Mode::Idle) => Mode::Afloat { menu },
             (
                 Placed::Sidebar | Placed::Afloat,
                 Mode::Pending(_)
                 | Mode::Search(_)
                 | Mode::Reorder(_)
                 | Mode::Menu(_)
-                | Mode::Afloat { .. }
-                | Mode::AfloatNote(_),
+                | Mode::Afloat { .. },
             ) => unreachable!("a menu opens only where the sidebar's keys are free"),
         };
     }
@@ -3950,11 +3917,7 @@ impl SidebarState {
     fn end_mode(&mut self) {
         match std::mem::take(&mut self.mode) {
             Mode::Menu(menu) | Mode::Afloat { menu, .. } => self.keep_working(Some(menu)),
-            Mode::Idle
-            | Mode::Pending(_)
-            | Mode::Search(_)
-            | Mode::Reorder(_)
-            | Mode::AfloatNote(_) => {}
+            Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Reorder(_) => {}
         }
     }
 
@@ -4665,27 +4628,18 @@ impl SidebarState {
         }
     }
 
-    fn notify(&mut self, notice: String) {
-        log::say(&notice);
-        self.notices.push(notice);
+    fn notify(&mut self, level: Level, notice: String) {
+        let notice = self.notices.push(level, notice);
+        log::say_at(notice.text(), notice.at().system);
+    }
+
+    fn dismiss_notice(&mut self) {
+        if !self.notices.dismiss() {
+            self.notify(Level::Info, NOTHING_TO_DISMISS.to_owned());
+        }
     }
 
     fn unsay(&mut self, notice: &str) -> bool {
-        let floated = match &mut self.mode {
-            Mode::AfloatNote(note) => note == notice,
-            Mode::Afloat { said, .. } => {
-                if said.as_deref() == Some(notice) {
-                    *said = None;
-                }
-                false
-            }
-            Mode::Idle | Mode::Pending(_) | Mode::Search(_) | Mode::Reorder(_) | Mode::Menu(_) => {
-                false
-            }
-        };
-        if floated {
-            self.mode = Mode::Idle;
-        }
         self.notices.forget(notice)
     }
 
@@ -4704,13 +4658,17 @@ impl SidebarState {
                 ));
             }
             Err(Unfiled::Refused(why)) => {
-                self.notify(format!(
-                    "issue in {repository}: {why}; i has your words again"
-                ));
+                self.notify(
+                    Level::Error,
+                    format!("issue in {repository}: {why}; i has your words again"),
+                );
             }
             Err(Unfiled::InDoubt(why)) => {
                 let doubt = format!("issue in {repository} may be filed: {why}");
-                self.notify(format!("{doubt}; i has your words, look first"));
+                self.notify(
+                    Level::Warn,
+                    format!("{doubt}; i has your words, look first"),
+                );
             }
         }
     }
@@ -4719,28 +4677,6 @@ impl SidebarState {
         let changed = self.image_going != to;
         self.image_going = to;
         changed
-    }
-
-    fn say(&mut self, notice: String) {
-        self.notify(notice.clone());
-        if let Mode::Afloat { said, .. } = &mut self.mode {
-            *said = Some(notice);
-        }
-    }
-
-    fn say_of(&mut self, taken: Taken, notice: String) {
-        let Taken::Open(Placed::Afloat) = taken else {
-            return self.say(notice);
-        };
-        self.notify(notice.clone());
-        match &mut self.mode {
-            Mode::Afloat { said, .. } => *said = Some(notice),
-            Mode::AfloatNote(note) => *note = notice,
-            Mode::Idle => self.mode = Mode::AfloatNote(notice),
-            Mode::Pending(_) | Mode::Search(_) | Mode::Reorder(_) | Mode::Menu(_) => {
-                unreachable!("an afloat menu's words find the sidebar's keys free")
-            }
-        }
     }
 
     #[cfg(test)]
@@ -4860,8 +4796,7 @@ impl SidebarState {
             | Mode::Search(Search::Empty)
             | Mode::Reorder(_)
             | Mode::Menu(_)
-            | Mode::Afloat { .. }
-            | Mode::AfloatNote(_) => None,
+            | Mode::Afloat { .. } => None,
         };
         let finder = term.and_then(|term| Finder::of(term, typos));
         let mut finished: HashMap<Key, SystemTime> = HashMap::new();
@@ -5234,8 +5169,7 @@ impl SidebarState {
             | Mode::Search(Search::Empty)
             | Mode::Reorder(_)
             | Mode::Menu(_)
-            | Mode::Afloat { .. }
-            | Mode::AfloatNote(_) => false,
+            | Mode::Afloat { .. } => false,
         };
         let truncated = rows.len() > ROWS_MAX;
         if truncated {
@@ -5394,8 +5328,7 @@ impl SidebarState {
             | Mode::Pending(_)
             | Mode::Search(_)
             | Mode::Menu(_)
-            | Mode::Afloat { .. }
-            | Mode::AfloatNote(_) => match row {
+            | Mode::Afloat { .. } => match row {
                 Row::Machine {
                     heads: Heads::Projects { folded, .. },
                     ..
@@ -5488,11 +5421,11 @@ impl SidebarState {
             }
             Some(to) => {
                 assert_eq!(stops_needing_you, [to], "only the lit row needs you");
-                self.notify("nothing else needs you".to_owned());
+                self.notify(Level::Info, "nothing else needs you".to_owned());
             }
             None => {
                 assert!(stops_needing_you.is_empty(), "nothing needs you");
-                self.notify("nothing needs you".to_owned());
+                self.notify(Level::Info, "nothing needs you".to_owned());
             }
         }
     }
@@ -5591,6 +5524,7 @@ impl SidebarState {
     }
 
     fn key_from(&mut self, key: &KeyEvent, now: Moment, came: Came) -> Asked {
+        self.notices.clock(now);
         if self.pressed() {
             if key.code == KeyCode::Esc {
                 let _ = self.let_go();
@@ -5702,7 +5636,7 @@ impl SidebarState {
                 Some(Top::Command(Command::Unread)) => self.toggle_unread(now.system),
                 Some(Top::Command(Command::NeedsYou)) => self.light_needs_you(),
                 Some(Top::Command(Command::Reorder)) => self.select(),
-                Some(Top::Command(Command::Dismiss)) => self.notices.dismiss(),
+                Some(Top::Command(Command::Dismiss)) => self.dismiss_notice(),
                 Some(Top::Command(Command::Quit)) if chord => {}
                 Some(Top::Command(Command::Quit)) => return Asked::Quit,
                 Some(Top::Shift(_)) | None => {}
@@ -5722,8 +5656,7 @@ impl SidebarState {
             | Mode::Search(_)
             | Mode::Reorder(_)
             | Mode::Menu(_)
-            | Mode::Afloat { .. }
-            | Mode::AfloatNote(_) => None,
+            | Mode::Afloat { .. } => None,
         };
         if shows.is_some() {
             assert!(
@@ -5736,7 +5669,8 @@ impl SidebarState {
             now.steady
                 .checked_add(at.duration_since(now.system).unwrap_or(Duration::ZERO))
         });
-        [shows, copied, shell].into_iter().flatten().min()
+        let fades = self.notices.due();
+        [shows, copied, shell, fades].into_iter().flatten().min()
     }
 
     fn all_keys_key(&mut self, mut all: AllKeys, key: &KeyEvent) -> Option<Asked> {
@@ -5913,7 +5847,10 @@ impl SidebarState {
                 let mut known = shelf(&self.shelves, machine).iter();
                 let Some(known) = known.find(|known| known.project.id() == project.id()) else {
                     let name = project.listed().name();
-                    self.notify(format!("{name} is no longer listed: nothing moved"));
+                    self.notify(
+                        Level::Error,
+                        format!("{name} is no longer listed: nothing moved"),
+                    );
                     return Asked::Nothing;
                 };
                 let listed: Vec<WorktreeId> = spans.iter().map(|(id, _)| *id).collect();
@@ -5941,9 +5878,10 @@ impl SidebarState {
             .sum::<usize>()
             >= MOVES_MAX
         {
-            self.notify(format!(
-                "not moved: luned has not answered the last {MOVES_MAX} moves"
-            ));
+            self.notify(
+                Level::Error,
+                format!("not moved: luned has not answered the last {MOVES_MAX} moves"),
+            );
             return Asked::Nothing;
         }
         let at = self
@@ -6051,7 +5989,7 @@ impl SidebarState {
     fn keep_agent(&mut self, harness: agents::Harness) {
         if let Err(why) = self.agent.keep(harness) {
             let name = agents::name(harness);
-            self.say(format!("agent: {name} was not kept: {why}"));
+            self.notify(Level::Error, format!("agent: {name} was not kept: {why}"));
         }
     }
 
@@ -6321,9 +6259,6 @@ impl SidebarState {
     }
 
     fn paste(&mut self, text: &str, wall: SystemTime) -> Asked {
-        if let Mode::AfloatNote(_) = self.mode {
-            return Asked::Nothing;
-        }
         if let Some(Menu::Interactive(menu)) = self.open_mut()
             && menu.paste(text)
         {
@@ -6339,11 +6274,7 @@ impl SidebarState {
         };
         let menu_afloat = matches!(self.mode, Mode::Afloat { .. });
         if let Some(notice) = self.on_its_way(&work) {
-            if menu_afloat {
-                self.say_of(Taken::Open(Placed::Afloat), notice);
-            } else {
-                self.notify(notice);
-            }
+            self.notify(Level::Info, notice);
             return Asked::Nothing;
         }
         let checked_out = match &work {
@@ -6421,10 +6352,8 @@ impl SidebarState {
         if let Some(notice) = self.on_its_way(&work) {
             if origin == Origin::Views {
                 self.end_mode();
-                self.say_of(Taken::Open(Placed::Afloat), notice);
-            } else {
-                self.notify(notice);
             }
+            self.notify(Level::Info, notice);
             return Asked::Nothing;
         }
         self.end_mode();
@@ -6452,7 +6381,7 @@ impl SidebarState {
         let (waiting, wants) = match target {
             PullTarget::Work(work) => {
                 if let Some(notice) = self.on_its_way(&work) {
-                    self.say_of(taken, notice);
+                    self.notify(Level::Info, notice);
                     return Asked::Nothing;
                 }
                 let number = self.next_menu();
@@ -6460,7 +6389,7 @@ impl SidebarState {
             }
             PullTarget::Issue { dir, number: issue } => {
                 if let Some(notice) = self.resolving_on_its_way(&dir, issue) {
-                    self.say_of(taken, notice);
+                    self.notify(Level::Info, notice);
                     return Asked::Nothing;
                 }
                 let number = self.next_menu();
@@ -6538,7 +6467,7 @@ impl SidebarState {
     }
 
     fn has_keys(&self) -> bool {
-        let afloat = matches!(self.mode, Mode::Afloat { .. } | Mode::AfloatNote(_));
+        let afloat = matches!(self.mode, Mode::Afloat { .. });
         self.keys == Keys::Sidebar && !afloat
     }
 
@@ -6576,7 +6505,7 @@ impl SidebarState {
                 return match done {
                     Done::Nothing => Asked::Nothing,
                     Done::Wrong(reason) => {
-                        self.say_of(taken, reason);
+                        self.notify(Level::Error, reason);
                         Asked::Nothing
                     }
                     Done::Worktree(on, project, branch) => Asked::NewWorktree {
@@ -6588,6 +6517,7 @@ impl SidebarState {
                     Done::Browse(link) => Asked::Browse(link),
                     Done::Copy(link) => Asked::Copy(link),
                     Done::Shortcut(shortcut) => Asked::Shortcut(shortcut),
+                    Done::Log(command) => Asked::Log(command),
                     Done::Pull { on, target, pulls } => self.start_pull(taken, on, target, pulls),
                     Done::Open {
                         on,
@@ -6666,18 +6596,18 @@ impl SidebarState {
                         control,
                     },
                     Done::Said(said) => {
-                        self.say_of(taken, said);
+                        self.notify(Level::Info, said);
                         Asked::Nothing
                     }
                     Done::Rename(on, rename) => Asked::Rename { on, rename },
                     Done::Go(on, place) if taken.held() == Held::Open => Asked::Go { on, place },
                     Done::Go(_, place) => {
                         let said = Self::went_said(&place);
-                        self.say_of(taken, said);
+                        self.notify(Level::Info, said);
                         Asked::Nothing
                     }
                     Done::Act(on, act) => self.close(on, act),
-                    Done::Brief(briefed) => self.brief(taken, briefed),
+                    Done::Brief(briefed) => self.brief(briefed),
                     Done::Ask(context) => Asked::Ask(context),
                     Done::Issue(repository) => Asked::Issue(repository),
                     Done::Ssh(destination) => Asked::Ssh(destination),
@@ -6709,7 +6639,7 @@ impl SidebarState {
                     "a tucked menu returning to an interactive stage asks no further work"
                 );
                 if let Some(said) = menu.left() {
-                    self.say(said);
+                    self.notify(Level::Warn, said);
                 }
                 Asked::Nothing
             }
@@ -6849,15 +6779,14 @@ impl SidebarState {
 
     fn pruned(&mut self, menu: MenuId, pruned: Result<prunes::Pruned, String>) -> Asked {
         let waiting = self.take_waited(menu, WaitingMenu::pruning);
-        let taken = waiting.as_ref().map_or(Taken::Kept, |(_, taken)| *taken);
         match pruned {
             Ok(prunes::Pruned::Changed(plan)) => {
                 log_unasked(&plan);
                 if let Some((waiting, taken @ Taken::Open(_))) = waiting {
                     self.menu_did_after(taken, waiting.changed(plan))
                 } else {
-                    self.say_of(
-                        taken,
+                    self.notify(
+                        Level::Warn,
                         "menu: nothing deleted: what would go changed".to_owned(),
                     );
                     Asked::Nothing
@@ -6865,13 +6794,13 @@ impl SidebarState {
             }
             Ok(prunes::Pruned::Went(outcomes)) => {
                 if let Some(note) = prune::note(&outcomes) {
-                    self.say_of(taken, note);
+                    self.notify(Level::Warn, note);
                 }
                 Asked::Nothing
             }
             Err(why) => {
-                self.say_of(
-                    taken,
+                self.notify(
+                    Level::Error,
                     format!("menu: it may have deleted some worktrees: {why}"),
                 );
                 Asked::Nothing
@@ -6884,7 +6813,7 @@ impl SidebarState {
             return Asked::Nothing;
         };
         if let Some(off_branch) = waiting.off_branch(&found) {
-            self.say_of(taken, off_branch);
+            self.notify(Level::Warn, off_branch);
         }
         self.menu_did_after(taken, waiting.pulled(found))
     }
@@ -6907,7 +6836,7 @@ impl SidebarState {
         };
         let work = Work::Link(link);
         if let Some(notice) = self.on_its_way(&work) {
-            self.say_of(taken, notice);
+            self.notify(Level::Info, notice);
             return Asked::Nothing;
         }
         if let Err(why) = self.worked(context.machine()) {
@@ -7078,7 +7007,7 @@ impl SidebarState {
             })
     }
 
-    fn brief(&mut self, taken: Taken, briefed: Briefed) -> Asked {
+    fn brief(&mut self, briefed: Briefed) -> Asked {
         let Some(host) = &self.host else {
             return Asked::Nothing;
         };
@@ -7128,8 +7057,8 @@ impl SidebarState {
         if let Some(on @ Machine::Remote(destination)) = on
             && !reached.iter().any(|(machine, _)| machine == on)
         {
-            self.say_of(
-                taken,
+            self.notify(
+                Level::Error,
                 format!("brief: luned does not reach {destination} now"),
             );
             return Asked::Nothing;
@@ -7150,7 +7079,7 @@ impl SidebarState {
         match Brief::new(over, notes) {
             Ok(brief) => Asked::Brief(brief),
             Err(reason) => {
-                self.say_of(taken, reason);
+                self.notify(Level::Info, reason);
                 Asked::Nothing
             }
         }
@@ -7190,7 +7119,10 @@ impl SidebarState {
             }
         }
         let in_doubt = format!("the {} may be closed", act.noun());
-        self.notify(format!("menu: {}", unchanged.said("not closed", &in_doubt)));
+        self.notify(
+            Level::Error,
+            format!("menu: {}", unchanged.said("not closed", &in_doubt)),
+        );
     }
 
     fn ticket(&mut self) -> u64 {
@@ -7270,8 +7202,7 @@ impl SidebarState {
             | Mode::Pending(_)
             | Mode::Reorder(_)
             | Mode::Menu(_)
-            | Mode::Afloat { .. }
-            | Mode::AfloatNote(_) => None,
+            | Mode::Afloat { .. } => None,
         }
     }
 
@@ -8156,14 +8087,6 @@ impl SidebarState {
         if let Some(lost) = self.news.lost() {
             notes.say(&format!("dots stay in this lune: {lost}"), width, error);
         }
-        if let Some(notice) = self.notice_shown() {
-            notes.say(notice, width, error);
-        }
-        if self.dismisses()
-            && let Some(hint) = self.notices.hint(DISMISS)
-        {
-            notes.say(&hint, width, Style::new().fg(NAME));
-        }
         if let Some((copied, _)) = &self.copied {
             notes.say(&copied.said(note_room(width)), width, Style::new().fg(NAME));
         }
@@ -8208,24 +8131,6 @@ impl SidebarState {
             }
         }
         (notes, buttons)
-    }
-
-    fn notice_shown(&self) -> Option<&str> {
-        let Mode::Menu(menu) = &self.mode else {
-            return self.notices.newest();
-        };
-        let (over, since) = self
-            .menu_over
-            .expect("an open sidebar menu marks the notices it opened over");
-        assert_eq!(over, menu.number(), "the mark is the open menu's");
-        self.notices.newest_since(since)
-    }
-
-    fn dismisses(&self) -> bool {
-        match self.bottom() {
-            Bottom::Hint | Bottom::Keys(..) | Bottom::AllKeys(_) => true,
-            Bottom::Menu(_) | Bottom::Search(_) | Bottom::Nothing => false,
-        }
     }
 
     fn bottom_room(&self) -> usize {
@@ -8418,7 +8323,7 @@ impl SidebarState {
             }
             Mode::Reorder(_) => Bottom::Keys(Action::Reorder.name(), &SELECTED_KEYS),
             Mode::Idle | Mode::Pending(Pending::Chord(_, ChordWait::Until(_))) => Bottom::Hint,
-            Mode::Afloat { .. } | Mode::AfloatNote(_) => Bottom::Nothing,
+            Mode::Afloat { .. } => Bottom::Nothing,
         }
     }
 }
@@ -10322,6 +10227,7 @@ mod tests {
             Kept::default(),
             "mac".to_owned(),
             Rect::new(0, 0, COLUMNS, 24),
+            moment(0),
         )
     }
 
@@ -10682,7 +10588,7 @@ mod tests {
     fn floating_menu(sidebar: &Sidebar) -> Option<&InteractiveMenu> {
         match sidebar.floating() {
             Some(Floating::Menu(menu)) => Some(menu),
-            Some(Floating::Waiting(_) | Floating::Note(_)) | None => None,
+            Some(Floating::Waiting(_)) | None => None,
         }
     }
 
@@ -12034,14 +11940,17 @@ mod tests {
     #[test]
     fn a_click_on_the_notes_goes_nowhere() {
         let mut sidebar = two_sessions();
-        sidebar.notify("a word".to_owned());
+        sidebar.edit(|state| state.filed = Some("a word".to_owned()));
         let area = Rect::new(0, 0, 32, 7);
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[4..6], [" a word", " x dismisses"], "{lines:?}");
-        assert_eq!(click(&mut sidebar, 10, 4, area), Asked::Take);
-        assert_eq!(click(&mut sidebar, 10, 5, area), Asked::Take);
+        let at = |said: &str| {
+            let at = lines.iter().position(|line| line.contains(said));
+            u16::try_from(at.expect("drawn")).unwrap()
+        };
+        assert_eq!(lines[usize::from(at("a word"))], " a word", "{lines:?}");
+        assert_eq!(click(&mut sidebar, 10, at("a word"), area), Asked::Take);
         let older = Place::Session(listed("older", 10));
-        assert_eq!(click(&mut sidebar, 10, 3, area), go_here(older));
+        assert_eq!(click(&mut sidebar, 10, at("older"), area), go_here(older));
     }
 
     #[test]
@@ -13734,6 +13643,32 @@ mod tests {
     }
 
     #[test]
+    fn m_n_reaches_the_log_s_commands_and_x_alone_still_dismisses() {
+        let mut sidebar = two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let now = moment(160_000);
+        for (key, command) in [
+            ('o', LogCommand::Open),
+            ('c', LogCommand::Close),
+            ('y', LogCommand::Yank),
+            ('x', LogCommand::Dismiss),
+        ] {
+            type_in(&mut sidebar, "mn");
+            assert_eq!(sidebar.key(&char(key), now), Asked::Log(command), "{key}");
+        }
+        sidebar.notify(Level::Error, "width: denied".to_owned());
+        assert_eq!(sidebar.key(&char('x'), now), Asked::Nothing);
+        assert_eq!(sidebar.notices().toasts().len(), 0);
+        assert_eq!(sidebar.key(&char('x'), now), Asked::Nothing);
+        let said = sidebar.notices().toasts().next();
+        assert_eq!(
+            said.map(|toast| (toast.level(), toast.text())),
+            Some((Level::Info, NOTHING_TO_DISMISS)),
+            "x with no toast says so"
+        );
+    }
+
+    #[test]
     fn m_i_y_and_m_i_o_ask_for_the_highlighted_row_s_issue() {
         let mut sidebar = issues_sidebar();
         sidebar.focus(Keys::Sidebar, test_wall());
@@ -13752,10 +13687,15 @@ mod tests {
         sidebar.light(Spot::Local(tab_view_of("s", 10, 3, 3)));
         type_in(&mut sidebar, "mi");
         assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing);
-        let (lines, _) = seen_at(&mut sidebar, true, 32, 24, now);
+        let said = sidebar
+            .notices()
+            .toasts()
+            .next()
+            .map(|toast| toast.text().to_owned());
         assert!(
-            lines.iter().any(|line| line.contains("no issue on this")),
-            "{lines:#?}"
+            said.as_deref()
+                .is_some_and(|said| said.contains("no issue on this")),
+            "{said:?}"
         );
     }
 
@@ -14799,66 +14739,39 @@ mod tests {
     }
 
     #[test]
-    fn every_warning_said_at_once_is_read_in_turn_until_x_dismisses_it() {
+    fn every_warning_said_at_once_toasts_in_turn_until_x_dismisses_it() {
         let mut sidebar = two_sessions();
-        let notes = |sidebar: &mut Sidebar, focused: bool| {
-            let (lines, _) = seen_at(sidebar, focused, 32, 19, moment(160_000));
-            let first = lines
-                .iter()
-                .rposition(String::is_empty)
-                .map_or(0, |at| at + 1);
-            lines[first..].to_vec()
+        let toasts = |sidebar: &Sidebar| -> Vec<String> {
+            let toasts = sidebar.notices().toasts();
+            toasts.map(|toast| toast.text().to_owned()).collect()
         };
-        sidebar.notify("folds: denied".to_owned());
-        sidebar.notify("width: denied".to_owned());
-        assert_eq!(
-            notes(&mut sidebar, false),
-            [" width: denied"],
-            "no hint of x while the terminal takes it"
-        );
-        let legend = " m commands · / search · ? keys";
-        let both = [" width: denied", " x dismisses, 1 more", legend];
-        assert_eq!(notes(&mut sidebar, true), both);
+        sidebar.notify(Level::Error, "folds: denied".to_owned());
+        sidebar.notify(Level::Warn, "width: denied".to_owned());
+        for focused in [false, true] {
+            let (lines, _) = seen_at(&mut sidebar, focused, 32, 19, moment(160_000));
+            let drawn = lines.join("\n");
+            assert!(
+                !drawn.contains("denied"),
+                "the sidebar shows no notice: {drawn}"
+            );
+            assert!(!drawn.contains("dismisses"), "{drawn}");
+        }
+        assert_eq!(toasts(&sidebar), ["width: denied", "folds: denied"]);
         assert_eq!(sidebar.key(&char('j'), moment(160_100)), Asked::Nothing);
         assert_eq!(
-            notes(&mut sidebar, true),
-            both,
+            toasts(&sidebar),
+            ["width: denied", "folds: denied"],
             "a key typed keeps the warnings"
         );
         assert_eq!(sidebar.key(&char('x'), moment(160_200)), Asked::Nothing);
-        assert_eq!(
-            notes(&mut sidebar, true),
-            [" folds: denied", " x dismisses", legend]
-        );
+        assert_eq!(toasts(&sidebar), ["folds: denied"]);
         assert_eq!(sidebar.key(&char('x'), moment(160_300)), Asked::Nothing);
-        assert_eq!(sidebar.notices.newest(), None);
-    }
-
-    #[test]
-    fn an_open_menu_shows_only_the_notices_said_since_it_opened() {
-        let mut sidebar = two_sessions();
-        sidebar.focus(Keys::Sidebar, test_wall());
-        let shown = |sidebar: &mut Sidebar| {
-            let (lines, _) = seen_at(sidebar, true, 32, 40, moment(160_000));
-            lines.join("\n")
-        };
-        sidebar.notify("folds: denied".to_owned());
-        type_in(&mut sidebar, "m");
-        assert!(sidebar.open().is_some());
-        let opened = shown(&mut sidebar);
-        assert!(!opened.contains("folds: denied"), "{opened}");
-        assert!(!opened.contains("dismisses"), "{opened}");
-        sidebar.notify("menu: said".to_owned());
-        type_in(&mut sidebar, "j");
-        assert!(sidebar.open().is_some());
-        let said = shown(&mut sidebar);
-        assert!(said.contains("menu: said"), "{said}");
-        assert!(!said.contains("dismisses"), "{said}");
-        sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(160_000));
-        assert!(sidebar.open().is_none());
-        let closed = shown(&mut sidebar);
-        assert!(closed.contains("menu: said"), "{closed}");
-        assert!(closed.contains("x dismisses, 1 more"), "{closed}");
+        assert_eq!(toasts(&sidebar), Vec::<String>::new());
+        assert_eq!(
+            sidebar.notices().log().len(),
+            2,
+            "dismissed notices stay in the log"
+        );
     }
 
     #[test]
@@ -14895,12 +14808,15 @@ mod tests {
         let lines = notes(&mut sidebar, later);
         assert_eq!(
             lines,
-            [
-                " issue in zed: gh: no GitHub r",
-                " emote; i has your words again",
-                " filed #355 in lune: A red but",
-                " ton; link copied",
-            ]
+            [" filed #355 in lune: A red but", " ton; link copied"]
+        );
+        let refused = sidebar.notices().toasts().next();
+        assert_eq!(
+            refused.map(|toast| (toast.level(), toast.text())),
+            Some((
+                Level::Error,
+                "issue in zed: gh: no GitHub remote; i has your words again"
+            ))
         );
         let note = u16::try_from(16 - 2).unwrap();
         assert_eq!(buffer[(1, note)].fg, NAME);
@@ -14918,13 +14834,14 @@ mod tests {
         sidebar.filing(3, "lune");
         let stuck = Unfiled::InDoubt("gh: it did not answer in time".to_owned());
         sidebar.filed(3, "lune", &Err(stuck));
+        assert_eq!(notes(&mut sidebar, later), Vec::<String>::new());
+        let doubt = sidebar.notices().toasts().next();
         assert_eq!(
-            notes(&mut sidebar, later),
-            [
-                " issue in lune may be filed: g",
-                " h: it did not answer in time;",
-                "  i has your words, look first",
-            ]
+            doubt.map(|toast| (toast.level(), toast.text())),
+            Some((
+                Level::Warn,
+                "issue in lune may be filed: gh: it did not answer in time; i has your words, look first"
+            ))
         );
     }
 
@@ -15090,7 +15007,7 @@ mod tests {
             assert_eq!(sidebar.key(&char('y'), now), Asked::Nothing, "{note}");
             assert_eq!(sidebar.notices.newest(), Some(note));
             assert_eq!(sidebar.copied, None);
-            sidebar.edit(|state| state.notices = Notices::default());
+            sidebar.dismiss_every_notice();
             assert_eq!(open_pull(&mut sidebar, now), Asked::Nothing, "{note}");
             assert_eq!(sidebar.notices.newest(), Some(note));
         }
@@ -15346,12 +15263,12 @@ mod tests {
         assert_eq!((0..8).flat_map(|y| number_spot(&drawn, y)).count(), 0);
 
         sidebar.set_top(0);
-        sidebar.notify("something went wrong".to_owned());
+        sidebar.edit(|state| state.filed = Some("something went wrong".to_owned()));
         let short = Rect::new(0, 0, 32, 7);
         sidebar.place_rows(short);
         let drawn = sidebar.draw_rows(&mut Buffer::empty(short), short, test_wall());
         assert_eq!(number_spot(&drawn, 6), [] as [u16; 0]);
-        sidebar.edit(|state| state.notices = Notices::default());
+        sidebar.edit(|state| state.filed = None);
 
         let area = Rect::new(0, 0, 32, 24);
         let left = MouseButton::Left;
@@ -15368,13 +15285,13 @@ mod tests {
     #[test]
     fn a_note_no_longer_so_goes_and_leaves_any_other() {
         let mut sidebar = fresh();
-        sidebar.notify("what goes wrong is kept in no log".to_owned());
+        sidebar.notify(Level::Error, "what goes wrong is kept in no log".to_owned());
         let _ = sidebar.unsay("no one reads");
         assert_eq!(
             sidebar.notices.newest(),
             Some("what goes wrong is kept in no log")
         );
-        sidebar.notify("no one reads".to_owned());
+        sidebar.notify(Level::Error, "no one reads".to_owned());
         let _ = sidebar.unsay("no one reads");
         assert_eq!(
             sidebar.notices.newest(),
@@ -15389,7 +15306,7 @@ mod tests {
         sidebar.focus(Keys::Terminal, test_wall());
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
-        sidebar.notify("what went wrong before".to_owned());
+        sidebar.notify(Level::Error, "what went wrong before".to_owned());
         assert_eq!(sidebar.number_clicked(link()), Asked::Copy(link()));
         assert_eq!(sidebar.lit_spot().cloned(), here);
         assert_eq!(sidebar.keys, Keys::Terminal);
@@ -16292,7 +16209,7 @@ mod tests {
         assert_eq!(sidebar.open().map(Menu::number), Some(number));
         sidebar.focus(Keys::Terminal, test_wall());
         assert!(sidebar.working.contains_key(&number));
-        sidebar.edit(|state| state.notices = Notices::default());
+        sidebar.dismiss_every_notice();
         sidebar.focus(Keys::Terminal, test_wall());
         assert_eq!(sidebar.paste(page, test_wall()), Asked::Nothing);
         assert!(sidebar.open().is_none());
@@ -17249,8 +17166,8 @@ mod tests {
     fn each_word_said_over_a_floating_menu_waits_for_x() {
         let mut sidebar = two_sessions();
         float_a_menu(&mut sidebar);
-        sidebar.edit(|state| state.say("menu: first".to_owned()));
-        sidebar.edit(|state| state.say("menu: second".to_owned()));
+        sidebar.edit(|state| state.notify(Level::Error, "menu: first".to_owned()));
+        sidebar.edit(|state| state.notify(Level::Error, "menu: second".to_owned()));
         sidebar.focus(Keys::Terminal, test_wall());
         assert!(sidebar.floating().is_none());
         assert_eq!(sidebar.notices.newest(), Some("menu: second"));
@@ -17262,7 +17179,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_over_the_session_says_over_it_what_went_wrong() {
+    fn the_menu_over_the_session_toasts_what_went_wrong() {
         let mut sidebar = fresh();
         let own = worktree_of(31, "notes", "/w/notes", &[1]);
         let mut notes = a_project(8, "notes", Vec::new());
@@ -17285,44 +17202,28 @@ mod tests {
         );
         let wrong = "menu: notes is a folder, and its own is its one worktree";
 
-        let floated = |sidebar: &Sidebar| match sidebar.floating() {
-            Some(Floating::Note(note)) => Some(note.to_owned()),
-            Some(Floating::Menu(_) | Floating::Waiting(_)) | None => None,
-        };
-
         float_a_menu(&mut sidebar);
         type_in(&mut sidebar, "wn");
-        assert_eq!(
-            (floated(&sidebar).as_deref(), sidebar.notices.newest()),
-            (Some(wrong), Some(wrong))
+        assert!(
+            sidebar.floating().is_none(),
+            "the menu closes on what went wrong"
         );
-        sidebar.close_note();
-        assert!(sidebar.floating().is_none());
-        assert_eq!(
-            sidebar.notices.newest(),
-            Some(wrong),
-            "closing the note leaves its notice for x to dismiss"
-        );
+        let toast = sidebar
+            .notices()
+            .toasts()
+            .next()
+            .map(|toast| (toast.level(), toast.text()));
+        assert_eq!(toast, Some((Level::Error, wrong)));
 
-        float_a_menu(&mut sidebar);
-        type_in(&mut sidebar, "wn");
-        sidebar.focus(Keys::Terminal, test_wall());
-        assert_eq!(
-            (floated(&sidebar).as_deref(), sidebar.notices.newest()),
-            (None, Some(wrong))
-        );
-
+        sidebar.dismiss_every_notice();
         sidebar.focus(Keys::Sidebar, test_wall());
         type_in(&mut sidebar, "mwn");
-        assert_eq!(
-            (floated(&sidebar).as_deref(), sidebar.notices.newest()),
-            (None, Some(wrong))
-        );
+        assert_eq!(sidebar.notices.newest(), Some(wrong));
         float_a_menu(&mut sidebar);
         assert_eq!(
             sidebar.notices.newest(),
             Some(wrong),
-            "a menu opened leaves the notice for x to dismiss"
+            "a menu opened leaves the toast for x to dismiss"
         );
     }
 
@@ -18573,7 +18474,7 @@ mod tests {
                 sidebar.hear(first_view_is(9, "other"));
             },
             &|sidebar| {
-                sidebar.notify("other word ".repeat(60));
+                sidebar.edit(|state| state.filed = Some("other word ".repeat(60)));
             },
             &|sidebar| {
                 sidebar.hear(branch_too());
@@ -18588,7 +18489,7 @@ mod tests {
         ];
         for (case, moved) in moves.iter().enumerate() {
             let mut sidebar = searched();
-            sidebar.notify("first word".to_owned());
+            sidebar.edit(|state| state.filed = Some("first word".to_owned()));
             framed(&mut sidebar, area);
             assert_eq!(swept(&mut sidebar, area, (7, 6), (9, 6)), copied("a-p"));
             moved(&mut sidebar);
@@ -18600,14 +18501,14 @@ mod tests {
     fn a_sweep_stays_while_only_the_notes_below_it_change() {
         let area = Rect::new(0, 0, 32, 26);
         let mut sidebar = searched();
-        sidebar.notify("first word".to_owned());
+        sidebar.edit(|state| state.filed = Some("first word".to_owned()));
         framed(&mut sidebar, area);
         assert_eq!(swept(&mut sidebar, area, (7, 6), (9, 6)), copied("a-p"));
         let cells = [(7, 6), (8, 6), (9, 6)];
         let now = moment(160_000);
         sidebar.copied(Copied::text(&excerpt("a-p")), now.steady);
         assert_eq!(reversed(&framed(&mut sidebar, area)), cells);
-        sidebar.notify("other word".to_owned());
+        sidebar.edit(|state| state.filed = Some("other word".to_owned()));
         assert_eq!(reversed(&framed(&mut sidebar, area)), cells);
         let gone = now + COPIED_SHOWS;
         let _ = sidebar.ticked(gone, true);
@@ -18626,7 +18527,7 @@ mod tests {
     fn a_sweep_over_a_note_goes_once_another_note_moves_it() {
         let area = Rect::new(0, 0, 32, 26);
         let mut sidebar = searched();
-        sidebar.notify("first word".to_owned());
+        sidebar.edit(|state| state.filed = Some("first word".to_owned()));
         framed(&mut sidebar, area);
         assert_eq!(swept(&mut sidebar, area, (1, 25), (5, 25)), copied("first"));
         assert_eq!(reversed(&framed(&mut sidebar, area)).len(), 5);
@@ -18648,12 +18549,12 @@ mod tests {
         ];
         for (case, let_go) in lets_go.iter().enumerate() {
             let mut sidebar = searched();
-            sidebar.notify("a note".to_owned());
+            sidebar.edit(|state| state.filed = Some("a note".to_owned()));
             framed(&mut sidebar, area);
             dragged(&mut sidebar, area, (7, 6), (9, 6));
             let_go(&mut sidebar);
             assert!(!sidebar.pressed(), "case {case}");
-            assert_eq!(sidebar.notices.newest(), Some("a note"), "case {case}");
+            assert_eq!(sidebar.filed.as_deref(), Some("a note"), "case {case}");
             assert_eq!(reversed(&framed(&mut sidebar, area)), [], "case {case}");
             let up = sidebar.mouse_rows(
                 mouse(MouseEventKind::Up(MouseButton::Left), 9, 6),
@@ -18673,7 +18574,7 @@ mod tests {
             "something went wrong with what you asked for just now",
         );
         let _ = sidebar.lost(why.to_owned());
-        sidebar.notify(notice.to_owned());
+        sidebar.edit(|state| state.filed = Some(notice.to_owned()));
         framed(&mut sidebar, area);
         let said = format!(" luned: {why}\n {notice}");
         assert_eq!(swept(&mut sidebar, area, (0, 22), (30, 25)), copied(&said));
@@ -19715,7 +19616,7 @@ mod tests {
     }
 
     #[test]
-    fn w_n_in_a_floating_menu_over_a_folder_floats_its_note() {
+    fn w_n_in_a_floating_menu_over_a_folder_toasts_its_error() {
         let mut sidebar = fresh();
         let own = worktree_of(31, "notes", "/w/notes", &[1]);
         let mut notes = a_project(8, "notes", Vec::new());
@@ -19740,12 +19641,16 @@ mod tests {
         type_in(&mut sidebar, "w");
         assert_eq!(sidebar.key(&char('n'), moment(160_000)), Asked::Nothing);
         let said = "menu: notes is a folder, and its own is its one worktree";
-        assert!(matches!(sidebar.floating(), Some(Floating::Note(note)) if note == said));
-        assert_eq!(
-            sidebar.notices.newest(),
-            Some(said),
-            "a floated note waits in the notices too"
+        assert!(
+            sidebar.floating().is_none(),
+            "no note floats in place of a toast"
         );
+        let toast = sidebar
+            .notices()
+            .toasts()
+            .next()
+            .map(|toast| (toast.level(), toast.text()));
+        assert_eq!(toast, Some((Level::Error, said)));
     }
 
     #[test]
@@ -20135,7 +20040,7 @@ mod tests {
         assert_eq!(projects_shown(&mut sidebar), ["bipa", "notes", "zed"]);
         assert_eq!(sidebar.notices.newest(), Some(stale.as_str()));
 
-        sidebar.edit(|state| state.notices = Notices::default());
+        sidebar.dismiss_every_notice();
         assert_eq!(shift(&mut sidebar), moved(&[10, 20, 30], &[20, 10, 30], 2));
         refused(&mut sidebar, 1);
         assert_eq!(
@@ -20157,7 +20062,7 @@ mod tests {
             "another machine's refusal says so"
         );
 
-        sidebar.edit(|state| state.notices = Notices::default());
+        sidebar.dismiss_every_notice();
         refused(&mut sidebar, 2);
         assert_eq!(projects_shown(&mut sidebar), ["bipa", "notes", "zed"]);
         assert_eq!(sidebar.notices.newest(), Some(stale.as_str()));
@@ -21221,7 +21126,7 @@ mod tests {
             panic!("floating tackle did not start");
         };
         assert!(sidebar.floating_waits());
-        sidebar.edit(|state| state.say("background note".to_owned()));
+        sidebar.edit(|state| state.notify(Level::Error, "background note".to_owned()));
         assert_eq!(sidebar.leave_floating_waiting(), LeftFloating::Left);
         assert!(sidebar.floating().is_none());
         assert_eq!(sidebar.holding(), Holding::Nothing);
@@ -21619,7 +21524,7 @@ mod tests {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         let note = "a long error note ".repeat(8);
-        sidebar.notify(note.clone());
+        sidebar.notify(Level::Error, note.clone());
         assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         assert!(sidebar.unsay(&note));
         assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
@@ -21644,6 +21549,7 @@ mod tests {
             Kept::default(),
             "mac".to_owned(),
             framed,
+            moment(0),
         );
         sidebar.hear(with_nvim());
         assert!(matches!(sidebar.view(), SidebarView::Expanded(_)));
@@ -21683,6 +21589,7 @@ mod tests {
             Kept::default(),
             "mac".to_owned(),
             framed,
+            moment(0),
         );
         sidebar.hear(with_nvim());
         sidebar.focus(Keys::Sidebar, wall);
@@ -21746,6 +21653,7 @@ mod tests {
             Kept::default(),
             "mac".to_owned(),
             framed,
+            moment(0),
         );
         sidebar.hear(host(
             vec![own_session("s", 1, vec![view(1, 0, "/w/a", "fish")])],
@@ -22188,12 +22096,14 @@ mod tests {
             sidebar.key(&KeyEvent::from(KeyCode::Enter), moment(160_013)),
             Asked::Nothing
         );
+        let toast = sidebar
+            .notices()
+            .toasts()
+            .next()
+            .map(|toast| (toast.level(), toast.text()));
         assert!(
-            matches!(
-                sidebar.floating(),
-                Some(Floating::Note(note)) if note.contains("is on its way")
-            ),
-            "floating duplicate pull shows afloat note"
+            matches!(toast, Some((Level::Info, note)) if note.contains("is on its way")),
+            "a duplicate pull from a floating menu toasts that it is on its way: {toast:?}"
         );
     }
 }

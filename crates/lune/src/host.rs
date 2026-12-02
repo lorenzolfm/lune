@@ -72,11 +72,13 @@ use crate::home::{self, Home};
 use crate::images::{self, Went};
 use crate::input;
 use crate::issue::{self, Issue};
+use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
 use crate::menu::{self, Choice, MenuId, Origin, Rename};
 use crate::models::Fetched;
 use crate::named;
 use crate::news::{self, News};
+use crate::notices::{Level, NOTHING_TO_YANK};
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
@@ -95,6 +97,7 @@ use crate::speech::{self, Speech, Spoken};
 use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
+use crate::toasts;
 use crate::viewed::{self, Across, CursorStyle, Heeded, Viewed};
 use crate::voiced::{self, Voiced};
 use crate::width::Width;
@@ -147,6 +150,8 @@ const NAMING: &str = "lune names a session already: try again once it has made i
 
 const REVIVING: &str = "lune revives a view already: try again once it has answered";
 
+const LOG_NO_ROOM: &str = "log: the views have too little room to show it";
+
 const MAKE_PANICKED: &str = "lune could not ask luned for the worktree: asking panicked";
 
 const PULL_PANICKED: &str = "lune could not ask luned for the pull: asking panicked";
@@ -194,7 +199,7 @@ pub enum Event {
         heard: embedded::Heard,
     },
     Daemon(Result<Host, String>),
-    Notice(String),
+    Notice(Level, String),
     Revived {
         on: Machine,
         revived: Result<worktrees::Revived, Unchanged>,
@@ -435,15 +440,30 @@ enum Holder<'a> {
     Terminal,
     Sidebar(Holding),
     Box(&'a Over),
+    Log(Beneath),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beneath {
+    Terminal,
+    Sidebar,
 }
 
 impl<'a> Holder<'a> {
-    fn of(side: SplitSide, over: Option<&'a Over>, holding: Holding) -> Holder<'a> {
+    fn of(side: SplitSide, over: Option<&'a Over>, log: bool, holding: Holding) -> Holder<'a> {
         if let Some(over) = over {
             assert_ne!(holding, Holding::Afloat, "nothing floats under a box");
             return Holder::Box(over);
         }
         match (holding, side) {
+            (Holding::Nothing | Holding::Press, SplitSide::Sidebar) if log => {
+                Holder::Log(Beneath::Sidebar)
+            }
+            (Holding::Nothing | Holding::Press, SplitSide::Session | SplitSide::Collapsed)
+                if log =>
+            {
+                Holder::Log(Beneath::Terminal)
+            }
             (holding @ Holding::Afloat, _) | (holding, SplitSide::Sidebar) => {
                 Holder::Sidebar(holding)
             }
@@ -463,6 +483,7 @@ impl<'a> Holder<'a> {
                 Reported::Focused
             }
             Holder::Sidebar(_)
+            | Holder::Log(_)
             | Holder::Box(
                 Over::Brief(_)
                 | Over::Ask(_)
@@ -928,6 +949,7 @@ pub struct App {
     held: Held,
     last_press: LastPress,
     over: Option<Over>,
+    log: Option<LogWindow>,
     reported: Reported,
     focused: bool,
     burst: Option<Burst>,
@@ -1287,24 +1309,35 @@ impl App {
         let wall = SystemTime::now();
         let frame = Rect::new(0, 0, columns, rows);
         let initial_areas = areas(frame, width.columns());
-        let mut sidebar = Sidebar::new(folds, news, agent, machines::local_name(), initial_areas.0);
+        let mut sidebar = Sidebar::new(
+            folds,
+            news,
+            agent,
+            machines::local_name(),
+            initial_areas.0,
+            Moment::now(),
+        );
         if let Some(why) = unkept {
-            sidebar.notify(format!("what goes wrong is kept in no log: {why}"));
+            sidebar.notify(
+                Level::Warn,
+                format!("what goes wrong is kept in no log: {why}"),
+            );
         }
         let mut watching = Vec::new();
         match folds_watched {
             Ok(watcher) => watching.extend(watcher),
             Err(error) => {
                 let why = format!("folds made elsewhere show from lune's next start: {error}");
-                sidebar.notify(why);
+                sidebar.notify(Level::Warn, why);
             }
         }
         match news_watched {
             Ok(watcher) => watching.push(watcher),
             Err(error) => {
-                sidebar.notify(format!(
-                    "dots of other lunes show from lune's next start: {error}"
-                ));
+                sidebar.notify(
+                    Level::Warn,
+                    format!("dots of other lunes show from lune's next start: {error}"),
+                );
             }
         }
         match agent_watched {
@@ -1312,17 +1345,20 @@ impl App {
             Err(error) => {
                 let why =
                     format!("a harness picked elsewhere holds from lune's next start: {error}");
-                sidebar.notify(why);
+                sidebar.notify(Level::Warn, why);
             }
         }
         if let Some(why) = agent_unread {
-            sidebar.notify(format!("the menu starts agents in claude: {why}"));
+            sidebar.notify(
+                Level::Warn,
+                format!("the menu starts agents in claude: {why}"),
+            );
         }
         if let Some(why) = width_unread {
-            sidebar.notify(format!(
-                "the sidebar opens {} wide: {why}",
-                sidebar::COLUMNS
-            ));
+            sidebar.notify(
+                Level::Warn,
+                format!("the sidebar opens {} wide: {why}", sidebar::COLUMNS),
+            );
         }
         let daemon = match folder {
             Ok(folder) => Some(folder),
@@ -1363,7 +1399,7 @@ impl App {
                     &events,
                 );
                 if let Err(why) = shown {
-                    sidebar.notify(lost_layout(&why));
+                    sidebar.notify(Level::Error, lost_layout(&why));
                 }
                 Pane::Split {
                     right: Right::Worktree(viewed),
@@ -1374,7 +1410,7 @@ impl App {
         };
         let over: Option<Over> = None;
         sidebar.focus(pane.keys(over.as_ref()), wall);
-        let reported = Holder::of(pane.side(), over.as_ref(), sidebar.holding()).reported();
+        let reported = Holder::of(pane.side(), over.as_ref(), false, sidebar.holding()).reported();
         let focused = true;
         let mut app = App {
             pane,
@@ -1392,6 +1428,7 @@ impl App {
             held: Held::Nothing,
             last_press: LastPress::Elsewhere,
             over,
+            log: None,
             reported,
             focused,
             burst: None,
@@ -1701,6 +1738,7 @@ impl App {
         terminal: &mut Terminal<CrosstermBackend<W>>,
         now: Moment,
     ) -> io::Result<()> {
+        self.sidebar.clock(now);
         let relists = matches!(
             event,
             Event::Daemon(_) | Event::Shown(_, luned::Heard::Laid { .. })
@@ -1828,8 +1866,8 @@ impl App {
                     || self.chrome_changed(now.system)
             }
             Event::Daemon(Err(why)) => self.sidebar.lost(why),
-            Event::Notice(notice) => {
-                self.sidebar.notify(notice);
+            Event::Notice(level, notice) => {
+                self.sidebar.notify(level, notice);
                 true
             }
             Event::Revived { on, revived } => {
@@ -1883,7 +1921,7 @@ impl App {
                 if let desktop::Taken::Holding { clicks } = self.desktop.heard(heard, self.focused)
                 {
                     if let Err(why) = clicks {
-                        self.sidebar.notify(why);
+                        self.sidebar.notify(Level::Error, why);
                         dirty = true;
                     }
                     let acts = self.alerts.again();
@@ -1895,7 +1933,7 @@ impl App {
             Event::VoicePeers(heard) => {
                 let mut dirty = false;
                 if let Some(problem) = self.desktop.heard_voice(heard) {
-                    self.sidebar.notify(problem);
+                    self.sidebar.notify(Level::Warn, problem);
                     dirty = true;
                 }
                 dirty |= self.sidebar.unsay(peers::NO_READER);
@@ -2037,7 +2075,7 @@ impl App {
             Event::Nameable { number, skills } => {
                 let mut dirty = false;
                 if let Err(why) = &skills {
-                    self.sidebar.notify(why.clone());
+                    self.sidebar.notify(Level::Error, why.clone());
                     dirty = true;
                 }
                 if let Some(Over::Dictation(dictation, _)) = &mut self.over
@@ -2057,7 +2095,7 @@ impl App {
                     .as_mut()
                     .and_then(|aloud| aloud.ended(number, ended))
                 {
-                    self.sidebar.notify(why);
+                    self.sidebar.notify(Level::Error, why);
                     true
                 } else {
                     false
@@ -2069,7 +2107,7 @@ impl App {
                     .as_mut()
                     .and_then(|aloud| aloud.fetch_went(fetched))
                 {
-                    self.sidebar.notify(why);
+                    self.sidebar.notify(Level::Error, why);
                     true
                 } else {
                     false
@@ -2233,6 +2271,7 @@ impl App {
     }
 
     fn tick(&mut self, now: Moment) {
+        self.sidebar.clock(now);
         let mut dirty = self.ticked(now.steady);
         self.alerting(now.steady);
         dirty |= self.sidebar.ticked(now, self.focused);
@@ -2378,6 +2417,7 @@ impl App {
         }
         let Some(place) = self.sidebar.place_of(&going) else {
             self.sidebar.notify(
+                Level::Warn,
                 "the tray asked for a worktree or view this sidebar no longer lists".to_owned(),
             );
             return true;
@@ -2398,7 +2438,7 @@ impl App {
         match self.pane.right_mut() {
             Some(Right::Worktree(right)) => {
                 if let Err(why) = right.ticked() {
-                    self.sidebar.notify(lost_layout(&why));
+                    self.sidebar.notify(Level::Error, lost_layout(&why));
                     lost = true;
                 }
             }
@@ -2495,6 +2535,7 @@ impl App {
                             true
                         }
                         Holder::Terminal => self.paste(&text) | left,
+                        Holder::Log(_) => left,
                         Holder::Box(_) => unreachable!("a box takes the paste"),
                     }
                 }
@@ -2606,16 +2647,6 @@ impl App {
                 }
                 return true;
             }
-            Some(Floating::Note(_)) => {
-                if key.kind == KeyEventKind::Repeat {
-                    return false;
-                }
-                self.sidebar.close_note();
-                dirty = true;
-                if chord != MENU {
-                    return true;
-                }
-            }
             None => {}
         }
         let ran_chord = self.chord(chord, now.system);
@@ -2642,6 +2673,15 @@ impl App {
                 self.follow(asked, now);
                 true
             }
+            Holder::Log(_) => {
+                let window = self.log.as_mut().expect("the log holds the keys");
+                match window.key(key, self.sidebar.notices()) {
+                    log_window::Keyed::Nothing => {}
+                    log_window::Keyed::Close => self.log = None,
+                    log_window::Keyed::Yank(text) => self.yank(Some(text)),
+                }
+                true
+            }
             Holder::Box(_) => unreachable!("a box takes the key"),
         }
     }
@@ -2659,7 +2699,10 @@ impl App {
     }
 
     fn swap_focus(&mut self, now: SystemTime) {
-        let on_terminal = matches!(self.holder(), Holder::Terminal);
+        let on_terminal = matches!(
+            self.holder(),
+            Holder::Terminal | Holder::Log(Beneath::Terminal)
+        );
         self.give(
             if on_terminal {
                 SplitSide::Sidebar
@@ -2972,9 +3015,12 @@ impl App {
             let project = self.projected.project(dropped.machine(), dropped.project());
             let name = project.map_or("a project", |project| project.name.as_str());
             let most = home::KEPT_MAX;
-            self.sidebar.notify(format!(
-                "lune keeps {most} homes at most: {name}'s went, and its turn's agent ended"
-            ));
+            self.sidebar.notify(
+                Level::Warn,
+                format!(
+                    "lune keeps {most} homes at most: {name}'s went, and its turn's agent ended"
+                ),
+            );
         }
     }
 
@@ -3029,21 +3075,35 @@ impl App {
         dirty
     }
 
-    fn image_not_pasted(&mut self, why: &str) {
-        self.notify_or_float(format!("image not pasted: {why}"));
+    fn log_command(&mut self, command: LogCommand) {
+        match command {
+            LogCommand::Open if log_window::fits(self.areas().1) => {
+                self.log.get_or_insert_with(LogWindow::default);
+            }
+            LogCommand::Open => self.sidebar.notify(Level::Info, LOG_NO_ROOM.to_owned()),
+            LogCommand::Close => self.log = None,
+            LogCommand::Yank => {
+                let notices = self.sidebar.notices();
+                let text = match &self.log {
+                    Some(window) => window.yank(notices),
+                    None => notices.logged(),
+                };
+                self.yank(text);
+            }
+            LogCommand::Dismiss => self.sidebar.dismiss_notice(),
+        }
     }
 
-    fn notify_or_float(&mut self, note: String) {
-        let replaces_note = matches!(self.sidebar.floating(), Some(Floating::Note(_)));
-        match (self.holder(), self.pane.side()) {
-            (Holder::Terminal, SplitSide::Collapsed) => self.sidebar.float_note(note),
-            (Holder::Sidebar(Holding::Afloat), SplitSide::Collapsed) if replaces_note => {
-                self.sidebar.close_note();
-                self.sidebar.float_note(note);
-            }
-            (Holder::Terminal, SplitSide::Session | SplitSide::Sidebar)
-            | (Holder::Sidebar(_) | Holder::Box(_), _) => self.sidebar.notify(note),
+    fn yank(&mut self, text: Option<String>) {
+        match text.and_then(Excerpt::of) {
+            Some(excerpt) => self.copy_excerpt(excerpt),
+            None => self.sidebar.notify(Level::Info, NOTHING_TO_YANK.to_owned()),
         }
+    }
+
+    fn image_not_pasted(&mut self, why: &str) {
+        self.sidebar
+            .notify(Level::Error, format!("image not pasted: {why}"));
     }
 
     fn revive_machine(&self) -> Machine {
@@ -3065,7 +3125,7 @@ impl App {
 
     fn revive_view(&mut self) {
         if self.reviving == Reviving::Busy {
-            self.notify_or_float(REVIVING.to_owned());
+            self.sidebar.notify(Level::Info, REVIVING.to_owned());
             return;
         }
         assert_eq!(
@@ -3099,7 +3159,7 @@ impl App {
             Ok(revived) => revived,
             Err(unchanged) => {
                 let note = unchanged.said("no view revived", "a view may be revived");
-                self.notify_or_float(note);
+                self.sidebar.notify(Level::Warn, note);
                 return;
             }
         };
@@ -3234,14 +3294,13 @@ impl App {
                 }
                 return;
             }
-            Some(Floating::Note(_)) => {
-                if down {
-                    self.sidebar.close_note();
-                    self.held = Held::Taken;
-                }
-                return;
-            }
             None => {}
+        }
+        if self.log.is_some() {
+            if down {
+                self.held = Held::Taken;
+            }
+            return;
         }
         let (sidebar, right, bar) = self.areas();
         if matches!(self.held, Held::Edge { .. }) && self.resize(mouse) {
@@ -3467,8 +3526,10 @@ impl App {
         };
         self.held = Held::Nothing;
         if dragged && let Err(why) = self.width.keep() {
-            self.sidebar
-                .notify(format!("the sidebar's width stays in this lune: {why}"));
+            self.sidebar.notify(
+                Level::Warn,
+                format!("the sidebar's width stays in this lune: {why}"),
+            );
         }
     }
 
@@ -3478,6 +3539,7 @@ impl App {
             Asked::Nothing => {}
             Asked::OpenWorktree { on, project } => self.open_worktree(on, project.id(), wall),
             Asked::Take => self.give(SplitSide::Sidebar, None, wall),
+            Asked::Log(command) => self.log_command(command),
             Asked::Leave => self.leave(wall),
             Asked::Copy(link) => {
                 self.clip_after(Clip::Link(link));
@@ -3613,7 +3675,7 @@ impl App {
                         if let Err(why) = started {
                             let notice =
                                 format!("flow: {name} was made, but no flow started: {why}");
-                            let _app_gone = events.send(Event::Notice(notice));
+                            let _app_gone = events.send(Event::Notice(Level::Error, notice));
                         }
                         Ok(Pulled { on, pulled })
                     });
@@ -3742,13 +3804,14 @@ impl App {
                 Ok(Added::Named) => {}
                 Ok(Added::Already) => {
                     let named = format!("ssh: lune's hosts file names {destination} already");
-                    self.sidebar.notify(named);
+                    self.sidebar.notify(Level::Info, named);
                 }
-                Err(why) => self.sidebar.notify(format!("ssh: {why}")),
+                Err(why) => self.sidebar.notify(Level::Error, format!("ssh: {why}")),
             },
             Asked::Forget(destination) => {
                 if let Err(why) = machines::forget(&destination) {
-                    self.sidebar.notify(format!("forget {destination}: {why}"));
+                    self.sidebar
+                        .notify(Level::Error, format!("forget {destination}: {why}"));
                 }
             }
             Asked::Move { on, order, ticket } => {
@@ -3790,7 +3853,7 @@ impl App {
                 Rename::Project(project, to) => worktrees::renamed_project(&on, *project, to),
             };
             if let Err(unchanged) = doubted(RENAME_PANICKED, asked) {
-                let _ = events.send(Event::Notice(unrenamed(&rename, unchanged)));
+                let _ = events.send(Event::Notice(Level::Error, unrenamed(&rename, unchanged)));
             }
         }));
     }
@@ -3810,7 +3873,7 @@ impl App {
                 Luned::at(&luned, &on, reach::ANSWER)?.start_flow(request)
             });
             if let Err(why) = result {
-                let _ = events.send(Event::Notice(format!("flow: {why}")));
+                let _ = events.send(Event::Notice(Level::Error, format!("flow: {why}")));
             }
         }));
     }
@@ -3823,7 +3886,7 @@ impl App {
                 Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control)
             });
             if let Err(why) = result {
-                let _ = events.send(Event::Notice(format!("flow: {why}")));
+                let _ = events.send(Event::Notice(Level::Error, format!("flow: {why}")));
             }
         }));
     }
@@ -3861,8 +3924,10 @@ impl App {
                     ));
                 }
                 FlowBadgeKind::ConfirmMerge => {
-                    self.sidebar
-                        .notify(format!("flow {name}: ready to merge, advance to land it"));
+                    self.sidebar.notify(
+                        Level::Warn,
+                        format!("flow {name}: ready to merge, advance to land it"),
+                    );
                     self.desktop.tell(Told::flow(
                         format!("Flow ready to merge — {name}"),
                         flow.detail
@@ -3871,10 +3936,12 @@ impl App {
                     ));
                 }
                 FlowBadgeKind::Merged => {
-                    self.sidebar.notify(format!("flow {name}: merged"));
+                    self.sidebar
+                        .notify(Level::Info, format!("flow {name}: merged"));
                 }
                 FlowBadgeKind::ReadyToMerge => {
-                    self.sidebar.notify(format!("flow {name}: ready to merge"));
+                    self.sidebar
+                        .notify(Level::Info, format!("flow {name}: ready to merge"));
                 }
                 FlowBadgeKind::Running | FlowBadgeKind::WaitingInteractive => {}
             }
@@ -3954,7 +4021,7 @@ impl App {
     ) {
         let (worktree, target) = match self.locate_worktree_view(on, worktree, view) {
             Ok(located) => located,
-            Err(why) => return self.sidebar.notify(why),
+            Err(why) => return self.sidebar.notify(Level::Error, why),
         };
         self.go_worktree(on, worktree, target, now);
         self.shown().welcome();
@@ -3974,7 +4041,7 @@ impl App {
                 let project = self.projected.project(on, session.project());
                 let held = project.and_then(|project| view_location(project, *view));
                 let Some((worktree, target)) = held else {
-                    return self.sidebar.notify(no_view(*view));
+                    return self.sidebar.notify(Level::Error, no_view(*view));
                 };
                 self.go_worktree(on, worktree, Some(target), now);
             }
@@ -4018,7 +4085,7 @@ impl App {
         match self.browser.open(link, &self.events, now.steady) {
             Ok(()) => false,
             Err(why) => {
-                self.sidebar.notify(why);
+                self.sidebar.notify(Level::Error, why);
                 true
             }
         }
@@ -4034,7 +4101,7 @@ impl App {
     ) {
         let (worktree, target) = match self.locate_worktree_view(on, worktree, view) {
             Ok(located) => located,
-            Err(why) => return self.sidebar.notify(why),
+            Err(why) => return self.sidebar.notify(Level::Error, why),
         };
         self.go_worktree(on, worktree, target, now);
         self.shown().review();
@@ -4130,8 +4197,10 @@ impl App {
         };
         let on = right.machine().clone();
         let Some((_, worktree)) = self.projected.holding(&on, right.worktree()) else {
-            self.sidebar
-                .notify("review: luned has not named this worktree's folder yet".to_owned());
+            self.sidebar.notify(
+                Level::Error,
+                "review: luned has not named this worktree's folder yet".to_owned(),
+            );
             return;
         };
         let dir = worktree.folder.clone();
@@ -4156,7 +4225,7 @@ impl App {
     ) {
         let (worktree, target) = match self.locate_worktree_view(on, worktree, view) {
             Ok(located) => located,
-            Err(why) => return self.sidebar.notify(why),
+            Err(why) => return self.sidebar.notify(Level::Error, why),
         };
         self.go_worktree(on, worktree, target, now);
         self.shown().arrange(arranged);
@@ -4175,10 +4244,10 @@ impl App {
         let Some(project) = self.projected.project(on, project) else {
             return self
                 .sidebar
-                .notify("menu: luned keeps no such project".to_owned());
+                .notify(Level::Error, "menu: luned keeps no such project".to_owned());
         };
         let Some((worktree, target)) = view_location(project, beside) else {
-            return self.sidebar.notify(no_view(beside));
+            return self.sidebar.notify(Level::Error, no_view(beside));
         };
         self.go_worktree(on, worktree, Some(target), now);
         self.shown().open_beside_focused(opens);
@@ -4344,7 +4413,7 @@ impl App {
             Ok(voiced) if speech::fetched() => {
                 let skills = self.nameable(number, &under);
                 if let Skills::Failed(why) = &skills {
-                    self.sidebar.notify(why.clone());
+                    self.sidebar.notify(Level::Error, why.clone());
                 }
                 let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
                 let listening = speech.listen(number, &self.events);
@@ -4411,7 +4480,7 @@ impl App {
                 None
             }
             Reader::Nobody(why) => {
-                self.sidebar.notify(why.to_owned());
+                self.sidebar.notify(Level::Info, why.to_owned());
                 dirty = true;
                 None
             }
@@ -4421,7 +4490,7 @@ impl App {
                 .aloud
                 .get_or_insert_with(|| Aloud::new(voiced, self.events.clone()));
             if let Err(nothing) = aloud.key(self.copies.excerpt()) {
-                self.sidebar.notify(nothing.to_string());
+                self.sidebar.notify(Level::Info, nothing.to_string());
                 dirty = true;
             }
         }
@@ -4449,13 +4518,13 @@ impl App {
         match self.desktop.reader() {
             Reader::This(voiced) => {
                 if let Err(nothing) = self.aloud(voiced).brief(brief) {
-                    self.sidebar.notify(nothing.to_string());
+                    self.sidebar.notify(Level::Info, nothing.to_string());
                     dirty = true;
                 }
             }
             Reader::Another(holder) => holder.brief(brief),
             Reader::Nobody(why) => {
-                self.sidebar.notify(why.to_owned());
+                self.sidebar.notify(Level::Info, why.to_owned());
                 dirty = true;
             }
         }
@@ -4469,7 +4538,7 @@ impl App {
             Reader::This(voiced) => self.aloud(voiced).press(aloud::Button::Stop),
             Reader::Another(holder) => holder.stopped(),
             Reader::Nobody(why) => {
-                self.sidebar.notify(why.to_owned());
+                self.sidebar.notify(Level::Info, why.to_owned());
                 dirty = true;
             }
         }
@@ -4548,8 +4617,10 @@ impl App {
                 self.fetching = None;
                 let shown = matches!(self.over, Some(Over::Dictation(..)));
                 if let (Err(why), false) = (ended, shown) {
-                    self.sidebar
-                        .notify(format!("the speech model did not come: {why}"));
+                    self.sidebar.notify(
+                        Level::Error,
+                        format!("the speech model did not come: {why}"),
+                    );
                     dirty = true;
                 }
             }
@@ -4590,7 +4661,10 @@ impl App {
 
     fn step_to_sidebar(&mut self, now: SystemTime) {
         self.give(SplitSide::Sidebar, None, now);
-        let held = matches!(self.holder(), Holder::Sidebar(_));
+        let held = matches!(
+            self.holder(),
+            Holder::Sidebar(_) | Holder::Log(Beneath::Sidebar)
+        );
         assert!(
             held,
             "the sidebar holds the keys past the project's left edge"
@@ -4599,7 +4673,10 @@ impl App {
 
     #[must_use]
     fn cross(&mut self, across: Across, now: SystemTime) -> bool {
-        if !matches!(self.holder(), Holder::Terminal) {
+        if !matches!(
+            self.holder(),
+            Holder::Terminal | Holder::Log(Beneath::Terminal)
+        ) {
             if let Some(right) = self.viewed_mut() {
                 right.crossed_edge();
             }
@@ -4631,7 +4708,7 @@ impl App {
     fn go(&mut self, machine: &Machine, place: &Place, now: SystemTime) -> bool {
         let gone = self.go_project(machine, place, now);
         if let Err(why) = &gone {
-            self.sidebar.notify(why.clone());
+            self.sidebar.notify(Level::Error, why.clone());
         }
         gone.is_ok()
     }
@@ -4710,7 +4787,7 @@ impl App {
             shown
         };
         if let Err(why) = shown {
-            self.sidebar.notify(lost_layout(&why));
+            self.sidebar.notify(Level::Error, lost_layout(&why));
         }
         let right = self.shown();
         assert_eq!(right.machine(), on, "lune shows the machine it went to");
@@ -4834,7 +4911,7 @@ impl App {
                 true
             }
             Heeded::Note(note) => {
-                self.sidebar.notify(note);
+                self.sidebar.notify(Level::Error, note);
                 true
             }
             Heeded::Copy(text) => {
@@ -4847,7 +4924,7 @@ impl App {
                 match self.browser.open_url(&url, &self.events, Instant::now()) {
                     Ok(()) => false,
                     Err(why) => {
-                        self.sidebar.notify(why);
+                        self.sidebar.notify(Level::Error, why);
                         true
                     }
                 }
@@ -4858,11 +4935,12 @@ impl App {
             }
             Heeded::Forgotten(why) => {
                 self.leave_view(now);
-                self.sidebar.notify(format!("luned's layout: {why}"));
+                self.sidebar
+                    .notify(Level::Error, format!("luned's layout: {why}"));
                 true
             }
             Heeded::Lost(why) => {
-                self.sidebar.notify(lost_layout(&why));
+                self.sidebar.notify(Level::Error, lost_layout(&why));
                 true
             }
         };
@@ -4891,7 +4969,7 @@ impl App {
         if self.naming == Naming::Idle {
             return false;
         }
-        self.sidebar.notify(said(NAMING));
+        self.sidebar.notify(Level::Info, said(NAMING));
         if let Some(menu) = menu {
             self.sidebar.drop_menu(menu);
         }
@@ -4934,7 +5012,7 @@ impl App {
                 self.give_opened(Opener::LetGo, now);
             }
             Made::Worktree { made: Err(why), .. } => {
-                self.sidebar.notify(why);
+                self.sidebar.notify(Level::Error, why);
             }
             Made::Pulled { menu, made } => self.pulled_made(menu, made, now),
         }
@@ -4947,7 +5025,7 @@ impl App {
             .map_or(Opener::LetGo, Opener::of);
         let made = match made {
             Ok(made) => made,
-            Err(why) => return self.sidebar.notify(format!("menu: {why}")),
+            Err(why) => return self.sidebar.notify(Level::Error, format!("menu: {why}")),
         };
         let Pulled { on, pulled } = made;
         let (worktree, focus, unrun) = match pulled {
@@ -4958,7 +5036,7 @@ impl App {
         self.go_worktree(&on, worktree, focus, now);
         self.give_opened(opener, now);
         if let Some(why) = unrun {
-            self.sidebar.notify(format!("menu: {why}"));
+            self.sidebar.notify(Level::Error, format!("menu: {why}"));
         }
     }
 
@@ -4978,6 +5056,14 @@ impl App {
                 let on_terminal = matches!(self.holder(), Holder::Terminal);
                 assert!(on_terminal, "the opened view takes the keys");
             }
+            (Opener::LetGo, Holder::Log(_)) => {
+                self.give(self.pane.side().session(), None, now);
+                let beneath = matches!(self.holder(), Holder::Log(Beneath::Terminal));
+                assert!(
+                    beneath,
+                    "the opened view takes the keys once the log closes"
+                );
+            }
             (
                 Opener::LetGo,
                 Holder::Sidebar(
@@ -4994,12 +5080,20 @@ impl App {
     }
 
     fn holder(&self) -> Holder<'_> {
-        Holder::of(self.pane.side(), self.over.as_ref(), self.sidebar.holding())
+        Holder::of(
+            self.pane.side(),
+            self.over.as_ref(),
+            self.log.is_some(),
+            self.sidebar.holding(),
+        )
     }
 
     fn covered(&self) -> bool {
+        if self.log.is_some() {
+            return true;
+        }
         match self.holder() {
-            Holder::Box(_) | Holder::Sidebar(Holding::Afloat) => true,
+            Holder::Box(_) | Holder::Log(_) | Holder::Sidebar(Holding::Afloat) => true,
             Holder::Terminal
             | Holder::Sidebar(
                 Holding::Nothing
@@ -5043,6 +5137,10 @@ impl App {
         if let Some(right) = self.viewed_mut() {
             right.resize(size.columns, size.lines);
         }
+        if self.log.is_some() && !log_window::fits(right) {
+            self.log = None;
+            self.sidebar.notify(Level::Info, LOG_NO_ROOM.to_owned());
+        }
     }
 
     fn resize_frame(&mut self, frame: Rect) {
@@ -5080,8 +5178,8 @@ impl App {
 
     fn leave(&mut self, wall: SystemTime) {
         let leaves = match self.holder() {
-            Holder::Sidebar(_) => true,
-            Holder::Terminal | Holder::Box(_) => false,
+            Holder::Sidebar(_) | Holder::Log(Beneath::Sidebar) => true,
+            Holder::Terminal | Holder::Box(_) | Holder::Log(Beneath::Terminal) => false,
         };
         if leaves {
             self.give(self.pane.side().session(), None, wall);
@@ -5399,6 +5497,14 @@ impl App {
         };
         self.ribbons.set_pending(overlays);
         let buffer = frame.buffer_mut();
+        toasts::draw(buffer, right, self.sidebar.notices().toasts());
+        let beside = match &mut self.log {
+            Some(window) => {
+                cadence.merge(window.draw(buffer, right, self.sidebar.notices(), now.system));
+                Drawn::Nothing
+            }
+            None => beside,
+        };
         let drawn = match &mut self.over {
             Some(Over::Brief(briefing)) => {
                 let reads = self.desktop.reads();
@@ -5437,10 +5543,6 @@ impl App {
                     let (drawn, menu_cadence) = menu.draw(buffer, right, now.system);
                     cadence.merge(menu_cadence);
                     drawn
-                }
-                Some(Floating::Note(note)) => {
-                    menu::draw_note(buffer, right, note);
-                    Drawn::Nothing
                 }
                 None => beside,
             },
@@ -5562,6 +5664,7 @@ mod tests {
     use ratatui::{TerminalOptions, Viewport};
 
     use super::*;
+    use crate::notices::{INFO_SHOWS, Notice};
 
     #[test]
     fn a_home_is_gone_only_from_a_machine_reached_whose_projects_read_and_hold_it_no_more() {
@@ -6156,8 +6259,12 @@ mod tests {
         for step in 1..=20 {
             let offset = Duration::from_millis(step * 4);
             let now = at(offset);
-            app.handle_at(Event::Notice(format!("line {step}")), &mut terminal, now)
-                .unwrap();
+            app.handle_at(
+                Event::Notice(Level::Info, format!("line {step}")),
+                &mut terminal,
+                now,
+            )
+            .unwrap();
             app.tick(now);
             if drew(&mut app, &mut terminal, &written, now) {
                 draws += 1;
@@ -6169,7 +6276,7 @@ mod tests {
 
         let trailing = Duration::from_millis(84);
         app.handle_at(
-            Event::Notice("final".to_owned()),
+            Event::Notice(Level::Info, "final".to_owned()),
             &mut terminal,
             at(trailing),
         )
@@ -6912,7 +7019,7 @@ mod tests {
             Pull::Agent,
             Origin::Views,
         );
-        app.sidebar.notify("keep me".to_owned());
+        app.sidebar.notify(Level::Error, "keep me".to_owned());
         assert!(
             app.take_dictation_target().is_none(),
             "dictation does not start while the sidebar has focus"
@@ -6942,19 +7049,10 @@ mod tests {
             app.sidebar.floating_waits(),
             "pressing an unbound modified key on sidebar leaves waiting floating menu open"
         );
-        let sidebar_area = app.areas().0;
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 24));
-        let _ = app.sidebar.draw(&mut buffer, sidebar_area, now.system);
-        let sidebar_text: String = (sidebar_area.top()..sidebar_area.bottom())
-            .map(|y| {
-                (sidebar_area.left()..sidebar_area.right())
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect();
-        assert!(
-            sidebar_text.contains("keep me"),
-            "ignored modified keys on sidebar preserve an existing notice: {sidebar_text}"
+        assert_eq!(
+            app.sidebar.notices().toasts().next().map(Notice::text),
+            Some("keep me"),
+            "ignored modified keys on sidebar preserve an existing toast"
         );
 
         let now = next();
@@ -6978,19 +7076,12 @@ mod tests {
         );
         assert!(app.sidebar.floating().is_none());
         assert_ne!(app.sidebar.row_context(), before_step);
-        let sidebar_area = app.areas().0;
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 24));
-        let _ = app.sidebar.draw(&mut buffer, sidebar_area, now.system);
-        let sidebar_text: String = (sidebar_area.top()..sidebar_area.bottom())
-            .map(|y| {
-                (sidebar_area.left()..sidebar_area.right())
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect();
         assert!(
-            sidebar_text.contains("boom"),
-            "promoted floating notice survives the pass-through sidebar key: {sidebar_text}"
+            app.sidebar
+                .notices()
+                .toasts()
+                .any(|toast| toast.text().contains("boom")),
+            "the toast survives the pass-through sidebar key"
         );
 
         start_test_pull(
@@ -7080,7 +7171,7 @@ mod tests {
         for number in 0..EVENTS_MAX {
             events
                 .0
-                .try_send(Event::Notice(number.to_string()))
+                .try_send(Event::Notice(Level::Info, number.to_string()))
                 .unwrap();
         }
         assert!(matches!(
@@ -7091,7 +7182,7 @@ mod tests {
 
     fn noticed(inbox: &mut Inbox) -> Vec<String> {
         let notice = |event| match event {
-            Event::Notice(notice) => notice,
+            Event::Notice(_, notice) => notice,
             _ => panic!("only notices were sent"),
         };
         iter::from_fn(|| inbox.try_next()).map(notice).collect()
@@ -7104,14 +7195,18 @@ mod tests {
         filled(&events);
         let worker = {
             let events = events.to_loop();
-            thread::spawn(move || events.send(Event::Notice("waited".to_owned())).is_ok())
+            thread::spawn(move || {
+                events
+                    .send(Event::Notice(Level::Info, "waited".to_owned()))
+                    .is_ok()
+            })
         };
         lune_waits::never("a worker sends into a full queue", || {
             worker.is_finished().then_some(())
         });
 
         let first = inbox.try_next();
-        assert!(matches!(first, Some(Event::Notice(notice)) if notice == "0"));
+        assert!(matches!(first, Some(Event::Notice(_, notice)) if notice == "0"));
         assert!(worker.join().unwrap());
         let rest = (1..EVENTS_MAX).map(|number| number.to_string());
         let sent: Vec<String> = rest.chain(["waited".to_owned()]).collect();
@@ -7126,13 +7221,16 @@ mod tests {
 
         let excerpt = Excerpt::of("copied while full".to_owned()).unwrap();
         app.follow(Asked::CopyText(excerpt), Moment::now());
-        app.handle(Event::Notice("handled".to_owned()), &mut terminal)
-            .unwrap();
+        app.handle(
+            Event::Notice(Level::Info, "handled".to_owned()),
+            &mut terminal,
+        )
+        .unwrap();
 
         assert_eq!(osc52_texts(&written), ["copied while full"]);
         assert!(app.clip_pending.is_none());
         let notice = |event| match event {
-            Event::Notice(notice) => Some(notice),
+            Event::Notice(_, notice) => Some(notice),
             _ => None,
         };
         let noticed: Vec<String> = iter::from_fn(|| inbox.try_next())
@@ -7144,7 +7242,10 @@ mod tests {
     fn filled_beside_watchers(events: &Events) -> Vec<String> {
         let mut sent = Vec::new();
         for number in 0..EVENTS_MAX {
-            match events.0.try_send(Event::Notice(number.to_string())) {
+            match events
+                .0
+                .try_send(Event::Notice(Level::Info, number.to_string()))
+            {
                 Ok(()) => sent.push(number.to_string()),
                 Err(TrySendError::Full(_)) => return sent,
                 Err(TrySendError::Disconnected(_)) => panic!("the app holds its inbox"),
@@ -7178,7 +7279,9 @@ mod tests {
             let events = events.to_loop();
             thread::spawn(move || {
                 for number in 0..EVENTS_MAX {
-                    events.send(Event::Notice(number.to_string())).unwrap();
+                    events
+                        .send(Event::Notice(Level::Info, number.to_string()))
+                        .unwrap();
                 }
                 events.send(filed).unwrap();
             })
@@ -7232,7 +7335,9 @@ mod tests {
         let sender = events.to_loop();
         let worker = thread::spawn(move || {
             for number in 0..=EVENTS_MAX {
-                sender.send(Event::Notice(number.to_string())).unwrap();
+                sender
+                    .send(Event::Notice(Level::Info, number.to_string()))
+                    .unwrap();
             }
         });
         let ended = thread::spawn(move || {
@@ -8420,13 +8525,19 @@ mod tests {
             "a view no luned serves says why at once"
         );
 
+        let toast = |app: &App| {
+            let newest = app.sidebar.notices().toasts().next();
+            newest.map(|toast| (toast.level(), toast.text().to_owned()))
+        };
         app.give(SplitSide::Collapsed, None, now.system);
         app.reviving = Reviving::Busy;
         assert!(app.key(&press, now));
-        assert!(
-            matches!(app.sidebar.floating(), Some(Floating::Note(note)) if note == REVIVING),
-            "second press while collapsed floats the busy note"
+        assert_eq!(
+            toast(&app),
+            Some((Level::Info, REVIVING.to_owned())),
+            "second press while collapsed toasts the busy note"
         );
+        assert!(app.sidebar.floating().is_none(), "no note floats");
         app.handle_at(
             Event::Revived {
                 on: Machine::Local,
@@ -8437,34 +8548,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(app.reviving, Reviving::Idle);
-        assert!(
-            matches!(
-                app.sidebar.floating(),
-                Some(Floating::Note(note)) if note == "no view revived: nothing closed to revive"
-            ),
-            "refusal replaces the collapsed busy floating note"
+        let refused = "no view revived: nothing closed to revive";
+        assert_eq!(
+            toast(&app),
+            Some((Level::Warn, refused.to_owned())),
+            "the refusal toasts"
         );
         assert!(
             !app.sidebar.unsay(REVIVING),
-            "the busy note replaced afloat leaves the sidebar's notices too"
+            "the busy toast goes once the revive comes back"
         );
         assert!(
-            app.sidebar
-                .unsay("no view revived: nothing closed to revive"),
-            "a refusal floated over a collapsed sidebar waits in its notices for x"
-        );
-        assert!(
-            app.sidebar.floating().is_none(),
-            "unsaying a floated notice closes its note"
+            app.sidebar.unsay(refused),
+            "a refusal waits in the toasts for x"
         );
 
         app.give(SplitSide::Collapsed, None, now.system);
         app.reviving = Reviving::Busy;
         assert!(app.key(&press, now));
-        assert!(matches!(
-            app.sidebar.floating(),
-            Some(Floating::Note(note)) if note == REVIVING
-        ));
+        assert_eq!(toast(&app), Some((Level::Info, REVIVING.to_owned())));
         app.handle_at(
             Event::Revived {
                 on: Machine::Local,
@@ -8475,13 +8577,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(app.reviving, Reviving::Idle);
-        assert!(
-            app.sidebar.floating().is_none(),
-            "successful revive dismisses the stale collapsed busy note"
-        );
-        assert!(
-            !app.sidebar.unsay(REVIVING),
-            "successful revive leaves no busy notice to dismiss"
+        assert_eq!(
+            toast(&app),
+            None,
+            "successful revive takes the busy toast away"
         );
         assert!(
             matches!(app.holder(), Holder::Terminal),
@@ -9185,5 +9284,217 @@ mod tests {
         assert_eq!(app.aloud_shown(), None);
         assert!(app.read_aloud());
         assert!(app.stop_aloud());
+    }
+
+    fn painted_text(buffer: &Buffer) -> Vec<String> {
+        let area = buffer.area;
+        (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn noticed_at(
+        app: &mut App,
+        terminal: &mut TestTerminal,
+        level: Level,
+        said: &str,
+        now: Moment,
+    ) {
+        app.handle_at(Event::Notice(level, said.to_owned()), terminal, now)
+            .unwrap();
+    }
+
+    #[test]
+    fn notices_toast_over_the_views_top_right_corner_and_only_info_fades() {
+        let (mut terminal, _written) = test_terminal(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
+        let now = Moment::now();
+        noticed_at(&mut app, &mut terminal, Level::Error, "width: denied", now);
+        noticed_at(
+            &mut app,
+            &mut terminal,
+            Level::Info,
+            "nothing needs you",
+            now,
+        );
+        let (sidebar, right, _) = app.areas();
+
+        let buffer = painted_buffer(&mut app, 100, 24, now);
+        let (info_x, info_y) = find_text(&buffer, "─ info ");
+        let (error_x, error_y) = find_text(&buffer, "─ error ");
+        assert_eq!(info_y, right.y, "the newest toast is on top");
+        assert!(error_y > info_y, "older toasts stack below");
+        let (said_x, _) = find_text(&buffer, "width: denied");
+        assert!(said_x > sidebar.right(), "no notice shows in the sidebar");
+        assert!(
+            info_x > right.x + right.width / 2 && error_x > right.x + right.width / 2,
+            "toasts sit in the right half of the views"
+        );
+
+        app.tick(now + INFO_SHOWS - Duration::from_millis(1));
+        let text = painted_text(&painted_buffer(&mut app, 100, 24, now)).join("\n");
+        assert!(text.contains("nothing needs you"), "{text}");
+        let faded = now + INFO_SHOWS;
+        app.tick(faded);
+        let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
+        assert!(!text.contains("nothing needs you"), "info fades: {text}");
+        assert!(text.contains("width: denied"), "an error stays: {text}");
+        assert_eq!(app.sidebar.notices().log().len(), 2);
+    }
+
+    #[test]
+    fn the_log_opens_filters_yanks_and_closes_from_its_commands() {
+        let (mut terminal, _written) = test_terminal(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
+        let now = Moment::now();
+        noticed_at(&mut app, &mut terminal, Level::Warn, "folds: unread", now);
+        noticed_at(&mut app, &mut terminal, Level::Error, "width: denied", now);
+        noticed_at(
+            &mut app,
+            &mut terminal,
+            Level::Info,
+            "nothing needs you",
+            now,
+        );
+        let later = now + INFO_SHOWS;
+        app.tick(later);
+        let toasts: Vec<&str> = app.sidebar.notices().toasts().map(Notice::text).collect();
+        assert_eq!(toasts, ["width: denied", "folds: unread"]);
+
+        app.follow(Asked::Log(LogCommand::Open), later);
+        let text = painted_text(&painted_buffer(&mut app, 100, 24, later)).join("\n");
+        for said in [
+            "nothing needs you",
+            "width: denied",
+            "folds: unread",
+            "3 notices",
+        ] {
+            assert!(text.contains(said), "the log shows {said:?}: {text}");
+        }
+        let yanked = |app: &mut App| match app.clip_pending.take() {
+            Some(Clip::Excerpt(excerpt)) => excerpt.to_string(),
+            other => panic!("nothing yanked: {other:?}"),
+        };
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            later,
+        );
+        let entry = yanked(&mut app);
+        assert!(entry.ends_with(" info nothing needs you"), "{entry}");
+        assert!(!entry.contains('\n'), "{entry}");
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('e'),
+            KeyModifiers::NONE,
+            later,
+        );
+        let text = painted_text(&painted_buffer(&mut app, 100, 24, later)).join("\n");
+        assert!(text.contains("Log · errors"), "{text}");
+        assert!(!text.contains("nothing needs you"), "{text}");
+        app.follow(Asked::Log(LogCommand::Yank), later);
+        assert!(yanked(&mut app).ends_with(" error width: denied"));
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            later,
+        );
+        assert!(app.log.is_none(), "Esc closes the log");
+        app.follow(Asked::Log(LogCommand::Yank), later);
+        let whole: Vec<String> = yanked(&mut app).lines().map(str::to_owned).collect();
+        assert_eq!(whole.len(), 3, "{whole:?}");
+        assert!(whole[0].ends_with(" info nothing needs you"), "{whole:?}");
+        assert!(whole[2].ends_with(" warn folds: unread"), "{whole:?}");
+
+        app.follow(Asked::Log(LogCommand::Open), later);
+        assert!(app.log.is_some());
+        app.follow(Asked::Log(LogCommand::Close), later);
+        assert!(app.log.is_none(), "Log: close closes it");
+
+        app.follow(Asked::Log(LogCommand::Dismiss), later);
+        let toasts: Vec<&str> = app.sidebar.notices().toasts().map(Notice::text).collect();
+        assert_eq!(toasts, ["folds: unread"], "dismiss takes the newest toast");
+    }
+
+    #[test]
+    fn the_log_opens_only_where_it_fits_and_closes_when_the_views_shrink_past_it() {
+        let (mut terminal, _written) = test_terminal(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
+        let now = Moment::now();
+        let newest = |app: &App| {
+            let toast = app.sidebar.notices().toasts().next();
+            toast.map(|toast| (toast.level(), toast.text().to_owned()))
+        };
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert!(app.log.is_some());
+        let resize = Event::Input(Input::Resize(40, 24));
+        app.handle_at(resize, &mut terminal, now).unwrap();
+        assert!(app.log.is_none(), "a log with no room closes");
+        assert!(!matches!(app.holder(), Holder::Log(_)));
+        assert_eq!(newest(&app), Some((Level::Info, LOG_NO_ROOM.to_owned())));
+
+        app.sidebar.dismiss_every_notice();
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert!(app.log.is_none(), "no log opens where it cannot show");
+        assert_eq!(newest(&app), Some((Level::Info, LOG_NO_ROOM.to_owned())));
+        let text = painted_text(&painted_buffer(&mut app, 40, 24, now)).join("\n");
+        assert!(text.contains("─ info "), "the toast says why: {text}");
+    }
+
+    #[test]
+    fn the_open_log_holds_paste_and_focus_rather_than_the_view_beneath() {
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+        assert!(matches!(app.holder(), Holder::Terminal));
+        let paste = |app: &mut App, terminal: &mut TestTerminal, said: &str| {
+            let input = Event::Input(Input::Paste(said.to_owned()));
+            app.handle_at(input, terminal, now).unwrap();
+        };
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        paste(&mut app, &mut terminal, "hidden");
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Terminal)));
+        assert_eq!(app.reported, Reported::Unfocused, "the view is not focused");
+        assert!(
+            !home_prompt_text(&mut app, now.system).contains("hidden"),
+            "a paste lands nowhere under the log"
+        );
+        press_key(&mut app, &mut terminal, SWAP.0, SWAP.1, now);
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Sidebar)));
+        press_key(&mut app, &mut terminal, SWAP.0, SWAP.1, now);
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Terminal)));
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        paste(&mut app, &mut terminal, "shown");
+        assert!(matches!(app.holder(), Holder::Terminal));
+        assert_eq!(app.reported, Reported::Focused);
+        let prompt = home_prompt_text(&mut app, now.system);
+        assert!(
+            prompt.contains("shown") && !prompt.contains("hidden"),
+            "{prompt}"
+        );
     }
 }

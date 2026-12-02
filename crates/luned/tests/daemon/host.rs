@@ -66,6 +66,9 @@ impl<'a> Vars<'a> {
             "CLAUDE_CONFIG_DIR",
             "PI_CODING_AGENT_DIR",
             "CODEX_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "SSH_CONNECTION",
+            "SSH_TTY",
         ];
         let views = [
             "LUNE_MUX_SESSION",
