@@ -32,7 +32,6 @@ use lune_protocol::program_status::bound_fair;
 use lune_protocol::shell::Doing;
 use prost::Message as _;
 use tokio::sync::{mpsc as answers, oneshot};
-use tonic::Status;
 
 use crate::api::{self, show_request, show_response};
 use crate::core::{self, Command as Core, Located, Shown};
@@ -105,7 +104,7 @@ const _: () = assert!(RESTORES_PER_PASS <= VIEWS_MAX);
 const _: () = assert!(RESTORE_SETTLE.as_nanos() > RESTORE_PAUSE.as_nanos());
 const _: () = assert!(TYPING_WAIT.as_nanos() < TYPING_WAIT_MAX.as_nanos());
 
-pub type Out = answers::Sender<Result<api::ShowResponse, Status>>;
+pub type Out = answers::Sender<Result<api::ShowResponse, ShowEnded>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ClientId(u64);
@@ -122,7 +121,7 @@ pub enum Command {
         again: bool,
         asked_number: Option<AskNumber>,
         out: Out,
-        answer: oneshot::Sender<Result<ClientId, Unshown>>,
+        answer: oneshot::Sender<Result<ClientId, ShowRefused>>,
     },
     Asked {
         client: ClientId,
@@ -152,7 +151,7 @@ pub enum Command {
     },
     Root {
         project: ProjectId,
-        answer: oneshot::Sender<Result<Root, Unrooted>>,
+        answer: oneshot::Sender<Result<Root, Unrooted<ProjectId>>>,
     },
     ListResume {
         terminal_id: Option<NonZeroU32>,
@@ -164,7 +163,7 @@ pub enum Command {
     Socket(SocketCommand),
     WorktreeFolder {
         worktree: WorktreeId,
-        answer: oneshot::Sender<Result<Rooted, Unrooted>>,
+        answer: oneshot::Sender<Result<Rooted, Unrooted<WorktreeId>>>,
     },
     AttachFlows(SyncSender<crate::flows::Command>),
     OpenNamedTerminal {
@@ -218,41 +217,67 @@ impl fmt::Display for Stopped {
 impl std::error::Error for Stopped {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Unrooted {
+pub enum Unrooted<Id> {
     Unkept(String),
-    UnknownProject(ProjectId),
-    UnknownWorktree(WorktreeId),
+    Unknown(Id),
 }
 
-impl fmt::Display for Unrooted {
+impl fmt::Display for Unrooted<ProjectId> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unrooted::Unkept(why) => f.write_str(why),
-            Unrooted::UnknownProject(project) => write!(f, "no project has the id {project}"),
-            Unrooted::UnknownWorktree(worktree) => write!(f, "no worktree has the id {worktree}"),
+            Unrooted::Unknown(project) => write!(f, "no project has the id {project}"),
         }
     }
 }
 
-impl std::error::Error for Unrooted {}
+impl std::error::Error for Unrooted<ProjectId> {}
+
+impl fmt::Display for Unrooted<WorktreeId> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unrooted::Unkept(why) => f.write_str(why),
+            Unrooted::Unknown(worktree) => write!(f, "no worktree has the id {worktree}"),
+        }
+    }
+}
+
+impl std::error::Error for Unrooted<WorktreeId> {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Unshown {
+pub enum ShowRefused {
     TooManyClients,
     Unkept(String),
     UnknownWorktree(WorktreeId),
+}
+
+impl fmt::Display for ShowRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ShowRefused::TooManyClients => {
+                write!(f, "{CLIENTS_MAX} clients show layouts, as many as may")
+            }
+            ShowRefused::Unkept(why) => f.write_str(why),
+            ShowRefused::UnknownWorktree(worktree) => {
+                write!(f, "no worktree has the id {worktree}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShowRefused {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShowEnded {
+    Unkept(String),
     TooSlow,
 }
 
-impl fmt::Display for Unshown {
+impl fmt::Display for ShowEnded {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unshown::TooManyClients => {
-                write!(f, "{CLIENTS_MAX} clients show layouts, as many as may")
-            }
-            Unshown::Unkept(why) => f.write_str(why),
-            Unshown::UnknownWorktree(worktree) => write!(f, "no worktree has the id {worktree}"),
-            Unshown::TooSlow => {
+            ShowEnded::Unkept(why) => f.write_str(why),
+            ShowEnded::TooSlow => {
                 write!(
                     f,
                     "the client read too slowly, with {ANSWERS_MAX} answers unread"
@@ -262,7 +287,7 @@ impl fmt::Display for Unshown {
     }
 }
 
-impl std::error::Error for Unshown {}
+impl std::error::Error for ShowEnded {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asked {
@@ -2150,13 +2175,13 @@ impl Layouts {
         again: bool,
         asked_number: Option<AskNumber>,
         out: Out,
-    ) -> Result<ClientId, Unshown> {
+    ) -> Result<ClientId, ShowRefused> {
         if self.clients.len() >= CLIENTS_MAX {
-            return Err(Unshown::TooManyClients);
+            return Err(ShowRefused::TooManyClients);
         }
-        let projects = self.kept().map_err(Unshown::Unkept)?;
+        let projects = self.kept().map_err(ShowRefused::Unkept)?;
         let Some((_, shown)) = projects.find(worktree) else {
-            return Err(Unshown::UnknownWorktree(worktree));
+            return Err(ShowRefused::UnknownWorktree(worktree));
         };
         let focus = arrival(shown);
         self.arrivals += 1;
@@ -2908,11 +2933,11 @@ impl Layouts {
         Ok(taken.then_some(worktree))
     }
 
-    fn root(&self, project: ProjectId) -> Result<Root, Unrooted> {
+    fn root(&self, project: ProjectId) -> Result<Root, Unrooted<ProjectId>> {
         let projects = self.kept().map_err(Unrooted::Unkept)?;
         let held = projects
             .project_of(project)
-            .ok_or(Unrooted::UnknownProject(project))?;
+            .ok_or(Unrooted::Unknown(project))?;
         let dir = held.dir().clone();
         Ok(match held.holds() {
             Holds::Clone(_) => Root::Clone(dir),
@@ -2923,14 +2948,12 @@ impl Layouts {
         })
     }
 
-    fn worktree_folder(&self, worktree: WorktreeId) -> Result<Rooted, Unrooted> {
+    fn worktree_folder(&self, worktree: WorktreeId) -> Result<Rooted, Unrooted<WorktreeId>> {
         let projects = self.kept().map_err(Unrooted::Unkept)?;
-        let (project, found) = projects
-            .find(worktree)
-            .ok_or(Unrooted::UnknownWorktree(worktree))?;
+        let (project, found) = projects.find(worktree).ok_or(Unrooted::Unknown(worktree))?;
         let dir = project
             .folder(found.id())
-            .ok_or(Unrooted::UnknownWorktree(worktree))?;
+            .ok_or(Unrooted::Unknown(worktree))?;
         Ok(Rooted {
             dir,
             revision: self.store.revision(),
@@ -5616,9 +5639,7 @@ impl Layouts {
         let Some(projects) = store.projects() else {
             let why = store.unkept().unwrap_or("no projects are kept").to_owned();
             for client in std::mem::take(clients).into_values() {
-                let _ = client
-                    .out
-                    .try_send(Err(Status::from(Unshown::Unkept(why.clone()))));
+                let _ = client.out.try_send(Err(ShowEnded::Unkept(why.clone())));
             }
             return;
         };
@@ -6327,7 +6348,7 @@ fn is_folder(folder: &Dir) -> Result<bool, String> {
 
 fn told(out: &Out, word: api::ShowResponse) -> bool {
     if out.capacity() <= 1 {
-        let _ = out.try_send(Err(Status::from(Unshown::TooSlow)));
+        let _ = out.try_send(Err(ShowEnded::TooSlow));
         return false;
     }
     out.try_send(Ok(word)).is_ok()

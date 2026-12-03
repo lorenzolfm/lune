@@ -90,8 +90,9 @@ mod watching;
 
 use over_tailnet::OverTailnet;
 use status::{
-    BridgeError, ChangeError, CoreError, DaemonError, HeldBridgeError, HoldersError, InternalError,
-    InvalidRequest, PreconditionFailed, RootError, TailnetError, UnsentBridge, WorktreeUnopened,
+    BridgeError, ChangeError, CoreError, DaemonError, HeldBridgeError, HoldersError, IdField,
+    InternalError, InvalidRequest, PreconditionFailed, RequestField, RootError, UnsentBridge,
+    UnservedCall, WorktreeUnopened,
 };
 use watching::{Counted, Waits, Watching};
 
@@ -119,6 +120,7 @@ const KEEPS_SWEEP: Duration = Duration::from_hours(1);
 
 pub const WATCH: Duration = Duration::from_secs(4);
 
+const _: () = assert!(!WATCH.is_zero());
 const _: () = assert!(WATCH.as_millis() < client::ANSWER.waits().as_millis());
 
 #[must_use]
@@ -129,6 +131,8 @@ pub fn parked_watch(version: HostVersion) -> String {
 pub(crate) const QUESTIONS_MAX: u32 = 16;
 
 pub const ANSWERING_MAX: Duration = Duration::from_mins(2);
+
+const _: () = assert!(!ANSWERING_MAX.is_zero());
 
 const BRIDGED_ASKS_MIN: usize = 4;
 
@@ -362,7 +366,7 @@ pub async fn serve(
             .max_concurrent_streams(QUESTIONS_MAX)
             .initial_stream_window_size(IN_FLIGHT)
             .layer(layer_fn(|routes| {
-                client::Within::new(routes, ANSWERING_MAX, client::unanswered)
+                client::Within::new(routes, ANSWERING_MAX, status::answer_timed_out)
             }))
     };
     let mut tailnet_served = if let Some(devices_file) = devices_file {
@@ -744,7 +748,7 @@ impl Daemon for Host {
                     .after
                     .map(HostVersion::of_api)
                     .transpose()
-                    .map_err(|why| InvalidRequest::field("after", why))?;
+                    .map_err(|why| InvalidRequest::field(RequestField::After, why))?;
                 self.watch_all(waiter, after)
                     .await?
                     .into_snapshot()
@@ -755,7 +759,7 @@ impl Daemon for Host {
                     .after
                     .map(LocalVersion::of_legacy_api)
                     .transpose()
-                    .map_err(|why| InvalidRequest::field("after", why))?;
+                    .map_err(|why| InvalidRequest::field(RequestField::After, why))?;
                 self.watch_local(standing, after)
                     .await?
                     .into_snapshot()
@@ -775,7 +779,7 @@ impl Daemon for Host {
             .after
             .map(HostVersion::of_api)
             .transpose()
-            .map_err(|why| InvalidRequest::field("after", why))?;
+            .map_err(|why| InvalidRequest::field(RequestField::After, why))?;
         let response = match self.watch_all(waiter, after).await? {
             WatchAnswer::Changed(snapshot) => {
                 api::WatchResponse::host(snapshot.version(), snapshot.to_api(self.machine))
@@ -791,12 +795,12 @@ impl Daemon for Host {
     ) -> Result<Response<api::WatchLocalResponse>, Status> {
         let request = request.into_inner();
         let standing = Standing::parse_api(request.standing)
-            .map_err(|why| InvalidRequest::field("standing", why))?;
+            .map_err(|why| InvalidRequest::field(RequestField::Standing, why))?;
         let after = request
             .after
             .map(LocalVersion::of_api)
             .transpose()
-            .map_err(|why| InvalidRequest::field("after", why))?;
+            .map_err(|why| InvalidRequest::field(RequestField::After, why))?;
         let response = match self.watch_local(standing, after).await? {
             WatchAnswer::Changed(snapshot) => api::WatchLocalResponse::host(
                 snapshot.version(),
@@ -814,7 +818,7 @@ impl Daemon for Host {
         request: Request<ListSkillsRequest>,
     ) -> Result<Response<ListSkillsResponse>, Status> {
         let ListSkillsRequest { on, dir, harness } = request.into_inner();
-        let dir = directory("dir", dir)?;
+        let dir = directory(dir)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let asked = ListSkillsRequest {
                 on: None,
@@ -823,8 +827,8 @@ impl Daemon for Host {
             };
             return daemon.list_skills(asked).await;
         }
-        let harness =
-            Harness::said(harness).map_err(|why| InvalidRequest::field("harness", why))?;
+        let harness = Harness::said(harness)
+            .map_err(|why| InvalidRequest::field(RequestField::Harness, why))?;
         let skills = blocking(move || skills::found_in(&dir, harness))
             .await?
             .map_err(PreconditionFailed::new)?;
@@ -849,8 +853,8 @@ impl Daemon for Host {
         request: Request<KeepChecksRequest>,
     ) -> Result<Response<Self::KeepChecksStream>, Status> {
         let KeepChecksRequest { on, url } = request.into_inner();
-        let page =
-            checks::PullPage::parse(&url).map_err(|why| InvalidRequest::field("url", why))?;
+        let page = checks::PullPage::parse(&url)
+            .map_err(|why| InvalidRequest::field(RequestField::Url, why))?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let answer = daemon
                 .keep_checks(KeepChecksRequest { on: None, url })
@@ -922,7 +926,7 @@ impl Daemon for Host {
         request: Request<ListContentsRequest>,
     ) -> Result<Response<ListContentsResponse>, Status> {
         let ListContentsRequest { on, dir } = request.into_inner();
-        let dir = directory("dir", dir)?;
+        let dir = directory(dir)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .list_contents(ListContentsRequest {
@@ -1102,7 +1106,7 @@ impl Daemon for Host {
         request: Request<PrunesRequest>,
     ) -> Result<Response<Self::PrunesStream>, Status> {
         let PrunesRequest { on, dir } = request.into_inner();
-        let dir = directory("dir", dir)?;
+        let dir = directory(dir)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let answer = daemon.prunes(prunes::asked(None, &dir)).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
@@ -1123,8 +1127,8 @@ impl Daemon for Host {
         request: Request<PruneRequest>,
     ) -> Result<Response<Self::PruneStream>, Status> {
         let PruneRequest { on, dir, agreed } = request.into_inner();
-        let dir = directory("dir", dir)?;
-        if let Some(mut daemon) = self.bridged(on).await? {
+        let dir = directory(dir)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let told = PruneRequest {
                 on: None,
                 dir: dir.into(),
@@ -1160,12 +1164,12 @@ impl Daemon for Host {
         request: Request<RebaseRequest>,
     ) -> Result<Response<Self::RebaseStream>, Status> {
         let RebaseRequest { on, dir, branch } = request.into_inner();
-        let dir = directory("dir", dir)?;
+        let dir = directory(dir)?;
         let unnamed = || InvalidRequest::new("branch: it names no branch");
         let branch = branch
             .map(|branch| Said::new(branch).ok_or_else(unnamed))
             .transpose()?;
-        if let Some((destination, bridging)) = self.bridge(on).await? {
+        if let Some((destination, bridging)) = self.bridge_unsent(on).await? {
             let mut daemon = bridging.daemon;
             let asked = rebases::asked(None, &dir, branch.as_ref());
             let answer = daemon.rebase(asked).await?.into_inner();
@@ -1239,7 +1243,7 @@ impl Daemon for Host {
         request: Request<IssueRepositoriesRequest>,
     ) -> Result<Response<IssueRepositoriesResponse>, Status> {
         let IssueRepositoriesRequest { on, dir } = request.into_inner();
-        let dir = directory("dir", dir)?;
+        let dir = directory(dir)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let request = IssueRepositoriesRequest {
                 on: None,
@@ -1310,7 +1314,7 @@ impl Daemon for Host {
             .as_ref()
             .map(TerminalKey::of)
             .transpose()
-            .map_err(|why| InvalidRequest::field("runs_in", why))?;
+            .map_err(|why| InvalidRequest::field(RequestField::RunsIn, why))?;
         let (out, answers) = tokio::sync::mpsc::channel(layouts::ANSWERS_MAX);
         let layouts = self.layouts.clone();
         let client = blocking(move || -> Result<_, DaemonError> {
@@ -1357,7 +1361,8 @@ impl Daemon for Host {
             let left = move || layouts.send(layouts::Command::Left(client));
             let _ = task::spawn_blocking(left).await;
         });
-        Ok(Response::new(self.counted(ReceiverStream::new(answers))))
+        let answers = ReceiverStream::new(answers).map(|word| word.map_err(Status::from));
+        Ok(Response::new(self.counted(answers)))
     }
 
     type FramesStream = Counted<Result<ToViewer, Status>>;
@@ -1404,9 +1409,10 @@ impl Daemon for Host {
             branch,
             opens,
         } = request.into_inner();
-        let project = ProjectId::of(project).ok_or_else(|| InvalidRequest::zero_id("project"))?;
+        let project =
+            ProjectId::of(project).ok_or_else(|| InvalidRequest::zero_id(IdField::Project))?;
         let branch = asked_branch(&branch)?;
-        if let Some(mut daemon) = self.bridged(on).await? {
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let (project, branch) = (project.get(), branch.as_str().to_owned());
             let asked = MakeWorktreeRequest {
                 on: None,
@@ -1417,7 +1423,7 @@ impl Daemon for Host {
             let answer = daemon.make_worktree(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let unopenable = |why: String| InvalidRequest::field("opens", why);
+        let unopenable = |why: String| InvalidRequest::field(RequestField::Opens, why);
         let opens = match opens {
             None => Opens::Shell,
             opens @ Some(_) => Opens::of_api(opens).map_err(unopenable)?,
@@ -1432,8 +1438,8 @@ impl Daemon for Host {
                     return Err(PreconditionFailed::new(one).into());
                 }
             };
-            let of = Of::Branch(branch);
-            let folder = links::worktree(root.as_str(), &of).map_err(Unready::for_branch)?;
+            let folder = links::worktree(root.as_str(), &Of::Branch(branch.clone()))
+                .map_err(Unready::for_branch)?;
             let (project, opens) = (project.get(), Some(opens.to_api()));
             let add = AddWorktree {
                 project,
@@ -1444,9 +1450,9 @@ impl Daemon for Host {
             let add = change_projects_request::Change::AddWorktree(add);
             let Changed { outcome, .. } =
                 change_made(&layouts, add).map_err(|error| WorktreeUnopened {
-                    folder: folder.to_string(),
-                    of,
-                    why: error.to_string(),
+                    folder,
+                    branch,
+                    error,
                 })?;
             let landed = match outcome {
                 Outcome::Worktree { worktree, .. } if agent_asked => {
@@ -1470,7 +1476,8 @@ impl Daemon for Host {
         request: Request<ListWorkRequest>,
     ) -> Result<Response<Self::ListWorkStream>, Status> {
         let ListWorkRequest { on, project } = request.into_inner();
-        let project = ProjectId::of(project).ok_or_else(|| InvalidRequest::zero_id("project"))?;
+        let project =
+            ProjectId::of(project).ok_or_else(|| InvalidRequest::zero_id(IdField::Project))?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let asked = ListWorkRequest {
                 on: None,
@@ -1496,7 +1503,7 @@ impl Daemon for Host {
     ) -> Result<Response<Self::ReadDiffStream>, Status> {
         let ReadDiffRequest { on, worktree } = request.into_inner();
         let worktree =
-            WorktreeId::of(worktree).ok_or_else(|| InvalidRequest::zero_id("worktree"))?;
+            WorktreeId::of(worktree).ok_or_else(|| InvalidRequest::zero_id(IdField::Worktree))?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let asked = ReadDiffRequest {
                 on: None,
@@ -1557,7 +1564,9 @@ impl Daemon for Host {
     ) -> Result<Response<ListResumeResponse>, Status> {
         let ListResumeRequest { on, terminal_id } = request.into_inner();
         let terminal_id = terminal_id
-            .map(|id| NonZeroU32::new(id).ok_or_else(|| InvalidRequest::zero_id("terminal_id")))
+            .map(|id| {
+                NonZeroU32::new(id).ok_or_else(|| InvalidRequest::zero_id(IdField::TerminalId))
+            })
             .transpose()?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let terminal_id = terminal_id.map(NonZeroU32::get);
@@ -1814,7 +1823,7 @@ pub(super) enum Copies {
 
 #[derive(Clone, Copy)]
 pub(super) struct FramesPolicy {
-    pub(super) said: fn(&FromViewer) -> Result<(), TailnetError>,
+    pub(super) said: fn(&FromViewer) -> Result<(), UnservedCall>,
     pub(super) copies: Copies,
 }
 
@@ -2073,8 +2082,8 @@ fn ask_layouts<T>(
     layouts::ask(layouts, question).ok_or(layouts::Stopped)
 }
 
-fn directory(field: &str, dir: String) -> Result<Directory, InvalidRequest> {
-    Directory::parse(dir).map_err(|why| InvalidRequest::field(field, why))
+fn directory(dir: String) -> Result<Directory, InvalidRequest> {
+    Directory::parse(dir).map_err(|why| InvalidRequest::field(RequestField::Dir, why))
 }
 
 fn asked_branch(branch: &str) -> Result<Branch, InvalidRequest> {
@@ -2086,7 +2095,10 @@ fn asked_branch(branch: &str) -> Result<Branch, InvalidRequest> {
     }
 }
 
-fn rooted(layouts: &SyncSender<layouts::Command>, project: ProjectId) -> Result<Root, RootError> {
+fn rooted(
+    layouts: &SyncSender<layouts::Command>,
+    project: ProjectId,
+) -> Result<Root, RootError<ProjectId>> {
     let root = ask_layouts(layouts, |answer| layouts::Command::Root { project, answer })?;
     Ok(root?)
 }
@@ -2094,7 +2106,7 @@ fn rooted(layouts: &SyncSender<layouts::Command>, project: ProjectId) -> Result<
 fn worktree_folder(
     layouts: &SyncSender<layouts::Command>,
     worktree: WorktreeId,
-) -> Result<Rooted, RootError> {
+) -> Result<Rooted, RootError<WorktreeId>> {
     let dir = ask_layouts(layouts, |answer| layouts::Command::WorktreeFolder {
         worktree,
         answer,
@@ -2131,7 +2143,8 @@ fn terminal_named(
     terminal: Option<api::TerminalKey>,
 ) -> Result<(TerminalKey, api::TerminalKey), InvalidRequest> {
     let asked = terminal.ok_or_else(|| InvalidRequest::new("it names no terminal"))?;
-    let key = TerminalKey::of(&asked).map_err(|why| InvalidRequest::field("terminal", why))?;
+    let key = TerminalKey::of(&asked)
+        .map_err(|why| InvalidRequest::field(RequestField::Terminal, why))?;
     Ok((key, asked))
 }
 
@@ -2210,7 +2223,9 @@ impl Host {
         let first = FromViewer {
             event: Some(from_viewer::Event::Hello(greeting)),
         };
-        let answer = viewer::relayed(tokio_stream::once(first).chain(said)).await?;
+        let answer = viewer::relayed(tokio_stream::once(first).chain(said))
+            .await?
+            .map(|word| word.map_err(|reply| Status::from(viewer::Unrelayed::Mux(reply))));
         Ok(Response::new(
             self.counted(ended_by(answer, refused, copies)),
         ))
@@ -2272,6 +2287,13 @@ impl Host {
 
     async fn bridged(&self, on: Option<api::On>) -> Result<Option<client::Daemon>, BridgeError> {
         Ok(self.bridge(on).await?.map(|(_, bridging)| bridging.daemon))
+    }
+
+    async fn bridge_unsent(
+        &self,
+        on: Option<api::On>,
+    ) -> Result<Option<(Destination, Bridging)>, UnsentBridge> {
+        self.bridge(on).await.map_err(UnsentBridge)
     }
 
     async fn bridged_unsent(
@@ -2393,7 +2415,7 @@ async fn await_decision<S>(
             }
         }
         Ok(Err(_)) => Err(CoreError::Stopped),
-        Err(_) => Err(CoreError::TimedOut(WATCH)),
+        Err(_) => Err(CoreError::WatchTimedOut),
     }
 }
 

@@ -17,7 +17,7 @@ use tonic::{Status, Streaming};
 use super::api::{self, from_viewer, to_viewer, typed};
 use super::frames::{Copied, Frame, colours};
 use super::server::{
-    RELAYED_MAX, Reached, Room, Roomed, reached_at, refused, socket, unreached_at,
+    RELAYED_MAX, Reached, Reply, Room, Roomed, reached_at, refused, socket, unreached_at,
 };
 use crate::api::{FramesRequest, On, frames_request};
 use crate::folder::Folder;
@@ -190,12 +190,12 @@ pub fn start<Told: FnMut(Seen) + Send + 'static>(
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Unrelayed {
     Full,
     Socket(String),
     Unreached(String),
-    Mux(Status),
+    Mux(Reply),
 }
 
 impl fmt::Display for Unrelayed {
@@ -206,7 +206,7 @@ impl fmt::Display for Unrelayed {
                 "luned relays at most {RELAYED_MAX} viewers of lune-mux at once"
             ),
             Unrelayed::Socket(why) | Unrelayed::Unreached(why) => f.write_str(why),
-            Unrelayed::Mux(status) => write!(f, "{}", refused(status)),
+            Unrelayed::Mux(reply) => write!(f, "lune-mux: {reply}"),
         }
     }
 }
@@ -215,7 +215,7 @@ impl std::error::Error for Unrelayed {}
 
 pub(crate) async fn relayed(
     said: impl Stream<Item = api::FromViewer> + Send + 'static,
-) -> Result<impl Stream<Item = Result<api::ToViewer, Status>> + Send + 'static, Unrelayed> {
+) -> Result<impl Stream<Item = Result<api::ToViewer, Reply>> + Send + 'static, Unrelayed> {
     let room = Room::relayed().ok_or(Unrelayed::Full)?;
     let socket = socket().map_err(|failure| Unrelayed::Socket(failure.to_string()))?;
     let unreached = |error: io::Error| Unrelayed::Unreached(unreached_at(&socket, &error));
@@ -224,8 +224,11 @@ pub(crate) async fn relayed(
         Reached::Unreached => return Err(Unrelayed::Unreached("lune-mux does not run".to_owned())),
         Reached::Unmatched(unmatched) => return Err(Unrelayed::Unreached(unmatched.to_string())),
     };
-    let heard = streams.show(said).await.map_err(Unrelayed::Mux)?;
-    Ok(heard.map(|heard| heard.map_err(|status| Status::from(Unrelayed::Mux(status)))))
+    let heard = streams
+        .show(said)
+        .await
+        .map_err(|status| Unrelayed::Mux(Reply::of(&status)))?;
+    Ok(heard.map(|heard| heard.map_err(|status| Reply::of(&status))))
 }
 
 fn said_by_luned(status: &Status) -> String {

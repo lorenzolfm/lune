@@ -279,8 +279,8 @@ impl Drop for MarkOnDrop {
 
 fn daemon(channel: Channel, gone: Option<Gone>, answer: Answer) -> Daemon {
     let within = match gone {
-        Some(gone) => Within::watched(channel, answer.0, unanswered, gone),
-        None => Within::new(channel, answer.0, unanswered),
+        Some(gone) => Within::watched(channel, answer.0, timed_out, gone),
+        None => Within::new(channel, answer.0, timed_out),
     };
     DaemonClient::new(within).max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX)
 }
@@ -1506,27 +1506,27 @@ impl Drop for Tracked {
 pub struct Within<S> {
     inner: S,
     answer: Duration,
-    unanswered: fn(Duration) -> String,
+    on_timeout: fn(Duration) -> Status,
     gone: Option<Gone>,
 }
 
 impl<S> Within<S> {
-    pub(crate) fn new(inner: S, answer: Duration, unanswered: fn(Duration) -> String) -> Self {
+    pub(crate) fn new(inner: S, answer: Duration, on_timeout: fn(Duration) -> Status) -> Self {
         assert!(!answer.is_zero(), "a call waits some time for its answer");
         Within {
             inner,
             answer,
-            unanswered,
+            on_timeout,
             gone: None,
         }
     }
 
-    fn watched(inner: S, answer: Duration, unanswered: fn(Duration) -> String, gone: Gone) -> Self {
+    fn watched(inner: S, answer: Duration, on_timeout: fn(Duration) -> Status, gone: Gone) -> Self {
         assert!(!answer.is_zero(), "a call waits some time for its answer");
         Within {
             inner,
             answer,
-            unanswered,
+            on_timeout,
             gone: Some(gone),
         }
     }
@@ -1552,7 +1552,7 @@ where
     }
 
     fn call(&mut self, request: R) -> Self::Future {
-        let (answer, unanswered, gone) = (self.answer, self.unanswered, self.gone.clone());
+        let (answer, on_timeout, gone) = (self.answer, self.on_timeout, self.gone.clone());
         let asked = self.inner.call(request);
         Box::pin(async move {
             match tokio::time::timeout(answer, asked).await {
@@ -1563,10 +1563,14 @@ where
                     }
                     Err(error.into())
                 }
-                Err(_) => Err(Status::deadline_exceeded(unanswered(answer)).into()),
+                Err(_) => Err(on_timeout(answer).into()),
             }
         })
     }
+}
+
+fn timed_out(within: Duration) -> Status {
+    Status::deadline_exceeded(unanswered(within))
 }
 
 #[must_use]
@@ -1775,7 +1779,7 @@ mod tests {
         KEPT_MAX, Kept, LocalWatch, PeerPid, QUESTIONS_MAX, Reached, RoundTrip,
         STREAM_WINDOW_BYTES, Shared, Tracked, Unasked, Unbridged, Unmatched, Unreached, Unsent,
         WatchError, Within, connect_matched, keep, kept, kept_at, lock_kept, reach, through,
-        unanswered,
+        timed_out, unanswered,
     };
     use crate::api::daemon_client::DaemonClient;
     use crate::api::daemon_server::{Daemon as DaemonService, DaemonServer};
@@ -2545,7 +2549,7 @@ mod tests {
             const IMPATIENT: Answer = Answer::of(Duration::from_millis(50));
             let gone = Gone::default();
             let ok = service_fn(|()| async { Ok::<_, &'static str>(()) });
-            let mut watched = Within::watched(ok, ANSWER.waits(), unanswered, gone.clone());
+            let mut watched = Within::watched(ok, ANSWER.waits(), timed_out, gone.clone());
             watched.ready().await.unwrap();
             watched.oneshot(()).await.unwrap();
             assert!(
@@ -2554,7 +2558,7 @@ mod tests {
             );
 
             let silent = service_fn(|()| pending::<Result<(), &'static str>>());
-            let watched = Within::watched(silent, IMPATIENT.waits(), unanswered, gone.clone());
+            let watched = Within::watched(silent, IMPATIENT.waits(), timed_out, gone.clone());
             let late = watched.oneshot(()).await.unwrap_err();
             assert_eq!(
                 late.downcast_ref::<Status>().unwrap().code(),
@@ -2563,7 +2567,7 @@ mod tests {
             assert!(!gone.is(), "a call deadline leaves the channel alive");
 
             let broken = service_fn(|()| async { Err::<(), _>("goaway") });
-            let watched = Within::watched(broken, ANSWER.waits(), unanswered, gone.clone());
+            let watched = Within::watched(broken, ANSWER.waits(), timed_out, gone.clone());
             assert!(watched.oneshot(()).await.is_err());
             assert!(gone.is(), "a transport error marks the channel gone");
         });
@@ -2971,7 +2975,7 @@ mod tests {
             .build()
             .unwrap();
         let silent = service_fn(|_: Request<Body>| pending::<Result<Response<Body>, BoxError>>());
-        let mut daemon = DaemonClient::new(Within::new(silent, Duration::from_secs(1), unanswered));
+        let mut daemon = DaemonClient::new(Within::new(silent, Duration::from_secs(1), timed_out));
         let late = runtime.block_on(daemon.info(())).unwrap_err();
         let said = (late.code(), late.message());
         assert_eq!(said, (Code::DeadlineExceeded, "luned did not answer in 1s"));

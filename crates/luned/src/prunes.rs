@@ -13,6 +13,7 @@ use lune_domain::flows::GitOid;
 use lune_protocol::github::PullNumber;
 #[cfg(test)]
 use lune_protocol::github::State;
+use lune_protocol::status::RefusalScope;
 use tonic::Code;
 
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
@@ -132,12 +133,9 @@ impl Unpruned {
     #[must_use]
     pub fn of(why: String, code: Option<Code>) -> Unpruned {
         match code {
-            Some(
-                Code::FailedPrecondition
-                | Code::InvalidArgument
-                | Code::NotFound
-                | Code::Unimplemented,
-            ) => Unpruned::Refused(why),
+            Some(code) if RefusalScope::Others.is_refusal_i32(code as i32) => {
+                Unpruned::Refused(why)
+            }
             _ => Unpruned::InDoubt(why),
         }
     }
@@ -1923,6 +1921,7 @@ mod tests {
         for code in [
             Code::FailedPrecondition,
             Code::InvalidArgument,
+            Code::PermissionDenied,
             Code::NotFound,
             Code::Unimplemented,
         ] {

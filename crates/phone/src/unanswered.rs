@@ -1,6 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use lune_protocol::status::RefusalScope;
 use tonic::{Code, Status};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,11 +13,21 @@ pub enum Refusals {
 
 impl Refusals {
     #[must_use]
+    pub const fn scope(self) -> RefusalScope {
+        match self {
+            Refusals::Changes => RefusalScope::Changes,
+            Refusals::Filings => RefusalScope::Filings,
+            Refusals::Others => RefusalScope::Others,
+        }
+    }
+
+    #[must_use]
     pub fn codes(self) -> &'static [Code] {
         match self {
             Refusals::Changes => &[
                 Code::InvalidArgument,
                 Code::FailedPrecondition,
+                Code::PermissionDenied,
                 Code::Aborted,
                 Code::NotFound,
                 Code::AlreadyExists,
@@ -25,11 +36,13 @@ impl Refusals {
             Refusals::Filings => &[
                 Code::InvalidArgument,
                 Code::FailedPrecondition,
+                Code::PermissionDenied,
                 Code::Unimplemented,
             ],
             Refusals::Others => &[
                 Code::InvalidArgument,
                 Code::FailedPrecondition,
+                Code::PermissionDenied,
                 Code::NotFound,
                 Code::Unimplemented,
             ],
@@ -67,7 +80,7 @@ impl Unanswered {
             }
         }
         assert_ne!(why, "");
-        if refusals.codes().contains(&status.code()) {
+        if refusals.scope().is_refusal_i32(status.code() as i32) {
             Unanswered::Refused { why }
         } else {
             Unanswered::InDoubt { why }
@@ -235,5 +248,27 @@ mod tests {
             matches!(unfiled, Unanswered::InDoubt { .. }),
             "the bridge may have filed it"
         );
+    }
+
+    #[test]
+    fn codes_list_agrees_with_shared_refusal_scope_and_includes_permission_denied() {
+        for refusals in [Refusals::Changes, Refusals::Filings, Refusals::Others] {
+            for raw in 0..=16 {
+                let code = Code::from_i32(raw);
+                assert_eq!(
+                    refusals.codes().contains(&code),
+                    refusals.scope().is_refusal_i32(raw),
+                    "{refusals:?}: {code:?}"
+                );
+            }
+            let unserved = Unanswered::of(
+                &Status::permission_denied("Info is not served over the tailnet"),
+                refusals,
+            );
+            assert!(
+                matches!(unserved, Unanswered::Refused { .. }),
+                "{refusals:?}"
+            );
+        }
     }
 }

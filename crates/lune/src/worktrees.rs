@@ -10,6 +10,7 @@ use lune_domain::projects::ViewId;
 use lune_domain::projects::WorktreeId;
 use lune_domain::projects::{self, Argv, Holders, Name, Opens, OwnedFolder, ProjectId, Size};
 use lune_domain::rows::{self, Holds, Project};
+use lune_protocol::status::RefusalScope;
 use luned::api::ChangeProjectsResponse;
 use luned::api::change_projects_request::RenameProject;
 use luned::api::change_projects_request::{AddProject, AddWorktree, Change, CloseProject};
@@ -378,9 +379,7 @@ fn unbranched(status: &Status) -> Unready {
     let why = status.message().to_owned();
     match status.code() {
         Code::NotFound => Unready::Nowhere(why),
-        Code::InvalidArgument | Code::FailedPrecondition | Code::Unimplemented => {
-            Unready::Failed(why)
-        }
+        code if RefusalScope::Others.is_refusal_i32(code as i32) => Unready::Failed(why),
         _ => Unready::InDoubt(why),
     }
 }

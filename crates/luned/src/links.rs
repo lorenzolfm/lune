@@ -18,6 +18,7 @@ use lune_protocol::github::{
     WorkNumber,
 };
 use lune_protocol::said::Said;
+use lune_protocol::status::RefusalScope;
 use tokio::time::timeout_at;
 use tonic::{Code, Status};
 use wt::cmd::add::{self, Fetch, Plan};
@@ -757,9 +758,7 @@ impl Unready {
         let why = remote::said_by(on, status);
         match status.code() {
             Code::NotFound => Unready::Nowhere(why),
-            Code::FailedPrecondition | Code::InvalidArgument | Code::Unimplemented => {
-                Unready::Failed(why)
-            }
+            code if RefusalScope::Others.is_refusal_i32(code as i32) => Unready::Failed(why),
             _ => Unready::InDoubt(why),
         }
     }

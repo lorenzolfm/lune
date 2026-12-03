@@ -52,7 +52,7 @@ const FLOW_SWEEP: Duration = Duration::from_secs(2);
 
 const LAND_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-const ASK_PATIENCE: Duration = Duration::from_secs(10);
+pub(crate) const ASK_PATIENCE: Duration = Duration::from_secs(10);
 
 const UNCLAIMED_EXITS_MAX: usize = 64;
 
@@ -172,24 +172,18 @@ fn try_acquire_worker(active: &Arc<AtomicUsize>) -> Option<WorkerSlot> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unreached {
     Stopped,
-    TimedOut(Duration),
+    TimedOut,
 }
 
 impl fmt::Display for Unreached {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unreached::Stopped => f.write_str("the flows actor has stopped"),
-            Unreached::TimedOut(wait) => {
-                assert!(
-                    wait.as_secs() > 0,
-                    "Unreached::TimedOut requires at least 1s so display does not truncate to 0s"
-                );
-                write!(
-                    f,
-                    "the flows actor did not answer within {}s",
-                    wait.as_secs()
-                )
-            }
+            Unreached::TimedOut => write!(
+                f,
+                "the flows actor did not answer within {}s",
+                ASK_PATIENCE.as_secs()
+            ),
         }
     }
 }
@@ -208,7 +202,7 @@ pub fn ask<T>(
     match waited {
         Ok(Ok(answered)) => Ok(answered),
         Ok(Err(_)) => Err(Unreached::Stopped),
-        Err(_) => Err(Unreached::TimedOut(ASK_PATIENCE)),
+        Err(_) => Err(Unreached::TimedOut),
     }
 }
 

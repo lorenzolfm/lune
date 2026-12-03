@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use lune_protocol::github::{IssueNumber, NameWithOwner, WorkNumber};
 use lune_protocol::said::Said;
+use lune_protocol::status::RefusalScope;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
@@ -578,7 +579,7 @@ impl Unfiled {
     #[must_use]
     pub fn of(why: String, code: Option<Code>) -> Unfiled {
         match code {
-            Some(Code::FailedPrecondition | Code::InvalidArgument | Code::Unimplemented) => {
+            Some(code) if RefusalScope::Filings.is_refusal_i32(code as i32) => {
                 Unfiled::Refused(why)
             }
             _ => Unfiled::InDoubt(why),
@@ -1490,6 +1491,7 @@ mod tests {
         for code in [
             Code::FailedPrecondition,
             Code::InvalidArgument,
+            Code::PermissionDenied,
             Code::Unimplemented,
         ] {
             assert_eq!(

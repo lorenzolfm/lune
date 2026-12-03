@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use lune_domain::projects::Opens;
+use lune_protocol::said::Said;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::Host;
-use super::status::{InvalidRequest, TailnetError};
+use super::status::{InvalidRequest, RequestField, TailnetOpensError, UnservedCall};
 use crate::api::change_projects_request::Change;
 use crate::api::daemon_server::Daemon;
 use crate::api::{
@@ -23,12 +24,12 @@ use crate::mux::own::api::FromViewer;
 
 pub(super) struct OverTailnet(pub(super) Arc<Host>);
 
-fn unserved(call: &str) -> TailnetError {
-    assert!(!call.is_empty(), "unserved requires a non-empty call name");
-    TailnetError::Unserved(call.to_owned())
+fn unserved(call: &str) -> UnservedCall {
+    let call = Said::new(call.to_owned()).expect("unserved call name is non-empty");
+    UnservedCall::new(call)
 }
 
-fn served_change(change: Option<&Change>) -> Result<(), TailnetError> {
+fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
     let unserved_change = |change: &str| Err(unserved(&format!("ChangeProjects {change}")));
     match change {
         Some(
@@ -55,19 +56,20 @@ fn served_change(change: Option<&Change>) -> Result<(), TailnetError> {
     }
 }
 
-fn served_opens(opens: Option<&api::Opens>) -> Result<(), TailnetError> {
+fn served_opens(opens: Option<&api::Opens>) -> Result<(), TailnetOpensError> {
     let Some(opens) = opens else {
-        return Err(unserved("MakeWorktree that opens nothing, and so a shell"));
+        return Err(unserved("MakeWorktree that opens nothing, and so a shell").into());
     };
-    let unopenable = |why: String| TailnetError::Invalid(InvalidRequest::field("opens", why));
+    let unopenable =
+        |why: String| TailnetOpensError::Invalid(InvalidRequest::field(RequestField::Opens, why));
     match Opens::of_api(Some(opens.clone())).map_err(unopenable)? {
         Opens::Agent(_) => Ok(()),
-        Opens::Shell => Err(unserved("MakeWorktree that opens a shell")),
-        Opens::Command(_) => Err(unserved("MakeWorktree that opens a command")),
+        Opens::Shell => Err(unserved("MakeWorktree that opens a shell").into()),
+        Opens::Command(_) => Err(unserved("MakeWorktree that opens a command").into()),
     }
 }
 
-fn served_said(said: &FromViewer) -> Result<(), TailnetError> {
+fn served_said(said: &FromViewer) -> Result<(), UnservedCall> {
     use crate::mux::own::api::Typed as Said;
     use crate::mux::own::api::from_viewer::Event;
     use crate::mux::own::api::typed::Event as Typed;
@@ -1092,7 +1094,7 @@ mod tests {
             let upstream = DaemonClient::new(Within::new(
                 upstream_channel,
                 Duration::from_secs(5),
-                |_| "upstream timed out".to_owned(),
+                |_| Status::deadline_exceeded("upstream timed out"),
             ));
 
             let bridges = Arc::new(Bridges::default());

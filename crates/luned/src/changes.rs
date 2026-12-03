@@ -1,13 +1,5 @@
+use lune_protocol::status::RefusalScope;
 use tonic::{Code, Status};
-
-const REFUSALS: [Code; 6] = [
-    Code::InvalidArgument,
-    Code::FailedPrecondition,
-    Code::Aborted,
-    Code::NotFound,
-    Code::AlreadyExists,
-    Code::Unimplemented,
-];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unchanged {
@@ -19,7 +11,7 @@ impl Unchanged {
     #[must_use]
     pub fn of(status: &Status) -> Unchanged {
         let why = status.message().to_owned();
-        if REFUSALS.contains(&status.code()) {
+        if RefusalScope::Changes.is_refusal_i32(status.code() as i32) {
             Unchanged::Refused(why)
         } else {
             Unchanged::InDoubt(why)

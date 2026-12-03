@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use lune_protocol::CONFLICTED_NAMED_MAX;
 use lune_protocol::said::Said;
+use lune_protocol::status::RefusalScope;
 use lune_protocol::watch::LocalVersion;
 use tonic::Code;
 
@@ -520,12 +521,9 @@ impl Unrebased {
     #[must_use]
     pub fn of(why: String, code: Option<Code>) -> Unrebased {
         match code {
-            Some(
-                Code::FailedPrecondition
-                | Code::InvalidArgument
-                | Code::NotFound
-                | Code::Unimplemented,
-            ) => Unrebased::Refused(why),
+            Some(code) if RefusalScope::Others.is_refusal_i32(code as i32) => {
+                Unrebased::Refused(why)
+            }
             _ => Unrebased::InDoubt(why),
         }
     }
@@ -966,6 +964,7 @@ mod tests {
         for code in [
             Code::FailedPrecondition,
             Code::InvalidArgument,
+            Code::PermissionDenied,
             Code::NotFound,
         ] {
             assert_eq!(
