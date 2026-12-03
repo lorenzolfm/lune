@@ -1776,11 +1776,8 @@ impl Daemon for Host {
                         return Err(PreconditionFailed::new(folder_has_one_worktree(&name)).into());
                     }
                     let root = spot.dir().clone();
-                    let finish = match clone_target(&layouts, root.clone())? {
-                        CloneTarget::Existing(project) => MakeFinish::AddWorktree(project),
-                        CloneTarget::New => MakeFinish::Join,
-                    };
-                    (root, finish)
+                    let _ = clone_target(&layouts, root.clone())?;
+                    (root, MakeFinish::Join)
                 }
             };
             let folder = links::worktree(root.as_str(), &Of::Branch(branch.clone()))

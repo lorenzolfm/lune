@@ -1314,6 +1314,11 @@ fn a_branch_s_worktree_is_made_in_a_clone_on_its_machine_and_opens_with_a_shell(
         Some(Landed::Found(unkept_wt)),
         "a remote worktree subfolder resolves to the kept clone root"
     );
+    let Some(Landed::Made(second_wt)) = at_folder(&text(&unkept), "feat-second").unwrap() else {
+        panic!("a kept remote clone targeted by folder joins the new worktree");
+    };
+    assert_ne!(second_wt, unkept_wt);
+    assert!(unkept.join("feat-second/.git").is_file());
 
     let refused =
         branched_target(&here, Some("far"), lune, Some(&text(&unkept)), "feat", None).unwrap_err();

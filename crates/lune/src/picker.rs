@@ -541,6 +541,7 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Opt
 pub enum Pick {
     Key(KeyEvent),
     Row(Key),
+    ProjectRow(ProjectKey),
     Skill(skills::Name),
 }
 
@@ -566,24 +567,6 @@ pub enum Key {
     Agent {
         on: Machine,
         place: TerminalPlace,
-    },
-    Housed {
-        on: Machine,
-        dir: projects::Dir,
-        goes: Goes,
-    },
-    Repository {
-        on: Machine,
-        repository: Repository,
-        name: ProjectName,
-    },
-    Folder {
-        on: Machine,
-        folder: Folder,
-    },
-    GitHub {
-        on: Machine,
-        repository: GitHubRepository,
     },
     New {
         on: Machine,
@@ -637,14 +620,6 @@ impl Key {
                     place: other_place,
                 } if on == other_on && place.same(other_place)
             ),
-            Key::Housed { on, goes, .. } => matches!(
-                other,
-                Key::Housed {
-                    on: other_on,
-                    goes: other_goes,
-                    ..
-                } if on == other_on && goes.project().id() == other_goes.project().id()
-            ),
             Key::New {
                 on,
                 project,
@@ -659,27 +634,9 @@ impl Key {
                     && project.id() == other_project.id()
                     && branch == other_branch
             ),
-            Key::Repository { on, repository, .. } => matches!(
-                other,
-                Key::Repository {
-                    on: other_on,
-                    repository: other_repository,
-                    ..
-                } if on == other_on && repository == other_repository
-            ),
-            Key::GitHub { on, repository } => matches!(
-                other,
-                Key::GitHub {
-                    on: other_on,
-                    repository: other_repository,
-                } if on == other_on
-                    && repository.name_with_owner() == other_repository.name_with_owner()
-            ),
-            Key::Machine { .. }
-            | Key::Folder { .. }
-            | Key::Domain(_)
-            | Key::Action(_)
-            | Key::Pasted { .. } => self == other,
+            Key::Machine { .. } | Key::Domain(_) | Key::Action(_) | Key::Pasted { .. } => {
+                self == other
+            }
         }
     }
 }
@@ -756,7 +713,7 @@ mod label {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ProjectKey {
+pub enum ProjectKey {
     Housed {
         on: Machine,
         dir: projects::Dir,
@@ -805,62 +762,6 @@ impl ProjectKey {
                 } if on == other_on
                     && repository.name_with_owner() == other_repository.name_with_owner()
             ),
-        }
-    }
-
-    fn into_key(self) -> Key {
-        match self {
-            ProjectKey::Housed { on, dir, goes } => Key::Housed { on, dir, goes },
-            ProjectKey::Repository {
-                on,
-                repository,
-                name,
-            } => Key::Repository {
-                on,
-                repository,
-                name,
-            },
-            ProjectKey::Folder { on, folder } => Key::Folder { on, folder },
-            ProjectKey::GitHub { on, repository } => Key::GitHub { on, repository },
-        }
-    }
-
-    fn matches_key(&self, key: &Key) -> bool {
-        match (self, key) {
-            (
-                ProjectKey::Housed { on, goes, .. },
-                Key::Housed {
-                    on: other_on,
-                    goes: other_goes,
-                    ..
-                },
-            ) => on == other_on && goes.project().id() == other_goes.project().id(),
-            (
-                ProjectKey::Repository { on, repository, .. },
-                Key::Repository {
-                    on: other_on,
-                    repository: other_repository,
-                    ..
-                },
-            ) => on == other_on && repository == other_repository,
-            (
-                ProjectKey::Folder { on, folder },
-                Key::Folder {
-                    on: other_on,
-                    folder: other_folder,
-                },
-            ) => on == other_on && folder == other_folder,
-            (
-                ProjectKey::GitHub { on, repository },
-                Key::GitHub {
-                    on: other_on,
-                    repository: other_repository,
-                },
-            ) => {
-                on == other_on
-                    && repository.name_with_owner() == other_repository.name_with_owner()
-            }
-            _ => false,
         }
     }
 }
@@ -1820,19 +1721,18 @@ impl Picker {
     }
 
     pub fn click(&mut self, pick: Pick) -> Picked {
-        let row = match pick {
+        let pick = match pick {
             Pick::Key(key) => return self.key(&key),
             Pick::Skill(name) => return self.pick_skill(&name),
-            Pick::Row(row) => row,
+            other => other,
         };
         match std::mem::replace(&mut self.stage, Stage::Search) {
             Stage::PickProject { query, back } => {
-                let Some(at) = self
-                    .projects
-                    .rows
-                    .iter()
-                    .position(|it| it.key.matches_key(&row))
-                else {
+                let Pick::ProjectRow(row) = pick else {
+                    self.stage = Stage::PickProject { query, back };
+                    return Picked::Nothing;
+                };
+                let Some(at) = self.projects.rows.iter().position(|it| it.key.same(&row)) else {
                     self.stage = Stage::PickProject { query, back };
                     return Picked::Nothing;
                 };
@@ -1844,39 +1744,36 @@ impl Picker {
                 Picked::Nothing
             }
             Stage::Search => {
-                match &mut self.mode {
-                    Mode::Browse(Browse::Projects) => {
-                        let Some(at) = self
-                            .projects
-                            .rows
-                            .iter()
-                            .position(|it| it.key.matches_key(&row))
+                match (&mut self.mode, pick) {
+                    (Mode::Browse(Browse::Projects), Pick::ProjectRow(row)) => {
+                        let Some(at) = self.projects.rows.iter().position(|it| it.key.same(&row))
                         else {
                             return Picked::Nothing;
                         };
                         self.projects.at = Some(at);
                     }
-                    Mode::Commands { .. } => {
+                    (Mode::Commands { .. }, Pick::Row(row)) => {
                         let Some(at) = self.actions.rows.iter().position(|it| it.key.same(&row))
                         else {
                             return Picked::Nothing;
                         };
                         self.actions.at = Some(at);
                     }
-                    Mode::Browse(Browse::Worktrees { .. }) => {
+                    (Mode::Browse(Browse::Worktrees { .. }), Pick::Row(row)) => {
                         let Some(at) = self.worktrees.rows.iter().position(|it| it.key.same(&row))
                         else {
                             return Picked::Nothing;
                         };
                         self.worktrees.at = Some(at);
                     }
-                    Mode::Browse(Browse::Agents) => {
+                    (Mode::Browse(Browse::Agents), Pick::Row(row)) => {
                         let Some(at) = self.agents.rows.iter().position(|it| it.key.same(&row))
                         else {
                             return Picked::Nothing;
                         };
                         self.agents.at = Some(at);
                     }
+                    _ => return Picked::Nothing,
                 }
                 self.error = None;
                 self.aiming = false;
@@ -2596,33 +2493,6 @@ impl Picker {
                 on: on.clone(),
                 place: Place::View(place.view_place()),
             },
-            Key::Housed {
-                on,
-                goes: Goes::Last(place),
-                ..
-            } if self.is_shown(on, place) => Picked::Close,
-            Key::Housed { on, goes, .. } => {
-                let place = match goes {
-                    Goes::Last(place) => Place::Worktree(place.clone()),
-                    Goes::Home(project) => Place::Session(project.listed().clone()),
-                };
-                Picked::Go {
-                    on: on.clone(),
-                    place,
-                }
-            }
-            Key::Repository { on, repository, .. } => Picked::Make {
-                on: on.clone(),
-                folder: Folder::from(repository.path()),
-            },
-            Key::Folder { on, folder, .. } => Picked::Make {
-                on: on.clone(),
-                folder: folder.clone(),
-            },
-            Key::GitHub { on, repository } => Picked::Clone {
-                on: on.clone(),
-                repository: repository.clone(),
-            },
             Key::New {
                 on,
                 project,
@@ -2709,6 +2579,7 @@ impl Picker {
                             query: ProjectQuery::default(),
                             back: ChainBack::Search,
                         };
+                        self.aim = self.palette.context.machine().clone();
                         self.aiming = true;
                         self.rebuild_projects(true);
                     }
@@ -2926,10 +2797,6 @@ impl Picker {
                 Picked::Nothing
             }
             Key::Machine { .. }
-            | Key::Housed { .. }
-            | Key::Repository { .. }
-            | Key::Folder { .. }
-            | Key::GitHub { .. }
             | Key::New { .. }
             | Key::Domain(_)
             | Key::Action(_)
@@ -3441,7 +3308,7 @@ impl Picker {
                     |shown| {
                         (
                             self.project_row_line(shown, width),
-                            shown.key.clone().into_key(),
+                            Pick::ProjectRow(shown.key.clone()),
                         )
                     },
                 );
@@ -3513,7 +3380,10 @@ impl Picker {
                     cadence.age(since, wall);
                 }
             }
-            (self.row_line(shown, width, frame, wall), shown.key.clone())
+            (
+                self.row_line(shown, width, frame, wall),
+                Pick::Row(shown.key.clone()),
+            )
         });
     }
 
@@ -3525,7 +3395,7 @@ impl Picker {
         room: usize,
         lines: &mut Vec<Line<'static>>,
         spots: &mut Spots<Pick>,
-        mut draw_row: impl FnMut(&Row<K>) -> (Line<'static>, Key),
+        mut draw_row: impl FnMut(&Row<K>) -> (Line<'static>, Pick),
     ) {
         if rows.rows.is_empty() {
             lines.extend(menu::wrap(
@@ -3555,9 +3425,9 @@ impl Picker {
             };
             let lit = rows.at == Some(row);
             let shown = &rows.rows[row];
-            let (line, pick_key) = draw_row(shown);
+            let (line, pick) = draw_row(shown);
             if self.picks() {
-                spots.add(lines.len(), 0..width, Pick::Row(pick_key));
+                spots.add(lines.len(), 0..width, pick);
             }
             lines.push(if lit {
                 line.patch_style(Style::new().bg(LIT))
@@ -3720,28 +3590,6 @@ impl Picker {
                 }
                 right.push(Span::styled(age, dim));
                 (Some(Span::styled(glyph, style)), name_style, right)
-            }
-            Key::Housed { on, dir, .. } => {
-                let away = self.shelved(on).and_then(|shelved| shelved.away).is_some();
-                return place_line(row, dir.as_str(), if away { dim } else { bold }, width);
-            }
-            Key::Repository { repository, .. } => {
-                let path = repository.path().as_str();
-                return place_line(row, path, Style::new().fg(moonlight::TEXT), width);
-            }
-            Key::Folder { .. } => {
-                let lead = Span::styled("+", Style::new().fg(moonlight::GREEN));
-                (Some(lead), bold, vec![Span::styled("new project", grey)])
-            }
-            Key::GitHub { repository, .. } => {
-                let usable = width.saturating_sub(fixed(0));
-                let spare = usable.saturating_sub(row.shown().width().min(usable / 2));
-                let clone_into = sidebar::cut(&repository.clone_into(), spare);
-                (
-                    None,
-                    Style::new().fg(moonlight::TEXT),
-                    vec![Span::styled(clone_into, grey)],
-                )
             }
             Key::New { .. } => {
                 let lead = Span::styled("+", Style::new().fg(moonlight::GREEN));
@@ -3952,52 +3800,10 @@ impl Picker {
             return cadence;
         };
         let (title, right, caption, looked) = match &row.key {
-            Key::Housed { on, dir, .. } => {
-                self.draw_contents(buffer, area, row.shown(), on, &dir.into());
-                return cadence;
-            }
-            Key::Repository { on, repository, .. } => {
-                self.draw_contents(buffer, area, row.shown(), on, &repository.path().into());
-                return cadence;
-            }
             Key::Unopened {
                 on, folder: path, ..
             } => {
                 self.draw_contents(buffer, area, row.shown(), on, path);
-                return cadence;
-            }
-            Key::Folder { on, folder } => {
-                let mut caption = vec![Span::raw(" ")];
-                caption.extend(machined(on, inner));
-                caption.push(Span::styled("new project", grey));
-                let words = format!(
-                    "Enter makes the project of {folder}, named for it or for the repository it \
-                     is in, and goes to it. In a folder of a project already, it goes to that \
-                     project",
-                );
-                framed(buffer, area, row.shown(), "", said(caption, &words));
-                return cadence;
-            }
-            Key::GitHub { on, repository } => {
-                let mut caption = vec![Span::raw(" ")];
-                caption.extend(machined(on, inner));
-                caption.push(Span::styled(repository.clone_into(), grey));
-                let mut lines = vec![Line::from(caption), Line::default()];
-                if !repository.description().is_empty() {
-                    lines.extend(menu::wrap(
-                        repository.description(),
-                        inner,
-                        Style::new().fg(moonlight::TEXT),
-                    ));
-                    lines.push(Line::default());
-                }
-                let words = format!(
-                    "Enter clones {} into {} and opens its default branch",
-                    repository.name_with_owner(),
-                    repository.target(),
-                );
-                lines.extend(menu::wrap(&words, inner, grey));
-                framed(buffer, area, row.shown(), "", lines);
                 return cadence;
             }
             Key::New {
@@ -4212,15 +4018,10 @@ impl Picker {
     fn key_prompt(&self, rows: &Rows) -> PromptRight<'_> {
         match rows.selected() {
             Some(row) => match &row.key {
-                Key::Worktree { on, place }
-                | Key::Housed {
-                    on,
-                    goes: Goes::Last(place),
-                    ..
-                } if self.is_shown(on, place) => PromptRight::Enter(Cow::Borrowed("you are in it")),
-                Key::Worktree { on, .. } | Key::Housed { on, .. } => {
-                    PromptRight::Enter(Cow::Owned(there("Go", on)))
+                Key::Worktree { on, place } if self.is_shown(on, place) => {
+                    PromptRight::Enter(Cow::Borrowed("you are in it"))
                 }
+                Key::Worktree { on, .. } => PromptRight::Enter(Cow::Owned(there("Go", on))),
                 Key::Project {
                     on,
                     lone: Lone::Clone,
@@ -4242,16 +4043,6 @@ impl Picker {
                         .unwrap_or_else(|| format!("{} keeps no project", self.machine_name(on))),
                 )),
                 Key::Agent { on, .. } => PromptRight::Enter(Cow::Owned(there("Go to agent", on))),
-                Key::Repository { on, name, .. } => {
-                    PromptRight::Enter(Cow::Owned(there(&format!("Make \"{name}\""), on)))
-                }
-                Key::Folder { on, .. } => {
-                    PromptRight::Enter(Cow::Owned(there("Make the project", on)))
-                }
-                Key::GitHub { on, repository } => PromptRight::Enter(Cow::Owned(there(
-                    &format!("Clone into {}", repository.target()),
-                    on,
-                ))),
                 Key::New {
                     project, branch, ..
                 } => {
@@ -8306,44 +8097,44 @@ mod tests {
     #[test]
     fn key_same_matches_by_project_id_and_rejects_mismatched_identities() {
         let dir = projects::Dir::parse("/home/you/lune").unwrap();
-        let lune = Key::Housed {
+        let lune = ProjectKey::Housed {
             on: Machine::Local,
             dir: dir.clone(),
             goes: Goes::Home(project("lune", 1)),
         };
-        let renamed = Key::Housed {
+        let renamed = ProjectKey::Housed {
             on: Machine::Local,
             dir: dir.clone(),
             goes: Goes::Home(project("moon", 1)),
         };
-        let other_id = Key::Housed {
+        let other_id = ProjectKey::Housed {
             on: Machine::Local,
             dir: dir.clone(),
             goes: Goes::Home(project("lune", 2)),
         };
-        let remote = Key::Housed {
+        let remote = ProjectKey::Housed {
             on: nixos(),
             dir,
             goes: Goes::Home(project("lune", 1)),
         };
         let machine = Key::Machine { on: Machine::Local };
         let repo = repository("/home/you/lune/alpha");
-        let repo_alpha = Key::Repository {
+        let repo_alpha = ProjectKey::Repository {
             on: Machine::Local,
             repository: repo.clone(),
             name: ProjectName::parse("alpha").unwrap(),
         };
-        let repo_disambiguated = Key::Repository {
+        let repo_disambiguated = ProjectKey::Repository {
             on: Machine::Local,
             repository: repo.clone(),
             name: ProjectName::parse("alpha-2").unwrap(),
         };
-        let repo_other = Key::Repository {
+        let repo_other = ProjectKey::Repository {
             on: Machine::Local,
             repository: repository("/home/you/lune/beta"),
             name: ProjectName::parse("alpha").unwrap(),
         };
-        let repo_remote = Key::Repository {
+        let repo_remote = ProjectKey::Repository {
             on: nixos(),
             repository: repo,
             name: ProjectName::parse("alpha").unwrap(),
@@ -8352,7 +8143,6 @@ mod tests {
         assert!(lune.same(&renamed));
         assert!(!lune.same(&other_id));
         assert!(!lune.same(&remote));
-        assert!(!lune.same(&machine));
         assert!(machine.same(&Key::Machine { on: Machine::Local }));
         assert!(!machine.same(&Key::Machine { on: nixos() }));
         assert!(repo_alpha.same(&repo_disambiguated));
@@ -9117,11 +8907,32 @@ mod tests {
             .find(|row| row.shown() == "notes")
             .unwrap()
             .key
-            .clone()
-            .into_key();
-        assert_eq!(picker.click(Pick::Row(notes_key)), Picked::Nothing);
+            .clone();
+        assert_eq!(picker.click(Pick::ProjectRow(notes_key)), Picked::Nothing);
         assert!(said(&picker).contains("─ notes ─"), "{}", said(&picker));
         assert_eq!(super_k(&mut picker), Picked::Close);
+    }
+
+    #[test]
+    fn palette_new_worktree_in_aims_at_context_remote_machine() {
+        let listing = Listing {
+            shelves: vec![
+                shelved(Machine::Local, vec![housed("local-app", 1, Vec::new())]),
+                shelved(nixos(), vec![housed("remote-api", 2, Vec::new())]),
+            ],
+            ..two_machines()
+        };
+        let remote_palette = Palette {
+            context: Context::of_machine(nixos(), Origin::Views),
+            agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+        };
+        let mut picker = Picker::open(1, List::Actions, listing, Machine::Local, remote_palette);
+        typed(&mut picker, "worktree");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        typed(&mut picker, "in");
+        assert_eq!(keyed_action(&picker).0, "New in…");
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(lit_in_palette(&picker), "remote-api");
     }
 
     #[test]
