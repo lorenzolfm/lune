@@ -48,17 +48,18 @@ use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, ControlFlowRequest,
     FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest, HardwareRequest,
-    HardwareResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
-    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
-    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
-    ListGithubRepositoriesResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse,
-    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-    ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse,
-    WaitingRequest, WaitingResponse,
+    HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse, IssueRepositoriesRequest,
+    IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
+    KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
+    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
+    ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
+    MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
+    PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
+    ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest, ShowResponse,
+    StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
+    WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -1496,6 +1497,133 @@ impl Daemon for Host {
         .await
     }
 
+    type HoldSizeStream = Counted<Result<HoldSizeResponse, Status>>;
+
+    async fn hold_size(
+        &self,
+        request: Request<Streaming<HoldSizeRequest>>,
+    ) -> Result<Response<Self::HoldSizeStream>, Status> {
+        use crate::api::hold_size_request::{Event, Hello};
+        let mut heard = request.into_inner();
+        let Some(HoldSizeRequest {
+            event: Some(Event::Hello(hello)),
+        }) = heard.message().await?
+        else {
+            return Err(InvalidRequest::new("the first word is no hello").into());
+        };
+        let Hello { on, terminal, size } = hello;
+        if let Some((mut daemon, permit)) = self.bridged_held(on).await? {
+            let hello = Hello {
+                on: None,
+                terminal,
+                size,
+            };
+            let first = HoldSizeRequest {
+                event: Some(Event::Hello(hello)),
+            };
+            let rest = heard.map_while(Result::ok);
+            let answer = daemon
+                .hold_size(tokio_stream::once(first).chain(rest))
+                .await?;
+            let held = Held {
+                stream: answer.into_inner(),
+                _permit: permit,
+            };
+            return Ok(Response::new(self.counted(held)));
+        }
+        let terminal = terminal
+            .as_ref()
+            .ok_or_else(|| InvalidRequest::new("it names no terminal"))?;
+        let terminal = TerminalKey::of(terminal)
+            .map_err(|why| InvalidRequest::field(RequestField::Terminal, why))?;
+        let size = layouts::size_of(size).map_err(InvalidRequest::new)?;
+        let (out, answers) = tokio::sync::mpsc::channel(layouts::HOLD_ANSWERS_MAX);
+        let (answer_tx, answer_rx) = oneshot::channel();
+        let layouts = self.layouts.clone();
+        let sent = blocking(move || {
+            layouts
+                .send(layouts::Command::HoldSize {
+                    terminal,
+                    size,
+                    out,
+                    answer: answer_tx,
+                })
+                .is_ok()
+        })
+        .await?;
+        if !sent {
+            return Err(layouts::Stopped.into());
+        }
+        let holder = answer_rx.await.map_err(|_| layouts::Stopped)??;
+        let layouts = self.layouts.clone();
+        let (stop, mut stopped) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut error = None;
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    message = heard.message() => message,
+                };
+                let size = match message {
+                    Ok(Some(HoldSizeRequest {
+                        event: Some(Event::Size(size)),
+                    })) => match layouts::size_of(Some(size)) {
+                        Ok(size) => size,
+                        Err(why) => {
+                            error = Some(layouts::HoldEnded::InvalidRequest(why));
+                            break;
+                        }
+                    },
+                    Ok(Some(HoldSizeRequest {
+                        event: Some(Event::Hello(_)),
+                    })) => {
+                        error = Some(layouts::HoldEnded::InvalidRequest(
+                            "a hello comes only first".to_owned(),
+                        ));
+                        break;
+                    }
+                    Ok(Some(HoldSizeRequest { event: None })) => {
+                        error = Some(layouts::HoldEnded::InvalidRequest(
+                            "a word says nothing".to_owned(),
+                        ));
+                        break;
+                    }
+                    Ok(None) | Err(_) => break,
+                };
+                let layouts = layouts.clone();
+                let told = task::spawn_blocking(move || {
+                    layouts
+                        .send(layouts::Command::ResizeHold { holder, size })
+                        .is_ok()
+                });
+                match told.await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(join) => {
+                        log::say(&format!(
+                            "resizing a terminal size hold did not finish: {join}"
+                        ));
+                        return;
+                    }
+                }
+            }
+            let release = move || layouts.send(layouts::Command::ReleaseHold { holder, error });
+            match task::spawn_blocking(release).await {
+                Ok(Ok(()) | Err(_)) => {}
+                Err(join) => log::say(&format!(
+                    "releasing a terminal size hold did not finish: {join}"
+                )),
+            }
+        });
+        let answers = ReceiverStream::new(answers).map(|word| word.map_err(Status::from));
+        let stream = StopOnDrop {
+            stream: answers,
+            _stop: stop,
+        };
+        Ok(Response::new(self.counted(stream)))
+    }
+
     async fn change_projects(
         &self,
         request: Request<ChangeProjectsRequest>,
@@ -1923,6 +2051,19 @@ struct Held<S> {
 }
 
 impl<S: Stream + Unpin> Stream for Held<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        Pin::new(&mut self.stream).poll_next(context)
+    }
+}
+
+struct StopOnDrop<S> {
+    stream: S,
+    _stop: oneshot::Sender<()>,
+}
+
+impl<S: Stream + Unpin> Stream for StopOnDrop<S> {
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {

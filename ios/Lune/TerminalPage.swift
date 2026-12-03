@@ -1,6 +1,5 @@
 import LunePhone
 import SwiftUI
-import UIKit
 
 struct TerminalPlace: Hashable {
     let terminal: TerminalKey
@@ -20,6 +19,53 @@ private struct Viewing: Equatable {
     let active: Bool
 }
 
+private enum SizeMode {
+    case wantPhone
+    case opening(SizeHold)
+    case holding(SizeHold)
+    case desktop, takenBack, dropped, unsupported
+
+    var wantsPhone: Bool {
+        switch self {
+        case .wantPhone, .opening, .holding: true
+        case .desktop, .takenBack, .dropped, .unsupported: false
+        }
+    }
+
+    var isHolding: Bool { if case .holding = self { true } else { false } }
+
+    var activeHold: SizeHold? {
+        switch self {
+        case .opening(let hold), .holding(let hold): hold
+        case .wantPhone, .desktop, .takenBack, .dropped, .unsupported: nil
+        }
+    }
+
+    var notice: String? { if case .takenBack = self { "Desktop took back control" } else { nil } }
+
+    var toggled: SizeMode? {
+        switch self {
+        case .wantPhone, .opening, .holding: .desktop
+        case .desktop, .takenBack, .dropped: .wantPhone
+        case .unsupported: nil
+        }
+    }
+
+    var retried: SizeMode {
+        switch self {
+        case .dropped, .unsupported: .wantPhone
+        case .wantPhone, .opening, .holding, .desktop, .takenBack: self
+        }
+    }
+}
+
+private struct SizeHolding: Equatable {
+    let opens: UInt64
+    let active: Bool
+    let wanted: Bool
+    let ready: Bool
+}
+
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
@@ -30,21 +76,51 @@ struct TerminalPage: View {
     @State private var ctrl = false
     @State private var keystrokes: UInt64 = 0
     @State private var size = TerminalFont.readable
+    @State private var viewport: TerminalSize?
+    @State private var sizeMode = SizeMode.wantPhone
     @State private var failed: String?
+
+    private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
     var body: some View {
         content
             .moonlit()
             .navigationTitle(place.title)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if isShown, let next = sizeMode.toggled {
+                    Button {
+                        sizeMode = next
+                    } label: {
+                        Label(
+                            sizeMode.wantsPhone ? "Desktop size" : "Fit phone",
+                            systemImage: sizeMode.wantsPhone ? "desktopcomputer" : "iphone")
+                    }
+                }
+            }
             .safeAreaInset(edge: .top) {
-                if let failed {
-                    Label(failed, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(Palette.red)
+                VStack(spacing: 0) {
+                    if let failed {
+                        Label(failed, systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(Palette.red)
+                            .padding(.horizontal)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Palette.surface)
+                    }
+                    if let notice = sizeMode.notice {
+                        HStack {
+                            Text(notice)
+                                .font(.caption)
+                                .foregroundStyle(Palette.mute)
+                            Spacer()
+                            Button("Fit phone") { sizeMode = .wantPhone }
+                                .font(.caption.bold())
+                        }
                         .padding(.horizontal)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
                         .background(Palette.surface)
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -57,9 +133,16 @@ struct TerminalPage: View {
             }
             .onAppear { luned.saw(place.terminal) }
             .onDisappear { luned.saw(place.terminal) }
-            .task(id: Viewing(opens: opens, active: phase == .active)) {
-                await show()
+            .onChange(of: viewport) { _, updated in
+                guard let updated, case .holding(let hold) = sizeMode else { return }
+                resizeHold(hold, to: updated)
             }
+            .task(id: Viewing(opens: opens, active: phase == .active)) { await show() }
+            .task(
+                id: SizeHolding(
+                    opens: opens, active: phase == .active, wanted: sizeMode.wantsPhone,
+                    ready: isShown && viewport != nil)
+            ) { await holdSize() }
     }
 
     @ViewBuilder
@@ -68,9 +151,13 @@ struct TerminalPage: View {
         case .opening:
             ProgressView("Opening the terminal")
         case .shown(let grid, let view):
-            TerminalScreen(grid: grid, size: $size, typing: $typing, input: input(into: view))
+            TerminalScreen(
+                grid: grid, size: $size, typing: $typing, viewport: $viewport,
+                holdingSize: sizeMode.isHolding, input: input(into: view))
         case .paused(let grid):
-            TerminalScreen(grid: grid, size: $size, typing: $typing, input: nil)
+            TerminalScreen(
+                grid: grid, size: $size, typing: $typing, viewport: $viewport,
+                holdingSize: false, input: nil)
         case .closed:
             ContentUnavailableView(
                 "The terminal closed", systemImage: "terminal",
@@ -81,8 +168,78 @@ struct TerminalPage: View {
             } description: {
                 Text(why)
             } actions: {
-                Button("Retry") { opens += 1 }
+                Button("Retry") {
+                    sizeMode = sizeMode.retried
+                    opens += 1
+                }
             }
+        }
+    }
+
+    private func holdSize() async {
+        guard phase == .active, sizeMode.wantsPhone, isShown, let cells = viewport
+        else { return }
+        guard let hold = openSizeHold(cells) else { return }
+        sizeMode = .opening(hold)
+        defer {
+            hold.release()
+            if sizeMode.activeHold === hold {
+                sizeMode = .wantPhone
+            }
+        }
+        let started = await withTaskCancellationHandler {
+            await hold.started()
+        } onCancel: {
+            hold.release()
+        }
+        guard !Task.isCancelled else { return }
+        switch started {
+        case .held:
+            sizeMode = .holding(hold)
+            if let latest = viewport {
+                resizeHold(hold, to: latest)
+            }
+        case .ended(let end):
+            endSizeHold(end)
+            return
+        }
+        let end = await withTaskCancellationHandler {
+            await hold.ended()
+        } onCancel: {
+            hold.release()
+        }
+        guard !Task.isCancelled else { return }
+        endSizeHold(end)
+    }
+
+    private func openSizeHold(_ cells: TerminalSize) -> SizeHold? {
+        do {
+            return try luned.holdSize(place.terminal, size: cells)
+        } catch {
+            sizeMode = .dropped
+            failed = reason(error)
+            return nil
+        }
+    }
+
+    private func resizeHold(_ hold: SizeHold, to cells: TerminalSize) {
+        said {
+            switch try hold.resize(size: cells) {
+            case .sent, .ended:
+                break
+            }
+        }
+    }
+
+    private func endSizeHold(_ end: HoldEnd) {
+        switch end {
+        case .takenBack: sizeMode = .takenBack
+        case .unsupported: sizeMode = .unsupported
+        case .closed: sizeMode = .dropped
+        case .released: break
+        case .lost(let why), .refused(let why):
+            sizeMode = .dropped
+            failed = why
         }
     }
 
@@ -232,59 +389,5 @@ private struct KeyBar: View {
             .fixedSize()
             .padding(.horizontal, KeyBar.keyPadding)
             .frame(minWidth: KeyBar.keyWidthMin, minHeight: KeyBar.keyHeight)
-    }
-}
-
-struct KeyInput: UIViewRepresentable {
-    @Binding var typing: Bool
-    let typed: (String) -> Void
-    let deleted: () -> Void
-
-    func makeUIView(context: Context) -> KeyField {
-        KeyField()
-    }
-
-    func updateUIView(_ field: KeyField, context: Context) {
-        field.typed = typed
-        field.deleted = deleted
-        field.left = { typing = false }
-        if typing && !field.isFirstResponder {
-            Task { field.becomeFirstResponder() }
-        } else if !typing && field.isFirstResponder {
-            Task { field.resignFirstResponder() }
-        }
-    }
-}
-
-final class KeyField: UIView, UIKeyInput {
-    var typed: (String) -> Void = { _ in }
-    var deleted: () -> Void = {}
-    var left: () -> Void = {}
-    var autocorrectionType = UITextAutocorrectionType.no
-    var autocapitalizationType = UITextAutocapitalizationType.none
-    var spellCheckingType = UITextSpellCheckingType.no
-    var smartQuotesType = UITextSmartQuotesType.no
-    var smartDashesType = UITextSmartDashesType.no
-    var smartInsertDeleteType = UITextSmartInsertDeleteType.no
-    var keyboardType = UIKeyboardType.asciiCapable
-
-    override var canBecomeFirstResponder: Bool { true }
-
-    var hasText: Bool { true }
-
-    func insertText(_ text: String) {
-        typed(text)
-    }
-
-    func deleteBackward() {
-        deleted()
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let resigned = super.resignFirstResponder()
-        if resigned {
-            left()
-        }
-        return resigned
     }
 }

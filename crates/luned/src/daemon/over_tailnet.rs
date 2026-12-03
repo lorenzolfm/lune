@@ -11,15 +11,15 @@ use crate::api::daemon_server::Daemon;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, FileIssueRequest,
-    FlowStateResponse, FramesRequest, HardwareRequest, HardwareResponse, InfoResponse,
-    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest,
-    KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
-    ListContentsResponse, ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
-    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, PasteRequest,
-    PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest,
-    ReloadResumeResponse, SayRequest, ShowRequest, StartFlowRequest, TranscriptEndsRequest,
-    TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+    FlowStateResponse, FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest,
+    InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest,
+    KeepImageRequest, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
+    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+    ListGithubRepositoriesRequest, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+    MakeWorktreeRequest, PasteRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
+    ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest, StartFlowRequest,
+    TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest, WaitingResponse,
 };
 use crate::mux::own::api::FromViewer;
 
@@ -93,6 +93,7 @@ impl Daemon for OverTailnet {
     type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
     type FramesStream = <Host as Daemon>::FramesStream;
+    type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
     type KeepChecksStream = <Host as Daemon>::KeepChecksStream;
     type KeepImageStream = <Host as Daemon>::KeepImageStream;
     type ListGithubRepositoriesStream = <Host as Daemon>::ListGithubRepositoriesStream;
@@ -318,6 +319,13 @@ impl Daemon for OverTailnet {
                 },
             )
             .await
+    }
+
+    async fn hold_size(
+        &self,
+        request: Request<Streaming<HoldSizeRequest>>,
+    ) -> Result<Response<Self::HoldSizeStream>, Status> {
+        Daemon::hold_size(&*self.0, request).await
     }
 
     async fn list_resume(
@@ -811,6 +819,15 @@ mod tests {
                 (unhello.code(), unhello.message()),
                 (Code::InvalidArgument, "the first word is no hello")
             );
+            let unhello_hold = device
+                .hold_size(tokio_stream::iter(Vec::<api::HoldSizeRequest>::new()))
+                .await
+                .err();
+            let unhello_hold = unhello_hold.expect("hold_size that says no hello is refused");
+            assert_eq!(
+                (unhello_hold.code(), unhello_hold.message()),
+                (Code::InvalidArgument, "the first word is no hello")
+            );
             let stopped = (Code::Unavailable, "the daemon's core has stopped");
             let watched = device
                 .watch(api::WatchRequest::default())
@@ -876,6 +893,7 @@ mod tests {
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
             type FileIssueStream = <Host as Daemon>::FileIssueStream;
             type FramesStream = NeverStream<ToViewer>;
+            type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
             type KeepChecksStream = <Host as Daemon>::KeepChecksStream;
             type KeepImageStream = <Host as Daemon>::KeepImageStream;
             type ListGithubRepositoriesStream = <Host as Daemon>::ListGithubRepositoriesStream;
@@ -906,6 +924,13 @@ mod tests {
                     }),
                 ];
                 Ok(Response::new(Box::pin(tokio_stream::iter(events))))
+            }
+
+            async fn hold_size(
+                &self,
+                _: Request<Streaming<api::HoldSizeRequest>>,
+            ) -> Result<Response<Self::HoldSizeStream>, Status> {
+                Err(Status::unimplemented("unused"))
             }
 
             async fn answer(&self, _: Request<AnswerRequest>) -> Result<Response<()>, Status> {

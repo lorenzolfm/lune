@@ -1116,6 +1116,15 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in shows no terminal"))
     }
 
+    type HoldSizeStream = tokio_stream::Empty<Result<api::HoldSizeResponse, Status>>;
+
+    async fn hold_size(
+        &self,
+        _: Request<Streaming<api::HoldSizeRequest>>,
+    ) -> Result<Response<Self::HoldSizeStream>, Status> {
+        Err(Status::unimplemented("a stand-in holds no terminal size"))
+    }
+
     async fn list_resume(
         &self,
         _: Request<api::ListResumeRequest>,

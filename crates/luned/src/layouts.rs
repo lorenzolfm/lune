@@ -65,6 +65,10 @@ pub const CLIENTS_MAX: usize = 64;
 
 pub const ANSWERS_MAX: usize = 64;
 
+pub const SIZE_HOLDS_MAX: usize = CLIENTS_MAX;
+
+pub const HOLD_ANSWERS_MAX: usize = 8;
+
 const COMMANDS_MAX: usize = 64;
 
 const CLOSED_VIEWS_MAX: usize = 64;
@@ -97,6 +101,9 @@ const SHELLS: [&str; 9] = [
 ];
 
 const _: () = assert!(ANSWERS_MAX > 1);
+const _: () = assert!(SIZE_HOLDS_MAX > 0);
+const _: () = assert!(SIZE_HOLDS_MAX <= VIEWS_MAX);
+const _: () = assert!(HOLD_ANSWERS_MAX >= 2);
 const _: () = assert!(CLOSED_VIEWS_MAX > 0);
 const _: () = assert!(RESTORE_ATTEMPTS_MAX > 0);
 const _: () = assert!(RESTORES_PER_PASS > 0);
@@ -106,8 +113,13 @@ const _: () = assert!(TYPING_WAIT.as_nanos() < TYPING_WAIT_MAX.as_nanos());
 
 pub type Out = answers::Sender<Result<api::ShowResponse, ShowEnded>>;
 
+pub type HoldOut = answers::Sender<Result<api::HoldSizeResponse, HoldEnded>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ClientId(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HoldId(NonZeroU64);
 
 pub enum Command {
     Change {
@@ -129,6 +141,20 @@ pub enum Command {
         asked: Result<Asked, String>,
     },
     Left(ClientId),
+    HoldSize {
+        terminal: TerminalKey,
+        size: Size,
+        out: HoldOut,
+        answer: oneshot::Sender<Result<HoldId, HoldRefused>>,
+    },
+    ResizeHold {
+        holder: HoldId,
+        size: Size,
+    },
+    ReleaseHold {
+        holder: HoldId,
+        error: Option<HoldEnded>,
+    },
     Answered,
     Listed(TerminalsListed),
     Emptied {
@@ -290,6 +316,52 @@ impl fmt::Display for ShowEnded {
 impl std::error::Error for ShowEnded {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldRefused {
+    HolderLeft,
+    Unkept(String),
+    RunsInTerminal,
+    UnknownTerminal(NonZeroU32),
+    TooManyHolds,
+}
+
+impl fmt::Display for HoldRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HoldRefused::HolderLeft => f.write_str("the size holder left"),
+            HoldRefused::Unkept(why) => f.write_str(why),
+            HoldRefused::RunsInTerminal => {
+                f.write_str("lune runs in this terminal, so the phone cannot hold its size")
+            }
+            HoldRefused::UnknownTerminal(id) => write!(f, "no layout holds terminal {id}"),
+            HoldRefused::TooManyHolds => {
+                write!(
+                    f,
+                    "{SIZE_HOLDS_MAX} terminals are held at once, as many as may"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for HoldRefused {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldEnded {
+    Unkept(String),
+    InvalidRequest(String),
+}
+
+impl fmt::Display for HoldEnded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HoldEnded::Unkept(why) | HoldEnded::InvalidRequest(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for HoldEnded {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asked {
     Size(Size),
     Go(WorktreeId),
@@ -317,6 +389,7 @@ pub enum Asked {
     Move(Step),
     Fullscreen,
     Arrange(Arranged),
+    TakeBack(ViewId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +524,7 @@ impl Asked {
             Event::Arrange(said) => {
                 Asked::Arrange(Arranged::said(said).map_err(|it| format!("arrange: {it}"))?)
             }
+            Event::TakeBack(view) => Asked::TakeBack(id("take_back", view).map(ViewId::new)?),
         })
     }
 }
@@ -571,6 +645,7 @@ pub fn start(
         homes,
         clients: BTreeMap::new(),
         arrivals: 0,
+        hold_arrivals: 0,
         known: BTreeMap::new(),
         listed: BTreeMap::new(),
         looked: false,
@@ -602,6 +677,7 @@ struct Layouts {
     homes: Homes,
     clients: BTreeMap<ClientId, Client>,
     arrivals: u64,
+    hold_arrivals: u64,
     known: BTreeMap<TerminalViewId, Known>,
     listed: BTreeMap<TerminalKey, server::Terminal>,
     looked: bool,
@@ -1085,6 +1161,69 @@ struct Known {
     heard: Heard,
     settled: Option<Size>,
     remade: Option<Remade>,
+    sizing: TerminalSizing,
+}
+
+#[derive(Default)]
+enum TerminalSizing {
+    #[default]
+    Desktop,
+    Phone(SizeHold),
+    Restoring(Size),
+}
+
+struct SizeHold {
+    id: HoldId,
+    size: Size,
+    previous: Option<Size>,
+    out: HoldOut,
+}
+
+impl SizeHold {
+    fn taken_back(self) -> Option<Size> {
+        end_hold(
+            &self.out,
+            Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::TakenBack(())),
+            }),
+        );
+        self.previous
+    }
+
+    fn closed(self) {
+        end_hold(
+            &self.out,
+            Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::Closed(())),
+            }),
+        );
+    }
+
+    fn failed(self, error: HoldEnded) {
+        end_hold(&self.out, Err(error));
+    }
+
+    fn released(self, error: Option<HoldEnded>) -> Option<Size> {
+        if let Some(error) = error {
+            end_hold(&self.out, Err(error));
+        }
+        self.previous
+    }
+}
+
+impl Known {
+    fn close_hold(self) {
+        if let TerminalSizing::Phone(hold) = self.sizing {
+            hold.closed();
+        }
+    }
+
+    fn phone_hold(&self) -> Option<&SizeHold> {
+        match &self.sizing {
+            TerminalSizing::Phone(hold) => Some(hold),
+            TerminalSizing::Desktop | TerminalSizing::Restoring(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1314,6 +1453,23 @@ impl Layouts {
             Command::Left(client) => {
                 self.clients.remove(&client);
             }
+            Command::HoldSize {
+                terminal,
+                size,
+                out,
+                answer,
+            } => {
+                let held = self.hold_size(terminal, size, out);
+                if let Err(Ok(holder)) = answer.send(held) {
+                    self.release_hold(holder, None);
+                }
+            }
+            Command::ResizeHold { holder, size } => {
+                self.resize_hold(holder, size);
+            }
+            Command::ReleaseHold { holder, error } => {
+                self.release_hold(holder, error);
+            }
             Command::Answered => {}
             Command::Listed(listed) => self.heard_listed(listed),
             Command::Emptied { since } => {
@@ -1333,7 +1489,7 @@ impl Layouts {
                         .all(|known| known.heard == Heard::Seen || known.made_since(since)),
                     "a whole listing hears a terminal made before it as seen"
                 );
-                self.known.retain(|_, known| known.made_since(since));
+                self.retain_known(|_, known| known.made_since(since));
                 self.listed.clear();
             }
             Command::Worktrees { root, listed, seen } => {
@@ -1417,7 +1573,7 @@ impl Layouts {
                 let gone = |known: &Known| !known.made_since(since);
                 self.crashed(gone);
                 self.looked = true;
-                self.known.retain(|_, known| !gone(known));
+                self.retain_known(|_, known| !gone(known));
                 self.listed.clear();
             }
             Command::Socket(command) => self.socket_command(command),
@@ -2210,6 +2366,130 @@ impl Layouts {
         Ok(id)
     }
 
+    fn active_size_holds(&self) -> usize {
+        self.known
+            .values()
+            .filter(|known| known.phone_hold().is_some())
+            .count()
+    }
+
+    fn remove_known(&mut self, terminal: TerminalViewId) {
+        if let Some(removed) = self.known.remove(&terminal) {
+            removed.close_hold();
+        }
+    }
+
+    fn retain_known(&mut self, mut keep: impl FnMut(&TerminalViewId, &Known) -> bool) {
+        let removed: Vec<TerminalViewId> = self
+            .known
+            .iter()
+            .filter(|(terminal, known)| !keep(terminal, known))
+            .map(|(terminal, _)| *terminal)
+            .collect();
+        for terminal in removed {
+            self.remove_known(terminal);
+        }
+    }
+
+    fn hold_size(
+        &mut self,
+        terminal: TerminalKey,
+        size: Size,
+        out: HoldOut,
+    ) -> Result<HoldId, HoldRefused> {
+        let active_holds = self.active_size_holds();
+        assert!(
+            active_holds <= SIZE_HOLDS_MAX,
+            "no more than {SIZE_HOLDS_MAX} terminals are held at once"
+        );
+        if out.is_closed() {
+            return Err(HoldRefused::HolderLeft);
+        }
+        let projects = self.kept().map_err(HoldRefused::Unkept)?;
+        if self
+            .clients
+            .values()
+            .any(|client| client.runs_in == Some(terminal))
+        {
+            return Err(HoldRefused::RunsInTerminal);
+        }
+        let Some((&view, existing)) = self.known.iter().find(|&(id, known)| {
+            known.key == terminal && projects.holding_terminal(id.view()).is_some()
+        }) else {
+            return Err(HoldRefused::UnknownTerminal(terminal.id));
+        };
+        if existing.phone_hold().is_none() && active_holds >= SIZE_HOLDS_MAX {
+            return Err(HoldRefused::TooManyHolds);
+        }
+        if !tell_hold(
+            &out,
+            Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::Held(())),
+            }),
+        ) {
+            return Err(HoldRefused::HolderLeft);
+        }
+        let listed_size = self.listed.get(&terminal).and_then(|listed| listed.size);
+        let known = self
+            .known
+            .get_mut(&view)
+            .expect("the found terminal is held in known");
+        let previous = match std::mem::replace(&mut known.sizing, TerminalSizing::Desktop) {
+            TerminalSizing::Phone(replaced) => replaced.taken_back(),
+            TerminalSizing::Restoring(previous) => Some(previous),
+            TerminalSizing::Desktop => known.settled.or(listed_size),
+        };
+        self.hold_arrivals = self
+            .hold_arrivals
+            .checked_add(1)
+            .expect("hold ids fit in u64");
+        let id = HoldId(NonZeroU64::new(self.hold_arrivals).expect("hold ids are positive"));
+        known.sizing = TerminalSizing::Phone(SizeHold {
+            id,
+            size,
+            previous,
+            out,
+        });
+        assert!(
+            self.active_size_holds() <= SIZE_HOLDS_MAX,
+            "no more than {SIZE_HOLDS_MAX} terminals are held at once"
+        );
+        Ok(id)
+    }
+
+    fn resize_hold(&mut self, holder: HoldId, size: Size) {
+        assert!(
+            self.active_size_holds() <= SIZE_HOLDS_MAX,
+            "no more than {SIZE_HOLDS_MAX} terminals are held at once"
+        );
+        for known in self.known.values_mut() {
+            if let TerminalSizing::Phone(hold) = &mut known.sizing
+                && hold.id == holder
+            {
+                hold.size = size;
+                return;
+            }
+        }
+    }
+
+    fn release_hold(&mut self, holder: HoldId, error: Option<HoldEnded>) {
+        for known in self.known.values_mut() {
+            let matches = known.phone_hold().is_some_and(|hold| hold.id == holder);
+            if !matches {
+                continue;
+            }
+            let TerminalSizing::Phone(hold) =
+                std::mem::replace(&mut known.sizing, TerminalSizing::Desktop)
+            else {
+                unreachable!("matched known terminal holds a phone size");
+            };
+            if let Some(previous) = hold.released(error) {
+                known.sizing = TerminalSizing::Restoring(previous);
+            }
+            return;
+        }
+    }
+
     fn asked_stranded(
         &mut self,
         client: ClientId,
@@ -2873,10 +3153,10 @@ impl Layouts {
 
     fn forget_closed(&mut self, terminals: &[TerminalViewId]) {
         let views: Vec<ViewId> = terminals.iter().map(|it| it.view()).collect();
-        for terminal in terminals {
-            self.known.remove(terminal);
-            self.resume_synth.remove(*terminal);
-            self.homes.forget(*terminal);
+        for &terminal in terminals {
+            self.remove_known(terminal);
+            self.resume_synth.remove(terminal);
+            self.homes.forget(terminal);
         }
         if let Err(why) = self.resume_store.remove_many(&views) {
             self.troubles
@@ -3282,6 +3562,20 @@ impl Layouts {
                     return Ok(Done::Quiet);
                 }
                 self.changed(Change::Arrange { worktree, arranged })?;
+            }
+            Asked::TakeBack(view) => {
+                if !self.layout(worktree)?.holds(view) {
+                    return Ok(Done::Quiet);
+                }
+                if let Some((_, terminal)) = self.kept()?.holding_terminal(view) {
+                    let terminal = terminal.id();
+                    if let Some(known) = self.known.get_mut(&terminal) {
+                        let sizing = std::mem::replace(&mut known.sizing, TerminalSizing::Desktop);
+                        if let TerminalSizing::Phone(hold) = sizing {
+                            let _ = hold.taken_back();
+                        }
+                    }
+                }
             }
         }
         Ok(Done::Quiet)
@@ -3710,6 +4004,7 @@ impl Layouts {
             heard,
             settled: sized,
             remade,
+            sizing: TerminalSizing::Desktop,
         };
         assert!(
             self.known.insert(terminal, known).is_none(),
@@ -4356,7 +4651,7 @@ impl Layouts {
             self.push_closed(*snapshot);
         }
         if let Some(terminal) = terminal {
-            self.known.remove(&terminal);
+            self.remove_known(terminal);
             self.resume_synth.remove(terminal);
             self.homes.forget(terminal);
             if let Err(why) = self.resume_store.remove(view) {
@@ -5092,14 +5387,21 @@ impl Layouts {
             .iter()
             .map(|(terminal, (key, _))| (*key, *terminal))
             .collect();
-        self.known
-            .retain(|terminal, known| owners.get(&known.key).is_none_or(|owner| owner == terminal));
+        self.retain_known(|terminal, known| {
+            owners.get(&known.key).is_none_or(|owner| owner == terminal)
+        });
         for (terminal, (key, size)) in found {
             match self.known.get_mut(&terminal) {
                 Some(known) if known.key == key => {
                     known.heard = Heard::Seen;
                     if size.is_some() {
                         known.settled = size;
+                        if matches!(
+                            known.sizing,
+                            TerminalSizing::Restoring(wanted) if size == Some(wanted)
+                        ) {
+                            known.sizing = TerminalSizing::Desktop;
+                        }
                     }
                 }
                 Some(_) | None => {
@@ -5110,8 +5412,11 @@ impl Layouts {
                         heard,
                         settled,
                         remade,
+                        sizing: TerminalSizing::Desktop,
                     };
-                    self.known.insert(terminal, known);
+                    if let Some(old) = self.known.insert(terminal, known) {
+                        old.close_hold();
+                    }
                 }
             }
         }
@@ -5641,8 +5946,46 @@ impl Layouts {
             for client in std::mem::take(clients).into_values() {
                 let _ = client.out.try_send(Err(ShowEnded::Unkept(why.clone())));
             }
+            for known in known.values_mut() {
+                let sizing = std::mem::replace(&mut known.sizing, TerminalSizing::Desktop);
+                if let TerminalSizing::Phone(hold) = sizing {
+                    hold.failed(HoldEnded::Unkept(why.clone()));
+                }
+            }
             return;
         };
+        let host_keys: BTreeSet<TerminalKey> = clients
+            .values()
+            .filter_map(|client| client.runs_in)
+            .collect();
+        for (&terminal, known) in known.iter_mut() {
+            if projects.holding_terminal(terminal.view()).is_none() {
+                let sizing = std::mem::replace(&mut known.sizing, TerminalSizing::Desktop);
+                if let TerminalSizing::Phone(hold) = sizing {
+                    hold.closed();
+                }
+                continue;
+            }
+            if host_keys.contains(&known.key) && matches!(known.sizing, TerminalSizing::Phone(_)) {
+                let TerminalSizing::Phone(hold) =
+                    std::mem::replace(&mut known.sizing, TerminalSizing::Desktop)
+                else {
+                    unreachable!("matched known terminal holds a phone size");
+                };
+                let _ = hold.taken_back();
+                continue;
+            }
+            if known.phone_hold().is_some_and(|hold| hold.out.is_closed()) {
+                let TerminalSizing::Phone(hold) =
+                    std::mem::replace(&mut known.sizing, TerminalSizing::Desktop)
+                else {
+                    unreachable!("matched known terminal holds a phone size");
+                };
+                if let Some(previous) = hold.previous {
+                    known.sizing = TerminalSizing::Restoring(previous);
+                }
+            }
+        }
         let version = store.revision().to_api();
         let mut gone = Vec::new();
         for (id, client) in clients.iter_mut() {
@@ -5695,6 +6038,24 @@ impl Layouts {
             fits.insert(worktree, fitted);
         }
         let mut sizes_asked: usize = 0;
+        let mut sized_terminals: BTreeSet<TerminalViewId> = BTreeSet::new();
+        for (&terminal, known) in known.iter_mut() {
+            let TerminalSizing::Phone(hold) = &known.sizing else {
+                continue;
+            };
+            let wanted = hold.size;
+            sized_terminals.insert(terminal);
+            if known.settled == Some(wanted) {
+                continue;
+            }
+            sizes_asked += 1;
+            if errands.size(known.key, wanted) {
+                known.settled = Some(wanted);
+            } else {
+                let id = known.key.id;
+                troubles.say(format!("terminal {id} is not sized: {}", errands::UNTAKEN));
+            }
+        }
         for (&worktree, &Fit { size, outside }) in &fits {
             let (_, found) = projects
                 .find(worktree)
@@ -5705,9 +6066,16 @@ impl Layouts {
                     continue;
                 };
                 let terminal = terminal.id();
+                if sized_terminals.contains(&terminal) {
+                    continue;
+                }
                 let Some(known) = known.get_mut(&terminal) else {
                     continue;
                 };
+                if matches!(known.sizing, TerminalSizing::Restoring(_)) {
+                    known.sizing = TerminalSizing::Desktop;
+                }
+                sized_terminals.insert(terminal);
                 let runs_in =
                     |it: &Client| it.showing_worktree(worktree) && it.runs_in == Some(known.key);
                 let pinned = !outside && clients.values().any(runs_in);
@@ -5721,6 +6089,26 @@ impl Layouts {
                     let id = known.key.id;
                     troubles.say(format!("terminal {id} is not sized: {}", errands::UNTAKEN));
                 }
+            }
+        }
+        for (&terminal, known) in known.iter_mut() {
+            let TerminalSizing::Restoring(wanted) = known.sizing else {
+                continue;
+            };
+            if sized_terminals.contains(&terminal) {
+                known.sizing = TerminalSizing::Desktop;
+                continue;
+            }
+            sized_terminals.insert(terminal);
+            if known.settled == Some(wanted) {
+                continue;
+            }
+            sizes_asked += 1;
+            if errands.size(known.key, wanted) {
+                known.settled = Some(wanted);
+            } else {
+                let id = known.key.id;
+                troubles.say(format!("terminal {id} is not sized: {}", errands::UNTAKEN));
             }
         }
         assert!(
@@ -5773,6 +6161,14 @@ impl Layouts {
         assert!(
             clients.len() <= CLIENTS_MAX,
             "no more than {CLIENTS_MAX} clients show layouts"
+        );
+        let active_holds = known
+            .values()
+            .filter(|known| known.phone_hold().is_some())
+            .count();
+        assert!(
+            active_holds <= SIZE_HOLDS_MAX,
+            "no more than {SIZE_HOLDS_MAX} terminals are held at once"
         );
     }
 }
@@ -6354,6 +6750,25 @@ fn told(out: &Out, word: api::ShowResponse) -> bool {
     out.try_send(Ok(word)).is_ok()
 }
 
+fn tell_hold(out: &HoldOut, answer: Result<api::HoldSizeResponse, HoldEnded>) -> bool {
+    match out.try_send(answer) {
+        Ok(()) => true,
+        Err(answers::error::TrySendError::Closed(_)) => false,
+        Err(answers::error::TrySendError::Full(_)) => {
+            unreachable!("a size hold sends at most Held and one terminal event")
+        }
+    }
+}
+
+fn end_hold(out: &HoldOut, answer: Result<api::HoldSizeResponse, HoldEnded>) {
+    match out.try_send(answer) {
+        Ok(()) | Err(answers::error::TrySendError::Closed(_)) => {}
+        Err(answers::error::TrySendError::Full(_)) => {
+            unreachable!("a size hold sends at most Held and one terminal event")
+        }
+    }
+}
+
 fn unopened_in(worktree: WorktreeId, why: &str) -> String {
     format!("no terminal opens in worktree {worktree}: {why}")
 }
@@ -6472,19 +6887,34 @@ fn laid(
     let views = laid_out.into_iter().map(|(view, rect)| {
         use show_response::view::Found;
         let id = layout::Leaf::id(view);
-        let found = match view {
-            View::Welcome(_) => Found::Welcome(()),
-            View::Browser(browser) => Found::Browser(show_response::view::Browser {
-                url: browser.url().map(|url| url.as_str().to_owned()),
-            }),
-            View::Review(_) => Found::Review(()),
-            View::Terminal(terminal) => match known.get(&terminal.id()) {
-                Some(known) => Found::Key(api::TerminalKey {
-                    id: known.key.id.get(),
-                    made_at: Some(known.key.made.into()),
+        let (found, phone_size) = match view {
+            View::Welcome(_) => (Found::Welcome(()), None),
+            View::Browser(browser) => (
+                Found::Browser(show_response::view::Browser {
+                    url: browser.url().map(|url| url.as_str().to_owned()),
                 }),
-                None if looked && !making(terminal.id()) => Found::Lost(()),
-                None => Found::Looking(()),
+                None,
+            ),
+            View::Review(_) => (Found::Review(()), None),
+            View::Terminal(terminal) => match known.get(&terminal.id()) {
+                Some(known) => {
+                    let phone_size = known.phone_hold().map(|hold| {
+                        let (columns, rows) = hold.size.get();
+                        show_request::Size {
+                            columns: columns.into(),
+                            rows: rows.into(),
+                        }
+                    });
+                    (
+                        Found::Key(api::TerminalKey {
+                            id: known.key.id.get(),
+                            made_at: Some(known.key.made.into()),
+                        }),
+                        phone_size,
+                    )
+                }
+                None if looked && !making(terminal.id()) => (Found::Lost(()), None),
+                None => (Found::Looking(()), None),
             },
         };
         show_response::View {
@@ -6496,6 +6926,7 @@ fn laid(
                 rows: rect.rows.into(),
             }),
             found: Some(found),
+            phone_size,
         }
     });
     let views: Vec<show_response::View> = views.collect();
@@ -7062,10 +7493,15 @@ mod tests {
                 worktree: 1,
                 ..Default::default()
             }),
+            Event::TakeBack(0),
         ];
         for event in refused {
             assert!(Asked::of_api(event.clone()).is_err(), "{event:?}");
         }
+        assert_eq!(
+            Asked::of_api(Event::TakeBack(7)),
+            Ok(Asked::TakeBack(ViewId::of(7).unwrap()))
+        );
     }
 
     #[test]
@@ -7115,6 +7551,7 @@ mod tests {
                 heard: Heard::Seen,
                 settled: None,
                 remade: None,
+                sizing: TerminalSizing::Desktop,
             },
         )]);
         let before_keys = BTreeMap::from([(terminal, key)]);
@@ -7491,6 +7928,7 @@ mod tests {
             homes: Homes::start(FOLDER_LOOK).unwrap(),
             clients: BTreeMap::new(),
             arrivals: 0,
+            hold_arrivals: 0,
             known: BTreeMap::new(),
             listed: BTreeMap::new(),
             looked: false,
@@ -7536,6 +7974,7 @@ mod tests {
                 heard,
                 settled: None,
                 remade: None,
+                sizing: TerminalSizing::Desktop,
             };
             layouts.known.insert(seen, known(key(1), Heard::Seen));
 
@@ -7639,5 +8078,161 @@ mod tests {
             "a terminal emptied out of lune-mux before its close was answered is \
              recalled in the folder it was listed in"
         );
+    }
+
+    #[test]
+    fn size_hold_rejects_departed_caller_and_settle_reaps_closed_hold_stream() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let (core, told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(file), core);
+        let home = Dir::parse("/w").unwrap();
+        let made = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(home.clone(), None),
+            name: None,
+        });
+        let Ok(Some(Made::Project(project))) = made else {
+            panic!("a folder is made a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let terminal = layouts.store.fresh_terminal().unwrap();
+        let view = terminal.view();
+        let (placed, _) = placement(
+            layouts.layout(worktree).unwrap(),
+            None,
+            BesideLaid::Largest,
+            view,
+            UNSHOWN_SIZE,
+        )
+        .unwrap();
+        layouts
+            .changed(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::new(terminal, home, Runs::Shell)),
+                placed,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let key = TerminalKey {
+            id: 1.try_into().unwrap(),
+            made: OwnMade::from_nanos(5),
+        };
+        layouts.made(terminal, key, Instant::now(), None, None);
+        layouts.known.get_mut(&terminal).unwrap().settled = Some(UNSHOWN_SIZE);
+
+        let phone_size = Size::of(40, 20).unwrap();
+
+        let (closed_out, closed_rx) = answers::channel(HOLD_ANSWERS_MAX);
+        drop(closed_rx);
+        let cancelled = layouts.hold_size(key, phone_size, closed_out).unwrap_err();
+        assert_eq!(cancelled, HoldRefused::HolderLeft);
+        assert_eq!(layouts.active_size_holds(), 0);
+
+        let (out1, mut rx1) = answers::channel(HOLD_ANSWERS_MAX);
+        let first_id = layouts.hold_size(key, phone_size, out1).unwrap();
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::Held(())),
+            }))
+        ));
+        let (closed_out2, closed_rx2) = answers::channel(HOLD_ANSWERS_MAX);
+        drop(closed_rx2);
+        let cancelled2 = layouts.hold_size(key, phone_size, closed_out2).unwrap_err();
+        assert_eq!(cancelled2, HoldRefused::HolderLeft);
+        assert_eq!(layouts.known[&terminal].phone_hold().unwrap().id, first_id);
+
+        let (out3, _rx3) = answers::channel(HOLD_ANSWERS_MAX);
+        let (answer_tx, answer_rx) = oneshot::channel();
+        drop(answer_rx);
+        layouts.heard(Command::HoldSize {
+            terminal: key,
+            size: Size::of(50, 22).unwrap(),
+            out: out3,
+            answer: answer_tx,
+        });
+        assert_eq!(
+            layouts.active_size_holds(),
+            0,
+            "a cancelled HoldSize command releases its hold immediately"
+        );
+        assert!(matches!(
+            layouts.known[&terminal].sizing,
+            TerminalSizing::Restoring(size) if size == UNSHOWN_SIZE
+        ));
+
+        let (out4, rx4) = answers::channel(HOLD_ANSWERS_MAX);
+        let _ = layouts.hold_size(key, phone_size, out4).unwrap();
+        assert!(layouts.known[&terminal].phone_hold().is_some());
+        drop(rx4);
+        layouts.settle();
+        assert_eq!(
+            layouts.active_size_holds(),
+            0,
+            "settle reaps a hold whose response channel closed"
+        );
+        assert!(
+            matches!(
+                layouts.known[&terminal].sizing,
+                TerminalSizing::Restoring(size) if size == UNSHOWN_SIZE
+            ),
+            "restore stays pending until lune-mux confirms the restored size"
+        );
+        layouts.known.get_mut(&terminal).unwrap().settled = None;
+        layouts.settle();
+        assert_eq!(
+            layouts.known[&terminal].settled,
+            Some(UNSHOWN_SIZE),
+            "a failed restore retries on the next settle"
+        );
+        let mut confirmed = running(None, Some(Doing::Ready));
+        confirmed.tag = tag(view);
+        confirmed.size = Some(UNSHOWN_SIZE);
+        drop(told);
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::from([(key, confirmed)]),
+            whole: true,
+            since: Instant::now(),
+        });
+        assert!(
+            matches!(layouts.known[&terminal].sizing, TerminalSizing::Desktop),
+            "confirming the restored size in lune-mux returns the terminal to Desktop sizing"
+        );
+
+        let (out5, mut rx5) = answers::channel(HOLD_ANSWERS_MAX);
+        let _ = layouts.hold_size(key, phone_size, out5).unwrap();
+        assert!(matches!(
+            rx5.try_recv(),
+            Ok(Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::Held(())),
+            }))
+        ));
+        let (client_out, _client_rx) = answers::channel(ANSWERS_MAX);
+        let _ = layouts
+            .came(worktree, UNSHOWN_SIZE, Some(key), false, None, client_out)
+            .unwrap();
+        layouts.settle();
+        assert!(
+            matches!(
+                rx5.try_recv(),
+                Ok(Ok(api::HoldSizeResponse {
+                    event: Some(api::hold_size_response::Event::TakenBack(())),
+                }))
+            ),
+            "a desktop client running inside the terminal takes back an active hold"
+        );
+        let (out6, _rx6) = answers::channel(HOLD_ANSWERS_MAX);
+        let pinned = layouts.hold_size(key, phone_size, out6).unwrap_err();
+        assert_eq!(pinned, HoldRefused::RunsInTerminal);
     }
 }

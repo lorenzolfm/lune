@@ -32,7 +32,7 @@ const _: () = assert!(ROWS_MIN > 2 * FRAME_CELLS);
 const _: () = assert!(LAYOUT_VIEWS_MAX * COLUMNS_MIN as usize <= SIDE_MAX as usize);
 const _: () = assert!(LAYOUT_VIEWS_MAX * ROWS_MIN as usize <= SIDE_MAX as usize);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Side(NonZeroU16);
 
 impl Side {
@@ -84,7 +84,7 @@ impl fmt::Display for Side {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Size {
     pub columns: Side,
     pub rows: Side,

@@ -6,6 +6,7 @@ struct TerminalFont {
     static let readable: CGFloat = 11
     static let largest: CGFloat = 28
     static let smallest: CGFloat = 2
+    static let sideMax: UInt16 = terminalSideMax()
 
     private static let measured: CGFloat = 100
     private static let measuring = UIFont.monospacedSystemFont(ofSize: measured, weight: .regular)
@@ -19,6 +20,25 @@ struct TerminalFont {
     static func fitting(_ columns: UInt16, in width: CGFloat) -> CGFloat {
         let fit = width / (CGFloat(max(columns, 1)) * advance)
         return min(max(fit, smallest), largest)
+    }
+
+    static func cells(in bounds: CGSize, fontSize: CGFloat) -> TerminalSize? {
+        guard bounds.width.isFinite, bounds.height.isFinite, fontSize.isFinite,
+            bounds.width > 0, bounds.height > 0, fontSize > 0
+        else {
+            return nil
+        }
+        let cell = cell(fontSize)
+        guard cell.width.isFinite, cell.height.isFinite, cell.width > 0, cell.height > 0 else {
+            return nil
+        }
+        let limit = CGFloat(sideMax)
+        let rawColumns = floor(bounds.width / cell.width)
+        let rawRows = floor(bounds.height / cell.height)
+        guard rawColumns >= 1, rawRows >= 1 else { return nil }
+        let columns = UInt16(min(rawColumns, limit))
+        let rows = UInt16(min(rawRows, limit))
+        return try? TerminalSize(columns: columns, rows: rows)
     }
 }
 
@@ -38,6 +58,8 @@ struct TerminalScreen: View {
     let grid: TerminalGrid
     @Binding var size: CGFloat
     @Binding var typing: Bool
+    @Binding var viewport: TerminalSize?
+    let holdingSize: Bool
     let input: TerminalInput?
     @State private var pinched: CGFloat = 1
     @State private var pulled = false
@@ -56,6 +78,7 @@ struct TerminalScreen: View {
             let shown = min(max(size * pinched, TerminalFont.smallest), TerminalFont.largest)
             let cell = TerminalFont.cell(shown)
             let fit = TerminalFont.fitting(grid.width, in: outer.size.width)
+            let cells = TerminalFont.cells(in: outer.size, fontSize: size)
             ScrollViewReader { reader in
                 ScrollView([.horizontal, .vertical]) {
                     ZStack(alignment: .topLeading) {
@@ -80,7 +103,11 @@ struct TerminalScreen: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
-                        size = abs(size - fit) < 0.5 ? TerminalFont.readable : fit
+                        if holdingSize {
+                            size = TerminalFont.readable
+                        } else {
+                            size = abs(size - fit) < 0.5 ? TerminalFont.readable : fit
+                        }
                     }
                     .onTapGesture { typing = input != nil }
                 }
@@ -124,7 +151,13 @@ struct TerminalScreen: View {
                         reader.scrollTo(TerminalScreen.cursorAt)
                     }
                 }
-                .onAppear { reader.scrollTo(TerminalScreen.cursorAt, anchor: .center) }
+                .onChange(of: cells) { _, updated in
+                    viewport = updated
+                }
+                .onAppear {
+                    viewport = cells
+                    reader.scrollTo(TerminalScreen.cursorAt, anchor: .center)
+                }
             }
             .overlay(alignment: .top) { scrolledBack }
             .background {
@@ -227,5 +260,59 @@ struct GridCanvas: View {
             return Path(
                 CGRect(x: left, y: top + cell.height - line, width: cell.width, height: line))
         }
+    }
+}
+
+struct KeyInput: UIViewRepresentable {
+    @Binding var typing: Bool
+    let typed: (String) -> Void
+    let deleted: () -> Void
+
+    func makeUIView(context: Context) -> KeyField {
+        KeyField()
+    }
+
+    func updateUIView(_ field: KeyField, context: Context) {
+        field.typed = typed
+        field.deleted = deleted
+        field.left = { typing = false }
+        if typing && !field.isFirstResponder {
+            Task { field.becomeFirstResponder() }
+        } else if !typing && field.isFirstResponder {
+            Task { field.resignFirstResponder() }
+        }
+    }
+}
+
+final class KeyField: UIView, UIKeyInput {
+    var typed: (String) -> Void = { _ in }
+    var deleted: () -> Void = {}
+    var left: () -> Void = {}
+    var autocorrectionType = UITextAutocorrectionType.no
+    var autocapitalizationType = UITextAutocapitalizationType.none
+    var spellCheckingType = UITextSpellCheckingType.no
+    var smartQuotesType = UITextSmartQuotesType.no
+    var smartDashesType = UITextSmartDashesType.no
+    var smartInsertDeleteType = UITextSmartInsertDeleteType.no
+    var keyboardType = UIKeyboardType.asciiCapable
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    var hasText: Bool { true }
+
+    func insertText(_ text: String) {
+        typed(text)
+    }
+
+    func deleteBackward() {
+        deleted()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            left()
+        }
+        return resigned
     }
 }

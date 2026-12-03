@@ -136,11 +136,16 @@ fn cells(rect: Rect) -> u64 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Found {
-    Key(TerminalKey),
+    Key {
+        key: TerminalKey,
+        phone_size: Option<Size>,
+    },
     Lost,
     Looking,
     Welcome,
-    Browser { url: Option<BrowserUrl> },
+    Browser {
+        url: Option<BrowserUrl>,
+    },
     Review,
 }
 
@@ -155,7 +160,19 @@ impl View {
     #[must_use]
     pub fn key(&self) -> Option<TerminalKey> {
         match &self.found {
-            Found::Key(key) => Some(*key),
+            Found::Key { key, .. } => Some(*key),
+            Found::Lost
+            | Found::Looking
+            | Found::Welcome
+            | Found::Browser { .. }
+            | Found::Review => None,
+        }
+    }
+
+    #[must_use]
+    pub fn phone_size(&self) -> Option<Size> {
+        match &self.found {
+            Found::Key { phone_size, .. } => *phone_size,
             Found::Lost
             | Found::Looking
             | Found::Welcome
@@ -343,24 +360,39 @@ fn heard_view(view: show_response::View) -> Result<View, String> {
     if columns <= 2 * FRAME_CELLS || rows <= 2 * FRAME_CELLS {
         return Err(format!("view {id} has no room inside its frame"));
     }
+    let phone_size = view
+        .phone_size
+        .map(|size| Size::of(size.columns, size.rows).map_err(|why| format!("view {id}: {why}")))
+        .transpose()?;
     let found = match view
         .found
         .ok_or_else(|| format!("view {id} is found nowhere"))?
     {
-        Said::Key(key) => Found::Key(TerminalKey::of(&key)?),
-        Said::Lost(()) => Found::Lost,
-        Said::Looking(()) => Found::Looking,
-        Said::Welcome(()) => Found::Welcome,
-        Said::Browser(browser) => {
-            let url = browser
-                .url
-                .as_deref()
-                .map(BrowserUrl::parse)
-                .transpose()
-                .map_err(|why| format!("view {id}: {why}"))?;
-            Found::Browser { url }
+        Said::Key(key) => Found::Key {
+            key: TerminalKey::of(&key)?,
+            phone_size,
+        },
+        other => {
+            if phone_size.is_some() {
+                return Err(format!("view {id} has a phone size without a terminal"));
+            }
+            match other {
+                Said::Lost(()) => Found::Lost,
+                Said::Looking(()) => Found::Looking,
+                Said::Welcome(()) => Found::Welcome,
+                Said::Browser(browser) => {
+                    let url = browser
+                        .url
+                        .as_deref()
+                        .map(BrowserUrl::parse)
+                        .transpose()
+                        .map_err(|why| format!("view {id}: {why}"))?;
+                    Found::Browser { url }
+                }
+                Said::Review(()) => Found::Review,
+                Said::Key(_) => unreachable!("live terminal handled above"),
+            }
         }
-        Said::Review(()) => Found::Review,
     };
     Ok(View { id, rect, found })
 }
@@ -451,6 +483,7 @@ pub enum LayoutAsked {
     Resize(Growth),
     Fullscreen,
     Arrange(Arranged),
+    TakeBack(ViewId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -508,6 +541,7 @@ impl Outgoing {
                     }
                     LayoutAsked::Fullscreen => Event::Fullscreen(()),
                     LayoutAsked::Arrange(arranged) => Event::Arrange(arranged.to_api().into()),
+                    LayoutAsked::TakeBack(view) => Event::TakeBack(view.get()),
                 };
                 (None, event)
             }
@@ -806,6 +840,7 @@ mod tests {
                 rows,
             }),
             found: Some(found),
+            phone_size: None,
         }
     }
 
@@ -1044,5 +1079,37 @@ mod tests {
             Laid::heard(laid(one_id, Some(tiled(1)))).is_ok(),
             "frames name the whole key"
         );
+    }
+
+    #[test]
+    fn phone_size_reads_only_on_a_live_terminal_and_take_back_encodes() {
+        let mut held = placed(1, (0, 0, 80, 24), Some(3));
+        held.phone_size = Some(show_request::Size {
+            columns: 42,
+            rows: 20,
+        });
+        let read = Laid::heard(laid(vec![held], Some(tiled(1)))).unwrap();
+        assert_eq!(
+            read.focused().unwrap().phone_size(),
+            Some(Size::of(42, 20).unwrap())
+        );
+
+        let mut on_lost = placed(1, (0, 0, 80, 24), None);
+        on_lost.phone_size = Some(show_request::Size {
+            columns: 42,
+            rows: 20,
+        });
+        assert!(Laid::heard(laid(vec![on_lost], Some(tiled(1)))).is_err());
+
+        let mut zero_phone = placed(1, (0, 0, 80, 24), Some(3));
+        zero_phone.phone_size = Some(show_request::Size {
+            columns: 0,
+            rows: 20,
+        });
+        assert!(Laid::heard(laid(vec![zero_phone], Some(tiled(1)))).is_err());
+
+        let word = Outgoing::Layout(LayoutAsked::TakeBack(ViewId::of(7).unwrap())).said();
+        assert_eq!(word.event, Some(show_request::Event::TakeBack(7)));
+        assert_eq!(word.asked, 0);
     }
 }

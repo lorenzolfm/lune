@@ -1963,6 +1963,8 @@ mod tests {
         type FileIssueStream =
             Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
         type FramesStream = Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>>;
+        type HoldSizeStream =
+            Pin<Box<dyn Stream<Item = Result<api::HoldSizeResponse, Status>> + Send>>;
         type KeepChecksStream =
             Pin<Box<dyn Stream<Item = Result<KeepChecksResponse, Status>> + Send>>;
         type KeepImageStream =
@@ -2244,6 +2246,13 @@ mod tests {
             &self,
             _: GrpcRequest<Streaming<FramesRequest>>,
         ) -> Result<GrpcResponse<Self::FramesStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn hold_size(
+            &self,
+            _: GrpcRequest<Streaming<api::HoldSizeRequest>>,
+        ) -> Result<GrpcResponse<Self::HoldSizeStream>, Status> {
             Err(unserved())
         }
 

@@ -195,6 +195,7 @@ as not served:
   on you.
 - `Frames`: a terminal's frames, with keys, pastes and scrolls typed into it,
   but no mouse or focus.
+- `HoldSize`: take over one terminal's size while the phone shows it.
 - `Ask`, `ListWork`, `FileIssue`, `IssueRepositories`, `Prunes`, `Prune` and
   `Rebase`.
 - `MakeWorktree`, only when it opens an agent.

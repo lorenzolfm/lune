@@ -3,9 +3,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    At, Came, Core, Found, Framed, Grid, Held, KeyName, Landed, Listed, Marked, Model,
-    NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase, Refusals, Step, Telling,
-    TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered, waits,
+    At, Came, Core, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName, Landed,
+    Listed, Marked, Model, NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase,
+    Refusals, Step, Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched,
+    Worktree, gathered, waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
 
@@ -1534,6 +1535,15 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        type HoldSizeStream = tokio_stream::Empty<Result<api::HoldSizeResponse, Status>>;
+
+        async fn hold_size(
+            &self,
+            _: Request<Streaming<api::HoldSizeRequest>>,
+        ) -> Result<Response<Self::HoldSizeStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn list_resume(
             &self,
             _: Request<ListResumeRequest>,
@@ -1656,4 +1666,250 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
     drop(phone);
     let _ = shutdown_tx.send(());
     server.join().unwrap();
+}
+
+fn mux_size(owned: &Owned, terminal_id: u32) -> Option<(u32, u32)> {
+    owned
+        .listing()
+        .terminals
+        .into_iter()
+        .find(|terminal| terminal.key.as_ref().is_some_and(|k| k.id == terminal_id))
+        .and_then(|terminal| terminal.size)
+        .map(|size| (size.columns, size.rows))
+}
+
+fn view_mux_id(laid: &luned::api::show_response::Laid, view_id: u64) -> Option<u32> {
+    laid.views
+        .iter()
+        .find(|view| view.id == view_id)
+        .and_then(|view| match &view.found {
+            Some(luned::api::show_response::view::Found::Key(key)) => Some(key.id),
+            _ => None,
+        })
+}
+
+fn view_phone_size(laid: &luned::api::show_response::Laid, view_id: u64) -> Option<(u32, u32)> {
+    laid.views
+        .iter()
+        .find(|view| view.id == view_id)
+        .and_then(|view| view.phone_size.as_ref())
+        .map(|size| (size.columns, size.rows))
+}
+
+#[test]
+fn the_phone_takes_over_one_terminal_s_size_and_the_desktop_takes_it_back() {
+    use luned::api::show_request;
+    let owned = Owned::new();
+    let worktree = crate::layouts::worktree_in_home(&owned);
+    let mut shown = crate::layouts::Shown::new(&owned, worktree, 100, 30);
+    let first = shown.open_running(&["sleep", "600"]);
+    let second = shown.open_running(&["sleep", "600"]);
+    shown.ask(show_request::Event::Arrange(
+        luned::api::Arrangement::Panes.into(),
+    ));
+    let phone = Phone::of(&owned.host);
+    let model = phone.sees("both views run", |model| {
+        worktree_of(model, worktree).is_some_and(|it| {
+            it.views.len() == 2
+                && it
+                    .views
+                    .iter()
+                    .all(|view| matches!(view.found, Found::Key { .. }))
+        })
+    });
+    let views = &worktree_of(&model, worktree).unwrap().views;
+    let key_of = |view_id: u64| match &views.iter().find(|v| v.id == view_id).unwrap().found {
+        Found::Key { key } => key.clone(),
+        other => panic!("view {view_id} has its terminal: {other:?}"),
+    };
+    let first_key = key_of(first);
+    let initial = shown.until("desktop knows both terminal keys", |laid| {
+        view_mux_id(laid, first).is_some() && view_mux_id(laid, second).is_some()
+    });
+    let first_mux = view_mux_id(&initial, first).unwrap();
+    let second_mux = view_mux_id(&initial, second).unwrap();
+
+    eventually("both panes settle to their layout size", || {
+        (mux_size(&owned, first_mux) == Some((48, 28))
+            && mux_size(&owned, second_mux) == Some((48, 28)))
+        .then_some(())
+    });
+
+    let size = |columns, rows| TerminalSize::of(columns, rows).unwrap();
+    let patience = Patience::begun();
+    let hold = phone.core.hold_size(None, &first_key, &size(42, 20));
+    assert_eq!(
+        phone.block_on(patience.awaited("phone hold confirmed", hold.started())),
+        HoldStart::Held
+    );
+    eventually(
+        "first pane resizes to phone size while second stays desktop size",
+        || {
+            (mux_size(&owned, first_mux) == Some((42, 20))
+                && mux_size(&owned, second_mux) == Some((48, 28)))
+            .then_some(())
+        },
+    );
+    shown.until("desktop sees phone_size only on the first pane", |laid| {
+        view_phone_size(laid, first) == Some((42, 20)) && view_phone_size(laid, second).is_none()
+    });
+
+    assert_eq!(hold.resize(&size(36, 18)).unwrap(), HoldResize::Sent);
+    eventually("first pane follows phone resize", || {
+        (mux_size(&owned, first_mux) == Some((36, 18))).then_some(())
+    });
+    shown.until("desktop sees updated phone_size", |laid| {
+        view_phone_size(laid, first) == Some((36, 18))
+    });
+
+    shown.ask(show_request::Event::Size(show_request::Size {
+        columns: 120,
+        rows: 34,
+    }));
+    eventually("desktop resize updates only the unheld second pane", || {
+        (mux_size(&owned, second_mux) == Some((58, 32))
+            && mux_size(&owned, first_mux) == Some((36, 18)))
+        .then_some(())
+    });
+
+    shown.ask(show_request::Event::TakeBack(first));
+    shown.until("desktop clears phone_size after take-back", |laid| {
+        view_phone_size(laid, first).is_none()
+    });
+    assert_eq!(
+        phone.block_on(patience.awaited("phone hears desktop take-back", hold.ended())),
+        HoldEnd::TakenBack
+    );
+    eventually(
+        "first pane returns to the updated desktop layout size",
+        || (mux_size(&owned, first_mux) == Some((58, 32))).then_some(()),
+    );
+
+    let hold_again = phone.core.hold_size(None, &first_key, &size(44, 19));
+    assert_eq!(
+        phone.block_on(patience.awaited("second hold confirmed", hold_again.started())),
+        HoldStart::Held
+    );
+    eventually("first pane takes phone size again", || {
+        (mux_size(&owned, first_mux) == Some((44, 19))).then_some(())
+    });
+    shown.until("desktop shows phone_size again", |laid| {
+        view_phone_size(laid, first) == Some((44, 19))
+    });
+    hold_again.release();
+    shown.until("desktop clears phone_size when phone releases", |laid| {
+        view_phone_size(laid, first).is_none()
+    });
+    eventually(
+        "first pane returns to desktop size after phone release",
+        || (mux_size(&owned, first_mux) == Some((58, 32))).then_some(()),
+    );
+
+    let first_phone = phone.core.hold_size(None, &first_key, &size(40, 16));
+    assert_eq!(
+        phone.block_on(patience.awaited("first phone holds", first_phone.started())),
+        HoldStart::Held
+    );
+    let second_phone = phone.core.hold_size(None, &first_key, &size(50, 22));
+    assert_eq!(
+        phone.block_on(patience.awaited("first phone taken over by second", first_phone.ended())),
+        HoldEnd::TakenBack
+    );
+    assert_eq!(
+        first_phone.resize(&size(41, 17)).unwrap(),
+        HoldResize::Ended,
+        "a taken-back hold reports Ended for further resizes immediately"
+    );
+    assert_eq!(
+        phone.block_on(patience.awaited("second phone holds", second_phone.started())),
+        HoldStart::Held
+    );
+    eventually("terminal takes second phone's size", || {
+        (mux_size(&owned, first_mux) == Some((50, 22))).then_some(())
+    });
+
+    shown.ask(show_request::Event::Close(first));
+    shown.until("desktop removes closed pane", |laid| {
+        laid.views.iter().all(|view| view.id != first)
+    });
+    assert_eq!(
+        phone.block_on(patience.awaited("closing terminal ends the hold", second_phone.ended())),
+        HoldEnd::Closed
+    );
+}
+
+#[test]
+fn the_phone_holds_a_terminal_s_size_over_a_bridge_and_restores_it_when_unshown() {
+    let far = Owned::new();
+    let here = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.host.vars());
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let worktree = crate::layouts::worktree_in_home(&far);
+    let mut far_shown = crate::layouts::Shown::new(&far, worktree, 100, 30);
+    let view_id = far_shown.open_running(&["sleep", "600"]);
+    let far_initial = far_shown.until("far desktop knows terminal key", |laid| {
+        view_mux_id(laid, view_id).is_some()
+    });
+    let far_mux = view_mux_id(&far_initial, view_id).unwrap();
+    eventually("far pane settles to desktop size", || {
+        (mux_size(&far, far_mux) == Some((98, 28))).then_some(())
+    });
+    drop(far_shown);
+
+    let phone = Phone::of(&here);
+    let model = phone.sees("here bridges far", |model| {
+        model.machines.iter().any(|m| m.name == "far")
+    });
+    let far_route = model
+        .machines
+        .iter()
+        .find(|m| m.name == "far")
+        .unwrap()
+        .at
+        .on
+        .clone();
+    assert_eq!(far_route.as_deref(), Some("far"));
+    let bridged_key = match &model
+        .machines
+        .iter()
+        .find(|m| m.name == "far")
+        .unwrap()
+        .held
+    {
+        Held::Kept { projects } => projects
+            .iter()
+            .flat_map(|p| p.holds.worktrees())
+            .find(|w| w.id == worktree)
+            .unwrap()
+            .views
+            .iter()
+            .find(|v| v.id == view_id)
+            .and_then(|v| match &v.found {
+                Found::Key { key } => Some(key.clone()),
+                _ => None,
+            })
+            .unwrap(),
+        other => panic!("far keeps its projects: {other:?}"),
+    };
+
+    let patience = Patience::begun();
+    let bridged_size = TerminalSize::of(40, 18).unwrap();
+    let hold = phone.core.hold_size(far_route, &bridged_key, &bridged_size);
+    assert_eq!(
+        phone.block_on(patience.awaited("bridged hold confirmed", hold.started())),
+        HoldStart::Held
+    );
+    eventually(
+        "far terminal resizes over bridge even with no desktop Show",
+        || (mux_size(&far, far_mux) == Some((40, 18))).then_some(()),
+    );
+
+    hold.release();
+    eventually(
+        "far terminal restores its previous desktop size after release",
+        || (mux_size(&far, far_mux) == Some((98, 28))).then_some(()),
+    );
 }

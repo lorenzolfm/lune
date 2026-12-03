@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
     Arranged, BrowserUrl, LAYOUT_VIEWS_MAX, Opens, ProjectId, Size, ViewId, WorktreeId,
@@ -35,6 +35,7 @@ use crate::desktop;
 use crate::embedded::{self, Browsers, Desired, Outcome, PointerShape, Shown};
 use crate::host::{Event, Events};
 use crate::machines::Machine;
+use crate::menu;
 use crate::moonlight;
 use crate::review::{self, KittyTarget, LoadedDiff, ReviewAction, ReviewPane, RibbonOverlay};
 use crate::sidebar::colour_of;
@@ -74,6 +75,35 @@ const BROWSER_FALLBACK_HELP: &str =
 
 const BROWSER_RETRY_HELP: &str =
     "r  retry   o  open in OS browser   y  copy URL   d d  close it   Ctrl hjkl  another view";
+
+const PHONE_TITLE: &str = "Phone";
+
+const PHONE_IN_CONTROL: &str = "Your phone is in control";
+
+const PHONE_TAKE_BACK: &str = "[ Take back ]";
+
+const PHONE_TAKE_BACK_HINT: &str = "Enter";
+
+const PHONE_CARD_WIDTH_MIN: u16 = 30;
+
+const PHONE_CARD_WIDTH: u16 = 34;
+
+const PHONE_CARD_HEIGHT: u16 = 7;
+
+const PHONE_CARD_BUTTON_ROW: u16 = 5;
+
+const PHONE_ACTION_GAP: usize = 2;
+
+const PHONE_TITLE_CHROME: usize = 3;
+
+const _: () = assert!(PHONE_CARD_WIDTH_MIN >= 2);
+const _: () = assert!(PHONE_CARD_WIDTH_MIN <= PHONE_CARD_WIDTH);
+const _: () = assert!(PHONE_CARD_HEIGHT >= PHONE_CARD_BUTTON_ROW + 2);
+const _: () = assert!(
+    (PHONE_CARD_WIDTH_MIN as usize) - 2
+        >= PHONE_TAKE_BACK.len() + PHONE_ACTION_GAP + PHONE_TAKE_BACK_HINT.len()
+);
+const _: () = assert!((PHONE_CARD_WIDTH_MIN as usize) - 2 >= PHONE_IN_CONTROL.len());
 
 const CLOSE: char = 'd';
 
@@ -123,6 +153,7 @@ enum Moused {
     Nothing,
     Go(WorktreeId),
     Focus(ViewId),
+    TakeBack(ViewId),
     Sent(TerminalKey, api::Mouse),
     Browser {
         view: ViewId,
@@ -500,6 +531,26 @@ impl Layout {
         (Some(key) != self.runs_in).then_some(key)
     }
 
+    fn phone_held_size(&self, view: &View) -> Option<Size> {
+        match view.found {
+            Found::Key { key, phone_size } if Some(key) != self.runs_in => phone_size,
+            Found::Key { .. }
+            | Found::Lost
+            | Found::Looking
+            | Found::Welcome
+            | Found::Browser { .. }
+            | Found::Review => None,
+        }
+    }
+
+    fn phone_controlled(&self) -> Option<ViewId> {
+        if self.awaiting.is_some() {
+            return None;
+        }
+        let focused = self.laid().and_then(Laid::focused)?;
+        self.phone_held_size(focused).map(|_| focused.id)
+    }
+
     fn typing(&self) -> Typing {
         if self.awaiting.is_some() {
             return Typing::Later;
@@ -508,10 +559,16 @@ impl Layout {
             return Typing::Later;
         };
         match &focused.found {
-            Found::Key(key) if Some(*key) == self.runs_in => Typing::Never,
-            Found::Key(key) => Typing::Into(*key),
+            Found::Key {
+                key,
+                phone_size: None,
+            } if Some(*key) != self.runs_in => Typing::Into(*key),
             Found::Looking => Typing::Later,
-            Found::Lost | Found::Welcome | Found::Browser { .. } | Found::Review => Typing::Never,
+            Found::Key { .. }
+            | Found::Lost
+            | Found::Welcome
+            | Found::Browser { .. }
+            | Found::Review => Typing::Never,
         }
     }
 
@@ -704,7 +761,11 @@ impl Layout {
         if laid.worktree() != self.worktree {
             return LaidOut::Ignored;
         }
-        if self.focused() != laid.focused().map(|view| view.id) {
+        if self.focused() != laid.focused().map(|view| view.id)
+            || laid
+                .focused()
+                .is_some_and(|view| self.phone_held_size(view).is_some())
+        {
             self.pointer = Pointer::Free;
             if matches!(self.closing, Closing::Armed { .. }) {
                 self.closing = Closing::Unarmed;
@@ -827,7 +888,7 @@ impl Layout {
                         .get(&view.id)
                         .map_or_else(|| review::TAB.to_owned(), ReviewPane::tab_label)
                 }),
-            Found::Key(_) | Found::Lost | Found::Looking => self
+            Found::Key { .. } | Found::Lost | Found::Looking => self
                 .titles
                 .get(&view.id)
                 .map(String::as_str)
@@ -881,6 +942,17 @@ impl Layout {
             && Some(under) != self.focused()
         {
             return Moused::Focus(under);
+        }
+        if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
+            && self.phone_held_size(view).is_some()
+        {
+            let inner = screen_rect(view_rect(Rect::default(), placed));
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && phone_take_back_area(inner).is_some_and(|button| button.contains(spot))
+            {
+                return Moused::TakeBack(view.id);
+            }
+            return Moused::Nothing;
         }
         if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
             && view.found == Found::Review
@@ -1124,14 +1196,18 @@ impl Layout {
                 continue;
             }
             let said = match &view_found {
-                Found::Key(key) if Some(*key) == self.runs_in => HERE,
-                Found::Key(key) => {
+                Found::Key { key, .. } if Some(*key) == self.runs_in => HERE,
+                Found::Key { key, phone_size } => {
                     if let Some(screen) = self.screens.get(key) {
-                        let lit = |span: Option<Selection>| span.filter(|_| mine);
+                        let lit =
+                            |span: Option<Selection>| span.filter(|_| mine && phone_size.is_none());
                         let drawn = draw_screen(buffer, seen, screen, lit(selection), lit(pointed));
-                        if mine {
+                        if mine && phone_size.is_none() {
                             cursor = drawn;
                         }
+                    }
+                    if let Some(phone_size) = *phone_size {
+                        draw_phone_overlay(buffer, seen, phone_size, mine);
                     }
                     continue;
                 }
@@ -1356,6 +1432,202 @@ fn draw_browser(
             (BROWSER_FALLBACK_HELP, dim),
         ],
     );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhoneOverlayLayout {
+    Card {
+        card: Rect,
+        inner_width: usize,
+        action_pad: u16,
+        button: Rect,
+    },
+    Compact {
+        button: Rect,
+    },
+}
+
+impl PhoneOverlayLayout {
+    fn of(seen: Rect) -> Option<PhoneOverlayLayout> {
+        if seen.is_empty() {
+            return None;
+        }
+        let button_width = u16::try_from(PHONE_TAKE_BACK.width()).expect("button fits in u16");
+        let layout = if let Some(card) = phone_overlay_card(seen) {
+            let inner_u16 = card.width - 2;
+            let inner_width = usize::from(inner_u16);
+            let action_width =
+                PHONE_TAKE_BACK.width() + PHONE_ACTION_GAP + PHONE_TAKE_BACK_HINT.width();
+            let action_pad = inner_width.saturating_sub(action_width) / 2;
+            let action_pad = u16::try_from(action_pad).expect("padding fits in u16");
+            let button = Rect::new(
+                card.x + 1 + action_pad,
+                card.y + PHONE_CARD_BUTTON_ROW,
+                button_width.min(inner_u16),
+                1,
+            );
+            assert!(button.right() < card.right(), "button stays inside card");
+            assert!(
+                button.y < card.bottom() - 1,
+                "button stays above card border"
+            );
+            PhoneOverlayLayout::Card {
+                card,
+                inner_width,
+                action_pad,
+                button,
+            }
+        } else {
+            let row = if seen.height >= 2 { seen.y + 1 } else { seen.y };
+            let button = Rect::new(seen.x, row, seen.width.min(button_width), 1);
+            PhoneOverlayLayout::Compact { button }
+        };
+        let button = layout.button();
+        assert!(
+            button.x >= seen.x && button.right() <= seen.right(),
+            "take-back button stays horizontally within seen"
+        );
+        assert!(
+            button.y >= seen.y && button.bottom() <= seen.bottom(),
+            "take-back button stays vertically within seen"
+        );
+        Some(layout)
+    }
+
+    fn button(self) -> Rect {
+        match self {
+            PhoneOverlayLayout::Card { button, .. } | PhoneOverlayLayout::Compact { button } => {
+                button
+            }
+        }
+    }
+}
+
+fn phone_overlay_card(seen: Rect) -> Option<Rect> {
+    if seen.width < PHONE_CARD_WIDTH_MIN || seen.height < PHONE_CARD_HEIGHT {
+        return None;
+    }
+    let width = seen.width.min(PHONE_CARD_WIDTH);
+    let height = PHONE_CARD_HEIGHT;
+    let x = seen.x + (seen.width - width) / 2;
+    let y = seen.y + (seen.height - height) / 2;
+    let card = Rect::new(x, y, width, height);
+    assert!(card.x >= seen.x && card.right() <= seen.right());
+    assert!(card.y >= seen.y && card.bottom() <= seen.bottom());
+    Some(card)
+}
+
+fn phone_take_back_area(seen: Rect) -> Option<Rect> {
+    PhoneOverlayLayout::of(seen).map(PhoneOverlayLayout::button)
+}
+
+fn centred_line(text: &str, width: usize, style: Style) -> Line<'static> {
+    let pad = width.saturating_sub(text.width()) / 2;
+    Line::from(vec![
+        Span::raw(" ".repeat(pad)),
+        Span::styled(text.to_owned(), style),
+    ])
+}
+
+fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: bool) {
+    let layout = PhoneOverlayLayout::of(seen).expect("drawn phone overlay rect is non-empty");
+    let (columns, rows) = phone_size.get();
+    let sized = format!("Sized to {columns}×{rows}");
+    let button_style = if mine {
+        Style::new()
+            .fg(moonlight::INK)
+            .bg(moonlight::ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(moonlight::TEXT).bg(moonlight::LIFTED)
+    };
+    let title_style = Style::new()
+        .fg(if mine {
+            moonlight::ACCENT
+        } else {
+            moonlight::MUTE
+        })
+        .add_modifier(Modifier::BOLD);
+    let heading_style = Style::new()
+        .fg(moonlight::TEXT)
+        .add_modifier(Modifier::BOLD);
+    let mute_style = Style::new().fg(moonlight::MUTE);
+    if let PhoneOverlayLayout::Card {
+        card,
+        inner_width,
+        action_pad,
+        ..
+    } = layout
+    {
+        for y in seen.top()..seen.bottom() {
+            for x in seen.left()..seen.right() {
+                if let Some(cell) = buffer.cell_mut((x, y)) {
+                    cell.set_style(cell.style().add_modifier(Modifier::DIM));
+                }
+            }
+        }
+        let dim = Style::new().fg(moonlight::LIFTED);
+        let stretch = inner_width.saturating_sub(PHONE_TITLE.width() + PHONE_TITLE_CHROME);
+        let rule = Line::from(vec![
+            Span::styled("─ ", dim),
+            Span::styled(PHONE_TITLE, title_style),
+            Span::raw(" "),
+            Span::styled("─".repeat(stretch), dim),
+        ]);
+        let action = Line::from(vec![
+            Span::raw(" ".repeat(usize::from(action_pad))),
+            Span::styled(PHONE_TAKE_BACK, button_style),
+            Span::raw(" ".repeat(PHONE_ACTION_GAP)),
+            Span::styled(PHONE_TAKE_BACK_HINT, mute_style),
+        ]);
+        let body = [
+            Line::default(),
+            centred_line(PHONE_IN_CONTROL, inner_width, heading_style),
+            centred_line(&sized, inner_width, mute_style),
+            Line::default(),
+            action,
+        ];
+        menu::boxed(buffer, card, &rule, &body);
+        return;
+    }
+    let plain = Style::reset().fg(moonlight::TEXT);
+    for y in seen.top()..seen.bottom() {
+        buffer.set_string(seen.x, y, " ".repeat(usize::from(seen.width)), plain);
+    }
+    if seen.height == 1 {
+        buffer.set_stringn(
+            seen.x,
+            seen.y,
+            PHONE_TAKE_BACK,
+            usize::from(seen.width),
+            button_style,
+        );
+        return;
+    }
+    buffer.set_stringn(
+        seen.x,
+        seen.y,
+        PHONE_IN_CONTROL,
+        usize::from(seen.width),
+        title_style,
+    );
+    buffer.set_stringn(
+        seen.x,
+        seen.y + 1,
+        PHONE_TAKE_BACK,
+        usize::from(seen.width),
+        button_style,
+    );
+    if seen.height >= 3 {
+        let compact = format!("{columns}×{rows}  {PHONE_TAKE_BACK_HINT}");
+        buffer.set_stringn(
+            seen.x,
+            seen.y + 2,
+            compact,
+            usize::from(seen.width),
+            mute_style,
+        );
+    }
 }
 
 fn view_rect(views: Rect, rect: Placed) -> Rect {
@@ -1694,7 +1966,7 @@ impl Viewed {
     pub fn focused_view(&self) -> Option<FocusedView> {
         let view = self.layout.laid()?.focused()?;
         Some(match &view.found {
-            Found::Key(key) => FocusedView::Terminal {
+            Found::Key { key, .. } => FocusedView::Terminal {
                 id: view.id,
                 key: Some(*key),
             },
@@ -1973,6 +2245,10 @@ impl Viewed {
         self.ask_focus(FocusAsked::Focus(view));
     }
 
+    pub fn take_back(&mut self, view: ViewId) {
+        self.ask(LayoutAsked::TakeBack(view));
+    }
+
     pub fn grow(&mut self, growth: Growth) {
         self.ask(LayoutAsked::Resize(growth));
     }
@@ -2159,6 +2435,14 @@ impl Viewed {
         if self.layout.held_after_close(key) {
             return (plain, ReviewAction::None);
         }
+        if let Some(view) = self.layout.phone_controlled() {
+            let pressed = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+            if pressed && key.code == KeyCode::Enter {
+                self.take_back(view);
+                return (Heeded::Changed, ReviewAction::None);
+            }
+            return (plain, ReviewAction::None);
+        }
         if self.layout.welcomes() {
             if let Some(view) = self.layout.closes(key, input) {
                 self.ask_focus(FocusAsked::Close(view));
@@ -2241,6 +2525,9 @@ impl Viewed {
     #[must_use]
     pub fn paste(&mut self, text: &str) -> bool {
         let unselected = self.unselect();
+        if self.layout.phone_controlled().is_some() {
+            return unselected;
+        }
         if let Some((view, _, _)) = self.layout.focused_browser() {
             let _ = self.browsers.paste(view, text);
             self.flush_browser_ttys();
@@ -2255,7 +2542,9 @@ impl Viewed {
     pub fn focus(&mut self, focused: bool) {
         self.window_focused = focused;
         self.sync_browsers();
-        self.type_focused(typed::Event::Focus(api::Focus { focused }));
+        if self.layout.phone_controlled().is_none() {
+            self.type_focused(typed::Event::Focus(api::Focus { focused }));
+        }
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, at: Spot, width: u16) -> Option<WorktreeId> {
@@ -2264,6 +2553,10 @@ impl Viewed {
             Moused::Go(worktree) => Some(worktree),
             Moused::Focus(terminal) => {
                 self.focus_view(terminal);
+                None
+            }
+            Moused::TakeBack(view) => {
+                self.take_back(view);
                 None
             }
             Moused::Sent(key, said) => {
@@ -2415,6 +2708,7 @@ mod tests {
                 rows,
             }),
             found: Some(found),
+            phone_size: None,
         }
     }
 
@@ -2751,7 +3045,11 @@ mod tests {
         let up = mouse(MouseEventKind::Up(MouseButton::Left));
         let at = |moused: Moused| match moused {
             Moused::Sent(key, said) => Some((key.id.get(), said.row, said.column)),
-            Moused::Nothing | Moused::Go(_) | Moused::Focus(_) | Moused::Browser { .. } => None,
+            Moused::Nothing
+            | Moused::Go(_)
+            | Moused::Focus(_)
+            | Moused::TakeBack(_)
+            | Moused::Browser { .. } => None,
         };
         assert_eq!(
             layout.moused(down, spot(2, 14), 22, None),
@@ -3174,6 +3472,7 @@ mod tests {
                 rows: 4,
             }),
             found: Some(Said::Browser(Browser { url: None })),
+            phone_size: None,
         };
         assert!(matches!(
             viewed.heard(laid_in(1, vec![browser_view])),
@@ -3422,6 +3721,7 @@ mod tests {
             found: Some(Said::Browser(Browser {
                 url: Some("https://example.com/pull/809".to_owned()),
             })),
+            phone_size: None,
         };
         let laid_browser = Laid::heard(show_response::Laid {
             worktree: 1,
@@ -4387,5 +4687,166 @@ diff --git a/src/lib.rs b/src/lib.rs
             viewed.seen_copied(watcher + 1, copy(1, "stale watcher")),
             Heeded::Quiet
         ));
+    }
+
+    #[test]
+    fn phone_controlled_view_draws_overlay_pauses_typing_and_takes_back_on_click_or_enter() {
+        let mut phone_view = view(11, (0, 0, 40, 12), Some(1));
+        phone_view.phone_size = Some(show_request::Size {
+            columns: 42,
+            rows: 20,
+        });
+        let sibling = view(12, (40, 0, 40, 12), Some(2));
+        let mut layout = Layout::new(worktree(1), None);
+        let laid_two = Laid::heard(show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 80,
+                rows: 12,
+            }),
+            views: vec![phone_view, sibling],
+            shown: Some(show_response::laid::Shown::Tiled(11)),
+            version: None,
+        })
+        .unwrap();
+        assert_eq!(layout.laid_out(laid_two), LaidOut::Shown);
+        assert!(
+            layout
+                .framed(whole(
+                    1,
+                    &["hello world"],
+                    Some(Cursor {
+                        row: 0,
+                        column: 1,
+                        shape: CursorShape::Block,
+                        blinking: false,
+                    }),
+                ))
+                .unwrap()
+        );
+        assert_eq!(layout.phone_controlled(), Some(terminal(11)));
+        assert_eq!(layout.typing(), Typing::Never);
+        assert!(layout.focused_key().is_none());
+
+        let area = Rect::new(0, 0, 80, 13);
+        let mut buffer = Buffer::empty(area);
+        let (cursor, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None, None);
+        assert_eq!(
+            cursor, None,
+            "a phone-controlled view hides the desktop cursor"
+        );
+        let lines_drawn: Vec<String> = (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let text = lines_drawn.join("\n");
+        assert!(text.contains(PHONE_IN_CONTROL), "{text}");
+        assert!(text.contains("Sized to 42×20"), "{text}");
+        assert!(text.contains(PHONE_TAKE_BACK), "{text}");
+
+        let inner = screen_rect(Rect::new(0, 0, 40, 12));
+        let button = phone_take_back_area(inner).unwrap();
+        let mut click_at = |x: u16, y: u16| {
+            layout.moused(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: x,
+                    row: y + TAB_BAR_ROWS,
+                    modifiers: KeyModifiers::empty(),
+                },
+                Spot {
+                    column: x,
+                    row: y + TAB_BAR_ROWS,
+                },
+                80,
+                None,
+            )
+        };
+        assert_eq!(
+            click_at(inner.x, inner.y),
+            Moused::Nothing,
+            "clicking outside the take-back button does not send mouse events to the terminal"
+        );
+        assert_eq!(
+            click_at(button.x, button.y),
+            Moused::TakeBack(terminal(11)),
+            "clicking the take-back button takes control back"
+        );
+        assert_eq!(
+            click_at(45, 2),
+            Moused::Focus(terminal(12)),
+            "clicking a sibling pane focuses it"
+        );
+
+        let compact = Rect::new(0, 0, 18, 4);
+        let mut compact_buffer = Buffer::empty(compact);
+        draw_phone_overlay(
+            &mut compact_buffer,
+            compact,
+            Size::of(30, 15).unwrap(),
+            true,
+        );
+        let compact_text: String = (0..compact.height)
+            .map(|y| {
+                (0..compact.width)
+                    .map(|x| compact_buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(compact_text.contains(PHONE_TAKE_BACK), "{compact_text}");
+        assert!(phone_take_back_area(compact).is_some());
+
+        let one_row = Rect::new(0, 0, 40, 1);
+        let one_row_button = phone_take_back_area(one_row).unwrap();
+        assert_eq!(
+            one_row_button,
+            Rect::new(0, 0, u16::try_from(PHONE_TAKE_BACK.width()).unwrap(), 1),
+            "a single-row compact pane sizes the take-back hit area to the button width"
+        );
+
+        let mut hosted = Layout::new(worktree(1), Some(key(1)));
+        let mut hosted_view = view(11, (0, 0, 40, 12), Some(1));
+        hosted_view.phone_size = Some(show_request::Size {
+            columns: 42,
+            rows: 20,
+        });
+        let laid_hosted = Laid::heard(show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 40,
+                rows: 12,
+            }),
+            views: vec![hosted_view],
+            shown: Some(show_response::laid::Shown::Tiled(11)),
+            version: None,
+        })
+        .unwrap();
+        assert_eq!(hosted.laid_out(laid_hosted), LaidOut::Shown);
+        assert!(
+            hosted.phone_controlled().is_none(),
+            "lune's own host terminal is not phone-controlled"
+        );
+        assert_eq!(
+            hosted.moused(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: button.x,
+                    row: button.y + TAB_BAR_ROWS,
+                    modifiers: KeyModifiers::empty(),
+                },
+                Spot {
+                    column: button.x,
+                    row: button.y + TAB_BAR_ROWS,
+                },
+                40,
+                None,
+            ),
+            Moused::Nothing,
+            "clicking on lune's own host terminal does not hit an undrawn take-back button"
+        );
     }
 }
