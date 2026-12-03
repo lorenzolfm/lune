@@ -14,7 +14,7 @@ use luned::links::Link;
 use crate::alerts::{Alert, Key, Sound};
 use crate::host::{Event, Events, ToLoop};
 use crate::notices::Level;
-use crate::peers::{self, Heard, Peers, Reaching, VoiceHeard, VoicePeers, VoiceReaching};
+use crate::peers::{self, Heard, Held, Peers, Reaching, VoiceHeard, VoicePeers, VoiceReaching};
 use crate::voiced::{self, Voiced};
 
 pub fn elsewhere() -> bool {
@@ -96,18 +96,21 @@ pub struct Desktop {
 }
 
 enum Listening<P> {
-    Bound { socket: PathBuf, peers: P },
-    Unbound,
+    Bound {
+        _lock: File,
+        socket: PathBuf,
+        peers: P,
+    },
+    Unbound {
+        _lock: Option<File>,
+    },
 }
 
 enum Role {
     Undecided,
     Elsewhere,
     Peer(Reaching),
-    Holder {
-        _lock: File,
-        listening: Listening<Peers>,
-    },
+    Holder(Listening<Peers>),
 }
 
 enum Voice {
@@ -116,7 +119,6 @@ enum Voice {
     Peer(VoiceReaching),
     Holder {
         voiced: Voiced,
-        _lock: File,
         listening: Listening<VoicePeers>,
     },
 }
@@ -262,39 +264,44 @@ impl Desktop {
 
     pub fn heard(&mut self, heard: Heard, focused: bool) -> Taken {
         match heard {
-            Heard::Holding(lock, folder) => {
+            Heard::Holding(held) => {
                 assert!(
                     !matches!(self.role, Role::Elsewhere),
                     "an elsewhere desktop never holds the lock"
                 );
                 assert!(
-                    !matches!(self.role, Role::Holder { .. }),
+                    !matches!(self.role, Role::Holder(_)),
                     "a desktop takes the lock once"
                 );
                 self.role = Role::Undecided;
-                let bound = folder.map_err(SocketLost::Folder).and_then(|folder| {
-                    let socket = folder.path().join(peers::SOCKET);
-                    match peers::listening(&socket, &self.events) {
-                        Ok(()) => Ok(socket),
-                        Err(error) => Err(SocketLost::Bind(socket, error)),
+                let (listening, order, clicks) = match held {
+                    Held::Folder(lock, folder) => {
+                        let socket = folder.path().join(peers::SOCKET);
+                        match peers::listening(&socket, &self.events) {
+                            Ok(()) => (
+                                Listening::Bound {
+                                    _lock: lock,
+                                    socket: socket.clone(),
+                                    peers: Peers::default(),
+                                },
+                                Some(socket),
+                                Ok(()),
+                            ),
+                            Err(error) => (
+                                Listening::Unbound { _lock: Some(lock) },
+                                None,
+                                Err(SocketLost::Bind(socket, error)),
+                            ),
+                        }
                     }
-                });
-                let (listening, order, clicks) = match bound {
-                    Ok(socket) => (
-                        Listening::Bound {
-                            socket: socket.clone(),
-                            peers: Peers::default(),
-                        },
-                        Some(socket),
-                        Ok(()),
+                    Held::Refused { lock, refusal } => (
+                        Listening::Unbound { _lock: lock },
+                        None,
+                        Err(SocketLost::Folder(refusal)),
                     ),
-                    Err(lost) => (Listening::Unbound, None, Err(lost)),
                 };
                 self.order(Order::Hold(order));
-                self.role = Role::Holder {
-                    _lock: lock,
-                    listening,
-                };
+                self.role = Role::Holder(listening);
                 Taken::Holding { clicks }
             }
             Heard::Peering(socket) => {
@@ -304,11 +311,7 @@ impl Desktop {
                 Taken::Unchanged
             }
             Heard::Peer(number, peered) => {
-                if let Role::Holder {
-                    listening: Listening::Bound { peers, .. },
-                    ..
-                } = &mut self.role
-                {
+                if let Role::Holder(Listening::Bound { peers, .. }) = &mut self.role {
                     peers.heard(number, peered);
                 }
                 Taken::Unchanged
@@ -318,7 +321,7 @@ impl Desktop {
 
     pub fn heard_voice(&mut self, heard: VoiceHeard) -> VoiceTaken {
         match heard {
-            VoiceHeard::Holding(voiced, lock, folder) => {
+            VoiceHeard::Holding(voiced, held) => {
                 if matches!(self.voice, Voice::Unavailable(_)) {
                     return VoiceTaken::Unchanged;
                 }
@@ -327,28 +330,30 @@ impl Desktop {
                     "a desktop takes the voice lock once"
                 );
                 self.voice = Voice::Undecided(voiced);
-                let bound = folder.map_err(SocketLost::Folder).and_then(|folder| {
-                    let socket = folder.path().join(peers::VOICE_SOCKET);
-                    match peers::listening_voice(voiced, &socket, &self.events) {
-                        Ok(()) => Ok(socket),
-                        Err(error) => Err(SocketLost::Bind(socket, error)),
+                let (listening, peers) = match held {
+                    Held::Folder(lock, folder) => {
+                        let socket = folder.path().join(peers::VOICE_SOCKET);
+                        match peers::listening_voice(voiced, &socket, &self.events) {
+                            Ok(()) => (
+                                Listening::Bound {
+                                    _lock: lock,
+                                    socket,
+                                    peers: VoicePeers::default(),
+                                },
+                                Ok(()),
+                            ),
+                            Err(error) => (
+                                Listening::Unbound { _lock: Some(lock) },
+                                Err(SocketLost::Bind(socket, error)),
+                            ),
+                        }
                     }
-                });
-                let (listening, peers) = match bound {
-                    Ok(socket) => (
-                        Listening::Bound {
-                            socket,
-                            peers: VoicePeers::default(),
-                        },
-                        Ok(()),
+                    Held::Refused { lock, refusal } => (
+                        Listening::Unbound { _lock: lock },
+                        Err(SocketLost::Folder(refusal)),
                     ),
-                    Err(lost) => (Listening::Unbound, Err(lost)),
                 };
-                self.voice = Voice::Holder {
-                    voiced,
-                    _lock: lock,
-                    listening,
-                };
+                self.voice = Voice::Holder { voiced, listening };
                 VoiceTaken::Holding { peers }
             }
             VoiceHeard::Peering(voiced, socket) => {
@@ -376,17 +381,14 @@ impl Desktop {
     pub fn focus(&mut self, focused: bool) {
         match &mut self.role {
             Role::Peer(reaching) => reaching.focus(focused),
-            Role::Holder {
-                listening: Listening::Bound { peers, .. },
-                ..
-            } if focused => peers.here(),
-            Role::Holder { .. } | Role::Undecided | Role::Elsewhere => {}
+            Role::Holder(Listening::Bound { peers, .. }) if focused => peers.here(),
+            Role::Holder(_) | Role::Undecided | Role::Elsewhere => {}
         }
     }
 
     #[cfg(all(test, not(feature = "voice")))]
     pub fn holds_lock(&self) -> bool {
-        matches!(self.role, Role::Holder { .. })
+        matches!(self.role, Role::Holder(_))
     }
 
     pub fn reads_aloud(&self) -> bool {
@@ -422,7 +424,7 @@ impl Desktop {
                 ..
             } => peers.dictating(),
             Voice::Holder {
-                listening: Listening::Unbound,
+                listening: Listening::Unbound { .. },
                 ..
             }
             | Voice::Peer(_)
@@ -439,25 +441,16 @@ impl Desktop {
 
     pub fn other_focus(&self) -> OtherFocus {
         match &self.role {
-            Role::Holder {
-                listening: Listening::Bound { peers, .. },
-                ..
-            } if peers.focused() => OtherFocus::Focused,
-            Role::Holder { .. } => OtherFocus::Unfocused,
+            Role::Holder(Listening::Bound { peers, .. }) if peers.focused() => OtherFocus::Focused,
+            Role::Holder(_) => OtherFocus::Unfocused,
             Role::Peer(_) | Role::Undecided | Role::Elsewhere => OtherFocus::Unknown,
         }
     }
 
     pub fn looks(&self) -> Vec<Key> {
         match &self.role {
-            Role::Holder {
-                listening: Listening::Bound { peers, .. },
-                ..
-            } => peers.looks(),
-            Role::Holder {
-                listening: Listening::Unbound,
-                ..
-            }
+            Role::Holder(Listening::Bound { peers, .. }) => peers.looks(),
+            Role::Holder(Listening::Unbound { .. })
             | Role::Peer(_)
             | Role::Undecided
             | Role::Elsewhere => Vec::new(),
@@ -466,14 +459,8 @@ impl Desktop {
 
     pub fn hand(&mut self, key: &Key) -> bool {
         match &mut self.role {
-            Role::Holder {
-                listening: Listening::Bound { peers, .. },
-                ..
-            } => peers.hand(key),
-            Role::Holder {
-                listening: Listening::Unbound,
-                ..
-            }
+            Role::Holder(Listening::Bound { peers, .. }) => peers.hand(key),
+            Role::Holder(Listening::Unbound { .. })
             | Role::Peer(_)
             | Role::Undecided
             | Role::Elsewhere => false,
@@ -482,14 +469,8 @@ impl Desktop {
 
     pub fn hand_goes(&mut self, going: &peers::Goes) -> bool {
         match &mut self.role {
-            Role::Holder {
-                listening: Listening::Bound { peers, .. },
-                ..
-            } => peers.hand_goes(going),
-            Role::Holder {
-                listening: Listening::Unbound,
-                ..
-            }
+            Role::Holder(Listening::Bound { peers, .. }) => peers.hand_goes(going),
+            Role::Holder(Listening::Unbound { .. })
             | Role::Peer(_)
             | Role::Undecided
             | Role::Elsewhere => false,
@@ -503,7 +484,7 @@ impl Desktop {
                 ..
             } => peers.nothing_to_read(number),
             Voice::Holder {
-                listening: Listening::Unbound,
+                listening: Listening::Unbound { .. },
                 ..
             }
             | Voice::Peer(_)
@@ -521,11 +502,7 @@ impl Drop for Desktop {
             drop(orders);
             let _ = worker.join();
         }
-        if let Role::Holder {
-            listening: Listening::Bound { socket, .. },
-            ..
-        } = &self.role
-        {
+        if let Role::Holder(Listening::Bound { socket, .. }) = &self.role {
             let _ = fs::remove_file(socket);
         }
         if let Voice::Holder {
@@ -1127,8 +1104,7 @@ mod tests {
         let lock = File::create(folder.path().join("voice.lock")).expect("a lock");
         let holder = desktop(Voice::Holder {
             voiced: voiced(),
-            _lock: lock,
-            listening: Listening::Unbound,
+            listening: Listening::Unbound { _lock: Some(lock) },
         });
         assert!(matches!(holder.reader(), Reader::This(_)));
         assert!(holder.reads());
@@ -1175,7 +1151,7 @@ mod tests {
         assert!(matches!(desktop.reader(), Reader::Another(_)));
         let lock = File::create(runtime.path().join("voice.lock")).expect("a lock");
         assert!(matches!(
-            desktop.heard_voice(VoiceHeard::Holding(voiced(), lock, Ok(runtime))),
+            desktop.heard_voice(VoiceHeard::Holding(voiced(), Held::Folder(lock, runtime))),
             VoiceTaken::Holding { peers: Ok(()) }
         ));
         assert!(
@@ -1244,7 +1220,13 @@ mod tests {
 
         let lock = File::create(folder.path().join("voice.lock")).expect("a lock");
         let refusal = luned::folder::Refusal::Open(folder.path().to_owned());
-        let taken = desktop.heard_voice(VoiceHeard::Holding(voiced(), lock, Err(refusal)));
+        let taken = desktop.heard_voice(VoiceHeard::Holding(
+            voiced(),
+            Held::Refused {
+                lock: Some(lock),
+                refusal,
+            },
+        ));
         assert!(
             matches!(
                 &taken,
@@ -1258,7 +1240,44 @@ mod tests {
         assert!(matches!(
             desktop.voice,
             Voice::Holder {
-                listening: Listening::Unbound,
+                listening: Listening::Unbound { _lock: Some(_) },
+                ..
+            }
+        ));
+
+        let (events, _heard) = crate::host::events();
+        let socket = folder.path().join("voice.sock");
+        let mut peered = Desktop {
+            serving: None,
+            role: Role::Undecided,
+            voice: Voice::Peer(VoiceReaching::to(voiced(), socket, events.to_loop())),
+            events,
+        };
+        let refusal = luned::folder::Refusal::Io(
+            folder.path().join("voice.lock"),
+            io::Error::other("lock unavailable"),
+        );
+        let taken = peered.heard_voice(VoiceHeard::Holding(
+            voiced(),
+            Held::Refused {
+                lock: None,
+                refusal,
+            },
+        ));
+        assert!(
+            matches!(
+                &taken,
+                VoiceTaken::Holding {
+                    peers: Err(SocketLost::Folder(folder::Refusal::Io(path, _)))
+                } if path.ends_with("voice.lock")
+            ),
+            "{taken:?}"
+        );
+        assert!(peered.reads_aloud());
+        assert!(matches!(
+            peered.voice,
+            Voice::Holder {
+                listening: Listening::Unbound { _lock: None },
                 ..
             }
         ));
@@ -1279,10 +1298,7 @@ mod tests {
         let lock = File::create(folder.path().join("lock")).expect("a lock");
         let socket = folder.path().join("nobody-hears.sock");
         let roles = [
-            Role::Holder {
-                _lock: lock,
-                listening: Listening::Unbound,
-            },
+            Role::Holder(Listening::Unbound { _lock: Some(lock) }),
             Role::Peer(Reaching::to(socket, false, events.to_loop())),
             Role::Undecided,
             Role::Elsewhere,
@@ -1308,13 +1324,11 @@ mod tests {
             events: events.clone(),
         };
         let lock = File::create(folder.path().join("alerts.lock")).expect("a lock");
-        let mut holder = desktop(Role::Holder {
+        let mut holder = desktop(Role::Holder(Listening::Bound {
             _lock: lock,
-            listening: Listening::Bound {
-                socket: folder.path().join("alerts.sock"),
-                peers: Peers::default(),
-            },
-        });
+            socket: folder.path().join("alerts.sock"),
+            peers: Peers::default(),
+        }));
         assert_eq!(holder.other_focus(), OtherFocus::Unfocused);
 
         let (peer_stream, _other) = std::os::unix::net::UnixStream::pair().expect("a socket pair");

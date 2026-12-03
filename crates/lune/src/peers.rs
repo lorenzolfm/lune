@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt as _;
@@ -15,6 +15,7 @@ use std::time::Duration;
 use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
 use lune_protocol::said::Said;
 use luned::{FolderNames, folder};
+use rustix::fs::{Mode, OFlags};
 
 use crate::alerts::Key;
 use crate::aloud::NothingToRead;
@@ -52,8 +53,17 @@ const _: () =
 const _: () =
     assert!("brief ".len() + SELECTED_BYTES.div_ceil(3) * 4 + "\n".len() <= LINE_BYTES as usize);
 
+#[derive(Debug)]
+pub enum Held {
+    Folder(File, folder::Folder),
+    Refused {
+        lock: Option<File>,
+        refusal: folder::Refusal,
+    },
+}
+
 pub enum Heard {
-    Holding(File, Result<folder::Folder, folder::Refusal>),
+    Holding(Held),
     Peering(PathBuf),
     Peer(u64, Peered),
 }
@@ -68,7 +78,7 @@ pub enum Peered {
 }
 
 pub enum VoiceHeard {
-    Holding(Voiced, File, Result<folder::Folder, folder::Refusal>),
+    Holding(Voiced, Held),
     Peering(Voiced, PathBuf),
     Peer(Voiced, u64, VoicePeered),
 }
@@ -295,6 +305,16 @@ pub fn wait_voice(voiced: Voiced, events: ToLoop, luned: PathBuf) {
     });
 }
 
+const LOCK_ATTEMPTS_MAX: usize = 16;
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    let flags = OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    rustix::fs::open(path, flags, mode)
+        .map(File::from)
+        .map_err(io::Error::from)
+}
+
 fn same_file(path: &Path, held: &File) -> bool {
     let Ok(live) = fs::symlink_metadata(path) else {
         return false;
@@ -305,23 +325,38 @@ fn same_file(path: &Path, held: &File) -> bool {
     live.dev() == held.dev() && live.ino() == held.ino()
 }
 
-fn take_lock(
+fn take_lock<P, H>(
     path: &Path,
     names: FolderNames,
     events: &ToLoop,
-    peering: impl FnOnce(PathBuf) -> Event,
-    holding: impl FnOnce(File, Result<folder::Folder, folder::Refusal>) -> Event,
-) -> Result<(), String> {
+    peering: P,
+    holding: H,
+) -> Result<(), String>
+where
+    P: FnOnce(PathBuf) -> Event,
+    H: FnOnce(Held) -> Event,
+{
     let mut peering = Some(peering);
-    loop {
-        let folder = folder::make(path).map_err(|refusal| refusal.to_string())?;
+    let fail = |peering: Option<P>, holding: H, refusal: folder::Refusal| {
+        if peering.is_some() {
+            return Err(refusal.to_string());
+        }
+        let _ = events.send(holding(Held::Refused {
+            lock: None,
+            refusal,
+        }));
+        Ok(())
+    };
+    for _ in 0..LOCK_ATTEMPTS_MAX {
+        let folder = match folder::make(path) {
+            Ok(folder) => folder,
+            Err(refusal) => return fail(peering, holding, refusal),
+        };
         let at = folder.path().join(names.lock());
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&at)
-            .map_err(|error| format!("{}: {error}", at.display()))?;
+        let lock = match open_lock(&at) {
+            Ok(lock) => lock,
+            Err(error) => return fail(peering, holding, folder::Refusal::Io(at, error)),
+        };
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -332,24 +367,39 @@ fn take_lock(
                 {
                     return Ok(());
                 }
-                lock.lock().map_err(|error| error.to_string())?;
+                if let Err(error) = lock.lock() {
+                    return fail(peering, holding, folder::Refusal::Io(at, error));
+                }
             }
-            Err(TryLockError::Error(error)) => return Err(error.to_string()),
+            Err(TryLockError::Error(error)) => {
+                return fail(peering, holding, folder::Refusal::Io(at, error));
+            }
         }
         match folder::make(path) {
             Ok(now) => {
                 if !same_file(&now.path().join(names.lock()), &lock) {
                     continue;
                 }
-                let _ = events.send(holding(lock, Ok(now)));
+                let _ = events.send(holding(Held::Folder(lock, now)));
                 return Ok(());
             }
             Err(refusal) => {
-                let _ = events.send(holding(lock, Err(refusal)));
+                let _ = events.send(holding(Held::Refused {
+                    lock: Some(lock),
+                    refusal,
+                }));
                 return Ok(());
             }
         }
     }
+    fail(
+        peering,
+        holding,
+        folder::Refusal::Io(
+            path.join(names.lock()),
+            io::Error::other("lock file kept changing"),
+        ),
+    )
 }
 
 fn take(path: &Path, events: &ToLoop) -> Result<(), String> {
@@ -358,7 +408,7 @@ fn take(path: &Path, events: &ToLoop) -> Result<(), String> {
         ALERTS,
         events,
         |socket| Event::Peers(Heard::Peering(socket)),
-        |lock, folder| Event::Peers(Heard::Holding(lock, folder)),
+        |held| Event::Peers(Heard::Holding(held)),
     )
 }
 
@@ -368,7 +418,7 @@ fn take_voice(voiced: Voiced, path: &Path, events: &ToLoop) -> Result<(), String
         VOICE,
         events,
         |socket| Event::VoicePeers(VoiceHeard::Peering(voiced, socket)),
-        |lock, folder| Event::VoicePeers(VoiceHeard::Holding(voiced, lock, folder)),
+        |held| Event::VoicePeers(VoiceHeard::Holding(voiced, held)),
     )
 }
 
@@ -1402,10 +1452,7 @@ mod tests {
         });
     }
 
-    fn held_after_waiting(
-        path: &Path,
-        change: impl FnOnce(),
-    ) -> (File, Result<folder::Folder, folder::Refusal>) {
+    fn held_after_waiting(path: &Path, change: impl FnOnce()) -> Held {
         let another =
             File::create(folder::make(path).expect("a folder").path().join(LOCK)).expect("a lock");
         another.try_lock().expect("another holds it");
@@ -1417,7 +1464,7 @@ mod tests {
         change();
         drop(another);
         match lune_waits::heard("it comes to hold the lock", &heard) {
-            Event::Peers(Heard::Holding(lock, folder)) => (lock, folder),
+            Event::Peers(Heard::Holding(held)) => held,
             _ => panic!("it holds the lock"),
         }
     }
@@ -1431,11 +1478,10 @@ mod tests {
             .join("lune");
 
         let gone = || fs::remove_dir_all(&folder).expect("it goes");
-        let (held, remade) = held_after_waiting(&folder, gone);
-        assert!(
-            matches!(&remade, Ok(now) if now.path() == real),
-            "{remade:?}"
-        );
+        let Held::Folder(held, remade) = held_after_waiting(&folder, gone) else {
+            panic!("remaking the folder holds its lock");
+        };
+        assert_eq!(remade.path(), real);
         assert!(folder.is_dir(), "it makes the folder again");
 
         let (events, second_heard) = crate::host::events();
@@ -1454,15 +1500,60 @@ mod tests {
                 "the second lune takes the lock once released",
                 &second_heard
             ),
-            Event::Peers(Heard::Holding(_, Ok(_)))
+            Event::Peers(Heard::Holding(Held::Folder(_, _)))
         ));
 
         let open = || {
             fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("it opens");
         };
-        let (_lock, refused) = held_after_waiting(&folder, open);
+        let refused = held_after_waiting(&folder, open);
         assert!(
-            matches!(&refused, Err(folder::Refusal::Open(path)) if path == &folder),
+            matches!(
+                &refused,
+                Held::Refused {
+                    lock: Some(_),
+                    refusal: folder::Refusal::Open(path),
+                } if path == &folder
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_symlink_lock_is_refused_without_following_or_spinning() {
+        let root = tempfile::tempdir().expect("a folder");
+        let folder = root.path().join("lune");
+        let made = folder::make(&folder).expect("a folder");
+        let target = root.path().join("outside");
+        std::os::unix::fs::symlink(&target, made.path().join(LOCK)).expect("a symlink");
+
+        let (events, _heard) = crate::host::events();
+        let result = take(&folder, &events.to_loop());
+        assert!(result.is_err(), "a symlink lock is refused");
+        assert!(
+            !target.exists(),
+            "refusing a symlink lock does not create its target"
+        );
+    }
+
+    #[test]
+    fn a_retry_failure_after_peering_still_delivers_holding_refusal() {
+        let root = tempfile::tempdir().expect("a folder");
+        let folder = root.path().join("lune");
+        let replaced_with_dir = || {
+            let lock = folder.join(LOCK);
+            fs::remove_file(&lock).expect("lock removed");
+            fs::create_dir(&lock).expect("directory replaces lock");
+        };
+        let refused = held_after_waiting(&folder, replaced_with_dir);
+        assert!(
+            matches!(
+                &refused,
+                Held::Refused {
+                    lock: None,
+                    refusal: folder::Refusal::Io(path, _),
+                } if path.ends_with(LOCK)
+            ),
             "{refused:?}"
         );
     }
@@ -1524,7 +1615,10 @@ mod tests {
         take_voice(voiced(), &folder, &events.to_loop()).expect("voice lock succeeds");
         let event = lune_waits::heard("it holds the voice lock", &heard);
         assert!(
-            matches!(event, Event::VoicePeers(VoiceHeard::Holding(_, _, Ok(_)))),
+            matches!(
+                event,
+                Event::VoicePeers(VoiceHeard::Holding(_, Held::Folder(_, _)))
+            ),
             "holding alerts.lock must not block acquiring voice.lock"
         );
     }

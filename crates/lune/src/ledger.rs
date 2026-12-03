@@ -264,11 +264,17 @@ impl<M: Mark> Ledger<M> {
     pub fn set(&mut self, mark: M, moment: Option<SystemTime>) -> bool {
         let mut lost = false;
         if let Backing::Through {
-            dir, unfinished, ..
+            dir,
+            unfinished,
+            leftovers,
         } = &self.backing
             && let Err(why) = write(dir, unfinished, mark, moment)
         {
+            let had_leftovers = !leftovers.is_empty();
             self.backing = Backing::Lost(why);
+            if had_leftovers {
+                self.marks.kept_changed();
+            }
             lost = true;
         }
         self.marks.set(mark, moment);
@@ -630,6 +636,34 @@ mod tests {
         assert_eq!(
             Ledger::within(scratch.path().to_owned()).get(key(10, 1)),
             Some(at(5))
+        );
+    }
+
+    #[test]
+    fn losing_a_ledger_with_leftovers_advances_its_kept_revision() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::within(scratch.path().to_owned());
+        ledger.set(key(10, 1), Some(at(5)));
+        let half = scratch
+            .path()
+            .join(format!("{}.{}", key(30, 1).name(), state::unfinished()));
+        fs::write(&half, "5").unwrap();
+        ledger.reload();
+        assert_eq!(
+            ledger.kept().collect::<BTreeSet<_>>(),
+            BTreeSet::from([key(10, 1), key(30, 1)])
+        );
+        let revision = ledger.kept_revision();
+
+        let before = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        assert!(ledger.set(key(10, 1), Some(before)));
+        assert_eq!(
+            ledger.kept().collect::<BTreeSet<_>>(),
+            BTreeSet::from([key(10, 1)])
+        );
+        assert!(
+            ledger.kept_revision() > revision,
+            "dropping leftovers when a ledger is lost advances kept_revision"
         );
     }
 }

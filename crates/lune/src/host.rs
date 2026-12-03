@@ -10500,7 +10500,7 @@ mod tests {
         let folder = luned::folder::make(&state.path().join("lune")).unwrap();
         let lock = std::fs::File::create(folder.path().join("alerts.lock")).unwrap();
         app.handle_at(
-            Event::Peers(peers::Heard::Holding(lock, Ok(folder))),
+            Event::Peers(peers::Heard::Holding(peers::Held::Folder(lock, folder))),
             &mut terminal,
             now,
         )
