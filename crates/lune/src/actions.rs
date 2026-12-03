@@ -252,16 +252,14 @@ impl Shortcut {
 pub enum Placement {
     Leaf {
         domain: Domain,
-        sidebar: Option<char>,
         chord: Option<Chord>,
     },
     Sub {
         domain: Domain,
         key: char,
         chord: Option<Chord>,
-        sidebar: Option<char>,
     },
-    Sidebar(char),
+    Sidebar(Command),
     Pasted(char),
     Global(Chord),
 }
@@ -292,6 +290,7 @@ actions! {
     RenameTerminal,
     ReviveTerminal,
     NewWelcome,
+    UnreadTerminal,
     Worktrees,
     NewWorktree,
     OpenWorktree,
@@ -329,6 +328,7 @@ actions! {
     ExplainLast,
     NewBrowser,
     CloseBrowser,
+    UnreadBrowser,
     BriefEvery,
     BriefThis,
     BriefHighlighted,
@@ -350,7 +350,6 @@ actions! {
     Shrink,
     Quit,
     Search,
-    Unread,
     NeedsYou,
     Reorder,
     LogOpen,
@@ -381,11 +380,44 @@ pub enum Command {
 }
 
 impl Command {
+    pub const ALL: [Command; 6] = [
+        Command::Search,
+        Command::Unread,
+        Command::NeedsYou,
+        Command::Reorder,
+        Command::Dismiss,
+        Command::Quit,
+    ];
+
+    #[must_use]
+    pub const fn key(self) -> char {
+        match self {
+            Command::Search => '/',
+            Command::Unread => 'u',
+            Command::NeedsYou => 'n',
+            Command::Reorder => 'v',
+            Command::Dismiss => DISMISS,
+            Command::Quit => QUIT,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Command::Search => "Search",
+            Command::Unread => "Unread",
+            Command::NeedsYou => "Nearest that needs you",
+            Command::Reorder => "Reorder",
+            Command::Dismiss => "Dismiss notice",
+            Command::Quit => "Quit",
+        }
+    }
+
     #[must_use]
     pub const fn of(action: Action) -> Option<Command> {
         match action {
             Action::Search => Some(Command::Search),
-            Action::Unread => Some(Command::Unread),
+            Action::UnreadTerminal | Action::UnreadBrowser => Some(Command::Unread),
             Action::NeedsYou => Some(Command::NeedsYou),
             Action::Reorder => Some(Command::Reorder),
             Action::Dismiss => Some(Command::Dismiss),
@@ -453,26 +485,6 @@ const fn sub(
             domain,
             key,
             chord: None,
-            sidebar: None,
-        },
-    )
-}
-
-const fn sub_sidebar(
-    domain: Domain,
-    key: char,
-    sidebar: char,
-    name: &'static str,
-    keywords: &'static [&'static str],
-) -> Spec {
-    spec(
-        name,
-        keywords,
-        Placement::Sub {
-            domain,
-            key,
-            chord: None,
-            sidebar: Some(sidebar),
         },
     )
 }
@@ -491,23 +503,16 @@ const fn sub_chord(
             domain,
             key,
             chord: Some(chord),
-            sidebar: None,
         },
     )
 }
 
-const fn leaf(
-    domain: Domain,
-    sidebar: Option<char>,
-    name: &'static str,
-    keywords: &'static [&'static str],
-) -> Spec {
+const fn leaf(domain: Domain, name: &'static str, keywords: &'static [&'static str]) -> Spec {
     spec(
         name,
         keywords,
         Placement::Leaf {
             domain,
-            sidebar,
             chord: None,
         },
     )
@@ -552,6 +557,9 @@ impl Action {
                 "Welcome",
                 &["home", "start", "greeting"],
             ),
+            Action::UnreadTerminal => {
+                sub(Domain::Terminal, 'm', "Unread", &["mark", "read", "dot"])
+            }
             Action::Worktrees => sub_chord(
                 Domain::Worktree,
                 's',
@@ -685,7 +693,7 @@ impl Action {
             Action::ReviewFromLink => {
                 sub(Domain::Review, 'l', "From link…", &["url", "pr", "pull"])
             }
-            Action::Ask => leaf(Domain::Ask, None, "Ask", &["question", "chat"]),
+            Action::Ask => leaf(Domain::Ask, "Ask", &["question", "chat"]),
             Action::FileIssue => sub(
                 Domain::Issue,
                 'f',
@@ -739,6 +747,7 @@ impl Action {
                 &["url", "page", "site", "http"],
             ),
             Action::CloseBrowser => sub(Domain::Browser, 'd', "Close", &["kill", "exit", "end"]),
+            Action::UnreadBrowser => sub(Domain::Browser, 'u', "Unread", &["mark", "read", "dot"]),
             Action::BriefEvery => sub(Domain::Brief, 'e', "Every session", &["summary", "all"]),
             Action::BriefThis => sub(Domain::Brief, 't', "This session", &["summary", "project"]),
             Action::BriefHighlighted => sub(
@@ -816,23 +825,24 @@ impl Action {
                 "Shrink",
                 &["resize", "smaller"],
             ),
-            Action::Quit => leaf(
-                Domain::Quit,
-                Some(QUIT),
-                "Quit",
-                &["detach", "exit", "leave"],
+            Action::Quit => leaf(Domain::Quit, "Quit", &["detach", "exit", "leave"]),
+            Action::Search => spec(
+                "Search",
+                &["find", "filter"],
+                Placement::Sidebar(Command::Search),
             ),
-            Action::Search => spec("Search", &["find", "filter"], Placement::Sidebar('/')),
-            Action::Unread => spec("Unread", &["mark", "read", "dot"], Placement::Sidebar('u')),
             Action::NeedsYou => spec(
                 "Nearest that needs you",
                 &["waiting", "jump", "attention", "blocked"],
-                Placement::Sidebar('n'),
+                Placement::Sidebar(Command::NeedsYou),
             ),
-            Action::Reorder => spec("Reorder", &["move", "select"], Placement::Sidebar('v')),
-            Action::Dismiss => sub_sidebar(
+            Action::Reorder => spec(
+                "Reorder",
+                &["move", "select"],
+                Placement::Sidebar(Command::Reorder),
+            ),
+            Action::Dismiss => sub(
                 Domain::Log,
-                DISMISS,
                 DISMISS,
                 "Dismiss notice",
                 &["warning", "error", "clear", "next", "toast"],
@@ -980,25 +990,10 @@ impl Action {
 
     #[must_use]
     pub const fn sidebar_key(self) -> Option<char> {
-        match self.placement() {
-            Placement::Sidebar(key)
-            | Placement::Leaf {
-                sidebar: Some(key), ..
-            }
-            | Placement::Sub {
-                sidebar: Some(key), ..
-            } => Some(key),
-            Placement::Leaf { sidebar: None, .. }
-            | Placement::Sub { sidebar: None, .. }
-            | Placement::Pasted(_)
-            | Placement::Global(_) => None,
+        match Command::of(self) {
+            Some(command) => Some(command.key()),
+            None => None,
         }
-    }
-
-    pub fn sidebar() -> impl Iterator<Item = (Action, char)> {
-        Action::ALL
-            .into_iter()
-            .filter_map(|action| Some((action, action.sidebar_key()?)))
     }
 
     pub fn pasted() -> impl Iterator<Item = (Action, char)> {
@@ -1045,6 +1040,21 @@ const fn chord_eq(a: Chord, b: Chord) -> bool {
         _ => false,
     };
     code_eq && a.1.bits() == b.1.bits()
+}
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
 }
 
 const fn pasted_key(key: char) -> bool {
@@ -1152,10 +1162,21 @@ const _: () = {
     let mut a = 0;
     while a < Action::ALL.len() {
         let action = Action::ALL[a];
-        assert!(
-            action.sidebar_key().is_some() == Command::of(action).is_some(),
-            "sidebar commands match Command::of"
-        );
+        if let Placement::Sidebar(command) = action.placement() {
+            let Some(mapped) = Command::of(action) else {
+                panic!("a sidebar-only action maps to its Command");
+            };
+            assert!(
+                mapped as u8 == command as u8,
+                "a sidebar-only action maps to the same Command"
+            );
+        }
+        if let Some(command) = Command::of(action) {
+            assert!(
+                str_eq(action.name(), command.name()),
+                "every action mapped to a Command shares its name"
+            );
+        }
         if let Placement::Pasted(key) = action.placement() {
             assert!(pasted_key(key), "a pasted action uses a Pasted key");
         }
@@ -1186,16 +1207,33 @@ const _: () = {
                 b += 1;
             }
         }
-        if let Some(key) = action.sidebar_key() {
-            let mut b = a + 1;
-            while b < Action::ALL.len() {
-                if let Some(other) = Action::ALL[b].sidebar_key() {
-                    assert!(key != other, "sidebar command keys are unique");
-                }
-                b += 1;
-            }
-        }
         a += 1;
+    }
+
+    let mut c = 0;
+    while c < Command::ALL.len() {
+        let command = Command::ALL[c];
+        assert!(!command.name().is_empty(), "every Command has a name");
+        let mut d = c + 1;
+        while d < Command::ALL.len() {
+            assert!(
+                command.key() != Command::ALL[d].key(),
+                "sidebar command keys are unique"
+            );
+            d += 1;
+        }
+        let mut mapped = false;
+        let mut a = 0;
+        while a < Action::ALL.len() {
+            if let Some(of) = Command::of(Action::ALL[a])
+                && of as u8 == command as u8
+            {
+                mapped = true;
+            }
+            a += 1;
+        }
+        assert!(mapped, "every Command is backed by at least one Action");
+        c += 1;
     }
 
     let mut p = 0;

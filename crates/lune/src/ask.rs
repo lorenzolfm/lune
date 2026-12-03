@@ -1262,7 +1262,7 @@ fn highlighted(context: &Context) -> String {
 mod tests {
 
     use super::*;
-    use crate::menu::{Cwd, Folder, Ran, ViewKind, ViewRow};
+    use crate::menu::{Folder, Ran, ShelvedTerminal, ViewRow};
     use crate::sidebar::{Listed, ProjectRow, ViewPlace};
 
     fn project_on(on: Machine) -> Context {
@@ -1285,18 +1285,18 @@ mod tests {
         let place = ViewPlace::new_in("lune", 3, 1, 4);
         let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
         let branch = lune_protocol::said::Said::new("feat/ask".to_owned());
-        let row = ViewRow {
-            kind: ViewKind::Terminal {
-                key: place.view().terminal_key().unwrap(),
-                id: None,
-                ran: Ran::Unhooked,
-            },
-            cwd: Cwd::of(Some(dir.clone()), |dir| Folder {
-                dir,
-                branch: branch.clone(),
-                repository: None,
-                pull_request: None,
-                issue: None,
+        let row = ViewRow::Terminal {
+            key: place.view().terminal_key().unwrap(),
+            ran: Ran::Unhooked,
+            shelved: Some(ShelvedTerminal {
+                id: lune_domain::projects::ViewId::of(4).unwrap(),
+                folder: Box::new(Folder {
+                    dir: dir.clone(),
+                    branch: branch.clone(),
+                    repository: None,
+                    pull_request: None,
+                    issue: None,
+                }),
             }),
         };
         let worktree = menu::WorktreeRow {
@@ -1617,9 +1617,9 @@ mod tests {
                 arranged: None,
                 flow: None,
             },
-            menu::ViewRow {
-                kind: menu::ViewKind::Browser(lune_domain::projects::ViewId::of(30).unwrap()),
-                cwd: menu::Cwd::At(Box::new(menu::Folder {
+            menu::ViewRow::Browser {
+                id: lune_domain::projects::ViewId::of(30).unwrap(),
+                shelved: Some(Box::new(menu::Folder {
                     dir,
                     branch,
                     repository: None,

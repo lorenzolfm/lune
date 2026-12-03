@@ -539,6 +539,33 @@ mod tests {
     }
 
     #[test]
+    fn where_an_exiting_process_runs_is_read_or_gone_never_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        for _ in 0..64 {
+            let mut child = Command::new("true").current_dir(&dir).spawn().unwrap();
+            let pid = child.id();
+            lune_waits::eventually("exiting process becomes gone", || {
+                for _ in 0..64 {
+                    match super::cwd(pid) {
+                        Ok(cwd) => {
+                            assert_eq!(cwd, dir);
+                            thread::yield_now();
+                        }
+                        Err(super::Unread::Gone) => return Some(()),
+                        Err(super::Unread::Failed(why)) => {
+                            panic!("exiting process {pid} reported Failed instead of Gone: {why}");
+                        }
+                    }
+                }
+                None
+            });
+            let status = child.wait().unwrap();
+            assert!(status.success(), "{status}");
+        }
+    }
+
+    #[test]
     fn the_files_a_process_holds_open_read_while_it_runs_and_are_gone_once_it_ended() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().canonicalize().unwrap();

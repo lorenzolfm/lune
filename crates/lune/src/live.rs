@@ -10,7 +10,7 @@ pub const GONE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Lists {
-    projects: HashMap<Session, (Machine, HashSet<ViewId>)>,
+    projects: HashMap<Session, HashMap<Machine, HashSet<ViewId>>>,
     unsure: HashSet<Machine>,
 }
 
@@ -23,7 +23,9 @@ impl Lists {
     ) {
         for (session, views) in sessions {
             self.projects
-                .insert(session, (machine.clone(), views.into_iter().collect()));
+                .entry(session)
+                .or_default()
+                .insert(machine.clone(), views.into_iter().collect());
         }
         if !whole {
             self.unsure.insert(machine.clone());
@@ -39,27 +41,48 @@ fn gone_at(since: Instant) -> Instant {
     since + GONE
 }
 
+pub enum Heard<'a> {
+    Live(Vec<&'a Machine>),
+    Missing(Vec<&'a Machine>),
+    Unlisted,
+}
+
 pub trait Runs: Mark {
-    fn heard(self, live: &Lists) -> Option<(&Machine, bool)>;
+    fn heard(self, live: &Lists) -> Heard<'_>;
 }
 
 impl Runs for Session {
-    fn heard(self, live: &Lists) -> Option<(&Machine, bool)> {
-        live.projects.get(&self).map(|(machine, _)| (machine, true))
+    fn heard(self, live: &Lists) -> Heard<'_> {
+        match live.projects.get(&self) {
+            Some(machines) if !machines.is_empty() => Heard::Live(machines.keys().collect()),
+            _ => Heard::Unlisted,
+        }
     }
 }
 
 impl Runs for Key {
-    fn heard(self, live: &Lists) -> Option<(&Machine, bool)> {
-        let (machine, views) = live.projects.get(&self.session)?;
-        Some((machine, views.contains(&self.view)))
+    fn heard(self, live: &Lists) -> Heard<'_> {
+        let Some(machines) = live.projects.get(&self.session) else {
+            return Heard::Unlisted;
+        };
+        let on: Vec<&Machine> = machines
+            .iter()
+            .filter_map(|(machine, views)| views.contains(&self.view).then_some(machine))
+            .collect();
+        if !on.is_empty() {
+            Heard::Live(on)
+        } else if !machines.is_empty() {
+            Heard::Missing(machines.keys().collect())
+        } else {
+            Heard::Unlisted
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct Missing<R> {
     since: BTreeMap<R, Instant>,
-    ran_on: BTreeMap<R, Machine>,
+    ran_on: BTreeMap<R, HashSet<Machine>>,
 }
 
 impl<R> Default for Missing<R> {
@@ -85,15 +108,22 @@ impl<R: Runs> Missing<R> {
         };
         let mut gone = BTreeSet::new();
         for mark in kept {
-            if let Some((machine, listed)) = mark.heard(live) {
-                self.ran_on.insert(*mark, machine.clone());
-                if listed {
+            match mark.heard(live) {
+                Heard::Live(machines) => {
+                    self.ran_on
+                        .insert(*mark, machines.into_iter().cloned().collect());
                     self.since.remove(mark);
                     continue;
                 }
+                Heard::Missing(machines) => {
+                    self.ran_on
+                        .entry(*mark)
+                        .or_insert_with(|| machines.into_iter().cloned().collect());
+                }
+                Heard::Unlisted => {}
             }
             let unsure = match self.ran_on.get(mark) {
-                Some(machine) => live.unsure.contains(machine),
+                Some(machines) => machines.iter().any(|machine| live.unsure.contains(machine)),
                 None => !live.unsure.is_empty(),
             };
             if unsure {
@@ -162,6 +192,51 @@ mod tests {
         assert_eq!(
             missing.gone(&kept, Some(&forgotten), start + GONE * 3),
             kept
+        );
+    }
+
+    #[test]
+    fn overlapping_sessions_across_machines_keep_each_machines_views() {
+        let (here, vps) = (Machine::Local, Machine::Remote("me@vps".parse().unwrap()));
+        let shared = session(1);
+        let key = |view: u64| Key {
+            session: shared,
+            view: ViewId::of(view).unwrap(),
+        };
+        let (both_have, only_local, closed) = (key(1), key(2), key(3));
+        let kept = BTreeSet::from([both_have, only_local, closed]);
+        let mut missing = Missing::default();
+        let start = Instant::now();
+
+        let mut live = Lists::default();
+        live.lists(
+            &here,
+            [(shared, [ViewId::of(1).unwrap(), ViewId::of(2).unwrap()])],
+            true,
+        );
+        live.lists(&vps, [(shared, [ViewId::of(1).unwrap()])], true);
+
+        assert!(missing.gone(&kept, Some(&live), start).is_empty());
+        assert_eq!(
+            missing.gone(&kept, Some(&live), start + GONE),
+            BTreeSet::from([closed]),
+            "a remote project with the same id does not overwrite local views"
+        );
+
+        let kept = BTreeSet::from([both_have, only_local]);
+        let mut vps_away = Lists::default();
+        vps_away.lists(&here, [(shared, [ViewId::of(2).unwrap()])], true);
+        vps_away.unreached(&vps);
+        assert!(
+            missing
+                .gone(&kept, Some(&vps_away), start + GONE * 2)
+                .is_empty()
+        );
+        assert!(
+            missing
+                .gone(&kept, Some(&vps_away), start + GONE * 3)
+                .is_empty(),
+            "a view that also ran on an unreached remote stays kept until it is reached"
         );
     }
 }

@@ -4974,7 +4974,7 @@ impl App {
                 agent,
             } => {
                 self.give(self.pane.side(), None, wall);
-                let asked = self.sidebar.act_in_menu(&context, action, agent);
+                let asked = self.sidebar.act_in_menu(&context, action, agent, wall);
                 self.follow(asked, now);
             }
             Picked::Pull {
@@ -7337,9 +7337,9 @@ mod tests {
     fn float_sweep(app: &mut App, context: &menu::Context) {
         use crate::actions::Action;
         let agent = app.sidebar.agent_for(context);
-        let asked = app
-            .sidebar
-            .act_in_menu(context, Action::DeleteMerged, agent);
+        let asked =
+            app.sidebar
+                .act_in_menu(context, Action::DeleteMerged, agent, SystemTime::UNIX_EPOCH);
         assert!(matches!(asked, Asked::Prunes { .. }), "{asked:?}");
         assert!(app.sidebar.floating_waits());
     }
@@ -10723,5 +10723,158 @@ mod tests {
             app.heed_seen_copy(Heeded::Copy(excerpt)),
             Heeded::Copy(ref kept) if &**kept == "from pane"
         ));
+    }
+
+    #[test]
+    fn palette_from_a_view_runs_unread_and_pr_actions_without_moving_focus_to_the_sidebar() {
+        use lune_domain::projects::Arranged;
+        use lune_protocol::github::{PullPage, PullRequest, State};
+
+        use crate::actions::PALETTE;
+        use crate::sidebar::{RightTarget, Seat, SeatedLayout, Sitting};
+
+        lune_protocol::stamp!();
+        let (mut terminal, _written) = test_terminal(100, 30);
+        let (mut app, _inbox, _state) = test_app(100, 30);
+        let now = Moment::now();
+
+        let mut host = busy_host(2, "work");
+        let pull_request = PullRequest {
+            page: PullPage::parse("https://github.com/lorenzolfm/lune/pull/567").unwrap(),
+            state: State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        host.pull_requests.push(pull_request.to_api("/w/lune"));
+        app.handle_at(Event::Daemon(Ok(host)), &mut terminal, now)
+            .unwrap();
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.sidebar.sit(
+            Seat {
+                on: Machine::Local,
+                project: ProjectId::of(1).unwrap(),
+                at: Sitting::Worktree {
+                    worktree,
+                    layout: SeatedLayout::Live {
+                        arranged: Arranged::Tabs,
+                        version: None,
+                        view: Some(ViewKey::terminal(1)),
+                    },
+                },
+            },
+            now.system,
+        );
+        app.give(SplitSide::Session, None, now.system);
+        assert_eq!(app.pane.side(), SplitSide::Session);
+        assert!(app.context().view_row().is_some());
+
+        let open_palette = |app: &mut App, terminal: &mut TestTerminal| {
+            press_key(app, terminal, PALETTE.0, PALETTE.1, now);
+            assert!(matches!(app.over, Some(Over::Picker(_))));
+        };
+        let type_word = |app: &mut App, terminal: &mut TestTerminal, word: &str| {
+            for c in word.chars() {
+                press_key(app, terminal, KeyCode::Char(c), KeyModifiers::NONE, now);
+            }
+        };
+
+        open_palette(&mut app, &mut terminal);
+        type_word(&mut app, &mut terminal, "unread");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        type_word(&mut app, &mut terminal, "unread");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.over.is_none(), "running Unread closes the palette");
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session,
+            "running Unread from a view keeps keys in the views"
+        );
+        let status =
+            app.sidebar
+                .status_bar(&RightTarget::None, None, None, false, true, now.system);
+        assert_eq!(
+            status.tallies.unread, 1,
+            "the focused view is marked unread"
+        );
+
+        open_palette(&mut app, &mut terminal);
+        type_word(&mut app, &mut terminal, "git");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        type_word(&mut app, &mut terminal, "yank pr");
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.over.is_none());
+        assert_eq!(
+            app.pane.side(),
+            SplitSide::Session,
+            "running Yank PR link from a view keeps keys in the views"
+        );
+        match app.clip_pending.take() {
+            Some(Clip::Link(link)) => {
+                assert_eq!(link.url(), "https://github.com/lorenzolfm/lune/pull/567");
+            }
+            other => panic!("expected PR link copied: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unplaced_palette_runs_quit_from_an_empty_app() {
+        use crate::actions::PALETTE;
+
+        let (mut terminal, _written) = test_terminal(100, 30);
+        let (mut app, _inbox, _state) = test_app(100, 30);
+        let now = Moment::now();
+        assert!(app.pane.right().is_none());
+        assert_eq!(
+            app.context(),
+            menu::Context::of_machine(Machine::Local, Origin::Sidebar)
+        );
+
+        press_key(&mut app, &mut terminal, PALETTE.0, PALETTE.1, now);
+        assert!(matches!(app.over, Some(Over::Picker(_))));
+        for c in "quit".chars() {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+        }
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.quit_asked, "Quit runs from an unplaced palette");
     }
 }

@@ -114,11 +114,13 @@ commands. When they ask you for one, tell them which:
   project (Ctrl+r also renames the highlighted row in `Super j` and `Super o`).
 - **Terminal** => "Open" (`t o`) opens a shell beside the terminal they are on;
   **Terminal** => "Revive" (`Super T`, or `t u`) reopens the most recently
-  closed terminal; **Terminal** => "Close" (`t d`), **Worktree** => "Close"
-  (`w d`) and **Project** => "Close" (`p d`) end the shells and agents in them.
+  closed terminal; **Terminal** => "Unread" (`t m`) marks or clears the unread
+  dot on the focused terminal; **Terminal** => "Close" (`t d`), **Worktree** =>
+  "Close" (`w d`) and **Project** => "Close" (`p d`) end the shells and agents
+  in them.
 - "Browser" (`o`) opens an embedded browser view on a URL (or its start page);
-  when focused on a browser view, it offers "Open…" (`o o`) and "Close"
-  (`o d`).
+  when focused on a browser view, it offers "Open…" (`o o`), "Close" (`o d`) and
+  "Unread" (`o u`).
 - "Agent" (`c`) starts "/tigerstyle" (`c t`) or
   "/make-illegal-states-unrepresentable" (`c m`), searches any other skill with
   "Search skills…" (`c /`), switches agents (`Ctrl b` / `c s`), or runs "Fix
