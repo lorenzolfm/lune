@@ -49,12 +49,24 @@ const NOT_AT_HEAD: &str = "its HEAD is not its pull request's head";
 const MAIN: &str = "it is the repository's main worktree";
 const LOCKED: &str = "it is locked";
 const HOLDS_ANOTHER: &str = "another worktree is in it";
+const UNSAFE_PATH: &str = "its path overlaps the repository's git directory";
 const CHANGED: &str = "it has modified or untracked files";
 const A_VIEW: &str = "it has a view";
 const AN_AGENT: &str = "an agent works in it";
 const A_LUNE: &str = "a lune runs from it";
 const DEFAULT: &str = "it is the default branch";
 const PANICKED: &str = "what asked about it panicked";
+
+const GIT_METADATA_DIRS: &[&str] = &[
+    "branches",
+    "hooks",
+    "info",
+    "logs",
+    "modules",
+    "objects",
+    "refs",
+    "worktrees",
+];
 
 mod names {
     use std::fmt;
@@ -405,6 +417,7 @@ impl Occupied {
         })
     }
 
+    #[cfg(test)]
     fn why_in(&self, folder: &Path) -> Option<&'static str> {
         let real = fs::canonicalize(folder).ok();
         self.why_in_real(folder, real.as_deref())
@@ -606,9 +619,9 @@ fn holds_another(listed: &Listed, all: &[Listed]) -> bool {
 fn stays(
     listed: &Listed,
     all: &[Listed],
+    common: &Directory,
     head: &GitOid,
     occupied: &Occupied,
-    real: Option<&Path>,
 ) -> Result<Option<&'static str>, String> {
     if listed.head() != Some(head) {
         return Ok(Some(NOT_AT_HEAD));
@@ -622,14 +635,16 @@ fn stays(
     if holds_another(listed, all) {
         return Ok(Some(HOLDS_ANOTHER));
     }
+    let real = match verify_worktree_path_safe(common, &listed.path) {
+        Ok(real) => real,
+        Err(PathRefusal::Unsafe(_)) => return Ok(Some(UNSAFE_PATH)),
+        Err(PathRefusal::Io(why)) => return Err(why),
+    };
     if !clean(&listed.path)? {
         return Ok(Some(CHANGED));
     }
     let folder = Path::new(listed.path.as_str());
-    Ok(match real {
-        Some(real) => occupied.why_in_real(folder, Some(real)),
-        None => occupied.why_in(folder),
-    })
+    Ok(occupied.why_in_real(folder, Some(&real)))
 }
 
 fn at_once<T: Sync, S, R: Send>(
@@ -1032,7 +1047,7 @@ fn sorted_out<'a>(
             on.listed.path.as_str().to_owned(),
             pulled.pull_request.number(),
         );
-        let why = match stays(on.listed, all, &pulled.head, occupied, None) {
+        let why = match stays(on.listed, all, common, &pulled.head, occupied) {
             Ok(why) => why,
             Err(why) => {
                 plan.unasked.push(Unasked { folder, why });
@@ -1132,74 +1147,119 @@ impl AgreedPlan {
     }
 }
 
-fn assert_worktree_path_lexical(common: &Directory, folder: &Directory) {
-    let path = Path::new(folder.as_str());
-    let common_path = Path::new(common.as_str());
-    assert!(
-        !path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir)),
-        "worktree path to delete contains parent traversal: {folder}"
-    );
-    assert_ne!(
-        path, common_path,
-        "refusing to delete the common git directory"
-    );
-    assert!(
-        !common_path.starts_with(path),
-        "refusing to delete a folder containing the common git directory"
-    );
-    assert!(
-        !path.starts_with(common_path),
-        "refusing to delete a path inside the common git directory"
-    );
-    if let Some(holder) = git::holder(common.as_str()) {
-        assert_ne!(
-            path,
-            Path::new(&holder),
-            "refusing to delete the repository's own folder"
-        );
-    }
+#[derive(Debug, PartialEq, Eq)]
+enum PathRefusal {
+    Unsafe(&'static str),
+    Io(String),
 }
 
-fn assert_worktree_path_canonical(
+fn is_hidden_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.'))
+}
+
+fn is_inside_git_metadata(path: &Path, common: &Path, common_is_hidden: bool) -> bool {
+    let Ok(relative) = path.strip_prefix(common) else {
+        return false;
+    };
+    if common_is_hidden {
+        return true;
+    }
+    relative
+        .components()
+        .next()
+        .and_then(|component| match component {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .is_some_and(|name| GIT_METADATA_DIRS.contains(&name))
+}
+
+fn check_worktree_path_lexical(common: &Directory, folder: &Directory) -> Result<(), &'static str> {
+    let path = Path::new(folder.as_str());
+    let common_path = Path::new(common.as_str());
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("worktree path to delete contains parent traversal");
+    }
+    if path == common_path {
+        return Err("refusing to delete the common git directory");
+    }
+    if common_path.starts_with(path) {
+        return Err("refusing to delete a folder containing the common git directory");
+    }
+    if is_inside_git_metadata(path, common_path, is_hidden_dir(common_path)) {
+        return Err("refusing to delete a path inside the common git directory");
+    }
+    if let Some(holder) = git::holder(common.as_str())
+        && path == Path::new(&holder)
+    {
+        return Err("refusing to delete the repository's own folder");
+    }
+    Ok(())
+}
+
+fn check_worktree_path_canonical(
     real_path: &Path,
     real_common: &Path,
     real_holder: Option<&Path>,
-) {
-    assert_ne!(
-        real_path, real_common,
-        "refusing to delete a symlink to the common git directory"
-    );
-    assert!(
-        !real_common.starts_with(real_path),
-        "refusing to delete a path canonically containing the common git directory"
-    );
-    assert!(
-        !real_path.starts_with(real_common),
-        "refusing to delete a path canonically inside the common git directory"
-    );
-    if let Some(real_holder) = real_holder {
-        assert_ne!(
-            real_path, real_holder,
-            "refusing to delete a symlink to the repository's own folder"
-        );
+    common_is_hidden: bool,
+) -> Result<(), &'static str> {
+    if real_path == real_common {
+        return Err("refusing to delete a symlink to the common git directory");
     }
+    if real_common.starts_with(real_path) {
+        return Err("refusing to delete a path canonically containing the common git directory");
+    }
+    if is_inside_git_metadata(real_path, real_common, common_is_hidden) {
+        return Err("refusing to delete a path canonically inside the common git directory");
+    }
+    if let Some(real_holder) = real_holder
+        && real_path == real_holder
+    {
+        return Err("refusing to delete a symlink to the repository's own folder");
+    }
+    Ok(())
 }
 
-fn verify_worktree_path_safe(common: &Directory, folder: &Directory) -> Result<PathBuf, String> {
-    assert_worktree_path_lexical(common, folder);
-    let real_path = fs::canonicalize(folder.as_str())
-        .map_err(|error| format!("cannot canonicalize worktree {folder}: {error}"))?;
-    let real_common = fs::canonicalize(common.as_str())
-        .map_err(|error| format!("cannot canonicalize common git directory {common}: {error}"))?;
+fn assert_worktree_path_lexical(common: &Directory, folder: &Directory) {
+    let checked = check_worktree_path_lexical(common, folder);
+    assert!(checked.is_ok(), "{}: {folder}", checked.err().unwrap_or(""));
+}
+
+fn verify_worktree_path_safe(
+    common: &Directory,
+    folder: &Directory,
+) -> Result<PathBuf, PathRefusal> {
+    check_worktree_path_lexical(common, folder).map_err(PathRefusal::Unsafe)?;
+    let real_path = fs::canonicalize(folder.as_str()).map_err(|error| {
+        PathRefusal::Io(format!("cannot canonicalize worktree {folder}: {error}"))
+    })?;
+    let real_common = fs::canonicalize(common.as_str()).map_err(|error| {
+        PathRefusal::Io(format!(
+            "cannot canonicalize common git directory {common}: {error}"
+        ))
+    })?;
     let real_holder = git::holder(common.as_str())
         .map(|holder| {
-            fs::canonicalize(&holder)
-                .map_err(|error| format!("cannot canonicalize repository folder {holder}: {error}"))
+            fs::canonicalize(&holder).map_err(|error| {
+                PathRefusal::Io(format!(
+                    "cannot canonicalize repository folder {holder}: {error}"
+                ))
+            })
         })
         .transpose()?;
-    assert_worktree_path_canonical(&real_path, &real_common, real_holder.as_deref());
+    let common_is_hidden = is_hidden_dir(Path::new(common.as_str())) || is_hidden_dir(&real_common);
+    check_worktree_path_canonical(
+        &real_path,
+        &real_common,
+        real_holder.as_deref(),
+        common_is_hidden,
+    )
+    .map_err(PathRefusal::Unsafe)?;
     Ok(real_path)
 }
 
@@ -1296,8 +1356,7 @@ fn stands_as_planned<'a>(
     if listed.branch() != Some(&goes.branch) {
         return Err(format!("it is no longer on {}", goes.branch));
     }
-    let real_path = verify_worktree_path_safe(common, &goes.folder)?;
-    if let Some(why) = stays(listed, &all, &goes.head, &occupied, Some(&real_path))? {
+    if let Some(why) = stays(listed, &all, common, &goes.head, &occupied)? {
         return Err(why.to_owned());
     }
     Ok(VerifiedWorktree {
@@ -1310,6 +1369,7 @@ fn stands_as_planned<'a>(
     reason = "consumes the one-shot VerifiedWorktree witness produced by stands_as_planned"
 )]
 fn worktree_removed(common: &Directory, target: VerifiedWorktree<'_>) -> Result<(), String> {
+    assert_worktree_path_lexical(common, target.folder);
     let mut git = Git::of(common, "worktree");
     git.configured(&[("status.showUntrackedFiles", "normal")])
         .arg("remove");
@@ -2359,20 +2419,35 @@ mod tests {
             link_inside_git.to_str().unwrap(),
         ] {
             let bad_dir = dir(bad);
-            let caught = catch_unwind(AssertUnwindSafe(|| {
-                verify_worktree_path_safe(&common, &bad_dir)
-            }));
             assert!(
-                caught.is_err(),
+                matches!(
+                    verify_worktree_path_safe(&common, &bad_dir),
+                    Err(PathRefusal::Unsafe(_))
+                ),
                 "verify_worktree_path_safe must refuse {bad:?}"
             );
+        }
+        for bad in [
+            parent_traversal.to_str().unwrap(),
+            repository.to_str().unwrap(),
+            common.as_str(),
+            inside_git.to_str().unwrap(),
+        ] {
+            let bad_dir = dir(bad);
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                worktree_removed(&common, VerifiedWorktree { folder: &bad_dir })
+            }));
+            assert!(caught.is_err(), "worktree_removed must refuse {bad:?}");
         }
         assert!(repository.join(".git").is_dir());
 
         let missing = dir(scratch.join("vanished").to_str().unwrap());
         assert!(
-            verify_worktree_path_safe(&common, &missing).is_err(),
-            "missing worktree returns an error rather than skipping canonicalization"
+            matches!(
+                verify_worktree_path_safe(&common, &missing),
+                Err(PathRefusal::Io(_))
+            ),
+            "missing worktree returns an I/O error rather than skipping canonicalization"
         );
 
         let main_goes = Goes {
@@ -2473,6 +2548,186 @@ mod tests {
             })
         });
         assert_eq!(prunable.err().as_deref(), Some("git marks it prunable now"));
+    }
+
+    #[test]
+    fn bare_repository_allows_child_worktrees_and_refuses_git_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let bare = scratch.join("app");
+        let seed = scratch.join("seed");
+        ran(
+            &scratch,
+            &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+        );
+        ran(
+            &scratch,
+            &[
+                "clone",
+                "-q",
+                bare.to_str().unwrap(),
+                seed.to_str().unwrap(),
+            ],
+        );
+        ran(&seed, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        ran(&seed, &["push", "-q", "origin", "main"]);
+
+        let child = bare.join("feat");
+        let child_at = child.to_str().unwrap();
+        ran(
+            &scratch,
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                child_at,
+                "main",
+            ],
+        );
+
+        let common = common_of(&dir(child_at)).unwrap();
+        assert_eq!(common.as_str(), bare.to_str().unwrap());
+        assert!(verify_worktree_path_safe(&common, &dir(child_at)).is_ok());
+
+        let objects = bare.join("objects");
+        let worktrees_dir = bare.join("worktrees");
+        let link_objects = scratch.join("link-bare-objects");
+        symlink(&objects, &link_objects).unwrap();
+        for bad in [
+            bare.to_str().unwrap(),
+            objects.to_str().unwrap(),
+            worktrees_dir.to_str().unwrap(),
+            link_objects.to_str().unwrap(),
+        ] {
+            assert!(
+                matches!(
+                    verify_worktree_path_safe(&common, &dir(bad)),
+                    Err(PathRefusal::Unsafe(_))
+                ),
+                "bare repo must refuse {bad:?}"
+            );
+        }
+
+        let head = oid(
+            String::from_utf8(git::scratch(&child, &["rev-parse", "HEAD"]).unwrap())
+                .unwrap()
+                .trim_end(),
+        );
+        let child_goes = Goes {
+            branch: branch("feat"),
+            head,
+            ..goes(child_at, Pushed::Nowhere, None)
+        };
+        let plan = plan_of(vec![child_goes]);
+        let agreed = plan.deletes();
+        let planned = Planned(PlannedInner::Deletes {
+            plan,
+            common: common.clone(),
+            protected: protected_main(),
+        });
+        let Agreement::Agreed(agreed) = AgreedPlan::agree(planned, &agreed) else {
+            panic!("exact agreed plan did not agree");
+        };
+        let outcomes = deleted(agreed, || {
+            Ok(Occupied {
+                views: Vec::new(),
+                agents: Vec::new(),
+                lunes: Vec::new(),
+            })
+        });
+        assert_eq!(
+            outcomes,
+            vec![Outcome {
+                folder: child_at.to_owned(),
+                came: Came::Gone,
+            }]
+        );
+        assert!(!child.exists());
+        assert!(bare.join("HEAD").is_file());
+    }
+
+    #[test]
+    fn swapped_symlink_worktree_stays_without_aborting_other_deletions() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let repository = scratch.join("r");
+        ran(
+            &scratch,
+            &["init", "-q", "-b", "main", repository.to_str().unwrap()],
+        );
+        ran(&repository, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let head = oid(String::from_utf8(
+            git::scratch(&repository, &["rev-parse", "HEAD"]).unwrap(),
+        )
+        .unwrap()
+        .trim_end());
+        let first = scratch.join("first");
+        let second = scratch.join("second");
+        let third = scratch.join("third");
+        for (name, path) in [("first", &first), ("second", &second), ("third", &third)] {
+            ran(
+                &repository,
+                &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()],
+            );
+        }
+        fs::remove_dir_all(&second).unwrap();
+        symlink(&repository, &second).unwrap();
+
+        let common = common_in(&repository);
+        let item = |name: &str, path: &Path| Goes {
+            branch: branch(name),
+            head: head.clone(),
+            ..goes(path.to_str().unwrap(), Pushed::Nowhere, None)
+        };
+        let plan = plan_of(vec![
+            item("first", &first),
+            item("second", &second),
+            item("third", &third),
+        ]);
+        let agreed = plan.deletes();
+        let planned = Planned(PlannedInner::Deletes {
+            plan,
+            common,
+            protected: protected_main(),
+        });
+        let Agreement::Agreed(agreed) = AgreedPlan::agree(planned, &agreed) else {
+            panic!("exact agreed plan did not agree");
+        };
+        let outcomes = deleted(agreed, || {
+            Ok(Occupied {
+                views: Vec::new(),
+                agents: Vec::new(),
+                lunes: Vec::new(),
+            })
+        });
+        assert_eq!(
+            outcomes,
+            vec![
+                Outcome {
+                    folder: first.to_str().unwrap().to_owned(),
+                    came: Came::Gone,
+                },
+                Outcome {
+                    folder: second.to_str().unwrap().to_owned(),
+                    came: Came::Stays(UNSAFE_PATH.to_owned()),
+                },
+                Outcome {
+                    folder: third.to_str().unwrap().to_owned(),
+                    came: Came::Gone,
+                },
+            ]
+        );
+        assert!(!first.exists());
+        assert!(!third.exists());
+        assert!(repository.join(".git").is_dir());
     }
 
     #[test]

@@ -1358,7 +1358,7 @@ fn heard(
             let mut lines = HashSet::new();
             let mut last = None;
             let mut hit_bound = false;
-            for chunk_index in 0..=SAID_LINES_MAX {
+            loop {
                 line.clear();
                 let read = match (&mut heard).take(SAID_MAX).read_until(b'\n', &mut line) {
                     Ok(0) => break,
@@ -1370,10 +1370,6 @@ fn heard(
                 };
                 assert!(read > 0);
                 assert!(u64::try_from(read).is_ok_and(|bytes| bytes <= SAID_MAX));
-                if chunk_index == SAID_LINES_MAX {
-                    hit_bound = true;
-                    break;
-                }
                 let line = String::from_utf8_lossy(&line).trim_end().to_owned();
                 if line.is_empty() {
                     continue;
@@ -1381,18 +1377,23 @@ fn heard(
                 if let Some(said) = SshSaid::of(&line) {
                     last = Some(said);
                 }
-                if !lines.insert(line.clone()) {
+                if lines.contains(&line) {
                     continue;
                 }
+                if lines.len() >= SAID_LINES_MAX {
+                    if !hit_bound {
+                        hit_bound = true;
+                        log::say(&format!(
+                            "{destination}: ssh wrote more than {SAID_LINES_MAX} distinct lines \
+                             to stderr, muting further lines"
+                        ));
+                    }
+                    continue;
+                }
+                lines.insert(line.clone());
                 if !locked(&said).lines.contains(&line) {
                     log::say(&format!("{destination}: {line}"));
                 }
-            }
-            if hit_bound {
-                log::say(&format!(
-                    "{destination}: ssh wrote more than {SAID_LINES_MAX} lines to stderr, \
-                     leaving the rest unread"
-                ));
             }
             assert!(lines.len() <= SAID_LINES_MAX);
             locked(&said).lines = lines;
@@ -1624,14 +1625,15 @@ mod tests {
         let (mut saying, last) = heard(&nixos, &said).unwrap();
         let writer = thread::spawn(move || {
             for index in 0..(SAID_LINES_MAX + 50) {
-                if writeln!(saying, "line {index}").is_err() {
-                    break;
-                }
+                writeln!(saying, "line {index}")
+                    .expect("stderr pipe stays open so ssh/ProxyCommand never gets SIGPIPE");
             }
+            writeln!(saying, "Permission denied (publickey).")
+                .expect("stderr pipe drains through trailing error line");
         });
         let received = last.blocking_recv().unwrap().0;
         writer.join().unwrap();
-        assert_eq!(received, format!("line {}", SAID_LINES_MAX - 1));
+        assert_eq!(received, "Permission denied (publickey).");
         assert_eq!(locked(&said).lines.len(), SAID_LINES_MAX);
     }
 
