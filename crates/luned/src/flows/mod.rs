@@ -783,11 +783,12 @@ impl Actor {
             return Err("worktree has no active flow".to_owned());
         };
         let stops_the_step = matches!(control, FlowControl::Pause | FlowControl::Abort);
+        let leaves_execution = control == FlowControl::DismissNotice;
         let held_view = match run.phase() {
-            FlowPhase::Paused(_) if !stops_the_step => run.active_view(),
+            FlowPhase::Paused(_) if !stops_the_step && !leaves_execution => run.active_view(),
             _ => None,
         };
-        if !stops_the_step && self.opens_a_step(worktree) {
+        if !stops_the_step && !leaves_execution && self.opens_a_step(worktree) {
             return Err(STEP_OPENING_REFUSAL.to_owned());
         }
         if let Some(view) = held_view
@@ -808,7 +809,7 @@ impl Actor {
             .registry
             .get(worktree)
             .is_none_or(|run| *run.phase() != before);
-        if moved || control == FlowControl::TakeOver {
+        if (!leaves_execution && moved) || control == FlowControl::TakeOver {
             self.bump_generation(worktree);
         }
         self.control_failure = None;
@@ -2046,6 +2047,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .as_ref()
             .map(|skill| skill.as_str().to_owned()),
         taken_over: summary.status.is_taken_over(),
+        notice_dismissed: summary.status.is_notice_dismissed(),
     }
 }
 
@@ -3199,5 +3201,42 @@ mod tests {
         );
         drop(held);
         assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn dismissing_a_paused_notice_works_while_a_step_is_stopping_and_keeps_generation() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let opened = lune_waits::heard("the step's view opens", &h.worker_rx);
+        h.actor.handle_worker_done(opened, &h.worker_tx);
+        let step_view = h.actor.registry.get(wt(1)).unwrap().active_view().unwrap();
+        h.step_running.store(true, Ordering::SeqCst);
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        let generation = h.actor.generation(wt(1));
+        assert!(
+            h.actor
+                .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+                .is_err(),
+            "Resume still waits for the stopped step to exit"
+        );
+        let dismissed = h
+            .actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
+            .unwrap()
+            .expect("the paused flow stays present");
+        assert!(dismissed.notice_dismissed);
+        assert_eq!(dismissed.badge_kind, api::FlowBadgeKind::Paused as i32);
+        assert_eq!(
+            h.actor.generation(wt(1)),
+            generation,
+            "dismissing does not discard in-flight work"
+        );
+        assert_eq!(
+            h.actor.registry.get(wt(1)).unwrap().active_view(),
+            Some(step_view)
+        );
     }
 }

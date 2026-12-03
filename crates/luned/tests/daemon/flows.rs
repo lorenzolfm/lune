@@ -120,6 +120,26 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
         "{listed}"
     );
 
+    let dismissed = said(&lune(&owned.host, &feat, &["flow", "dismiss"]));
+    assert!(dismissed.contains("notice: dismissed"), "{dismissed}");
+    assert!(dismissed.contains("status: no pull request"), "{dismissed}");
+    assert!(!dismissed.contains(", dismiss"), "{dismissed}");
+    let after_list = said(&lune(&owned.host, &main, &["flow", "list"]));
+    assert!(
+        after_list
+            .lines()
+            .any(|line| line.starts_with(&format!("{dir}  default"))),
+        "{after_list}"
+    );
+    let after_status = said(&lune(&owned.host, &feat, &["flow", "status"]));
+    assert!(after_status.contains("notice: dismissed"), "{after_status}");
+    assert!(
+        after_status.contains("pause: no pull request"),
+        "{after_status}"
+    );
+    let second = lune(&owned.host, &feat, &["flow", "dismiss"]);
+    assert!(!second.status.success(), "a second dismiss is refused");
+
     let taken = said(&lune(&owned.host, &feat, &["flow", "takeover"]));
     assert!(taken.contains("stage: 1/5 implement"), "{taken}");
     assert!(taken.contains("step 1/5 implement:"), "{taken}");

@@ -139,7 +139,7 @@ pub enum Command {
         #[arg(
             value_enum,
             help = "Action: status, list, start, advance, auto, pause, resume, retry, skip, \
-                    takeover, or abort"
+                    takeover, dismiss, or abort"
         )]
         action: Option<flow::Action>,
         #[arg(

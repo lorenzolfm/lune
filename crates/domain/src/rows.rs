@@ -58,7 +58,12 @@ impl FlowRow {
         let mode = FlowMode::of_api(said.mode)?;
         let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
         let pause_reason = said.pause_reason.map(PauseReason::of_api).transpose()?;
-        let status = FlowStatus::of_api(badge_kind, pause_reason, said.taken_over)?;
+        let status = FlowStatus::of_api(
+            badge_kind,
+            pause_reason,
+            said.taken_over,
+            said.notice_dismissed,
+        )?;
         let resume_session = said.resume_session.as_deref().map(SessionId::parse);
         let resume_session = resume_session.transpose()?;
         if said.controls.len() > FlowControl::ALL.len() {
@@ -1168,6 +1173,7 @@ mod tests {
             past_steps: Vec::new(),
             stage_skill: Some("tigerstyle".to_owned()),
             taken_over: false,
+            notice_dismissed: false,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
@@ -1251,10 +1257,22 @@ mod tests {
         running_taken_over.taken_over = true;
         assert!(FlowRow::of_api(&running_taken_over).is_err());
 
-        let mut paused_taken_over = paused;
+        let mut paused_taken_over = paused.clone();
         paused_taken_over.taken_over = true;
         let row = FlowRow::of_api(&paused_taken_over).unwrap();
         assert!(row.status.is_taken_over());
+        assert!(!row.status.is_notice_dismissed());
+
+        let mut running_dismissed = valid();
+        running_dismissed.notice_dismissed = true;
+        assert!(FlowRow::of_api(&running_dismissed).is_err());
+
+        let mut paused_dismissed = paused;
+        paused_dismissed.notice_dismissed = true;
+        let row = FlowRow::of_api(&paused_dismissed).unwrap();
+        assert!(row.status.is_notice_dismissed());
+        assert!(!row.status.needs_you());
+        assert_eq!(row.status.hue(), lune_protocol::moonlight::MUTE);
     }
 
     #[test]

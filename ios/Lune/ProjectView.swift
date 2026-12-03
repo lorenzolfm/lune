@@ -156,7 +156,8 @@ private struct WorktreeHeader: View {
                     Text(caption.joined(separator: " · ")).font(.caption2).textCase(nil)
                 }
                 if let flow = worktree.flow,
-                    flow.badgeKind == .paused || flow.badgeKind == .confirmMerge,
+                    (flow.badgeKind == .paused && !flow.noticeDismissed)
+                        || flow.badgeKind == .confirmMerge,
                     let detail = flow.detail
                 {
                     Text(detail)
@@ -219,7 +220,7 @@ private struct FlowBadge: View {
     }
 
     private var tint: Color {
-        Palette.flow(flow.badgeKind)
+        flow.noticeDismissed ? Palette.mute : Palette.flow(flow.badgeKind)
     }
 }
 

@@ -8991,11 +8991,14 @@ impl SidebarState {
             .filter_map(|(machine, worktree)| {
                 let flow = worktree.flow.as_deref()?;
                 let here = selected == Some((machine, worktree.place.worktree));
-                matches!(flow.status, FlowStatus::Paused { .. }).then_some((
-                    here,
-                    &worktree.name,
-                    flow,
-                ))
+                matches!(
+                    flow.status,
+                    FlowStatus::Paused {
+                        notice_dismissed: false,
+                        ..
+                    }
+                )
+                .then_some((here, &worktree.name, flow))
             })
             .collect();
         paused.sort_by_key(|(here, _, _)| !here);
@@ -10474,10 +10477,16 @@ fn checkout_line(
 
 fn flow_keys(flow: &FlowRow) -> String {
     let first = flow.controls.first().copied();
-    let offered = first.into_iter().chain(
-        Some(FlowControl::Resume)
-            .filter(|resume| first != Some(*resume) && flow.has_control(*resume)),
-    );
+    let offered = first
+        .into_iter()
+        .chain(
+            Some(FlowControl::Resume)
+                .filter(|resume| first != Some(*resume) && flow.has_control(*resume)),
+        )
+        .chain(
+            Some(FlowControl::DismissNotice)
+                .filter(|dismiss| first != Some(*dismiss) && flow.has_control(*dismiss)),
+        );
     let keys: Vec<String> = offered
         .filter_map(|control| {
             let key = Action::of_flow_control(control).sub_key()?;
@@ -10511,7 +10520,7 @@ fn flow_line_text(flow: &FlowRow) -> String {
 
 fn flow_line(here: bool, flow: &FlowRow, width: usize) -> Line<'static> {
     let (glyph, bold) = flow_glyph(flow.status.kind());
-    let weight = if bold {
+    let weight = if bold && !flow.status.is_notice_dismissed() {
         Modifier::BOLD
     } else {
         Modifier::empty()
@@ -17168,6 +17177,7 @@ mod tests {
             status: FlowStatus::Paused {
                 reason,
                 taken_over: false,
+                notice_dismissed: false,
             },
             detail: Some(detail.to_owned()),
             active_view: None,
@@ -17187,6 +17197,7 @@ mod tests {
                                 vec![
                                     FlowControl::TakeOver,
                                     FlowControl::Resume,
+                                    FlowControl::DismissNotice,
                                     FlowControl::Abort,
                                 ],
                             )
@@ -17194,7 +17205,11 @@ mod tests {
                             paused(
                                 PauseReason::PullRequestBlocked,
                                 "GitHub blocks the merge; resume once it is met",
-                                vec![FlowControl::Resume, FlowControl::Abort],
+                                vec![
+                                    FlowControl::Resume,
+                                    FlowControl::DismissNotice,
+                                    FlowControl::Abort,
+                                ],
                             )
                         }));
                     }
@@ -17219,7 +17234,7 @@ mod tests {
         assert!(
             notes[0].ends_with(
                 "no pull request: implement ended without opening a pull request; take over \
-                 · m s o take over, m s r resume"
+                 · m s o take over, m s r resume, m s d dismiss notice"
             ),
             "the selected flow comes first with its remedy's keys: {notes:?}"
         );
@@ -17228,6 +17243,47 @@ mod tests {
                 .ends_with("pull request blocked: GitHub blocks the merge; resume once it is met"),
             "another flow says why without keys: {notes:?}"
         );
+
+        sidebar.edit(|state| {
+            for shelf in &mut state.shelves {
+                for known in shelf.projects_mut() {
+                    if known.project.listed().name().as_str() == "older"
+                        && let Some(worktree) = known.worktrees_mut().first_mut()
+                        && let Some(flow) = worktree.flow.as_deref_mut()
+                    {
+                        flow.status = FlowStatus::Paused {
+                            reason: PauseReason::NoPullRequest,
+                            taken_over: false,
+                            notice_dismissed: true,
+                        };
+                        flow.controls
+                            .retain(|control| *control != FlowControl::DismissNotice);
+                    }
+                }
+            }
+        });
+        let remaining = sidebar.state().waiting_flow_notes();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "a dismissed paused flow leaves the sidebar notes: {remaining:?}"
+        );
+        assert!(
+            remaining[0]
+                .ends_with("pull request blocked: GitHub blocks the merge; resume once it is met"),
+            "{remaining:?}"
+        );
+        let quiet = FlowRow {
+            status: FlowStatus::Paused {
+                reason: PauseReason::NoPullRequest,
+                taken_over: false,
+                notice_dismissed: true,
+            },
+            ..paused(PauseReason::NoPullRequest, "dismissed", Vec::new())
+        };
+        let line = flow_line(false, &quiet, 40);
+        assert_eq!(line.spans[2].style.fg, Some(moonlight::MUTE));
+        assert!(!line.spans[2].style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -17243,6 +17299,7 @@ mod tests {
             status: FlowStatus::Paused {
                 reason: PauseReason::UserPaused,
                 taken_over: true,
+                notice_dismissed: false,
             },
             detail: Some(
                 "you took over at step 3/5 illegal-states \
@@ -17264,6 +17321,7 @@ mod tests {
         not_taken.status = FlowStatus::Paused {
             reason: PauseReason::UserPaused,
             taken_over: false,
+            notice_dismissed: false,
         };
         assert_eq!(flow_line_text(&not_taken), "paused");
 

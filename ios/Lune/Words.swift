@@ -141,6 +141,7 @@ extension FlowControl {
         case .retryStep: "Retry step"
         case .skipStep: "Skip step"
         case .takeOver: "Take over"
+        case .dismissNotice: "Dismiss notice"
         case .abort: "Abort flow"
         }
     }
@@ -154,6 +155,7 @@ extension FlowControl {
         case .retryStep: "arrow.clockwise"
         case .skipStep: "forward.end"
         case .takeOver: "person.fill"
+        case .dismissNotice: "bell.slash"
         case .abort: "xmark.octagon"
         }
     }

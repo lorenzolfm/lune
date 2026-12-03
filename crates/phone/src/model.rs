@@ -287,6 +287,7 @@ pub enum FlowControl {
     RetryStep,
     SkipStep,
     TakeOver,
+    DismissNotice,
     Abort,
 }
 
@@ -300,6 +301,7 @@ impl FlowControl {
             FlowControl::RetryStep => api::FlowControl::RetryStep,
             FlowControl::SkipStep => api::FlowControl::SkipStep,
             FlowControl::TakeOver => api::FlowControl::TakeOver,
+            FlowControl::DismissNotice => api::FlowControl::DismissNotice,
             FlowControl::Abort => api::FlowControl::Abort,
         }
     }
@@ -313,14 +315,14 @@ pub struct Flow {
     pub detail: Option<String>,
     pub controls: Vec<FlowControl>,
     pub interactive: bool,
+    pub notice_dismissed: bool,
 }
 
 impl Flow {
     fn needs_you(&self) -> bool {
         match self.badge_kind {
-            FlowBadgeKind::Paused
-            | FlowBadgeKind::WaitingInteractive
-            | FlowBadgeKind::ConfirmMerge => true,
+            FlowBadgeKind::Paused => !self.notice_dismissed,
+            FlowBadgeKind::WaitingInteractive | FlowBadgeKind::ConfirmMerge => true,
             FlowBadgeKind::Running | FlowBadgeKind::Merged | FlowBadgeKind::ReadyToMerge => false,
         }
     }
@@ -769,7 +771,7 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
         return None;
     }
     let badge_kind = FlowBadgeKind::of_api(said.badge_kind).ok()?;
-    if said.taken_over && badge_kind != FlowBadgeKind::Paused {
+    if (said.taken_over || said.notice_dismissed) && badge_kind != FlowBadgeKind::Paused {
         return None;
     }
     if said.pause_reason.is_some() != (badge_kind == FlowBadgeKind::Paused)
@@ -787,6 +789,7 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
             Ok(api::FlowControl::RetryStep) => FlowControl::RetryStep,
             Ok(api::FlowControl::SkipStep) => FlowControl::SkipStep,
             Ok(api::FlowControl::TakeOver) => FlowControl::TakeOver,
+            Ok(api::FlowControl::DismissNotice) => FlowControl::DismissNotice,
             Ok(api::FlowControl::Abort) => FlowControl::Abort,
             Ok(api::FlowControl::Unspecified) | Err(_) => continue,
         };
@@ -805,6 +808,7 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
         detail: said.detail.clone(),
         controls,
         interactive,
+        notice_dismissed: said.notice_dismissed,
     })
 }
 
@@ -1080,6 +1084,7 @@ mod tests {
             past_steps: Vec::new(),
             stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
             taken_over: false,
+            notice_dismissed: false,
         }
     }
 
@@ -1882,6 +1887,7 @@ mod tests {
             past_steps: Vec::new(),
             stage_skill: None,
             taken_over: false,
+            notice_dismissed: false,
         };
         let confirming = flow_of(&summary(api::FlowBadgeKind::ConfirmMerge)).unwrap();
         assert_eq!(confirming.badge_kind, FlowBadgeKind::ConfirmMerge);
@@ -1893,6 +1899,16 @@ mod tests {
         let mut running_taken_over = summary(api::FlowBadgeKind::Running);
         running_taken_over.taken_over = true;
         assert_eq!(flow_of(&running_taken_over), None);
+
+        let mut running_dismissed = summary(api::FlowBadgeKind::Running);
+        running_dismissed.notice_dismissed = true;
+        assert_eq!(flow_of(&running_dismissed), None);
+
+        let mut dismissed = paused(5);
+        dismissed.notice_dismissed = true;
+        let parsed_dismissed = flow_of(&dismissed).unwrap();
+        assert!(parsed_dismissed.notice_dismissed);
+        assert!(!parsed_dismissed.needs_you());
 
         let mut control_label = summary(api::FlowBadgeKind::Running);
         control_label.stage_label = "\x07".to_owned();

@@ -470,6 +470,7 @@ fn a_flow_whose_step_runs_past_its_limit_says_so_and_names_the_limit() {
             FlowControl::Resume,
             FlowControl::SkipStep,
             FlowControl::TakeOver,
+            FlowControl::DismissNotice,
             FlowControl::Abort,
         ]
     );

@@ -313,6 +313,7 @@ actions! {
     FlowRetryStep,
     FlowSkipStep,
     FlowPause,
+    FlowDismissNotice,
     FlowAbort,
     NewReview,
     Review,
@@ -682,6 +683,12 @@ impl Action {
                 "Pause",
                 &["halt", "stop", "hold", "flow"],
             ),
+            Action::FlowDismissNotice => sub(
+                Domain::Ship,
+                'd',
+                "Dismiss notice",
+                &["acknowledge", "clear", "mute", "hide", "flow"],
+            ),
             Action::FlowAbort => sub(Domain::Ship, 'x', "Abort", &["cancel", "terminate", "flow"]),
             Action::NewReview => sub(Domain::Review, 'd', "Diff", &["changes", "patch", "split"]),
             Action::Review => sub(
@@ -922,6 +929,7 @@ impl Action {
             FlowControl::RetryStep => Action::FlowRetryStep,
             FlowControl::SkipStep => Action::FlowSkipStep,
             FlowControl::TakeOver => Action::FlowTakeOver,
+            FlowControl::DismissNotice => Action::FlowDismissNotice,
             FlowControl::Abort => Action::FlowAbort,
         }
     }
@@ -936,6 +944,7 @@ impl Action {
             Action::FlowRetryStep => Some(FlowControl::RetryStep),
             Action::FlowSkipStep => Some(FlowControl::SkipStep),
             Action::FlowTakeOver => Some(FlowControl::TakeOver),
+            Action::FlowDismissNotice => Some(FlowControl::DismissNotice),
             Action::FlowAbort => Some(FlowControl::Abort),
             _ => None,
         }

@@ -4523,9 +4523,13 @@ impl App {
                 let before = previous.get(&key);
                 let kind_before = before.map(|(kind, _)| *kind);
                 let tells = match flow.status {
-                    flows::FlowStatus::Paused { taken_over, .. } => {
+                    flows::FlowStatus::Paused {
+                        taken_over,
+                        notice_dismissed,
+                        ..
+                    } => {
                         let stayed_paused = kind_before == Some(FlowBadgeKind::Paused);
-                        if before == Some(&next) {
+                        if notice_dismissed || before == Some(&next) {
                             false
                         } else if stayed_paused {
                             !taken_over
@@ -10750,6 +10754,7 @@ mod tests {
                 past_steps: Vec::new(),
                 stage_skill: stage_skill.map(str::to_owned),
                 taken_over: true,
+                notice_dismissed: false,
             };
         assert_eq!(
             take_over_notice(&summary(

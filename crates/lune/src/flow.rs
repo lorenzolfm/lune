@@ -32,6 +32,7 @@ pub enum Action {
     Retry,
     Skip,
     Takeover,
+    Dismiss,
     Abort,
 }
 
@@ -115,6 +116,13 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
             folder,
             args.dir.as_deref(),
             FlowControl::TakeOver,
+        ),
+        Action::Dismiss => control(
+            &tasks,
+            &daemon,
+            folder,
+            args.dir.as_deref(),
+            FlowControl::DismissNotice,
         ),
         Action::Abort => control(
             &tasks,
@@ -398,6 +406,9 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     if let Some(reason) = flow.status.pause_reason() {
         println!("pause: {}", reason.label());
     }
+    if flow.status.is_notice_dismissed() {
+        println!("notice: dismissed");
+    }
     if let Some(detail) = &flow.detail {
         println!("detail: {detail}");
     }
@@ -458,6 +469,7 @@ fn control_name(control: flows::FlowControl) -> &'static str {
         flows::FlowControl::RetryStep => "retry",
         flows::FlowControl::SkipStep => "skip",
         flows::FlowControl::TakeOver => "takeover",
+        flows::FlowControl::DismissNotice => "dismiss",
         flows::FlowControl::Abort => "abort",
     }
 }
