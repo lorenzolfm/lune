@@ -10,7 +10,7 @@ use lune_protocol::said::Said;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
-use tonic::{Code, Status};
+use tonic::Code;
 
 use crate::api::{FileIssueRequest, FileIssueResponse, IssueRepository, On};
 use crate::directory::Directory;
@@ -583,11 +583,6 @@ impl Unfiled {
             }
             _ => Unfiled::InDoubt(why),
         }
-    }
-
-    #[must_use]
-    pub fn status(self) -> Status {
-        Status::from(self)
     }
 
     #[must_use]
@@ -1487,7 +1482,7 @@ mod tests {
         let refused = Unfiled::Refused("gh: no login".to_owned());
         let in_doubt = Unfiled::InDoubt("gh: it did not answer in time".to_owned());
         for unfiled in [refused, in_doubt] {
-            let status = unfiled.clone().status();
+            let status = tonic::Status::from(unfiled.clone());
             let read = Unfiled::of(status.message().to_owned(), Some(status.code()));
             assert_eq!(read, unfiled);
         }

@@ -238,22 +238,25 @@ impl std::error::Error for Unrooted {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unshown {
-    TooManyClients(usize),
+    TooManyClients,
     Unkept(String),
     UnknownWorktree(WorktreeId),
-    TooSlow(usize),
+    TooSlow,
 }
 
 impl fmt::Display for Unshown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unshown::TooManyClients(max) => {
-                write!(f, "{max} clients show layouts, as many as may")
+            Unshown::TooManyClients => {
+                write!(f, "{CLIENTS_MAX} clients show layouts, as many as may")
             }
             Unshown::Unkept(why) => f.write_str(why),
             Unshown::UnknownWorktree(worktree) => write!(f, "no worktree has the id {worktree}"),
-            Unshown::TooSlow(max) => {
-                write!(f, "the client read too slowly, with {max} answers unread")
+            Unshown::TooSlow => {
+                write!(
+                    f,
+                    "the client read too slowly, with {ANSWERS_MAX} answers unread"
+                )
             }
         }
     }
@@ -2149,7 +2152,7 @@ impl Layouts {
         out: Out,
     ) -> Result<ClientId, Unshown> {
         if self.clients.len() >= CLIENTS_MAX {
-            return Err(Unshown::TooManyClients(CLIENTS_MAX));
+            return Err(Unshown::TooManyClients);
         }
         let projects = self.kept().map_err(Unshown::Unkept)?;
         let Some((_, shown)) = projects.find(worktree) else {
@@ -6324,7 +6327,7 @@ fn is_folder(folder: &Dir) -> Result<bool, String> {
 
 fn told(out: &Out, word: api::ShowResponse) -> bool {
     if out.capacity() <= 1 {
-        let _ = out.try_send(Err(Status::from(Unshown::TooSlow(ANSWERS_MAX))));
+        let _ = out.try_send(Err(Status::from(Unshown::TooSlow)));
         return false;
     }
     out.try_send(Ok(word)).is_ok()

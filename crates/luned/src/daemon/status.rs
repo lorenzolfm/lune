@@ -17,6 +17,154 @@ use crate::rebases::Unrebased;
 use crate::remote::{self, Destination};
 use crate::{client, daemon};
 
+#[derive(Debug)]
+pub(crate) enum DaemonError {
+    InvalidRequest(InvalidRequest),
+    PreconditionFailed(PreconditionFailed),
+    Tailnet(TailnetError),
+    Core(CoreError),
+    Bridge(BridgeError),
+    UnsentBridge(UnsentBridge),
+    TooManyBridgeStreams(Destination),
+    Internal(InternalError),
+    Holders(HoldersError),
+    LayoutsStopped(layouts::Stopped),
+    Unrooted(Unrooted),
+    Unshown(Unshown),
+    Projects(Failed),
+    Unready(Unready),
+    WorktreeUnopened(WorktreeUnopened),
+    Unrebased(Unrebased),
+    Unfiled(Unfiled),
+    Unanswered(Unanswered),
+    Flows(flows::Unreached),
+    Hardware(hardware::Unread),
+    Relay(Unrelayed),
+}
+
+impl DaemonError {
+    #[must_use]
+    pub(crate) fn code(&self) -> Code {
+        match self {
+            DaemonError::InvalidRequest(_)
+            | DaemonError::Tailnet(TailnetError::Invalid(_))
+            | DaemonError::Bridge(BridgeError::InvalidDestination(_))
+            | DaemonError::UnsentBridge(UnsentBridge(BridgeError::InvalidDestination(_)))
+            | DaemonError::Projects(Failed::Refused(_)) => Code::InvalidArgument,
+
+            DaemonError::PreconditionFailed(_)
+            | DaemonError::UnsentBridge(UnsentBridge(BridgeError::Unreached(_)))
+            | DaemonError::Holders(HoldersError::Unkept(_))
+            | DaemonError::Unrooted(Unrooted::Unkept(_))
+            | DaemonError::Unshown(Unshown::Unkept(_))
+            | DaemonError::Projects(Failed::NotKept(_) | Failed::Unwritten(_))
+            | DaemonError::Unready(Unready::Failed(_))
+            | DaemonError::Unrebased(Unrebased::Refused(_))
+            | DaemonError::Unfiled(Unfiled::Refused(_))
+            | DaemonError::Unanswered(Unanswered::Refused(_))
+            | DaemonError::Relay(Unrelayed::Socket(_)) => Code::FailedPrecondition,
+
+            DaemonError::Tailnet(TailnetError::Unserved(_)) => Code::PermissionDenied,
+
+            DaemonError::Unrooted(Unrooted::UnknownProject(_) | Unrooted::UnknownWorktree(_))
+            | DaemonError::Unshown(Unshown::UnknownWorktree(_))
+            | DaemonError::Projects(Failed::Gone(_))
+            | DaemonError::Unready(Unready::Nowhere(_)) => Code::NotFound,
+
+            DaemonError::Projects(Failed::Nests(_)) => Code::AlreadyExists,
+
+            DaemonError::Projects(Failed::Stale(_))
+            | DaemonError::Unready(Unready::InDoubt(_))
+            | DaemonError::WorktreeUnopened(_)
+            | DaemonError::Unrebased(Unrebased::InDoubt(_))
+            | DaemonError::Unfiled(Unfiled::InDoubt(_))
+            | DaemonError::Unanswered(Unanswered::Changed) => Code::Aborted,
+
+            DaemonError::Core(CoreError::TooManyQuestions | CoreError::TooManyWatchers)
+            | DaemonError::TooManyBridgeStreams(_)
+            | DaemonError::Unshown(Unshown::TooManyClients | Unshown::TooSlow)
+            | DaemonError::Relay(Unrelayed::Full) => Code::ResourceExhausted,
+
+            DaemonError::Core(CoreError::TimedOut(_)) => Code::DeadlineExceeded,
+
+            DaemonError::Core(CoreError::Stopped)
+            | DaemonError::Bridge(BridgeError::Unreached(_))
+            | DaemonError::LayoutsStopped(_)
+            | DaemonError::Projects(
+                Failed::Unclosed(_) | Failed::Unopened(_) | Failed::KeptUntold,
+            )
+            | DaemonError::Unanswered(Unanswered::Unreached(Failure::Own(_)))
+            | DaemonError::Flows(flows::Unreached::Stopped | flows::Unreached::TimedOut(_))
+            | DaemonError::Hardware(
+                hardware::Unread::CpuNotANumber(_) | hardware::Unread::NoMemory,
+            )
+            | DaemonError::Relay(Unrelayed::Unreached(_)) => Code::Unavailable,
+
+            DaemonError::Unanswered(Unanswered::Unreached(Failure::Called(reply))) => {
+                if reply.code() == Code::NotFound {
+                    Code::NotFound
+                } else {
+                    Code::Unavailable
+                }
+            }
+
+            DaemonError::Internal(_)
+            | DaemonError::Holders(HoldersError::Corrupt(_))
+            | DaemonError::Unanswered(Unanswered::Unreached(Failure::Unread(_))) => Code::Internal,
+
+            DaemonError::Relay(Unrelayed::Mux(status)) => {
+                if status.code() == Code::Ok {
+                    Code::Internal
+                } else {
+                    status.code()
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for DaemonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DaemonError::InvalidRequest(error) => write!(f, "{error}"),
+            DaemonError::PreconditionFailed(error) => write!(f, "{error}"),
+            DaemonError::Tailnet(error) => write!(f, "{error}"),
+            DaemonError::Core(error) => write!(f, "{error}"),
+            DaemonError::Bridge(error) => write!(f, "{error}"),
+            DaemonError::UnsentBridge(error) => write!(f, "{error}"),
+            DaemonError::TooManyBridgeStreams(destination) => write!(
+                f,
+                "luned's bridge holds {} shows and frames open to {destination}, its most",
+                remote::HELD_MAX
+            ),
+            DaemonError::Internal(error) => write!(f, "{error}"),
+            DaemonError::Holders(error) => write!(f, "{error}"),
+            DaemonError::LayoutsStopped(error) => write!(f, "{error}"),
+            DaemonError::Unrooted(error) => write!(f, "{error}"),
+            DaemonError::Unshown(error) => write!(f, "{error}"),
+            DaemonError::Projects(error) => write!(f, "{error}"),
+            DaemonError::Unready(error) => write!(f, "{error}"),
+            DaemonError::WorktreeUnopened(error) => write!(f, "{error}"),
+            DaemonError::Unrebased(error) => write!(f, "{error}"),
+            DaemonError::Unfiled(error) => write!(f, "{error}"),
+            DaemonError::Unanswered(error) => write!(f, "{error}"),
+            DaemonError::Flows(error) => write!(f, "{error}"),
+            DaemonError::Hardware(error) => write!(f, "{error}"),
+            DaemonError::Relay(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for DaemonError {}
+
+impl From<DaemonError> for Status {
+    fn from(error: DaemonError) -> Status {
+        let code = error.code();
+        assert_ne!(code, Code::Ok, "DaemonError must never map to Code::Ok");
+        Status::new(code, error.to_string())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InvalidRequest(String);
 
@@ -28,11 +176,19 @@ impl InvalidRequest {
 
     #[must_use]
     pub(crate) fn field(field: &str, why: impl fmt::Display) -> InvalidRequest {
+        assert!(
+            !field.is_empty(),
+            "InvalidRequest::field requires a non-empty field name"
+        );
         InvalidRequest(format!("{field}: {why}"))
     }
 
     #[must_use]
     pub(crate) fn zero_id(field: &str) -> InvalidRequest {
+        assert!(
+            !field.is_empty(),
+            "InvalidRequest::zero_id requires a non-empty field name"
+        );
         InvalidRequest(format!("{field}: no id is 0"))
     }
 }
@@ -46,22 +202,22 @@ impl fmt::Display for InvalidRequest {
 impl std::error::Error for InvalidRequest {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Refused(String);
+pub(crate) struct PreconditionFailed(String);
 
-impl Refused {
+impl PreconditionFailed {
     #[must_use]
-    pub(crate) fn new(why: impl Into<String>) -> Refused {
-        Refused(why.into())
+    pub(crate) fn new(why: impl Into<String>) -> PreconditionFailed {
+        PreconditionFailed(why.into())
     }
 }
 
-impl fmt::Display for Refused {
+impl fmt::Display for PreconditionFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for Refused {}
+impl std::error::Error for PreconditionFailed {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TailnetError {
@@ -116,7 +272,6 @@ impl std::error::Error for CoreError {}
 pub(crate) enum BridgeError {
     InvalidDestination(String),
     Unreached(Destination),
-    TooManyStreams(Destination),
 }
 
 impl fmt::Display for BridgeError {
@@ -126,7 +281,23 @@ impl fmt::Display for BridgeError {
             BridgeError::Unreached(destination) => {
                 write!(f, "luned does not reach {destination} now")
             }
-            BridgeError::TooManyStreams(destination) => write!(
+        }
+    }
+}
+
+impl std::error::Error for BridgeError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HeldBridgeError {
+    Bridge(BridgeError),
+    TooManyStreams(Destination),
+}
+
+impl fmt::Display for HeldBridgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeldBridgeError::Bridge(error) => write!(f, "{error}"),
+            HeldBridgeError::TooManyStreams(destination) => write!(
                 f,
                 "luned's bridge holds {} shows and frames open to {destination}, its most",
                 remote::HELD_MAX
@@ -135,7 +306,13 @@ impl fmt::Display for BridgeError {
     }
 }
 
-impl std::error::Error for BridgeError {}
+impl std::error::Error for HeldBridgeError {}
+
+impl From<BridgeError> for HeldBridgeError {
+    fn from(error: BridgeError) -> HeldBridgeError {
+        HeldBridgeError::Bridge(error)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnsentBridge(pub(crate) BridgeError);
@@ -273,139 +450,14 @@ impl fmt::Display for WorktreeUnopened {
 
 impl std::error::Error for WorktreeUnopened {}
 
-#[derive(Debug)]
-pub(crate) enum DaemonError {
-    InvalidRequest(InvalidRequest),
-    Refused(Refused),
-    Tailnet(TailnetError),
-    Core(CoreError),
-    Bridge(BridgeError),
-    UnsentBridge(UnsentBridge),
-    Internal(InternalError),
-    Holders(HoldersError),
-    LayoutsStopped(layouts::Stopped),
-    Unrooted(Unrooted),
-    Unshown(Unshown),
-    Projects(Failed),
-    Unready(Unready),
-    WorktreeUnopened(WorktreeUnopened),
-    Unrebased(Unrebased),
-    Unfiled(Unfiled),
-    Unanswered(Unanswered),
-    Flows(flows::Unreached),
-    Hardware(hardware::Unread),
-    Relay(Unrelayed),
-}
-
-impl DaemonError {
-    #[must_use]
-    pub(crate) fn code(&self) -> Code {
-        match self {
-            DaemonError::InvalidRequest(_)
-            | DaemonError::Tailnet(TailnetError::Invalid(_))
-            | DaemonError::Bridge(BridgeError::InvalidDestination(_))
-            | DaemonError::UnsentBridge(UnsentBridge(BridgeError::InvalidDestination(_)))
-            | DaemonError::Projects(Failed::Refused(_)) => Code::InvalidArgument,
-
-            DaemonError::Refused(_)
-            | DaemonError::UnsentBridge(UnsentBridge(
-                BridgeError::Unreached(_) | BridgeError::TooManyStreams(_),
-            ))
-            | DaemonError::Holders(HoldersError::Unkept(_))
-            | DaemonError::Unrooted(Unrooted::Unkept(_))
-            | DaemonError::Unshown(Unshown::Unkept(_))
-            | DaemonError::Projects(Failed::NotKept(_) | Failed::Unwritten(_))
-            | DaemonError::Unready(Unready::Failed(_))
-            | DaemonError::Unrebased(Unrebased::Refused(_))
-            | DaemonError::Unfiled(Unfiled::Refused(_))
-            | DaemonError::Unanswered(Unanswered::Refused(_))
-            | DaemonError::Relay(Unrelayed::Socket(_)) => Code::FailedPrecondition,
-
-            DaemonError::Tailnet(TailnetError::Unserved(_)) => Code::PermissionDenied,
-
-            DaemonError::Unrooted(Unrooted::UnknownProject(_) | Unrooted::UnknownWorktree(_))
-            | DaemonError::Unshown(Unshown::UnknownWorktree(_))
-            | DaemonError::Projects(Failed::Gone(_))
-            | DaemonError::Unready(Unready::Nowhere(_)) => Code::NotFound,
-
-            DaemonError::Unanswered(Unanswered::Unreached(Failure::Called(reply)))
-                if reply.code() == Code::NotFound =>
-            {
-                Code::NotFound
+impl From<HeldBridgeError> for DaemonError {
+    fn from(error: HeldBridgeError) -> DaemonError {
+        match error {
+            HeldBridgeError::Bridge(bridge) => DaemonError::Bridge(bridge),
+            HeldBridgeError::TooManyStreams(destination) => {
+                DaemonError::TooManyBridgeStreams(destination)
             }
-
-            DaemonError::Projects(Failed::Nests(_)) => Code::AlreadyExists,
-
-            DaemonError::Projects(Failed::Stale(_))
-            | DaemonError::Unready(Unready::InDoubt(_))
-            | DaemonError::WorktreeUnopened(_)
-            | DaemonError::Unrebased(Unrebased::InDoubt(_))
-            | DaemonError::Unfiled(Unfiled::InDoubt(_))
-            | DaemonError::Unanswered(Unanswered::Changed) => Code::Aborted,
-
-            DaemonError::Core(CoreError::TooManyQuestions | CoreError::TooManyWatchers)
-            | DaemonError::Bridge(BridgeError::TooManyStreams(_))
-            | DaemonError::Unshown(Unshown::TooManyClients(_) | Unshown::TooSlow(_))
-            | DaemonError::Relay(Unrelayed::Full(_)) => Code::ResourceExhausted,
-
-            DaemonError::Core(CoreError::TimedOut(_)) => Code::DeadlineExceeded,
-
-            DaemonError::Core(CoreError::Stopped)
-            | DaemonError::Bridge(BridgeError::Unreached(_))
-            | DaemonError::LayoutsStopped(_)
-            | DaemonError::Projects(
-                Failed::Unclosed(_) | Failed::Unopened(_) | Failed::KeptUntold,
-            )
-            | DaemonError::Unanswered(Unanswered::Unreached(
-                Failure::Called(_) | Failure::Own(_),
-            ))
-            | DaemonError::Flows(flows::Unreached::Stopped | flows::Unreached::TimedOut(_))
-            | DaemonError::Hardware(
-                hardware::Unread::CpuNotANumber(_) | hardware::Unread::NoMemory,
-            )
-            | DaemonError::Relay(Unrelayed::Unreached(_)) => Code::Unavailable,
-
-            DaemonError::Internal(_)
-            | DaemonError::Holders(HoldersError::Corrupt(_))
-            | DaemonError::Unanswered(Unanswered::Unreached(Failure::Unread(_))) => Code::Internal,
-
-            DaemonError::Relay(Unrelayed::Mux(status)) => status.code(),
         }
-    }
-}
-
-impl fmt::Display for DaemonError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DaemonError::InvalidRequest(error) => write!(f, "{error}"),
-            DaemonError::Refused(error) => write!(f, "{error}"),
-            DaemonError::Tailnet(error) => write!(f, "{error}"),
-            DaemonError::Core(error) => write!(f, "{error}"),
-            DaemonError::Bridge(error) => write!(f, "{error}"),
-            DaemonError::UnsentBridge(error) => write!(f, "{error}"),
-            DaemonError::Internal(error) => write!(f, "{error}"),
-            DaemonError::Holders(error) => write!(f, "{error}"),
-            DaemonError::LayoutsStopped(error) => write!(f, "{error}"),
-            DaemonError::Unrooted(error) => write!(f, "{error}"),
-            DaemonError::Unshown(error) => write!(f, "{error}"),
-            DaemonError::Projects(error) => write!(f, "{error}"),
-            DaemonError::Unready(error) => write!(f, "{error}"),
-            DaemonError::WorktreeUnopened(error) => write!(f, "{error}"),
-            DaemonError::Unrebased(error) => write!(f, "{error}"),
-            DaemonError::Unfiled(error) => write!(f, "{error}"),
-            DaemonError::Unanswered(error) => write!(f, "{error}"),
-            DaemonError::Flows(error) => write!(f, "{error}"),
-            DaemonError::Hardware(error) => write!(f, "{error}"),
-            DaemonError::Relay(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-impl std::error::Error for DaemonError {}
-
-impl From<DaemonError> for Status {
-    fn from(error: DaemonError) -> Status {
-        Status::new(error.code(), error.to_string())
     }
 }
 
@@ -454,7 +506,7 @@ macro_rules! daemon_error_from {
 
 daemon_error_from! {
     InvalidRequest => InvalidRequest,
-    Refused => Refused,
+    PreconditionFailed => PreconditionFailed,
     TailnetError => Tailnet,
     CoreError => Core,
     BridgeError => Bridge,
@@ -473,6 +525,12 @@ daemon_error_from! {
     flows::Unreached => Flows,
     hardware::Unread => Hardware,
     Unrelayed => Relay,
+}
+
+impl From<HeldBridgeError> for Status {
+    fn from(error: HeldBridgeError) -> Status {
+        Status::from(DaemonError::from(error))
+    }
 }
 
 impl From<RootError> for Status {
@@ -500,7 +558,7 @@ mod tests {
 
     use super::*;
     use crate::changes::{Unadded, Unchanged};
-    use crate::mux::own::server::Reply;
+    use crate::mux::own::server::{RELAYED_MAX, Reply};
     use crate::prunes::Unpruned;
     use crate::shows::{self, Heard};
 
@@ -535,7 +593,7 @@ mod tests {
                 "project: no id is 0".to_owned(),
             ),
             (
-                Refused::new("not ready").into(),
+                PreconditionFailed::new("not ready").into(),
                 Code::FailedPrecondition,
                 "not ready".to_owned(),
             ),
@@ -580,7 +638,18 @@ mod tests {
                 "luned does not reach far now".to_owned(),
             ),
             (
-                BridgeError::TooManyStreams(far()).into(),
+                HeldBridgeError::Bridge(BridgeError::InvalidDestination("bad host".to_owned()))
+                    .into(),
+                Code::InvalidArgument,
+                "bad host".to_owned(),
+            ),
+            (
+                HeldBridgeError::Bridge(BridgeError::Unreached(far())).into(),
+                Code::Unavailable,
+                "luned does not reach far now".to_owned(),
+            ),
+            (
+                HeldBridgeError::TooManyStreams(far()).into(),
                 Code::ResourceExhausted,
                 format!(
                     "luned's bridge holds {} shows and frames open to far, its most",
@@ -638,9 +707,12 @@ mod tests {
                 format!("no worktree has the id {}", worktree_id()),
             ),
             (
-                Unshown::TooManyClients(16).into(),
+                Unshown::TooManyClients.into(),
                 Code::ResourceExhausted,
-                "16 clients show layouts, as many as may".to_owned(),
+                format!(
+                    "{} clients show layouts, as many as may",
+                    layouts::CLIENTS_MAX
+                ),
             ),
             (
                 Unshown::Unkept("locked".to_owned()).into(),
@@ -653,9 +725,57 @@ mod tests {
                 format!("no worktree has the id {}", worktree_id()),
             ),
             (
-                Unshown::TooSlow(32).into(),
+                Unshown::TooSlow.into(),
                 Code::ResourceExhausted,
-                "the client read too slowly, with 32 answers unread".to_owned(),
+                format!(
+                    "the client read too slowly, with {} answers unread",
+                    layouts::ANSWERS_MAX
+                ),
+            ),
+            (
+                Failed::Refused("bad".to_owned()).into(),
+                Code::InvalidArgument,
+                "bad".to_owned(),
+            ),
+            (
+                Failed::NotKept("locked".to_owned()).into(),
+                Code::FailedPrecondition,
+                "locked".to_owned(),
+            ),
+            (
+                Failed::Unwritten("readonly".to_owned()).into(),
+                Code::FailedPrecondition,
+                "readonly".to_owned(),
+            ),
+            (
+                Failed::Gone("gone".to_owned()).into(),
+                Code::NotFound,
+                "gone".to_owned(),
+            ),
+            (
+                Failed::Nests("inside".to_owned()).into(),
+                Code::AlreadyExists,
+                "inside".to_owned(),
+            ),
+            (
+                Failed::Stale("stale".to_owned()).into(),
+                Code::Aborted,
+                "stale".to_owned(),
+            ),
+            (
+                Failed::Unclosed("half".to_owned()).into(),
+                Code::Unavailable,
+                "half".to_owned(),
+            ),
+            (
+                Failed::Unopened("no term".to_owned()).into(),
+                Code::Unavailable,
+                "no term".to_owned(),
+            ),
+            (
+                Failed::KeptUntold.into(),
+                Code::Unavailable,
+                "it is kept, but the daemon's core has stopped".to_owned(),
             ),
             (
                 Unready::Nowhere("no repo".to_owned()).into(),
@@ -756,9 +876,9 @@ mod tests {
                 "the machine has no memory to read".to_owned(),
             ),
             (
-                Unrelayed::Full("at most".to_owned()).into(),
+                Unrelayed::Full.into(),
                 Code::ResourceExhausted,
-                "at most".to_owned(),
+                format!("luned relays at most {RELAYED_MAX} viewers of lune-mux at once"),
             ),
             (
                 Unrelayed::Socket("no runtime".to_owned()).into(),
@@ -775,6 +895,16 @@ mod tests {
                 Code::NotFound,
                 "lune-mux: no terminal".to_owned(),
             ),
+            (
+                Unrelayed::Mux(Status::unavailable("mux down")).into(),
+                Code::Unavailable,
+                "lune-mux: mux down".to_owned(),
+            ),
+            (
+                Unrelayed::Mux(Status::ok("bogus ok")).into(),
+                Code::Internal,
+                "lune-mux: bogus ok".to_owned(),
+            ),
         ];
         for (error, expected_code, expected_message) in cases {
             let display = error.to_string();
@@ -783,6 +913,24 @@ mod tests {
             assert_eq!(status.message(), expected_message);
             assert_eq!(display, expected_message);
         }
+    }
+
+    #[test]
+    fn task_lost_maps_to_internal_and_preserves_display() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let join_error = runtime.block_on(async {
+            let handle = task::spawn(std::future::pending::<()>());
+            handle.abort();
+            handle.await.unwrap_err()
+        });
+        let error = DaemonError::from(InternalError::TaskLost(join_error));
+        let display = error.to_string();
+        assert!(display.starts_with("luned lost its answer: "), "{display}");
+        let status = Status::from(error);
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), display);
     }
 
     #[test]
@@ -873,7 +1021,7 @@ mod tests {
             Status::from(InvalidRequest::new("bad")),
             Status::from(HoldersError::Unkept("locked".to_owned())),
             Status::from(RootError::Unrooted(Unrooted::Unkept("locked".to_owned()))),
-            Status::from(Refused::new("folder project")),
+            Status::from(PreconditionFailed::new("folder project")),
             Status::from(UnsentBridge(BridgeError::Unreached(far()))),
         ];
         for status in failed {
@@ -999,7 +1147,7 @@ mod tests {
 
         let pruned_refused = [
             Status::from(InvalidRequest::new("bad")),
-            Status::from(Refused::new("no repo")),
+            Status::from(PreconditionFailed::new("no repo")),
         ];
         for status in pruned_refused {
             assert_eq!(
@@ -1027,8 +1175,8 @@ mod tests {
         );
         for lost in [
             Status::from(Unshown::Unkept("locked".to_owned())),
-            Status::from(Unshown::TooManyClients(16)),
-            Status::from(Unshown::TooSlow(32)),
+            Status::from(Unshown::TooManyClients),
+            Status::from(Unshown::TooSlow),
             Status::from(layouts::Stopped),
             Status::from(InvalidRequest::new("no hello")),
         ] {

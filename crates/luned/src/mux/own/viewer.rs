@@ -16,7 +16,9 @@ use tonic::{Status, Streaming};
 
 use super::api::{self, from_viewer, to_viewer, typed};
 use super::frames::{Copied, Frame, colours};
-use super::server::{Reached, Room, Roomed, reached_at, refused, socket, unreached_at};
+use super::server::{
+    RELAYED_MAX, Reached, Room, Roomed, reached_at, refused, socket, unreached_at,
+};
 use crate::api::{FramesRequest, On, frames_request};
 use crate::folder::Folder;
 use crate::remote::Destination;
@@ -190,7 +192,7 @@ pub fn start<Told: FnMut(Seen) + Send + 'static>(
 
 #[derive(Debug)]
 pub(crate) enum Unrelayed {
-    Full(String),
+    Full,
     Socket(String),
     Unreached(String),
     Mux(Status),
@@ -199,9 +201,11 @@ pub(crate) enum Unrelayed {
 impl fmt::Display for Unrelayed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unrelayed::Full(why) | Unrelayed::Socket(why) | Unrelayed::Unreached(why) => {
-                f.write_str(why)
-            }
+            Unrelayed::Full => write!(
+                f,
+                "luned relays at most {RELAYED_MAX} viewers of lune-mux at once"
+            ),
+            Unrelayed::Socket(why) | Unrelayed::Unreached(why) => f.write_str(why),
             Unrelayed::Mux(status) => write!(f, "{}", refused(status)),
         }
     }
@@ -212,7 +216,7 @@ impl std::error::Error for Unrelayed {}
 pub(crate) async fn relayed(
     said: impl Stream<Item = api::FromViewer> + Send + 'static,
 ) -> Result<impl Stream<Item = Result<api::ToViewer, Status>> + Send + 'static, Unrelayed> {
-    let room = Room::relayed().map_err(|status| Unrelayed::Full(status.message().to_owned()))?;
+    let room = Room::relayed().ok_or(Unrelayed::Full)?;
     let socket = socket().map_err(|failure| Unrelayed::Socket(failure.to_string()))?;
     let unreached = |error: io::Error| Unrelayed::Unreached(unreached_at(&socket, &error));
     let streams = match reached_at(&socket).await.map_err(unreached)? {
@@ -266,7 +270,7 @@ async fn hearing(
     let sent = ReceiverStream::new(sent);
     match reach {
         Reach::Mux { socket, runs_in } => {
-            let room = Room::relayed().map_err(|status| refused(&status).to_string())?;
+            let room = Room::relayed().ok_or_else(|| format!("lune-mux: {}", Unrelayed::Full))?;
             let streams = match reached_at(socket).await {
                 Ok(Reached::Matched(matched)) => matched.streams(room),
                 Ok(Reached::Unreached) => return Err("lune-mux does not run".to_owned()),

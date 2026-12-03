@@ -271,9 +271,9 @@ impl Room {
         Room::taken(&ASKED, most)
     }
 
-    pub(super) fn relayed() -> Result<Room, Status> {
-        let most = || format!("luned relays at most {RELAYED_MAX} viewers of lune-mux at once");
-        Room::taken(&RELAYED, most)
+    pub(super) fn relayed() -> Option<Room> {
+        let held = RELAYED.try_acquire().ok()?;
+        Some(Room { _held: held })
     }
 
     fn taken(budget: &'static Semaphore, most: impl FnOnce() -> String) -> Result<Room, Status> {

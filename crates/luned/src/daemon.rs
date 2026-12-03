@@ -90,8 +90,8 @@ mod watching;
 
 use over_tailnet::OverTailnet;
 use status::{
-    BridgeError, ChangeError, CoreError, DaemonError, HoldersError, InternalError, InvalidRequest,
-    Refused, RootError, TailnetError, UnsentBridge, WorktreeUnopened,
+    BridgeError, ChangeError, CoreError, DaemonError, HeldBridgeError, HoldersError, InternalError,
+    InvalidRequest, PreconditionFailed, RootError, TailnetError, UnsentBridge, WorktreeUnopened,
 };
 use watching::{Counted, Waits, Watching};
 
@@ -827,7 +827,7 @@ impl Daemon for Host {
             Harness::said(harness).map_err(|why| InvalidRequest::field("harness", why))?;
         let skills = blocking(move || skills::found_in(&dir, harness))
             .await?
-            .map_err(Refused::new)?;
+            .map_err(PreconditionFailed::new)?;
         let skill = |skills::Skill {
                          name,
                          description,
@@ -858,8 +858,8 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer.into_inner())));
         }
         let answer = late(move || {
-            let kept = checks::kept_failing(&page).map_err(Refused::new)?;
-            Ok::<_, Refused>(kept_checks(kept))
+            let kept = checks::kept_failing(&page).map_err(PreconditionFailed::new)?;
+            Ok::<_, PreconditionFailed>(kept_checks(kept))
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -882,7 +882,7 @@ impl Daemon for Host {
         }
         let kept = blocking(move || printed::kept_in(terminal, &typed))
             .await?
-            .map_err(Refused::new)?;
+            .map_err(PreconditionFailed::new)?;
         Ok(Response::new(kept.to_api()))
     }
 
@@ -933,7 +933,7 @@ impl Daemon for Host {
         }
         let listed = blocking(move || eza::listed(&dir))
             .await?
-            .map_err(Refused::new)?;
+            .map_err(PreconditionFailed::new)?;
         Ok(Response::new(ListContentsResponse { listed }))
     }
 
@@ -1024,7 +1024,7 @@ impl Daemon for Host {
         if let Some(session) = asked.resumed() {
             self.ask_sessions
                 .check_resume(session, mode)
-                .map_err(Refused::new)?;
+                .map_err(PreconditionFailed::new)?;
         }
         let sessions = Arc::clone(&self.ask_sessions);
         let steps = talked(sessions, mode, move |wanted, hear| asked.talk(wanted, hear));
@@ -1045,7 +1045,7 @@ impl Daemon for Host {
         if let Some(session) = asked.resumed() {
             self.ask_sessions
                 .check_resume(session, AskMode::Review)
-                .map_err(Refused::new)?;
+                .map_err(PreconditionFailed::new)?;
         }
         let sessions = Arc::clone(&self.ask_sessions);
         let asked = Asked::from(asked);
@@ -1110,8 +1110,8 @@ impl Daemon for Host {
         let local = self.host_local().await?.into_local();
         let answer = late(move || {
             let occupied = || Occupied::of(&local, Lunes::running()?);
-            let planned = prunes::plan(&dir, occupied).map_err(Refused::new)?;
-            Ok::<_, Refused>(PrunesResponse::from(planned.plan()))
+            let planned = prunes::plan(&dir, occupied).map_err(PreconditionFailed::new)?;
+            Ok::<_, PreconditionFailed>(PrunesResponse::from(planned.plan()))
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1146,9 +1146,9 @@ impl Daemon for Host {
                     .into_local();
                 Occupied::of(&local, Lunes::running()?)
             };
-            let pruned =
-                prunes::deleted_as_agreed(&dir, &agreed, occupied).map_err(Refused::new)?;
-            Ok::<_, Refused>(PruneResponse::from(&pruned))
+            let pruned = prunes::deleted_as_agreed(&dir, &agreed, occupied)
+                .map_err(PreconditionFailed::new)?;
+            Ok::<_, PreconditionFailed>(PruneResponse::from(&pruned))
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1249,7 +1249,7 @@ impl Daemon for Host {
         }
         let remotes = blocking(move || issues::remotes(&dir))
             .await?
-            .map_err(Refused::new)?;
+            .map_err(PreconditionFailed::new)?;
         let repositories = remotes.into_iter().map(Remote::answer).collect();
         Ok(Response::new(IssueRepositoriesResponse { repositories }))
     }
@@ -1313,8 +1313,8 @@ impl Daemon for Host {
             .map_err(|why| InvalidRequest::field("runs_in", why))?;
         let (out, answers) = tokio::sync::mpsc::channel(layouts::ANSWERS_MAX);
         let layouts = self.layouts.clone();
-        let client = blocking(move || {
-            ask_layouts(&layouts, |answer| layouts::Command::Came {
+        let client = blocking(move || -> Result<_, DaemonError> {
+            let client = ask_layouts(&layouts, |answer| layouts::Command::Came {
                 worktree,
                 size,
                 runs_in,
@@ -1322,9 +1322,10 @@ impl Daemon for Host {
                 asked_number,
                 out,
                 answer,
-            })
+            })?;
+            Ok(client?)
         })
-        .await???;
+        .await??;
         let layouts = self.layouts.clone();
         tokio::spawn(async move {
             loop {
@@ -1428,7 +1429,7 @@ impl Daemon for Host {
                 Root::Clone(root) => root,
                 Root::Folder { name, .. } => {
                     let one = folder_has_one_worktree(name.as_str());
-                    return Err(Refused::new(one).into());
+                    return Err(PreconditionFailed::new(one).into());
                 }
             };
             let of = Of::Branch(branch);
@@ -1481,7 +1482,7 @@ impl Daemon for Host {
         let (layouts, listings) = (self.layouts.clone(), Arc::clone(&self.listings));
         let answer = late(move || -> Result<_, DaemonError> {
             let root = rooted(&layouts, project)?;
-            let listed = listings.list(root.dir()).map_err(Refused::new)?;
+            let listed = listings.list(root.dir()).map_err(PreconditionFailed::new)?;
             Ok(listed.answer())
         });
         Ok(Response::new(self.counted(answer)))
@@ -1507,7 +1508,7 @@ impl Daemon for Host {
         let layouts = self.layouts.clone();
         let answer = late(move || -> Result<_, DaemonError> {
             let Rooted { dir, .. } = worktree_folder(&layouts, worktree)?;
-            let out = git::patch(&dir).map_err(Refused::new)?;
+            let out = git::patch(&dir).map_err(PreconditionFailed::new)?;
             Ok(out.into_api())
         });
         Ok(Response::new(self.counted(answer)))
@@ -1545,7 +1546,7 @@ impl Daemon for Host {
         let answer = late(move || {
             let kept = kept_image(&handle, parts, size);
             kept.map(|path| KeepImageResponse { path })
-                .map_err(Refused::new)
+                .map_err(PreconditionFailed::new)
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1642,12 +1643,13 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let flow_harness = FlowHarness::of(parsed_harness).map_err(Refused::new)?;
+        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            flows::ops::check_start(folder.dir.as_str(), &parsed_entry).map_err(Refused::new)?;
+            flows::ops::check_start(folder.dir.as_str(), &parsed_entry)
+                .map_err(PreconditionFailed::new)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
@@ -1657,7 +1659,7 @@ impl Daemon for Host {
                 entry: parsed_entry,
                 answer,
             })?;
-            result.map_err(|why| Refused::new(why).into())
+            result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;
         Ok(Response::new(FlowStateResponse {
@@ -1698,7 +1700,7 @@ impl Daemon for Host {
                 control: parsed_control,
                 answer,
             })?;
-            result.map_err(|why| Refused::new(why).into())
+            result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;
         Ok(Response::new(FlowStateResponse { flow: updated }))
@@ -1958,7 +1960,7 @@ where
 fn late<T, E, J>(job: J) -> ReceiverStream<Result<T, Status>>
 where
     T: Clone + Send + Sync + 'static,
-    E: Into<Status> + Send + 'static,
+    E: Into<DaemonError> + Send + 'static,
     J: FnOnce() -> Result<T, E> + Send + 'static,
 {
     late_telling(|_untold| job())
@@ -1967,7 +1969,7 @@ where
 fn late_telling<T, E, J>(job: J) -> ReceiverStream<Result<T, Status>>
 where
     T: Clone + Send + Sync + 'static,
-    E: Into<Status> + Send + 'static,
+    E: Into<DaemonError> + Send + 'static,
     J: FnOnce(Box<dyn Fn(T) + Send + Sync>) -> Result<T, E> + Send + 'static,
 {
     let (answer, answered) = tokio::sync::mpsc::channel(1);
@@ -1990,7 +1992,7 @@ where
         drop(told);
         let done = match job.await {
             Ok(Ok(done)) => Ok(done),
-            Ok(Err(error)) => Err(error.into()),
+            Ok(Err(error)) => Err(Status::from(error.into())),
             Err(error) => Err(Status::from(InternalError::TaskLost(error))),
         };
         let _ = answer.send(done).await;
@@ -2042,7 +2044,7 @@ where
             let _ = heard.blocking_send(Ok(step.answer()));
         };
         if let Some(Err(why)) = talk(&wanted, &hear) {
-            let _ = heard.blocking_send(Err(Status::from(Refused::new(why))));
+            let _ = heard.blocking_send(Err(Status::from(PreconditionFailed::new(why))));
         }
         let _ = done.send(());
     });
@@ -2282,13 +2284,13 @@ impl Host {
     async fn bridged_held(
         &self,
         on: Option<api::On>,
-    ) -> Result<Option<(client::Daemon, OwnedSemaphorePermit)>, BridgeError> {
+    ) -> Result<Option<(client::Daemon, OwnedSemaphorePermit)>, HeldBridgeError> {
         let Some((destination, Bridging { daemon, held })) = self.bridge(on).await? else {
             return Ok(None);
         };
         let permit = held
             .try_acquire_owned()
-            .map_err(|_| BridgeError::TooManyStreams(destination))?;
+            .map_err(|_| HeldBridgeError::TooManyStreams(destination))?;
         Ok(Some((daemon, permit)))
     }
 

@@ -24,6 +24,7 @@ use crate::mux::own::api::FromViewer;
 pub(super) struct OverTailnet(pub(super) Arc<Host>);
 
 fn unserved(call: &str) -> TailnetError {
+    assert!(!call.is_empty(), "unserved requires a non-empty call name");
     TailnetError::Unserved(call.to_owned())
 }
 

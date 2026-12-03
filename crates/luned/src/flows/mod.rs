@@ -180,6 +180,10 @@ impl fmt::Display for Unreached {
         match self {
             Unreached::Stopped => f.write_str("the flows actor has stopped"),
             Unreached::TimedOut(wait) => {
+                assert!(
+                    wait.as_secs() > 0,
+                    "Unreached::TimedOut requires at least 1s so display does not truncate to 0s"
+                );
                 write!(
                     f,
                     "the flows actor did not answer within {}s",
