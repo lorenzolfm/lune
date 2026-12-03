@@ -1813,6 +1813,10 @@ fn the_phone_takes_over_one_terminal_s_size_and_the_desktop_takes_it_back() {
         phone.block_on(patience.awaited("first phone taken over by second", first_phone.next())),
         SizeEvent::TakenBack
     );
+    assert!(
+        matches!(first_phone.resize(41, 17), Err(Unanswered::Refused { .. })),
+        "a taken-back hold refuses further resizes immediately"
+    );
     assert_eq!(
         phone.block_on(patience.awaited("second phone holds", second_phone.next())),
         SizeEvent::Held

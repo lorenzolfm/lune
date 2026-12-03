@@ -84,13 +84,26 @@ const PHONE_TAKE_BACK: &str = "[ Take back ]";
 
 const PHONE_TAKE_BACK_HINT: &str = "Enter";
 
-const PHONE_CARD_MIN_WIDTH: u16 = 30;
+const PHONE_CARD_WIDTH_MIN: u16 = 30;
 
 const PHONE_CARD_WIDTH: u16 = 34;
 
 const PHONE_CARD_HEIGHT: u16 = 7;
 
+const PHONE_CARD_BUTTON_ROW: u16 = 5;
+
+const PHONE_ACTION_GAP: usize = 2;
+
 const PHONE_TITLE_CHROME: usize = 3;
+
+const _: () = assert!(PHONE_CARD_WIDTH_MIN >= 2);
+const _: () = assert!(PHONE_CARD_WIDTH_MIN <= PHONE_CARD_WIDTH);
+const _: () = assert!(PHONE_CARD_HEIGHT >= PHONE_CARD_BUTTON_ROW + 2);
+const _: () = assert!(
+    (PHONE_CARD_WIDTH_MIN as usize) - 2
+        >= PHONE_TAKE_BACK.len() + PHONE_ACTION_GAP + PHONE_TAKE_BACK_HINT.len()
+);
+const _: () = assert!((PHONE_CARD_WIDTH_MIN as usize) - 2 >= PHONE_IN_CONTROL.len());
 
 const CLOSE: char = 'd';
 
@@ -1404,43 +1417,91 @@ fn draw_browser(
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhoneOverlayLayout {
+    Card {
+        card: Rect,
+        inner_width: usize,
+        action_pad: u16,
+        button: Rect,
+    },
+    Compact {
+        button: Rect,
+    },
+}
+
+impl PhoneOverlayLayout {
+    fn of(seen: Rect) -> Option<PhoneOverlayLayout> {
+        if seen.is_empty() {
+            return None;
+        }
+        let button_width = u16::try_from(PHONE_TAKE_BACK.width()).expect("button fits in u16");
+        let layout = if let Some(card) = phone_overlay_card(seen) {
+            let inner_u16 = card.width - 2;
+            let inner_width = usize::from(inner_u16);
+            let action_width =
+                PHONE_TAKE_BACK.width() + PHONE_ACTION_GAP + PHONE_TAKE_BACK_HINT.width();
+            let action_pad = inner_width.saturating_sub(action_width) / 2;
+            let action_pad = u16::try_from(action_pad).expect("padding fits in u16");
+            let button = Rect::new(
+                card.x + 1 + action_pad,
+                card.y + PHONE_CARD_BUTTON_ROW,
+                button_width.min(inner_u16),
+                1,
+            );
+            assert!(button.right() < card.right(), "button stays inside card");
+            assert!(
+                button.y < card.bottom() - 1,
+                "button stays above card border"
+            );
+            PhoneOverlayLayout::Card {
+                card,
+                inner_width,
+                action_pad,
+                button,
+            }
+        } else {
+            let row = if seen.height >= 2 { seen.y + 1 } else { seen.y };
+            let button = Rect::new(seen.x, row, seen.width.min(button_width), 1);
+            PhoneOverlayLayout::Compact { button }
+        };
+        let button = layout.button();
+        assert!(
+            button.x >= seen.x && button.right() <= seen.right(),
+            "take-back button stays horizontally within seen"
+        );
+        assert!(
+            button.y >= seen.y && button.bottom() <= seen.bottom(),
+            "take-back button stays vertically within seen"
+        );
+        Some(layout)
+    }
+
+    fn button(self) -> Rect {
+        match self {
+            PhoneOverlayLayout::Card { button, .. } | PhoneOverlayLayout::Compact { button } => {
+                button
+            }
+        }
+    }
+}
+
 fn phone_overlay_card(seen: Rect) -> Option<Rect> {
-    if seen.width < PHONE_CARD_MIN_WIDTH || seen.height < PHONE_CARD_HEIGHT {
+    if seen.width < PHONE_CARD_WIDTH_MIN || seen.height < PHONE_CARD_HEIGHT {
         return None;
     }
     let width = seen.width.min(PHONE_CARD_WIDTH);
     let height = PHONE_CARD_HEIGHT;
     let x = seen.x + (seen.width - width) / 2;
     let y = seen.y + (seen.height - height) / 2;
-    Some(Rect::new(x, y, width, height))
+    let card = Rect::new(x, y, width, height);
+    assert!(card.x >= seen.x && card.right() <= seen.right());
+    assert!(card.y >= seen.y && card.bottom() <= seen.bottom());
+    Some(card)
 }
 
 fn phone_take_back_area(seen: Rect) -> Option<Rect> {
-    if seen.is_empty() {
-        return None;
-    }
-    let button_width = u16::try_from(PHONE_TAKE_BACK.width()).expect("button fits in u16");
-    if let Some(card) = phone_overlay_card(seen) {
-        let inner = usize::from(card.width - 2);
-        let action_width = PHONE_TAKE_BACK.width() + 2 + PHONE_TAKE_BACK_HINT.width();
-        let pad = inner.saturating_sub(action_width) / 2;
-        let pad = u16::try_from(pad).expect("padding fits in u16");
-        return Some(Rect::new(
-            card.x + 1 + pad,
-            card.y + 5,
-            button_width.min(card.width - 2),
-            1,
-        ));
-    }
-    if seen.height >= 2 {
-        return Some(Rect::new(
-            seen.x,
-            seen.y + 1,
-            seen.width.min(button_width),
-            1,
-        ));
-    }
-    Some(seen)
+    PhoneOverlayLayout::of(seen).map(PhoneOverlayLayout::button)
 }
 
 fn centred_line(text: &str, width: usize, style: Style) -> Line<'static> {
@@ -1452,14 +1513,7 @@ fn centred_line(text: &str, width: usize, style: Style) -> Line<'static> {
 }
 
 fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: bool) {
-    assert!(!seen.is_empty(), "drawn phone overlay rect is non-empty");
-    for y in seen.top()..seen.bottom() {
-        for x in seen.left()..seen.right() {
-            if let Some(cell) = buffer.cell_mut((x, y)) {
-                cell.set_style(cell.style().add_modifier(Modifier::DIM));
-            }
-        }
-    }
+    let layout = PhoneOverlayLayout::of(seen).expect("drawn phone overlay rect is non-empty");
     let (columns, rows) = phone_size.get();
     let sized = format!("Sized to {columns}×{rows}");
     let button_style = if mine {
@@ -1481,28 +1535,38 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
         .fg(moonlight::TEXT)
         .add_modifier(Modifier::BOLD);
     let mute_style = Style::new().fg(moonlight::MUTE);
-    if let Some(card) = phone_overlay_card(seen) {
-        let inner = usize::from(card.width - 2);
+    if let PhoneOverlayLayout::Card {
+        card,
+        inner_width,
+        action_pad,
+        ..
+    } = layout
+    {
+        for y in seen.top()..seen.bottom() {
+            for x in seen.left()..seen.right() {
+                if let Some(cell) = buffer.cell_mut((x, y)) {
+                    cell.set_style(cell.style().add_modifier(Modifier::DIM));
+                }
+            }
+        }
         let dim = Style::new().fg(moonlight::LIFTED);
-        let stretch = inner.saturating_sub(PHONE_TITLE.width() + PHONE_TITLE_CHROME);
+        let stretch = inner_width.saturating_sub(PHONE_TITLE.width() + PHONE_TITLE_CHROME);
         let rule = Line::from(vec![
             Span::styled("─ ", dim),
             Span::styled(PHONE_TITLE, title_style),
             Span::raw(" "),
             Span::styled("─".repeat(stretch), dim),
         ]);
-        let action_width = PHONE_TAKE_BACK.width() + 2 + PHONE_TAKE_BACK_HINT.width();
-        let pad = inner.saturating_sub(action_width) / 2;
         let action = Line::from(vec![
-            Span::raw(" ".repeat(pad)),
+            Span::raw(" ".repeat(usize::from(action_pad))),
             Span::styled(PHONE_TAKE_BACK, button_style),
-            Span::raw("  "),
+            Span::raw(" ".repeat(PHONE_ACTION_GAP)),
             Span::styled(PHONE_TAKE_BACK_HINT, mute_style),
         ]);
         let body = [
             Line::default(),
-            centred_line(PHONE_IN_CONTROL, inner, heading_style),
-            centred_line(&sized, inner, mute_style),
+            centred_line(PHONE_IN_CONTROL, inner_width, heading_style),
+            centred_line(&sized, inner_width, mute_style),
             Line::default(),
             action,
         ];
@@ -4718,5 +4782,13 @@ diff --git a/src/lib.rs b/src/lib.rs
             .join("\n");
         assert!(compact_text.contains(PHONE_TAKE_BACK), "{compact_text}");
         assert!(phone_take_back_area(compact).is_some());
+
+        let one_row = Rect::new(0, 0, 40, 1);
+        let one_row_button = phone_take_back_area(one_row).unwrap();
+        assert_eq!(
+            one_row_button,
+            Rect::new(0, 0, u16::try_from(PHONE_TAKE_BACK.width()).unwrap(), 1),
+            "a single-row compact pane sizes the take-back hit area to the button width"
+        );
     }
 }

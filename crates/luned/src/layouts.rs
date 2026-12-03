@@ -101,6 +101,9 @@ const SHELLS: [&str; 9] = [
 ];
 
 const _: () = assert!(ANSWERS_MAX > 1);
+const _: () = assert!(SIZE_HOLDS_MAX > 0);
+const _: () = assert!(SIZE_HOLDS_MAX <= VIEWS_MAX);
+const _: () = assert!(HOLD_ANSWERS_MAX >= 2);
 const _: () = assert!(CLOSED_VIEWS_MAX > 0);
 const _: () = assert!(RESTORE_ATTEMPTS_MAX > 0);
 const _: () = assert!(RESTORES_PER_PASS > 0);
@@ -1359,7 +1362,10 @@ impl Layouts {
                 out,
                 answer,
             } => {
-                let _ = answer.send(self.hold_size(terminal, size, out));
+                let held = self.hold_size(terminal, size, out);
+                if let Err(Ok(holder)) = answer.send(held) {
+                    self.release_hold(holder, None);
+                }
             }
             Command::ResizeHold { holder, size } => {
                 self.resize_hold(holder, size);
@@ -2269,6 +2275,13 @@ impl Layouts {
         size: Size,
         out: HoldOut,
     ) -> Result<HoldId, Status> {
+        assert!(
+            self.size_holds.len() <= SIZE_HOLDS_MAX,
+            "no more than {SIZE_HOLDS_MAX} terminals are held at once"
+        );
+        if out.is_closed() {
+            return Err(Status::cancelled("the size holder left"));
+        }
         let projects = self.kept().map_err(Status::failed_precondition)?;
         let Some((&view, known)) = self.known.iter().find(|&(id, known)| {
             known.key == terminal && projects.holding_terminal(id.view()).is_some()
@@ -2282,10 +2295,21 @@ impl Layouts {
             let many = format!("{SIZE_HOLDS_MAX} terminals are held at once, as many as may");
             return Err(Status::resource_exhausted(many));
         }
+        if !tell_hold(
+            &out,
+            Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::Held(())),
+            }),
+        ) {
+            return Err(Status::cancelled("the size holder left"));
+        }
         let previous = if let Some(replaced) = self.size_holds.remove(&view) {
-            let _ = replaced.out.try_send(Ok(api::HoldSizeResponse {
-                event: Some(api::hold_size_response::Event::TakenBack(())),
-            }));
+            end_hold(
+                &replaced.out,
+                Ok(api::HoldSizeResponse {
+                    event: Some(api::hold_size_response::Event::TakenBack(())),
+                }),
+            );
             replaced.previous
         } else {
             self.restore_sizes
@@ -2295,9 +2319,7 @@ impl Layouts {
         };
         self.hold_arrivals += 1;
         let id = HoldId(self.hold_arrivals);
-        let _ = out.try_send(Ok(api::HoldSizeResponse {
-            event: Some(api::hold_size_response::Event::Held(())),
-        }));
+        assert!(id.0 > 0, "hold ids are positive");
         let hold = SizeHold {
             id,
             key: terminal,
@@ -2309,16 +2331,30 @@ impl Layouts {
             self.size_holds.insert(view, hold).is_none(),
             "a terminal has one size hold at a time"
         );
+        assert!(
+            self.size_holds.len() <= SIZE_HOLDS_MAX,
+            "no more than {SIZE_HOLDS_MAX} terminals are held at once"
+        );
+        assert!(
+            !self.restore_sizes.contains_key(&view),
+            "a held terminal has no pending restore size"
+        );
         Ok(id)
     }
 
     fn resize_hold(&mut self, holder: HoldId, size: Size) {
+        assert!(holder.0 > 0, "hold ids are positive");
+        assert!(
+            self.size_holds.len() <= SIZE_HOLDS_MAX,
+            "no more than {SIZE_HOLDS_MAX} terminals are held at once"
+        );
         if let Some(hold) = self.size_holds.values_mut().find(|hold| hold.id == holder) {
             hold.size = size;
         }
     }
 
     fn release_hold(&mut self, holder: HoldId, error: Option<Status>) {
+        assert!(holder.0 > 0, "hold ids are positive");
         let found = self
             .size_holds
             .iter()
@@ -2332,11 +2368,15 @@ impl Layouts {
             .remove(&view)
             .expect("the found size hold is held");
         if let Some(status) = error {
-            let _ = hold.out.try_send(Err(status));
+            end_hold(&hold.out, Err(status));
         }
         if let Some(previous) = hold.previous {
             self.restore_sizes.insert(view, previous);
         }
+        assert!(
+            !self.size_holds.contains_key(&view),
+            "a released hold is no longer active"
+        );
     }
 
     fn asked_stranded(
@@ -3419,9 +3459,12 @@ impl Layouts {
                 if let Some((_, terminal)) = self.kept()?.holding_terminal(view) {
                     let terminal = terminal.id();
                     if let Some(hold) = self.size_holds.remove(&terminal) {
-                        let _ = hold.out.try_send(Ok(api::HoldSizeResponse {
-                            event: Some(api::hold_size_response::Event::TakenBack(())),
-                        }));
+                        end_hold(
+                            &hold.out,
+                            Ok(api::HoldSizeResponse {
+                                event: Some(api::hold_size_response::Event::TakenBack(())),
+                            }),
+                        );
                     }
                     self.restore_sizes.remove(&terminal);
                 }
@@ -5787,9 +5830,7 @@ impl Layouts {
                 let _ = client.out.try_send(Err(ShowEnded::Unkept(why.clone())));
             }
             for hold in std::mem::take(size_holds).into_values() {
-                let _ = hold
-                    .out
-                    .try_send(Err(Status::failed_precondition(why.clone())));
+                end_hold(&hold.out, Err(Status::failed_precondition(why.clone())));
             }
             restore_sizes.clear();
             return;
@@ -5806,11 +5847,26 @@ impl Layouts {
             .collect();
         for terminal in closed_holds {
             if let Some(hold) = size_holds.remove(&terminal) {
-                let _ = hold.out.try_send(Ok(api::HoldSizeResponse {
-                    event: Some(api::hold_size_response::Event::Closed(())),
-                }));
+                end_hold(
+                    &hold.out,
+                    Ok(api::HoldSizeResponse {
+                        event: Some(api::hold_size_response::Event::Closed(())),
+                    }),
+                );
             }
             restore_sizes.remove(&terminal);
+        }
+        let gone_holds: Vec<TerminalViewId> = size_holds
+            .iter()
+            .filter(|(_, hold)| hold.out.is_closed())
+            .map(|(terminal, _)| *terminal)
+            .collect();
+        for terminal in gone_holds {
+            if let Some(hold) = size_holds.remove(&terminal)
+                && let Some(previous) = hold.previous
+            {
+                restore_sizes.insert(terminal, previous);
+            }
         }
         restore_sizes.retain(|terminal, _| {
             projects.holding_terminal(terminal.view()).is_some()
@@ -6000,6 +6056,16 @@ impl Layouts {
         assert!(
             size_holds.len() <= SIZE_HOLDS_MAX,
             "no more than {SIZE_HOLDS_MAX} terminals are held at once"
+        );
+        assert!(
+            restore_sizes.len() <= VIEWS_MAX,
+            "at most {VIEWS_MAX} terminals wait for size restoration"
+        );
+        assert!(
+            size_holds
+                .keys()
+                .all(|terminal| !restore_sizes.contains_key(terminal)),
+            "a held terminal has no pending restore size"
         );
     }
 }
@@ -6581,6 +6647,25 @@ fn told(out: &Out, word: api::ShowResponse) -> bool {
     out.try_send(Ok(word)).is_ok()
 }
 
+fn tell_hold(out: &HoldOut, answer: Result<api::HoldSizeResponse, Status>) -> bool {
+    match out.try_send(answer) {
+        Ok(()) => true,
+        Err(answers::error::TrySendError::Closed(_)) => false,
+        Err(answers::error::TrySendError::Full(_)) => {
+            unreachable!("a size hold sends at most Held and one terminal event")
+        }
+    }
+}
+
+fn end_hold(out: &HoldOut, answer: Result<api::HoldSizeResponse, Status>) {
+    match out.try_send(answer) {
+        Ok(()) | Err(answers::error::TrySendError::Closed(_)) => {}
+        Err(answers::error::TrySendError::Full(_)) => {
+            unreachable!("a size hold sends at most Held and one terminal event")
+        }
+    }
+}
+
 fn unopened_in(worktree: WorktreeId, why: &str) -> String {
     format!("no terminal opens in worktree {worktree}: {why}")
 }
@@ -6711,16 +6796,14 @@ fn laid(
             View::Review(_) => (Found::Review(()), None),
             View::Terminal(terminal) => match known.get(&terminal.id()) {
                 Some(known) => {
-                    let phone_size = size_holds
-                        .get(&terminal.id())
-                        .filter(|hold| hold.key == known.key)
-                        .map(|hold| {
-                            let (columns, rows) = hold.size.get();
-                            show_request::Size {
-                                columns: columns.into(),
-                                rows: rows.into(),
-                            }
-                        });
+                    let phone_size = size_holds.get(&terminal.id()).map(|hold| {
+                        assert_eq!(hold.key, known.key, "a held terminal matches its known key");
+                        let (columns, rows) = hold.size.get();
+                        show_request::Size {
+                            columns: columns.into(),
+                            rows: rows.into(),
+                        }
+                    });
                     (
                         Found::Key(api::TerminalKey {
                             id: known.key.id.get(),
@@ -7893,6 +7976,108 @@ mod tests {
             "/w/moved",
             "a terminal emptied out of lune-mux before its close was answered is \
              recalled in the folder it was listed in"
+        );
+    }
+
+    #[test]
+    fn size_hold_rejects_departed_caller_and_settle_reaps_closed_hold_stream() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("lune").join("projects");
+        let (core, _told) = mpsc::sync_channel(64);
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(file), core);
+        let home = Dir::parse("/w").unwrap();
+        let made = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(home.clone(), None),
+            name: None,
+        });
+        let Ok(Some(Made::Project(project))) = made else {
+            panic!("a folder is made a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let terminal = layouts.store.fresh_terminal().unwrap();
+        let view = terminal.view();
+        let (placed, _) = placement(
+            layouts.layout(worktree).unwrap(),
+            None,
+            BesideLaid::Largest,
+            view,
+            UNSHOWN_SIZE,
+        )
+        .unwrap();
+        layouts
+            .changed(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::new(terminal, home, Runs::Shell)),
+                placed,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let key = TerminalKey {
+            id: 1.try_into().unwrap(),
+            made: OwnMade::from_nanos(5),
+        };
+        layouts.made(terminal, key, Instant::now(), None, None);
+        layouts.known.get_mut(&terminal).unwrap().settled = Some(UNSHOWN_SIZE);
+
+        let phone_size = Size::of(40, 20).unwrap();
+
+        let (closed_out, closed_rx) = answers::channel(HOLD_ANSWERS_MAX);
+        drop(closed_rx);
+        let cancelled = layouts.hold_size(key, phone_size, closed_out).unwrap_err();
+        assert_eq!(cancelled.code(), tonic::Code::Cancelled);
+        assert!(layouts.size_holds.is_empty());
+
+        let (out1, mut rx1) = answers::channel(HOLD_ANSWERS_MAX);
+        let first_id = layouts.hold_size(key, phone_size, out1).unwrap();
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::Held(())),
+            }))
+        ));
+        let (closed_out2, closed_rx2) = answers::channel(HOLD_ANSWERS_MAX);
+        drop(closed_rx2);
+        let cancelled2 = layouts.hold_size(key, phone_size, closed_out2).unwrap_err();
+        assert_eq!(cancelled2.code(), tonic::Code::Cancelled);
+        assert_eq!(layouts.size_holds[&terminal].id, first_id);
+
+        let (out3, _rx3) = answers::channel(HOLD_ANSWERS_MAX);
+        let (answer_tx, answer_rx) = oneshot::channel();
+        drop(answer_rx);
+        layouts.heard(Command::HoldSize {
+            terminal: key,
+            size: Size::of(50, 22).unwrap(),
+            out: out3,
+            answer: answer_tx,
+        });
+        assert!(
+            layouts.size_holds.is_empty(),
+            "a cancelled HoldSize command releases its hold immediately"
+        );
+        assert_eq!(
+            layouts.restore_sizes.get(&terminal).copied(),
+            Some(UNSHOWN_SIZE)
+        );
+
+        let (out4, rx4) = answers::channel(HOLD_ANSWERS_MAX);
+        let _ = layouts.hold_size(key, phone_size, out4).unwrap();
+        assert!(layouts.size_holds.contains_key(&terminal));
+        assert!(!layouts.restore_sizes.contains_key(&terminal));
+        drop(rx4);
+        layouts.settle();
+        assert!(
+            layouts.size_holds.is_empty(),
+            "settle reaps a hold whose response channel closed"
         );
     }
 }

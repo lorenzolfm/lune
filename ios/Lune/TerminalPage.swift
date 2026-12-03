@@ -151,18 +151,12 @@ struct TerminalPage: View {
         }
     }
 
+    private static let sizeHoldEventsMax = 2
+
     private func holdSize() async {
         guard phase == .active, wantPhoneSize, !sizeUnsupported, isShown, let cells = viewport
         else { return }
-        let hold: SizeHold
-        do {
-            hold = try luned.holdSize(
-                place.terminal, columns: cells.columns, rows: cells.rows)
-        } catch {
-            wantPhoneSize = false
-            failed = reason(error)
-            return
-        }
+        guard let hold = openSizeHold(cells) else { return }
         sizeHold = hold
         sizeNotice = nil
         defer {
@@ -171,37 +165,52 @@ struct TerminalPage: View {
                 sizeHold = nil
             }
         }
-        while !Task.isCancelled {
+        for _ in 0..<TerminalPage.sizeHoldEventsMax {
+            guard !Task.isCancelled else { return }
             let event = await withTaskCancellationHandler {
                 await hold.next()
             } onCancel: {
                 hold.release()
             }
-            guard !Task.isCancelled, applySizeEvent(event, hold: hold) else { return }
+            guard !Task.isCancelled else { return }
+            if case .held = event {
+                if let latest = viewport {
+                    said { try hold.resize(columns: latest.columns, rows: latest.rows) }
+                }
+                continue
+            }
+            endSizeHold(event)
+            return
+        }
+        preconditionFailure("SizeHold emitted more than \(TerminalPage.sizeHoldEventsMax) events")
+    }
+
+    private func openSizeHold(_ cells: CellSize) -> SizeHold? {
+        do {
+            return try luned.holdSize(
+                place.terminal, columns: cells.columns, rows: cells.rows)
+        } catch {
+            wantPhoneSize = false
+            failed = reason(error)
+            return nil
         }
     }
 
-    private func applySizeEvent(_ event: SizeEvent, hold: SizeHold) -> Bool {
+    private func endSizeHold(_ event: SizeEvent) {
         switch event {
         case .held:
-            if let latest = viewport {
-                said { try hold.resize(columns: latest.columns, rows: latest.rows) }
-            }
-            return true
+            preconditionFailure("endSizeHold handles only terminal SizeEvents")
         case .takenBack:
             wantPhoneSize = false
             sizeNotice = "Desktop took back control"
-            return false
         case .unsupported:
             sizeUnsupported = true
             wantPhoneSize = false
-            return false
         case .closed:
-            return false
+            break
         case .lost(let why), .refused(let why):
             wantPhoneSize = false
             failed = why
-            return false
         }
     }
 

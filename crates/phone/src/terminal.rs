@@ -22,9 +22,15 @@ pub const SIDE_MAX: u16 = 1000;
 
 const FIRST_WORDS: usize = 2;
 
+const HOLD_EVENTS_MAX: usize = 2;
+
+const HOLD_TRANSITIONS_MAX: usize = HOLD_EVENTS_MAX + 1;
+
 const _: () = assert!(FIRST_WORDS <= SAID_HELD);
 const _: () = assert!(SIZE_SAID_HELD > 1);
 const _: () = assert!(SIDE_MAX < u16::MAX);
+const _: () = assert!(HOLD_EVENTS_MAX == 2);
+const _: () = assert!(HOLD_TRANSITIONS_MAX == HOLD_EVENTS_MAX + 1);
 
 const CLOSED: &str = "the phone closed this terminal";
 
@@ -915,13 +921,34 @@ enum HoldSeen {
     Ended(HoldEnd),
 }
 
+fn validated_side(what: &str, count: u16) -> Result<u16, Unanswered> {
+    if (1..=SIDE_MAX).contains(&count) {
+        Ok(count)
+    } else {
+        Err(Unanswered::refused(format!("a size's {what} are {count}")))
+    }
+}
+
 fn validated_size(columns: u16, rows: u16) -> Result<Size, Unanswered> {
-    let width = side("columns", u32::from(columns)).map_err(Unanswered::refused)?;
-    let height = side("rows", u32::from(rows)).map_err(Unanswered::refused)?;
+    let width = validated_side("columns", columns)?;
+    let height = validated_side("rows", rows)?;
+    assert!(
+        (1..=SIDE_MAX).contains(&width),
+        "columns fit within SIDE_MAX"
+    );
+    assert!((1..=SIDE_MAX).contains(&height), "rows fit within SIDE_MAX");
     Ok(Size { width, height })
 }
 
 fn api_size(size: Size) -> show_request::Size {
+    assert!(
+        (1..=SIDE_MAX).contains(&size.width),
+        "columns fit within SIDE_MAX"
+    );
+    assert!(
+        (1..=SIDE_MAX).contains(&size.height),
+        "rows fit within SIDE_MAX"
+    );
     show_request::Size {
         columns: size.width.into(),
         rows: size.height.into(),
@@ -953,7 +980,7 @@ async fn read_hold(
         Ok(None) => return HoldEnd::Unsupported,
         Err(unanswered) => return HoldEnd::unanswered(unanswered),
     };
-    loop {
+    for _ in 0..HOLD_EVENTS_MAX {
         let event = match responses.message().await {
             Ok(Some(api::HoldSizeResponse { event: Some(event) })) => event,
             Ok(Some(api::HoldSizeResponse { event: None })) => {
@@ -968,19 +995,25 @@ async fn read_hold(
         };
         match event {
             hold_size_response::Event::Held(()) => {
+                let mut confirmed = false;
                 tell.send_if_modified(|seen| {
                     if matches!(seen, HoldSeen::Opening) {
                         *seen = HoldSeen::Held;
+                        confirmed = true;
                         true
                     } else {
                         false
                     }
                 });
+                if !confirmed {
+                    return HoldEnd::unread("luned confirmed the size hold twice");
+                }
             }
             hold_size_response::Event::TakenBack(()) => return HoldEnd::TakenBack,
             hold_size_response::Event::Closed(()) => return HoldEnd::Closed,
         }
     }
+    HoldEnd::unread("luned sent more words than a size hold allows")
 }
 
 struct ActiveHold {
@@ -990,7 +1023,7 @@ struct ActiveHold {
 
 #[derive(uniffi::Object)]
 pub struct SizeHold {
-    active: Mutex<Option<ActiveHold>>,
+    active: Arc<Mutex<Option<ActiveHold>>>,
     tell: Arc<watch::Sender<HoldSeen>>,
     seen: tokio::sync::Mutex<watch::Receiver<HoldSeen>>,
     reading: JoinHandle<()>,
@@ -1017,15 +1050,21 @@ impl SizeHold {
         };
         says.try_send(first)
             .expect("the first word fits before any other is said");
+        let active = Arc::new(Mutex::new(Some(ActiveHold { says, last: size })));
+        let active_reading = Arc::clone(&active);
         let (tell, seen) = watch::channel(HoldSeen::Opening);
         let tell = Arc::new(tell);
         let telling = Arc::clone(&tell);
         let reading = handle.spawn(async move {
             let end = read_hold(rpc, heard, &telling).await;
+            let _ = active_reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             hold_ended(&telling, end);
         });
         Ok(Arc::new(SizeHold {
-            active: Mutex::new(Some(ActiveHold { says, last: size })),
+            active,
             tell,
             seen: tokio::sync::Mutex::new(seen),
             reading,
@@ -1038,7 +1077,7 @@ impl SizeHold {
     pub async fn next(&self) -> SizeEvent {
         let mut seen = self.seen.lock().await;
         let mut woken = false;
-        loop {
+        for _ in 0..HOLD_TRANSITIONS_MAX {
             {
                 let now = seen.borrow_and_update();
                 match &*now {
@@ -1050,6 +1089,7 @@ impl SizeHold {
             seen.changed().await.expect(HELD);
             woken = true;
         }
+        unreachable!("HoldSeen transitions at most twice")
     }
 
     pub fn resize(&self, columns: u16, rows: u16) -> Result<(), Unanswered> {
@@ -1070,6 +1110,7 @@ impl SizeHold {
         match active.says.try_send(word) {
             Ok(()) => {
                 active.last = size;
+                assert_eq!(active.last, size, "sent resize updates last size");
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(_)) => Err(Unanswered::refused(format!(
@@ -1660,13 +1701,13 @@ mod tests {
         let tell = Arc::new(tell);
         let reading = runtime.spawn(async {});
         let hold = SizeHold {
-            active: Mutex::new(Some(ActiveHold {
+            active: Arc::new(Mutex::new(Some(ActiveHold {
                 says,
                 last: Size {
                     width: 42,
                     height: 20,
                 },
-            })),
+            }))),
             tell: Arc::clone(&tell),
             seen: tokio::sync::Mutex::new(seen),
             reading,

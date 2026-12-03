@@ -1551,10 +1551,16 @@ impl Daemon for Host {
         let held = held.await.map_err(|error| unfinished(&error))?;
         let holder = held.ok_or_else(|| Status::unavailable("the layouts have stopped"))??;
         let layouts = self.layouts.clone();
+        let (stop, mut stopped) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let mut error = None;
             loop {
-                let size = match heard.message().await {
+                let message = tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    message = heard.message() => message,
+                };
+                let size = match message {
                     Ok(Some(HoldSizeRequest {
                         event: Some(Event::Size(size)),
                     })) => match layouts::size_of(Some(size)) {
@@ -1582,14 +1588,30 @@ impl Daemon for Host {
                         .send(layouts::Command::ResizeHold { holder, size })
                         .is_ok()
                 });
-                if !matches!(told.await, Ok(true)) {
-                    return;
+                match told.await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(join) => {
+                        log::say(&format!(
+                            "resizing a terminal size hold did not finish: {join}"
+                        ));
+                        return;
+                    }
                 }
             }
             let release = move || layouts.send(layouts::Command::ReleaseHold { holder, error });
-            let _ = task::spawn_blocking(release).await;
+            match task::spawn_blocking(release).await {
+                Ok(Ok(()) | Err(_)) => {}
+                Err(join) => log::say(&format!(
+                    "releasing a terminal size hold did not finish: {join}"
+                )),
+            }
         });
-        Ok(Response::new(self.counted(ReceiverStream::new(answers))))
+        let stream = StopOnDrop {
+            stream: ReceiverStream::new(answers),
+            _stop: stop,
+        };
+        Ok(Response::new(self.counted(stream)))
     }
 
     async fn change_projects(
@@ -2019,6 +2041,19 @@ struct Held<S> {
 }
 
 impl<S: Stream + Unpin> Stream for Held<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        Pin::new(&mut self.stream).poll_next(context)
+    }
+}
+
+struct StopOnDrop<S> {
+    stream: S,
+    _stop: oneshot::Sender<()>,
+}
+
+impl<S: Stream + Unpin> Stream for StopOnDrop<S> {
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
