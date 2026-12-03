@@ -87,6 +87,21 @@ impl LoadedDiff {
             patch: Arc::new(patch),
         }
     }
+
+    #[must_use]
+    pub fn base(&self) -> &Said {
+        &self.base
+    }
+
+    #[must_use]
+    pub fn head(&self) -> &Said {
+        &self.head
+    }
+
+    #[must_use]
+    pub fn patch(&self) -> &Arc<Patch> {
+        &self.patch
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

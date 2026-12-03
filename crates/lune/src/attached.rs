@@ -130,6 +130,35 @@ impl<'a> Clean<'a> {
         )
     }
 
+    pub(crate) fn trim_right(self, width: u16) -> (Clean<'a>, Rect) {
+        let width = width.min(self.area.width);
+        let left_width = self.area.width - width;
+        let left = Rect::new(self.area.x, self.area.y, left_width, self.area.height);
+        let right = Rect::new(
+            self.area.x + left_width,
+            self.area.y,
+            width,
+            self.area.height,
+        );
+        assert_eq!(
+            left.width + right.width,
+            self.area.width,
+            "trimmed areas partition width"
+        );
+        assert_eq!(
+            right.x,
+            left.right(),
+            "trimmed right sits flush beside left"
+        );
+        (
+            Clean {
+                buffer: self.buffer,
+                area: left,
+            },
+            right,
+        )
+    }
+
     pub(crate) fn paint_left<R>(
         self,
         width: u16,

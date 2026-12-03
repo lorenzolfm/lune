@@ -49,6 +49,7 @@ pub const REVIEW: NameRef<'static> = NameRef::from_static("thermo-nuclear-review
 
 pub const QUIT: char = 'q';
 pub const DISMISS: char = 'x';
+pub const DIFF_PANEL: char = 'D';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Domain {
@@ -317,6 +318,7 @@ actions! {
     FlowDismissNotice,
     FlowAbort,
     NewReview,
+    DiffPanel,
     Review,
     ReviewFromLink,
     Ask,
@@ -378,16 +380,18 @@ pub enum Command {
     NeedsYou,
     Reorder,
     Dismiss,
+    DiffPanel,
     Quit,
 }
 
 impl Command {
-    pub const ALL: [Command; 6] = [
+    pub const ALL: [Command; 7] = [
         Command::Search,
         Command::Unread,
         Command::NeedsYou,
         Command::Reorder,
         Command::Dismiss,
+        Command::DiffPanel,
         Command::Quit,
     ];
 
@@ -399,6 +403,7 @@ impl Command {
             Command::NeedsYou => 'n',
             Command::Reorder => 'v',
             Command::Dismiss => DISMISS,
+            Command::DiffPanel => DIFF_PANEL,
             Command::Quit => QUIT,
         }
     }
@@ -411,6 +416,7 @@ impl Command {
             Command::NeedsYou => "Nearest that needs you",
             Command::Reorder => "Reorder",
             Command::Dismiss => "Dismiss notice",
+            Command::DiffPanel => "Diff panel",
             Command::Quit => "Quit",
         }
     }
@@ -423,6 +429,7 @@ impl Command {
             Action::NeedsYou => Some(Command::NeedsYou),
             Action::Reorder => Some(Command::Reorder),
             Action::Dismiss => Some(Command::Dismiss),
+            Action::DiffPanel => Some(Command::DiffPanel),
             Action::Quit => Some(Command::Quit),
             _ => None,
         }
@@ -692,6 +699,12 @@ impl Action {
             ),
             Action::FlowAbort => sub(Domain::Ship, 'x', "Abort", &["cancel", "terminate", "flow"]),
             Action::NewReview => sub(Domain::Review, 'd', "Diff", &["changes", "patch", "split"]),
+            Action::DiffPanel => sub(
+                Domain::Review,
+                'p',
+                "Diff panel",
+                &["changes", "patch", "sidebar", "right"],
+            ),
             Action::Review => sub(
                 Domain::Review,
                 't',

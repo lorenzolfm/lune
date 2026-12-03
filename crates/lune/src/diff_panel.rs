@@ -1,0 +1,2950 @@
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::fs;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError, TrySendError};
+use std::thread;
+
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use lune_diff::patch::{Block, FileBody, FileChange, FilePatch, FilePath, Hunk, Patch};
+use lune_domain::projects::{Dir, WorktreeId};
+use lune_protocol::said::Said;
+use luned::log;
+use notify::{EventKind, RecursiveMode, Watcher as _};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr as _;
+
+use crate::actions::DIFF_PANEL;
+use crate::host::{Event, ToLoop};
+use crate::moonlight;
+use crate::review::LoadedDiff;
+use crate::sidebar::ACCENT;
+
+pub const PANEL_WIDTH_MAX: u16 = 96;
+
+const WATCH_DIRECTORIES_MAX: usize = 512;
+const WATCH_ENTRIES_PER_DIRECTORY_MAX: usize = 4096;
+const WATCH_QUEUE_MAX: usize = 64;
+
+const SKIP_DIRECTORIES: [&str; 9] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".direnv",
+    "build",
+    "dist",
+    ".next",
+    ".cache",
+    "vendor",
+];
+
+const ADDED_BACKGROUND: Color = Color::Rgb(0x21, 0x33, 0x2e);
+const DELETED_BACKGROUND: Color = Color::Rgb(0x36, 0x22, 0x30);
+const CURSOR_BACKGROUND: Color = Color::Rgb(0x2b, 0x29, 0x40);
+const HEADER_BACKGROUND: Color = Color::Rgb(0x23, 0x24, 0x34);
+
+const _: () = assert!(PANEL_WIDTH_MAX >= 20);
+const _: () = assert!(WATCH_DIRECTORIES_MAX > 0);
+const _: () = assert!(WATCH_ENTRIES_PER_DIRECTORY_MAX >= WATCH_DIRECTORIES_MAX);
+const _: () = assert!(WATCH_QUEUE_MAX > 0);
+const _: () = assert!(u16::MAX as usize <= isize::MAX as usize);
+
+#[must_use]
+pub fn panel_width(right_width: u16) -> u16 {
+    if right_width < 2 {
+        return 0;
+    }
+    let width = (right_width / 2).min(PANEL_WIDTH_MAX);
+    assert!(width > 0, "open panel takes at least one column");
+    assert!(
+        width <= PANEL_WIDTH_MAX,
+        "panel stays within PANEL_WIDTH_MAX"
+    );
+    assert!(width < right_width, "panel leaves room for views");
+    width
+}
+
+#[must_use]
+pub fn split_right(right: Rect, open: bool) -> (Rect, Rect) {
+    let empty = Rect::new(right.right(), right.y, 0, right.height);
+    if !open {
+        return (right, empty);
+    }
+    let width = panel_width(right.width);
+    if width == 0 {
+        return (right, empty);
+    }
+    let views_width = right.width - width;
+    let views = Rect::new(right.x, right.y, views_width, right.height);
+    let panel = Rect::new(views.right(), right.y, width, right.height);
+    assert_eq!(views.width + panel.width, right.width);
+    assert_eq!(panel.x, views.right());
+    assert_eq!(views.height, right.height);
+    assert_eq!(panel.height, right.height);
+    (views, panel)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffPanelAction {
+    None,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    Binary,
+    RenamedWithoutChanges,
+    EmptyFile,
+    NoLineChanges,
+}
+
+mod address {
+    use lune_diff::patch::{Block, ChangedLine, ContextLine, FilePatch};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct ContextAddress {
+        file: usize,
+        hunk: usize,
+        block: usize,
+        line: usize,
+    }
+
+    impl ContextAddress {
+        pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
+            Self {
+                file,
+                hunk,
+                block,
+                line,
+            }
+        }
+
+        pub(super) const fn file(self) -> usize {
+            self.file
+        }
+
+        pub(super) fn get(self, file: &FilePatch) -> &ContextLine {
+            let hunks = file.hunks();
+            assert!(
+                self.hunk < hunks.len(),
+                "context row references an existing hunk"
+            );
+            let hunk = &hunks[self.hunk];
+            assert!(
+                self.block < hunk.blocks.len(),
+                "context row references an existing block"
+            );
+            let Block::Context(lines) = &hunk.blocks[self.block] else {
+                unreachable!("ContextAddress is only constructed for Context blocks");
+            };
+            assert!(
+                self.line < lines.len(),
+                "context row references an existing line"
+            );
+            &lines[self.line]
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct DeletedAddress {
+        file: usize,
+        hunk: usize,
+        block: usize,
+        line: usize,
+    }
+
+    impl DeletedAddress {
+        pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
+            Self {
+                file,
+                hunk,
+                block,
+                line,
+            }
+        }
+
+        pub(super) const fn file(self) -> usize {
+            self.file
+        }
+
+        pub(super) fn get(self, file: &FilePatch) -> &ChangedLine {
+            let hunks = file.hunks();
+            assert!(
+                self.hunk < hunks.len(),
+                "deleted row references an existing hunk"
+            );
+            let hunk = &hunks[self.hunk];
+            assert!(
+                self.block < hunk.blocks.len(),
+                "deleted row references an existing block"
+            );
+            let Block::Changed(changed) = &hunk.blocks[self.block] else {
+                unreachable!("DeletedAddress is only constructed for Changed blocks");
+            };
+            let deleted = changed.deleted();
+            assert!(
+                self.line < deleted.len(),
+                "deleted row references an existing line"
+            );
+            &deleted[self.line]
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct AddedAddress {
+        file: usize,
+        hunk: usize,
+        block: usize,
+        line: usize,
+    }
+
+    impl AddedAddress {
+        pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
+            Self {
+                file,
+                hunk,
+                block,
+                line,
+            }
+        }
+
+        pub(super) const fn file(self) -> usize {
+            self.file
+        }
+
+        pub(super) fn get(self, file: &FilePatch) -> &ChangedLine {
+            let hunks = file.hunks();
+            assert!(
+                self.hunk < hunks.len(),
+                "added row references an existing hunk"
+            );
+            let hunk = &hunks[self.hunk];
+            assert!(
+                self.block < hunk.blocks.len(),
+                "added row references an existing block"
+            );
+            let Block::Changed(changed) = &hunk.blocks[self.block] else {
+                unreachable!("AddedAddress is only constructed for Changed blocks");
+            };
+            let added = changed.added();
+            assert!(
+                self.line < added.len(),
+                "added row references an existing line"
+            );
+            &added[self.line]
+        }
+    }
+}
+
+use address::{AddedAddress, ContextAddress, DeletedAddress};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelRow {
+    FileHeader {
+        file_index: usize,
+    },
+    HunkHeader {
+        file_index: usize,
+        hunk_index: usize,
+    },
+    Context(ContextAddress),
+    Deleted(DeletedAddress),
+    Added(AddedAddress),
+    Notice {
+        file_index: usize,
+        kind: NoticeKind,
+    },
+}
+
+impl PanelRow {
+    const fn file_index(self) -> usize {
+        match self {
+            PanelRow::FileHeader { file_index }
+            | PanelRow::HunkHeader { file_index, .. }
+            | PanelRow::Notice { file_index, .. } => file_index,
+            PanelRow::Context(address) => address.file(),
+            PanelRow::Deleted(address) => address.file(),
+            PanelRow::Added(address) => address.file(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineAnchor {
+    Context { old_line: u32, new_line: u32 },
+    Deleted { old_line: u32 },
+    Added { new_line: u32 },
+}
+
+impl LineAnchor {
+    const fn same_kind(self, other: LineAnchor) -> bool {
+        matches!(
+            (self, other),
+            (LineAnchor::Context { .. }, LineAnchor::Context { .. })
+                | (LineAnchor::Deleted { .. }, LineAnchor::Deleted { .. })
+                | (LineAnchor::Added { .. }, LineAnchor::Added { .. })
+        )
+    }
+
+    const fn old_line(self) -> Option<u32> {
+        match self {
+            LineAnchor::Context { old_line, .. } | LineAnchor::Deleted { old_line } => {
+                Some(old_line)
+            }
+            LineAnchor::Added { .. } => None,
+        }
+    }
+
+    const fn new_line(self) -> Option<u32> {
+        match self {
+            LineAnchor::Context { new_line, .. } | LineAnchor::Added { new_line } => Some(new_line),
+            LineAnchor::Deleted { .. } => None,
+        }
+    }
+
+    const fn same_line(self, other: LineAnchor) -> bool {
+        let same_new = match (self.new_line(), other.new_line()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        let same_old = match (self.old_line(), other.old_line()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        same_new || same_old
+    }
+
+    const fn distance_to(self, other: LineAnchor) -> Option<u32> {
+        match (
+            self.new_line(),
+            other.new_line(),
+            self.old_line(),
+            other.old_line(),
+        ) {
+            (Some(a), Some(b), _, _) | (_, _, Some(a), Some(b)) => Some(a.abs_diff(b)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowAnchor {
+    File(FilePath),
+    FileNotice(FilePath),
+    Hunk {
+        path: FilePath,
+        old_start: u32,
+        new_start: u32,
+    },
+    Line {
+        path: FilePath,
+        line: LineAnchor,
+    },
+}
+
+mod populated {
+    use std::collections::BTreeSet;
+
+    use lune_diff::patch::{FilePatch, FilePath, NonEmpty, Patch};
+    use ratatui::layout::Rect;
+
+    use super::{
+        PanelRow, build_rows, resolve_anchor, row_anchor, row_at_body_offset, row_visual_height,
+    };
+
+    #[derive(Debug)]
+    pub(super) struct Rows {
+        folded: BTreeSet<FilePath>,
+        entries: NonEmpty<PanelRow>,
+        cursor: usize,
+        scroll: usize,
+    }
+
+    impl Rows {
+        pub(super) fn new(patch: &Patch) -> Option<Rows> {
+            let folded = BTreeSet::new();
+            let entries = NonEmpty::new(build_rows(patch, &folded))?;
+            let state = Rows {
+                folded,
+                entries,
+                cursor: 0,
+                scroll: 0,
+            };
+            state.assert_invariants(patch);
+            Some(state)
+        }
+
+        pub(super) fn assert_invariants(&self, patch: &Patch) {
+            assert!(
+                !patch.files.is_empty(),
+                "populated rows belong to a non-empty patch"
+            );
+            assert!(self.cursor < self.entries.len(), "cursor stays inside rows");
+            assert!(self.scroll <= self.cursor, "scroll never passes cursor");
+        }
+
+        pub(super) fn rows(&self) -> &[PanelRow] {
+            self.entries.as_slice()
+        }
+
+        pub(super) const fn cursor(&self) -> usize {
+            self.cursor
+        }
+
+        pub(super) const fn scroll(&self) -> usize {
+            self.scroll
+        }
+
+        pub(super) fn current_row(&self) -> PanelRow {
+            self.entries[self.cursor]
+        }
+
+        pub(super) fn is_folded(&self, path: &FilePath) -> bool {
+            self.folded.contains(path)
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_folded_str(&self, path: &str) -> bool {
+            self.folded.iter().any(|entry| entry.as_str() == path)
+        }
+
+        pub(super) fn reload(mut self, old_patch: &Patch, new_patch: &Patch) -> Option<Rows> {
+            let anchor = row_anchor(self.current_row(), old_patch);
+            let old_cursor = self.cursor;
+            let offset = self.cursor.saturating_sub(self.scroll);
+            let present: BTreeSet<&FilePath> =
+                new_patch.files.iter().map(FilePatch::path).collect();
+            self.folded.retain(|path| present.contains(path));
+            let entries = NonEmpty::new(build_rows(new_patch, &self.folded))?;
+            let last = entries.len() - 1;
+            let next = resolve_anchor(&anchor, new_patch, entries.as_slice())
+                .unwrap_or_else(|| old_cursor.min(last));
+            let cursor = next.min(last);
+            let scroll = cursor.saturating_sub(offset).min(cursor);
+            let state = Rows {
+                folded: self.folded,
+                entries,
+                cursor,
+                scroll,
+            };
+            state.assert_invariants(new_patch);
+            Some(state)
+        }
+
+        pub(super) fn move_by(&mut self, patch: &Patch, delta: isize, body: Rect) {
+            let last = self.entries.len() - 1;
+            self.cursor = self.cursor.saturating_add_signed(delta).min(last);
+            self.scroll = self.scroll.min(self.cursor);
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn jump_start(&mut self, patch: &Patch, body: Rect) {
+            self.cursor = 0;
+            self.scroll = 0;
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn jump_end(&mut self, patch: &Patch, body: Rect) {
+            self.cursor = self.entries.len() - 1;
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn toggle_fold_at_cursor(&mut self, patch: &Patch, body: Rect) {
+            let row = self.current_row();
+            let file_index = row.file_index();
+            assert!(
+                file_index < patch.files.len(),
+                "panel row references an existing file"
+            );
+            let file_path = patch.files[file_index].path().clone();
+            let on_header = matches!(row, PanelRow::FileHeader { .. });
+            if on_header {
+                if !self.folded.remove(&file_path) {
+                    self.folded.insert(file_path);
+                }
+            } else {
+                self.folded.insert(file_path);
+            }
+            let offset = self.cursor.saturating_sub(self.scroll);
+            self.entries = NonEmpty::new(build_rows(patch, &self.folded))
+                .expect("non-empty patch always emits file header rows");
+            let header_row = self
+                .entries
+                .iter()
+                .position(|entry| {
+                    matches!(
+                        entry,
+                        PanelRow::FileHeader {
+                            file_index: entry_file_index
+                        } if *entry_file_index == file_index
+                    )
+                })
+                .expect("folded file still has its header row");
+            self.cursor = header_row;
+            if on_header {
+                self.scroll = self.cursor.saturating_sub(offset).min(self.cursor);
+            } else {
+                self.scroll = self.scroll.min(self.cursor);
+            }
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn jump_file(&mut self, patch: &Patch, forward: bool, body: Rect) {
+            let file_index_current = self.current_row().file_index();
+            let files_count = patch.files.len();
+            assert!(
+                file_index_current < files_count,
+                "current row references an existing file"
+            );
+            let file_index_target = if forward {
+                if file_index_current + 1 < files_count {
+                    file_index_current + 1
+                } else {
+                    return;
+                }
+            } else {
+                file_index_current.saturating_sub(1)
+            };
+            assert!(
+                file_index_target < files_count,
+                "target file index stays within files_count"
+            );
+            self.cursor = self
+                .entries
+                .iter()
+                .position(|entry| {
+                    matches!(
+                        entry,
+                        PanelRow::FileHeader { file_index } if *file_index == file_index_target
+                    )
+                })
+                .expect("target file has its header row");
+            self.scroll = self.scroll.min(self.cursor);
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn click_at(&mut self, patch: &Patch, body: Rect, offset: usize) {
+            self.keep_visible(patch, body);
+            if let Some(row_index) = row_at_body_offset(self, patch, body, offset) {
+                assert!(
+                    row_index < self.entries.len(),
+                    "clicked row index lies inside rows"
+                );
+                let already_selected = self.cursor == row_index;
+                self.cursor = row_index;
+                self.scroll = self.scroll.min(self.cursor);
+                if already_selected
+                    && matches!(self.entries[row_index], PanelRow::FileHeader { .. })
+                {
+                    self.toggle_fold_at_cursor(patch, body);
+                    return;
+                }
+                self.keep_visible(patch, body);
+            }
+        }
+
+        pub(super) fn keep_visible(&mut self, patch: &Patch, body: Rect) {
+            let body_height = usize::from(body.height);
+            let body_width = usize::from(body.width);
+            if body_height == 0 {
+                self.scroll = self.scroll.min(self.cursor);
+                self.assert_invariants(patch);
+                return;
+            }
+            if self.cursor < self.scroll {
+                self.scroll = self.cursor;
+                self.assert_invariants(patch);
+                return;
+            }
+            let mut used = row_visual_height(self.entries[self.cursor], patch, body_width);
+            assert!(used >= 1, "every row occupies at least one visual line");
+            let mut top = self.cursor;
+            let mut steps = 0usize;
+            while top > self.scroll {
+                let previous = top - 1;
+                let row_height = row_visual_height(self.entries[previous], patch, body_width);
+                assert!(
+                    row_height >= 1,
+                    "every row occupies at least one visual line"
+                );
+                if used.saturating_add(row_height) > body_height {
+                    break;
+                }
+                used += row_height;
+                top = previous;
+                steps += 1;
+                assert!(
+                    steps <= body_height,
+                    "viewport scroll search stays bounded by body_height"
+                );
+            }
+            self.scroll = top;
+            self.assert_invariants(patch);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LoadedContent {
+    Empty,
+    Populated(populated::Rows),
+}
+
+#[derive(Debug)]
+struct LoadedState {
+    diff: Arc<LoadedDiff>,
+    revision: NonZeroU64,
+    stale: bool,
+    content: LoadedContent,
+}
+
+impl LoadedState {
+    fn new(diff: Arc<LoadedDiff>, revision: NonZeroU64) -> LoadedState {
+        let content = match populated::Rows::new(diff.patch()) {
+            Some(rows) => LoadedContent::Populated(rows),
+            None => LoadedContent::Empty,
+        };
+        LoadedState {
+            diff,
+            revision,
+            stale: false,
+            content,
+        }
+    }
+
+    fn reload(&mut self, diff: Arc<LoadedDiff>, revision: NonZeroU64) {
+        assert!(
+            revision > self.revision,
+            "reload revision strictly advances"
+        );
+        let old_diff = Arc::clone(&self.diff);
+        let old_content = std::mem::replace(&mut self.content, LoadedContent::Empty);
+        self.content = match old_content {
+            LoadedContent::Populated(rows) => match rows.reload(old_diff.patch(), diff.patch()) {
+                Some(reloaded) => LoadedContent::Populated(reloaded),
+                None => LoadedContent::Empty,
+            },
+            LoadedContent::Empty => match populated::Rows::new(diff.patch()) {
+                Some(rows) => LoadedContent::Populated(rows),
+                None => LoadedContent::Empty,
+            },
+        };
+        self.diff = diff;
+        self.revision = revision;
+        self.stale = false;
+    }
+
+    fn keep_visible(&mut self, body: Rect) {
+        if let LoadedContent::Populated(rows) = &mut self.content {
+            rows.keep_visible(self.diff.patch(), body);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PanelState {
+    Loading,
+    Failed { why: String, revision: NonZeroU64 },
+    Loaded(LoadedState),
+}
+
+#[derive(Debug)]
+pub struct DiffPanel {
+    label: Said,
+    state: PanelState,
+    last_area: Rect,
+}
+
+impl DiffPanel {
+    #[must_use]
+    pub fn loading(label: Said) -> DiffPanel {
+        DiffPanel {
+            label,
+            state: PanelState::Loading,
+            last_area: Rect::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn set_label(&mut self, label: Said) -> bool {
+        if self.label == label {
+            return false;
+        }
+        self.label = label;
+        true
+    }
+
+    #[must_use]
+    pub fn loaded(
+        &mut self,
+        response: Result<Arc<LoadedDiff>, String>,
+        revision: NonZeroU64,
+    ) -> bool {
+        let current_revision = match &self.state {
+            PanelState::Loading => None,
+            PanelState::Failed { revision, .. } => Some(*revision),
+            PanelState::Loaded(loaded) => Some(loaded.revision),
+        };
+        if current_revision.is_some_and(|current| revision <= current) {
+            return false;
+        }
+        assert!(
+            current_revision.is_none_or(|current| revision > current),
+            "accepted diff revision strictly advances"
+        );
+        match response {
+            Ok(diff) => match &mut self.state {
+                PanelState::Loaded(loaded) => loaded.reload(diff, revision),
+                PanelState::Loading | PanelState::Failed { .. } => {
+                    self.state = PanelState::Loaded(LoadedState::new(diff, revision));
+                }
+            },
+            Err(why) => match &mut self.state {
+                PanelState::Loaded(loaded) => {
+                    log::say(&format!("diff panel reload failed: {why}"));
+                    loaded.revision = revision;
+                    loaded.stale = true;
+                }
+                PanelState::Loading | PanelState::Failed { .. } => {
+                    self.state = PanelState::Failed { why, revision };
+                }
+            },
+        }
+        self.keep_visible();
+        true
+    }
+
+    pub fn resize(&mut self, area: Rect) {
+        self.last_area = area;
+        self.keep_visible();
+    }
+
+    #[must_use]
+    pub fn key(&mut self, key: &KeyEvent) -> DiffPanelAction {
+        if key.kind == KeyEventKind::Release {
+            return DiffPanelAction::None;
+        }
+        let bare = key.modifiers.is_empty();
+        let shift = key.modifiers == KeyModifiers::SHIFT;
+        let ctrl = key.modifiers == KeyModifiers::CONTROL;
+        match key.code {
+            KeyCode::Esc if bare => return DiffPanelAction::Close,
+            KeyCode::Char(DIFF_PANEL) if bare || shift => return DiffPanelAction::Close,
+            _ => {}
+        }
+        let body = body_rect(inner_rect(self.last_area));
+        let page_rows = usize::from(body.height).max(1);
+        let half_rows = page_rows.div_ceil(2);
+        let page = isize::try_from(page_rows).expect("u16 body height fits in isize");
+        let half = isize::try_from(half_rows).expect("u16 half height fits in isize");
+        assert!(half >= 1, "half-page jump moves at least one row");
+        assert!(half <= page, "half-page jump never exceeds full page");
+        let PanelState::Loaded(loaded) = &mut self.state else {
+            return DiffPanelAction::None;
+        };
+        let LoadedContent::Populated(rows) = &mut loaded.content else {
+            return DiffPanelAction::None;
+        };
+        let patch = loaded.diff.patch();
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down if bare => rows.move_by(patch, 1, body),
+            KeyCode::Char('k') | KeyCode::Up if bare => rows.move_by(patch, -1, body),
+            KeyCode::Enter if bare => rows.toggle_fold_at_cursor(patch, body),
+            KeyCode::Char('n') if bare => rows.jump_file(patch, true, body),
+            KeyCode::Char('N') if shift || bare => rows.jump_file(patch, false, body),
+            KeyCode::PageDown if bare => rows.move_by(patch, page, body),
+            KeyCode::PageUp if bare => rows.move_by(patch, -page, body),
+            KeyCode::Char('d') if ctrl => rows.move_by(patch, half, body),
+            KeyCode::Char('u') if ctrl => rows.move_by(patch, -half, body),
+            KeyCode::Char('g') | KeyCode::Home if bare => rows.jump_start(patch, body),
+            KeyCode::Char('G') if shift || bare => rows.jump_end(patch, body),
+            KeyCode::End if bare => rows.jump_end(patch, body),
+            _ => {}
+        }
+        DiffPanelAction::None
+    }
+
+    pub fn mouse(&mut self, mouse: MouseEvent, at: Position) {
+        let area = self.last_area;
+        if area.is_empty() || !area.contains(at) {
+            return;
+        }
+        let inner = inner_rect(area);
+        let body = body_rect(inner);
+        let PanelState::Loaded(loaded) = &mut self.state else {
+            return;
+        };
+        let LoadedContent::Populated(rows) = &mut loaded.content else {
+            return;
+        };
+        let patch = loaded.diff.patch();
+        match mouse.kind {
+            MouseEventKind::ScrollDown => rows.move_by(patch, 3, body),
+            MouseEventKind::ScrollUp => rows.move_by(patch, -3, body),
+            MouseEventKind::Down(MouseButton::Left) if body.contains(at) => {
+                assert!(at.y >= body.y, "body.contains guarantees y >= body.y");
+                let offset = usize::from(at.y - body.y);
+                rows.click_at(patch, body, offset);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+        self.last_area = area;
+        if area.is_empty() {
+            return;
+        }
+        let border_style = Style::new().fg(ACCENT);
+        for y in area.top()..area.bottom() {
+            buffer.set_string(area.x, y, "│", border_style);
+        }
+        let inner = inner_rect(area);
+        if inner.is_empty() {
+            return;
+        }
+        for y in inner.top()..inner.bottom() {
+            fill_row(buffer, Rect::new(inner.x, y, inner.width, 1), Style::new());
+        }
+        let header = Rect::new(inner.x, inner.y, inner.width, 1);
+        let has_footer = inner.height >= 2;
+        let footer = if has_footer {
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1)
+        } else {
+            Rect::default()
+        };
+        let body = body_rect(inner);
+        match &mut self.state {
+            PanelState::Loading => {
+                draw_loading_header(buffer, header, &self.label);
+                if !body.is_empty() {
+                    draw_message(buffer, body, "reading changes…", moonlight::MUTE);
+                }
+            }
+            PanelState::Failed { why, .. } => {
+                draw_failed_header(buffer, header, &self.label);
+                if !body.is_empty() {
+                    draw_message(buffer, body, why, moonlight::RED);
+                }
+            }
+            PanelState::Loaded(loaded) => {
+                draw_loaded_header(buffer, header, &self.label, &loaded.diff, loaded.stale);
+                match &mut loaded.content {
+                    LoadedContent::Empty => {
+                        if !body.is_empty() {
+                            draw_empty_diff(buffer, body, &loaded.diff);
+                        }
+                    }
+                    LoadedContent::Populated(rows) => {
+                        rows.keep_visible(loaded.diff.patch(), body);
+                        if !body.is_empty() {
+                            draw_rows(buffer, body, loaded.diff.patch(), rows);
+                        }
+                    }
+                }
+            }
+        }
+        if has_footer {
+            draw_footer(buffer, footer);
+        }
+    }
+
+    fn keep_visible(&mut self) {
+        let body = body_rect(inner_rect(self.last_area));
+        if let PanelState::Loaded(loaded) = &mut self.state {
+            loaded.keep_visible(body);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cursor_location(&self) -> Option<(String, Option<u32>, Option<u32>)> {
+        let PanelState::Loaded(loaded) = &self.state else {
+            return None;
+        };
+        let LoadedContent::Populated(rows) = &loaded.content else {
+            return None;
+        };
+        let row = rows.current_row();
+        let diff_patch = loaded.diff.patch();
+        let file = &diff_patch.files[row.file_index()];
+        let file_path = file.path().as_str().to_owned();
+        match row {
+            PanelRow::Context(address) => {
+                let line = address.get(file);
+                Some((file_path, Some(line.old_line), Some(line.new_line)))
+            }
+            PanelRow::Deleted(address) => {
+                let line = address.get(file);
+                Some((file_path, Some(line.line), None))
+            }
+            PanelRow::Added(address) => {
+                let line = address.get(file);
+                Some((file_path, None, Some(line.line)))
+            }
+            PanelRow::FileHeader { .. } | PanelRow::HunkHeader { .. } | PanelRow::Notice { .. } => {
+                Some((file_path, None, None))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_folded(&self, path: &str) -> bool {
+        let PanelState::Loaded(loaded) = &self.state else {
+            return false;
+        };
+        let LoadedContent::Populated(rows) = &loaded.content else {
+            return false;
+        };
+        rows.is_folded_str(path)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_count(&self) -> usize {
+        match &self.state {
+            PanelState::Loaded(loaded) => match &loaded.content {
+                LoadedContent::Populated(rows) => rows.rows().len(),
+                LoadedContent::Empty => 0,
+            },
+            PanelState::Loading | PanelState::Failed { .. } => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cursor(&self) -> usize {
+        match &self.state {
+            PanelState::Loaded(loaded) => match &loaded.content {
+                LoadedContent::Populated(rows) => rows.cursor(),
+                LoadedContent::Empty => 0,
+            },
+            PanelState::Loading | PanelState::Failed { .. } => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_stale(&self) -> bool {
+        matches!(&self.state, PanelState::Loaded(loaded) if loaded.stale)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_reason(&self) -> Option<&str> {
+        match &self.state {
+            PanelState::Failed { why, .. } => Some(why.as_str()),
+            PanelState::Loading | PanelState::Loaded(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn label(&self) -> &str {
+        self.label.as_str()
+    }
+}
+
+fn row_at_body_offset(
+    rows: &populated::Rows,
+    patch: &Patch,
+    body: Rect,
+    target_offset: usize,
+) -> Option<usize> {
+    let body_height = usize::from(body.height);
+    let body_width = usize::from(body.width);
+    assert!(target_offset < body_height, "click offset lies inside body");
+    let mut visual_row = 0usize;
+    for (row_index, &row) in rows.rows().iter().enumerate().skip(rows.scroll()) {
+        if visual_row >= body_height {
+            break;
+        }
+        let height = row_visual_height(row, patch, body_width);
+        assert!(height >= 1, "every row occupies at least one visual line");
+        if target_offset < visual_row.saturating_add(height) {
+            return Some(row_index);
+        }
+        visual_row = visual_row.saturating_add(height);
+    }
+    None
+}
+
+fn inner_rect(area: Rect) -> Rect {
+    if area.width <= 1 {
+        return Rect::default();
+    }
+    let inner = Rect::new(area.x + 1, area.y, area.width - 1, area.height);
+    assert_eq!(inner.width + 1, area.width, "border takes one column");
+    assert_eq!(inner.right(), area.right(), "inner reaches area right edge");
+    inner
+}
+
+fn body_rect(inner: Rect) -> Rect {
+    if inner.height <= 2 || inner.width == 0 {
+        return Rect::default();
+    }
+    let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 2);
+    assert_eq!(
+        body.height + 2,
+        inner.height,
+        "header and footer take two rows"
+    );
+    assert_eq!(body.width, inner.width, "body spans full inner width");
+    body
+}
+
+fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
+    assert!(
+        patch.files.len() <= lune_diff::patch::FILES_MAX,
+        "patch files stay within FILES_MAX"
+    );
+    let mut rows = Vec::new();
+    for (file_index, file) in patch.files.iter().enumerate() {
+        rows.push(PanelRow::FileHeader { file_index });
+        if folded.contains(file.path()) {
+            continue;
+        }
+        match &file.body {
+            FileBody::Binary => rows.push(PanelRow::Notice {
+                file_index,
+                kind: NoticeKind::Binary,
+            }),
+            FileBody::Text(hunks) if hunks.is_empty() => {
+                let kind = match file.change {
+                    FileChange::Renamed { .. } => NoticeKind::RenamedWithoutChanges,
+                    FileChange::Added(_) | FileChange::Deleted(_) => NoticeKind::EmptyFile,
+                    FileChange::Modified(_) => NoticeKind::NoLineChanges,
+                };
+                rows.push(PanelRow::Notice { file_index, kind });
+            }
+            FileBody::Text(hunks) => {
+                for (hunk_index, hunk) in hunks.iter().enumerate() {
+                    rows.push(PanelRow::HunkHeader {
+                        file_index,
+                        hunk_index,
+                    });
+                    for (block_index, block) in hunk.blocks.iter().enumerate() {
+                        match block {
+                            Block::Context(lines) => {
+                                for line_index in 0..lines.len() {
+                                    rows.push(PanelRow::Context(ContextAddress::new(
+                                        file_index,
+                                        hunk_index,
+                                        block_index,
+                                        line_index,
+                                    )));
+                                }
+                            }
+                            Block::Changed(changed) => {
+                                for line_index in 0..changed.deleted().len() {
+                                    rows.push(PanelRow::Deleted(DeletedAddress::new(
+                                        file_index,
+                                        hunk_index,
+                                        block_index,
+                                        line_index,
+                                    )));
+                                }
+                                for line_index in 0..changed.added().len() {
+                                    rows.push(PanelRow::Added(AddedAddress::new(
+                                        file_index,
+                                        hunk_index,
+                                        block_index,
+                                        line_index,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        rows.is_empty(),
+        patch.files.is_empty(),
+        "non-empty patch emits at least one file header row"
+    );
+    rows
+}
+
+fn row_anchor(row: PanelRow, patch: &Patch) -> RowAnchor {
+    let file_index = row.file_index();
+    assert!(
+        file_index < patch.files.len(),
+        "panel row references an existing file"
+    );
+    let file = &patch.files[file_index];
+    let file_path = file.path().clone();
+    match row {
+        PanelRow::FileHeader { .. } => RowAnchor::File(file_path),
+        PanelRow::Notice { .. } => RowAnchor::FileNotice(file_path),
+        PanelRow::HunkHeader { hunk_index, .. } => {
+            let hunks = file.hunks();
+            assert!(
+                hunk_index < hunks.len(),
+                "hunk header row references an existing hunk"
+            );
+            let hunk = &hunks[hunk_index];
+            RowAnchor::Hunk {
+                path: file_path,
+                old_start: hunk.old_start,
+                new_start: hunk.new_start,
+            }
+        }
+        PanelRow::Context(address) => {
+            let line = address.get(file);
+            RowAnchor::Line {
+                path: file_path,
+                line: LineAnchor::Context {
+                    old_line: line.old_line,
+                    new_line: line.new_line,
+                },
+            }
+        }
+        PanelRow::Deleted(address) => {
+            let line = address.get(file);
+            RowAnchor::Line {
+                path: file_path,
+                line: LineAnchor::Deleted {
+                    old_line: line.line,
+                },
+            }
+        }
+        PanelRow::Added(address) => {
+            let line = address.get(file);
+            RowAnchor::Line {
+                path: file_path,
+                line: LineAnchor::Added {
+                    new_line: line.line,
+                },
+            }
+        }
+    }
+}
+
+fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Option<usize> {
+    let anchor_path = match anchor {
+        RowAnchor::File(file_path)
+        | RowAnchor::FileNotice(file_path)
+        | RowAnchor::Hunk {
+            path: file_path, ..
+        }
+        | RowAnchor::Line {
+            path: file_path, ..
+        } => file_path,
+    };
+    let file_index = patch
+        .files
+        .iter()
+        .position(|file| file.path() == anchor_path)?;
+    let file = &patch.files[file_index];
+    let file_header = rows.iter().position(|row| {
+        matches!(
+            row,
+            PanelRow::FileHeader {
+                file_index: row_file_index
+            } if *row_file_index == file_index
+        )
+    });
+    match anchor {
+        RowAnchor::File(_) => file_header,
+        RowAnchor::FileNotice(_) => rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    PanelRow::Notice {
+                        file_index: row_file_index,
+                        ..
+                    } if *row_file_index == file_index
+                )
+            })
+            .or(file_header),
+        RowAnchor::Hunk {
+            old_start,
+            new_start,
+            ..
+        } => {
+            let exact = rows.iter().position(|row| {
+                let PanelRow::HunkHeader {
+                    file_index: row_file_index,
+                    hunk_index,
+                } = *row
+                else {
+                    return false;
+                };
+                if row_file_index != file_index {
+                    return false;
+                }
+                let hunk = &file.hunks()[hunk_index];
+                hunk.old_start == *old_start && hunk.new_start == *new_start
+            });
+            exact
+                .or_else(|| {
+                    rows.iter()
+                        .enumerate()
+                        .filter_map(|(position, row)| {
+                            let PanelRow::HunkHeader {
+                                file_index: row_file_index,
+                                hunk_index,
+                            } = *row
+                            else {
+                                return None;
+                            };
+                            if row_file_index != file_index {
+                                return None;
+                            }
+                            let hunk = &file.hunks()[hunk_index];
+                            Some((hunk.new_start.abs_diff(*new_start), position))
+                        })
+                        .min_by_key(|&(distance, _)| distance)
+                        .map(|(_, position)| position)
+                })
+                .or(file_header)
+        }
+        RowAnchor::Line { line, .. } => {
+            resolve_line_anchor(file_index, file, *line, rows).or(file_header)
+        }
+    }
+}
+
+fn resolve_line_anchor(
+    file_index: usize,
+    file: &FilePatch,
+    target: LineAnchor,
+    rows: &[PanelRow],
+) -> Option<usize> {
+    let mut best_same_line: Option<usize> = None;
+    let mut nearest: Option<(u32, usize)> = None;
+    for (position, &row) in rows.iter().enumerate() {
+        if row.file_index() != file_index {
+            continue;
+        }
+        let candidate = match row {
+            PanelRow::Context(address) => {
+                let line = address.get(file);
+                LineAnchor::Context {
+                    old_line: line.old_line,
+                    new_line: line.new_line,
+                }
+            }
+            PanelRow::Deleted(address) => {
+                let line = address.get(file);
+                LineAnchor::Deleted {
+                    old_line: line.line,
+                }
+            }
+            PanelRow::Added(address) => {
+                let line = address.get(file);
+                LineAnchor::Added {
+                    new_line: line.line,
+                }
+            }
+            PanelRow::FileHeader { .. } | PanelRow::HunkHeader { .. } | PanelRow::Notice { .. } => {
+                continue;
+            }
+        };
+        if target.same_line(candidate) {
+            if target.same_kind(candidate) {
+                return Some(position);
+            }
+            if best_same_line.is_none() {
+                best_same_line = Some(position);
+            }
+        }
+        if let Some(delta) = target.distance_to(candidate)
+            && nearest.is_none_or(|(best, _)| delta < best)
+        {
+            nearest = Some((delta, position));
+        }
+    }
+    best_same_line.or_else(|| nearest.map(|(_, position)| position))
+}
+
+fn row_visual_height(row: PanelRow, patch: &Patch, width: usize) -> usize {
+    let PanelRow::FileHeader { file_index } = row else {
+        return 1;
+    };
+    assert!(
+        file_index < patch.files.len(),
+        "file header row references an existing file"
+    );
+    let file = &patch.files[file_index];
+    file_header_height(file, width)
+}
+
+fn file_header_height(file: &FilePatch, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let path = file.path().as_str();
+    let prefix_plain_width = 3usize;
+    if prefix_plain_width + path.width() <= width {
+        return 1;
+    }
+    let indent_width = if width >= 5 { 3 } else { 0 };
+    let chunk_width = width.saturating_sub(indent_width).max(1);
+    let count = wrap_path_line_count(path, chunk_width);
+    assert!(count >= 1, "wrapped file header occupies at least one line");
+    count
+}
+
+fn fill_row(buffer: &mut Buffer, area: Rect, style: Style) {
+    for x in area.left()..area.right() {
+        if let Some(cell) = buffer.cell_mut((x, area.y)) {
+            cell.set_symbol(" ");
+            cell.set_style(style);
+        }
+    }
+}
+
+fn draw_loading_header(buffer: &mut Buffer, area: Rect, label: &Said) {
+    let bg = moonlight::SURFACE;
+    fill_row(buffer, area, Style::new().bg(bg));
+    let width = usize::from(area.width);
+    let label = label.as_str();
+    let full = format!(" diff: {label} · loading…");
+    let medium = format!(" diff: {label}");
+    let narrow = format!(" {label}");
+    let text = if full.width() <= width {
+        full
+    } else if medium.width() <= width {
+        medium
+    } else if narrow.width() <= width {
+        narrow
+    } else {
+        label.to_owned()
+    };
+    buffer.set_stringn(
+        area.x,
+        area.y,
+        &text,
+        width,
+        Style::new().fg(moonlight::MUTE).bg(bg),
+    );
+}
+
+fn draw_failed_header(buffer: &mut Buffer, area: Rect, label: &Said) {
+    let bg = moonlight::SURFACE;
+    fill_row(buffer, area, Style::new().bg(bg));
+    let width = usize::from(area.width);
+    let label = label.as_str();
+    let full = format!(" diff: {label} · failed");
+    let medium = format!(" diff: {label}");
+    let narrow = format!(" {label}");
+    let text = if full.width() <= width {
+        full
+    } else if medium.width() <= width {
+        medium
+    } else if narrow.width() <= width {
+        narrow
+    } else {
+        label.to_owned()
+    };
+    buffer.set_stringn(
+        area.x,
+        area.y,
+        &text,
+        width,
+        Style::new().fg(moonlight::RED).bg(bg),
+    );
+}
+
+fn draw_loaded_header(
+    buffer: &mut Buffer,
+    area: Rect,
+    label: &Said,
+    diff: &LoadedDiff,
+    stale: bool,
+) {
+    let background = moonlight::SURFACE;
+    fill_row(buffer, area, Style::new().bg(background));
+    let width = usize::from(area.width);
+    let patch = diff.patch();
+    let title = label.as_str();
+    let stats_text = if patch.added > 0 || patch.deleted > 0 {
+        Some((format!("+{}", patch.added), format!("-{}", patch.deleted)))
+    } else {
+        None
+    };
+    let files_word = if patch.files.len() == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    let count_text = format!(" · {} {files_word}", patch.files.len());
+    let extra_tag = if stale {
+        Some((" · stale", moonlight::RED))
+    } else if patch.truncated {
+        Some((" · truncated", moonlight::YELLOW))
+    } else {
+        None
+    };
+
+    let prefix_width = " diff: ".width();
+    let title_width = title.width();
+    let stats_width = stats_text.as_ref().map_or(0, |(added, deleted)| {
+        2 + added.width() + 1 + deleted.width()
+    });
+    let count_width = count_text.width();
+    let extra_width = extra_tag.map_or(0, |(tag, _)| tag.width());
+
+    let (show_prefix, show_stats, show_count, show_extra) =
+        if prefix_width + title_width + stats_width + count_width + extra_width <= width {
+            (true, stats_text.is_some(), true, extra_tag.is_some())
+        } else if prefix_width + title_width + stats_width + extra_width <= width {
+            (true, stats_text.is_some(), false, extra_tag.is_some())
+        } else if prefix_width + title_width + extra_width <= width {
+            (true, false, false, extra_tag.is_some())
+        } else if prefix_width + title_width + stats_width <= width {
+            (true, stats_text.is_some(), false, false)
+        } else if prefix_width + title_width <= width {
+            (true, false, false, false)
+        } else {
+            (false, false, false, false)
+        };
+
+    let mut spans = Vec::new();
+    if show_prefix {
+        spans.push(Span::styled(
+            " diff: ",
+            Style::new()
+                .fg(ACCENT)
+                .bg(background)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if title_width < width {
+        spans.push(Span::styled(" ", Style::new().bg(background)));
+    }
+    spans.push(Span::styled(
+        title.to_owned(),
+        Style::new()
+            .fg(moonlight::TEXT)
+            .bg(background)
+            .add_modifier(Modifier::BOLD),
+    ));
+    if show_stats && let Some((added, deleted)) = stats_text {
+        spans.push(Span::styled("  ", Style::new().bg(background)));
+        spans.push(Span::styled(
+            added,
+            Style::new()
+                .fg(moonlight::GREEN)
+                .bg(background)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(" ", Style::new().bg(background)));
+        spans.push(Span::styled(
+            deleted,
+            Style::new()
+                .fg(moonlight::RED)
+                .bg(background)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if show_count {
+        spans.push(Span::styled(
+            count_text,
+            Style::new().fg(moonlight::MUTE).bg(background),
+        ));
+    }
+    if show_extra && let Some((tag, color)) = extra_tag {
+        spans.push(Span::styled(tag, Style::new().fg(color).bg(background)));
+    }
+    buffer.set_line(area.x, area.y, &Line::from(spans), area.width);
+}
+
+fn draw_footer(buffer: &mut Buffer, area: Rect) {
+    let background = moonlight::SURFACE;
+    fill_row(buffer, area, Style::new().bg(background));
+    let width = usize::from(area.width);
+    let tiers = [
+        " j/k move · Enter fold · n/N file · D/Esc close",
+        " j/k · Enter fold · n/N file · Esc close",
+        " j/k · n/N · Esc",
+        " Esc",
+    ];
+    let text = tiers
+        .into_iter()
+        .find(|tier| tier.width() <= width)
+        .unwrap_or("Esc");
+    buffer.set_stringn(
+        area.x,
+        area.y,
+        text,
+        width,
+        Style::new().fg(moonlight::MUTE).bg(background),
+    );
+}
+
+fn draw_message(buffer: &mut Buffer, body: Rect, text: &str, fg: Color) {
+    let lines_max = usize::from(body.height.saturating_sub(1));
+    if lines_max == 0 {
+        return;
+    }
+    let width = usize::from(body.width).saturating_sub(2).max(1);
+    let style = Style::new().fg(fg);
+    let wrapped = wrap_text(text, width, lines_max);
+    assert!(
+        wrapped.len() <= lines_max,
+        "wrapped message lines stay within viewport height"
+    );
+    for (offset, line) in wrapped.into_iter().enumerate() {
+        let offset_u16 = u16::try_from(offset).expect("offset fits in u16 body height");
+        let y = body.y.saturating_add(1).saturating_add(offset_u16);
+        assert!(y < body.bottom(), "message line lies inside body");
+        let x = body.x.saturating_add(1).min(body.right());
+        let available = usize::from(body.right().saturating_sub(x));
+        buffer.set_stringn(x, y, &line, available, style);
+    }
+}
+
+fn draw_empty_diff(buffer: &mut Buffer, body: Rect, diff: &LoadedDiff) {
+    let width = usize::from(body.width).saturating_sub(2);
+    let full = format!("No changes between {} and {}.", diff.base(), diff.head());
+    let text = if full.width() <= width {
+        full
+    } else {
+        "No changes.".to_owned()
+    };
+    draw_message(buffer, body, &text, moonlight::MUTE);
+}
+
+#[derive(Clone, Copy)]
+struct CodeRowStyle {
+    text: Color,
+    gutter: Color,
+    background: Color,
+}
+
+fn draw_rows(buffer: &mut Buffer, body: Rect, patch: &Patch, rows: &populated::Rows) {
+    let width = usize::from(body.width);
+    let mut y = body.top();
+    for (row_index, &row) in rows.rows().iter().enumerate().skip(rows.scroll()) {
+        if y >= body.bottom() {
+            break;
+        }
+        let active = row_index == rows.cursor();
+        match row {
+            PanelRow::FileHeader { file_index } => {
+                assert!(
+                    file_index < patch.files.len(),
+                    "file header row references an existing file"
+                );
+                let file = &patch.files[file_index];
+                let folded = rows.is_folded(file.path());
+                let lines = file_header_lines(file, folded, width);
+                let background = if active {
+                    CURSOR_BACKGROUND
+                } else {
+                    HEADER_BACKGROUND
+                };
+                for line in lines {
+                    if y >= body.bottom() {
+                        break;
+                    }
+                    fill_row(
+                        buffer,
+                        Rect::new(body.x, y, body.width, 1),
+                        Style::new().bg(background),
+                    );
+                    let styled = rebackground_line(line, background);
+                    buffer.set_line(body.x, y, &styled, body.width);
+                    y += 1;
+                }
+            }
+            PanelRow::HunkHeader {
+                file_index,
+                hunk_index,
+            } => {
+                assert!(
+                    file_index < patch.files.len(),
+                    "hunk header row references an existing file"
+                );
+                let hunks = patch.files[file_index].hunks();
+                assert!(
+                    hunk_index < hunks.len(),
+                    "hunk header row references an existing hunk"
+                );
+                let hunk = &hunks[hunk_index];
+                let background = if active {
+                    CURSOR_BACKGROUND
+                } else {
+                    Color::Reset
+                };
+                fill_row(
+                    buffer,
+                    Rect::new(body.x, y, body.width, 1),
+                    Style::new().bg(background),
+                );
+                let text = format_hunk_header(hunk, width);
+                let style = Style::new().fg(moonlight::CYAN).bg(background);
+                buffer.set_stringn(body.x, y, &text, width, style);
+                y += 1;
+            }
+            PanelRow::Context(address) => {
+                let file_index = address.file();
+                assert!(
+                    file_index < patch.files.len(),
+                    "context row references an existing file"
+                );
+                let line = address.get(&patch.files[file_index]);
+                let background = if active {
+                    CURSOR_BACKGROUND
+                } else {
+                    Color::Reset
+                };
+                draw_code_row(
+                    buffer,
+                    Rect::new(body.x, y, body.width, 1),
+                    line.new_line,
+                    ' ',
+                    &line.text,
+                    CodeRowStyle {
+                        text: moonlight::TEXT,
+                        gutter: moonlight::MUTE,
+                        background,
+                    },
+                );
+                y += 1;
+            }
+            PanelRow::Deleted(address) => {
+                let file_index = address.file();
+                assert!(
+                    file_index < patch.files.len(),
+                    "deleted row references an existing file"
+                );
+                let line = address.get(&patch.files[file_index]);
+                let background = if active {
+                    CURSOR_BACKGROUND
+                } else {
+                    DELETED_BACKGROUND
+                };
+                draw_code_row(
+                    buffer,
+                    Rect::new(body.x, y, body.width, 1),
+                    line.line,
+                    '-',
+                    &line.text,
+                    CodeRowStyle {
+                        text: moonlight::RED,
+                        gutter: moonlight::RED,
+                        background,
+                    },
+                );
+                y += 1;
+            }
+            PanelRow::Added(address) => {
+                let file_index = address.file();
+                assert!(
+                    file_index < patch.files.len(),
+                    "added row references an existing file"
+                );
+                let line = address.get(&patch.files[file_index]);
+                let background = if active {
+                    CURSOR_BACKGROUND
+                } else {
+                    ADDED_BACKGROUND
+                };
+                draw_code_row(
+                    buffer,
+                    Rect::new(body.x, y, body.width, 1),
+                    line.line,
+                    '+',
+                    &line.text,
+                    CodeRowStyle {
+                        text: moonlight::GREEN,
+                        gutter: moonlight::GREEN,
+                        background,
+                    },
+                );
+                y += 1;
+            }
+            PanelRow::Notice { file_index, kind } => {
+                assert!(
+                    file_index < patch.files.len(),
+                    "notice row references an existing file"
+                );
+                let background = if active {
+                    CURSOR_BACKGROUND
+                } else {
+                    Color::Reset
+                };
+                fill_row(
+                    buffer,
+                    Rect::new(body.x, y, body.width, 1),
+                    Style::new().bg(background),
+                );
+                let message = notice_text(kind, width);
+                buffer.set_stringn(
+                    body.x,
+                    y,
+                    message,
+                    width,
+                    Style::new().fg(moonlight::MUTE).bg(background),
+                );
+                y += 1;
+            }
+        }
+    }
+    assert!(y <= body.bottom(), "drawn rows never overflow body");
+}
+
+fn notice_text(kind: NoticeKind, width: usize) -> &'static str {
+    let (full, short) = match kind {
+        NoticeKind::Binary => ("  binary file", " binary"),
+        NoticeKind::RenamedWithoutChanges => ("  renamed (no line changes)", " renamed"),
+        NoticeKind::EmptyFile => ("  empty file", " empty"),
+        NoticeKind::NoLineChanges => ("  no line changes", " unchanged"),
+    };
+    if full.width() <= width { full } else { short }
+}
+
+fn rebackground_line(line: Line<'static>, bg: Color) -> Line<'static> {
+    Line::from(
+        line.spans
+            .into_iter()
+            .map(|mut span| {
+                span.style = span.style.bg(bg);
+                span
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn status_color(file: &FilePatch) -> Color {
+    match file.status() {
+        lune_diff::patch::FileStatus::Added => moonlight::GREEN,
+        lune_diff::patch::FileStatus::Deleted => moonlight::RED,
+        lune_diff::patch::FileStatus::Modified => moonlight::YELLOW,
+        lune_diff::patch::FileStatus::Renamed => moonlight::CYAN,
+    }
+}
+
+fn file_header_lines(file: &FilePatch, folded: bool, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let chevron = if folded { "▸" } else { "▾" };
+    let badge = file.status().badge();
+    let badge_color = status_color(file);
+    let path = file.path().as_str();
+    let renamed_display = match &file.change {
+        FileChange::Renamed { old, new } => Some(format!("{} → {}", old.as_str(), new.as_str())),
+        FileChange::Added(_) | FileChange::Deleted(_) | FileChange::Modified(_) => None,
+    };
+    let stats = if file.added > 0 || file.deleted > 0 {
+        Some((format!("+{}", file.added), format!("-{}", file.deleted)))
+    } else {
+        None
+    };
+    let stats_width = stats.as_ref().map_or(0, |(added, deleted)| {
+        2 + added.width() + 1 + deleted.width()
+    });
+
+    let prefix_with_badge = format!(" {chevron} {badge} ");
+    let prefix_plain = format!(" {chevron} ");
+
+    let build_single = |with_badge: bool, name: &str, with_stats: bool| -> Line<'static> {
+        let mut spans = vec![Span::styled(
+            format!(" {chevron} "),
+            Style::new().fg(moonlight::MUTE),
+        )];
+        if with_badge {
+            spans.push(Span::styled(
+                format!("{badge} "),
+                Style::new().fg(badge_color).add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(
+            name.to_owned(),
+            Style::new()
+                .fg(moonlight::TEXT)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if with_stats && let Some((added, deleted)) = &stats {
+            let used: usize = spans.iter().map(Span::width).sum();
+            let stats_body_width = added.width() + 1 + deleted.width();
+            assert!(
+                used + 2 + stats_body_width <= width,
+                "single-line file header stats fit inside width"
+            );
+            let pad = width - used - stats_body_width;
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(
+                added.clone(),
+                Style::new().fg(moonlight::GREEN),
+            ));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                deleted.clone(),
+                Style::new().fg(moonlight::RED),
+            ));
+        }
+        Line::from(spans)
+    };
+
+    if let Some(renamed) = &renamed_display
+        && prefix_with_badge.width() + renamed.width() + stats_width <= width
+    {
+        let lines = vec![build_single(true, renamed, stats.is_some())];
+        assert_eq!(lines.len(), file_header_height(file, width));
+        return lines;
+    }
+    if prefix_with_badge.width() + path.width() + stats_width <= width {
+        let lines = vec![build_single(true, path, stats.is_some())];
+        assert_eq!(lines.len(), file_header_height(file, width));
+        return lines;
+    }
+    if prefix_plain.width() + path.width() + stats_width <= width {
+        let lines = vec![build_single(false, path, stats.is_some())];
+        assert_eq!(lines.len(), file_header_height(file, width));
+        return lines;
+    }
+    if prefix_plain.width() + path.width() <= width {
+        let lines = vec![build_single(false, path, false)];
+        assert_eq!(lines.len(), file_header_height(file, width));
+        return lines;
+    }
+
+    let indent_width = if width >= 5 { 3 } else { 0 };
+    let chunk_width = width.saturating_sub(indent_width).max(1);
+    let chunks = wrap_path(path, chunk_width);
+    let mut lines = Vec::with_capacity(chunks.len());
+    let last_index = chunks.len().saturating_sub(1);
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        let mut spans = Vec::new();
+        if indent_width > 0 {
+            if index == 0 {
+                spans.push(Span::styled(
+                    format!(" {chevron} "),
+                    Style::new().fg(moonlight::MUTE),
+                ));
+            } else {
+                spans.push(Span::raw("   "));
+            }
+        }
+        spans.push(Span::styled(
+            chunk,
+            Style::new()
+                .fg(moonlight::TEXT)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if index == last_index
+            && let Some((added, deleted)) = &stats
+        {
+            let used: usize = spans.iter().map(Span::width).sum();
+            let stats_body_width = added.width() + 1 + deleted.width();
+            if used + 2 + stats_body_width <= width {
+                let pad = width - used - stats_body_width;
+                spans.push(Span::raw(" ".repeat(pad)));
+                spans.push(Span::styled(
+                    added.clone(),
+                    Style::new().fg(moonlight::GREEN),
+                ));
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(
+                    deleted.clone(),
+                    Style::new().fg(moonlight::RED),
+                ));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    assert_eq!(
+        lines.len(),
+        file_header_height(file, width),
+        "rendered file header lines match computed visual height"
+    );
+    lines
+}
+
+fn wrap_path_line_count(path: &str, width_max: usize) -> usize {
+    assert!(width_max > 0, "wrapped path line holds at least one cell");
+    let mut lines_count = 0usize;
+    let mut current_width = 0usize;
+    let mut current_non_empty = false;
+    for segment in path.split_inclusive('/') {
+        let segment_width = segment.width();
+        if current_width + segment_width <= width_max {
+            current_width += segment_width;
+            current_non_empty = true;
+            continue;
+        }
+        if current_non_empty && segment_width <= width_max {
+            lines_count += 1;
+            current_width = segment_width;
+            current_non_empty = true;
+            continue;
+        }
+        for grapheme in segment.graphemes(true) {
+            let grapheme_width = grapheme.width();
+            if current_width > 0 && current_width + grapheme_width > width_max {
+                lines_count += 1;
+                current_width = 0;
+            }
+            current_width += grapheme_width;
+            current_non_empty = true;
+        }
+    }
+    if current_non_empty || lines_count == 0 {
+        lines_count += 1;
+    }
+    assert!(lines_count >= 1, "wrapped path emits at least one line");
+    lines_count
+}
+
+fn wrap_path(path: &str, width_max: usize) -> Vec<String> {
+    assert!(width_max > 0, "wrapped path line holds at least one cell");
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    for segment in path.split_inclusive('/') {
+        let segment_width = segment.width();
+        if current_width + segment_width <= width_max {
+            current.push_str(segment);
+            current_width += segment_width;
+            continue;
+        }
+        if !current.is_empty() && segment_width <= width_max {
+            lines.push(current);
+            current = String::new();
+            segment.clone_into(&mut current);
+            current_width = segment_width;
+            continue;
+        }
+        for grapheme in segment.graphemes(true) {
+            let grapheme_width = grapheme.width();
+            if current_width > 0 && current_width + grapheme_width > width_max {
+                lines.push(current);
+                current = String::new();
+                current_width = 0;
+            }
+            current.push_str(grapheme);
+            current_width += grapheme_width;
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    assert!(!lines.is_empty(), "wrapped path emits at least one line");
+    lines
+}
+
+fn push_wrapped_token(token: &str, width_max: usize, lines_max: usize, lines: &mut Vec<String>) {
+    assert!(width_max > 0, "wrapped token line holds at least one cell");
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    for grapheme in token.graphemes(true) {
+        if lines.len() >= lines_max {
+            return;
+        }
+        let grapheme_width = grapheme.width();
+        if current_width > 0 && current_width + grapheme_width > width_max {
+            lines.push(current);
+            if lines.len() >= lines_max {
+                return;
+            }
+            current = String::new();
+            current_width = 0;
+        }
+        current.push_str(grapheme);
+        current_width += grapheme_width;
+    }
+    if !current.is_empty() && lines.len() < lines_max {
+        lines.push(current);
+    }
+}
+
+fn wrap_text(text: &str, width_max: usize, lines_max: usize) -> Vec<String> {
+    assert!(width_max > 0, "wrapped text line holds at least one cell");
+    assert!(lines_max > 0, "wrapped text accepts at least one line");
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    for word in text.split_whitespace() {
+        if lines.len() >= lines_max {
+            break;
+        }
+        let word_width = word.width();
+        if current.is_empty() {
+            if word_width <= width_max {
+                current.push_str(word);
+                current_width = word_width;
+            } else {
+                push_wrapped_token(word, width_max, lines_max, &mut lines);
+            }
+        } else if current_width + 1 + word_width <= width_max {
+            current.push(' ');
+            current.push_str(word);
+            current_width += 1 + word_width;
+        } else {
+            lines.push(current);
+            current = String::new();
+            current_width = 0;
+            if lines.len() >= lines_max {
+                break;
+            }
+            if word_width <= width_max {
+                word.clone_into(&mut current);
+                current_width = word_width;
+            } else {
+                push_wrapped_token(word, width_max, lines_max, &mut lines);
+            }
+        }
+    }
+    if lines.len() < lines_max && (!current.is_empty() || lines.is_empty()) {
+        lines.push(current);
+    }
+    assert!(!lines.is_empty(), "wrapped text emits at least one line");
+    assert!(
+        lines.len() <= lines_max,
+        "wrapped text stays within lines_max"
+    );
+    lines
+}
+
+fn format_hunk_header(hunk: &Hunk, width: usize) -> String {
+    let full = format!(" {}", hunk.header_text());
+    if full.width() <= width {
+        return full;
+    }
+    let no_heading = format!(
+        " @@ -{},{} +{},{} @@",
+        hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+    );
+    if no_heading.width() <= width {
+        return no_heading;
+    }
+    let compact = format!(" @@ +{},{} @@", hunk.new_start, hunk.new_count);
+    if compact.width() <= width {
+        return compact;
+    }
+    " @@".to_owned()
+}
+
+fn draw_code_row(
+    buffer: &mut Buffer,
+    area: Rect,
+    line_number: u32,
+    sign: char,
+    text: &str,
+    style: CodeRowStyle,
+) {
+    fill_row(buffer, area, Style::new().bg(style.background));
+    let width = usize::from(area.width);
+    let clean = sanitize_code(text);
+    let (gutter, sign_text) = if width >= 16 {
+        (format!(" {line_number:>4} "), format!("{sign} "))
+    } else if width >= 10 {
+        (format!("{line_number}"), format!("{sign}"))
+    } else {
+        (String::new(), format!("{sign}"))
+    };
+    let line = Line::from(vec![
+        Span::styled(gutter, Style::new().fg(style.gutter).bg(style.background)),
+        Span::styled(
+            sign_text,
+            Style::new()
+                .fg(style.text)
+                .bg(style.background)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(clean, Style::new().fg(style.text).bg(style.background)),
+    ]);
+    buffer.set_line(area.x, area.y, &line, area.width);
+}
+
+fn sanitize_code(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\t' => output.push_str("    "),
+            '\0'..='\x1f' | '\x7f' => {}
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+enum WatchEvent {
+    Plain,
+    Created(PathBuf),
+    Removed(PathBuf),
+}
+
+enum WatchMessage {
+    Changed(WatchEvent),
+    Stop,
+}
+
+pub struct WorktreeWatch {
+    stopped: Arc<AtomicBool>,
+    sender: mpsc::SyncSender<WatchMessage>,
+}
+
+impl WorktreeWatch {
+    pub fn start(
+        root: &Dir,
+        worktree: WorktreeId,
+        events: ToLoop,
+    ) -> Result<WorktreeWatch, String> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::sync_channel::<WatchMessage>(WATCH_QUEUE_MAX);
+        let callback_sender = sender.clone();
+        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            let event = match result {
+                Ok(event) => event,
+                Err(error) => {
+                    log::say(&format!("diff panel watch error: {error}"));
+                    match callback_sender.try_send(WatchMessage::Changed(WatchEvent::Plain)) {
+                        Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+                    }
+                    return;
+                }
+            };
+            if is_ignored_event(&event) {
+                return;
+            }
+            let watch_event = match event.kind {
+                EventKind::Create(_) => event
+                    .paths
+                    .iter()
+                    .find(|path| !should_skip_directory(path) && is_real_directory(path))
+                    .cloned()
+                    .map_or(WatchEvent::Plain, WatchEvent::Created),
+                EventKind::Remove(_) => event
+                    .paths
+                    .first()
+                    .cloned()
+                    .map_or(WatchEvent::Plain, WatchEvent::Removed),
+                _ => WatchEvent::Plain,
+            };
+            match callback_sender.try_send(WatchMessage::Changed(watch_event)) {
+                Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+            }
+        })
+        .map_err(|error| format!("diff panel watch could not start: {error}"))?;
+        let root_path = PathBuf::from(root.as_str());
+        let worker_stop = Arc::clone(&stopped);
+        thread::Builder::new()
+            .name("diff-watch".to_owned())
+            .spawn(move || {
+                run_watch(
+                    watcher,
+                    &root_path,
+                    worktree,
+                    &events,
+                    &worker_stop,
+                    &receiver,
+                );
+            })
+            .map_err(|error| format!("diff panel watch did not start: {error}"))?;
+        Ok(WorktreeWatch { stopped, sender })
+    }
+}
+
+impl Drop for WorktreeWatch {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        assert!(
+            self.stopped.load(Ordering::Acquire),
+            "stop flag is visible before waking watcher"
+        );
+        match self.sender.try_send(WatchMessage::Stop) {
+            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+fn should_skip_directory(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| SKIP_DIRECTORIES.contains(&name))
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+}
+
+fn is_ignored_event(event: &notify::Event) -> bool {
+    if event.kind.is_access() {
+        return true;
+    }
+    !event.paths.is_empty()
+        && event.paths.iter().all(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("lock"))
+        })
+}
+
+fn evict_watched_paths(
+    watcher: &mut notify::RecommendedWatcher,
+    roots: &[PathBuf],
+    seen: &mut HashSet<PathBuf>,
+) {
+    if roots.is_empty() || seen.is_empty() {
+        return;
+    }
+    let evicted: Vec<PathBuf> = seen
+        .iter()
+        .filter(|watched| roots.iter().any(|root| watched.starts_with(root)))
+        .cloned()
+        .collect();
+    if evicted.is_empty() {
+        return;
+    }
+    for path in &evicted {
+        seen.remove(path);
+    }
+    let mut paths = watcher.paths_mut();
+    for path in &evicted {
+        let _ = paths.remove(path);
+    }
+    if let Err(error) = paths.commit() {
+        log::say(&format!("diff panel unwatch commit failed: {error}"));
+    }
+}
+
+fn collect_watch_directories(
+    starts: &[&Path],
+    seen: &HashSet<PathBuf>,
+    stopped: &AtomicBool,
+) -> Vec<PathBuf> {
+    assert!(
+        seen.len() <= WATCH_DIRECTORIES_MAX,
+        "watch table enters collection within WATCH_DIRECTORIES_MAX"
+    );
+    let mut logged_error = false;
+    let mut queue = VecDeque::new();
+    let mut planned = HashSet::new();
+    let mut pending = Vec::new();
+    for &start in starts {
+        if stopped.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        if seen.len() + queue.len() >= WATCH_DIRECTORIES_MAX {
+            break;
+        }
+        if !is_real_directory(start) {
+            continue;
+        }
+        let path = start.to_path_buf();
+        if seen.contains(&path) || !planned.insert(path.clone()) {
+            continue;
+        }
+        queue.push_back(path);
+    }
+    while let Some(directory) = queue.pop_front() {
+        if stopped.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        if seen.len() + pending.len() >= WATCH_DIRECTORIES_MAX {
+            break;
+        }
+        pending.push(directory.clone());
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if !logged_error {
+                    log::say(&format!(
+                        "diff panel read_dir failed for {}: {error}",
+                        directory.display()
+                    ));
+                    logged_error = true;
+                }
+                continue;
+            }
+        };
+        let mut entries_scanned = 0usize;
+        for entry in entries {
+            if stopped.load(Ordering::Acquire) {
+                return Vec::new();
+            }
+            if entries_scanned >= WATCH_ENTRIES_PER_DIRECTORY_MAX {
+                break;
+            }
+            entries_scanned += 1;
+            if seen.len() + pending.len() + queue.len() >= WATCH_DIRECTORIES_MAX {
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    if !logged_error {
+                        log::say(&format!("diff panel watch entry failed: {error}"));
+                        logged_error = true;
+                    }
+                    continue;
+                }
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    if !logged_error {
+                        log::say(&format!("diff panel watch file type failed: {error}"));
+                        logged_error = true;
+                    }
+                    continue;
+                }
+            };
+            if !kind.is_dir() || kind.is_symlink() {
+                continue;
+            }
+            let child = entry.path();
+            if should_skip_directory(&child)
+                || seen.contains(&child)
+                || !planned.insert(child.clone())
+            {
+                continue;
+            }
+            queue.push_back(child);
+        }
+        assert!(
+            entries_scanned <= WATCH_ENTRIES_PER_DIRECTORY_MAX,
+            "directory entry scan stays within WATCH_ENTRIES_PER_DIRECTORY_MAX"
+        );
+    }
+    assert!(
+        seen.len() + pending.len() <= WATCH_DIRECTORIES_MAX,
+        "collected watch directories stay within WATCH_DIRECTORIES_MAX"
+    );
+    pending
+}
+
+fn watch_trees(
+    watcher: &mut notify::RecommendedWatcher,
+    starts: &[&Path],
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+) {
+    assert!(
+        seen.len() <= WATCH_DIRECTORIES_MAX,
+        "watch table enters watch_trees within WATCH_DIRECTORIES_MAX"
+    );
+    let pending = collect_watch_directories(starts, seen, stopped);
+    if pending.is_empty() || stopped.load(Ordering::Acquire) {
+        return;
+    }
+    let mut logged_error = false;
+    let mut paths = watcher.paths_mut();
+    for directory in pending {
+        match paths.add(&directory, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                seen.insert(directory);
+            }
+            Err(error) => {
+                if !logged_error {
+                    log::say(&format!(
+                        "diff panel watch failed for {}: {error}",
+                        directory.display()
+                    ));
+                    logged_error = true;
+                }
+            }
+        }
+    }
+    if let Err(error) = paths.commit() {
+        log::say(&format!("diff panel watch commit failed: {error}"));
+    }
+    assert!(
+        seen.len() <= WATCH_DIRECTORIES_MAX,
+        "diff panel watches stay within WATCH_DIRECTORIES_MAX"
+    );
+}
+
+fn watch_tree(
+    watcher: &mut notify::RecommendedWatcher,
+    start: &Path,
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+) {
+    watch_trees(watcher, &[start], seen, stopped);
+}
+
+fn record_watch_event(
+    event: WatchEvent,
+    removed_paths: &mut Vec<PathBuf>,
+    created_directories: &mut Vec<PathBuf>,
+) {
+    match event {
+        WatchEvent::Plain => {}
+        WatchEvent::Created(directory) => {
+            if created_directories.len() < WATCH_QUEUE_MAX {
+                created_directories.push(directory);
+            }
+        }
+        WatchEvent::Removed(path) => {
+            if removed_paths.len() < WATCH_QUEUE_MAX {
+                removed_paths.push(path);
+            }
+        }
+    }
+}
+
+fn run_watch(
+    mut watcher: notify::RecommendedWatcher,
+    root: &Path,
+    worktree: WorktreeId,
+    events: &ToLoop,
+    stopped: &AtomicBool,
+    receiver: &mpsc::Receiver<WatchMessage>,
+) {
+    let mut seen = HashSet::new();
+    watch_tree(&mut watcher, root, &mut seen, stopped);
+    while !stopped.load(Ordering::Acquire) {
+        assert!(
+            seen.len() <= WATCH_DIRECTORIES_MAX,
+            "watcher event loop keeps watched directories bounded"
+        );
+        let first = match receiver.recv() {
+            Ok(WatchMessage::Stop) | Err(_) => break,
+            Ok(WatchMessage::Changed(event)) => event,
+        };
+        let mut removed_paths = Vec::new();
+        let mut created_directories = Vec::new();
+        record_watch_event(first, &mut removed_paths, &mut created_directories);
+        let mut should_stop = stopped.load(Ordering::Acquire);
+        for _ in 0..WATCH_QUEUE_MAX {
+            match receiver.try_recv() {
+                Ok(WatchMessage::Stop) | Err(TryRecvError::Disconnected) => {
+                    should_stop = true;
+                    break;
+                }
+                Ok(WatchMessage::Changed(event)) => {
+                    record_watch_event(event, &mut removed_paths, &mut created_directories);
+                }
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+        if should_stop {
+            break;
+        }
+        assert!(
+            removed_paths.len() <= WATCH_QUEUE_MAX,
+            "batched removed watch paths stay within WATCH_QUEUE_MAX"
+        );
+        assert!(
+            created_directories.len() <= WATCH_QUEUE_MAX,
+            "batched watch directories stay within WATCH_QUEUE_MAX"
+        );
+        let mut evict_roots = removed_paths;
+        for directory in &created_directories {
+            if seen.contains(directory) {
+                evict_roots.push(directory.clone());
+            }
+        }
+        evict_watched_paths(&mut watcher, &evict_roots, &mut seen);
+        let starts: Vec<&Path> = created_directories
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|directory| !should_skip_directory(directory))
+            .collect();
+        watch_trees(&mut watcher, &starts, &mut seen, stopped);
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        if events.send(Event::DiffPanelChanged { worktree }).is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lune_protocol::diff::ReadDiff;
+    use lune_protocol::said::Said;
+
+    fn said(text: &str) -> Said {
+        Said::new(text.to_owned()).unwrap()
+    }
+
+    fn loaded_from(patch_bytes: &[u8]) -> Arc<LoadedDiff> {
+        let base = said("main");
+        let head = said("feat");
+        let read = ReadDiff::new(base, head, patch_bytes.to_vec(), false, Vec::new()).unwrap();
+        Arc::new(LoadedDiff::of_diff(&read))
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn shift_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::SHIFT)
+    }
+
+    fn sample_patch() -> &'static [u8] {
+        br"diff --git a/crates/alpha/src/first.rs b/crates/alpha/src/first.rs
+index 1111111..2222222 100644
+--- a/crates/alpha/src/first.rs
++++ b/crates/alpha/src/first.rs
+@@ -1,3 +1,4 @@ fn one()
+ fn one() {
+-    let old = 1;
++    let fresh = 2;
++    let extra = 3;
+ }
+diff --git a/crates/beta/src/second.rs b/crates/beta/src/second.rs
+index 3333333..4444444 100644
+--- a/crates/beta/src/second.rs
++++ b/crates/beta/src/second.rs
+@@ -10,2 +10,3 @@ fn two()
+ fn two() {
++    println!();
+ }
+"
+    }
+
+    fn render_lines(panel: &mut DiffPanel, width: u16, height: u16) -> (Buffer, Vec<String>) {
+        let area = Rect::new(0, 0, width, height);
+        let mut buffer = Buffer::empty(area);
+        panel.draw(&mut buffer, area);
+        let mut lines = Vec::new();
+        for y in 0..height {
+            let mut row = String::new();
+            for x in 0..width {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            lines.push(row);
+        }
+        (buffer, lines)
+    }
+
+    #[test]
+    fn navigation_fold_file_jumps_and_close_keys_work() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 60, 20));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), Some(1), Some(1)))
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('n'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/beta/src/second.rs".to_owned(), None, None))
+        );
+
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char('N'))),
+            DiffPanelAction::None
+        );
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/alpha/src/first.rs".to_owned(), None, None))
+        );
+
+        let before_fold = panel.row_count();
+        assert_eq!(panel.key(&key(KeyCode::Enter)), DiffPanelAction::None);
+        assert!(panel.is_folded("crates/alpha/src/first.rs"));
+        assert!(panel.row_count() < before_fold);
+
+        assert_eq!(panel.key(&key(KeyCode::Enter)), DiffPanelAction::None);
+        assert!(!panel.is_folded("crates/alpha/src/first.rs"));
+        assert_eq!(panel.row_count(), before_fold);
+
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Enter)), DiffPanelAction::None);
+        assert!(panel.is_folded("crates/alpha/src/first.rs"));
+        assert_eq!(panel.cursor(), 0);
+
+        assert_eq!(panel.key(&key(KeyCode::Esc)), DiffPanelAction::Close);
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char(DIFF_PANEL))),
+            DiffPanelAction::Close
+        );
+    }
+
+    #[test]
+    fn reload_preserves_cursor_file_and_line_and_fold_state() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 60, 20));
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+
+        assert_eq!(panel.key(&key(KeyCode::Enter)), DiffPanelAction::None);
+        assert!(panel.is_folded("crates/alpha/src/first.rs"));
+
+        assert_eq!(panel.key(&key(KeyCode::Char('n'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/beta/src/second.rs".to_owned(), None, Some(11)))
+        );
+
+        let updated = br#"diff --git a/crates/aaa/new_file.rs b/crates/aaa/new_file.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/aaa/new_file.rs
+@@ -0,0 +1,2 @@
++fn added_above() {}
++fn another() {}
+diff --git a/crates/alpha/src/first.rs b/crates/alpha/src/first.rs
+index 1111111..2222222 100644
+--- a/crates/alpha/src/first.rs
++++ b/crates/alpha/src/first.rs
+@@ -1,3 +1,4 @@ fn one()
+ fn one() {
+-    let old = 1;
++    let fresh = 2;
++    let extra = 3;
+ }
+diff --git a/crates/beta/src/second.rs b/crates/beta/src/second.rs
+index 3333333..5555555 100644
+--- a/crates/beta/src/second.rs
++++ b/crates/beta/src/second.rs
+@@ -10,2 +10,3 @@ fn two()
+ fn two() {
++    println!("updated");
+ }
+"#;
+        assert!(panel.loaded(Ok(loaded_from(updated)), NonZeroU64::new(2).unwrap()));
+        assert!(panel.is_folded("crates/alpha/src/first.rs"));
+        assert_eq!(
+            panel.cursor_location(),
+            Some(("crates/beta/src/second.rs".to_owned(), None, Some(11)))
+        );
+
+        assert!(!panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
+    }
+
+    #[test]
+    fn narrow_panel_sheds_details_and_keeps_file_names_whole_without_cutting() {
+        let long_path = "crates/very_long_directory/nested/important_module.rs";
+        let patch = format!(
+            "diff --git a/{long_path} b/{long_path}\n\
+             --- a/{long_path}\n\
+             +++ b/{long_path}\n\
+             @@ -1,2 +1,3 @@ fn demo()\n\
+              line one\n\
+             -removed\n\
+             +added\n\
+             +more\n"
+        );
+        let mut panel = DiffPanel::loading(said("issue-1013"));
+        assert!(panel.loaded(
+            Ok(loaded_from(patch.as_bytes())),
+            NonZeroU64::new(1).unwrap()
+        ));
+
+        let (buf, lines) = render_lines(&mut panel, 28, 16);
+        let joined = lines[1..6]
+            .iter()
+            .map(|line| line.trim_start_matches('│').trim())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            joined.contains(long_path),
+            "narrow panel must show full path without cutting: {lines:#?}"
+        );
+        assert!(
+            !joined.contains('…'),
+            "narrow panel must not cut file names with ellipsis: {lines:#?}"
+        );
+
+        let mut saw_red = false;
+        let mut saw_green = false;
+        for y in 1..15 {
+            for x in 1..28 {
+                let fg = buf[(x, y)].fg;
+                if fg == moonlight::RED {
+                    saw_red = true;
+                }
+                if fg == moonlight::GREEN {
+                    saw_green = true;
+                }
+            }
+        }
+        assert!(saw_red, "removed line must be colored red");
+        assert!(saw_green, "added line must be colored green");
+    }
+
+    #[test]
+    fn split_right_narrows_views_and_respects_bounds() {
+        let right = Rect::new(26, 0, 100, 30);
+        let (views, diff) = split_right(right, false);
+        assert_eq!(views, right);
+        assert!(diff.is_empty());
+
+        let (views, diff) = split_right(right, true);
+        assert!(views.width < right.width);
+        assert_eq!(views.width + diff.width, right.width);
+        assert_eq!(diff.x, views.right());
+        assert_eq!(views.height, right.height);
+        assert_eq!(diff.height, right.height);
+
+        let tiny = Rect::new(0, 0, 1, 10);
+        let (views, diff) = split_right(tiny, true);
+        assert_eq!(views, tiny);
+        assert!(diff.is_empty());
+    }
+
+    #[test]
+    fn worktree_watch_notifies_when_a_file_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let watch_dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        let (events, heard) = crate::host::events();
+        let worktree = WorktreeId::of(7).unwrap();
+        let watch = WorktreeWatch::start(&watch_dir, worktree, events.to_loop()).unwrap();
+        let mut seq = 0u32;
+        lune_waits::eventually("watcher reports written file", || {
+            seq += 1;
+            fs::write(
+                dir.path().join("agent.rs"),
+                format!("const N: u32 = {seq};\n"),
+            )
+            .unwrap();
+            while let Ok(event) = heard.try_recv() {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
+                    return Some(());
+                }
+            }
+            None
+        });
+        drop(watch);
+    }
+
+    #[test]
+    fn failed_load_and_stale_reload_reject_duplicate_or_older_revisions() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        let rev1 = NonZeroU64::new(1).unwrap();
+        let rev2 = NonZeroU64::new(2).unwrap();
+        let rev3 = NonZeroU64::new(3).unwrap();
+        let rev4 = NonZeroU64::new(4).unwrap();
+
+        assert!(panel.loaded(Err("rpc unavailable".to_owned()), rev1));
+        assert_eq!(panel.failed_reason(), Some("rpc unavailable"));
+        assert!(!panel.loaded(Ok(loaded_from(sample_patch())), rev1));
+
+        let (_, failed_lines) = render_lines(&mut panel, 40, 10);
+        let failed_text = failed_lines.join("\n");
+        assert!(failed_text.contains("failed"), "{failed_text}");
+        assert!(failed_text.contains("rpc unavailable"), "{failed_text}");
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev2));
+        assert_eq!(panel.failed_reason(), None);
+        assert!(!panel.is_stale());
+        assert!(!panel.loaded(Ok(loaded_from(sample_patch())), rev2));
+
+        assert!(panel.loaded(Err("refresh timed out".to_owned()), rev3));
+        assert!(panel.is_stale());
+        assert!(panel.row_count() > 0);
+        let (_, narrow_stale_lines) = render_lines(&mut panel, 24, 10);
+        assert!(
+            narrow_stale_lines[0].contains("stale"),
+            "narrow header preserves stale tag over stats: {}",
+            narrow_stale_lines[0]
+        );
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev4));
+        assert!(!panel.is_stale());
+    }
+
+    #[test]
+    fn mouse_click_selects_and_folds_without_prior_draw() {
+        let long_path = "crates/very_long_directory/nested/important_module.rs";
+        let patch = format!(
+            "diff --git a/{long_path} b/{long_path}\n\
+             --- a/{long_path}\n\
+             +++ b/{long_path}\n\
+             @@ -1,1 +1,2 @@\n\
+              line one\n\
+             +added\n"
+        );
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 28, 16));
+        assert!(panel.loaded(
+            Ok(loaded_from(patch.as_bytes())),
+            NonZeroU64::new(1).unwrap()
+        ));
+        assert!(!panel.is_folded(long_path));
+
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        panel.mouse(click, Position::new(4, 2));
+        assert!(
+            panel.is_folded(long_path),
+            "clicking wrapped file header folds without needing a prior draw"
+        );
+    }
+
+    #[test]
+    fn wrap_text_caps_output_at_lines_max_for_oversized_error() {
+        let huge = "x".repeat(50_000);
+        let lines = wrap_text(&huge, 20, 4);
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|line| line.width() <= 20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_tree_ignores_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let real_dir = root.path().join("src");
+        fs::create_dir(&real_dir).unwrap();
+        let linked = root.path().join("linked");
+        symlink(outside.path(), &linked).unwrap();
+
+        assert!(is_real_directory(&real_dir));
+        assert!(!is_real_directory(&linked));
+
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut seen = HashSet::new();
+        let running = AtomicBool::new(false);
+        watch_tree(&mut watcher, &linked, &mut seen, &running);
+        assert!(seen.is_empty(), "watch_tree never watches a symlink root");
+
+        let cancelled = AtomicBool::new(true);
+        watch_tree(&mut watcher, root.path(), &mut seen, &cancelled);
+        assert!(
+            seen.is_empty(),
+            "watch_tree aborts immediately when stop flag is already set"
+        );
+
+        watch_tree(&mut watcher, root.path(), &mut seen, &running);
+        assert!(seen.contains(root.path()));
+        assert!(seen.contains(&real_dir));
+        assert!(!seen.contains(&linked));
+    }
+
+    #[test]
+    fn evict_watched_paths_removes_deleted_subtree_and_allows_rewatching() {
+        let root = tempfile::tempdir().unwrap();
+        let removed_dir = root.path().join("src");
+        let nested_dir = removed_dir.join("nested");
+        let sibling_dir = root.path().join("src_other");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut seen = HashSet::new();
+        let running = AtomicBool::new(false);
+        watch_tree(&mut watcher, root.path(), &mut seen, &running);
+        assert!(seen.contains(&removed_dir));
+        assert!(seen.contains(&nested_dir));
+        assert!(seen.contains(&sibling_dir));
+
+        fs::remove_dir_all(&removed_dir).unwrap();
+        evict_watched_paths(&mut watcher, std::slice::from_ref(&removed_dir), &mut seen);
+        assert!(!seen.contains(&removed_dir));
+        assert!(!seen.contains(&nested_dir));
+        assert!(seen.contains(&sibling_dir));
+
+        fs::create_dir_all(&nested_dir).unwrap();
+        watch_tree(&mut watcher, &removed_dir, &mut seen, &running);
+        assert!(seen.contains(&removed_dir));
+        assert!(seen.contains(&nested_dir));
+    }
+
+    #[test]
+    fn worktree_watch_rewatches_directory_after_delete_and_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("module");
+        fs::create_dir(&sub).unwrap();
+        let watch_dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        let (events, heard) = crate::host::events();
+        let worktree = WorktreeId::of(9).unwrap();
+        let watch = WorktreeWatch::start(&watch_dir, worktree, events.to_loop()).unwrap();
+
+        let mut seq = 0u32;
+        lune_waits::eventually("watcher starts watching initial subtree", || {
+            seq += 1;
+            fs::write(sub.join("initial.rs"), format!("const A: u32 = {seq};\n")).unwrap();
+            while let Ok(event) = heard.try_recv() {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
+                    return Some(());
+                }
+            }
+            None
+        });
+
+        fs::remove_dir_all(&sub).unwrap();
+        lune_waits::eventually("watcher observes directory removal", || {
+            while let Ok(event) = heard.try_recv() {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
+                    return Some(());
+                }
+            }
+            None
+        });
+
+        fs::create_dir(&sub).unwrap();
+        lune_waits::eventually("watcher observes directory recreation", || {
+            while let Ok(event) = heard.try_recv() {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
+                    return Some(());
+                }
+            }
+            None
+        });
+
+        while heard.try_recv().is_ok() {}
+        lune_waits::eventually("watcher notifies writes inside recreated directory", || {
+            seq += 1;
+            fs::write(sub.join("recreated.rs"), format!("const B: u32 = {seq};\n")).unwrap();
+            while let Ok(event) = heard.try_recv() {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
+                    return Some(());
+                }
+            }
+            None
+        });
+        drop(watch);
+    }
+
+    #[test]
+    fn mode_only_modified_file_shows_no_line_changes_instead_of_empty_file() {
+        let mode_only = b"diff --git a/bin/run.sh b/bin/run.sh\n\
+old mode 100644\n\
+new mode 100755\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(Ok(loaded_from(mode_only)), NonZeroU64::new(1).unwrap()));
+        let (_, lines) = render_lines(&mut panel, 48, 10);
+        let text = lines.join("\n");
+        assert!(text.contains("no line changes"), "{text}");
+        assert!(!text.contains("empty file"), "{text}");
+    }
+
+    #[test]
+    fn empty_diff_ignores_navigation_and_set_label_updates_header() {
+        let mut panel = DiffPanel::loading(said("worktree 1"));
+        panel.resize(Rect::new(0, 0, 48, 10));
+        assert!(panel.loaded(Ok(loaded_from(b"")), NonZeroU64::new(1).unwrap()));
+        assert_eq!(panel.row_count(), 0);
+        assert_eq!(panel.cursor_location(), None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('g'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char('G'))),
+            DiffPanelAction::None
+        );
+        assert_eq!(panel.key(&key(KeyCode::Enter)), DiffPanelAction::None);
+
+        assert!(!panel.set_label(said("worktree 1")));
+        assert!(panel.set_label(said("issue-1013")));
+        assert_eq!(panel.label(), "issue-1013");
+        let (_, lines) = render_lines(&mut panel, 48, 10);
+        assert!(lines[0].contains("issue-1013"), "{}", lines[0]);
+    }
+}

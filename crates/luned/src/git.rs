@@ -5776,6 +5776,33 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_patch_diffs_from_merge_base_not_later_default_branch_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        scratch(path, &["init", "-b", "main"]).unwrap();
+        fs::write(path.join("shared.rs"), "fn shared() {}\n").unwrap();
+        scratch(path, &["add", "shared.rs"]).unwrap();
+        scratch(path, &["commit", "-m", "init"]).unwrap();
+        scratch(path, &["checkout", "-b", "feat"]).unwrap();
+        fs::write(path.join("shared.rs"), "fn shared() { let a = 1; }\n").unwrap();
+        scratch(path, &["add", "shared.rs"]).unwrap();
+        scratch(path, &["commit", "-m", "feat"]).unwrap();
+        scratch(path, &["checkout", "main"]).unwrap();
+        fs::write(path.join("main_only.rs"), "fn main_only() {}\n").unwrap();
+        scratch(path, &["add", "main_only.rs"]).unwrap();
+        scratch(path, &["commit", "-m", "main"]).unwrap();
+        scratch(path, &["checkout", "feat"]).unwrap();
+        fs::write(path.join("shared.rs"), "fn shared() { let a = 2; }\n").unwrap();
+
+        let dir = super::Dir::parse(path.to_str().unwrap()).unwrap();
+        let out = super::patch(&dir).unwrap();
+        let text = String::from_utf8(out.patch().to_vec()).unwrap();
+        assert!(text.contains("-fn shared() {}"));
+        assert!(text.contains("+fn shared() { let a = 2; }"));
+        assert!(!text.contains("main_only.rs"));
+    }
+
+    #[test]
     fn untracked_symlinks_are_skipped_and_oversized_files_mark_truncated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
