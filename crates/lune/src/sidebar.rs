@@ -810,9 +810,9 @@ fn initial(word: &str) -> Option<char> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Marked {
-    mark: Mark,
-    since: Option<SystemTime>,
+pub struct Marked {
+    pub mark: Mark,
+    pub since: Option<SystemTime>,
 }
 
 impl Marked {
@@ -9311,12 +9311,22 @@ fn build_worktree_status(
                 stale,
             }
         });
+    let issue = co
+        .as_ref()
+        .and_then(|checkout| checkout.issue.as_ref())
+        .map(|issue| statusbar::IssueInfo {
+            number: issue.number.number,
+            link: issue.number.link(),
+            colour: issue.colour(),
+            others: issue.others,
+        });
     statusbar::WorktreeInfo {
         name: worktree.name.as_str().to_owned(),
         branch,
         git_status,
         changed,
         pull_request,
+        issue,
         missing: worktree.seen == projects::Seen::Missing,
     }
 }
@@ -9363,7 +9373,7 @@ fn build_view_status(
                 let view_label = label(Some(agent), terminal);
                 let telemetry = agent.parsed_telemetry();
                 return Some(statusbar::ViewInfo {
-                    mark: Some(Mark::of(agent)),
+                    marked: Some(Marked::of(agent)),
                     icon,
                     label: view_label,
                     harness,
@@ -9385,7 +9395,7 @@ fn build_view_status(
                 .and_then(icons::program)
                 .and_then(icons::of);
             Some(statusbar::ViewInfo {
-                mark: marked.map(|marked| marked.mark),
+                marked,
                 icon,
                 label: view_label,
                 harness: None,
@@ -17384,6 +17394,110 @@ mod tests {
                 stage_label: label("illegal-states"),
                 stage_skill: Some(label("make-illegal-states-unrepresentable")),
             })
+        );
+    }
+
+    #[test]
+    fn status_bar_reads_branch_git_pr_issue_and_agent_state_from_watch() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let since = wall - Duration::from_secs(90);
+        let dir = "/w/work";
+        let views = vec![view(1, 1, dir, "claude")];
+        let mut waiting = agent("s", 1, Status::Waiting, Some("Finish status bar"));
+        waiting.status_since = Some(since.into());
+        let mut watched = host(vec![session("s", 10, views)], vec![waiting]);
+        let checkout_status = GitStatus::Checkout {
+            repository: None,
+            head: Head::Branch {
+                name: Said::new("feat/statusbar".to_owned()).unwrap(),
+                upstream: Some(lune_protocol::git::Upstream {
+                    ahead: 2,
+                    behind: 1,
+                }),
+                changed: Changed::new(14, 5),
+            },
+            changes: Changes {
+                modified: 1,
+                ..Changes::default()
+            },
+            stashes: 0,
+        };
+        watched.git_statuses.push(checkout_status.to_api(dir));
+        let pull = PullRequest {
+            page: owner_s_page(334),
+            state: State::Open {
+                draft: false,
+                checks: Some(lune_protocol::github::Checks {
+                    passed: 3,
+                    pending: 0,
+                    failed: 0,
+                }),
+                mergeability: None,
+            },
+            stale: false,
+        };
+        watched.pull_requests.push(pull.to_api(dir));
+        watched
+            .issues
+            .push(issue_of(1018, IssueState::Open, 2).to_api(dir));
+
+        let mut sidebar = fresh();
+        sidebar.hear(watched);
+        let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
+            .worktrees()
+            .first()
+            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .unwrap();
+        let target = RightTarget::Worktree {
+            on: Machine::Local,
+            worktree: worktree_id,
+            focused: Some(FocusedView::Terminal {
+                id: view_id,
+                key: None,
+            }),
+        };
+        let snapshot = sidebar.status_bar(&target, None, None, false, false, wall);
+
+        let wt = snapshot.worktree.as_ref().unwrap();
+        assert_eq!(wt.branch.as_deref(), Some("feat/statusbar"));
+        assert_eq!(wt.git_status, "!⇕");
+        assert_eq!(wt.changed, Changed::new(14, 5));
+        assert_eq!(
+            wt.pull_request.as_ref().map(|pr| (pr.number, pr.verdict)),
+            Some((github::PullNumber::of(334).unwrap(), Some(Verdict::Passing)))
+        );
+        let issue = wt.issue.as_ref().unwrap();
+        assert_eq!(issue.number, github::IssueNumber::of(1018).unwrap());
+        assert_eq!(issue.colour, moonlight::GREEN);
+        assert_eq!(issue.others, github::Others::new(2).unwrap());
+        assert_eq!(
+            issue.link,
+            Link::parse("https://github.com/owner/repo/issues/1018")
+        );
+
+        let view = snapshot.view.as_ref().unwrap();
+        assert_eq!(
+            view.marked,
+            Some(Marked {
+                mark: Mark::Waiting,
+                since: Some(since),
+            })
+        );
+        assert_eq!(view.label, "Finish status bar");
+
+        let area = Rect::new(0, 0, 140, 1);
+        let mut buffer = Buffer::empty(area);
+        let (spots, _) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(
+            rendered.contains("(feat/statusbar) !⇕ +14 -5 !334✓ #1018+2 › ● "),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Finish status bar 1m"), "{rendered}");
+        let issue_col = u16::try_from(rendered[..rendered.find("#1018").unwrap()].width()).unwrap();
+        assert_eq!(
+            spots.at(Position::new(issue_col, 0)),
+            Link::parse("https://github.com/owner/repo/issues/1018").as_ref()
         );
     }
 
