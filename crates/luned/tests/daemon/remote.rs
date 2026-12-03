@@ -2241,7 +2241,8 @@ fn an_image_is_kept_on_another_machine_through_the_bridge() {
         assert_eq!(why, "the image is no PNG");
         let mut too_many = Vec::with_capacity(images::PARTS_MAX + 2);
         too_many.push(image_of(None, 16));
-        too_many.extend((0..=images::PARTS_MAX).map(|_| bytes_of(&[])));
+        too_many.extend((0..images::PARTS_MAX).map(|_| bytes_of(&[])));
+        too_many.push(bytes_of(b"not-a-png-rejected-before-write"));
         let why = refused(
             kept_image(&mut daemon, too_many).await,
             Code::FailedPrecondition,

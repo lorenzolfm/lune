@@ -796,7 +796,7 @@ fn watch(
     let (ends, ending) = oneshot::channel::<()>();
     let watching = tasks.spawn(watched(bridged, core, standing, folder));
     tasks.spawn(async move {
-        let _host_dropped = ending.await;
+        assert!(ending.await.is_err(), "host watcher handle is only dropped");
         watching.abort();
     });
     ends
@@ -832,7 +832,6 @@ async fn watched(
             };
             *standing
         };
-        assert_ne!(current, Standing::Idle);
         bridged.awake();
         let asked_at = tokio::time::Instant::now();
         let mut daemon = match connect(&bridged, &seen, connected.take(), &said, &folder).await {
@@ -1255,6 +1254,12 @@ fn ssh(
     said: &Arc<Mutex<Said>>,
     folder: &Path,
 ) -> (Process, Option<oneshot::Receiver<SshSaid>>) {
+    assert!(!destination.0.is_empty(), "ssh destination is not empty");
+    assert!(
+        !destination.0.starts_with('-'),
+        "ssh destination does not start with an option flag: {}",
+        destination.0
+    );
     let mut ssh = Process::new("ssh");
     ssh.args(["-T", "-o", "BatchMode=yes"])
         .args(sharing(folder, destination));
@@ -1301,23 +1306,21 @@ fn heard(
             let mut line = Vec::new();
             let mut lines = HashSet::new();
             let mut last = None;
-            let mut hit_bound = true;
-            for count in 0..=SAID_LINES_MAX {
+            let mut hit_bound = false;
+            for chunk_index in 0..=SAID_LINES_MAX {
                 line.clear();
                 let read = match (&mut heard).take(SAID_MAX).read_until(b'\n', &mut line) {
-                    Ok(0) => {
-                        hit_bound = false;
-                        break;
-                    }
+                    Ok(0) => break,
                     Ok(read) => read,
                     Err(error) => {
                         log::say(&format!("{destination}: ssh stderr read failed: {error}"));
-                        hit_bound = false;
                         break;
                     }
                 };
+                assert!(read > 0);
                 assert!(u64::try_from(read).is_ok_and(|bytes| bytes <= SAID_MAX));
-                if count == SAID_LINES_MAX {
+                if chunk_index == SAID_LINES_MAX {
+                    hit_bound = true;
                     break;
                 }
                 let line = String::from_utf8_lossy(&line).trim_end().to_owned();
@@ -1343,7 +1346,9 @@ fn heard(
             assert!(lines.len() <= SAID_LINES_MAX);
             locked(&said).lines = lines;
             if let Some(last) = last {
-                let _caller_moved_on = says_last.send(last);
+                match says_last.send(last) {
+                    Ok(()) | Err(_) => {}
+                }
             }
             drop(ends);
         })?;

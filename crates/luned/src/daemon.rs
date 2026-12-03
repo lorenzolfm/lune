@@ -32,7 +32,7 @@ use tokio::time::{timeout, timeout_at};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::transport::Server;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Code, Request, Response, Status, Streaming};
 use tower::layer::layer_fn;
 
 use crate::answers::{self, Answer, Runs};
@@ -370,7 +370,9 @@ pub async fn serve(
         }
         let was_closed = closing.send_replace(true);
         assert!(!was_closed, "luned closes only once");
-        let _serve_cancelled = begun.send(());
+        match begun.send(()) {
+            Ok(()) | Err(()) => {}
+        }
     };
     let router = |server: Server| {
         server
@@ -383,8 +385,8 @@ pub async fn serve(
     let mut tailnet_served = if let Some(devices_file) = devices_file {
         let mut closed = closed;
         let closed = async move {
-            if let Ok(closed) = closed.wait_for(|closed| *closed).await {
-                assert!(*closed);
+            match closed.wait_for(|closed| *closed).await {
+                Ok(_) | Err(_) => {}
             }
         };
         let incoming = tailnet::incoming(SWEEP, devices_file);
@@ -407,7 +409,9 @@ pub async fn serve(
     if detached {
         announce_ready(claim);
     }
-    let _ended_or_exited_early = beginning.await;
+    if beginning.await.is_err() {
+        log::say("luned server exited before shutdown was signalled");
+    }
     let drained = async move {
         let tailnet_ended = match tailnet_served.as_mut() {
             Some(tailnet_served) => tailnet_served.await,
@@ -456,6 +460,11 @@ fn announce_ready(claim: &Claim) {
 }
 
 async fn sweep_keeps(folder: PathBuf) -> Infallible {
+    assert!(
+        folder.is_absolute(),
+        "keeps folder to sweep is absolute: {}",
+        folder.display()
+    );
     let mut sweeps = tokio::time::interval(KEEPS_SWEEP);
     loop {
         sweeps.tick().await;
@@ -582,7 +591,9 @@ fn follow(
 }
 
 fn signal_end(end: oneshot::Sender<()>) {
-    let _already_ending = end.send(());
+    match end.send(()) {
+        Ok(()) | Err(()) => {}
+    }
 }
 
 async fn stand(
@@ -1470,7 +1481,19 @@ impl Daemon for Host {
         })
         .await??;
         let layouts = self.layouts.clone();
+        const { assert!(layouts::ANSWERS_MAX > 0) };
         tokio::spawn(async move {
+            let leave = |layouts: SyncSender<layouts::Command>| async move {
+                let left = move || layouts.send(layouts::Command::Left(client));
+                match task::spawn_blocking(left).await {
+                    Ok(Ok(()) | Err(_)) => {}
+                    Err(error) => {
+                        if !error.is_cancelled() {
+                            log::say(&format!("show leave notification failed: {error}"));
+                        }
+                    }
+                }
+            };
             let _endless: Infallible = loop {
                 let (asked_number, asked) = match heard.message().await {
                     Ok(Some(ShowRequest {
@@ -1481,22 +1504,21 @@ impl Daemon for Host {
                         crate::AskNumber::of(asked),
                         Err("a word says nothing".to_owned()),
                     ),
-                    Ok(None) | Err(_) => {
-                        let left = move || layouts.send(layouts::Command::Left(client));
-                        match task::spawn_blocking(left).await {
-                            Ok(Ok(()) | Err(_)) => {}
-                            Err(error) => {
-                                if !error.is_cancelled() {
-                                    log::say(&format!("show leave notification failed: {error}"));
-                                }
-                            }
+                    Ok(None) => {
+                        leave(layouts).await;
+                        return;
+                    }
+                    Err(error) => {
+                        if error.code() != Code::Cancelled {
+                            log::say(&format!("show stream ended with error: {error}"));
                         }
+                        leave(layouts).await;
                         return;
                     }
                 };
-                let layouts = layouts.clone();
+                let told_layouts = layouts.clone();
                 let told = task::spawn_blocking(move || {
-                    layouts
+                    told_layouts
                         .send(layouts::Command::Asked {
                             client,
                             asked_number,
@@ -1511,6 +1533,7 @@ impl Daemon for Host {
                         if !error.is_cancelled() {
                             log::say(&format!("show command forwarding failed: {error}"));
                         }
+                        leave(layouts).await;
                         return;
                     }
                 }
@@ -2031,31 +2054,40 @@ fn kept_image(
     mut parts: Streaming<KeepImageRequest>,
     size: Size,
 ) -> Result<String, String> {
+    const { assert!(!images::PATIENCE.is_zero()) };
+    const { assert!(images::PARTS_MAX > 0) };
+    assert!(size.get() <= images::BYTES_MAX);
     let runtime = folder::find().map_err(|unfound| format!("{unfound}, to keep it in"))?;
     let mut keeping = Keeping::new(&runtime, size, SystemTime::now())?;
     let deadline = tokio::time::Instant::now() + images::PATIENCE;
     let minutes = images::PATIENCE.as_secs() / 60;
-    for _ in 0..=images::PARTS_MAX {
+    for part_index in 0..=images::PARTS_MAX {
         let next =
             handle.block_on(async { tokio::time::timeout_at(deadline, parts.message()).await });
         let next =
             next.map_err(|_| format!("the image had not all come after {minutes} minutes"))?;
         let next =
             next.map_err(|status| format!("the image did not all come: {}", status.message()))?;
-        match next {
-            None => return keeping.kept(),
-            Some(KeepImageRequest {
+        let Some(part) = next else {
+            return keeping.kept();
+        };
+        if part_index == images::PARTS_MAX {
+            return Err(format!(
+                "the image came in more than {} parts",
+                images::PARTS_MAX
+            ));
+        }
+        assert!(part_index < images::PARTS_MAX);
+        match part {
+            KeepImageRequest {
                 part: Some(Part::Bytes(bytes)),
-            }) => {
+            } => {
                 keeping = keeping.write(&bytes)?;
             }
-            Some(_) => return Err("a part after the first is not the image's bytes".to_owned()),
+            _ => return Err("a part after the first is not the image's bytes".to_owned()),
         }
     }
-    Err(format!(
-        "the image came in more than {} parts",
-        images::PARTS_MAX
-    ))
+    unreachable!("part_index reaches images::PARTS_MAX inside the loop")
 }
 
 fn kept_checks(
@@ -2304,7 +2336,9 @@ where
             Ok(Err(error)) => Err(Status::from(error.into())),
             Err(error) => Err(Status::from(InternalError::TaskLost(error))),
         };
-        let _client_closed = answer.send(done).await;
+        match answer.send(done).await {
+            Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
+        }
     });
     ReceiverStream::new(answered)
 }
@@ -2327,6 +2361,7 @@ where
     T: FnOnce(&program::Wanted, &dyn Fn(Step)) -> Option<Result<(), String>> + Send + 'static,
 {
     let (heard, steps) = tokio::sync::mpsc::channel(STEPS_WAITING);
+    const { assert!(STEPS_WAITING > 0) };
     let (cancel, wanted) = program::cancel();
     let (done, mut finished) = oneshot::channel::<()>();
     let closed = heard.clone();
@@ -2350,19 +2385,30 @@ where
             if let Step::Session { id, .. } = &step {
                 sessions.record(id.clone(), mode);
             }
-            let _client_closed = heard.blocking_send(Ok(step.answer()));
+            match heard.blocking_send(Ok(step.answer())) {
+                Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
+            }
         };
         if let Some(Err(why)) = talk(&wanted, &hear) {
-            let _client_closed =
-                heard.blocking_send(Err(Status::from(PreconditionFailed::new(why))));
+            match heard.blocking_send(Err(Status::from(PreconditionFailed::new(why)))) {
+                Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
+            }
         }
-        let _watcher_exited = done.send(());
+        match done.send(()) {
+            Ok(()) | Err(()) => {}
+        }
     });
     task::spawn(async move {
-        if talking.await.is_err() {
-            let _client_closed = failed
+        if let Err(error) = talking.await {
+            if !error.is_cancelled() {
+                log::say(&format!("ask task failed: {error}"));
+            }
+            match failed
                 .send(Err(Status::from(InternalError::TurnRunnerFailed)))
-                .await;
+                .await
+            {
+                Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
+            }
         }
     });
     ReceiverStream::new(steps)
@@ -2528,7 +2574,9 @@ impl Host {
             let refuse = refuse
                 .take()
                 .expect("the words for frames end at the first refused");
-            let _stream_closed = refuse.send(refusal);
+            match refuse.send(refusal) {
+                Ok(()) | Err(_) => {}
+            }
             None
         });
         if let Some((mut daemon, permit)) = self.bridged_held(on).await? {
