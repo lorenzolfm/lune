@@ -313,12 +313,14 @@ impl Pull {
     }
 }
 
+#[derive(Clone)]
 struct SubEntry {
     key: char,
     label: &'static str,
     action: Action,
 }
 
+#[derive(Clone)]
 enum RootEntry {
     Group {
         key: char,
@@ -389,11 +391,13 @@ enum Pressed {
     Nothing,
 }
 
+#[derive(Clone)]
 enum KeysAt {
     Root,
     Domain(usize),
 }
 
+#[derive(Clone)]
 struct Keys {
     root: Vec<RootEntry>,
     at: KeysAt,
@@ -2462,11 +2466,13 @@ impl fmt::Display for MenuId {
     }
 }
 
+#[derive(Clone)]
 pub enum Menu {
     Interactive(InteractiveMenu),
     Waiting(WaitingMenu),
 }
 
+#[derive(Clone)]
 pub struct InteractiveMenu {
     number: MenuId,
     context: Context,
@@ -2480,12 +2486,14 @@ fn next_skills_ask(last: &mut Option<skills::AskId>) -> skills::AskId {
     next
 }
 
+#[derive(Clone)]
 pub struct WaitingMenu {
     number: MenuId,
     context: Context,
     stage: WaitingStage,
 }
 
+#[derive(Clone)]
 enum InteractiveStage {
     Choosing(Keys),
     Planning {
@@ -2515,6 +2523,7 @@ enum InteractiveStage {
     },
 }
 
+#[derive(Clone)]
 enum WaitingStage {
     Sweeping {
         keys: Keys,
