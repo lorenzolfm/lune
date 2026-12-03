@@ -90,7 +90,6 @@ use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
 use crate::sweep::{Continuation, CutAt, Join, NonEmptyRect, Page, Sweep, cells};
-#[cfg(any(target_os = "macos", test))]
 use crate::tray;
 use crate::viewed::FocusedView;
 
@@ -3352,7 +3351,6 @@ impl Sidebar {
         self.state().listing()
     }
 
-    #[cfg(any(target_os = "macos", test))]
     #[must_use]
     pub fn tray(&self, wall: SystemTime) -> Vec<tray::Worktree> {
         self.state().tray(wall)
@@ -4332,7 +4330,6 @@ impl SidebarState {
         self.view_titles_revision
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn tray(&self, wall: SystemTime) -> Vec<tray::Worktree> {
         assert!(
             self.folds.is_empty(),
@@ -4416,7 +4413,6 @@ impl SidebarState {
         worktrees
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn folder_of(&self, machine: &Machine, place: &WorktreePlace) -> Option<std::path::PathBuf> {
         if *machine != Machine::Local {
             return None;
@@ -9406,7 +9402,6 @@ fn browser_label(browser: &KnownBrowser) -> String {
         .map_or_else(|| BROWSER_LABEL.to_owned(), |url| url.short().to_owned())
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn tray_name(machine: &Machine, project: &ProjectName, worktree: &str) -> String {
     let named = if worktree == project.as_str() {
         project.to_string()

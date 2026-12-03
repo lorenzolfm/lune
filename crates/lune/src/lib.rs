@@ -67,7 +67,6 @@ pub mod step;
 mod sweep;
 mod terminate;
 mod toasts;
-#[cfg(any(target_os = "macos", test))]
 mod tray;
 mod viewed;
 mod voice;

@@ -144,7 +144,6 @@ impl Folds {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty() && self.machines.is_empty()

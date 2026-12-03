@@ -1,26 +1,71 @@
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::mpsc::RecvTimeoutError;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use luned::LocalWatch;
+use luned::log::{self, Process};
+use ratatui::layout::Rect;
 
-use crate::machines::Machine;
+use crate::agents::Kept;
+use crate::clock::Moment;
+use crate::folds::Folds;
+use crate::host::Event;
+use crate::machines::{self, Machine};
+use crate::news::{self, News};
 use crate::peers::{self, Goes};
+use crate::sidebar::Sidebar;
 
+#[cfg(any(target_os = "macos", test))]
 const UNREACHED: &str = "⊘";
 
 const GAP: &str = "  ";
 
+#[cfg(any(target_os = "macos", test))]
 pub const ICON_PIXELS: u32 = 36;
 
+#[cfg(any(target_os = "macos", test))]
 const ICON_BYTES: usize = ICON_PIXELS as usize * ICON_PIXELS as usize * 4;
+
+const PIXELS_MAX: u32 = 512;
 
 const SAMPLES: u32 = 4;
 
+const SAMPLES_TOTAL: u32 = SAMPLES * SAMPLES;
+
+#[cfg(any(target_os = "macos", test))]
 const _: () = assert!(ICON_PIXELS > 0);
+#[cfg(any(target_os = "macos", test))]
+const _: () = assert!(ICON_PIXELS <= PIXELS_MAX);
+const _: () = assert!(PIXELS_MAX > 0);
 const _: () = assert!(SAMPLES > 0);
+const _: () = assert!(SAMPLES_TOTAL <= u32::MAX / 255);
 
 const UNPOISONED: &str = "the tray aborts on a panic, so no lock is left poisoned";
+
+const FRAMED: Rect = Rect {
+    x: 0,
+    y: 0,
+    width: 80,
+    height: 400,
+};
+
+const AGES: Duration = Duration::from_secs(30);
+
+const OPENS_WITHIN: Duration = Duration::from_secs(15);
+
+const AGAIN: Duration = Duration::from_millis(250);
+
+const TRIES: u128 = OPENS_WITHIN.as_millis() / AGAIN.as_millis();
+
+const _: () = assert!(AGAIN.as_millis() > 0);
+const _: () = assert!(TRIES > 0);
+
+static OPENING: Opening = Opening::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
@@ -83,65 +128,95 @@ impl View {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Reach {
-    Reaching,
-    Reached,
-    Lost(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Badge {
+    Quiet,
+    Waiting(NonZeroUsize),
+    Lost,
+}
+
+impl Badge {
+    #[cfg(any(not(target_os = "macos"), test))]
+    #[must_use]
+    pub const fn needs_attention(self) -> bool {
+        !matches!(self, Badge::Quiet)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shown {
-    pub reach: Reach,
-    pub worktrees: Vec<Worktree>,
+pub enum Shown {
+    Reaching,
+    Reached {
+        worktrees: Vec<Worktree>,
+    },
+    Lost {
+        why: String,
+        worktrees: Vec<Worktree>,
+    },
+}
+
+fn waiting_in(worktrees: &[Worktree]) -> usize {
+    worktrees.iter().map(|worktree| worktree.waiting).sum()
 }
 
 impl Shown {
     #[must_use]
-    pub fn reaching() -> Shown {
-        Shown {
-            reach: Reach::Reaching,
-            worktrees: Vec::new(),
+    pub const fn reaching() -> Shown {
+        Shown::Reaching
+    }
+
+    #[must_use]
+    pub fn badge(&self) -> Badge {
+        match self {
+            Shown::Reaching => Badge::Quiet,
+            Shown::Lost { .. } => Badge::Lost,
+            Shown::Reached { worktrees } => {
+                NonZeroUsize::new(waiting_in(worktrees)).map_or(Badge::Quiet, Badge::Waiting)
+            }
         }
     }
 
-    #[must_use]
-    pub fn waiting(&self) -> usize {
-        self.worktrees.iter().map(|worktree| worktree.waiting).sum()
-    }
-
+    #[cfg(any(target_os = "macos", test))]
     #[must_use]
     pub fn title(&self) -> Option<String> {
-        match (&self.reach, self.waiting()) {
-            (Reach::Lost(_), _) => Some(UNREACHED.to_owned()),
-            (Reach::Reaching | Reach::Reached, 0) => None,
-            (Reach::Reaching | Reach::Reached, waiting) => Some(waiting.to_string()),
+        match self.badge() {
+            Badge::Lost => Some(UNREACHED.to_owned()),
+            Badge::Quiet => None,
+            Badge::Waiting(waiting) => Some(waiting.to_string()),
         }
     }
 
     #[must_use]
     pub fn entries(&self) -> Vec<Entry> {
         let mut entries = Vec::new();
-        match &self.reach {
-            Reach::Reaching => entries.push(Entry::Line("Reaching luned…".to_owned())),
-            Reach::Lost(why) => entries.push(Entry::Line(format!("luned is not reached: {why}"))),
-            Reach::Reached => {}
-        }
-        if !entries.is_empty() && !self.worktrees.is_empty() {
-            entries.push(Entry::Gap);
-        }
-        let (first, rest): (Vec<_>, Vec<_>) = self
-            .worktrees
-            .iter()
-            .partition(|worktree| worktree.needs_you);
+        let worktrees = match self {
+            Shown::Reaching => {
+                entries.push(Entry::Line("Reaching luned…".to_owned()));
+                entries.push(Entry::Gap);
+                entries.push(Entry::Pick("Quit the tray".to_owned(), Pick::Quit));
+                return entries;
+            }
+            Shown::Lost { why, worktrees } => {
+                entries.push(Entry::Line(format!("luned is not reached: {why}")));
+                if !worktrees.is_empty() {
+                    entries.push(Entry::Gap);
+                }
+                worktrees.as_slice()
+            }
+            Shown::Reached { worktrees } => {
+                if worktrees.is_empty() {
+                    entries.push(Entry::Line("No worktree is open".to_owned()));
+                }
+                worktrees.as_slice()
+            }
+        };
+        let (first, rest): (Vec<_>, Vec<_>) =
+            worktrees.iter().partition(|worktree| worktree.needs_you);
         entries.extend(first.iter().map(|worktree| submenu(worktree)));
         if !first.is_empty() && !rest.is_empty() {
             entries.push(Entry::Gap);
         }
         entries.extend(rest.iter().map(|worktree| submenu(worktree)));
-        if self.worktrees.is_empty() && self.reach == Reach::Reached {
-            entries.push(Entry::Line("No worktree is open".to_owned()));
-        }
         entries.push(Entry::Gap);
         entries.push(Entry::Pick("Quit the tray".to_owned(), Pick::Quit));
         entries
@@ -185,6 +260,7 @@ pub enum Pick {
     Quit,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl Pick {
     #[must_use]
     pub fn key(&self) -> String {
@@ -195,13 +271,16 @@ impl Pick {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub struct Latest<T> {
     waiting: Mutex<Option<T>>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[must_use]
 pub struct Due(());
 
+#[cfg(any(target_os = "macos", test))]
 impl<T> Latest<T> {
     #[must_use]
     pub const fn new() -> Self {
@@ -297,37 +376,708 @@ fn nobody_listens(error: &io::Error) -> bool {
     )
 }
 
-#[must_use]
-pub fn moon() -> Vec<u8> {
-    let side = f64::from(ICON_PIXELS);
-    let (radius, centre) = (side * 0.42, side * 0.5);
-    let bite = (radius * 0.82, centre + radius * 0.5, centre - radius * 0.32);
-    let inside =
-        |x: f64, y: f64, (r, cx, cy): (f64, f64, f64)| (x - cx).powi(2) + (y - cy).powi(2) <= r * r;
-    let per = f64::from(SAMPLES);
-    let mut rgba = Vec::with_capacity(ICON_BYTES);
-    for row in 0..ICON_PIXELS {
-        for column in 0..ICON_PIXELS {
-            let mut lit = 0_u32;
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let x = f64::from(column) + (f64::from(sx) + 0.5) / per;
-                    let y = f64::from(row) + (f64::from(sy) + 0.5) / per;
-                    let lit_here = inside(x, y, (radius, centre, centre)) && !inside(x, y, bite);
-                    lit += u32::from(lit_here);
+fn start_logging() {
+    if let Err(why) = log::start(Process::Lune) {
+        eprintln!("lune: the tray keeps no log: {why}");
+    }
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        log::panicked(panic);
+        report(panic);
+        std::process::abort();
+    }));
+}
+
+enum Link {
+    Reaching,
+    Reached,
+    Lost(String),
+}
+
+fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
+    thread::spawn(move || {
+        let (events, heard) = crate::host::events();
+        let _watch = crate::watch::start(folder.clone(), events.to_loop(), LocalWatch::Stays);
+        let news = News::within(&folder);
+        let news_watched = news::watch(&news, events.to_loop());
+        if let Err(why) = &news_watched {
+            log::say(&format!("the tray watches no news: {why}"));
+        }
+        let this = machines::local_name();
+        let mut sidebar = Sidebar::new(
+            Folds::default(),
+            news,
+            Kept::default(),
+            this,
+            FRAMED,
+            Moment::now(),
+        );
+        let mut link = Link::Reaching;
+        let mut told: Option<Shown> = None;
+        loop {
+            let now = Moment::now();
+            let wait = sidebar
+                .due(now)
+                .map_or(AGES, |due| due.saturating_duration_since(now.steady))
+                .min(AGES);
+            match heard.recv_timeout(wait) {
+                Ok(Event::Daemon(Ok(host))) => {
+                    sidebar.heard(host, SystemTime::now());
+                    link = Link::Reached;
+                }
+                Ok(Event::Daemon(Err(why))) => {
+                    let _ = sidebar.lost(why.clone());
+                    link = Link::Lost(why);
+                }
+                Ok(Event::News) => {
+                    let _ = sidebar.reread(SystemTime::now());
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = sidebar.ticked(Moment::now(), false);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    unreachable!("the watch of luned holds a sender for as long as it runs")
                 }
             }
-            let alpha = u8::try_from(lit * 255 / (SAMPLES * SAMPLES))
-                .expect("a pixel lit by every sample has an alpha of 255");
-            rgba.extend([0, 0, 0, alpha]);
+            let shown = match &link {
+                Link::Reaching => Shown::Reaching,
+                Link::Reached => Shown::Reached {
+                    worktrees: sidebar.tray(SystemTime::now()),
+                },
+                Link::Lost(why) => Shown::Lost {
+                    why: why.clone(),
+                    worktrees: sidebar.tray(SystemTime::now()),
+                },
+            };
+            if told.as_ref() != Some(&shown) {
+                tell(shown.clone());
+                told = Some(shown);
+            }
         }
+    });
+}
+
+fn go(
+    folder: PathBuf,
+    going: Goes,
+    opens: Option<PathBuf>,
+    activate: fn(),
+    launch: fn(Option<&Path>) -> Result<(), String>,
+) {
+    let slot = match crate::jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            log::say(&format!("the tray tells no lune where to go: {busy}"));
+            return;
+        }
+    };
+    slot.run(move || match OPENING.tell(&folder, going) {
+        Ok(Told::Went) => activate(),
+        Ok(Told::Redirected) => {}
+        Ok(Told::Opens(opener)) => {
+            if let Err(why) = opened(&folder, opens.as_deref(), opener, launch) {
+                log::say(&format!("the tray opens no lune: {why}"));
+            }
+        }
+        Err(error) => log::say(&format!("the tray tells no lune where to go: {error}")),
+    });
+}
+
+fn opened(
+    folder: &Path,
+    opens: Option<&Path>,
+    mut opener: Opener<'static>,
+    launch: fn(Option<&Path>) -> Result<(), String>,
+) -> Result<(), String> {
+    launch(opens)?;
+    for _ in 0..TRIES {
+        thread::sleep(AGAIN);
+        let polled = opener
+            .poll(folder)
+            .map_err(|error| format!("the opened lune is not told: {error}"))?;
+        match polled {
+            Polled::Told => return Ok(()),
+            Polled::Waiting(waiting) => opener = waiting,
+        }
+    }
+    Err(format!(
+        "the opened lune did not listen within {}s",
+        OPENS_WITHIN.as_secs()
+    ))
+}
+
+fn alpha_from_samples(lit_samples: u32) -> u8 {
+    assert!(
+        lit_samples <= SAMPLES_TOTAL,
+        "lit samples cannot exceed total samples per pixel"
+    );
+    u8::try_from(lit_samples * 255 / SAMPLES_TOTAL)
+        .expect("a pixel lit by every sample has an alpha of 255")
+}
+
+fn moon_mask(pixels: u32) -> Vec<u8> {
+    assert!(pixels > 0, "a moon has positive size");
+    assert!(pixels <= PIXELS_MAX, "a moon stays within the pixel bound");
+    let side = f64::from(pixels);
+    let (radius, centre) = (side * 0.42, side * 0.5);
+    let bite = (radius * 0.82, centre + radius * 0.5, centre - radius * 0.32);
+    let inside = |x: f64, y: f64, (circle_radius, center_x, center_y): (f64, f64, f64)| {
+        (x - center_x).powi(2) + (y - center_y).powi(2) <= circle_radius * circle_radius
+    };
+    let samples_per_axis = f64::from(SAMPLES);
+    let side_usize = usize::try_from(pixels).expect("bounded pixels fits usize");
+    let pixels_count = side_usize
+        .checked_mul(side_usize)
+        .expect("bounded pixel count fits usize");
+    let mut mask = Vec::with_capacity(pixels_count);
+    for row in 0..pixels {
+        for column in 0..pixels {
+            let mut lit_samples = 0_u32;
+            for sample_y in 0..SAMPLES {
+                for sample_x in 0..SAMPLES {
+                    let x = f64::from(column) + (f64::from(sample_x) + 0.5) / samples_per_axis;
+                    let y = f64::from(row) + (f64::from(sample_y) + 0.5) / samples_per_axis;
+                    let lit_here = inside(x, y, (radius, centre, centre)) && !inside(x, y, bite);
+                    lit_samples += u32::from(lit_here);
+                }
+            }
+            mask.push(alpha_from_samples(lit_samples));
+        }
+    }
+    assert_eq!(mask.len(), pixels_count, "one alpha byte a pixel");
+    mask
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+pub fn moon() -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(ICON_BYTES);
+    for alpha in moon_mask(ICON_PIXELS) {
+        rgba.extend([0, 0, 0, alpha]);
     }
     assert_eq!(rgba.len(), ICON_BYTES, "four bytes a pixel");
     rgba
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+mod pixmap {
+    use std::num::{NonZeroU32, NonZeroUsize};
+    use std::sync::OnceLock;
+
+    use lune_protocol::moonlight::{self, Rgb};
+
+    use super::{Badge, PIXELS_MAX, SAMPLES, alpha_from_samples, moon_mask};
+
+    pub const HEIGHT: u32 = 20;
+
+    pub const MOON_COLOUR: Rgb = moonlight::ACCENT;
+    pub const WAITING_COLOUR: Rgb = moonlight::YELLOW;
+    pub const UNREACHED_COLOUR: Rgb = moonlight::RED;
+
+    const WIDTH_MAX: u32 = 512;
+    const BADGE_GLYPHS_MAX: usize = 20;
+    const BADGE_GAP_PX: f64 = 2.0;
+    const BADGE_TAIL_PX: f64 = 2.0;
+    const GLYPH_TOP_PX: f64 = 4.4;
+    const GLYPH_BOTTOM_PX: f64 = 15.6;
+    const GLYPH_HEIGHT_PX: f64 = GLYPH_BOTTOM_PX - GLYPH_TOP_PX;
+    const GLYPH_MID_PX: f64 = f64::midpoint(GLYPH_TOP_PX, GLYPH_BOTTOM_PX);
+    const DIGIT_WIDTH_PX: f64 = 6.6;
+    const ONE_WIDTH_PX: f64 = 5.0;
+    const DIGIT_SPACING_PX: f64 = 3.2;
+    const LOST_WIDTH_PX: f64 = 10.0;
+    const STROKE_RADIUS_PX: f64 = 0.85;
+
+    const _: () = assert!(HEIGHT > 0);
+    const _: () = assert!(HEIGHT <= PIXELS_MAX);
+    const _: () = assert!(WIDTH_MAX >= HEIGHT);
+    const _: () = assert!(WIDTH_MAX <= i32::MAX as u32);
+    const _: () = assert!(BADGE_GLYPHS_MAX > 0);
+    const _: () = assert!((usize::MAX.ilog10() as usize) < BADGE_GLYPHS_MAX);
+    const _: () = assert!(GLYPH_BOTTOM_PX > GLYPH_TOP_PX);
+    const _: () = assert!(STROKE_RADIUS_PX > 0.0);
+    const _: () = assert!(BADGE_GAP_PX > STROKE_RADIUS_PX);
+    const _: () = assert!(BADGE_TAIL_PX > STROKE_RADIUS_PX);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Pixmap {
+        width: NonZeroU32,
+        height: NonZeroU32,
+        argb32: Vec<u8>,
+    }
+
+    impl Pixmap {
+        #[cfg(test)]
+        #[must_use]
+        pub const fn width(&self) -> u32 {
+            self.width.get()
+        }
+
+        #[cfg(test)]
+        #[must_use]
+        pub const fn height(&self) -> u32 {
+            self.height.get()
+        }
+
+        #[cfg(test)]
+        #[must_use]
+        pub fn argb32(&self) -> &[u8] {
+            &self.argb32
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[must_use]
+        pub fn into_icon(self) -> ksni::Icon {
+            ksni::Icon {
+                width: i32::try_from(self.width.get()).expect("WIDTH_MAX fits i32"),
+                height: i32::try_from(self.height.get()).expect("HEIGHT fits i32"),
+                data: self.argb32,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Digit {
+        Zero,
+        One,
+        Two,
+        Three,
+        Four,
+        Five,
+        Six,
+        Seven,
+        Eight,
+        Nine,
+    }
+
+    const DIGITS: [Digit; 10] = [
+        Digit::Zero,
+        Digit::One,
+        Digit::Two,
+        Digit::Three,
+        Digit::Four,
+        Digit::Five,
+        Digit::Six,
+        Digit::Seven,
+        Digit::Eight,
+        Digit::Nine,
+    ];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Glyph {
+        Digit(Digit),
+        Lost,
+    }
+
+    enum BadgeStrip {
+        Lost,
+        Waiting {
+            digits: [Digit; BADGE_GLYPHS_MAX],
+            len: NonZeroUsize,
+        },
+    }
+
+    impl BadgeStrip {
+        fn of(badge: Badge) -> Option<Self> {
+            match badge {
+                Badge::Quiet => None,
+                Badge::Lost => Some(Self::Lost),
+                Badge::Waiting(count) => {
+                    let mut digits = [Digit::Zero; BADGE_GLYPHS_MAX];
+                    let mut remaining = count.get();
+                    let mut len = 0_usize;
+                    for slot in &mut digits {
+                        *slot = DIGITS[remaining % 10];
+                        len += 1;
+                        remaining /= 10;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                    assert_eq!(remaining, 0, "waiting count fits within BADGE_GLYPHS_MAX");
+                    let len = NonZeroUsize::new(len)
+                        .expect("NonZeroUsize yields at least one decimal digit");
+                    digits[..len.get()].reverse();
+                    Some(Self::Waiting { digits, len })
+                }
+            }
+        }
+
+        const fn colour(&self) -> Rgb {
+            match self {
+                Self::Lost => UNREACHED_COLOUR,
+                Self::Waiting { .. } => WAITING_COLOUR,
+            }
+        }
+
+        fn advance(&self) -> f64 {
+            match self {
+                Self::Lost => glyph_width(Glyph::Lost),
+                Self::Waiting { digits, len } => digits[..len.get()]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &digit)| {
+                        let gap = if index == 0 { 0.0 } else { DIGIT_SPACING_PX };
+                        gap + glyph_width(Glyph::Digit(digit))
+                    })
+                    .sum(),
+            }
+        }
+
+        fn draw(&self, width: u32, argb32: &mut [u8]) {
+            let colour = self.colour();
+            let mut cursor_x = f64::from(HEIGHT) + BADGE_GAP_PX;
+            match self {
+                Self::Lost => {
+                    let _ = rasterize_glyph(Glyph::Lost, cursor_x, colour, width, argb32);
+                }
+                Self::Waiting { digits, len } => {
+                    for &digit in &digits[..len.get()] {
+                        let advance =
+                            rasterize_glyph(Glyph::Digit(digit), cursor_x, colour, width, argb32);
+                        cursor_x += advance + DIGIT_SPACING_PX;
+                    }
+                }
+            }
+        }
+    }
+
+    fn cached_moon_mask() -> &'static [u8] {
+        static MASK: OnceLock<Vec<u8>> = OnceLock::new();
+        let mask = MASK.get_or_init(|| moon_mask(HEIGHT));
+        assert_eq!(mask.len(), HEIGHT as usize * HEIGHT as usize);
+        mask
+    }
+
+    fn put_pixel(argb32: &mut [u8], width: u32, x: u32, y: u32, alpha: u8, colour: Rgb) {
+        assert!(x < width, "pixel x must stay within pixmap width");
+        assert!(y < HEIGHT, "pixel y must stay within pixmap height");
+        let offset = (y as usize * width as usize + x as usize) * 4;
+        if alpha > argb32[offset] {
+            argb32[offset] = alpha;
+            argb32[offset + 1] = colour.red;
+            argb32[offset + 2] = colour.green;
+            argb32[offset + 3] = colour.blue;
+        }
+    }
+
+    fn rasterize_glyph(
+        glyph: Glyph,
+        cursor_x: f64,
+        colour: Rgb,
+        width: u32,
+        argb32: &mut [u8],
+    ) -> f64 {
+        let advance = glyph_width(glyph);
+        let x_start = ((cursor_x - STROKE_RADIUS_PX - 1.0)
+            .floor()
+            .max(f64::from(HEIGHT))) as u32;
+        let x_end = ((cursor_x + advance + STROKE_RADIUS_PX + 1.0)
+            .ceil()
+            .min(f64::from(width))) as u32;
+        assert!(x_start >= HEIGHT, "badge glyph must not overlap the moon");
+        assert!(x_start < x_end, "badge glyph must span at least one column");
+        assert!(x_end <= width, "badge glyph must stay within pixmap width");
+
+        let samples_per_axis = f64::from(SAMPLES);
+        for row in 0..HEIGHT {
+            for column in x_start..x_end {
+                let mut lit_samples = 0_u32;
+                for sample_y in 0..SAMPLES {
+                    for sample_x in 0..SAMPLES {
+                        let x = f64::from(column) + (f64::from(sample_x) + 0.5) / samples_per_axis
+                            - cursor_x;
+                        let y = f64::from(row) + (f64::from(sample_y) + 0.5) / samples_per_axis;
+                        if glyph_distance(glyph, x, y) <= STROKE_RADIUS_PX {
+                            lit_samples += 1;
+                        }
+                    }
+                }
+                if lit_samples > 0 {
+                    put_pixel(
+                        argb32,
+                        width,
+                        column,
+                        row,
+                        alpha_from_samples(lit_samples),
+                        colour,
+                    );
+                }
+            }
+        }
+        advance
+    }
+
+    #[must_use]
+    pub fn render(badge: Badge) -> Pixmap {
+        let mask = cached_moon_mask();
+        let strip = BadgeStrip::of(badge);
+        let width = strip.as_ref().map_or(HEIGHT, |strip| {
+            (f64::from(HEIGHT) + BADGE_GAP_PX + strip.advance() + BADGE_TAIL_PX).ceil() as u32
+        });
+        assert!(width >= HEIGHT);
+        assert!(width <= WIDTH_MAX);
+
+        let mut argb32 = vec![0_u8; width as usize * HEIGHT as usize * 4];
+        for row in 0..HEIGHT {
+            for column in 0..HEIGHT {
+                let alpha = mask[(row * HEIGHT + column) as usize];
+                if alpha > 0 {
+                    put_pixel(&mut argb32, width, column, row, alpha, MOON_COLOUR);
+                }
+            }
+        }
+
+        if let Some(strip) = strip {
+            strip.draw(width, &mut argb32);
+        }
+
+        assert_eq!(
+            argb32.len(),
+            width as usize * HEIGHT as usize * 4,
+            "four bytes a pixel"
+        );
+        Pixmap {
+            width: NonZeroU32::new(width).expect("width >= HEIGHT > 0"),
+            height: const { NonZeroU32::new(HEIGHT).expect("HEIGHT > 0") },
+            argb32,
+        }
+    }
+
+    fn glyph_width(glyph: Glyph) -> f64 {
+        let width = match glyph {
+            Glyph::Digit(Digit::One) => ONE_WIDTH_PX,
+            Glyph::Digit(_) => DIGIT_WIDTH_PX,
+            Glyph::Lost => LOST_WIDTH_PX,
+        };
+        assert!(width > 0.0);
+        width
+    }
+
+    fn glyph_distance(glyph: Glyph, x: f64, y: f64) -> f64 {
+        assert!(x.is_finite());
+        assert!(y.is_finite());
+        let width = DIGIT_WIDTH_PX;
+        let center_x = width * 0.5;
+        let top = GLYPH_TOP_PX;
+        let bottom = GLYPH_BOTTOM_PX;
+        let distance = match glyph {
+            Glyph::Digit(Digit::Zero) => {
+                let radius = center_x;
+                arc_distance(x, y, center_x, top + radius, radius, 180.0, 360.0)
+                    .min(arc_distance(
+                        x,
+                        y,
+                        center_x,
+                        bottom - radius,
+                        radius,
+                        0.0,
+                        180.0,
+                    ))
+                    .min(segment_distance(
+                        x,
+                        y,
+                        0.0,
+                        top + radius,
+                        0.0,
+                        bottom - radius,
+                    ))
+                    .min(segment_distance(
+                        x,
+                        y,
+                        width,
+                        top + radius,
+                        width,
+                        bottom - radius,
+                    ))
+            }
+            Glyph::Digit(Digit::One) => {
+                let stem = ONE_WIDTH_PX * 0.55;
+                segment_distance(x, y, stem, top, stem, bottom)
+                    .min(segment_distance(x, y, stem, top, stem - 2.3, top + 2.2))
+                    .min(segment_distance(
+                        x,
+                        y,
+                        stem - 2.2,
+                        bottom,
+                        stem + 2.1,
+                        bottom,
+                    ))
+            }
+            Glyph::Digit(Digit::Two) => {
+                let radius = 3.2;
+                let center_y = top + radius;
+                let end_radians = 28.0_f64.to_radians();
+                let end_x = center_x + radius * end_radians.cos();
+                let end_y = center_y + radius * end_radians.sin();
+                arc_distance(x, y, center_x, center_y, radius, 195.0, 388.0)
+                    .min(segment_distance(x, y, end_x, end_y, 0.1, bottom))
+                    .min(segment_distance(x, y, 0.1, bottom, width, bottom))
+            }
+            Glyph::Digit(Digit::Three) => {
+                let radius_top = 2.65;
+                let radius_bottom = 2.95;
+                let mid = top + radius_top * 2.0;
+                arc_distance(x, y, center_x, top + radius_top, radius_top, 205.0, 450.0)
+                    .min(arc_distance(
+                        x,
+                        y,
+                        center_x,
+                        bottom - radius_bottom,
+                        radius_bottom,
+                        270.0,
+                        515.0,
+                    ))
+                    .min(segment_distance(x, y, center_x - 0.9, mid, center_x, mid))
+            }
+            Glyph::Digit(Digit::Four) => {
+                let stem = width * 0.72;
+                let bar = top + GLYPH_HEIGHT_PX * 0.66;
+                segment_distance(x, y, stem, top, stem, bottom)
+                    .min(segment_distance(x, y, stem, top, 0.0, bar))
+                    .min(segment_distance(x, y, 0.0, bar, width, bar))
+            }
+            Glyph::Digit(Digit::Five) => {
+                let radius = 3.25;
+                let center_y = bottom - radius;
+                let start_radians = 225.0_f64.to_radians();
+                let start_x = center_x + radius * start_radians.cos();
+                let start_y = center_y + radius * start_radians.sin();
+                segment_distance(x, y, 0.6, top, width - 0.2, top)
+                    .min(segment_distance(x, y, 0.6, top, start_x, start_y))
+                    .min(arc_distance(x, y, center_x, center_y, radius, 225.0, 515.0))
+            }
+            Glyph::Digit(Digit::Six) => six_distance(x, y),
+            Glyph::Digit(Digit::Seven) => segment_distance(x, y, 0.0, top, width, top)
+                .min(segment_distance(x, y, width, top, width * 0.30, bottom)),
+            Glyph::Digit(Digit::Eight) => {
+                let radius_top = 2.6;
+                let radius_bottom = 3.0;
+                arc_distance(x, y, center_x, top + radius_top, radius_top, 0.0, 360.0).min(
+                    arc_distance(
+                        x,
+                        y,
+                        center_x,
+                        bottom - radius_bottom,
+                        radius_bottom,
+                        0.0,
+                        360.0,
+                    ),
+                )
+            }
+            Glyph::Digit(Digit::Nine) => six_distance(width - x, top + bottom - y),
+            Glyph::Lost => {
+                let lost_center_x = LOST_WIDTH_PX * 0.5;
+                let radius = 4.8;
+                let slash = radius * std::f64::consts::FRAC_1_SQRT_2;
+                arc_distance(x, y, lost_center_x, GLYPH_MID_PX, radius, 0.0, 360.0).min(
+                    segment_distance(
+                        x,
+                        y,
+                        lost_center_x + slash,
+                        GLYPH_MID_PX - slash,
+                        lost_center_x - slash,
+                        GLYPH_MID_PX + slash,
+                    ),
+                )
+            }
+        };
+        assert!(distance >= 0.0);
+        distance
+    }
+
+    fn six_distance(x: f64, y: f64) -> f64 {
+        assert!(x.is_finite());
+        assert!(y.is_finite());
+        let center_x = DIGIT_WIDTH_PX * 0.5;
+        let radius = 3.15;
+        let center_y = GLYPH_BOTTOM_PX - radius;
+        let sweep = 8.1;
+        arc_distance(x, y, center_x, center_y, radius, 0.0, 360.0).min(arc_distance(
+            x,
+            y,
+            center_x - radius + sweep,
+            center_y,
+            sweep,
+            180.0,
+            255.0,
+        ))
+    }
+
+    fn segment_distance(
+        point_x: f64,
+        point_y: f64,
+        start_x: f64,
+        start_y: f64,
+        end_x: f64,
+        end_y: f64,
+    ) -> f64 {
+        assert!(point_x.is_finite());
+        assert!(point_y.is_finite());
+        let delta_x = end_x - start_x;
+        let delta_y = end_y - start_y;
+        let length_squared = delta_x * delta_x + delta_y * delta_y;
+        let distance = if length_squared == 0.0 {
+            (point_x - start_x).hypot(point_y - start_y)
+        } else {
+            let projection = (((point_x - start_x) * delta_x + (point_y - start_y) * delta_y)
+                / length_squared)
+                .clamp(0.0, 1.0);
+            (point_x - (start_x + projection * delta_x))
+                .hypot(point_y - (start_y + projection * delta_y))
+        };
+        assert!(distance >= 0.0);
+        distance
+    }
+
+    fn arc_distance(
+        point_x: f64,
+        point_y: f64,
+        center_x: f64,
+        center_y: f64,
+        radius: f64,
+        angle_start_degrees: f64,
+        angle_end_degrees: f64,
+    ) -> f64 {
+        assert!(radius > 0.0, "arc radius must be positive");
+        assert!(
+            angle_end_degrees >= angle_start_degrees,
+            "arc end must not precede start"
+        );
+        assert!(
+            angle_end_degrees - angle_start_degrees <= 360.0,
+            "arc span must not exceed a full turn"
+        );
+        let span = (angle_end_degrees - angle_start_degrees).to_radians();
+        let start = angle_start_degrees.to_radians();
+        let relative = ((point_y - center_y).atan2(point_x - center_x) - start)
+            .rem_euclid(std::f64::consts::TAU);
+        let distance = if relative <= span {
+            ((point_x - center_x).hypot(point_y - center_y) - radius).abs()
+        } else {
+            let end = angle_end_degrees.to_radians();
+            let start_distance = (point_x - (center_x + radius * start.cos()))
+                .hypot(point_y - (center_y + radius * start.sin()));
+            let end_distance = (point_x - (center_x + radius * end.cos()))
+                .hypot(point_y - (center_y + radius * end.sin()));
+            start_distance.min(end_distance)
+        };
+        assert!(distance >= 0.0);
+        distance
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn dbusmenu_label(text: &str) -> String {
+    text.replace('_', "__")
+}
+
 #[cfg(target_os = "macos")]
 pub use mac::run;
+
+#[cfg(not(target_os = "macos"))]
+pub use linux::run;
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -335,52 +1085,18 @@ mod mac {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode, Stdio};
-    use std::sync::mpsc::RecvTimeoutError;
-    use std::thread;
-    use std::time::{Duration, SystemTime};
 
     use dispatch2::DispatchQueue;
-    use luned::LocalWatch;
-    use luned::log::{self, Process};
+    use luned::log;
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    use ratatui::layout::Rect;
     use tray_icon::menu::{
         IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
     };
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-    use super::{
-        Due, Entry, ICON_PIXELS, Latest, Opener, Opening, Pick, Polled, Reach, Shown, SubEntry,
-        Told,
-    };
-    use crate::agents::Kept;
-    use crate::clock::Moment;
+    use super::{Due, Entry, ICON_PIXELS, Latest, Pick, Shown, SubEntry};
     use crate::desktop::TERMINAL;
-    use crate::folds::Folds;
-    use crate::host::Event;
-    use crate::machines;
-    use crate::news::{self, News};
-    use crate::peers::Goes;
-    use crate::sidebar::Sidebar;
-
-    const FRAMED: Rect = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 400,
-    };
-
-    const AGES: Duration = Duration::from_secs(30);
-
-    const OPENS_WITHIN: Duration = Duration::from_secs(15);
-
-    const AGAIN: Duration = Duration::from_millis(250);
-
-    const TRIES: u128 = OPENS_WITHIN.as_millis() / AGAIN.as_millis();
-
-    const _: () = assert!(AGAIN.as_millis() > 0);
-    const _: () = assert!(TRIES > 0);
 
     struct Bar {
         tray: TrayIcon,
@@ -394,22 +1110,12 @@ mod mac {
 
     static SHOWN: Latest<Shown> = Latest::new();
 
-    static OPENING: Opening = Opening::new();
-
     pub fn run(folder: &Path) -> ExitCode {
         let Some(main) = MainThreadMarker::new() else {
             eprintln!("lune: the tray runs on the main thread");
             return ExitCode::FAILURE;
         };
-        if let Err(why) = log::start(Process::Lune) {
-            eprintln!("lune: the tray keeps no log: {why}");
-        }
-        let report = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |panic| {
-            log::panicked(panic);
-            report(panic);
-            std::process::abort();
-        }));
+        super::start_logging();
         let app = NSApplication::sharedApplication(main);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         let at = folder.to_owned();
@@ -422,7 +1128,7 @@ mod mac {
         MenuEvent::set_event_handler(Some(|event: MenuEvent| {
             DispatchQueue::main().exec_async(move || picked(&event.id));
         }));
-        watch(folder.to_owned());
+        super::watch(folder.to_owned(), tell);
         app.run();
         ExitCode::SUCCESS
     }
@@ -477,7 +1183,7 @@ mod mac {
             (bar.picks.get(id).cloned(), bar.folder.clone())
         });
         match pick {
-            Some(Pick::Go { going, opens }) => go(folder, going, opens),
+            Some(Pick::Go { going, opens }) => super::go(folder, going, opens, activate, open),
             Some(Pick::Quit) => quit(),
             None => log::say(&format!("the tray's menu holds no {:?}", id.as_ref())),
         }
@@ -486,106 +1192,6 @@ mod mac {
     fn quit() {
         let main = MainThreadMarker::new().expect("the tray quits from the main thread");
         NSApplication::sharedApplication(main).terminate(None);
-    }
-
-    fn watch(folder: PathBuf) {
-        thread::spawn(move || {
-            let (events, heard) = crate::host::events();
-            let _watch = crate::watch::start(folder.clone(), events.to_loop(), LocalWatch::Stays);
-            let news = News::within(&folder);
-            let news_watched = news::watch(&news, events.to_loop());
-            if let Err(why) = &news_watched {
-                log::say(&format!("the tray watches no news: {why}"));
-            }
-            let this = machines::local_name();
-            let mut sidebar = Sidebar::new(
-                Folds::default(),
-                news,
-                Kept::default(),
-                this,
-                FRAMED,
-                Moment::now(),
-            );
-            let mut reach = Reach::Reaching;
-            let mut told: Option<Shown> = None;
-            loop {
-                let now = Moment::now();
-                let wait = sidebar
-                    .due(now)
-                    .map_or(AGES, |due| due.saturating_duration_since(now.steady))
-                    .min(AGES);
-                match heard.recv_timeout(wait) {
-                    Ok(Event::Daemon(Ok(host))) => {
-                        sidebar.heard(host, SystemTime::now());
-                        reach = Reach::Reached;
-                    }
-                    Ok(Event::Daemon(Err(why))) => {
-                        let _ = sidebar.lost(why.clone());
-                        reach = Reach::Lost(why);
-                    }
-                    Ok(Event::News) => {
-                        let _ = sidebar.reread(SystemTime::now());
-                    }
-                    Ok(_) => {}
-                    Err(RecvTimeoutError::Timeout) => {
-                        let _ = sidebar.ticked(Moment::now(), false);
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        unreachable!("the watch of luned holds a sender for as long as it runs")
-                    }
-                }
-                let shown = Shown {
-                    reach: reach.clone(),
-                    worktrees: sidebar.tray(SystemTime::now()),
-                };
-                if told.as_ref() != Some(&shown) {
-                    tell(shown.clone());
-                    told = Some(shown);
-                }
-            }
-        });
-    }
-
-    fn go(folder: PathBuf, going: Goes, opens: Option<PathBuf>) {
-        let slot = match crate::jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                log::say(&format!("the tray tells no lune where to go: {busy}"));
-                return;
-            }
-        };
-        slot.run(move || match OPENING.tell(&folder, going) {
-            Ok(Told::Went) => activate(),
-            Ok(Told::Redirected) => {}
-            Ok(Told::Opens(opener)) => {
-                if let Err(why) = opened(&folder, opens.as_deref(), opener) {
-                    log::say(&format!("the tray opens no lune: {why}"));
-                }
-            }
-            Err(error) => log::say(&format!("the tray tells no lune where to go: {error}")),
-        });
-    }
-
-    fn opened(
-        folder: &Path,
-        opens: Option<&Path>,
-        mut opener: Opener<'static>,
-    ) -> Result<(), String> {
-        open(opens)?;
-        for _ in 0..TRIES {
-            thread::sleep(AGAIN);
-            let polled = opener
-                .poll(folder)
-                .map_err(|error| format!("the opened lune is not told: {error}"))?;
-            match polled {
-                Polled::Told => return Ok(()),
-                Polled::Waiting(waiting) => opener = waiting,
-            }
-        }
-        Err(format!(
-            "the opened lune did not listen within {}s",
-            OPENS_WITHIN.as_secs()
-        ))
     }
 
     fn menu_of(entries: &[Entry]) -> Result<(Menu, HashMap<MenuId, Pick>), String> {
@@ -664,6 +1270,509 @@ mod mac {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+mod linux {
+    use std::num::NonZeroUsize;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitCode, Stdio};
+    use std::sync::Arc;
+    use std::thread;
+
+    use ksni::menu::{StandardItem, SubMenu};
+    use ksni::{Icon, MenuItem, OfflineReason, Status, Tray, TrayMethods as _};
+    use luned::log;
+
+    use super::pixmap;
+    use super::{Badge, Entry, Pick, Shown, SubEntry, dbusmenu_label, waiting_in};
+    use crate::desktop;
+
+    const TERMINAL: &str = "ghostty";
+
+    mod signal {
+        use std::sync::{Arc, Mutex};
+
+        use tokio::sync::Notify;
+
+        use super::super::{Shown, UNPOISONED};
+
+        enum Pending {
+            Idle,
+            Show(Shown),
+            Quit,
+        }
+
+        pub(super) enum Action {
+            Show(Shown),
+            Quit,
+        }
+
+        pub(super) struct Signal {
+            pending: Mutex<Pending>,
+            notify: Notify,
+        }
+
+        #[derive(Clone)]
+        pub(super) struct QuitHandle(Arc<Signal>);
+
+        impl Signal {
+            pub(super) fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    pending: Mutex::new(Pending::Idle),
+                    notify: Notify::new(),
+                })
+            }
+
+            pub(super) fn quit_handle(self: &Arc<Self>) -> QuitHandle {
+                QuitHandle(Arc::clone(self))
+            }
+
+            pub(super) fn put(&self, shown: Shown) {
+                let mut slot = self.pending.lock().expect(UNPOISONED);
+                match &mut *slot {
+                    Pending::Idle => {
+                        *slot = Pending::Show(shown);
+                        drop(slot);
+                        self.notify.notify_one();
+                    }
+                    Pending::Show(waiting) => *waiting = shown,
+                    Pending::Quit => {}
+                }
+            }
+
+            pub(super) async fn next(&self) -> Action {
+                loop {
+                    {
+                        let mut slot = self.pending.lock().expect(UNPOISONED);
+                        match std::mem::replace(&mut *slot, Pending::Idle) {
+                            Pending::Idle => {}
+                            Pending::Show(shown) => return Action::Show(shown),
+                            Pending::Quit => {
+                                *slot = Pending::Quit;
+                                return Action::Quit;
+                            }
+                        }
+                    }
+                    self.notify.notified().await;
+                }
+            }
+        }
+
+        impl QuitHandle {
+            pub(super) fn quit(&self) {
+                let mut slot = self.0.pending.lock().expect(UNPOISONED);
+                if !matches!(*slot, Pending::Quit) {
+                    *slot = Pending::Quit;
+                    drop(slot);
+                    self.0.notify.notify_one();
+                }
+            }
+        }
+    }
+
+    mod presented {
+        use ksni::Icon;
+
+        use super::super::{Badge, Shown};
+        use super::icon_of;
+
+        pub(super) struct Presented {
+            shown: Shown,
+            badge: Badge,
+            icon: Icon,
+        }
+
+        impl Presented {
+            pub(super) fn new(shown: Shown) -> Self {
+                let badge = shown.badge();
+                let icon = icon_of(badge);
+                Self { shown, badge, icon }
+            }
+
+            pub(super) fn update(&mut self, shown: Shown) {
+                let next_badge = shown.badge();
+                if next_badge != self.badge {
+                    self.icon = icon_of(next_badge);
+                    self.badge = next_badge;
+                }
+                self.shown = shown;
+            }
+
+            pub(super) fn shown(&self) -> &Shown {
+                &self.shown
+            }
+
+            pub(super) const fn badge(&self) -> Badge {
+                self.badge
+            }
+
+            pub(super) fn icon(&self) -> &Icon {
+                &self.icon
+            }
+        }
+    }
+
+    use presented::Presented;
+    use signal::{Action, QuitHandle, Signal};
+
+    struct LuneTray {
+        presented: Presented,
+        folder: PathBuf,
+        quit: QuitHandle,
+    }
+
+    impl LuneTray {
+        fn new(shown: Shown, folder: PathBuf, quit: QuitHandle) -> Self {
+            Self {
+                presented: Presented::new(shown),
+                folder,
+                quit,
+            }
+        }
+
+        fn update_shown(&mut self, shown: Shown) {
+            self.presented.update(shown);
+        }
+
+        fn pick(&self, pick: Pick) {
+            match pick {
+                Pick::Go { going, opens } => {
+                    super::go(self.folder.clone(), going, opens, || {}, open);
+                }
+                Pick::Quit => self.quit.quit(),
+            }
+        }
+    }
+
+    impl Tray for LuneTray {
+        const MENU_ON_ACTIVATE: bool = true;
+
+        fn id(&self) -> String {
+            "lune-tray".to_owned()
+        }
+
+        fn icon_name(&self) -> String {
+            String::new()
+        }
+
+        fn icon_pixmap(&self) -> Vec<Icon> {
+            vec![self.presented.icon().clone()]
+        }
+
+        fn title(&self) -> String {
+            tray_title(self.presented.shown())
+        }
+
+        fn status(&self) -> Status {
+            if self.presented.badge().needs_attention() {
+                Status::NeedsAttention
+            } else {
+                Status::Active
+            }
+        }
+
+        fn watcher_online(&self) {
+            log::say("the tray host appeared; item registered");
+            eprintln!("lune-tray: tray host appeared, item registered");
+        }
+
+        fn watcher_offline(&self, reason: OfflineReason) -> bool {
+            log::say(&format!("no tray host ({reason:?}), waiting for one"));
+            eprintln!("lune-tray: no tray host ({reason:?}), waiting for one");
+            true
+        }
+
+        fn menu(&self) -> Vec<MenuItem<Self>> {
+            menu_items(&self.presented.shown().entries())
+        }
+    }
+
+    pub fn run(folder: &Path) -> ExitCode {
+        super::start_logging();
+        let signal = Signal::new();
+        let tray = LuneTray::new(Shown::reaching(), folder.to_owned(), signal.quit_handle());
+        luned::tasks::shared().block_on(async move {
+            let handle = match tray.assume_sni_available(true).spawn().await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    log::say(&format!("the tray failed to start: {error}"));
+                    eprintln!("lune: the tray: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let signal_for_watch = Arc::clone(&signal);
+            super::watch(folder.to_owned(), move |shown| {
+                signal_for_watch.put(shown);
+            });
+            loop {
+                match signal.next().await {
+                    Action::Show(shown) => {
+                        if handle
+                            .update(move |tray| tray.update_shown(shown))
+                            .await
+                            .is_none()
+                        {
+                            log::say("the tray service stopped");
+                            eprintln!("lune: the tray service stopped");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Action::Quit => {
+                        handle.shutdown().await;
+                        return ExitCode::SUCCESS;
+                    }
+                }
+            }
+        })
+    }
+
+    fn icon_of(badge: Badge) -> Icon {
+        pixmap::render(badge).into_icon()
+    }
+
+    fn tray_title(shown: &Shown) -> String {
+        match shown {
+            Shown::Reaching => "lune — reaching luned".to_owned(),
+            Shown::Lost { why, .. } => format!("lune — {why}"),
+            Shown::Reached { worktrees } => match NonZeroUsize::new(waiting_in(worktrees)) {
+                Some(count) => format!("lune — {count} waiting"),
+                None => "lune — nothing waiting".to_owned(),
+            },
+        }
+    }
+
+    fn menu_items(entries: &[Entry]) -> Vec<MenuItem<LuneTray>> {
+        entries.iter().map(entry_item).collect()
+    }
+
+    fn entry_item(entry: &Entry) -> MenuItem<LuneTray> {
+        match entry {
+            Entry::Line(text) => StandardItem {
+                label: dbusmenu_label(text),
+                enabled: false,
+                visible: true,
+                ..Default::default()
+            }
+            .into(),
+            Entry::Pick(text, pick) => pick_item(text, pick),
+            Entry::Sub(text, inside) => SubMenu {
+                label: dbusmenu_label(text),
+                enabled: true,
+                visible: true,
+                submenu: inside.iter().map(sub_entry_item).collect(),
+                ..Default::default()
+            }
+            .into(),
+            Entry::Gap => MenuItem::Separator,
+        }
+    }
+
+    fn sub_entry_item(entry: &SubEntry) -> MenuItem<LuneTray> {
+        match entry {
+            SubEntry::Pick(text, pick) => pick_item(text, pick),
+            SubEntry::Gap => MenuItem::Separator,
+        }
+    }
+
+    fn pick_item(text: &str, pick: &Pick) -> MenuItem<LuneTray> {
+        let pick = pick.clone();
+        StandardItem {
+            label: dbusmenu_label(text),
+            enabled: true,
+            visible: true,
+            activate: Box::new(move |tray: &mut LuneTray| tray.pick(pick.clone())),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn open(folder: Option<&Path>) -> Result<(), String> {
+        let lune = std::env::current_exe().map_err(|error| error.to_string())?;
+        assert!(
+            !lune.as_os_str().is_empty(),
+            "current_exe must be non-empty"
+        );
+        let shell = std::env::var_os("SHELL")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into());
+        assert!(!shell.is_empty(), "shell path must be non-empty");
+        let quoted = format!("exec '{}'", lune.to_string_lossy().replace('\'', r"'\''"));
+        let mut command = Command::new(TERMINAL);
+        if let Some(display) = desktop::wayland_display() {
+            command.env(desktop::WAYLAND_DISPLAY, display);
+        }
+        if let Some(signature) = desktop::hypr_signature() {
+            command.env(desktop::HYPRLAND_SIGNATURE, signature);
+        }
+        if let Some(folder) = folder {
+            command.arg(format!("--working-directory={}", folder.display()));
+        }
+        command.arg("-e").arg(shell).args(["-l", "-c", &quoted]);
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("{TERMINAL}: {error}"))?;
+        thread::spawn(move || match child.wait() {
+            Ok(status) if status.success() => {}
+            Ok(status) => log::say(&format!("the tray's {TERMINAL} exited with {status}")),
+            Err(error) => log::say(&format!("the tray could not wait for {TERMINAL}: {error}")),
+        });
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sample_tray(shown: Shown) -> LuneTray {
+            let signal = Signal::new();
+            LuneTray::new(shown, PathBuf::from("/tmp"), signal.quit_handle())
+        }
+
+        fn icon_bytes(icons: &[Icon]) -> (i32, i32, &[u8]) {
+            assert_eq!(icons.len(), 1);
+            (icons[0].width, icons[0].height, &icons[0].data)
+        }
+
+        #[test]
+        fn the_sni_item_never_sets_icon_name_or_passive_status() {
+            let mut tray = sample_tray(Shown::reaching());
+            assert_eq!(tray.id(), "lune-tray");
+            assert_eq!(tray.icon_name(), "");
+            assert_eq!(tray.status(), Status::Active);
+            assert_eq!(tray.title(), "lune — reaching luned");
+            let quiet_icons = tray.icon_pixmap();
+
+            tray.update_shown(Shown::Reached {
+                worktrees: Vec::new(),
+            });
+            assert_eq!(tray.icon_name(), "");
+            assert_eq!(tray.status(), Status::Active);
+            assert_eq!(tray.title(), "lune — nothing waiting");
+            assert_eq!(icon_bytes(&tray.icon_pixmap()), icon_bytes(&quiet_icons));
+
+            let worktrees = vec![super::super::Worktree {
+                on: crate::machines::Machine::Local,
+                project: lune_domain::projects::ProjectId::of(1).expect("a project id"),
+                id: lune_domain::projects::WorktreeId::of(2).expect("a worktree id"),
+                name: "lune/issue_129".to_owned(),
+                badge: Some("●2".to_owned()),
+                flow: None,
+                waiting: 2,
+                needs_you: true,
+                folder: None,
+                views: Vec::new(),
+            }];
+            tray.update_shown(Shown::Reached {
+                worktrees: worktrees.clone(),
+            });
+            assert_eq!(tray.status(), Status::NeedsAttention);
+            assert_eq!(tray.title(), "lune — 2 waiting");
+            assert_ne!(icon_bytes(&tray.icon_pixmap()), icon_bytes(&quiet_icons));
+
+            tray.update_shown(Shown::Lost {
+                why: "no socket".to_owned(),
+                worktrees,
+            });
+            assert_eq!(tray.status(), Status::NeedsAttention);
+            assert_eq!(tray.title(), "lune — no socket");
+            let lost = [icon_of(Badge::Lost)];
+            assert_eq!(icon_bytes(&tray.icon_pixmap()), icon_bytes(&lost));
+        }
+
+        #[test]
+        fn signal_coalesces_updates_and_makes_quit_preemptive_and_terminal() {
+            luned::tasks::shared().block_on(async {
+                let signal = Signal::new();
+                signal.put(Shown::Reaching);
+                signal.put(Shown::Reached {
+                    worktrees: Vec::new(),
+                });
+                assert!(matches!(
+                    signal.next().await,
+                    Action::Show(Shown::Reached { .. })
+                ));
+
+                let tray = LuneTray::new(
+                    Shown::reaching(),
+                    PathBuf::from("/tmp"),
+                    signal.quit_handle(),
+                );
+                signal.put(Shown::Reached {
+                    worktrees: Vec::new(),
+                });
+                tray.pick(Pick::Quit);
+                tray.pick(Pick::Quit);
+                signal.put(Shown::Lost {
+                    why: "after quit".to_owned(),
+                    worktrees: Vec::new(),
+                });
+                assert!(matches!(signal.next().await, Action::Quit));
+                assert!(matches!(signal.next().await, Action::Quit));
+            });
+        }
+
+        #[test]
+        fn dbusmenu_builds_submenus_separators_notes_and_escapes_underscores() {
+            let shown = Shown::Reached {
+                worktrees: vec![super::super::Worktree {
+                    on: crate::machines::Machine::Local,
+                    project: lune_domain::projects::ProjectId::of(1).expect("a project id"),
+                    id: lune_domain::projects::WorktreeId::of(2).expect("a worktree id"),
+                    name: "my_repo/fix_bug".to_owned(),
+                    badge: Some("●1".to_owned()),
+                    flow: None,
+                    waiting: 1,
+                    needs_you: true,
+                    folder: None,
+                    views: vec![super::super::View {
+                        id: lune_domain::projects::ViewId::of(5).expect("a view id"),
+                        mark: Some("●".to_owned()),
+                        new: true,
+                        label: "run_tests".to_owned(),
+                        age: Some("2m".to_owned()),
+                    }],
+                }],
+            };
+            let items = menu_items(&shown.entries());
+            assert_eq!(items.len(), 3);
+            let MenuItem::SubMenu(sub) = &items[0] else {
+                panic!("a worktree is a submenu");
+            };
+            assert_eq!(sub.label, "●1  my__repo/fix__bug");
+            assert_eq!(sub.submenu.len(), 3);
+            let MenuItem::Standard(go) = &sub.submenu[0] else {
+                panic!("first submenu entry goes to the worktree");
+            };
+            assert_eq!(go.label, "Go to my__repo/fix__bug");
+            assert!(go.enabled);
+            assert!(matches!(sub.submenu[1], MenuItem::Separator));
+            let MenuItem::Standard(view) = &sub.submenu[2] else {
+                panic!("third submenu entry is the view");
+            };
+            assert_eq!(view.label, "• ● run__tests · 2m");
+            assert!(view.enabled);
+            assert!(matches!(items[1], MenuItem::Separator));
+            let MenuItem::Standard(quit) = &items[2] else {
+                panic!("last entry quits the tray");
+            };
+            assert_eq!(quit.label, "Quit the tray");
+            assert!(quit.enabled);
+        }
+
+        #[test]
+        fn status_lines_are_disabled_in_dbusmenu() {
+            let items = menu_items(&Shown::reaching().entries());
+            let MenuItem::Standard(note) = &items[0] else {
+                panic!("reaching note is a standard item");
+            };
+            assert_eq!(note.label, "Reaching luned…");
+            assert!(!note.enabled);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,8 +1824,7 @@ mod tests {
 
     #[test]
     fn the_worktrees_that_need_you_come_first_apart_from_the_rest() {
-        let shown = Shown {
-            reach: Reach::Reached,
+        let shown = Shown::Reached {
             worktrees: vec![
                 worktree(3, "lune/main", false, Vec::new()),
                 worktree(
@@ -765,8 +1873,7 @@ mod tests {
     #[test]
     fn each_pick_keeps_a_key_of_its_own_from_one_menu_to_the_next() {
         let fish = |id| view(id, "$", "fish");
-        let shown = Shown {
-            reach: Reach::Reached,
+        let shown = Shown::Reached {
             worktrees: vec![
                 worktree(2, "lune/issue-129", false, vec![fish(5), fish(6)]),
                 worktree(3, "lune/main", false, vec![fish(5)]),
@@ -781,24 +1888,45 @@ mod tests {
 
     #[test]
     fn the_title_counts_what_waits_and_crosses_out_a_lost_luned() {
-        let mut shown = Shown::reaching();
+        let shown = Shown::reaching();
         assert_eq!(shown.title(), None);
+        assert_eq!(shown.badge(), Badge::Quiet);
+        assert!(!shown.badge().needs_attention());
         assert_eq!(titles(&shown.entries())[0], "Reaching luned…");
-        shown.reach = Reach::Reached;
+
+        let shown = Shown::Reached {
+            worktrees: Vec::new(),
+        };
         assert_eq!(
             titles(&shown.entries()),
             ["No worktree is open", "─", "Quit the tray"]
         );
+
+        let mut worktrees = Vec::new();
         let mut waits = |id, waiting| {
             let mut waits = worktree(id, "lune/main", true, Vec::new());
             waits.waiting = waiting;
-            shown.worktrees.push(waits);
+            worktrees.push(waits);
         };
         waits(2, 1);
         waits(3, 2);
+        let shown = Shown::Reached {
+            worktrees: worktrees.clone(),
+        };
         assert_eq!(shown.title().as_deref(), Some("3"));
-        shown.reach = Reach::Lost("no socket".to_owned());
+        assert_eq!(
+            shown.badge(),
+            Badge::Waiting(NonZeroUsize::new(3).expect("nonzero"))
+        );
+        assert!(shown.badge().needs_attention());
+
+        let shown = Shown::Lost {
+            why: "no socket".to_owned(),
+            worktrees,
+        };
         assert_eq!(shown.title().as_deref(), Some(UNREACHED));
+        assert_eq!(shown.badge(), Badge::Lost);
+        assert!(shown.badge().needs_attention());
         assert_eq!(
             titles(&shown.entries())[0],
             "luned is not reached: no socket"
@@ -895,5 +2023,108 @@ mod tests {
             0,
             "the bite is clear"
         );
+    }
+
+    #[test]
+    fn the_waybar_pixmap_stays_at_icon_height_and_widens_for_badges() {
+        let quiet = pixmap::render(Badge::Quiet);
+        let one = pixmap::render(Badge::Waiting(NonZeroUsize::new(1).expect("nonzero")));
+        let twelve = pixmap::render(Badge::Waiting(NonZeroUsize::new(12).expect("nonzero")));
+        let lost = pixmap::render(Badge::Lost);
+
+        assert_eq!(quiet.height(), pixmap::HEIGHT);
+        assert_eq!(quiet.width(), pixmap::HEIGHT);
+        assert_eq!(one.height(), pixmap::HEIGHT);
+        assert_eq!(twelve.height(), pixmap::HEIGHT);
+        assert_eq!(lost.height(), pixmap::HEIGHT);
+        assert!(one.width() > quiet.width());
+        assert!(twelve.width() > one.width());
+        assert!(lost.width() > quiet.width());
+    }
+
+    #[test]
+    fn the_waybar_pixmap_uses_straight_alpha_argb32_and_moonlight_colours() {
+        let waiting = pixmap::render(Badge::Waiting(NonZeroUsize::new(3).expect("nonzero")));
+        let lost = pixmap::render(Badge::Lost);
+
+        let has_colour = |icon: &pixmap::Pixmap, want: lune_protocol::moonlight::Rgb| {
+            icon.argb32().as_chunks::<4>().0.iter().any(|px| {
+                px[0] > 128 && px[1] == want.red && px[2] == want.green && px[3] == want.blue
+            })
+        };
+        assert!(has_colour(&waiting, pixmap::MOON_COLOUR));
+        assert!(has_colour(&waiting, pixmap::WAITING_COLOUR));
+        assert!(!has_colour(&waiting, pixmap::UNREACHED_COLOUR));
+
+        assert!(has_colour(&lost, pixmap::MOON_COLOUR));
+        assert!(has_colour(&lost, pixmap::UNREACHED_COLOUR));
+        assert!(!has_colour(&lost, pixmap::WAITING_COLOUR));
+
+        let semi_transparent_uses_unpremultiplied_rgb =
+            waiting.argb32().as_chunks::<4>().0.iter().any(|px| {
+                let a = px[0];
+                a > 0
+                    && a < 255
+                    && ((px[1] == pixmap::MOON_COLOUR.red
+                        && px[2] == pixmap::MOON_COLOUR.green
+                        && px[3] == pixmap::MOON_COLOUR.blue)
+                        || (px[1] == pixmap::WAITING_COLOUR.red
+                            && px[2] == pixmap::WAITING_COLOUR.green
+                            && px[3] == pixmap::WAITING_COLOUR.blue))
+            });
+        assert!(
+            semi_transparent_uses_unpremultiplied_rgb,
+            "anti-aliased pixels carry full RGB with straight alpha"
+        );
+    }
+
+    #[test]
+    fn the_badge_never_draws_over_the_moon() {
+        let quiet = pixmap::render(Badge::Quiet);
+        for badge in [
+            Badge::Waiting(NonZeroUsize::new(1).expect("nonzero")),
+            Badge::Waiting(NonZeroUsize::new(123).expect("nonzero")),
+            Badge::Lost,
+        ] {
+            let badged = pixmap::render(badge);
+            for y in 0..pixmap::HEIGHT as usize {
+                for x in 0..pixmap::HEIGHT as usize {
+                    let a = (y * quiet.width() as usize + x) * 4;
+                    let b = (y * badged.width() as usize + x) * 4;
+                    assert_eq!(
+                        quiet.argb32()[a..a + 4],
+                        badged.argb32()[b..b + 4],
+                        "at {x},{y} for {badge:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_digit_and_lost_glyph_draws_distinct_pixels() {
+        let mut rendered = Vec::new();
+        for n in [10, 23, 45, 67, 89] {
+            let icon = pixmap::render(Badge::Waiting(NonZeroUsize::new(n).expect("nonzero")));
+            let width = icon.width() as usize;
+            let badge_pixels: usize = (0..icon.height() as usize)
+                .flat_map(|y| (pixmap::HEIGHT as usize..width).map(move |x| (y * width + x) * 4))
+                .filter(|&offset| icon.argb32()[offset] > 128)
+                .count();
+            assert!(
+                badge_pixels >= 20,
+                "badge {n} drew only {badge_pixels} solid pixels"
+            );
+            rendered.push(icon.argb32().to_vec());
+        }
+        let distinct: std::collections::HashSet<_> = rendered.iter().collect();
+        assert_eq!(distinct.len(), rendered.len());
+    }
+
+    #[test]
+    fn dbusmenu_escapes_underscores_so_gtk_keeps_them_literal() {
+        assert_eq!(dbusmenu_label("issue_129"), "issue__129");
+        assert_eq!(dbusmenu_label("plain"), "plain");
+        assert_eq!(dbusmenu_label("a_b_c"), "a__b__c");
     }
 }
