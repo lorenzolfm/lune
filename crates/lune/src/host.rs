@@ -1074,7 +1074,9 @@ enum FlowState {
 impl FlowState {
     fn of(status: flows::FlowStatus, detail: Option<&str>) -> FlowState {
         match status {
-            flows::FlowStatus::Running => FlowState::Running,
+            flows::FlowStatus::Running | flows::FlowStatus::StoppingForTakeOver => {
+                FlowState::Running
+            }
             flows::FlowStatus::WaitingInteractive => FlowState::WaitingInteractive,
             flows::FlowStatus::ConfirmMerge => FlowState::ConfirmMerge,
             flows::FlowStatus::Paused {
@@ -6921,11 +6923,14 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
 
 fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String> {
     let row = rows::FlowRow::of_api(summary)?;
-    if !row.status.is_taken_over() {
-        return Err("take over returned a flow that is not taken over".to_owned());
-    }
     let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skill.as_ref());
-    Ok(format!("ship: took over {what}"))
+    match row.status {
+        flows::FlowStatus::Paused {
+            taken_over: true, ..
+        } => Ok(format!("ship: took over {what}")),
+        flows::FlowStatus::StoppingForTakeOver => Ok(format!("ship: stopping {what} for takeover")),
+        _ => Err("take over returned a flow that is not taken over".to_owned()),
+    }
 }
 
 fn flow_transition(
@@ -6960,6 +6965,7 @@ fn flow_transition(
             ..
         }
         | flows::FlowStatus::Running
+        | flows::FlowStatus::StoppingForTakeOver
         | flows::FlowStatus::WaitingInteractive => None,
         flows::FlowStatus::ConfirmMerge => {
             (!matches!(before, Some(FlowState::ConfirmMerge))).then(|| {
@@ -11360,6 +11366,7 @@ mod tests {
                 notice_dismissed: false,
                 status: None,
                 step_limits: None,
+                stopping_for_take_over: false,
             };
         assert_eq!(
             take_over_notice(&summary(
@@ -11375,6 +11382,21 @@ mod tests {
             take_over_notice(&summary(1, "implement", None)).as_deref(),
             Ok("ship: took over step 1/5 implement")
         );
+
+        let mut stopping = summary(2, "tigerstyle", Some("tigerstyle"));
+        stopping.badge = "2/5 takeover".to_owned();
+        stopping.badge_kind = luned::api::FlowBadgeKind::Running.into();
+        stopping.pause_reason = None;
+        stopping.taken_over = false;
+        stopping.stopping_for_take_over = true;
+        assert_eq!(
+            take_over_notice(&stopping).as_deref(),
+            Ok("ship: stopping step 2/5 tigerstyle (skill tigerstyle) for takeover")
+        );
+
+        let mut plain_running = stopping;
+        plain_running.stopping_for_take_over = false;
+        assert!(take_over_notice(&plain_running).is_err());
 
         let mut not_taken = summary(1, "implement", None);
         not_taken.taken_over = false;

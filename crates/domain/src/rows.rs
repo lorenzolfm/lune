@@ -1190,6 +1190,7 @@ mod tests {
             notice_dismissed: false,
             status: None,
             step_limits: None,
+            stopping_for_take_over: false,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
@@ -1303,7 +1304,7 @@ mod tests {
         dismissed_with_dismiss.notice_dismissed = true;
         assert!(FlowRow::of_api(&dismissed_with_dismiss).is_err());
 
-        let mut paused_dismissed = paused;
+        let mut paused_dismissed = paused.clone();
         paused_dismissed.notice_dismissed = true;
         let row = FlowRow::of_api(&paused_dismissed).unwrap();
         assert!(row.status.is_notice_dismissed());
@@ -1335,6 +1336,16 @@ mod tests {
                 notice_dismissed: false,
             }));
         assert!(FlowRow::of_api(&structured_bad_reason).is_err());
+
+        let mut stopping_take_over = valid();
+        stopping_take_over.stopping_for_take_over = true;
+        let row = FlowRow::of_api(&stopping_take_over).unwrap();
+        assert!(row.status.is_stopping_for_take_over());
+        assert!(!row.status.is_taken_over());
+
+        let mut paused_stopping = paused;
+        paused_stopping.stopping_for_take_over = true;
+        assert!(FlowRow::of_api(&paused_stopping).is_err());
 
         let mut bad_limits = valid();
         bad_limits.step_limits = Some(api::FlowStepLimits {

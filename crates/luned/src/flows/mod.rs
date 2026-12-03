@@ -957,11 +957,9 @@ impl Actor {
         if self.control_failure.is_none() {
             let now = match self.registry.summary(worktree) {
                 Some(summary) if control == FlowControl::TakeOver => {
-                    let stopping = self.registry.get(worktree).is_some_and(|run| {
-                        matches!(run.phase(), FlowPhase::StoppingForTakeOver { .. })
-                    });
                     assert!(
-                        stopping || summary.status.is_taken_over(),
+                        summary.status.is_stopping_for_take_over()
+                            || summary.status.is_taken_over(),
                         "TakeOver leaves the flow stopping for take-over or taken over"
                     );
                     format!(
@@ -2272,6 +2270,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         notice_dismissed: summary.status.is_notice_dismissed(),
         status: Some(summary.status.to_api_status()),
         step_limits: Some(summary.step_limits.to_api()),
+        stopping_for_take_over: summary.status.is_stopping_for_take_over(),
     }
 }
 

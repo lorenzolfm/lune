@@ -2926,6 +2926,7 @@ impl FlowBadgeKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowStatus {
     Running,
+    StoppingForTakeOver,
     WaitingInteractive,
     ConfirmMerge,
     Paused {
@@ -2941,7 +2942,7 @@ impl FlowStatus {
     #[must_use]
     pub const fn kind(self) -> FlowBadgeKind {
         match self {
-            FlowStatus::Running => FlowBadgeKind::Running,
+            FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowBadgeKind::Running,
             FlowStatus::WaitingInteractive => FlowBadgeKind::WaitingInteractive,
             FlowStatus::ConfirmMerge => FlowBadgeKind::ConfirmMerge,
             FlowStatus::Paused { .. } => FlowBadgeKind::Paused,
@@ -2977,6 +2978,7 @@ impl FlowStatus {
         match self {
             FlowStatus::Paused { reason, .. } => Some(reason),
             FlowStatus::Running
+            | FlowStatus::StoppingForTakeOver
             | FlowStatus::WaitingInteractive
             | FlowStatus::ConfirmMerge
             | FlowStatus::Merged
@@ -3007,9 +3009,15 @@ impl FlowStatus {
     }
 
     #[must_use]
+    pub const fn is_stopping_for_take_over(self) -> bool {
+        matches!(self, FlowStatus::StoppingForTakeOver)
+    }
+
+    #[must_use]
     pub const fn to_api_status(self) -> api::flow_summary::Status {
         match self {
             FlowStatus::Running => api::flow_summary::Status::Running(()),
+            FlowStatus::StoppingForTakeOver => api::flow_summary::Status::StoppingTakeOver(()),
             FlowStatus::WaitingInteractive => api::flow_summary::Status::WaitingInteractive(()),
             FlowStatus::ConfirmMerge => api::flow_summary::Status::ConfirmMerge(()),
             FlowStatus::Paused {
@@ -3030,6 +3038,9 @@ impl FlowStatus {
         if let Some(status) = &said.status {
             return match status {
                 api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
+                api::flow_summary::Status::StoppingTakeOver(()) => {
+                    Ok(FlowStatus::StoppingForTakeOver)
+                }
                 api::flow_summary::Status::WaitingInteractive(()) => {
                     Ok(FlowStatus::WaitingInteractive)
                 }
@@ -3050,6 +3061,7 @@ impl FlowStatus {
             pause_reason,
             said.taken_over,
             said.notice_dismissed,
+            said.stopping_for_take_over,
         )
     }
 
@@ -3058,29 +3070,49 @@ impl FlowStatus {
         pause_reason: Option<PauseReason>,
         taken_over: bool,
         notice_dismissed: bool,
+        stopping_for_take_over: bool,
     ) -> Result<FlowStatus, String> {
-        match (badge_kind, pause_reason, taken_over, notice_dismissed) {
-            (FlowBadgeKind::Paused, Some(reason), taken_over, notice_dismissed) => {
+        match (
+            badge_kind,
+            pause_reason,
+            taken_over,
+            notice_dismissed,
+            stopping_for_take_over,
+        ) {
+            (FlowBadgeKind::Paused, Some(reason), taken_over, notice_dismissed, false) => {
                 Ok(FlowStatus::Paused {
                     reason,
                     taken_over,
                     notice_dismissed,
                 })
             }
-            (FlowBadgeKind::Paused, None, _, _) | (_, Some(_), _, _) => {
+            (FlowBadgeKind::Paused, Some(_), _, _, true) => {
+                Err("only a running flow can be stopping for take-over".to_owned())
+            }
+            (FlowBadgeKind::Paused, None, _, _, _) | (_, Some(_), _, _, _) => {
                 Err("flow has a pause reason exactly when it is paused".to_owned())
             }
-            (_, None, true, _) => Err("only a paused flow can be taken over".to_owned()),
-            (_, None, false, true) => {
+            (_, None, true, _, _) => Err("only a paused flow can be taken over".to_owned()),
+            (_, None, false, true, _) => {
                 Err("only a paused flow can have a dismissed notice".to_owned())
             }
-            (FlowBadgeKind::Running, None, false, false) => Ok(FlowStatus::Running),
-            (FlowBadgeKind::WaitingInteractive, None, false, false) => {
+            (FlowBadgeKind::Running, None, false, false, true) => {
+                Ok(FlowStatus::StoppingForTakeOver)
+            }
+            (FlowBadgeKind::Running, None, false, false, false) => Ok(FlowStatus::Running),
+            (_, None, false, false, true) => {
+                Err("only a running flow can be stopping for take-over".to_owned())
+            }
+            (FlowBadgeKind::WaitingInteractive, None, false, false, false) => {
                 Ok(FlowStatus::WaitingInteractive)
             }
-            (FlowBadgeKind::ConfirmMerge, None, false, false) => Ok(FlowStatus::ConfirmMerge),
-            (FlowBadgeKind::Merged, None, false, false) => Ok(FlowStatus::Merged),
-            (FlowBadgeKind::ReadyToMerge, None, false, false) => Ok(FlowStatus::ReadyToMerge),
+            (FlowBadgeKind::ConfirmMerge, None, false, false, false) => {
+                Ok(FlowStatus::ConfirmMerge)
+            }
+            (FlowBadgeKind::Merged, None, false, false, false) => Ok(FlowStatus::Merged),
+            (FlowBadgeKind::ReadyToMerge, None, false, false, false) => {
+                Ok(FlowStatus::ReadyToMerge)
+            }
         }
     }
 }
@@ -4080,7 +4112,7 @@ impl FlowRun {
                 LandState::ResolvingRebase { .. } | LandState::FixingChecks { .. },
             ) => {
                 let mut controls = vec![FlowControl::Pause];
-                if self.resume_session().is_some() || self.active_view().is_some() {
+                if self.active_view().is_some() {
                     controls.push(FlowControl::TakeOver);
                 }
                 controls.push(FlowControl::Abort);
@@ -4169,7 +4201,7 @@ impl FlowRun {
             }
             FlowPhase::StoppingForTakeOver { .. } => (
                 format!("{step} takeover"),
-                FlowStatus::Running,
+                FlowStatus::StoppingForTakeOver,
                 Some(format!(
                     "stopping {} for takeover",
                     self.current_step_and_skill()
@@ -6314,7 +6346,6 @@ impl FlowRegistry {
             run.revert_dismiss_notice();
         }
     }
-
 
     pub fn handle(&mut self, worktree: WorktreeId, event: FlowEvent) -> Vec<FlowEffect> {
         let turn_access = match &event {
@@ -9905,6 +9936,7 @@ mod tests {
                 ..
             }
         ));
+        assert!(from_running.summary().status.is_stopping_for_take_over());
         assert!(!from_running.summary().status.is_taken_over());
         assert_eq!(from_running.available_controls(), vec![FlowControl::Abort]);
         assert!(from_running.control(FlowControl::Resume).is_err());
@@ -10313,6 +10345,12 @@ mod tests {
                 "continuing the same session does not duplicate it into past steps"
             );
             assert_eq!(run.resume_session().map(SessionId::as_str), Some("sess-1"));
+            assert!(
+                !run.available_controls().contains(&FlowControl::TakeOver),
+                "take over waits until the resumed step's view opens"
+            );
+            run.handle(FlowEvent::ViewOpened { view: view(11) });
+            assert!(run.available_controls().contains(&FlowControl::TakeOver));
         }
         assert!(StepLimitsUpdate::of(None, None).is_err());
         assert!(StepLimitsUpdate::of(Some(10), None).is_err());

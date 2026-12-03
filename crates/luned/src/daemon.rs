@@ -2037,8 +2037,8 @@ impl Daemon for Host {
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
-        let update = StepLimitsUpdate::of(step_timeout_secs, step_idle_secs)
-            .map_err(InvalidRequest::new)?;
+        let update =
+            StepLimitsUpdate::of(step_timeout_secs, step_idle_secs).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .set_flow_limits(SetFlowLimitsRequest {

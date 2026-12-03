@@ -1702,8 +1702,10 @@ message FlowSummary {
     FlowPausedStatus paused = 22;
     google.protobuf.Empty merged = 23;
     google.protobuf.Empty ready_to_merge = 24;
+    google.protobuf.Empty stopping_take_over = 27;
   }
   optional FlowStepLimits step_limits = 25;
+  bool stopping_for_take_over = 26;
 }
 
 message FlowPastStep {
