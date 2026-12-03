@@ -298,6 +298,29 @@ async fn hearing(
     }
 }
 
+pub(super) enum ViewerEvent {
+    Frame(Frame),
+    Copied(Copied),
+    Refused(String),
+    Closed,
+}
+
+pub(super) fn to_viewer_heard(said: api::ToViewer) -> Result<ViewerEvent, String> {
+    match said.event {
+        Some(to_viewer::Event::Frame(frame)) => Frame::heard(frame)
+            .map(ViewerEvent::Frame)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        Some(to_viewer::Event::Copied(copied)) => Copied::heard(copied)
+            .map(ViewerEvent::Copied)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        Some(to_viewer::Event::Refused(api::Refused { reason })) => {
+            Ok(ViewerEvent::Refused(reason))
+        }
+        Some(to_viewer::Event::Closed(_)) => Ok(ViewerEvent::Closed),
+        None => Err("lune-mux said nothing to its viewer".to_owned()),
+    }
+}
+
 async fn stream(
     reach: &Reach,
     greeting: Greeting,
@@ -345,30 +368,24 @@ async fn stream(
                 continue;
             }
         };
-        match said.event {
-            Some(to_viewer::Event::Frame(frame)) => match Frame::heard(frame) {
-                Ok(frame) => match Arc::clone(frame_budget).acquire_owned().await {
-                    Ok(taken) => told(Seen::Frame(Framed { frame, taken })),
-                    Err(_closed) => return Err(Dropped),
-                },
-                Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
+        match to_viewer_heard(said) {
+            Ok(ViewerEvent::Frame(frame)) => match Arc::clone(frame_budget).acquire_owned().await {
+                Ok(taken) => told(Seen::Frame(Framed { frame, taken })),
+                Err(_closed) => return Err(Dropped),
             },
-            Some(to_viewer::Event::Copied(copied)) => match Copied::heard(copied) {
-                Ok(copied) => match Arc::clone(copy_budget).try_acquire_owned() {
-                    Ok(taken) => {
-                        pending_copy = None;
-                        told(Seen::Copied(HeldCopy { copied, taken }));
-                    }
-                    Err(TryAcquireError::NoPermits) => {
-                        pending_copy = Some(copied);
-                    }
-                    Err(TryAcquireError::Closed) => return Err(Dropped),
-                },
-                Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
+            Ok(ViewerEvent::Copied(copied)) => match Arc::clone(copy_budget).try_acquire_owned() {
+                Ok(taken) => {
+                    pending_copy = None;
+                    told(Seen::Copied(HeldCopy { copied, taken }));
+                }
+                Err(TryAcquireError::NoPermits) => {
+                    pending_copy = Some(copied);
+                }
+                Err(TryAcquireError::Closed) => return Err(Dropped),
             },
-            Some(to_viewer::Event::Refused(api::Refused { reason })) => told(Seen::Refused(reason)),
-            Some(to_viewer::Event::Closed(_)) => {}
-            None => return Ok("lune-mux said nothing to its viewer".to_owned()),
+            Ok(ViewerEvent::Refused(reason)) => told(Seen::Refused(reason)),
+            Ok(ViewerEvent::Closed) => {}
+            Err(why) => return Ok(why),
         }
     }
 }

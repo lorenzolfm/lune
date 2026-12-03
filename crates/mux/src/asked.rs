@@ -179,16 +179,15 @@ impl Opens {
         }
         let api::Program { argv } = present(&format!("{field}.program"), opens.program)?;
         let argv_field = format!("{field}.program.argv");
-        let Some((program, args)) = argv.split_first() else {
+        let Some(first) = argv.first() else {
             return Err(refused(&argv_field, "is empty"));
         };
-        if program.is_empty() {
+        if first.is_empty() {
             return Err(refused(&argv_field, "names no program"));
         }
         if argv.iter().any(|arg| arg.contains('\0')) {
             return Err(refused(&argv_field, "has a NUL"));
         }
-        let (program, args) = (program.clone(), args.to_vec());
         let ends = match api::Ends::try_from(opens.ends) {
             Ok(api::Ends::Closes) => Ends::Closes,
             Ok(api::Ends::Holds) => Ends::Holds,
@@ -199,6 +198,9 @@ impl Opens {
                 ));
             }
         };
+        let mut words = argv.into_iter();
+        let program = words.next().expect("argv is non-empty");
+        let args: Vec<String> = words.collect();
         Ok(Opens {
             cwd,
             launch: Launch::Direct {
@@ -661,6 +663,9 @@ fn mouse_heard(heard: api::Mouse) -> Result<Input, Status> {
         }
     })
 }
+
+#[cfg(test)]
+mod fuzz;
 
 #[cfg(test)]
 mod tests {

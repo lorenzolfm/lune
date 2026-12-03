@@ -10,6 +10,8 @@ use crate::mux::value_in;
 
 pub mod api;
 pub mod frames;
+#[cfg(test)]
+mod fuzz;
 pub mod server;
 pub mod viewer;
 

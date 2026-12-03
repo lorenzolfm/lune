@@ -167,8 +167,16 @@ fn told_took(took: Duration) -> prost_types::Duration {
 }
 
 fn took(took: Option<prost_types::Duration>) -> Result<Duration, String> {
-    let took = took.ok_or("no took")?;
-    Duration::try_from(took).map_err(|why| format!("its took: {why}"))
+    let mut took = took.ok_or("no took")?;
+    took.normalize();
+    let Ok(seconds) = u64::try_from(took.seconds) else {
+        return Err("its took: negative duration".to_owned());
+    };
+    let Ok(nanos) = u32::try_from(took.nanos) else {
+        return Err("its took: negative duration".to_owned());
+    };
+    assert!(nanos < 1_000_000_000);
+    Ok(Duration::new(seconds, nanos))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,6 +393,14 @@ mod tests {
             seconds: -1,
             nanos: 0,
         });
+        let min_negative = Some(prost_types::Duration {
+            seconds: i64::MIN,
+            nanos: 0,
+        });
+        let min_negative_nanos = Some(prost_types::Duration {
+            seconds: i64::MIN,
+            nanos: i32::MIN,
+        });
         let holed = [
             None,
             Some(Is::Going(Going {
@@ -405,6 +421,14 @@ mod tests {
             })),
             Some(Is::Ended(Ended {
                 took: negative,
+                ..ended.clone()
+            })),
+            Some(Is::Ended(Ended {
+                took: min_negative,
+                ..ended.clone()
+            })),
+            Some(Is::Ended(Ended {
+                took: min_negative_nanos,
                 ..ended.clone()
             })),
             Some(Is::Ended(Ended {

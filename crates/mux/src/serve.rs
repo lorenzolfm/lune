@@ -41,7 +41,7 @@ const _: () = assert!(
 
 const HELLO_WAIT: Duration = Duration::from_secs(5);
 
-const MESSAGE_BYTES_MAX: usize = TYPED_BYTES_MAX;
+pub(crate) const MESSAGE_BYTES_MAX: usize = TYPED_BYTES_MAX;
 
 struct Service {
     mux: Arc<Mux>,

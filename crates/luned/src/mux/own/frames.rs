@@ -140,12 +140,12 @@ impl Line {
     }
 
     pub fn new(glyphs: Vec<Glyph>, ending: Ending, columns: Side) -> Result<Line, String> {
-        let taken: u32 = glyphs
+        let taken = glyphs
             .iter()
-            .map(|glyph| u32::from(glyph.shows.columns()))
-            .sum();
-        let taken = taken + u32::from(ending == Ending::WrapsWide);
-        if taken != u32::from(columns.get()) {
+            .fold(usize::from(ending == Ending::WrapsWide), |total, glyph| {
+                total.saturating_add(usize::from(glyph.shows.columns()))
+            });
+        if taken != usize::from(columns.get()) {
             return Err(format!("a row of {columns} columns has glyphs of {taken}"));
         }
         Ok(Line {
@@ -165,6 +165,13 @@ impl Line {
                 return Err("a row of a frame does not say how it ends".into());
             }
         };
+        let glyphs_max = usize::from(columns.get()) - usize::from(ending == Ending::WrapsWide);
+        if line.glyphs.len() > glyphs_max {
+            return Err(format!(
+                "a row of {columns} columns has {} glyphs",
+                line.glyphs.len()
+            ));
+        }
         let glyphs = line
             .glyphs
             .into_iter()
@@ -411,14 +418,21 @@ impl Frame {
                 Rows::Whole(lines.collect::<Result<_, _>>()?)
             }
             api::frame::Rows::Changed(api::Changed { rows }) => {
-                let row = |row: api::Row| {
+                let rows_max = usize::from(size.rows.get());
+                let mut seen = vec![false; rows_max];
+                let mut changed = Vec::with_capacity(rows.len().min(rows_max));
+                for row in rows {
                     let index = u16::try_from(row.index)
                         .ok()
-                        .filter(|it| *it < size.rows.get());
-                    let index = index.ok_or_else(|| format!("a frame has no row {}", row.index))?;
-                    Ok((index, Line::heard(row.line, size.columns)?))
-                };
-                Rows::Changed(rows.into_iter().map(row).collect::<Result<_, String>>()?)
+                        .filter(|it| *it < size.rows.get())
+                        .ok_or_else(|| format!("a frame has no row {}", row.index))?;
+                    if std::mem::replace(&mut seen[usize::from(index)], true) {
+                        return Err(format!("a frame changes row {index} twice"));
+                    }
+                    changed.push((index, Line::heard(row.line, size.columns)?));
+                }
+                assert!(changed.len() <= rows_max);
+                Rows::Changed(changed)
             }
         };
         let cursor = frame

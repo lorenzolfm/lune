@@ -865,12 +865,12 @@ pub enum Followed {
     LetGo,
 }
 
-enum Heard {
+pub(super) enum Heard {
     Listing(api::Listing),
     Ended(Followed),
 }
 
-fn heard(watched: Option<api::Watched>, since: Instant) -> Result<Heard, Failure> {
+pub(super) fn heard(watched: Option<api::Watched>, since: Instant) -> Result<Heard, Failure> {
     use api::watched::ended::Why;
     let Some(watched) = watched else {
         return Err(Failure::Own(
@@ -970,7 +970,7 @@ pub struct Foreground {
     pub argv: Vec<String>,
 }
 
-fn terminals(
+pub(super) fn terminals(
     mut listed: Vec<api::Terminal>,
 ) -> (BTreeMap<TerminalKey, Terminal>, Vec<String>, Vec<String>) {
     let (mut unread, mut unsaid) = (Vec::new(), Vec::new());
@@ -1127,11 +1127,7 @@ impl Terminals {
     }
 
     pub fn tags(&self) -> Result<Vec<(Vec<u8>, TerminalKey)>, Failure> {
-        let tags = listed()?.into_iter().map(|terminal| {
-            let key = TerminalKey::read(terminal.key).map_err(Failure::Unread)?;
-            Ok((terminal.tag, key))
-        });
-        tags.collect()
+        tags_of(listed()?)
     }
 
     pub async fn typed(&self, pastes: &[(TerminalKey, &Line)]) -> Result<(), Failure> {
@@ -1357,6 +1353,23 @@ impl Terminals {
             }
         }
     }
+}
+
+pub(super) fn tags_of(listed: Vec<api::Terminal>) -> Result<Vec<(Vec<u8>, TerminalKey)>, Failure> {
+    if listed.len() > lune_protocol::MUX_TERMINALS_MAX {
+        return Err(Failure::Unread(format!(
+            "lune-mux listed {} terminals, over the limit of {}",
+            listed.len(),
+            lune_protocol::MUX_TERMINALS_MAX,
+        )));
+    }
+    let tags = listed.into_iter().map(|terminal| {
+        let key = TerminalKey::read(terminal.key).map_err(Failure::Unread)?;
+        Ok((terminal.tag, key))
+    });
+    let tags: Vec<(Vec<u8>, TerminalKey)> = tags.collect::<Result<_, _>>()?;
+    assert!(tags.len() <= lune_protocol::MUX_TERMINALS_MAX);
+    Ok(tags)
 }
 
 fn listed() -> Result<Vec<api::Terminal>, Failure> {
