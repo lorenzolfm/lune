@@ -119,6 +119,7 @@ struct WorkerDone {
     worktree: WorktreeId,
     generation: NonZeroU64,
     report: WorkerReport,
+    slot: WorkerSlot,
 }
 
 enum WorkerReport {
@@ -999,7 +1000,9 @@ impl Actor {
             worktree,
             generation,
             report,
+            slot,
         } = done;
+        drop(slot);
         let told_to_stop = match &report {
             WorkerReport::OpenStep {
                 agent: StepAgent::Unattended { stop },
@@ -1599,7 +1602,6 @@ impl Actor {
         let spawned = thread::Builder::new()
             .name("flow-pr".to_owned())
             .spawn(move || {
-                let _slot = slot;
                 let polled = panics::contained(|| ops::poll_pr(&dir))
                     .unwrap_or(Err("PR poll panicked".to_owned()));
                 let event = match polled {
@@ -1618,6 +1620,7 @@ impl Actor {
                         worktree,
                         generation,
                         report: WorkerReport::PrPoll(event),
+                        slot,
                     })
                     .is_err()
                 {
@@ -1789,7 +1792,6 @@ impl Actor {
         let spawned = thread::Builder::new()
             .name("flow-takeover".to_owned())
             .spawn(move || {
-                let _slot = slot;
                 let waited = panics::contained(|| wait_for_step_end(&layouts, view))
                     .unwrap_or(Err("the wait for the step to end panicked".to_owned()));
                 let report = match waited {
@@ -1800,6 +1802,7 @@ impl Actor {
                     worktree,
                     generation,
                     report,
+                    slot,
                 };
                 if tx.send(done).is_err() {
                     flow_said(&named, "flows actor stopped before the takeover opened");
@@ -1939,7 +1942,6 @@ impl Actor {
         let spawned = thread::Builder::new()
             .name("flow-op".to_owned())
             .spawn(move || {
-                let _slot = slot;
                 let event = match panics::contained(work) {
                     Ok(event) => event,
                     Err(Panicked) => FlowEvent::WorkerFailed {
@@ -1951,6 +1953,7 @@ impl Actor {
                         worktree,
                         generation,
                         report: report(event),
+                        slot,
                     })
                     .is_err()
                 {
@@ -2173,6 +2176,8 @@ mod tests {
             worktree: wt(1),
             generation: h.actor.generation(wt(1)).unwrap(),
             report: WorkerReport::Operation(event),
+            slot: try_acquire_worker(&h.actor.workers_active)
+                .expect("test helper acquires a worker slot"),
         }
     }
 
@@ -3156,5 +3161,43 @@ mod tests {
                 .all(|file| !file.to_string_lossy().contains("pi-")),
             "the pi session is not a step's transient file: {files:?}"
         );
+    }
+
+    #[test]
+    fn a_worker_slot_is_held_until_handled_and_freed_before_its_follow_up() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let held: Vec<WorkerSlot> = (0..WORKERS_MAX - 1)
+            .map(|_| try_acquire_worker(&h.actor.workers_active).unwrap())
+            .collect();
+        h.start(&spec, FlowMode::Unattended);
+        let (step_view, opened) = h.next_view_opened();
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), WORKERS_MAX);
+        h.actor.handle_worker_done(opened, &h.worker_tx);
+        assert_eq!(
+            h.actor.workers_active.load(Ordering::SeqCst),
+            WORKERS_MAX - 1
+        );
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let checked = h.next_worker_done();
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), WORKERS_MAX);
+        let passed = WorkerDone {
+            report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(()))),
+            ..checked
+        };
+        h.actor.handle_worker_done(passed, &h.worker_tx);
+        assert_eq!(h.open_the_step(), view(502));
+        assert_eq!(
+            h.actor.workers_active.load(Ordering::SeqCst),
+            WORKERS_MAX - 1
+        );
+        drop(held);
+        assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
     }
 }
