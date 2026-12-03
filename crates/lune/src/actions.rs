@@ -295,6 +295,7 @@ actions! {
     UnreadTerminal,
     Worktrees,
     NewWorktree,
+    NewWorktreeIn,
     OpenWorktree,
     WorktreeFromLink,
     RenameWorktree,
@@ -579,6 +580,12 @@ impl Action {
             Action::NewWorktree => {
                 sub(Domain::Worktree, 'n', "New…", &["branch", "create", "task"])
             }
+            Action::NewWorktreeIn => sub(
+                Domain::Worktree,
+                'i',
+                "New in…",
+                &["project", "branch", "create", "other"],
+            ),
             Action::OpenWorktree => sub(
                 Domain::Worktree,
                 'o',

@@ -143,8 +143,9 @@ commands. When they ask you for one, tell them which:
 - "Issue" (`i`) runs "File…" (`i f`) or "Tackle link…" (`i l`), and "Open"
   (`i o`) or "Yank link" (`i y`) the issue a worktree works on: the one it was
   made for, else the one its PR closes, shown as `#299` beside the PR's `!328`.
-  **Worktree** => "From link…" (`w l`) opens a worktree from an issue or PR
-  link.
+  **Worktree** => "New…" (`w n`) makes a worktree in the current project,
+  "New in…" (`w i`) picks a project first and then its branch, and "From link…"
+  (`w l`) opens a worktree from an issue or PR link.
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` for
   /thermo-nuclear-review on a pull request, `s` to ship it, and `w` for its
   worktree. A pull request's link goes straight to its worktree when the

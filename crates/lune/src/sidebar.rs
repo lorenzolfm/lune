@@ -2318,6 +2318,14 @@ pub enum Asked {
         project: ProjectId,
         branch: Branch,
     },
+    NewWorktreeAt {
+        on: Machine,
+        folder: crate::worktrees::Folder,
+        branch: Branch,
+    },
+    NewWorktreeIn {
+        on: Machine,
+    },
     Welcome {
         asking: Held,
         on: Machine,
@@ -7474,6 +7482,8 @@ impl SidebarState {
                 project,
                 branch,
             },
+            Done::WorktreeAt(on, folder, branch) => Asked::NewWorktreeAt { on, folder, branch },
+            Done::NewWorktreeIn(on) => Asked::NewWorktreeIn { on },
             Done::OpenWorktree(on, project) => Asked::OpenWorktree { on, project },
             Done::Browse(link) => Asked::Browse(link),
             Done::Copy(link) => Asked::Copy(link),
@@ -16979,11 +16989,12 @@ mod tests {
         type_in(&mut sidebar, "mw");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 18, moment(160_000));
         assert_eq!(
-            lines[10..],
+            lines[9..],
             [
                 "─ Worktree ──────── lune/main ─",
                 " s  Switch",
                 " n  New…",
+                " i  New in…",
                 " o  Open unopened",
                 " l  From link…",
                 " r  Rename…",

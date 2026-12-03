@@ -220,9 +220,18 @@ fn changed_on(path: &Path, on: Option<On>, change: Change) -> Result<Option<Made
 }
 
 fn add_project(path: &Path, dir: &str, name: Option<&str>) -> Result<ProjectId, Unadded> {
+    add_project_on(path, &Machine::Local, dir, name)
+}
+
+fn add_project_on(
+    path: &Path,
+    machine: &Machine,
+    dir: &str,
+    name: Option<&str>,
+) -> Result<ProjectId, Unadded> {
     let (dir, name) = (dir.to_owned(), name.map(str::to_owned));
     let change = Change::AddProject(AddProject { dir, name });
-    let answered = change_answered(path, None, change, Unadded::of_asked)?;
+    let answered = change_answered(path, on(machine), change, Unadded::of_asked)?;
     project_of(answered.made).map_err(Unadded::from)
 }
 
@@ -311,6 +320,48 @@ pub fn branched(
         Unready::Nowhere(why) | Unready::Failed(why) => format!("no worktree made: {why}"),
         Unready::InDoubt(why) => why,
     })
+}
+
+pub fn branched_at(
+    path: &Path,
+    machine: &Machine,
+    folder: &Folder,
+    branch: &Branch,
+) -> Result<Landed, String> {
+    let at = folder.to_string();
+    let local_root = match machine {
+        Machine::Local => {
+            let spot =
+                luned::projects::spot(&at).map_err(|why| format!("no worktree made: {why}"))?;
+            if !spot.is_clone() {
+                let name = ProjectName::of_folder(spot.dir())
+                    .map_or_else(|_| at.clone(), |name| name.to_string());
+                return Err(format!(
+                    "no worktree made: {}",
+                    projects::folder_has_one_worktree(&name)
+                ));
+            }
+            Some(spot.dir().clone())
+        }
+        Machine::Remote(_) => None,
+    };
+    let project = match add_project_on(path, machine, &at, None) {
+        Ok(project) => project,
+        Err(Unadded::Nests(why)) => {
+            let found = match local_root {
+                Some(root) => kept(path)?
+                    .into_iter()
+                    .find(|project| holds(project.dir.as_str(), Path::new(root.as_str())))
+                    .map(|project| project.id),
+                None => None,
+            };
+            found.ok_or_else(|| said_unmade(Unchanged::Refused(why), "worktree"))?
+        }
+        Err(Unadded::Unchanged(unchanged)) => {
+            return Err(said_unmade(unchanged, "project"));
+        }
+    };
+    branched(path, machine, project, branch)
 }
 
 pub fn work(path: &Path, machine: &Machine, project: ProjectId) -> Result<Listed, String> {
