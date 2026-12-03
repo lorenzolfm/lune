@@ -16,7 +16,9 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{FlowEntry, StepLimitsUpdate};
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Holders, Opens, OwnedFolder, folder_has_one_worktree};
+use lune_domain::projects::{
+    CloneTarget, Dir, Holders, Opens, OwnedFolder, ProjectName, folder_has_one_worktree,
+};
 use lune_domain::projects::{ProjectId, WorktreeId};
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::machine::MachineId;
@@ -36,7 +38,7 @@ use tonic::{Code, Request, Response, Status, Streaming};
 use tower::layer::layer_fn;
 
 use crate::answers::{self, Answer, Runs};
-use crate::api::change_projects_request::{self, AddWorktree};
+use crate::api::change_projects_request::{self, AddWorktree, Join};
 use crate::api::clone_repository_response::Landed as ClonedLanded;
 use crate::api::daemon_server::{Daemon, DaemonServer};
 use crate::api::keep_checks_response::{self, Failed as FailedCheck};
@@ -1717,17 +1719,35 @@ impl Daemon for Host {
             project,
             branch,
             opens,
+            folder,
         } = request.into_inner();
-        let project =
-            ProjectId::of(project).ok_or_else(|| InvalidRequest::zero_id(IdField::Project))?;
+        let target = match (project, folder) {
+            (0, Some(folder)) => {
+                if folder.trim().is_empty() {
+                    return Err(InvalidRequest::new("folder: path is empty").into());
+                }
+                MakeTarget::Folder(folder)
+            }
+            (_, Some(_)) => {
+                return Err(
+                    InvalidRequest::new("target: it names both a project and a folder").into(),
+                );
+            }
+            (project, None) => {
+                let project = ProjectId::of(project)
+                    .ok_or_else(|| InvalidRequest::zero_id(IdField::Project))?;
+                MakeTarget::Project(project)
+            }
+        };
         let branch = asked_branch(&branch)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
-            let (project, branch) = (project.get(), branch.as_str().to_owned());
+            let (project, folder) = target.to_api();
             let asked = MakeWorktreeRequest {
                 on: None,
                 project,
-                branch,
+                branch: branch.as_str().to_owned(),
                 opens,
+                folder,
             };
             let answer = daemon.make_worktree(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
@@ -1740,25 +1760,48 @@ impl Daemon for Host {
         let agent_asked = matches!(opens, Opens::Agent(_));
         let layouts = self.layouts.clone();
         let answer = late(move || -> Result<_, DaemonError> {
-            let root = match rooted(&layouts, project)? {
-                Root::Clone(root) => root,
-                Root::Folder { name, .. } => {
-                    let one = folder_has_one_worktree(name.as_str());
-                    return Err(PreconditionFailed::new(one).into());
+            let (root, finish) = match target {
+                MakeTarget::Project(project) => match rooted(&layouts, project)? {
+                    Root::Clone(root) => (root, MakeFinish::AddWorktree(project)),
+                    Root::Folder { name, .. } => {
+                        let one = folder_has_one_worktree(name.as_str());
+                        return Err(PreconditionFailed::new(one).into());
+                    }
+                },
+                MakeTarget::Folder(raw) => {
+                    let spot = projects::spot(&raw).map_err(PreconditionFailed::new)?;
+                    if !spot.is_clone() {
+                        let name = ProjectName::of_folder(spot.dir())
+                            .map_or_else(|_| raw.clone(), |name| name.to_string());
+                        return Err(PreconditionFailed::new(folder_has_one_worktree(&name)).into());
+                    }
+                    let root = spot.dir().clone();
+                    let finish = match clone_target(&layouts, root.clone())? {
+                        CloneTarget::Existing(project) => MakeFinish::AddWorktree(project),
+                        CloneTarget::New => MakeFinish::Join,
+                    };
+                    (root, finish)
                 }
             };
             let folder = links::worktree(root.as_str(), &Of::Branch(branch.clone()))
                 .map_err(Unready::for_branch)?;
-            let (project, opens) = (project.get(), Some(opens.to_api()));
-            let add = AddWorktree {
-                project,
-                folder: folder.to_string(),
-                name: None,
-                opens,
+            let opens = Some(opens.to_api());
+            let change = match finish {
+                MakeFinish::AddWorktree(project) => {
+                    change_projects_request::Change::AddWorktree(AddWorktree {
+                        project: project.get(),
+                        folder: folder.to_string(),
+                        name: None,
+                        opens,
+                    })
+                }
+                MakeFinish::Join => change_projects_request::Change::Join(Join {
+                    folder: folder.to_string(),
+                    opens,
+                }),
             };
-            let add = change_projects_request::Change::AddWorktree(add);
             let Changed { outcome, .. } =
-                change_made(&layouts, add).map_err(|error| WorktreeUnopened {
+                change_made(&layouts, change).map_err(|error| WorktreeUnopened {
                     folder,
                     branch,
                     error,
@@ -2488,12 +2531,42 @@ fn asked_branch(branch: &str) -> Result<Branch, InvalidRequest> {
     }
 }
 
+enum MakeTarget {
+    Project(ProjectId),
+    Folder(String),
+}
+
+impl MakeTarget {
+    fn to_api(&self) -> (u64, Option<String>) {
+        match self {
+            MakeTarget::Project(project) => (project.get(), None),
+            MakeTarget::Folder(folder) => (0, Some(folder.clone())),
+        }
+    }
+}
+
+enum MakeFinish {
+    AddWorktree(ProjectId),
+    Join,
+}
+
 fn rooted(
     layouts: &SyncSender<layouts::Command>,
     project: ProjectId,
 ) -> Result<Root, RootError<ProjectId>> {
     let root = ask_layouts(layouts, |answer| layouts::Command::Root { project, answer })?;
     Ok(root?)
+}
+
+fn clone_target(
+    layouts: &SyncSender<layouts::Command>,
+    root: Dir,
+) -> Result<CloneTarget, DaemonError> {
+    let target = ask_layouts(layouts, |answer| layouts::Command::CloneTarget {
+        root,
+        answer,
+    })?;
+    target.map_err(|why| PreconditionFailed::new(why).into())
 }
 
 fn worktree_folder(
@@ -3447,6 +3520,7 @@ mod tests {
                     project: 1,
                     branch: "feat".to_owned(),
                     opens: None,
+                    folder: None,
                 }))
                 .await
                 .err()

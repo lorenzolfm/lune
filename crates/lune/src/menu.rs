@@ -638,8 +638,21 @@ pub enum BrowserPlace {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeTarget {
-    Project(ProjectId),
-    Folder(crate::worktrees::Folder),
+    Project(ProjectRow),
+    Folder {
+        folder: crate::worktrees::Folder,
+        label: String,
+    },
+}
+
+impl WorktreeTarget {
+    #[must_use]
+    pub fn aimed(&self) -> ChainTarget {
+        match self {
+            WorktreeTarget::Project(project) => ChainTarget::Project(project.clone()),
+            WorktreeTarget::Folder { label, .. } => ChainTarget::Named(label.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -740,8 +753,12 @@ impl Typing {
             },
             Typing::Branch(target) => match Branch::parse(typed) {
                 Ok(branch) => Entered::Done(match target {
-                    WorktreeTarget::Project(project) => Done::Worktree(on.clone(), project, branch),
-                    WorktreeTarget::Folder(folder) => Done::WorktreeAt(on.clone(), folder, branch),
+                    WorktreeTarget::Project(project) => {
+                        Done::Worktree(on.clone(), project.id(), branch)
+                    }
+                    WorktreeTarget::Folder { folder, .. } => {
+                        Done::WorktreeAt(on.clone(), folder, branch)
+                    }
                 }),
                 Err(why) => Entered::Wrong(why),
             },
@@ -819,7 +836,7 @@ pub struct Prompt {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Prompted {
+pub enum Prompted {
     Typing(Prompt),
     Back,
     Close,
@@ -833,7 +850,7 @@ pub struct SkillsChain {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum SkillKeyed {
+pub enum SkillKeyed {
     Stays(SkillsChain),
     Back,
     Close,
@@ -842,32 +859,12 @@ enum SkillKeyed {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chain {
-    Type {
+    Prompt {
         prompt: Prompt,
         on: Machine,
         aimed: ChainTarget,
     },
-    Skills {
-        skills: SkillsChain,
-        on: Machine,
-    },
-    PickProject {
-        query: String,
-    },
-    BranchIn {
-        query: String,
-        prompt: Prompt,
-        on: Machine,
-        aimed: ChainTarget,
-    },
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Chained {
-    Next(Chain),
-    Back,
-    Close,
-    Done(Done),
+    PickProject,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -882,7 +879,8 @@ pub enum ChainTarget {
 pub enum ChainOffer {
     Chain(Box<Chain>),
     Skills {
-        chain: Box<Chain>,
+        skills: Box<SkillsChain>,
+        on: Machine,
         dir: Directory,
         ask: skills::AskId,
     },
@@ -906,17 +904,17 @@ impl Prompt {
     }
 
     #[must_use]
-    fn branch(project: ProjectId) -> Prompt {
+    pub fn branch(project: ProjectRow) -> Prompt {
         Prompt::branch_in(WorktreeTarget::Project(project))
     }
 
     #[must_use]
-    fn branch_in(target: WorktreeTarget) -> Prompt {
+    pub fn branch_in(target: WorktreeTarget) -> Prompt {
         Prompt::new(Typing::Branch(target))
     }
 
     #[must_use]
-    fn rename(renames: Renames) -> Prompt {
+    pub fn rename(renames: Renames) -> Prompt {
         Prompt::new(Typing::Rename(renames))
     }
 
@@ -926,7 +924,7 @@ impl Prompt {
     }
 
     #[must_use]
-    fn key(mut self, key: &KeyEvent, on: &Machine, harness: Harness) -> Prompted {
+    pub fn key(mut self, key: &KeyEvent, on: &Machine, harness: Harness) -> Prompted {
         match type_key(key, &mut self.typed) {
             Typed::Close => Prompted::Close,
             Typed::Back => Prompted::Back,
@@ -999,7 +997,7 @@ impl SkillsChain {
     }
 
     #[must_use]
-    fn refind(
+    pub fn refind(
         &mut self,
         next_ask: impl FnOnce() -> skills::AskId,
         agent: Harness,
@@ -1009,7 +1007,7 @@ impl SkillsChain {
         (self.search.dir(), ask)
     }
 
-    fn found(
+    pub fn found(
         &mut self,
         ask: skills::AskId,
         agent: Harness,
@@ -1018,18 +1016,18 @@ impl SkillsChain {
         let _ = self.search.fill(ask, agent, skills);
     }
 
-    fn scroll(&mut self, by: isize) {
+    pub fn scroll(&mut self, by: isize) {
         self.search.move_by(by);
     }
 
     #[must_use]
-    fn pick(&mut self, name: &Name, on: &Machine, harness: Harness) -> Option<Done> {
+    pub fn pick(&mut self, name: &Name, on: &Machine, harness: Harness) -> Option<Done> {
         let chosen = self.search.select(name)?.name.as_name();
         Some(start_skill(harness, on, &self.place, chosen).unwrap_or_else(Done::Wrong))
     }
 
     #[must_use]
-    fn key(mut self, key: &KeyEvent, on: &Machine, harness: Harness) -> SkillKeyed {
+    pub fn key(mut self, key: &KeyEvent, on: &Machine, harness: Harness) -> SkillKeyed {
         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
             return SkillKeyed::Close;
         }
@@ -1069,7 +1067,7 @@ impl SkillsChain {
         }
     }
 
-    fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str) {
         self.search.push_str(text);
     }
 
@@ -1108,129 +1106,6 @@ impl Chain {
         }
     }
 
-    #[must_use]
-    pub fn new_worktree_in() -> Chain {
-        Chain::PickProject {
-            query: String::new(),
-        }
-    }
-
-    #[must_use]
-    pub fn branch(on: Machine, project: ProjectRow) -> Chain {
-        Chain::Type {
-            prompt: Prompt::branch(project.id()),
-            on,
-            aimed: ChainTarget::Project(project),
-        }
-    }
-
-    #[must_use]
-    pub fn branch_in(
-        query: String,
-        on: Machine,
-        target: WorktreeTarget,
-        aimed: ChainTarget,
-    ) -> Chain {
-        assert!(
-            query.len() <= PROJECT_QUERY_BYTES_MAX,
-            "project query stays within PROJECT_QUERY_BYTES_MAX"
-        );
-        Chain::BranchIn {
-            query,
-            prompt: Prompt::branch_in(target),
-            on,
-            aimed,
-        }
-    }
-
-    #[must_use]
-    pub fn rename(on: Machine, renames: Renames, aimed: ChainTarget) -> Chain {
-        Chain::Type {
-            prompt: Prompt::rename(renames),
-            on,
-            aimed,
-        }
-    }
-
-    #[must_use]
-    pub fn prompt(&self) -> Option<(&Prompt, &Machine, &ChainTarget)> {
-        match self {
-            Chain::Type { prompt, on, aimed }
-            | Chain::BranchIn {
-                prompt, on, aimed, ..
-            } => Some((prompt, on, aimed)),
-            Chain::Skills { .. } | Chain::PickProject { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn skills(&self) -> Option<&SkillsChain> {
-        match self {
-            Chain::Skills { skills, .. } => Some(skills),
-            Chain::Type { .. } | Chain::PickProject { .. } | Chain::BranchIn { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn project_query(&self) -> Option<&str> {
-        match self {
-            Chain::PickProject { query } | Chain::BranchIn { query, .. } => Some(query),
-            Chain::Type { .. } | Chain::Skills { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn is_picking_project(&self) -> bool {
-        matches!(self, Chain::PickProject { .. })
-    }
-
-    #[must_use]
-    pub fn launches_agent(&self) -> bool {
-        match self {
-            Chain::Type { prompt, .. } | Chain::BranchIn { prompt, .. } => prompt.launches_agent(),
-            Chain::Skills { .. } => true,
-            Chain::PickProject { .. } => false,
-        }
-    }
-
-    #[must_use]
-    pub fn refind(
-        &mut self,
-        next_ask: impl FnOnce() -> skills::AskId,
-        agent: Harness,
-    ) -> Option<(&Machine, &Directory, skills::AskId)> {
-        let Chain::Skills { skills, on } = self else {
-            return None;
-        };
-        let (dir, ask) = skills.refind(next_ask, agent);
-        Some((on, dir, ask))
-    }
-
-    pub fn found(
-        &mut self,
-        ask: skills::AskId,
-        agent: Harness,
-        skills: Result<Vec<crate::skills::Skill>, String>,
-    ) {
-        if let Chain::Skills { skills: chain, .. } = self {
-            chain.found(ask, agent, skills);
-        }
-    }
-
-    pub fn scroll(&mut self, by: isize) {
-        if let Chain::Skills { skills, .. } = self {
-            skills.scroll(by);
-        }
-    }
-
-    #[must_use]
-    pub fn pick(&mut self, name: &Name, harness: Harness) -> Option<Done> {
-        let Chain::Skills { skills, on } = self else {
-            return None;
-        };
-        skills.pick(name, on, harness)
-    }
-
     fn offered(
         on: &Machine,
         offer: &Offer<'_>,
@@ -1240,33 +1115,36 @@ impl Chain {
         match offer {
             Offer::SearchSkills(where_in) => match SkillsChain::new(where_in, next_ask, agent) {
                 Ok((skills, dir, ask)) => ChainOffer::Skills {
-                    chain: Box::new(Chain::Skills {
-                        skills,
-                        on: on.clone(),
-                    }),
+                    skills: Box::new(skills),
+                    on: on.clone(),
                     dir,
                     ask,
                 },
                 Err(why) => ChainOffer::Refused(why),
             },
             Offer::NewWorktree(project) => {
-                ChainOffer::Chain(Box::new(Chain::branch(on.clone(), (*project).clone())))
+                let project = (*project).clone();
+                ChainOffer::Chain(Box::new(Chain::Prompt {
+                    prompt: Prompt::branch(project.clone()),
+                    on: on.clone(),
+                    aimed: ChainTarget::Project(project),
+                }))
             }
-            Offer::NewWorktreeIn => ChainOffer::Chain(Box::new(Chain::new_worktree_in())),
-            Offer::RenameProject(project) => ChainOffer::Chain(Box::new(Chain::rename(
-                on.clone(),
-                Renames::Project(project.id()),
-                ChainTarget::Project((*project).clone()),
-            ))),
-            Offer::RenameWorktree(worktree) => ChainOffer::Chain(Box::new(Chain::rename(
-                on.clone(),
-                Renames::Worktree(worktree.place.worktree),
-                ChainTarget::Worktree {
+            Offer::NewWorktreeIn => ChainOffer::Chain(Box::new(Chain::PickProject)),
+            Offer::RenameProject(project) => ChainOffer::Chain(Box::new(Chain::Prompt {
+                prompt: Prompt::rename(Renames::Project(project.id())),
+                on: on.clone(),
+                aimed: ChainTarget::Project((*project).clone()),
+            })),
+            Offer::RenameWorktree(worktree) => ChainOffer::Chain(Box::new(Chain::Prompt {
+                prompt: Prompt::rename(Renames::Worktree(worktree.place.worktree)),
+                on: on.clone(),
+                aimed: ChainTarget::Worktree {
                     place: worktree.place.clone(),
                     name: worktree.name.clone(),
                 },
-            ))),
-            Offer::Typed(typing) => ChainOffer::Chain(Box::new(Chain::Type {
+            })),
+            Offer::Typed(typing) => ChainOffer::Chain(Box::new(Chain::Prompt {
                 prompt: Prompt::new(typing.clone()),
                 on: on.clone(),
                 aimed: ChainTarget::Palette,
@@ -1301,63 +1179,6 @@ impl Chain {
             | Offer::Quit => ChainOffer::None,
         }
     }
-
-    #[must_use]
-    pub fn key(self, key: &KeyEvent, harness: Harness) -> Chained {
-        match self {
-            Chain::Type { prompt, on, aimed } => match prompt.key(key, &on, harness) {
-                Prompted::Typing(prompt) => Chained::Next(Chain::Type { prompt, on, aimed }),
-                Prompted::Back => Chained::Back,
-                Prompted::Close => Chained::Close,
-                Prompted::Done(done) => Chained::Done(done),
-            },
-            Chain::Skills { skills, on } => match skills.key(key, &on, harness) {
-                SkillKeyed::Stays(skills) => Chained::Next(Chain::Skills { skills, on }),
-                SkillKeyed::Back => Chained::Back,
-                SkillKeyed::Close => Chained::Close,
-                SkillKeyed::Done(done) => Chained::Done(done),
-            },
-            Chain::PickProject { mut query } => match edit_query(key, &mut query) {
-                QueryKey::Close => Chained::Close,
-                QueryKey::Back => Chained::Back,
-                QueryKey::Changed | QueryKey::Unchanged => {
-                    Chained::Next(Chain::PickProject { query })
-                }
-            },
-            Chain::BranchIn {
-                query,
-                prompt,
-                on,
-                aimed,
-            } => match prompt.key(key, &on, harness) {
-                Prompted::Typing(prompt) => Chained::Next(Chain::BranchIn {
-                    query,
-                    prompt,
-                    on,
-                    aimed,
-                }),
-                Prompted::Back => {
-                    assert!(
-                        query.len() <= PROJECT_QUERY_BYTES_MAX,
-                        "restored project query stays within PROJECT_QUERY_BYTES_MAX"
-                    );
-                    Chained::Next(Chain::PickProject { query })
-                }
-                Prompted::Close => Chained::Close,
-                Prompted::Done(done) => Chained::Done(done),
-            },
-        }
-    }
-
-    pub fn paste(&mut self, text: &str) {
-        match self {
-            Chain::Type { prompt, .. } | Chain::BranchIn { prompt, .. } => prompt.paste(text),
-            Chain::Skills { skills, .. } => skills.paste(text),
-            Chain::PickProject { query } => {
-                push_bounded(query, text, PROJECT_QUERY_BYTES_MAX);
-            }
-        }
-    }
 }
 
 pub const PROJECT_QUERY_BYTES_MAX: usize = projects::PATH_BYTES_MAX;
@@ -1367,6 +1188,41 @@ const _: () = assert!(
     "project query accepts at least one byte"
 );
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectQuery(String);
+
+impl ProjectQuery {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn edit(&mut self, key: &KeyEvent) -> QueryKey {
+        let before = self.0.len();
+        let result = match type_key_bounded(key, &mut self.0, PROJECT_QUERY_BYTES_MAX) {
+            Typed::Close => QueryKey::Close,
+            Typed::Back => QueryKey::Back,
+            Typed::Typing | Typed::Enter => {
+                if self.0.len() == before {
+                    QueryKey::Unchanged
+                } else {
+                    QueryKey::Changed
+                }
+            }
+        };
+        assert!(
+            self.0.len() <= PROJECT_QUERY_BYTES_MAX,
+            "edited project query stays within PROJECT_QUERY_BYTES_MAX"
+        );
+        result
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        push_bounded(&mut self.0, text, PROJECT_QUERY_BYTES_MAX);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryKey {
     Changed,
@@ -1375,33 +1231,7 @@ pub enum QueryKey {
     Close,
 }
 
-#[must_use]
-pub fn edit_query(key: &KeyEvent, query: &mut String) -> QueryKey {
-    assert!(
-        query.len() <= PROJECT_QUERY_BYTES_MAX,
-        "project query stays within PROJECT_QUERY_BYTES_MAX"
-    );
-    let before = query.len();
-    let result = match type_key_bounded(key, query, PROJECT_QUERY_BYTES_MAX) {
-        Typed::Close => QueryKey::Close,
-        Typed::Back => QueryKey::Back,
-        Typed::Typing | Typed::Enter => {
-            if query.len() == before {
-                QueryKey::Unchanged
-            } else {
-                QueryKey::Changed
-            }
-        }
-    };
-    assert!(
-        query.len() <= PROJECT_QUERY_BYTES_MAX,
-        "edited project query stays within PROJECT_QUERY_BYTES_MAX"
-    );
-    result
-}
-
 fn push_bounded(into: &mut String, text: &str, max_bytes: usize) {
-    assert!(into.len() <= max_bytes, "input stays within its byte bound");
     for c in text.chars().filter(|c| !c.is_control()) {
         if into.len() + c.len_utf8() > max_bytes {
             break;
@@ -3297,7 +3127,7 @@ impl InteractiveMenu {
                     context: context.clone(),
                     stage: InteractiveStage::Typing {
                         keys,
-                        prompt: Prompt::branch(project.id()),
+                        prompt: Prompt::branch((*project).clone()),
                     },
                     skills_asked,
                 },
@@ -7423,14 +7253,14 @@ mod tests {
 
     #[test]
     fn chain_paste_bounds_typed_input_to_typed_bytes_max() {
-        let mut chain = Chain::branch(Machine::Local, project());
+        let mut prompt = Prompt::branch(project());
         let oversized = format!("\n{}\t", "x".repeat(TYPED_BYTES_MAX + 64));
-        chain.paste(&oversized);
-        assert_eq!(chain.prompt().unwrap().0.typed().len(), TYPED_BYTES_MAX);
-        let Chained::Next(chain) = chain.key(&char('z'), CLAUDE) else {
-            panic!("typing past TYPED_BYTES_MAX keeps the chain open");
+        prompt.paste(&oversized);
+        assert_eq!(prompt.typed().len(), TYPED_BYTES_MAX);
+        let Prompted::Typing(prompt) = prompt.key(&char('z'), &Machine::Local, CLAUDE) else {
+            panic!("typing past TYPED_BYTES_MAX keeps the prompt open");
         };
-        assert_eq!(chain.prompt().unwrap().0.typed().len(), TYPED_BYTES_MAX);
+        assert_eq!(prompt.typed().len(), TYPED_BYTES_MAX);
     }
 
     #[test]
@@ -8945,78 +8775,63 @@ mod tests {
             Done::NewWorktreeIn(Machine::Local)
         );
 
-        let ChainOffer::Chain(chain) =
-            Chain::of(&view_row(), Action::NewWorktreeIn, CLAUDE, skills::AskId::first)
-        else {
-            panic!("NewWorktreeIn chains through menu::Chain");
-        };
-        let chain = *chain;
-        assert!(chain.is_picking_project());
-        assert_eq!(chain.project_query(), Some(""));
+        assert!(matches!(
+            Chain::of(
+                &view_row(),
+                Action::NewWorktreeIn,
+                CLAUDE,
+                skills::AskId::first
+            ),
+            ChainOffer::Chain(chain) if *chain == Chain::PickProject
+        ));
 
         let bs = KeyEvent::from(KeyCode::Backspace);
         let esc = KeyEvent::from(KeyCode::Esc);
         let enter = KeyEvent::from(KeyCode::Enter);
 
+        let mut query = ProjectQuery::default();
+        assert_eq!(query.as_str(), "");
         assert_eq!(
-            chain.clone().key(&bs, CLAUDE),
-            Chained::Back,
+            query.edit(&bs),
+            QueryKey::Back,
             "Backspace on empty project query leaves step 1"
         );
+        assert_eq!(query.edit(&esc), QueryKey::Back, "Esc leaves step 1");
+        assert_eq!(query.edit(&char('a')), QueryKey::Changed);
+        assert_eq!(query.as_str(), "a");
         assert_eq!(
-            chain.clone().key(&esc, CLAUDE),
-            Chained::Back,
-            "Esc leaves step 1"
-        );
-
-        let Chained::Next(chain) = chain.key(&char('a'), CLAUDE) else {
-            panic!("typing filters projects");
-        };
-        assert_eq!(chain.project_query(), Some("a"));
-        assert_eq!(
-            chain.clone().key(&esc, CLAUDE),
-            Chained::Back,
+            query.edit(&esc),
+            QueryKey::Back,
             "Esc on non-empty project query leaves step 1"
         );
-        let Chained::Next(empty) = chain.clone().key(&bs, CLAUDE) else {
-            panic!("Backspace on non-empty project query pops a char");
-        };
-        assert_eq!(empty.project_query(), Some(""));
+        assert_eq!(query.edit(&bs), QueryKey::Changed);
+        assert_eq!(query.as_str(), "");
 
         let id = ProjectId::of(7).unwrap();
-        let target = WorktreeTarget::Project(id);
-        let aimed = ChainTarget::Project(ProjectRow::new("alpha", 7));
-        let branch_step = Chain::branch_in("a".to_owned(), Machine::Local, target, aimed.clone());
+        let project = ProjectRow::new("alpha", 7);
+        let target = WorktreeTarget::Project(project.clone());
+        assert_eq!(target.aimed(), ChainTarget::Project(project));
+        let branch_step = Prompt::branch_in(target);
 
-        let Chained::Next(back) = branch_step.clone().key(&bs, CLAUDE) else {
-            panic!("Backspace on empty branch goes back to project step");
-        };
         assert_eq!(
-            back,
-            Chain::PickProject {
-                query: "a".to_owned()
-            }
+            branch_step.clone().key(&bs, &Machine::Local, CLAUDE),
+            Prompted::Back,
+            "Backspace on empty branch backs up"
         );
-
-        let Chained::Next(typed) = branch_step.key(&char('f'), CLAUDE) else {
+        let Prompted::Typing(typed) = branch_step.key(&char('f'), &Machine::Local, CLAUDE) else {
             panic!("typing enters branch name");
         };
-        let Chained::Next(typed) = typed.key(&char('x'), CLAUDE) else {
+        let Prompted::Typing(typed) = typed.key(&char('x'), &Machine::Local, CLAUDE) else {
             panic!("typing second char");
         };
-        let Chained::Next(back_esc) = typed.clone().key(&esc, CLAUDE) else {
-            panic!("Esc on non-empty branch goes back to project step");
-        };
         assert_eq!(
-            back_esc,
-            Chain::PickProject {
-                query: "a".to_owned()
-            }
+            typed.clone().key(&esc, &Machine::Local, CLAUDE),
+            Prompted::Back,
+            "Esc on non-empty branch backs up"
         );
-
         assert_eq!(
-            typed.key(&enter, CLAUDE),
-            Chained::Done(Done::Worktree(
+            typed.key(&enter, &Machine::Local, CLAUDE),
+            Prompted::Done(Done::Worktree(
                 Machine::Local,
                 id,
                 Branch::parse("fx").unwrap()
@@ -9025,18 +8840,21 @@ mod tests {
 
         let remote = Machine::Remote("vps".parse().unwrap());
         let folder = crate::worktrees::Folder::typed("/tmp/unkept-clone").unwrap();
-        let folder_step = Chain::branch_in(
-            String::new(),
-            remote.clone(),
-            WorktreeTarget::Folder(folder.clone()),
-            ChainTarget::Named("unkept-clone".to_owned()),
+        let target = WorktreeTarget::Folder {
+            folder: folder.clone(),
+            label: "unkept-clone".to_owned(),
+        };
+        assert_eq!(
+            target.aimed(),
+            ChainTarget::Named("unkept-clone".to_owned())
         );
-        let Chained::Next(folder_step) = folder_step.key(&char('b'), CLAUDE) else {
+        let folder_step = Prompt::branch_in(target);
+        let Prompted::Typing(folder_step) = folder_step.key(&char('b'), &remote, CLAUDE) else {
             panic!("typing branch for folder");
         };
         assert_eq!(
-            folder_step.key(&enter, CLAUDE),
-            Chained::Done(Done::WorktreeAt(
+            folder_step.key(&enter, &remote, CLAUDE),
+            Prompted::Done(Done::WorktreeAt(
                 remote,
                 folder,
                 Branch::parse("b").unwrap()
@@ -9046,22 +8864,23 @@ mod tests {
 
     #[test]
     fn project_query_editing_and_pasting_stay_within_byte_bound() {
-        let mut chain = Chain::new_worktree_in();
+        let mut query = ProjectQuery::default();
         let oversized = format!("{}\n{}", "a".repeat(PROJECT_QUERY_BYTES_MAX - 1), "é");
-        chain.paste(&oversized);
+        query.paste(&oversized);
         assert_eq!(
-            chain.project_query().map(str::len),
-            Some(PROJECT_QUERY_BYTES_MAX - 1),
+            query.as_str().len(),
+            PROJECT_QUERY_BYTES_MAX - 1,
             "multibyte character that would exceed the bound is not split or appended"
         );
 
-        let mut query = "a".repeat(PROJECT_QUERY_BYTES_MAX);
-        assert_eq!(edit_query(&char('b'), &mut query), QueryKey::Unchanged);
-        assert_eq!(query.len(), PROJECT_QUERY_BYTES_MAX);
+        assert_eq!(query.edit(&char('x')), QueryKey::Changed);
+        assert_eq!(query.as_str().len(), PROJECT_QUERY_BYTES_MAX);
+        assert_eq!(query.edit(&char('b')), QueryKey::Unchanged);
+        assert_eq!(query.as_str().len(), PROJECT_QUERY_BYTES_MAX);
         assert_eq!(
-            edit_query(&KeyEvent::from(KeyCode::Backspace), &mut query),
+            query.edit(&KeyEvent::from(KeyCode::Backspace)),
             QueryKey::Changed
         );
-        assert_eq!(query.len(), PROJECT_QUERY_BYTES_MAX - 1);
+        assert_eq!(query.as_str().len(), PROJECT_QUERY_BYTES_MAX - 1);
     }
 }

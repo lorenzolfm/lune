@@ -78,13 +78,24 @@ fn branched_opening(
     branch: &str,
     opens: Option<api::Opens>,
 ) -> Result<Option<Landed>, Status> {
-    let folder = folder_in(host.runtime.path()).expect("no daemon has made its folder");
+    branched_target(host, on, project, None, branch, opens)
+}
+
+fn branched_target(
+    host: &Host,
+    on: Option<&str>,
+    project: u64,
+    folder: Option<&str>,
+    branch: &str,
+    opens: Option<api::Opens>,
+) -> Result<Option<Landed>, Status> {
+    let folder_path = folder_in(host.runtime.path()).expect("no daemon has made its folder");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        let mut daemon = luned::connect(&folder_path, PATIENT).await.unwrap();
         let on = on.map(|on| On {
             destination: on.to_owned(),
         });
@@ -93,6 +104,7 @@ fn branched_opening(
             project,
             branch: branch.to_owned(),
             opens,
+            folder: folder.map(str::to_owned),
         };
         let mut answer = daemon.make_worktree(asked).await?.into_inner();
         let made = answer.message().await?.expect("luned answers once");
@@ -1253,6 +1265,61 @@ fn a_branch_s_worktree_is_made_in_a_clone_on_its_machine_and_opens_with_a_shell(
     let shelled = branched_opening(&here, Some("far"), lune, "shelled", shell).unwrap();
     let made = matches!(shelled, Some(Landed::Made(_)));
     assert!(made, "a shell asked for starts no agent: {shelled:?}");
+
+    let unkept = scratch.join("unkept");
+    cloned_as_wt(&scratch, &scratch.join("up-unkept"), &unkept);
+    git(
+        &unkept.join(".bare"),
+        &["update-ref", "refs/remotes/origin/main", "main"],
+    );
+    let plain = scratch.join("plain-unkept");
+    fs::create_dir(&plain).unwrap();
+    let nested = clone.join("nested-clone");
+    cloned_as_wt(&scratch, &scratch.join("up-nested"), &nested);
+    let at_folder = |folder: &str, branch: &str| {
+        branched_target(&here, Some("far"), 0, Some(folder), branch, None)
+    };
+    let far_projects = || {
+        let Held::Kept(kept) = held(&far) else {
+            panic!("far keeps its projects")
+        };
+        kept.projects
+    };
+
+    let refused = at_folder(&text(&plain), "feat").unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+    assert!(
+        far_projects().iter().all(|it| it.dir != text(&plain)),
+        "refusing an unkept plain folder on a remote host never persists it"
+    );
+
+    let refused = at_folder(&text(&nested), "feat").unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+    assert!(
+        !nested.join("feat").exists(),
+        "refusing a nested clone does not create a worktree on disk"
+    );
+
+    let Some(Landed::Made(unkept_wt)) = at_folder(&text(&unkept), "feat-unkept").unwrap() else {
+        panic!("an unkept remote clone is atomically added and branched");
+    };
+    assert!(unkept.join("feat-unkept/.git").is_file());
+    assert!(
+        far_projects().iter().any(|it| it.dir == text(&unkept)),
+        "the remote clone is kept once its worktree is made"
+    );
+    let again = at_folder(&text(&unkept.join("feat-unkept")), "feat-unkept").unwrap();
+    assert_eq!(
+        again,
+        Some(Landed::Found(unkept_wt)),
+        "a remote worktree subfolder resolves to the kept clone root"
+    );
+
+    let refused =
+        branched_target(&here, Some("far"), lune, Some(&text(&unkept)), "feat", None).unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+    let refused = at_folder("   ", "feat").unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
 }
 
 #[test]

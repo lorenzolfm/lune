@@ -13,8 +13,8 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
 use lune_domain::projects::{Argv, Arranged, BARE, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
-    Ask, Browser, BrowserTarget, BrowserUrl, Change, CloseTarget, Closing, Dir, Id, Line,
-    NAME_CHARS_MAX, Name, Placed, ReviveWorktree, Subfolder,
+    Ask, Browser, BrowserTarget, BrowserUrl, Change, CloneTarget, CloseTarget, Closing, Dir, Id,
+    Line, NAME_CHARS_MAX, Name, Placed, ReviveWorktree, Subfolder,
 };
 use lune_domain::projects::{Holds, ProjectName, WorktreeRef};
 use lune_domain::projects::{
@@ -178,6 +178,10 @@ pub enum Command {
     Root {
         project: ProjectId,
         answer: oneshot::Sender<Result<Root, Unrooted<ProjectId>>>,
+    },
+    CloneTarget {
+        root: Dir,
+        answer: oneshot::Sender<Result<CloneTarget, String>>,
     },
     ListResume {
         terminal_id: Option<NonZeroU32>,
@@ -1506,6 +1510,9 @@ impl Layouts {
             }
             Command::Root { project, answer } => {
                 let _ = answer.send(self.root(project));
+            }
+            Command::CloneTarget { root, answer } => {
+                let _ = answer.send(self.clone_target(&root));
             }
             Command::ListResume {
                 terminal_id,
@@ -3226,6 +3233,11 @@ impl Layouts {
                 name: held.name().clone(),
             },
         })
+    }
+
+    fn clone_target(&self, root: &Dir) -> Result<CloneTarget, String> {
+        let owned = crate::repositories::owned_folder();
+        self.kept()?.clone_target(root, owned.as_ref())
     }
 
     fn worktree_folder(&self, worktree: WorktreeId) -> Result<Rooted, Unrooted<WorktreeId>> {

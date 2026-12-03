@@ -76,7 +76,7 @@ fn found_in(path: &str, home: Option<&str>) -> Result<Dir, String> {
     Dir::parse(text)
 }
 
-pub fn spot(path: &str) -> Result<Spot, String> {
+pub(crate) fn spot(path: &str) -> Result<Spot, String> {
     found(path).and_then(|it| spot::of(&it, SPOT_LOOK))
 }
 

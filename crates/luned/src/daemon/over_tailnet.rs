@@ -58,6 +58,13 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
     }
 }
 
+fn served_make_target(folder: Option<&str>) -> Result<(), UnservedCall> {
+    if folder.is_some() {
+        return Err(unserved("MakeWorktree in a folder"));
+    }
+    Ok(())
+}
+
 fn served_opens(opens: Option<&api::Opens>) -> Result<(), TailnetOpensError> {
     let Some(opens) = opens else {
         return Err(unserved("MakeWorktree that opens nothing, and so a shell").into());
@@ -165,6 +172,7 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<MakeWorktreeRequest>,
     ) -> Result<Response<Self::MakeWorktreeStream>, Status> {
+        served_make_target(request.get_ref().folder.as_deref())?;
         served_opens(request.get_ref().opens.as_ref())?;
         Daemon::make_worktree(&*self.0, request).await
     }
@@ -795,6 +803,22 @@ mod tests {
                 (
                     "MakeWorktree that opens nothing",
                     device.make_worktree(opening(None)).await.map(drop),
+                ),
+                (
+                    "MakeWorktree in a folder",
+                    device
+                        .make_worktree(api::MakeWorktreeRequest {
+                            folder: Some("/tmp/clone".to_owned()),
+                            opens: Some(api::Opens {
+                                runs: Some(Runs::Agent(api::Prompted {
+                                    harness: api::Harness::ClaudeCode.into(),
+                                    words: "hi".to_owned(),
+                                })),
+                            }),
+                            ..Default::default()
+                        })
+                        .await
+                        .map(drop),
                 ),
             ];
             for (call, refused) in refused.into_iter().chain(narrowed) {
