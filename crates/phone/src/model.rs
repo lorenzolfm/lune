@@ -320,6 +320,13 @@ pub struct Flow {
 
 impl Flow {
     fn needs_you(&self) -> bool {
+        if self.notice_dismissed {
+            assert_eq!(
+                self.badge_kind,
+                FlowBadgeKind::Paused,
+                "only a paused flow can have a dismissed notice"
+            );
+        }
         match self.badge_kind {
             FlowBadgeKind::Paused => !self.notice_dismissed,
             FlowBadgeKind::WaitingInteractive | FlowBadgeKind::ConfirmMerge => true,
@@ -771,7 +778,10 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
         return None;
     }
     let badge_kind = FlowBadgeKind::of_api(said.badge_kind).ok()?;
-    if (said.taken_over || said.notice_dismissed) && badge_kind != FlowBadgeKind::Paused {
+    if said.taken_over && badge_kind != FlowBadgeKind::Paused {
+        return None;
+    }
+    if said.notice_dismissed && badge_kind != FlowBadgeKind::Paused {
         return None;
     }
     if said.pause_reason.is_some() != (badge_kind == FlowBadgeKind::Paused)
@@ -779,7 +789,10 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
     {
         return None;
     }
-    let mut controls = Vec::new();
+    if said.controls.len() > lune_domain::flows::FlowControl::ALL.len() {
+        return None;
+    }
+    let mut controls = Vec::with_capacity(said.controls.len());
     for raw in &said.controls {
         let control = match api::FlowControl::try_from(*raw) {
             Ok(api::FlowControl::Advance) => FlowControl::Advance,
@@ -796,6 +809,12 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
         if !controls.contains(&control) {
             controls.push(control);
         }
+    }
+    assert!(controls.len() <= lune_domain::flows::FlowControl::ALL.len());
+    if controls.contains(&FlowControl::DismissNotice)
+        && (badge_kind != FlowBadgeKind::Paused || said.notice_dismissed)
+    {
+        return None;
     }
     let interactive = matches!(
         api::FlowMode::try_from(said.mode),
@@ -1903,6 +1922,32 @@ mod tests {
         let mut running_dismissed = summary(api::FlowBadgeKind::Running);
         running_dismissed.notice_dismissed = true;
         assert_eq!(flow_of(&running_dismissed), None);
+
+        let mut running_with_dismiss = summary(api::FlowBadgeKind::Running);
+        running_with_dismiss
+            .controls
+            .push(api::FlowControl::DismissNotice.into());
+        assert_eq!(flow_of(&running_with_dismiss), None);
+
+        let mut too_many_controls = summary(api::FlowBadgeKind::Running);
+        too_many_controls.controls =
+            vec![api::FlowControl::Pause.into(); lune_domain::flows::FlowControl::ALL.len() + 1];
+        assert_eq!(flow_of(&too_many_controls), None);
+
+        let mut paused_with_dismiss = paused(5);
+        paused_with_dismiss
+            .controls
+            .push(api::FlowControl::DismissNotice.into());
+        assert!(
+            flow_of(&paused_with_dismiss)
+                .unwrap()
+                .controls
+                .contains(&FlowControl::DismissNotice)
+        );
+
+        let mut dismissed_with_dismiss = paused_with_dismiss;
+        dismissed_with_dismiss.notice_dismissed = true;
+        assert_eq!(flow_of(&dismissed_with_dismiss), None);
 
         let mut dismissed = paused(5);
         dismissed.notice_dismissed = true;

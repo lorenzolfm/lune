@@ -962,7 +962,14 @@ impl Pacing {
     }
 }
 
-type FlowStates = HashMap<(Machine, WorktreeId), (FlowBadgeKind, Option<String>)>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FlowState {
+    badge_kind: FlowBadgeKind,
+    notice_dismissed: bool,
+    detail: Option<String>,
+}
+
+type FlowStates = HashMap<(Machine, WorktreeId), FlowState>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SyncedTabs {
     viewed: u64,
@@ -4517,34 +4524,15 @@ impl App {
         let mut transitions: Vec<(String, rows::FlowRow)> = Vec::new();
         for (machine, worktree_id, name, flow) in self.projected.flow_worktrees() {
             let key = (machine, worktree_id);
-            let badge_kind = flow.status.kind();
-            let next = (badge_kind, flow.detail.clone());
-            if let Some(previous) = self.flow_states.as_ref() {
-                let before = previous.get(&key);
-                let kind_before = before.map(|(kind, _)| *kind);
-                let tells = match flow.status {
-                    flows::FlowStatus::Paused {
-                        taken_over,
-                        notice_dismissed,
-                        ..
-                    } => {
-                        let stayed_paused = kind_before == Some(FlowBadgeKind::Paused);
-                        if notice_dismissed || before == Some(&next) {
-                            false
-                        } else if stayed_paused {
-                            !taken_over
-                        } else {
-                            true
-                        }
-                    }
-                    flows::FlowStatus::ConfirmMerge
-                    | flows::FlowStatus::Merged
-                    | flows::FlowStatus::ReadyToMerge => kind_before != Some(badge_kind),
-                    flows::FlowStatus::Running | flows::FlowStatus::WaitingInteractive => false,
-                };
-                if tells {
-                    transitions.push((name.to_owned(), flow.clone()));
-                }
+            let next = FlowState {
+                badge_kind: flow.status.kind(),
+                notice_dismissed: flow.status.is_notice_dismissed(),
+                detail: flow.detail.clone(),
+            };
+            if let Some(previous) = self.flow_states.as_ref()
+                && flow_transition_tells(previous.get(&key), flow.status, &next)
+            {
+                transitions.push((name.to_owned(), flow.clone()));
             }
             current.insert(key, next);
         }
@@ -4552,6 +4540,10 @@ impl App {
         for (name, flow) in transitions {
             match flow.status.kind() {
                 FlowBadgeKind::Paused => {
+                    assert!(
+                        !flow.status.is_notice_dismissed(),
+                        "a dismissed pause does not trigger a desktop notice"
+                    );
                     let detail = flow.detail.as_deref().unwrap_or("flow paused");
                     self.desktop.tell(Told::flow(
                         format!("Flow paused — {name}: {}", flow.badge),
@@ -6403,6 +6395,39 @@ fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String>
     }
     let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skill.as_ref());
     Ok(format!("ship: took over {what}"))
+}
+
+fn flow_transition_tells(
+    before: Option<&FlowState>,
+    status: flows::FlowStatus,
+    next: &FlowState,
+) -> bool {
+    assert_eq!(next.badge_kind, status.kind());
+    assert_eq!(next.notice_dismissed, status.is_notice_dismissed());
+    let kind_before = before.map(|state| state.badge_kind);
+    match status {
+        flows::FlowStatus::Paused {
+            taken_over,
+            notice_dismissed,
+            ..
+        } => {
+            if notice_dismissed {
+                return false;
+            }
+            if before == Some(next) {
+                return false;
+            }
+            if kind_before == Some(FlowBadgeKind::Paused) {
+                !taken_over
+            } else {
+                true
+            }
+        }
+        flows::FlowStatus::ConfirmMerge
+        | flows::FlowStatus::Merged
+        | flows::FlowStatus::ReadyToMerge => kind_before != Some(next.badge_kind),
+        flows::FlowStatus::Running | flows::FlowStatus::WaitingInteractive => false,
+    }
 }
 
 fn ignores_repeat(chord: Chord) -> bool {
@@ -10780,6 +10805,60 @@ mod tests {
 
         let control_label = summary(2, "\x07", None);
         assert!(take_over_notice(&control_label).is_err());
+    }
+
+    #[test]
+    fn flow_transition_tells_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
+        let state_of = |status: flows::FlowStatus, detail: Option<&str>| FlowState {
+            badge_kind: status.kind(),
+            notice_dismissed: status.is_notice_dismissed(),
+            detail: detail.map(str::to_owned),
+        };
+        let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
+            reason: flows::PauseReason::StepFailed,
+            taken_over,
+            notice_dismissed,
+        };
+        let running = flows::FlowStatus::Running;
+        let running_state = state_of(running, None);
+        let shown = paused(false, false);
+        let shown_state = state_of(shown, Some("step failed"));
+        let dismissed = paused(false, true);
+        let dismissed_state = state_of(dismissed, Some("step failed"));
+
+        assert!(flow_transition_tells(
+            Some(&running_state),
+            shown,
+            &shown_state
+        ));
+        assert!(!flow_transition_tells(
+            Some(&shown_state),
+            shown,
+            &shown_state
+        ));
+        assert!(!flow_transition_tells(None, dismissed, &dismissed_state));
+        assert!(!flow_transition_tells(
+            Some(&shown_state),
+            dismissed,
+            &dismissed_state
+        ));
+        assert!(
+            flow_transition_tells(Some(&dismissed_state), shown, &shown_state),
+            "a fresh pause after a dismissed pause alerts even when its detail matches"
+        );
+        let taken = paused(true, false);
+        let taken_state = state_of(taken, Some("you took over"));
+        assert!(!flow_transition_tells(
+            Some(&shown_state),
+            taken,
+            &taken_state
+        ));
+        let another_state = state_of(shown, Some("another failure"));
+        assert!(flow_transition_tells(
+            Some(&shown_state),
+            shown,
+            &another_state
+        ));
     }
 
     #[test]

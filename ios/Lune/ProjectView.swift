@@ -155,11 +155,7 @@ private struct WorktreeHeader: View {
                 if !caption.isEmpty {
                     Text(caption.joined(separator: " · ")).font(.caption2).textCase(nil)
                 }
-                if let flow = worktree.flow,
-                    (flow.badgeKind == .paused && !flow.noticeDismissed)
-                        || flow.badgeKind == .confirmMerge,
-                    let detail = flow.detail
-                {
+                if let flow = worktree.flow, flow.showsDetail, let detail = flow.detail {
                     Text(detail)
                         .font(.caption2)
                         .foregroundStyle(Palette.flow(flow.badgeKind))
@@ -220,7 +216,13 @@ private struct FlowBadge: View {
     }
 
     private var tint: Color {
-        flow.noticeDismissed ? Palette.mute : Palette.flow(flow.badgeKind)
+        precondition(
+            !flow.noticeDismissed || flow.badgeKind == .paused,
+            "only a paused flow can have a dismissed notice"
+        )
+        return flow.badgeKind == .paused && flow.noticeDismissed
+            ? Palette.mute
+            : Palette.flow(flow.badgeKind)
     }
 }
 

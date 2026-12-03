@@ -3080,7 +3080,7 @@ impl FlowRun {
 
     #[must_use]
     pub fn available_controls(&self) -> Vec<FlowControl> {
-        match &self.phase {
+        let controls = match &self.phase {
             FlowPhase::Done(_) => Vec::new(),
             FlowPhase::WaitingInteractive { .. } => vec![
                 FlowControl::Advance,
@@ -3138,9 +3138,16 @@ impl FlowRun {
                         controls.push(control);
                     }
                 }
+                assert_eq!(
+                    controls.contains(&FlowControl::DismissNotice),
+                    !paused.notice_dismissed,
+                    "Dismiss notice is offered exactly while the notice is shown"
+                );
                 controls
             }
-        }
+        };
+        assert!(controls.len() <= FlowControl::ALL.len());
+        controls
     }
 
     #[must_use]
@@ -4573,6 +4580,10 @@ impl FlowRun {
             }
             _ => unreachable!("Pause is only available while a step runs or a PR is awaited"),
         };
+        assert!(
+            !paused.notice_dismissed,
+            "a new pause starts with its notice shown"
+        );
         self.stop_running_step(effects);
         self.phase = FlowPhase::Paused(paused);
     }
@@ -4596,6 +4607,10 @@ impl FlowRun {
                     .paused_for_take_over(Resumes::ResolveRebase { onto: onto.clone() }),
                 _ => unreachable!("Take over is only available while a step runs or at a pause"),
             };
+            assert!(
+                !paused.notice_dismissed,
+                "a new pause starts with its notice shown"
+            );
             self.stop_running_step(effects);
             self.phase = FlowPhase::Paused(paused);
         }

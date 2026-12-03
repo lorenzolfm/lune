@@ -783,12 +783,13 @@ impl Actor {
             return Err("worktree has no active flow".to_owned());
         };
         let stops_the_step = matches!(control, FlowControl::Pause | FlowControl::Abort);
-        let leaves_execution = control == FlowControl::DismissNotice;
+        let touches_execution = control != FlowControl::DismissNotice;
+        let awaits_idle = touches_execution && !stops_the_step;
         let held_view = match run.phase() {
-            FlowPhase::Paused(_) if !stops_the_step && !leaves_execution => run.active_view(),
+            FlowPhase::Paused(_) if awaits_idle => run.active_view(),
             _ => None,
         };
-        if !stops_the_step && !leaves_execution && self.opens_a_step(worktree) {
+        if awaits_idle && self.opens_a_step(worktree) {
             return Err(STEP_OPENING_REFUSAL.to_owned());
         }
         if let Some(view) = held_view
@@ -804,12 +805,18 @@ impl Actor {
             _ => PauseTakeOverSnapshot::default(),
         };
         let effects = self.registry.control(worktree, control, unix_now_secs())?;
+        if !touches_execution {
+            assert!(
+                effects.is_empty(),
+                "a control that does not touch execution emits no effects"
+            );
+        }
         self.dirty = true;
         let moved = self
             .registry
             .get(worktree)
             .is_none_or(|run| *run.phase() != before);
-        if (!leaves_execution && moved) || control == FlowControl::TakeOver {
+        if (touches_execution && moved) || control == FlowControl::TakeOver {
             self.bump_generation(worktree);
         }
         self.control_failure = None;
@@ -834,6 +841,13 @@ impl Actor {
                             summary.stage_skill.as_ref()
                         )
                     )
+                }
+                Some(summary) if control == FlowControl::DismissNotice => {
+                    assert!(
+                        summary.status.is_notice_dismissed(),
+                        "DismissNotice leaves the flow paused with its notice dismissed"
+                    );
+                    summary.badge
                 }
                 Some(summary) => summary.badge,
                 None => "the flow is gone".to_owned(),

@@ -129,6 +129,18 @@ extension Flow {
         case .running, .waitingInteractive, .confirmMerge, .paused: false
         }
     }
+
+    var showsDetail: Bool {
+        precondition(
+            !noticeDismissed || badgeKind == .paused,
+            "only a paused flow can have a dismissed notice"
+        )
+        switch badgeKind {
+        case .paused: return !noticeDismissed
+        case .confirmMerge: return true
+        case .running, .waitingInteractive, .merged, .readyToMerge: return false
+        }
+    }
 }
 
 extension FlowControl {

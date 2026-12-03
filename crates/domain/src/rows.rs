@@ -81,6 +81,19 @@ impl FlowRow {
             }
             controls.push(control);
         }
+        if controls.contains(&FlowControl::DismissNotice)
+            && !matches!(
+                status,
+                FlowStatus::Paused {
+                    notice_dismissed: false,
+                    ..
+                }
+            )
+        {
+            return Err(
+                "Dismiss notice is offered only while a paused flow's notice is shown".to_owned(),
+            );
+        }
         let active_view = match said.active_view {
             None => None,
             Some(raw) => {
@@ -1266,6 +1279,26 @@ mod tests {
         let mut running_dismissed = valid();
         running_dismissed.notice_dismissed = true;
         assert!(FlowRow::of_api(&running_dismissed).is_err());
+
+        let mut running_with_dismiss = valid();
+        running_with_dismiss
+            .controls
+            .push(api::FlowControl::DismissNotice.into());
+        assert!(FlowRow::of_api(&running_with_dismiss).is_err());
+
+        let mut paused_with_dismiss = paused.clone();
+        paused_with_dismiss
+            .controls
+            .push(api::FlowControl::DismissNotice.into());
+        assert!(
+            FlowRow::of_api(&paused_with_dismiss)
+                .unwrap()
+                .has_control(FlowControl::DismissNotice)
+        );
+
+        let mut dismissed_with_dismiss = paused_with_dismiss;
+        dismissed_with_dismiss.notice_dismissed = true;
+        assert!(FlowRow::of_api(&dismissed_with_dismiss).is_err());
 
         let mut paused_dismissed = paused;
         paused_dismissed.notice_dismissed = true;
