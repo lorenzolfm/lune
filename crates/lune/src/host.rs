@@ -3113,7 +3113,7 @@ impl App {
             Input::FocusGained => self.focus_window(true),
             Input::FocusLost => self.focus_window(false),
             Input::Resize(columns, rows) => {
-                self.resize_frame(Rect::new(0, 0, columns, rows));
+                self.resize_frame(Rect::new(0, 0, columns, rows), now.system);
                 true
             }
         }
@@ -3248,7 +3248,10 @@ impl App {
                 let window = self.log.as_mut().expect("the log holds the keys");
                 match window.key(key, self.sidebar.notices()) {
                     log_window::Keyed::Nothing => {}
-                    log_window::Keyed::Close => self.log = None,
+                    log_window::Keyed::Close => {
+                        self.log = None;
+                        self.sync_overlay_focus(now.system);
+                    }
                     log_window::Keyed::Yank(text) => self.yank(Some(text)),
                 }
                 true
@@ -3765,13 +3768,20 @@ impl App {
         dirty
     }
 
-    fn log_command(&mut self, command: LogCommand) {
+    fn log_command(&mut self, command: LogCommand, wall: SystemTime) {
         match command {
             LogCommand::Open if log_window::fits(self.layout().right) => {
-                self.log.get_or_insert_with(LogWindow::default);
+                if self.log.is_none() {
+                    self.log = Some(LogWindow::default());
+                    self.sync_overlay_focus(wall);
+                }
             }
             LogCommand::Open => self.sidebar.notify(Level::Info, LOG_NO_ROOM.to_owned()),
-            LogCommand::Close => self.log = None,
+            LogCommand::Close => {
+                if self.log.take().is_some() {
+                    self.sync_overlay_focus(wall);
+                }
+            }
             LogCommand::Yank => {
                 let notices = self.sidebar.notices();
                 let text = match &self.log {
@@ -4001,7 +4011,7 @@ impl App {
         }
         let layout = self.layout();
         let (sidebar, right, bar) = (layout.sidebar, layout.views, layout.bar);
-        if matches!(self.held, Held::Edge { .. }) && self.resize(mouse) {
+        if matches!(self.held, Held::Edge { .. }) && self.resize(mouse, now.system) {
             return;
         }
         if matches!(self.holder(), Holder::DiffPanel(_)) {
@@ -4204,14 +4214,14 @@ impl App {
         }
     }
 
-    fn resize(&mut self, mouse: MouseEvent) -> bool {
+    fn resize(&mut self, mouse: MouseEvent, wall: SystemTime) -> bool {
         let sidebar = self.areas().0;
         if let MouseEventKind::Drag(_) = mouse.kind {
             let terminal = self.frame.width;
             self.width
                 .drag(mouse.column.saturating_sub(sidebar.x), terminal);
             self.held = Held::Edge { dragged: true };
-            self.sync_areas();
+            self.sync_areas(wall);
             return true;
         }
         self.let_go_edge();
@@ -4269,7 +4279,7 @@ impl App {
             Asked::Nothing => {}
             Asked::OpenWorktree { on, project } => self.open_worktree(on, project.id(), wall),
             Asked::Take => self.give(SplitSide::Sidebar, None, wall),
-            Asked::Log(command) => self.log_command(command),
+            Asked::Log(command) => self.log_command(command, wall),
             Asked::Leave => self.leave(wall),
             Asked::Copy(link) => {
                 self.clip_after(Clip::Link(link));
@@ -5089,7 +5099,7 @@ impl App {
             self.sidebar.floating().is_none(),
             "opening diff panel closes floating chrome"
         );
-        self.sync_areas();
+        self.sync_areas(wall);
         self.tell();
         let settled = self.fetch_diff_panel();
         if settled {
@@ -5106,7 +5116,7 @@ impl App {
             let overlay = self.overlay();
             self.sidebar
                 .focus(self.pane.keys(self.over.as_ref(), overlay), wall);
-            self.sync_areas();
+            self.sync_areas(wall);
             self.tell();
         }
         assert!(
@@ -5507,13 +5517,15 @@ impl App {
     }
 
     fn take_dictation_target(&mut self) -> Option<Where> {
-        let waiting_on_session = matches!(
-            (self.holder(), self.pane.side()),
-            (
-                Holder::Sidebar(Holding::Afloat),
-                SplitSide::Session | SplitSide::Collapsed
+        let waiting_on_session = self.overlay() == PanelOverlay::None
+            && matches!(
+                (self.holder(), self.pane.side()),
+                (
+                    Holder::Sidebar(Holding::Afloat),
+                    SplitSide::Session | SplitSide::Collapsed
+                )
             )
-        ) && self.sidebar.floating_waits();
+            && self.sidebar.floating_waits();
         let on_session = matches!(self.holder(), Holder::Terminal) || waiting_on_session;
         match self.over.take() {
             None if on_session => {
@@ -5851,7 +5863,9 @@ impl App {
         self.give(SplitSide::Sidebar, None, now);
         let held = matches!(
             self.holder(),
-            Holder::Sidebar(_) | Holder::Log(Beneath::Sidebar)
+            Holder::Sidebar(_)
+                | Holder::Log(Beneath::Sidebar)
+                | Holder::DiffPanel(Beneath::Sidebar)
         );
         assert!(
             held,
@@ -5863,7 +5877,9 @@ impl App {
     fn cross(&mut self, across: Across, now: SystemTime) -> bool {
         if !matches!(
             self.holder(),
-            Holder::Terminal | Holder::Log(Beneath::Terminal)
+            Holder::Terminal
+                | Holder::Log(Beneath::Terminal)
+                | Holder::DiffPanel(Beneath::Terminal)
         ) {
             if let Some(right) = self.viewed_mut() {
                 right.crossed_edge();
@@ -6364,7 +6380,14 @@ impl App {
         (layout.sidebar, layout.views, layout.bar)
     }
 
-    fn sync_areas(&mut self) {
+    fn sync_overlay_focus(&mut self, wall: SystemTime) {
+        let overlay = self.overlay();
+        self.sidebar
+            .focus(self.pane.keys(self.over.as_ref(), overlay), wall);
+        self.tell();
+    }
+
+    fn sync_areas(&mut self, wall: SystemTime) {
         let layout = self.layout();
         if self.pane.collapsed() {
             self.sidebar.collapse(layout.sidebar);
@@ -6381,15 +6404,16 @@ impl App {
         if self.log.is_some() && !log_window::fits(layout.right) {
             self.log = None;
             self.sidebar.notify(Level::Info, LOG_NO_ROOM.to_owned());
+            self.sync_overlay_focus(wall);
         }
     }
 
-    fn resize_frame(&mut self, frame: Rect) {
+    fn resize_frame(&mut self, frame: Rect, wall: SystemTime) {
         if frame == self.frame {
             return;
         }
         self.frame = frame;
-        self.sync_areas();
+        self.sync_areas(wall);
     }
 
     fn give(&mut self, side: SplitSide, over: Option<Over>, wall: SystemTime) {
@@ -6403,7 +6427,7 @@ impl App {
             right.forget_step();
         }
         if collapsed {
-            self.sync_areas();
+            self.sync_areas(wall);
         }
         let overlay = self.overlay();
         self.sidebar
@@ -6413,7 +6437,7 @@ impl App {
             "a focus change closes what floats"
         );
         if !collapsed {
-            self.sync_areas();
+            self.sync_areas(wall);
         }
         self.hold_aloud();
         self.tell();
@@ -6421,11 +6445,13 @@ impl App {
 
     fn leave(&mut self, wall: SystemTime) {
         let leaves = match self.holder() {
-            Holder::Sidebar(_) | Holder::Log(Beneath::Sidebar) => true,
+            Holder::Sidebar(_)
+            | Holder::Log(Beneath::Sidebar)
+            | Holder::DiffPanel(Beneath::Sidebar) => true,
             Holder::Terminal
             | Holder::Box(_)
             | Holder::Log(Beneath::Terminal)
-            | Holder::DiffPanel(_) => false,
+            | Holder::DiffPanel(Beneath::Terminal) => false,
         };
         if leaves {
             self.give(self.pane.side().session(), None, wall);
@@ -6569,7 +6595,7 @@ impl App {
     ) -> io::Result<Painted> {
         terminal.autoresize()?;
         let area = terminal.current_buffer_mut().area;
-        self.resize_frame(area);
+        self.resize_frame(area, now.system);
         let mut graphics = std::mem::take(&mut self.pending_graphics);
         if let Some(right) = self.viewed_mut() {
             graphics.extend(right.drain_graphics());
@@ -6675,7 +6701,7 @@ impl App {
     pub fn paint(&mut self, frame: &mut Frame<'_>) {
         let now = Moment::now();
         let _ = self.sync_aloud();
-        self.resize_frame(frame.area());
+        self.resize_frame(frame.area(), now.system);
         let (painted, _, aloud_buttons) = self.paint_at(frame, now);
         self.drawn_aloud = aloud_buttons;
         self.settling.drawn(&self.drawn_aloud, now.steady);
@@ -12036,6 +12062,111 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(
             matches!(open.flight, PanelFlight::InFlight { refetch: true, .. }),
             "subsequent git status change schedules a refetch"
+        );
+    }
+
+    #[test]
+    fn step_left_from_home_and_leave_with_diff_panel_open_keep_holder_consistent() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+        assert!(app.home().is_some());
+
+        app.open_diff_panel(Machine::Local, WorktreeId::of(100).unwrap(), now.system);
+        assert!(matches!(app.holder(), Holder::DiffPanel(Beneath::Terminal)));
+
+        app.step(Direction::Left, now.system);
+        assert!(matches!(app.holder(), Holder::DiffPanel(Beneath::Sidebar)));
+
+        app.leave(now.system);
+        assert!(matches!(app.holder(), Holder::DiffPanel(Beneath::Terminal)));
+    }
+
+    #[test]
+    fn dictation_over_waiting_floating_menu_with_diff_panel_open_does_not_panic() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(swept_host())), &mut terminal, now)
+            .unwrap();
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        app.give(SplitSide::Session, None, now.system);
+        let swept = app.context();
+
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        assert!(matches!(app.holder(), Holder::DiffPanel(Beneath::Terminal)));
+
+        float_sweep(&mut app, &swept);
+        assert!(app.sidebar.floating_waits());
+        assert!(matches!(app.holder(), Holder::Sidebar(Holding::Afloat)));
+
+        assert!(
+            app.take_dictation_target().is_none(),
+            "dictation does not start while diff panel sits beneath a waiting floating menu"
+        );
+        assert!(app.sidebar.floating_waits());
+        assert!(app.diff_panel.is_some());
+    }
+
+    #[test]
+    fn log_window_restores_sidebar_focus_when_closed_by_key_command_or_resize() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        app.give(SplitSide::Sidebar, None, now.system);
+        let sidebar_focused = app.sidebar.view();
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert!(matches!(app.holder(), Holder::Log(Beneath::Sidebar)));
+        assert_ne!(
+            app.sidebar.view(),
+            sidebar_focused,
+            "opening log lends sidebar focus"
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.log.is_none());
+        assert_eq!(
+            app.sidebar.view(),
+            sidebar_focused,
+            "closing log via Esc restores sidebar focus"
+        );
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert_ne!(app.sidebar.view(), sidebar_focused);
+        app.follow(Asked::Log(LogCommand::Close), now);
+        assert!(app.log.is_none());
+        assert_eq!(
+            app.sidebar.view(),
+            sidebar_focused,
+            "closing log via command restores sidebar focus"
+        );
+
+        app.follow(Asked::Log(LogCommand::Open), now);
+        assert_ne!(app.sidebar.view(), sidebar_focused);
+        app.handle_at(Event::Input(Input::Resize(40, 24)), &mut terminal, now)
+            .unwrap();
+        assert!(app.log.is_none());
+        app.handle_at(Event::Input(Input::Resize(120, 24)), &mut terminal, now)
+            .unwrap();
+        app.sidebar.dismiss_every_notice();
+        assert_eq!(
+            app.sidebar.view(),
+            sidebar_focused,
+            "auto-closing log on resize restores sidebar focus"
         );
     }
 }

@@ -2068,8 +2068,14 @@ fn sanitize_code(text: &str) -> String {
     output
 }
 
+enum WatchEvent {
+    Plain,
+    Created(PathBuf),
+    Removed(PathBuf),
+}
+
 enum WatchMessage {
-    Changed(Option<PathBuf>),
+    Changed(WatchEvent),
     Stop,
 }
 
@@ -2092,7 +2098,7 @@ impl WorktreeWatch {
                 Ok(event) => event,
                 Err(error) => {
                     log::say(&format!("diff panel watch error: {error}"));
-                    match callback_sender.try_send(WatchMessage::Changed(None)) {
+                    match callback_sender.try_send(WatchMessage::Changed(WatchEvent::Plain)) {
                         Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
                     }
                     return;
@@ -2101,16 +2107,21 @@ impl WorktreeWatch {
             if is_ignored_event(&event) {
                 return;
             }
-            let created_directory = if matches!(event.kind, EventKind::Create(_)) {
-                event
+            let watch_event = match event.kind {
+                EventKind::Create(_) => event
                     .paths
                     .iter()
                     .find(|path| !should_skip_directory(path) && is_real_directory(path))
                     .cloned()
-            } else {
-                None
+                    .map_or(WatchEvent::Plain, WatchEvent::Created),
+                EventKind::Remove(_) => event
+                    .paths
+                    .first()
+                    .cloned()
+                    .map_or(WatchEvent::Plain, WatchEvent::Removed),
+                _ => WatchEvent::Plain,
             };
-            match callback_sender.try_send(WatchMessage::Changed(created_directory)) {
+            match callback_sender.try_send(WatchMessage::Changed(watch_event)) {
                 Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
             }
         })
@@ -2168,35 +2179,71 @@ fn is_ignored_event(event: &notify::Event) -> bool {
         })
 }
 
-fn watch_tree(watcher: &mut notify::RecommendedWatcher, start: &Path, seen: &mut HashSet<PathBuf>) {
-    assert!(
-        seen.len() <= WATCH_DIRECTORIES_MAX,
-        "watch table enters watch_tree within WATCH_DIRECTORIES_MAX"
-    );
-    if !is_real_directory(start) {
+fn evict_watched_paths(
+    watcher: &mut notify::RecommendedWatcher,
+    roots: &[PathBuf],
+    seen: &mut HashSet<PathBuf>,
+) {
+    if roots.is_empty() || seen.is_empty() {
         return;
     }
+    let evicted: Vec<PathBuf> = seen
+        .iter()
+        .filter(|watched| roots.iter().any(|root| watched.starts_with(root)))
+        .cloned()
+        .collect();
+    if evicted.is_empty() {
+        return;
+    }
+    for path in &evicted {
+        seen.remove(path);
+    }
+    let mut paths = watcher.paths_mut();
+    for path in &evicted {
+        let _ = paths.remove(path);
+    }
+    if let Err(error) = paths.commit() {
+        log::say(&format!("diff panel unwatch commit failed: {error}"));
+    }
+}
+
+fn collect_watch_directories(
+    starts: &[&Path],
+    seen: &HashSet<PathBuf>,
+    stopped: &AtomicBool,
+) -> Vec<PathBuf> {
+    assert!(
+        seen.len() <= WATCH_DIRECTORIES_MAX,
+        "watch table enters collection within WATCH_DIRECTORIES_MAX"
+    );
     let mut logged_error = false;
     let mut queue = VecDeque::new();
-    queue.push_back(start.to_path_buf());
-    while let Some(directory) = queue.pop_front() {
-        if seen.len() >= WATCH_DIRECTORIES_MAX {
+    let mut planned = HashSet::new();
+    let mut pending = Vec::new();
+    for &start in starts {
+        if stopped.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        if seen.len() + queue.len() >= WATCH_DIRECTORIES_MAX {
             break;
         }
-        if seen.contains(&directory) {
+        if !is_real_directory(start) {
             continue;
         }
-        if let Err(error) = watcher.watch(&directory, RecursiveMode::NonRecursive) {
-            if !logged_error {
-                log::say(&format!(
-                    "diff panel watch failed for {}: {error}",
-                    directory.display()
-                ));
-                logged_error = true;
-            }
+        let path = start.to_path_buf();
+        if seen.contains(&path) || !planned.insert(path.clone()) {
             continue;
         }
-        seen.insert(directory.clone());
+        queue.push_back(path);
+    }
+    while let Some(directory) = queue.pop_front() {
+        if stopped.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        if seen.len() + pending.len() >= WATCH_DIRECTORIES_MAX {
+            break;
+        }
+        pending.push(directory.clone());
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) => {
@@ -2212,11 +2259,14 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, start: &Path, seen: &mut
         };
         let mut entries_scanned = 0usize;
         for entry in entries {
+            if stopped.load(Ordering::Acquire) {
+                return Vec::new();
+            }
             if entries_scanned >= WATCH_ENTRIES_PER_DIRECTORY_MAX {
                 break;
             }
             entries_scanned += 1;
-            if seen.len() + queue.len() >= WATCH_DIRECTORIES_MAX {
+            if seen.len() + pending.len() + queue.len() >= WATCH_DIRECTORIES_MAX {
                 break;
             }
             let entry = match entry {
@@ -2243,7 +2293,10 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, start: &Path, seen: &mut
                 continue;
             }
             let child = entry.path();
-            if should_skip_directory(&child) || seen.contains(&child) {
+            if should_skip_directory(&child)
+                || seen.contains(&child)
+                || !planned.insert(child.clone())
+            {
                 continue;
             }
             queue.push_back(child);
@@ -2254,9 +2307,80 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, start: &Path, seen: &mut
         );
     }
     assert!(
+        seen.len() + pending.len() <= WATCH_DIRECTORIES_MAX,
+        "collected watch directories stay within WATCH_DIRECTORIES_MAX"
+    );
+    pending
+}
+
+fn watch_trees(
+    watcher: &mut notify::RecommendedWatcher,
+    starts: &[&Path],
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+) {
+    assert!(
+        seen.len() <= WATCH_DIRECTORIES_MAX,
+        "watch table enters watch_trees within WATCH_DIRECTORIES_MAX"
+    );
+    let pending = collect_watch_directories(starts, seen, stopped);
+    if pending.is_empty() || stopped.load(Ordering::Acquire) {
+        return;
+    }
+    let mut logged_error = false;
+    let mut paths = watcher.paths_mut();
+    for directory in pending {
+        match paths.add(&directory, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                seen.insert(directory);
+            }
+            Err(error) => {
+                if !logged_error {
+                    log::say(&format!(
+                        "diff panel watch failed for {}: {error}",
+                        directory.display()
+                    ));
+                    logged_error = true;
+                }
+            }
+        }
+    }
+    if let Err(error) = paths.commit() {
+        log::say(&format!("diff panel watch commit failed: {error}"));
+    }
+    assert!(
         seen.len() <= WATCH_DIRECTORIES_MAX,
         "diff panel watches stay within WATCH_DIRECTORIES_MAX"
     );
+}
+
+fn watch_tree(
+    watcher: &mut notify::RecommendedWatcher,
+    start: &Path,
+    seen: &mut HashSet<PathBuf>,
+    stopped: &AtomicBool,
+) {
+    watch_trees(watcher, &[start], seen, stopped);
+}
+
+fn record_watch_event(
+    event: WatchEvent,
+    removed_paths: &mut Vec<PathBuf>,
+    created_directories: &mut Vec<PathBuf>,
+) {
+    match event {
+        WatchEvent::Plain => {}
+        WatchEvent::Created(directory) => {
+            if created_directories.len() < WATCH_QUEUE_MAX {
+                created_directories.push(directory);
+            }
+        }
+        WatchEvent::Removed(path) => {
+            if removed_paths.len() < WATCH_QUEUE_MAX {
+                removed_paths.push(path);
+            }
+        }
+    }
 }
 
 fn run_watch(
@@ -2268,7 +2392,7 @@ fn run_watch(
     receiver: &mpsc::Receiver<WatchMessage>,
 ) {
     let mut seen = HashSet::new();
-    watch_tree(&mut watcher, root, &mut seen);
+    watch_tree(&mut watcher, root, &mut seen, stopped);
     while !stopped.load(Ordering::Acquire) {
         assert!(
             seen.len() <= WATCH_DIRECTORIES_MAX,
@@ -2276,12 +2400,11 @@ fn run_watch(
         );
         let first = match receiver.recv() {
             Ok(WatchMessage::Stop) | Err(_) => break,
-            Ok(WatchMessage::Changed(directory)) => directory,
+            Ok(WatchMessage::Changed(event)) => event,
         };
-        let mut new_directories = Vec::new();
-        if let Some(directory) = first {
-            new_directories.push(directory);
-        }
+        let mut removed_paths = Vec::new();
+        let mut created_directories = Vec::new();
+        record_watch_event(first, &mut removed_paths, &mut created_directories);
         let mut should_stop = stopped.load(Ordering::Acquire);
         for _ in 0..WATCH_QUEUE_MAX {
             match receiver.try_recv() {
@@ -2289,12 +2412,9 @@ fn run_watch(
                     should_stop = true;
                     break;
                 }
-                Ok(WatchMessage::Changed(Some(directory))) => {
-                    if new_directories.len() < WATCH_QUEUE_MAX {
-                        new_directories.push(directory);
-                    }
+                Ok(WatchMessage::Changed(event)) => {
+                    record_watch_event(event, &mut removed_paths, &mut created_directories);
                 }
-                Ok(WatchMessage::Changed(None)) => {}
                 Err(TryRecvError::Empty) => break,
             }
         }
@@ -2302,13 +2422,28 @@ fn run_watch(
             break;
         }
         assert!(
-            new_directories.len() <= WATCH_QUEUE_MAX,
+            removed_paths.len() <= WATCH_QUEUE_MAX,
+            "batched removed watch paths stay within WATCH_QUEUE_MAX"
+        );
+        assert!(
+            created_directories.len() <= WATCH_QUEUE_MAX,
             "batched watch directories stay within WATCH_QUEUE_MAX"
         );
-        for directory in new_directories {
-            if !should_skip_directory(&directory) {
-                watch_tree(&mut watcher, &directory, &mut seen);
+        let mut evict_roots = removed_paths;
+        for directory in &created_directories {
+            if seen.contains(directory) {
+                evict_roots.push(directory.clone());
             }
+        }
+        evict_watched_paths(&mut watcher, &evict_roots, &mut seen);
+        let starts: Vec<&Path> = created_directories
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|directory| !should_skip_directory(directory))
+            .collect();
+        watch_trees(&mut watcher, &starts, &mut seen, stopped);
+        if stopped.load(Ordering::Acquire) {
+            break;
         }
         if events.send(Event::DiffPanelChanged { worktree }).is_err() {
             break;
@@ -2676,13 +2811,106 @@ index 3333333..5555555 100644
 
         let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
         let mut seen = HashSet::new();
-        watch_tree(&mut watcher, &linked, &mut seen);
+        let running = AtomicBool::new(false);
+        watch_tree(&mut watcher, &linked, &mut seen, &running);
         assert!(seen.is_empty(), "watch_tree never watches a symlink root");
 
-        watch_tree(&mut watcher, root.path(), &mut seen);
+        let cancelled = AtomicBool::new(true);
+        watch_tree(&mut watcher, root.path(), &mut seen, &cancelled);
+        assert!(
+            seen.is_empty(),
+            "watch_tree aborts immediately when stop flag is already set"
+        );
+
+        watch_tree(&mut watcher, root.path(), &mut seen, &running);
         assert!(seen.contains(root.path()));
         assert!(seen.contains(&real_dir));
         assert!(!seen.contains(&linked));
+    }
+
+    #[test]
+    fn evict_watched_paths_removes_deleted_subtree_and_allows_rewatching() {
+        let root = tempfile::tempdir().unwrap();
+        let removed_dir = root.path().join("src");
+        let nested_dir = removed_dir.join("nested");
+        let sibling_dir = root.path().join("src_other");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        let mut seen = HashSet::new();
+        let running = AtomicBool::new(false);
+        watch_tree(&mut watcher, root.path(), &mut seen, &running);
+        assert!(seen.contains(&removed_dir));
+        assert!(seen.contains(&nested_dir));
+        assert!(seen.contains(&sibling_dir));
+
+        fs::remove_dir_all(&removed_dir).unwrap();
+        evict_watched_paths(&mut watcher, std::slice::from_ref(&removed_dir), &mut seen);
+        assert!(!seen.contains(&removed_dir));
+        assert!(!seen.contains(&nested_dir));
+        assert!(seen.contains(&sibling_dir));
+
+        fs::create_dir_all(&nested_dir).unwrap();
+        watch_tree(&mut watcher, &removed_dir, &mut seen, &running);
+        assert!(seen.contains(&removed_dir));
+        assert!(seen.contains(&nested_dir));
+    }
+
+    #[test]
+    fn worktree_watch_rewatches_directory_after_delete_and_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("module");
+        fs::create_dir(&sub).unwrap();
+        let watch_dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        let (events, heard) = crate::host::events();
+        let worktree = WorktreeId::of(9).unwrap();
+        let watch = WorktreeWatch::start(&watch_dir, worktree, events.to_loop()).unwrap();
+
+        let mut seq = 0u32;
+        lune_waits::eventually("watcher starts watching initial subtree", || {
+            seq += 1;
+            fs::write(sub.join("initial.rs"), format!("const A: u32 = {seq};\n")).unwrap();
+            while let Ok(event) = heard.try_recv() {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
+                    return Some(());
+                }
+            }
+            None
+        });
+
+        fs::remove_dir_all(&sub).unwrap();
+        lune_waits::eventually("watcher observes directory removal", || {
+            while let Ok(event) = heard.try_recv() {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
+                    return Some(());
+                }
+            }
+            None
+        });
+
+        fs::create_dir(&sub).unwrap();
+        lune_waits::eventually("watcher observes directory recreation", || {
+            while let Ok(event) = heard.try_recv() {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
+                    return Some(());
+                }
+            }
+            None
+        });
+
+        while heard.try_recv().is_ok() {}
+        lune_waits::eventually("watcher notifies writes inside recreated directory", || {
+            seq += 1;
+            fs::write(sub.join("recreated.rs"), format!("const B: u32 = {seq};\n")).unwrap();
+            while let Ok(event) = heard.try_recv() {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
+                    return Some(());
+                }
+            }
+            None
+        });
+        drop(watch);
     }
 
     #[test]
