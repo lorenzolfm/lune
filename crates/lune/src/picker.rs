@@ -32,7 +32,8 @@ use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::{
-    self, Chain, ChainBody, ChainTarget, Chained, Context, Done, Focus, Hint, Origin, Pull, Pulls,
+    self, Chain, ChainBody, ChainOffer, ChainTarget, Chained, Context, Done, Focus, Hint, Origin,
+    Pull, Pulls,
 };
 use crate::moonlight;
 use crate::projected::{self, Projected};
@@ -489,10 +490,14 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Opt
             on,
             dir,
             agent,
-            ask,
+            ask: ask_id,
         } => Box::new(move || {
             let skills = skills::read(&on, &dir, agent);
-            Heard::Skills { agent, ask, skills }
+            Heard::Skills {
+                agent,
+                ask: ask_id,
+                skills,
+            }
         }),
     };
     slot.run_due(
@@ -1228,10 +1233,19 @@ impl Picker {
                 self.contents.insert((on, path), contents);
             }
             Heard::Skills { agent, ask, skills } => {
-                if ask == self.skills_asked
-                    && self.palette.agent.harness() == agent
-                    && let Stage::Chain { chain, .. } = &mut self.stage
-                {
+                assert!(ask > 0, "a skills reply answers a positive ask");
+                assert!(
+                    ask <= self.skills_asked,
+                    "a skills reply ({ask}) arrived ahead of skills_asked ({})",
+                    self.skills_asked
+                );
+                if ask != self.skills_asked {
+                    return Picked::Nothing;
+                }
+                if self.palette.agent.harness() != agent {
+                    return Picked::Nothing;
+                }
+                if let Stage::Chain { chain, .. } = &mut self.stage {
                     chain.found(skills);
                 }
             }
@@ -1314,13 +1328,15 @@ impl Picker {
 
     pub fn paste(&mut self, text: &str) {
         self.aiming = false;
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
         match &mut self.stage {
-            Stage::Search => self.edit_term(|term| {
-                term.push_str(&text);
-                true
-            }),
-            Stage::Chain { chain, .. } => chain.paste(&text),
+            Stage::Search => {
+                let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                self.edit_term(|term| {
+                    term.push_str(&text);
+                    true
+                });
+            }
+            Stage::Chain { chain, .. } => chain.paste(text),
             Stage::Planning { .. } | Stage::Asking { .. } => {}
         }
     }
@@ -1364,6 +1380,8 @@ impl Picker {
         let Some(done) = chain.pick(name, on, harness) else {
             return Picked::Nothing;
         };
+        self.stage = Stage::Search;
+        self.follow();
         Picked::Done {
             done,
             origin: self.palette.context.origin(),
@@ -1371,13 +1389,24 @@ impl Picker {
     }
 
     fn ask_skills(&mut self, on: Machine, dir: Directory, agent: agents::Harness) {
-        self.skills_asked += 1;
+        self.skills_asked = self
+            .skills_asked
+            .checked_add(1)
+            .expect("skills ask counter fits u64");
+        assert!(self.skills_asked > 0);
+        self.asking.retain(|ask| !matches!(ask, Ask::Skills { .. }));
         self.asking.push(Ask::Skills {
             on,
             dir,
             agent,
             ask: self.skills_asked,
         });
+        let queued = self
+            .asking
+            .iter()
+            .filter(|ask| matches!(ask, Ask::Skills { .. }))
+            .count();
+        assert_eq!(queued, 1);
     }
 
     pub fn planned(&mut self, plan: Result<Plan, String>) -> Picked {
@@ -1653,7 +1682,10 @@ impl Picker {
                     let inner = usize::from(full.width.saturating_sub(2));
                     let rows = usize::from(full.height.saturating_sub(2));
                     let (body, picks) = menu::skill_list(search, inner, rows);
+                    assert!(body.len() <= rows);
                     let (lines, body_at) = anchored(Vec::new(), body, rows);
+                    assert_eq!(lines.len(), rows);
+                    assert!(body_at <= rows);
                     let count = count(search.selected(), search.count());
                     framed(buffer, full, chain.title(), &count, lines);
                     spots.extend(
@@ -1968,18 +2000,21 @@ impl Picker {
             self.error = Some(why);
             return Picked::Nothing;
         }
-        if let Some(chained) = Chain::of(&self.palette.context, action) {
-            match chained {
-                Ok((chain, aimed)) => {
-                    let on = self.palette.context.machine().clone();
-                    if let Some(dir) = chain.skills_dir() {
-                        self.ask_skills(on.clone(), dir.clone(), self.palette.agent.harness());
-                    }
-                    self.stage = Stage::Chain { chain, on, aimed };
+        match Chain::of(&self.palette.context, action) {
+            ChainOffer::Chain(boxed) => {
+                let (chain, aimed) = *boxed;
+                let on = self.palette.context.machine().clone();
+                if let Some(dir) = chain.skills_dir() {
+                    self.ask_skills(on.clone(), dir.clone(), self.palette.agent.harness());
                 }
-                Err(why) => self.error = Some(why),
+                self.stage = Stage::Chain { chain, on, aimed };
+                return Picked::Nothing;
             }
-            return Picked::Nothing;
+            ChainOffer::Refused(why) => {
+                self.error = Some(why);
+                return Picked::Nothing;
+            }
+            ChainOffer::None => {}
         }
         Picked::Menu {
             context: self.palette.context.clone(),
@@ -7356,6 +7391,11 @@ mod tests {
                 origin: Origin::Views,
             }
         );
+        assert_eq!(
+            keyed_action(&picker).0,
+            "Search skills…",
+            "clicking a skill resets stage back to palette search like Enter"
+        );
 
         let worktree_palette = Palette {
             context: Context::of_worktree(
@@ -7458,5 +7498,30 @@ mod tests {
         typed(&mut picker, "zzz");
         assert!(said(&picker).contains("no match"));
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+    }
+
+    #[test]
+    fn rapid_tab_switches_coalesce_pending_skills_asks() {
+        let mut picker = palette(Origin::Views);
+        let _ = picker.asks();
+        opened_skill_search(&mut picker);
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::Pi)
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::Antigravity)
+        );
+        assert_eq!(
+            picker.asks(),
+            [Ask::Skills {
+                on: Machine::Local,
+                dir: directory("/home/you/fix"),
+                agent: agents::Harness::Antigravity,
+                ask: 3,
+            }],
+            "queued obsolete skills asks are replaced by the latest ask"
+        );
     }
 }

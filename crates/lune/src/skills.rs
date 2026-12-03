@@ -2,11 +2,15 @@ use luned::Directory;
 pub use luned::skills::{Name, Runs, Skill};
 
 use crate::agents::Harness;
-use crate::fuzzy::{Fuzzy, Score, Typos};
+use crate::fuzzy::{Fuzzy, Score, TERM_BYTES_MAX, Typos};
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
+
+const PASTE_CHARS_MAX: usize = TERM_BYTES_MAX * 4;
+
+const _: () = assert!(PASTE_CHARS_MAX >= TERM_BYTES_MAX);
 
 pub fn read(on: &Machine, dir: &Directory, harness: Harness) -> Result<Vec<Skill>, String> {
     Luned::on(on, reach::ANSWER).and_then(|mut luned| luned.skills(dir, harness))
@@ -115,13 +119,28 @@ impl Search {
     }
 
     pub fn push(&mut self, c: char) {
+        assert!(self.term.len() <= TERM_BYTES_MAX);
+        if c.is_control() || self.term.len().saturating_add(c.len_utf8()) > TERM_BYTES_MAX {
+            return;
+        }
         self.term.push(c);
+        assert!(self.term.len() <= TERM_BYTES_MAX);
         self.narrow();
     }
 
     pub fn push_str(&mut self, text: &str) {
+        assert!(self.term.len() <= TERM_BYTES_MAX);
         let before = self.term.len();
-        self.term.extend(text.chars().filter(|c| !c.is_control()));
+        for c in text.chars().take(PASTE_CHARS_MAX) {
+            if c.is_control() {
+                continue;
+            }
+            if self.term.len().saturating_add(c.len_utf8()) > TERM_BYTES_MAX {
+                break;
+            }
+            self.term.push(c);
+        }
+        assert!(self.term.len() <= TERM_BYTES_MAX);
         if self.term.len() != before {
             self.narrow();
         }
@@ -152,6 +171,8 @@ impl Search {
         let Skills::Found(skills) = &self.skills else {
             self.found.clear();
             self.selected = 0;
+            assert_eq!(self.found.len(), 0);
+            assert_eq!(self.selected, 0);
             return;
         };
         let term = self.term.as_str();
@@ -188,6 +209,8 @@ impl Search {
         found.sort_by(|(a, one), (b, other)| b.cmp(a).then(one.at.cmp(&other.at)));
         self.found = found.into_iter().map(|(_, found)| found).collect();
         self.selected = 0;
+        assert!(self.found.len() <= skills.len());
+        assert_eq!(self.selected, 0);
     }
 }
 
@@ -262,5 +285,19 @@ mod tests {
         assert_eq!(search.count(), 0);
         assert_eq!(search.selected(), None);
         assert!(search.chosen().is_none());
+    }
+
+    #[test]
+    fn search_bounds_typed_and_pasted_terms_to_term_bytes_max() {
+        let mut search = Search::new(Directory::parse("/w/lune".to_owned()).unwrap());
+        let flood = format!("{}{}", "\n".repeat(PASTE_CHARS_MAX), "ignored");
+        search.push_str(&flood);
+        assert_eq!(search.term(), "");
+
+        let oversized = "a".repeat(TERM_BYTES_MAX + 32);
+        search.push_str(&oversized);
+        assert_eq!(search.term().len(), TERM_BYTES_MAX);
+        search.push('z');
+        assert_eq!(search.term().len(), TERM_BYTES_MAX);
     }
 }

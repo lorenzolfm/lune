@@ -148,6 +148,14 @@ const GAP: usize = 2;
 
 const SEARCH_ROWS: usize = 8;
 
+const TYPED_BYTES_MAX: usize = 16 * 1024;
+
+const PASTE_CHARS_MAX: usize = TYPED_BYTES_MAX * 4;
+
+const _: () = assert!(SEARCH_ROWS > 0);
+const _: () = assert!(TYPED_BYTES_MAX > projects::NAME_CHARS_MAX);
+const _: () = assert!(PASTE_CHARS_MAX >= TYPED_BYTES_MAX);
+
 const FLOATING: (usize, usize) = (24, 62);
 
 const TACKLE: &str = "Tackle";
@@ -827,6 +835,13 @@ pub enum ChainTarget {
     Worktree { place: WorktreePlace, name: String },
 }
 
+#[derive(Debug)]
+pub enum ChainOffer {
+    Chain(Box<(Chain, ChainTarget)>),
+    Refused(String),
+    None,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Says<'a> {
     Hint(&'static str),
@@ -841,6 +856,7 @@ pub enum ChainBody<'a> {
 
 impl Chain {
     fn new(typing: Typing, typed: String) -> Chain {
+        assert!(typed.len() <= TYPED_BYTES_MAX);
         Chain(ChainStep::Typing {
             typing,
             typed,
@@ -848,7 +864,7 @@ impl Chain {
         })
     }
 
-    fn skills(where_in: &SkillsIn<'_>) -> Result<Chain, String> {
+    fn skills(where_in: &SkillsIn<'_>) -> Result<(Chain, Directory), String> {
         let (place, dir) = match *where_in {
             SkillsIn::View(row) => {
                 let beside = row.beside()?;
@@ -860,15 +876,19 @@ impl Chain {
                 worktree.folder.clone(),
             ),
         };
-        Ok(Chain(ChainStep::Skills {
+        let chain = Chain(ChainStep::Skills {
             place,
-            search: Search::new(dir),
-        }))
+            search: Search::new(dir.clone()),
+        });
+        Ok((chain, dir))
     }
 
     #[must_use]
-    pub fn of(context: &Context, action: Action) -> Option<Result<(Chain, ChainTarget), String>> {
-        Chain::offered(&context.offer(action)?)
+    pub fn of(context: &Context, action: Action) -> ChainOffer {
+        match context.offer(action) {
+            Some(offer) => Chain::offered(&offer),
+            None => ChainOffer::None,
+        }
     }
 
     #[must_use]
@@ -897,6 +917,7 @@ impl Chain {
         }
     }
 
+    #[must_use]
     pub fn refind(&mut self) -> Option<&Directory> {
         let ChainStep::Skills { search, .. } = &mut self.0 else {
             return None;
@@ -905,11 +926,10 @@ impl Chain {
         Some(search.dir())
     }
 
-    pub fn found(&mut self, skills: Result<Vec<crate::skills::Skill>, String>) -> bool {
-        let ChainStep::Skills { search, .. } = &mut self.0 else {
-            return false;
-        };
-        search.fill(skills)
+    pub fn found(&mut self, skills: Result<Vec<crate::skills::Skill>, String>) {
+        if let ChainStep::Skills { search, .. } = &mut self.0 {
+            let _ = search.fill(skills);
+        }
     }
 
     pub fn scroll(&mut self, by: isize) {
@@ -918,6 +938,7 @@ impl Chain {
         }
     }
 
+    #[must_use]
     pub fn pick(&mut self, name: &Name, on: &Machine, harness: Harness) -> Option<Done> {
         let ChainStep::Skills { place, search } = &mut self.0 else {
             return None;
@@ -933,27 +954,28 @@ impl Chain {
         Some(start_skill(harness, on, place, chosen).unwrap_or_else(Done::Wrong))
     }
 
-    fn offered(offer: &Offer<'_>) -> Option<Result<(Chain, ChainTarget), String>> {
+    fn offered(offer: &Offer<'_>) -> ChainOffer {
         match offer {
-            Offer::SearchSkills(where_in) => {
-                Some(Chain::skills(where_in).map(|chain| (chain, ChainTarget::Palette)))
-            }
-            Offer::NewWorktree(project) => Some(Ok((
+            Offer::SearchSkills(where_in) => match Chain::skills(where_in) {
+                Ok((chain, _dir)) => ChainOffer::Chain(Box::new((chain, ChainTarget::Palette))),
+                Err(why) => ChainOffer::Refused(why),
+            },
+            Offer::NewWorktree(project) => ChainOffer::Chain(Box::new((
                 Chain::branch(project.id()),
                 ChainTarget::Project((*project).clone()),
             ))),
-            Offer::RenameProject(project) => Some(Ok((
+            Offer::RenameProject(project) => ChainOffer::Chain(Box::new((
                 Chain::rename(Renames::Project(project.id())),
                 ChainTarget::Project((*project).clone()),
             ))),
-            Offer::RenameWorktree(worktree) => Some(Ok((
+            Offer::RenameWorktree(worktree) => ChainOffer::Chain(Box::new((
                 Chain::rename(Renames::Worktree(worktree.place.worktree)),
                 ChainTarget::Worktree {
                     place: worktree.place.clone(),
                     name: worktree.name.clone(),
                 },
             ))),
-            Offer::Typed(typing) => Some(Ok((
+            Offer::Typed(typing) => ChainOffer::Chain(Box::new((
                 Chain::new(typing.clone(), String::new()),
                 ChainTarget::Palette,
             ))),
@@ -983,7 +1005,7 @@ impl Chain {
             | Offer::FileIssue(_)
             | Offer::Log(_)
             | Offer::Unread(..)
-            | Offer::Quit => None,
+            | Offer::Quit => ChainOffer::None,
         }
     }
 
@@ -1054,7 +1076,17 @@ impl Chain {
     pub fn paste(&mut self, text: &str) {
         match &mut self.0 {
             ChainStep::Typing { typed, wrong, .. } => {
-                typed.extend(text.chars().filter(|c| !c.is_control()));
+                assert!(typed.len() <= TYPED_BYTES_MAX);
+                for c in text.chars().take(PASTE_CHARS_MAX) {
+                    if c.is_control() {
+                        continue;
+                    }
+                    if typed.len().saturating_add(c.len_utf8()) > TYPED_BYTES_MAX {
+                        break;
+                    }
+                    typed.push(c);
+                }
+                assert!(typed.len() <= TYPED_BYTES_MAX);
                 *wrong = None;
             }
             ChainStep::Skills { search, .. } => search.push_str(text),
@@ -1105,6 +1137,7 @@ enum Typed {
 }
 
 fn type_key(key: &KeyEvent, typed: &mut String) -> Typed {
+    assert!(typed.len() <= TYPED_BYTES_MAX);
     if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
         return Typed::Close;
     }
@@ -1120,7 +1153,10 @@ fn type_key(key: &KeyEvent, typed: &mut String) -> Typed {
         }
         KeyCode::Enter => Typed::Enter,
         KeyCode::Char(c) => {
-            typed.push(c);
+            if !c.is_control() && typed.len().saturating_add(c.len_utf8()) <= TYPED_BYTES_MAX {
+                typed.push(c);
+            }
+            assert!(typed.len() <= TYPED_BYTES_MAX);
             Typed::Typing
         }
         _ => Typed::Typing,
@@ -2031,6 +2067,7 @@ fn start_skill(
     place: &Resolves,
     skill: &str,
 ) -> Result<Done, String> {
+    assert!(!skill.is_empty(), "a started skill has a non-empty name");
     let argv = agents::on_skill(harness, skill, None);
     let opens = Opens::Command(argv.map_err(|why| format!("menu: {skill}: {why}"))?);
     match place {
@@ -2666,11 +2703,7 @@ impl InteractiveMenu {
         let wrong = |reason: String| Did::Closed(Done::Wrong(reason));
         let did = match offer {
             Offer::SearchSkills(where_in) => match Chain::skills(&where_in) {
-                Ok(chain) => {
-                    let dir = chain
-                        .skills_dir()
-                        .expect("a skills chain has a directory")
-                        .clone();
+                Ok((chain, dir)) => {
                     let wants = Wants::Skills {
                         dir,
                         agent: keys.agent.harness(),
@@ -3240,11 +3273,14 @@ impl InteractiveMenu {
                         (Hint::Enter, chain.enter()),
                         (Hint::Esc, "Back"),
                     ];
-                    let listing = body_room.checked_sub(1).filter(|room| *room > 1);
-                    let (mut body, skills) =
-                        search_lines(search, width, listing.unwrap_or(body_room));
+                    let (search_rows_max, show_agent) = if body_room > 2 {
+                        (body_room - 1, true)
+                    } else {
+                        (body_room, false)
+                    };
+                    let (mut body, skills) = search_lines(search, width, search_rows_max);
                     spots = skills;
-                    if listing.is_some() {
+                    if show_agent {
                         spots.add(
                             body.len(),
                             0..width,
@@ -4794,9 +4830,13 @@ pub fn keyed(width: usize, keys: &[(Hint, &str)]) -> (Line<'static>, Spots<KeyEv
 }
 
 #[must_use]
-pub fn skill_list(search: &Search, width: usize, room: usize) -> (Vec<Line<'static>>, Spots<Name>) {
+pub fn skill_list(
+    search: &Search,
+    width: usize,
+    rows_max: usize,
+) -> (Vec<Line<'static>>, Spots<Name>) {
     let mut spots = Spots::default();
-    if room == 0 {
+    if rows_max == 0 {
         return (Vec::new(), spots);
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
@@ -4812,37 +4852,48 @@ pub fn skill_list(search: &Search, width: usize, room: usize) -> (Vec<Line<'stat
         let note = Line::styled(format!(" {}", sidebar::cut(&note, inner)), style);
         return (vec![note], spots);
     }
-    let selected = search.selected().unwrap_or(0);
-    let start = (selected + 1).saturating_sub(room);
-    let shown = search.found().enumerate().skip(start).take(room);
-    let mut lines = Vec::new();
-    for (at, (skill, hits)) in shown {
+    let selected_index = search
+        .selected()
+        .expect("non-empty skill search has a selected row");
+    assert!(selected_index < search.count());
+    let start_index = (selected_index + 1).saturating_sub(rows_max);
+    let shown = search.found().enumerate().skip(start_index).take(rows_max);
+    let mut lines = Vec::with_capacity(rows_max.min(search.count()));
+    for (at_index, (skill, hits)) in shown {
         spots.add(lines.len(), 0..width, skill.name.clone());
         lines.push(skill_line(
             skill.name.as_str(),
             &skill.description,
             hits,
-            at == selected,
+            at_index == selected_index,
             width,
         ));
     }
+    assert_ne!(lines.len(), 0);
+    assert!(lines.len() <= rows_max);
     (lines, spots)
 }
 
-fn search_lines(search: &Search, width: usize, room: usize) -> (Vec<Line<'static>>, Spots<Choice>) {
-    let Some(list) = room.checked_sub(1) else {
+fn search_lines(
+    search: &Search,
+    width: usize,
+    rows_max: usize,
+) -> (Vec<Line<'static>>, Spots<Choice>) {
+    let Some(list_rows_max) = rows_max.checked_sub(1) else {
         return (Vec::new(), Spots::default());
     };
-    let total = match search.skills() {
+    let skills_count = match search.skills() {
         Skills::Found(skills) => skills.len(),
         Skills::Finding | Skills::Failed(_) => 0,
     };
-    let list = total.clamp(1, SEARCH_ROWS).min(list);
-    let (body, spots) = skill_list(search, width, list);
-    let mut lines = Vec::with_capacity(1 + list);
+    let list_rows = skills_count.clamp(1, SEARCH_ROWS).min(list_rows_max);
+    let (body, spots) = skill_list(search, width, list_rows);
+    assert!(body.len() <= list_rows);
+    let mut lines = Vec::with_capacity(1 + list_rows);
     lines.push(sidebar::query(search.term(), width));
     lines.extend(body);
-    lines.resize(1 + list, Line::default());
+    lines.resize(1 + list_rows, Line::default());
+    assert_eq!(lines.len(), 1 + list_rows);
     (lines, spots.map(Choice::Skill).down(1))
 }
 
@@ -6594,6 +6645,18 @@ mod tests {
             .words()
             .to_vec();
         assert_eq!(done, beside_row(command));
+    }
+
+    #[test]
+    fn chain_paste_bounds_typed_input_to_typed_bytes_max() {
+        let mut chain = Chain::branch(ProjectId::of(1).unwrap());
+        let oversized = format!("\n{}\t", "x".repeat(TYPED_BYTES_MAX + 64));
+        chain.paste(&oversized);
+        assert_eq!(chain.typed().len(), TYPED_BYTES_MAX);
+        let Chained::Stays(chain) = chain.key(&char('z'), &Machine::Local, CLAUDE) else {
+            panic!("typing past TYPED_BYTES_MAX keeps the chain open");
+        };
+        assert_eq!(chain.typed().len(), TYPED_BYTES_MAX);
     }
 
     #[test]

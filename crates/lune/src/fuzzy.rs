@@ -6,7 +6,9 @@ pub type Score = u16;
 
 const TYPED_PER_TYPO: usize = 4;
 
-const TERM_BYTES_MAX: usize = 256;
+pub const TERM_BYTES_MAX: usize = 256;
+
+const _: () = assert!(TERM_BYTES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typos {
