@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod diff;
 pub mod git;
 pub mod github;
+pub mod grapheme;
 pub mod machine;
 pub mod made;
 pub mod moonlight;

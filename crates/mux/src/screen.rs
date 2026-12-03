@@ -1,4 +1,6 @@
 mod answering;
+#[cfg(test)]
+mod fuzz;
 mod input;
 
 use std::cell::RefCell;
@@ -23,6 +25,7 @@ use libghostty_vt::terminal::ScrollViewport;
 use libghostty_vt::{Error, RenderState, Terminal};
 use lune_protocol::CLIPBOARD_BYTES_MAX;
 use lune_protocol::clipboard::ClipboardText;
+pub use lune_protocol::grapheme::Grapheme;
 
 pub use libghostty_vt::color::Rgb as RgbColor;
 pub use libghostty_vt::render::CursorVisualStyle as CursorShape;
@@ -63,8 +66,8 @@ pub const SCROLLBACK_BYTES_NONE: usize = 0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Glyph {
     Blank,
-    Narrow(String),
-    Wide(String),
+    Narrow(Grapheme),
+    Wide(Grapheme),
 }
 
 impl Glyph {
@@ -787,6 +790,25 @@ fn lines(
     Ok(lines)
 }
 
+enum CellGlyph {
+    None,
+    One(Glyph),
+    TwoBlanks,
+}
+
+fn cell_style(cell: &CellIteration<'static, '_>) -> Result<Style, Error> {
+    let raw = cell.raw_cell()?;
+    let mut style = cell.style()?;
+    match raw.content_tag()? {
+        CellContentTag::BgColorPalette => {
+            style.bg_color = StyleColor::Palette(raw.bg_color_palette()?);
+        }
+        CellContentTag::BgColorRgb => style.bg_color = StyleColor::Rgb(raw.bg_color_rgb()?),
+        CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {}
+    }
+    Ok(style)
+}
+
 fn line(
     cells: &mut CellIteration<'static, '_>,
     column_count: usize,
@@ -808,34 +830,45 @@ fn line(
         );
         spacer_owed = wide == CellWide::Wide;
         let glyph = match wide {
-            CellWide::Narrow if text.is_empty() => Some(Glyph::Blank),
-            CellWide::Narrow => Some(Glyph::Narrow(text)),
+            CellWide::Narrow => match Grapheme::sanitized(text) {
+                None => CellGlyph::One(Glyph::Blank),
+                Some(grapheme) => CellGlyph::One(Glyph::Narrow(grapheme)),
+            },
             CellWide::Wide => {
                 assert!(!text.is_empty(), "a wide cell that shows nothing");
-                Some(Glyph::Wide(text))
+                match Grapheme::sanitized(text) {
+                    None => CellGlyph::TwoBlanks,
+                    Some(grapheme) => CellGlyph::One(Glyph::Wide(grapheme)),
+                }
             }
             CellWide::SpacerTail => {
                 assert!(text.is_empty(), "a spacer that shows {text:?}");
-                None
+                CellGlyph::None
             }
             CellWide::SpacerHead => {
                 assert_eq!(column + 1, column_count, "padding in column {column}");
                 assert!(text.is_empty(), "padding that shows {text:?}");
                 padded = true;
-                None
+                CellGlyph::None
             }
         };
-        if let Some(glyph) = glyph {
-            let raw = cell.raw_cell()?;
-            let mut style = cell.style()?;
-            match raw.content_tag()? {
-                CellContentTag::BgColorPalette => {
-                    style.bg_color = StyleColor::Palette(raw.bg_color_palette()?);
-                }
-                CellContentTag::BgColorRgb => style.bg_color = StyleColor::Rgb(raw.bg_color_rgb()?),
-                CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {}
+        match glyph {
+            CellGlyph::None => {}
+            CellGlyph::One(glyph) => {
+                let style = cell_style(cell)?;
+                kept.push(Cell { glyph, style });
             }
-            kept.push(Cell { glyph, style });
+            CellGlyph::TwoBlanks => {
+                let style = cell_style(cell)?;
+                kept.push(Cell {
+                    glyph: Glyph::Blank,
+                    style,
+                });
+                kept.push(Cell {
+                    glyph: Glyph::Blank,
+                    style,
+                });
+            }
         }
         column += 1;
     }
@@ -900,11 +933,11 @@ mod tests {
     }
 
     fn narrow(text: &str) -> Glyph {
-        Glyph::Narrow(text.to_owned())
+        Glyph::Narrow(Grapheme::new(text.to_owned()).unwrap())
     }
 
     fn wide(text: &str) -> Glyph {
-        Glyph::Wide(text.to_owned())
+        Glyph::Wide(Grapheme::new(text.to_owned()).unwrap())
     }
 
     #[test]
@@ -1747,5 +1780,36 @@ mod tests {
         let over = "AAAA".repeat((CLIPBOARD_BYTES_MAX / 3) + 2);
         let huge = format!("\x1b]52;c;{over}\x07");
         assert_eq!(screen.write(huge.as_bytes()).unwrap().copied, None);
+    }
+
+    #[test]
+    fn control_characters_in_cells_never_reach_a_glyph_or_frame() {
+        let mut screen = screen(12, 1);
+        let bytes = "\x1b[44m\x7fa\u{0080}\u{009b}b中\x7f👍\u{0080}";
+        assert_eq!(answered(&mut screen, bytes.as_bytes()), b"");
+        let drawn = screen.drawn().unwrap();
+        let cells = drawn.view().lines()[0].cells();
+        for cell in cells {
+            match &cell.glyph {
+                Glyph::Blank => {}
+                Glyph::Narrow(text) | Glyph::Wide(text) => {
+                    assert_ne!(text.as_str(), "");
+                    assert!(
+                        !text.chars().any(char::is_control),
+                        "cell kept control character in {text:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(cells[0].glyph, Glyph::Blank);
+        assert!(matches!(
+            cells[0].style.bg_color,
+            StyleColor::Palette(index) if index.0 == 4
+        ));
+        assert_eq!(cells[1].glyph, narrow("a"));
+        assert!(cells.iter().any(|cell| cell.glyph == wide("中")));
+        assert!(cells.iter().any(|cell| cell.glyph == wide("👍")));
+        let wire = crate::frame::line_said(&drawn.view().lines()[0]);
+        assert_eq!(wire.glyphs.len(), cells.len());
     }
 }
