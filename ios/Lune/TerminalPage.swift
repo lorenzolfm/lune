@@ -23,13 +23,12 @@ private enum SizeMode {
     case wantPhone
     case opening(SizeHold)
     case holding(SizeHold)
-    case desktop(notice: String?)
-    case unsupported
+    case desktop, takenBack, dropped, unsupported
 
     var wantsPhone: Bool {
         switch self {
         case .wantPhone, .opening, .holding: true
-        case .desktop, .unsupported: false
+        case .desktop, .takenBack, .dropped, .unsupported: false
         }
     }
 
@@ -38,17 +37,24 @@ private enum SizeMode {
     var activeHold: SizeHold? {
         switch self {
         case .opening(let hold), .holding(let hold): hold
-        case .wantPhone, .desktop, .unsupported: nil
+        case .wantPhone, .desktop, .takenBack, .dropped, .unsupported: nil
         }
     }
 
-    var notice: String? { if case .desktop(let notice) = self { notice } else { nil } }
+    var notice: String? { if case .takenBack = self { "Desktop took back control" } else { nil } }
 
     var toggled: SizeMode? {
         switch self {
-        case .wantPhone, .opening, .holding: .desktop(notice: nil)
-        case .desktop: .wantPhone
+        case .wantPhone, .opening, .holding: .desktop
+        case .desktop, .takenBack, .dropped: .wantPhone
         case .unsupported: nil
+        }
+    }
+
+    var retried: SizeMode {
+        switch self {
+        case .dropped, .unsupported: .wantPhone
+        case .wantPhone, .opening, .holding, .desktop, .takenBack: self
         }
     }
 }
@@ -162,7 +168,10 @@ struct TerminalPage: View {
             } description: {
                 Text(why)
             } actions: {
-                Button("Retry") { opens += 1 }
+                Button("Retry") {
+                    sizeMode = sizeMode.retried
+                    opens += 1
+                }
             }
         }
     }
@@ -207,7 +216,7 @@ struct TerminalPage: View {
         do {
             return try luned.holdSize(place.terminal, size: cells)
         } catch {
-            sizeMode = .desktop(notice: nil)
+            sizeMode = .dropped
             failed = reason(error)
             return nil
         }
@@ -224,16 +233,12 @@ struct TerminalPage: View {
 
     private func endSizeHold(_ end: HoldEnd) {
         switch end {
-        case .takenBack:
-            sizeMode = .desktop(notice: "Desktop took back control")
-        case .unsupported:
-            sizeMode = .unsupported
-        case .closed:
-            sizeMode = .desktop(notice: nil)
-        case .released:
-            break
+        case .takenBack: sizeMode = .takenBack
+        case .unsupported: sizeMode = .unsupported
+        case .closed: sizeMode = .dropped
+        case .released: break
         case .lost(let why), .refused(let why):
-            sizeMode = .desktop(notice: nil)
+            sizeMode = .dropped
             failed = why
         }
     }

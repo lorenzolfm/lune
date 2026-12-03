@@ -5356,6 +5356,12 @@ impl Layouts {
                     known.heard = Heard::Seen;
                     if size.is_some() {
                         known.settled = size;
+                        if matches!(
+                            known.sizing,
+                            TerminalSizing::Restoring(wanted) if size == Some(wanted)
+                        ) {
+                            known.sizing = TerminalSizing::Desktop;
+                        }
                     }
                 }
                 Some(_) | None => {
@@ -6055,13 +6061,11 @@ impl Layouts {
             }
             sized_terminals.insert(terminal);
             if known.settled == Some(wanted) {
-                known.sizing = TerminalSizing::Desktop;
                 continue;
             }
             sizes_asked += 1;
             if errands.size(known.key, wanted) {
                 known.settled = Some(wanted);
-                known.sizing = TerminalSizing::Desktop;
             } else {
                 let id = known.key.id;
                 troubles.say(format!("terminal {id} is not sized: {}", errands::UNTAKEN));
@@ -8040,7 +8044,7 @@ mod tests {
     fn size_hold_rejects_departed_caller_and_settle_reaps_closed_hold_stream() {
         let scratch = tempfile::tempdir().unwrap();
         let file = scratch.path().join("lune").join("projects");
-        let (core, _told) = mpsc::sync_channel(64);
+        let (core, told) = mpsc::sync_channel(64);
         let (follower, _woken) = mpsc::sync_channel(1);
         let mut layouts = unkept_layouts(core.clone(), follower);
         layouts.store = projects::store_at(Ok(file), core);
@@ -8136,6 +8140,33 @@ mod tests {
             layouts.active_size_holds(),
             0,
             "settle reaps a hold whose response channel closed"
+        );
+        assert!(
+            matches!(
+                layouts.known[&terminal].sizing,
+                TerminalSizing::Restoring(size) if size == UNSHOWN_SIZE
+            ),
+            "restore stays pending until lune-mux confirms the restored size"
+        );
+        layouts.known.get_mut(&terminal).unwrap().settled = None;
+        layouts.settle();
+        assert_eq!(
+            layouts.known[&terminal].settled,
+            Some(UNSHOWN_SIZE),
+            "a failed restore retries on the next settle"
+        );
+        let mut confirmed = running(None, Some(Doing::Ready));
+        confirmed.tag = tag(view);
+        confirmed.size = Some(UNSHOWN_SIZE);
+        drop(told);
+        layouts.heard_listed(TerminalsListed {
+            terminals: BTreeMap::from([(key, confirmed)]),
+            whole: true,
+            since: Instant::now(),
+        });
+        assert!(
+            matches!(layouts.known[&terminal].sizing, TerminalSizing::Desktop),
+            "confirming the restored size in lune-mux returns the terminal to Desktop sizing"
         );
 
         let (out5, mut rx5) = answers::channel(HOLD_ANSWERS_MAX);
