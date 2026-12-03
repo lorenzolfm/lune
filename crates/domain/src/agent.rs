@@ -710,8 +710,8 @@ const ANTIGRAVITY_TOPICS: TopicSource = TopicSource::Transcript {
     terminal_title: false,
 };
 
-const CODEX_TOPICS: TopicSource = TopicSource::No {
-    why: "Codex's rollouts are not read by luned yet",
+const CODEX_TOPICS: TopicSource = TopicSource::Transcript {
+    terminal_title: false,
 };
 
 const CODEX_FLOWS: Flows = Flows::No {
@@ -999,18 +999,20 @@ mod tests {
                 "{harness:?}: says why its transcript is unread exactly when it has none"
             );
         }
-        assert_eq!(
-            Harness::Codex.topics().unread_why(),
-            Some("Codex's rollouts are not read by luned yet")
-        );
+        assert_eq!(Harness::Codex.topics().unread_why(), None);
         assert!(Harness::ClaudeCode.topics().has_transcript());
         assert!(Harness::ClaudeCode.topics().has_terminal_title());
         assert!(Harness::Antigravity.topics().has_transcript());
         assert!(!Harness::Antigravity.topics().has_terminal_title());
         assert!(Harness::Pi.topics().has_transcript());
         assert!(!Harness::Pi.topics().has_terminal_title());
-        assert!(!Harness::Codex.topics().has_transcript());
+        assert!(Harness::Codex.topics().has_transcript());
         assert!(!Harness::Codex.topics().has_terminal_title());
+        assert_eq!(
+            TopicSource::No { why: "not yet" }.unread_why(),
+            Some("not yet")
+        );
+        assert!(TopicSource::TerminalTitle.unread_why().is_some());
         assert!(!TopicSource::No { why: "" }.gap_explained());
         assert!(!TopicSource::No { why: "   \t\n" }.gap_explained());
     }

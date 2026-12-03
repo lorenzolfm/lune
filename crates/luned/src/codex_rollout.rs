@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::resume::trust;
 use crate::statuses::SOURCE_AGENTS_MAX;
+use crate::transcripts::Folder;
 use crate::watch::Troubles;
 
 const SESSIONS: &str = "sessions";
@@ -77,17 +78,13 @@ fn day_made(session: &str) -> Option<i64> {
 type Listed = Result<Vec<PathBuf>, String>;
 
 fn listed(sessions: &Path, epoch_day: i64) -> Listed {
+    assert!(!sessions.as_os_str().is_empty(), "sessions folder is named");
     let date = civil(epoch_day);
     let folder = sessions
         .join(format!("{:04}", date.year))
         .join(format!("{:02}", date.month))
         .join(format!("{:02}", date.day));
-    let unread = |error: io::Error| {
-        format!(
-            "{} is unread, for what Codex tells: {error}",
-            folder.display()
-        )
-    };
+    let unread = |error: io::Error| format!("{}: {error}", folder.display());
     let entries = match fs::read_dir(&folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -99,42 +96,90 @@ fn listed(sessions: &Path, epoch_day: i64) -> Listed {
     }
     if files.len() > DAY_ROLLOUTS_MAX {
         return Err(format!(
-            "{} holds more than {DAY_ROLLOUTS_MAX} files, and is unread for what Codex tells",
+            "{} holds more than {DAY_ROLLOUTS_MAX} files, so lune reads no further",
             folder.display()
         ));
     }
+    files.sort();
+    assert!(files.len() <= DAY_ROLLOUTS_MAX);
     Ok(files)
 }
 
-fn rollout_of(
-    sessions: &Path,
-    session: &str,
-    days: &mut HashMap<i64, Listed>,
-) -> Result<Option<PathBuf>, String> {
-    let Some(made) = day_made(session) else {
-        return Ok(None);
-    };
-    let ending = format!("-{session}.jsonl");
-    let sought: [i64; DAYS_SOUGHT] = [made, made - 1, made + 1];
-    for epoch_day in sought {
-        let files = days
-            .entry(epoch_day)
-            .or_insert_with(|| listed(sessions, epoch_day));
-        let files = match files {
-            Ok(files) => files,
-            Err(why) => return Err(why.clone()),
-        };
-        assert!(files.len() <= DAY_ROLLOUTS_MAX);
-        let written = files.iter().find(|file| {
-            file.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&ending))
-        });
-        if let Some(written) = written {
-            return Ok(Some(written.clone()));
+pub(crate) struct DayCache {
+    sessions: PathBuf,
+    days: HashMap<i64, Listed>,
+}
+
+impl DayCache {
+    pub(crate) fn in_codex(codex: &Folder) -> Self {
+        Self::in_sessions(codex.join(SESSIONS))
+    }
+
+    fn in_sessions(sessions: PathBuf) -> Self {
+        assert!(!sessions.as_os_str().is_empty(), "sessions folder is named");
+        Self {
+            sessions,
+            days: HashMap::new(),
         }
     }
-    Ok(None)
+
+    pub(crate) fn rollout_of(&mut self, session: &str) -> Result<Option<PathBuf>, String> {
+        let Some(made) = day_made(session) else {
+            return Ok(None);
+        };
+        let ending = format!("-{session}.jsonl");
+        let sought: [i64; DAYS_SOUGHT] = [made, made - 1, made + 1];
+        let mut unread: Option<String> = None;
+        for epoch_day in sought {
+            let files = self
+                .days
+                .entry(epoch_day)
+                .or_insert_with(|| listed(&self.sessions, epoch_day));
+            let files = match files {
+                Ok(files) => files,
+                Err(why) => {
+                    unread.get_or_insert_with(|| why.clone());
+                    continue;
+                }
+            };
+            assert!(files.len() <= DAY_ROLLOUTS_MAX);
+            for file in &*files {
+                let matches = file
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&ending));
+                if !matches {
+                    continue;
+                }
+                match fs::metadata(file) {
+                    Ok(metadata) if metadata.is_file() => {
+                        assert!(
+                            file.starts_with(&self.sessions),
+                            "rollout stays within sessions folder"
+                        );
+                        return Ok(Some(file.clone()));
+                    }
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::NotFound | ErrorKind::NotADirectory
+                        ) => {}
+                    Err(error) => {
+                        unread.get_or_insert_with(|| format!("{}: {error}", file.display()));
+                    }
+                }
+            }
+        }
+        match unread {
+            Some(why) => Err(why),
+            None => Ok(None),
+        }
+    }
+
+    fn days_cached(&self) -> usize {
+        self.days.len()
+    }
 }
 
 #[derive(Deserialize)]
@@ -354,9 +399,9 @@ impl Rollouts {
         }
     }
 
-    fn follow(&mut self, session: &str, days: &mut HashMap<i64, Listed>) -> Option<&mut Rollout> {
+    fn follow(&mut self, session: &str, cache: &mut DayCache) -> Option<&mut Rollout> {
         if !self.followed.contains_key(session) {
-            match rollout_of(&self.sessions, session, days) {
+            match cache.rollout_of(session) {
                 Ok(Some(path)) => {
                     self.followed.insert(session.to_owned(), Rollout::of(path));
                 }
@@ -371,13 +416,13 @@ impl Rollouts {
         assert!(sessions.len() <= SOURCE_AGENTS_MAX);
         self.followed
             .retain(|session, _| sessions.contains(&session.as_str()));
-        let mut days: HashMap<i64, Listed> = HashMap::new();
+        let mut cache = DayCache::in_sessions(self.sessions.clone());
         let mut heard: Vec<(String, Option<String>, AgentTelemetry)> = Vec::new();
         for session in sessions {
             if heard.iter().any(|(known, _, _)| known == session) {
                 continue;
             }
-            let Some(rollout) = self.follow(session, &mut days) else {
+            let Some(rollout) = self.follow(session, &mut cache) else {
                 continue;
             };
             match rollout.read_on(READ_BYTES_MAX) {
@@ -412,7 +457,7 @@ impl Rollouts {
             share_windows(drawn);
         }
         self.troubles.done();
-        assert!(days.len() <= DAYS_SOUGHT * sessions.len());
+        assert!(cache.days_cached() <= DAYS_SOUGHT * sessions.len());
         assert!(self.followed.len() <= sessions.len());
         assert!(heard.len() <= sessions.len());
         heard
@@ -711,5 +756,24 @@ mod tests {
         assert!(why.contains("holds more than"), "{why}");
         assert!(rollouts.telemetry(&[THREAD, OTHER]).contains_key(THREAD));
         assert!(!rollouts.followed.contains_key(OTHER));
+    }
+
+    #[test]
+    fn rollout_of_surfaces_metadata_errors_on_an_unstatable_day_folder() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let codex = scratch.path();
+        let file = rollout(codex, "2026/11/28", THREAD);
+        append(&file, &turn("gpt-6.2-sol", Some("high")));
+        let day = file.parent().unwrap();
+        fs::set_permissions(day, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let codex_folder = Folder::parse(codex.to_owned()).unwrap();
+        let mut cache = DayCache::in_codex(&codex_folder);
+        let error = cache.rollout_of(THREAD).unwrap_err();
+        assert!(error.contains(&file.display().to_string()), "{error}");
+
+        fs::set_permissions(day, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

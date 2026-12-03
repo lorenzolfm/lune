@@ -1,0 +1,170 @@
+{
+  "first_prompt": [
+    {
+      "timestamp": "2026-11-28T20:38:04.100Z",
+      "type": "session_meta",
+      "payload": {
+        "id": "01a223e1-1914-7891-893b-a1ce5b19251a",
+        "cwd": "/w"
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:04.200Z",
+      "type": "turn_context",
+      "payload": {
+        "turn_id": "turn_1",
+        "model": "gpt-6.2-sol",
+        "effort": "high"
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:04.300Z",
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "You are an expert coding assistant."
+          }
+        ]
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:04.400Z",
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "# AGENTS.md instructions for /w\n\nFollow repo conventions."
+          },
+          {
+            "type": "input_text",
+            "text": "<environment_context>\n  <cwd>/w</cwd>\n</environment_context>"
+          }
+        ]
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:05.000Z",
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "fix the sidebar fold"
+          }
+        ]
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:06.000Z",
+      "type": "response_item",
+      "payload": {
+        "type": "reasoning",
+        "encrypted_content": "opaque"
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:06.500Z",
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "assistant",
+        "phase": "commentary",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Inspecting the sidebar fold state."
+          }
+        ]
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:07.000Z",
+      "type": "response_item",
+      "payload": {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"sed -n '1,40p' crates/lune/src/sidebar.rs\"}"
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:07.200Z",
+      "type": "response_item",
+      "payload": {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "fn fold() {}"
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:08.000Z",
+      "type": "response_item",
+      "payload": {
+        "type": "custom_tool_call",
+        "call_id": "call_2",
+        "name": "apply_patch",
+        "input": "*** Begin Patch\n*** Update File: /w/crates/lune/src/sidebar.rs\n@@\n-old\n+new\n*** End Patch"
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:08.200Z",
+      "type": "response_item",
+      "payload": {
+        "type": "custom_tool_call_output",
+        "call_id": "call_2",
+        "output": "patched"
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:09.000Z",
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "assistant",
+        "phase": "final_answer",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Fixed the sidebar fold."
+          }
+        ]
+      }
+    },
+    {
+      "timestamp": "2026-11-28T20:38:09.100Z",
+      "type": "event_msg",
+      "payload": {
+        "type": "task_complete",
+        "last_agent_message": "Fixed the sidebar fold."
+      }
+    }
+  ],
+  "follow_up": [
+    {
+      "timestamp": "2026-11-28T20:39:00.000Z",
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "now align the view tabs"
+          }
+        ]
+      }
+    }
+  ],
+  "expected_first_asked": "fix the sidebar fold",
+  "expected_step": "ran apply_patch: /w/crates/lune/src/sidebar.rs",
+  "expected_follow_up_asked": "now align the view tabs"
+}

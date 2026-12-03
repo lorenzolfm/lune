@@ -20,7 +20,7 @@ use crate::core::{self, Command};
 use crate::process::{self, AgentId};
 use crate::resume::trust;
 use crate::statuses::SOURCE_AGENTS_MAX;
-use crate::transcripts::SessionId;
+use crate::transcripts::{Folder, SessionId};
 use crate::watch::Troubles;
 
 const LOCKS: &str = "thread-writer-locks";
@@ -45,12 +45,12 @@ const _: () = assert!(WRAPPED_MAX > 0);
 const _: () = assert!(WRAPPED_MAX <= SOURCE_AGENTS_MAX);
 
 #[must_use]
-pub fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<Folder> {
     let set = |name| std::env::var_os(name).filter(|value: &OsString| !value.is_empty());
-    set("CODEX_HOME")
+    let path = set("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".codex")))
-        .filter(|folder| folder.is_absolute())
+        .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".codex")))?;
+    Folder::parse(path)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

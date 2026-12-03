@@ -821,16 +821,19 @@ mod tests {
     fn transcript_ends_this_lune_cannot_read_are_said_and_not_dropped_unsaid() {
         use luned::api::transcript_ends_response::TranscriptEnd as Typed;
         let claude = "0b7c5e1a-2f3d-4c6b-9a8e-1d2c3b4a5f60";
-        let codex = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
+        let unknown = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
+        let codex = "01a223e1-1914-7891-893b-a1ce5b19251a";
         let unasked = "9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b";
         let id = |id: &str| SessionId::parse(id).unwrap();
-        let reading = Reading::new(vec![id(claude), id(codex)], TAILS_BYTES / 2).unwrap();
+        let reading =
+            Reading::new(vec![id(claude), id(unknown), id(codex)], TAILS_BYTES / 3).unwrap();
         let typed = |harness: luned::api::Harness| Typed {
             harness: harness.into(),
             lines: "l".to_owned(),
         };
         let typed_ends = HashMap::from([
             (claude.to_owned(), typed(luned::api::Harness::ClaudeCode)),
+            (unknown.to_owned(), typed(luned::api::Harness::Unspecified)),
             (codex.to_owned(), typed(luned::api::Harness::Codex)),
             (unasked.to_owned(), typed(luned::api::Harness::ClaudeCode)),
             ("../x".to_owned(), typed(luned::api::Harness::ClaudeCode)),
@@ -844,7 +847,7 @@ mod tests {
         ]);
         let ends = HashMap::from([(claude.to_owned(), "l".to_owned())]);
         let why_unread = HashMap::from([
-            (codex.to_owned(), "x".repeat(UNREAD_WHY_CHARS * 2)),
+            (unknown.to_owned(), "x".repeat(UNREAD_WHY_CHARS * 2)),
             (claude.to_owned(), "it was not found".to_owned()),
             (unasked.to_owned(), "it was not found".to_owned()),
         ]);
@@ -857,9 +860,11 @@ mod tests {
             &reading,
         );
         let one = TranscriptEnd::Claude(TailLines::new("l".to_owned()).unwrap());
-        assert_eq!(read.len(), 2);
+        let one_codex = TranscriptEnd::Codex(TailLines::new("l".to_owned()).unwrap());
+        assert_eq!(read.len(), 3);
         assert_eq!(read[&id(claude)], Ok(one.clone()));
-        let cut = read[&id(codex)].as_ref().unwrap_err();
+        assert_eq!(read[&id(codex)], Ok(one_codex));
+        let cut = read[&id(unknown)].as_ref().unwrap_err();
         assert_eq!(
             cut,
             &one_line(&"x".repeat(UNREAD_WHY_CHARS * 2), UNREAD_WHY_CHARS)
@@ -872,18 +877,18 @@ mod tests {
                 "{}: harness 99 is one this lune does not know",
                 claude.replace('0', "1")
             ),
-            format!("{codex}: Codex's rollouts are not read by luned yet"),
+            format!("{unknown}: it names no harness"),
             format!("{unasked}: was not asked for"),
             format!("{unasked}: was not asked for"),
         ];
         assert_eq!(unread.notes, unread_said);
         assert_eq!(unread.count, unread_said.len());
 
-        let over_share = TAILS_BYTES / 2 + 1;
+        let over_share = TAILS_BYTES / 3 + 1;
         let ends = [
             (claude.to_owned(), "l".to_owned()),
             ("x".to_owned(), "l".to_owned()),
-            (codex.to_owned(), "x".repeat(over_share)),
+            (unknown.to_owned(), "x".repeat(over_share)),
         ];
         let (ends, typed_ends) = (HashMap::from(ends), HashMap::new());
         let older = TranscriptEndsResponse {
@@ -898,17 +903,17 @@ mod tests {
             vec![
                 "\"x\" names no session".to_owned(),
                 format!(
-                    "{codex}: transcript end: {over_share} bytes, of {} asked for at the most",
-                    TAILS_BYTES / 2
+                    "{unknown}: transcript end: {over_share} bytes, of {} asked for at the most",
+                    TAILS_BYTES / 3
                 ),
             ]
         );
         assert_eq!(unread.count, 2);
 
-        let over_tails = Reading::new(vec![id(claude), id(codex)], TAILS_BYTES / 2).unwrap();
+        let over_tails = Reading::new(vec![id(claude), id(unknown)], TAILS_BYTES / 2).unwrap();
         let ends = HashMap::from([
             (claude.to_owned(), "l".to_owned()),
-            (codex.to_owned(), "x".repeat(TAILS_BYTES + 1)),
+            (unknown.to_owned(), "x".repeat(TAILS_BYTES + 1)),
         ]);
         let (read, unread) = ends_of(
             TranscriptEndsResponse {
@@ -922,7 +927,7 @@ mod tests {
         assert_eq!(
             unread.notes,
             vec![format!(
-                "{codex}: transcript end: {} bytes, of {TAILS_BYTES} at the most",
+                "{unknown}: transcript end: {} bytes, of {TAILS_BYTES} at the most",
                 TAILS_BYTES + 1
             )]
         );

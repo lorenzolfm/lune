@@ -263,18 +263,15 @@ pub async fn serve(
         SWEEP,
     )?;
     let (end, ending) = oneshot::channel();
-    let claude_folder = claude::folder();
-    let agy_folder = agy::folder();
-    let pi_folder = pi::folder();
+    let folders = transcripts::Folders {
+        claude: claude::folder(),
+        agy: agy::folder(),
+        pi: pi::folder(),
+        codex: codex::folder(),
+    };
     let watchers = Arc::new(Watchers::default());
     let owns = Arc::new(AtomicBool::new(false));
-    follow(
-        &core,
-        claim.folder(),
-        claude_folder.clone(),
-        agy_folder.clone(),
-        pi_folder.clone(),
-    )?;
+    follow(&core, claim.folder(), folders.clone())?;
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
         owns.clone(),
@@ -307,11 +304,6 @@ pub async fn serve(
     let folder = claim.folder().to_owned();
     let standing = watchers.standing.subscribe();
     remote::follow(core.clone(), standing, SWEEP, folder, Arc::clone(&bridges))?;
-    let folders = transcripts::Folders {
-        claude: claude_folder,
-        agy: agy_folder,
-        pi: pi_folder,
-    };
     topics::follow(
         core.clone(),
         watchers.shown.subscribe(),
@@ -475,10 +467,14 @@ impl Alone {
 fn follow(
     core: &SyncSender<Command>,
     folder: &Path,
-    claude_folder: Option<PathBuf>,
-    agy_folder: Option<PathBuf>,
-    pi_folder: Option<PathBuf>,
+    folders: transcripts::Folders,
 ) -> io::Result<()> {
+    let transcripts::Folders {
+        claude: claude_folder,
+        agy: agy_folder,
+        pi: pi_folder,
+        codex: codex_folder,
+    } = folders;
     match &claude_folder {
         Some(claude_dir) => {
             let mut files = claude::SessionFiles::new(claude_dir);
@@ -503,7 +499,10 @@ fn follow(
     }
     let any = |_: &Path| true;
     let mode = RecursiveMode::NonRecursive;
-    let mut claude_status_files = claude_status::StatusFiles::new(folder, claude_folder);
+    let mut claude_status_files = claude_status::StatusFiles::new(
+        folder,
+        claude_folder.map(transcripts::Folder::into_path_buf),
+    );
     let dir = claude_status_files.dir().to_owned();
     let read = move || claude_status_files.scan();
     let tell = {
@@ -526,7 +525,7 @@ fn follow(
         claude_status_pids,
         tell,
     )?;
-    let mut files = pi::AgentFiles::new(folder, pi_folder);
+    let mut files = pi::AgentFiles::new(folder, pi_folder.map(transcripts::Folder::into_path_buf));
     let dir = files.dir().to_owned();
     let read = move || files.scan();
     let tell = {
@@ -540,7 +539,8 @@ fn follow(
             .collect()
     };
     watch::watch_ending("pi", dir, mode, any, SWEEP, read, agent::Scan::pids, tell)?;
-    let mut files = agy::AgentFiles::new(folder, agy_folder);
+    let mut files =
+        agy::AgentFiles::new(folder, agy_folder.map(transcripts::Folder::into_path_buf));
     let dir = files.dir().to_owned();
     let read = move || files.scan();
     let tell = {
@@ -548,11 +548,11 @@ fn follow(
         move |found| core.send(Command::AgyAgents(found)).is_ok()
     };
     watch::watch_ending("agy", dir, mode, any, SWEEP, read, pids, tell)?;
-    let Some(codex_folder) = codex::folder() else {
+    let Some(codex_folder) = codex_folder else {
         log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
         return Ok(());
     };
-    codex::follow(core.clone(), codex_folder, SWEEP)
+    codex::follow(core.clone(), codex_folder.into_path_buf(), SWEEP)
 }
 
 async fn stand(
@@ -999,8 +999,10 @@ impl Daemon for Host {
             let key = id.as_str().to_owned();
             match end {
                 Ok(end) => {
-                    typed_ends.insert(key.clone(), end.to_api());
-                    ends.insert(key, end.lines().to_owned());
+                    if matches!(end, transcripts::TranscriptEnd::Claude(_)) {
+                        ends.insert(key.clone(), end.lines().to_owned());
+                    }
+                    typed_ends.insert(key, end.to_api());
                 }
                 Err(why) => {
                     unread.insert(key, why);

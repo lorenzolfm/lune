@@ -7,8 +7,7 @@ use lune_protocol::program_status::Message;
 use lune_protocol::said::Said;
 use luned::api::Agent;
 use luned::log;
-use luned::transcripts::{Reading, SessionId, TAILS_BYTES, TranscriptEnd, Turn, on_what, one_line};
-use serde_json::Value;
+use luned::transcripts::{Reading, SessionId, TAILS_BYTES, TranscriptEnd, Turn, one_line};
 
 use crate::brief;
 use crate::host::{Event, Events};
@@ -627,20 +626,20 @@ pub struct Alert {
 impl Alert {
     pub fn of(due: &Due, end: Option<&TranscriptEnd>) -> Alert {
         let turn = end.map_or_default(Turn::of);
-        let tool = turn
-            .tool
-            .as_ref()
-            .map(|(name, input)| (name.as_str(), input));
+        let tool = turn.tool.as_ref();
         let message = due.message.as_ref().map(Message::as_str);
         let (kind, body) = match (&due.want, message, tool) {
             (Want::Done, Some(message), _) => (Kind::Done, message.to_owned()),
             (Want::Done, None, _) => (
                 Kind::Done,
-                turn.said.unwrap_or_else(|| "Its turn is over".to_owned()),
+                turn.said.map_or_else(
+                    || "Its turn is over".to_owned(),
+                    |said| said.as_str().to_owned(),
+                ),
             ),
             (Want::Error, Some(message), _) => (Kind::Error, message.to_owned()),
             (Want::Error, None, _) => (Kind::Error, "Its turn failed".to_owned()),
-            (Want::Wait(Wait::Permission), None, Some(("ExitPlanMode", _))) => {
+            (Want::Wait(Wait::Permission), None, Some(tool)) if tool.name() == "ExitPlanMode" => {
                 (Kind::Plan, "Waiting on your review".to_owned())
             }
             (Want::Wait(Wait::Permission), Some(message), _) => {
@@ -648,9 +647,9 @@ impl Alert {
             }
             (Want::Wait(Wait::Permission), None, tool) => {
                 let body = match tool {
-                    Some((name, input)) => match run_on(input) {
-                        Some(what) => format!("{name}: {what}"),
-                        None => name.to_owned(),
+                    Some(tool) => match tool.what() {
+                        Some(what) => format!("{}: {what}", tool.name()),
+                        None => tool.name().to_owned(),
                     },
                     None => "Waiting on your permission".to_owned(),
                 };
@@ -658,9 +657,16 @@ impl Alert {
             }
             (Want::Wait(Wait::Input), Some(message), _) => (Kind::Asked, message.to_owned()),
             (Want::Wait(Wait::Input), None, tool) => {
-                let asked =
-                    tool.filter(|(name, _)| matches!(*name, "AskUserQuestion" | "ask_question"));
-                let question = asked.and_then(|(_, input)| run_on(input));
+                let asked = tool.filter(|tool| {
+                    matches!(
+                        tool.name(),
+                        "AskUserQuestion"
+                            | "ask_question"
+                            | "request_user_input"
+                            | "request_user_input_async"
+                    )
+                });
+                let question = asked.and_then(|tool| tool.what());
                 (
                     Kind::Asked,
                     question.unwrap_or("Waiting on your answer").to_owned(),
@@ -705,10 +711,6 @@ impl Alert {
             sound: sound.filter(|_| !due.again),
         }
     }
-}
-
-fn run_on(input: &Value) -> Option<&str> {
-    on_what(input).filter(|what| !what.trim().is_empty())
 }
 
 #[derive(Debug)]
@@ -766,7 +768,7 @@ pub fn read(due: Due, events: &Events) -> Option<Read> {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use luned::Destination;
     use luned::api::agent::{ReportedStatus, Status as Reported, WaitingFor as Waits};
@@ -1517,6 +1519,129 @@ mod tests {
             (alert.kind, alert.body.as_str()),
             (Kind::Done, "All tests pass.")
         );
+    }
+
+    fn codex_end(records: &[Value]) -> TranscriptEnd {
+        let lines = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        TranscriptEnd::Codex(luned::transcripts::TailLines::new(lines).unwrap())
+    }
+
+    #[test]
+    fn a_codex_transcript_fills_permission_question_and_done_notifications() {
+        let call = |id: &str, name: &str, args: &str| {
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": name,
+                    "arguments": args,
+                }
+            })
+        };
+        let output = |id: &str| {
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": id,
+                    "output": "ok",
+                }
+            })
+        };
+        let perm = codex_end(&[
+            call("c1", "exec_command", r#"{"cmd":"ls"}"#),
+            output("c1"),
+            call("c2", "exec_command", r#"{"cmd":"cargo test"}"#),
+        ]);
+        let alert = Alert::of(
+            &due(Want::Wait(Wait::Permission), Machine::Local),
+            Some(&perm),
+        );
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Permission, "exec_command: cargo test")
+        );
+
+        let asked = codex_end(&[call(
+            "c3",
+            "request_user_input",
+            r#"{"questions":[{"question":"Keep or drop?"}]}"#,
+        )]);
+        let alert = Alert::of(&due(Want::Wait(Wait::Input), Machine::Local), Some(&asked));
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Asked, "Keep or drop?")
+        );
+
+        let done = codex_end(&[
+            call("c4", "exec_command", r#"{"cmd":"cargo test"}"#),
+            output("c4"),
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "content": [{"type": "output_text", "text": "All tests pass."}],
+                }
+            }),
+        ]);
+        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&done));
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Done, "All tests pass.")
+        );
+
+        let complete = codex_end(&[json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "last_agent_message": "Finished the rollout reader.",
+            }
+        })]);
+        let alert = Alert::of(&due(Want::Done, Machine::Local), Some(&complete));
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Done, "Finished the rollout reader.")
+        );
+
+        let blank_tool = codex_end(&[call("c5", "   ", "{}")]);
+        let alert = Alert::of(
+            &due(Want::Wait(Wait::Permission), Machine::Local),
+            Some(&blank_tool),
+        );
+        assert_eq!(
+            (alert.kind, alert.body.as_str()),
+            (Kind::Permission, "Waiting on your permission")
+        );
+
+        let blank_claude = claude_end(&[json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": "t1", "name": "   ", "input": {}}]}
+        })]);
+        let blank_pi = pi_end(&[json!({
+            "type": "message",
+            "message": {"role": "assistant", "content": [{"type": "toolCall", "id": "t1", "name": "", "arguments": {}}]}
+        })]);
+        let blank_agy = agy_end(&[json!({
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "   ", "args": {}}]
+        })]);
+        for blank in [&blank_claude, &blank_pi, &blank_agy] {
+            let alert = Alert::of(
+                &due(Want::Wait(Wait::Permission), Machine::Local),
+                Some(blank),
+            );
+            assert_eq!(
+                (alert.kind, alert.body.as_str()),
+                (Kind::Permission, "Waiting on your permission")
+            );
+        }
     }
 
     #[test]

@@ -1,12 +1,14 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_waits::eventually;
-use luned::api::{self, Agent, Harness, StatusRung};
+use luned::api::{self, Agent, Harness, StatusRung, TranscriptEndsRequest, TranscriptEndsResponse};
+use serde_json::json;
 use tonic::Code;
 
-use crate::host::{Host, LUNED, PATIENT, script, start_as};
+use crate::host::{Host, LUNED, PATIENT, folder_in, script, start, start_as};
 use crate::own::Owned;
 
 const THREAD: &str = "01a222f4-cde9-75d3-9267-061cca269c80";
@@ -203,4 +205,112 @@ fn luned_follows_no_codex_and_says_so_when_no_folder_of_codex_s_is_named_from_th
         let said = fs::read_to_string(&log).unwrap_or_default();
         said.contains(unfollowed).then_some(())
     });
+}
+
+fn transcript_ends(host: &Host, ids: &[&str]) -> TranscriptEndsResponse {
+    let folder = folder_in(host.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+        let request = TranscriptEndsRequest {
+            on: None,
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            share: 8192,
+        };
+        daemon.transcript_ends(request).await.unwrap().into_inner()
+    })
+}
+
+#[test]
+fn luned_reads_codex_rollouts_over_transcript_ends_and_surfaces_unreadable_folders() {
+    const READABLE: &str = "01a223e1-1914-7891-893b-a1ce5b19251a";
+    const UNREAD_DIR: &str = "01a20000-0000-7000-8000-000000000001";
+
+    let host = Host::new();
+    let _daemon = start(host.vars()).unwrap();
+    let codex = host.home.path().join(".codex");
+    let day = codex.join("sessions/2026/11/28");
+    let shut = codex.join("sessions/2026/11/21");
+    fs::create_dir_all(&day).unwrap();
+    fs::create_dir_all(&shut).unwrap();
+
+    let developer = json!({
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "hidden rules"}],
+        },
+    });
+    let prompt = json!({
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "fix the rollout reader"}],
+        },
+    });
+    let reasoning = json!({
+        "type": "response_item",
+        "payload": {"type": "reasoning", "encrypted_content": "opaque"},
+    });
+    let reply = json!({
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "assistant",
+            "phase": "final_answer",
+            "content": [{"type": "output_text", "text": "Rollout reader ready."}],
+        },
+    });
+    let rollout = day.join(format!("rollout-2026-11-28T20-38-04-{READABLE}.jsonl"));
+    fs::write(
+        &rollout,
+        format!("{developer}\n{prompt}\n{reasoning}\n{reply}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let response = transcript_ends(&host, &[READABLE, UNREAD_DIR]);
+    let typed = response
+        .typed_ends
+        .get(READABLE)
+        .expect("the typed codex rollout is returned");
+    assert_eq!(typed.harness, i32::from(Harness::Codex));
+    assert!(
+        typed.lines.contains("fix the rollout reader"),
+        "{}",
+        typed.lines
+    );
+    assert!(
+        typed.lines.contains("Rollout reader ready."),
+        "{}",
+        typed.lines
+    );
+    assert!(!typed.lines.contains("hidden rules"), "{}", typed.lines);
+    assert!(!typed.lines.contains("opaque"), "{}", typed.lines);
+    assert!(!response.ends.contains_key(READABLE));
+    let dir_why = response
+        .unread
+        .get(UNREAD_DIR)
+        .expect("unreadable rollout day folder is surfaced in unread");
+    assert!(dir_why.contains("2026/11/21"), "{dir_why}");
+
+    fs::set_permissions(&rollout, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = transcript_ends(&host, &[READABLE]);
+    assert!(!unreadable.typed_ends.contains_key(READABLE));
+    let file_why = unreadable
+        .unread
+        .get(READABLE)
+        .expect("unreadable rollout file is surfaced in unread");
+    assert!(
+        file_why.contains(&rollout.display().to_string()),
+        "{file_why}"
+    );
+
+    fs::set_permissions(&rollout, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
 }

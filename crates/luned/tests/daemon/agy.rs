@@ -253,11 +253,7 @@ fn transcript_ends_returns_antigravity_transcripts() {
         };
         daemon.transcript_ends(request).await.unwrap().into_inner()
     });
-    let end = response
-        .ends
-        .get(id)
-        .expect("the antigravity transcript is returned");
-    assert!(end.contains("Added Antigravity support."), "{end}");
+    assert!(!response.ends.contains_key(id));
     let typed = response
         .typed_ends
         .get(id)
