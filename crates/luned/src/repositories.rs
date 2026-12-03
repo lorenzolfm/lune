@@ -16,7 +16,7 @@ pub use github::{
     GITHUB_REPOSITORIES_MAX, GitHubRepository,
 };
 pub(crate) use github::{
-    CLONING_FOLDER, CloneError, clone_github, found_github, is_reserved_owned_entry,
+    CloneError, clone_github, found_github, is_cloning_folder, is_reserved_owned_entry,
 };
 
 pub const OWNED_FOLDER: &str = "lune";
@@ -162,7 +162,7 @@ fn owned() -> Result<Owned, String> {
             continue;
         };
         if let Some(name) = entry.file_name().to_str() {
-            if name == CLONING_FOLDER {
+            if is_cloning_folder(name) {
                 continue;
             }
             if is_reserved_owned_entry(name) {

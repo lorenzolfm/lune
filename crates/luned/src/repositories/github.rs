@@ -18,7 +18,7 @@ use wt::repo::Repo;
 
 use crate::git::{self, Git, NamedBranch, Symbolic};
 use crate::repositories::OWNED_FOLDER;
-use crate::{Directory, links, program};
+use crate::{Directory, links, log, program};
 
 pub const GITHUB_REPOSITORIES_MAX: usize = 1024;
 
@@ -28,7 +28,7 @@ pub const GITHUB_LIST_PATIENCE: Duration = Duration::from_secs(30);
 
 pub const CLONE_PATIENCE: Duration = Duration::from_secs(200);
 
-pub(crate) const CLONING_FOLDER: &str = ".cloning";
+const CLONING_FOLDER: &str = ".cloning";
 
 const GIT_FOLDER: &str = ".git";
 
@@ -85,8 +85,15 @@ const _: () = assert!(CLONE_DURATION_MAX.as_secs() < CLONE_PATIENCE.as_secs());
 const _: () = assert!(GIT_STEP_MAX.as_secs() <= CLONE_DURATION_MAX.as_secs());
 
 #[must_use]
+pub(crate) fn is_cloning_folder(name: &str) -> bool {
+    name.eq_ignore_ascii_case(CLONING_FOLDER)
+}
+
+#[must_use]
 pub(crate) fn is_reserved_owned_entry(name: &str) -> bool {
-    matches!(name, BARE | GIT_FOLDER | CLONING_FOLDER)
+    name.eq_ignore_ascii_case(BARE)
+        || name.eq_ignore_ascii_case(GIT_FOLDER)
+        || is_cloning_folder(name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -494,6 +501,22 @@ pub(crate) fn clone_github(
     }
 }
 
+fn lock_cloning_dir(cloning_root: &Path) -> Result<File, String> {
+    assert!(cloning_root.is_dir(), "cloning root exists before locking");
+    let lock_path = cloning_root.join(PUBLISH_LOCK);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| format!("{}: {error}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .map_err(|error| format!("locking {}: {error}", lock_path.display()))?;
+    Ok(lock_file)
+}
+
 struct StagedClone {
     lock_path: PathBuf,
     dir: PathBuf,
@@ -503,6 +526,7 @@ struct StagedClone {
 impl StagedClone {
     fn create(cloning_root: &Path) -> Result<StagedClone, String> {
         assert!(cloning_root.is_dir(), "cloning root exists before staging");
+        let _dir_lock = lock_cloning_dir(cloning_root)?;
         let pid = std::process::id();
         for _ in 0..STAGE_TRIES_MAX {
             let seq = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -590,6 +614,9 @@ impl Drop for PublishedClone {
 }
 
 fn sweep_stale_staging(cloning_root: &Path) {
+    let Ok(_dir_lock) = lock_cloning_dir(cloning_root) else {
+        return;
+    };
     let Ok(entries) = fs::read_dir(cloning_root) else {
         return;
     };
@@ -696,17 +723,7 @@ fn publish_staged(
         staged_repo.is_dir(),
         "staged repository exists before publishing"
     );
-    let lock_path = cloning_root.join(PUBLISH_LOCK);
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| CloneError::Failed(format!("{}: {error}", lock_path.display())))?;
-    lock_file
-        .lock()
-        .map_err(|error| CloneError::Failed(format!("locking {}: {error}", lock_path.display())))?;
+    let _lock_file = lock_cloning_dir(cloning_root).map_err(CloneError::Failed)?;
 
     let mut ssh_cache: HashMap<String, Option<String>> = HashMap::new();
     let target = pick_publish_target(owned_root, repository, primary, with_owner, &mut ssh_cache)?;
@@ -895,9 +912,7 @@ fn finish_worktree(
         .to_owned();
     let bare_dir = Directory::parse(bare_str)?;
 
-    let repo =
-        Repo::discover(Some(&container)).map_err(|error| format!("wt discover: {error:#}"))?;
-    wt::cmd::init::run(&repo).map_err(|error| format!("wt init: {error:#}"))?;
+    maybe_init_wt(&container)?;
 
     let subfolder = bare.branch.as_str().replace('/', "-");
     assert!(!subfolder.is_empty(), "worktree subfolder is non-empty");
@@ -941,6 +956,36 @@ fn finish_worktree(
     );
 
     Directory::parse(worktree_dir)
+}
+
+fn repository_var_set() -> Option<&'static str> {
+    git::REPOSITORY_VARS
+        .into_iter()
+        .find(|name| env::var_os(name).is_some())
+}
+
+fn should_init_wt(repository_var: Option<&str>, has_wt_binary: bool) -> bool {
+    repository_var.is_none() && has_wt_binary
+}
+
+fn maybe_init_wt(container: &Path) -> Result<(), String> {
+    assert!(
+        container.is_dir(),
+        "clone container exists before optional wt init"
+    );
+    let repository_var = repository_var_set();
+    if let Some(var) = repository_var {
+        log::say(&format!(
+            "skipping wt init for {}: {var} is set in luned's environment",
+            container.display()
+        ));
+    }
+    if !should_init_wt(repository_var, wt::hook::install_target().is_ok()) {
+        return Ok(());
+    }
+    let repo =
+        Repo::discover(Some(container)).map_err(|error| format!("wt discover: {error:#}"))?;
+    wt::cmd::init::run(&repo).map_err(|error| format!("wt init: {error:#}"))
 }
 
 type OrgRepositories = Result<ParsedRepositories, GhError>;
@@ -1182,7 +1227,7 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
                         continue;
                     };
                     if let Some(name) = entry.file_name().to_str() {
-                        if name == CLONING_FOLDER {
+                        if is_cloning_folder(name) {
                             continue;
                         }
                         if is_reserved_owned_entry(name) {
@@ -1500,13 +1545,27 @@ mod tests {
 
     #[test]
     fn reserved_repo_names_fall_back_to_owner_qualified_clone_folders() {
-        for reserved in [BARE, GIT_FOLDER, CLONING_FOLDER] {
+        for reserved in [
+            BARE,
+            ".BARE",
+            ".Bare",
+            GIT_FOLDER,
+            ".GIT",
+            ".Git",
+            CLONING_FOLDER,
+            ".CLONING",
+            ".Cloning",
+        ] {
+            assert!(is_reserved_owned_entry(reserved), "{reserved}");
             assert!(CloneFolder::parse(reserved).is_err(), "{reserved}");
             let repo = nwo("alice", reserved);
             assert!(primary_folder(&repo).is_none(), "{reserved}");
             let chosen = target_folder(&repo, None).unwrap();
             assert_eq!(chosen.as_str(), format!("{reserved}-alice"));
         }
+        assert!(is_cloning_folder(".cloning"));
+        assert!(is_cloning_folder(".CLONING"));
+        assert!(!is_cloning_folder(".bare"));
     }
 
     #[test]
@@ -1651,6 +1710,46 @@ mod tests {
 
         drop(active);
         assert!(!active_dir.exists(), "dropped staging guard cleans up dir");
+    }
+
+    #[test]
+    fn concurrent_staging_creation_and_sweeps_do_not_interfere() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cloning = scratch.path().join(CLONING_FOLDER);
+        fs::create_dir(&cloning).unwrap();
+
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let dir = cloning.as_path();
+                scope.spawn(move || {
+                    for _ in 0..32 {
+                        let staged = StagedClone::create(dir).unwrap();
+                        assert!(staged.dir.is_dir(), "staging dir exists while locked");
+                        assert!(
+                            staged.lock_path.is_file(),
+                            "staging lock exists while locked"
+                        );
+                        drop(staged);
+                    }
+                });
+            }
+            for _ in 0..2 {
+                let dir = cloning.as_path();
+                scope.spawn(move || {
+                    for _ in 0..64 {
+                        sweep_stale_staging(dir);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn optional_wt_init_requires_clean_git_env_and_wt_binary() {
+        assert!(should_init_wt(None, true));
+        assert!(!should_init_wt(None, false));
+        assert!(!should_init_wt(Some("GIT_DIR"), true));
+        assert!(!should_init_wt(Some("GIT_DIR"), false));
     }
 
     #[test]
