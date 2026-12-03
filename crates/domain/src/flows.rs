@@ -4745,6 +4745,9 @@ impl FlowRun {
             };
             paused.detail = PauseDetail::Because(detail);
         }
+        if failure.is_some() {
+            paused.notice_dismissed = false;
+        }
         self.assert_invariants();
     }
 

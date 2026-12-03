@@ -801,10 +801,12 @@ impl Actor {
         }
         let before = run.phase().clone();
         let was_dirty = self.dirty;
-        self.take_over_prior = match run.phase() {
-            FlowPhase::Paused(paused) => paused.take_over_snapshot(),
-            _ => PauseTakeOverSnapshot::default(),
-        };
+        if control == FlowControl::TakeOver {
+            self.take_over_prior = match run.phase() {
+                FlowPhase::Paused(paused) => paused.take_over_snapshot(),
+                _ => PauseTakeOverSnapshot::default(),
+            };
+        }
         let effects = self.registry.control(worktree, control, unix_now_secs())?;
         if !touches_execution {
             assert!(
@@ -827,10 +829,12 @@ impl Actor {
                         None
                     }
                     Err(why) => {
-                        if self.persist_failure.as_ref() != Some(&why) {
-                            log::say(&format!("flows state not saved, retrying: {why}"));
+                        if was_dirty {
+                            if self.persist_failure.as_ref() != Some(&why) {
+                                log::say(&format!("flows state not saved, retrying: {why}"));
+                            }
+                            self.persist_failure = Some(why.clone());
                         }
-                        self.persist_failure = Some(why.clone());
                         Some(format!("flows state not saved: {why}"))
                     }
                 }
@@ -3310,5 +3314,69 @@ mod tests {
         let summary = h.actor.registry.summary(wt(1)).unwrap();
         assert!(!summary.status.is_notice_dismissed());
         assert!(summary.controls.contains(&FlowControl::DismissNotice));
+    }
+
+    #[test]
+    fn dismissing_a_paused_notice_leaves_no_stale_warning_when_store_save_fails() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        h.open_the_step();
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        assert!(!h.actor.dirty);
+        assert!(h.actor.warnings().iter().all(|w| !w.contains("not saved")));
+
+        let blocker = h.folder.path().join(store::FILE);
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+
+        let refused = h
+            .actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx);
+        assert!(refused.unwrap_err().contains("not saved"));
+        assert!(!h.actor.dirty, "reverted dismiss leaves no unsaved state");
+        assert!(
+            h.actor.warnings().iter().all(|w| !w.contains("not saved")),
+            "reverted dismiss does not stick a stale save warning: {:?}",
+            h.actor.warnings()
+        );
+        let summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(!summary.status.is_notice_dismissed());
+        assert!(summary.controls.contains(&FlowControl::DismissNotice));
+    }
+
+    #[test]
+    fn an_async_takeover_failure_resurfaces_a_dismissed_pause_notice() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let (_, waited) = h.take_over_the_running_step();
+        h.actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
+            .unwrap();
+        let dismissed = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(dismissed.status.is_notice_dismissed());
+        assert!(!dismissed.status.needs_you());
+
+        h.refuse_opens.store(true, Ordering::SeqCst);
+        h.actor.handle_worker_done(waited, &h.worker_tx);
+        let summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(!summary.status.is_taken_over());
+        assert!(
+            !summary.status.is_notice_dismissed(),
+            "async takeover failure resurfaces the paused notice"
+        );
+        assert!(summary.status.needs_you());
+        assert!(summary.controls.contains(&FlowControl::DismissNotice));
+        assert!(
+            summary
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("the takeover did not open")),
+            "{:?}",
+            summary.detail
+        );
     }
 }
