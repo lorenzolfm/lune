@@ -1,6 +1,7 @@
 use lune_domain::flows::FlowBadgeKind;
 use lune_protocol::moonlight;
 
+use crate::model::FlowState;
 use crate::terminal::Rgb;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
@@ -44,8 +45,20 @@ pub fn moonlight() -> Moonlight {
 
 #[uniffi::export]
 #[must_use]
-pub fn flow_hue(kind: FlowBadgeKind) -> Rgb {
-    kind.hue().into()
+pub fn flow_hue(state: FlowState) -> Rgb {
+    match state {
+        FlowState::Running => FlowBadgeKind::Running.hue().into(),
+        FlowState::WaitingInteractive => FlowBadgeKind::WaitingInteractive.hue().into(),
+        FlowState::ConfirmMerge => FlowBadgeKind::ConfirmMerge.hue().into(),
+        FlowState::Paused {
+            notice_dismissed: false,
+        } => FlowBadgeKind::Paused.hue().into(),
+        FlowState::Paused {
+            notice_dismissed: true,
+        } => moonlight::MUTE.into(),
+        FlowState::Merged => FlowBadgeKind::Merged.hue().into(),
+        FlowState::ReadyToMerge => FlowBadgeKind::ReadyToMerge.hue().into(),
+    }
 }
 
 #[cfg(test)]

@@ -783,11 +783,13 @@ impl Actor {
             return Err("worktree has no active flow".to_owned());
         };
         let stops_the_step = matches!(control, FlowControl::Pause | FlowControl::Abort);
+        let touches_execution = control != FlowControl::DismissNotice;
+        let awaits_idle = touches_execution && !stops_the_step;
         let held_view = match run.phase() {
-            FlowPhase::Paused(_) if !stops_the_step => run.active_view(),
+            FlowPhase::Paused(_) if awaits_idle => run.active_view(),
             _ => None,
         };
-        if !stops_the_step && self.opens_a_step(worktree) {
+        if awaits_idle && self.opens_a_step(worktree) {
             return Err(STEP_OPENING_REFUSAL.to_owned());
         }
         if let Some(view) = held_view
@@ -798,17 +800,56 @@ impl Actor {
             ));
         }
         let before = run.phase().clone();
-        self.take_over_prior = match run.phase() {
-            FlowPhase::Paused(paused) => paused.take_over_snapshot(),
-            _ => PauseTakeOverSnapshot::default(),
-        };
+        let was_dirty = self.dirty;
+        if control == FlowControl::TakeOver {
+            self.take_over_prior = match run.phase() {
+                FlowPhase::Paused(paused) => paused.take_over_snapshot(),
+                _ => PauseTakeOverSnapshot::default(),
+            };
+        }
         let effects = self.registry.control(worktree, control, unix_now_secs())?;
+        if !touches_execution {
+            assert!(
+                effects.is_empty(),
+                "a control that does not touch execution emits no effects"
+            );
+        }
         self.dirty = true;
+        if control == FlowControl::DismissNotice {
+            let persist_error = if self.persist_blocked {
+                Some(
+                    "flows state cannot be saved until the unreadable flows file is moved"
+                        .to_owned(),
+                )
+            } else {
+                match self.store.save(&self.registry) {
+                    Ok(()) => {
+                        self.dirty = false;
+                        self.persist_failure = None;
+                        None
+                    }
+                    Err(why) => {
+                        if was_dirty {
+                            if self.persist_failure.as_ref() != Some(&why) {
+                                log::say(&format!("flows state not saved, retrying: {why}"));
+                            }
+                            self.persist_failure = Some(why.clone());
+                        }
+                        Some(format!("flows state not saved: {why}"))
+                    }
+                }
+            };
+            if let Some(why) = persist_error {
+                self.registry.revert_dismiss_notice(worktree);
+                self.dirty = was_dirty;
+                return Err(why);
+            }
+        }
         let moved = self
             .registry
             .get(worktree)
             .is_none_or(|run| *run.phase() != before);
-        if moved || control == FlowControl::TakeOver {
+        if (touches_execution && moved) || control == FlowControl::TakeOver {
             self.bump_generation(worktree);
         }
         self.control_failure = None;
@@ -833,6 +874,13 @@ impl Actor {
                             summary.stage_skill.as_ref()
                         )
                     )
+                }
+                Some(summary) if control == FlowControl::DismissNotice => {
+                    assert!(
+                        summary.status.is_notice_dismissed(),
+                        "DismissNotice leaves the flow paused with its notice dismissed"
+                    );
+                    summary.badge
                 }
                 Some(summary) => summary.badge,
                 None => "the flow is gone".to_owned(),
@@ -2046,6 +2094,8 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .as_ref()
             .map(|skill| skill.as_str().to_owned()),
         taken_over: summary.status.is_taken_over(),
+        notice_dismissed: summary.status.is_notice_dismissed(),
+        status: Some(summary.status.to_api_status()),
     }
 }
 
@@ -2477,7 +2527,10 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the failed step pauses the flow: {:?}", h.phase());
         };
-        assert_eq!(paused.step.and_then(|step| step.view.id()), Some(step_view));
+        assert_eq!(
+            paused.step().and_then(|step| step.view.id()),
+            Some(step_view)
+        );
     }
 
     #[test]
@@ -2899,7 +2952,7 @@ mod tests {
             panic!("the flow stays paused: {:?}", h.phase());
         };
         assert!(
-            paused.step.is_some_and(|step| step.view.id().is_some()),
+            paused.step().is_some_and(|step| step.view.id().is_some()),
             "the pause holds the late step's view"
         );
 
@@ -2945,7 +2998,7 @@ mod tests {
             "the take-over shows the stopped step"
         );
         assert_eq!(
-            paused.step.map(|step| step.view),
+            paused.step().map(|step| step.view),
             Some(PausedView::TakenOver(step_view))
         );
     }
@@ -3024,7 +3077,10 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the flow stays paused: {:?}", h.phase());
         };
-        assert_eq!(paused.step.and_then(|step| step.view.id()), Some(step_view));
+        assert_eq!(
+            paused.step().and_then(|step| step.view.id()),
+            Some(step_view)
+        );
     }
 
     #[test]
@@ -3087,7 +3143,10 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the flow stays paused: {:?}", h.phase());
         };
-        assert_eq!(paused.step.and_then(|step| step.view.id()), Some(view(501)));
+        assert_eq!(
+            paused.step().and_then(|step| step.view.id()),
+            Some(view(501))
+        );
         h
     }
 
@@ -3124,8 +3183,8 @@ mod tests {
             panic!("the failed step pauses the flow: {:?}", h.phase());
         };
         assert_eq!(
-            paused.detail,
-            PauseDetail::Because("tigerstyle ran past its 30m limit".to_owned())
+            paused.detail(),
+            &PauseDetail::Because("tigerstyle ran past its 30m limit".to_owned())
         );
     }
 
@@ -3199,5 +3258,125 @@ mod tests {
         );
         drop(held);
         assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn dismissing_a_paused_notice_works_while_a_step_is_stopping_and_keeps_generation() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let opened = lune_waits::heard("the step's view opens", &h.worker_rx);
+        h.actor.handle_worker_done(opened, &h.worker_tx);
+        let step_view = h.actor.registry.get(wt(1)).unwrap().active_view().unwrap();
+        h.step_running.store(true, Ordering::SeqCst);
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        let generation = h.actor.generation(wt(1));
+        assert!(
+            h.actor
+                .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+                .is_err(),
+            "Resume still waits for the stopped step to exit"
+        );
+        let dismissed = h
+            .actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
+            .unwrap()
+            .expect("the paused flow stays present");
+        assert!(dismissed.notice_dismissed);
+        assert_eq!(dismissed.badge_kind, api::FlowBadgeKind::Paused as i32);
+        assert_eq!(
+            h.actor.generation(wt(1)),
+            generation,
+            "dismissing does not discard in-flight work"
+        );
+        assert_eq!(
+            h.actor.registry.get(wt(1)).unwrap().active_view(),
+            Some(step_view)
+        );
+    }
+
+    #[test]
+    fn dismissing_a_paused_notice_reverts_and_errors_when_store_save_is_blocked() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        h.open_the_step();
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        h.actor.persist_blocked = true;
+        let refused = h
+            .actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx);
+        assert!(refused.is_err());
+        let summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(!summary.status.is_notice_dismissed());
+        assert!(summary.controls.contains(&FlowControl::DismissNotice));
+    }
+
+    #[test]
+    fn dismissing_a_paused_notice_leaves_no_stale_warning_when_store_save_fails() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        h.open_the_step();
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        assert!(!h.actor.dirty);
+        assert!(h.actor.warnings().iter().all(|w| !w.contains("not saved")));
+
+        let blocker = h.folder.path().join(store::FILE);
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir_all(blocker.join("in-the-way")).unwrap();
+
+        let refused = h
+            .actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx);
+        assert!(refused.unwrap_err().contains("not saved"));
+        assert!(!h.actor.dirty, "reverted dismiss leaves no unsaved state");
+        assert!(
+            h.actor.warnings().iter().all(|w| !w.contains("not saved")),
+            "reverted dismiss does not stick a stale save warning: {:?}",
+            h.actor.warnings()
+        );
+        let summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(!summary.status.is_notice_dismissed());
+        assert!(summary.controls.contains(&FlowControl::DismissNotice));
+    }
+
+    #[test]
+    fn an_async_takeover_failure_resurfaces_a_dismissed_pause_notice() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let (_, waited) = h.take_over_the_running_step();
+        h.actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
+            .unwrap();
+        let dismissed = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(dismissed.status.is_notice_dismissed());
+        assert!(!dismissed.status.needs_you());
+
+        h.refuse_opens.store(true, Ordering::SeqCst);
+        h.actor.handle_worker_done(waited, &h.worker_tx);
+        let summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(!summary.status.is_taken_over());
+        assert!(
+            !summary.status.is_notice_dismissed(),
+            "async takeover failure resurfaces the paused notice"
+        );
+        assert!(summary.status.needs_you());
+        assert!(summary.controls.contains(&FlowControl::DismissNotice));
+        assert!(
+            summary
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("the takeover did not open")),
+            "{:?}",
+            summary.detail
+        );
     }
 }

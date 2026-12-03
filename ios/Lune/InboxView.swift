@@ -132,7 +132,7 @@ private struct FlowRow: View {
                     Spacer()
                     Text(alert.flow.badge)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Palette.flow(alert.flow.badgeKind))
+                        .foregroundStyle(Palette.flow(alert.flow.state))
                 }
                 OnMachine(machine: alert.machine) {
                     ProjectLabel(project: alert.project)

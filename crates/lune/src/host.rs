@@ -24,7 +24,7 @@ use crossterm::event::{
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, SetTitle};
 use crossterm::{execute, queue};
 use lune_domain::agent::FlowHarness;
-use lune_domain::flows::{self, FlowBadgeKind, FlowControl, FlowMode};
+use lune_domain::flows::{self, FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
@@ -962,7 +962,57 @@ impl Pacing {
     }
 }
 
-type FlowStates = HashMap<(Machine, WorktreeId), (FlowBadgeKind, Option<String>)>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlowState {
+    Running,
+    WaitingInteractive,
+    ConfirmMerge,
+    Paused {
+        notice_dismissed: bool,
+        detail: Option<String>,
+    },
+    Merged,
+    ReadyToMerge,
+}
+
+impl FlowState {
+    fn of(status: flows::FlowStatus, detail: Option<&str>) -> FlowState {
+        match status {
+            flows::FlowStatus::Running => FlowState::Running,
+            flows::FlowStatus::WaitingInteractive => FlowState::WaitingInteractive,
+            flows::FlowStatus::ConfirmMerge => FlowState::ConfirmMerge,
+            flows::FlowStatus::Paused {
+                notice_dismissed, ..
+            } => FlowState::Paused {
+                notice_dismissed,
+                detail: detail.map(str::to_owned),
+            },
+            flows::FlowStatus::Merged => FlowState::Merged,
+            flows::FlowStatus::ReadyToMerge => FlowState::ReadyToMerge,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlowTransition {
+    Paused {
+        name: String,
+        badge: String,
+        detail: String,
+    },
+    ConfirmMerge {
+        name: String,
+        detail: String,
+    },
+    Merged {
+        name: String,
+    },
+    ReadyToMerge {
+        name: String,
+    },
+}
+
+type FlowStates = HashMap<(Machine, WorktreeId), FlowState>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SyncedTabs {
     viewed: u64,
@@ -4514,67 +4564,44 @@ impl App {
 
     fn check_flow_transitions(&mut self) {
         let mut current = FlowStates::new();
-        let mut transitions: Vec<(String, rows::FlowRow)> = Vec::new();
+        let mut transitions: Vec<FlowTransition> = Vec::new();
         for (machine, worktree_id, name, flow) in self.projected.flow_worktrees() {
             let key = (machine, worktree_id);
-            let badge_kind = flow.status.kind();
-            let next = (badge_kind, flow.detail.clone());
-            if let Some(previous) = self.flow_states.as_ref() {
-                let before = previous.get(&key);
-                let kind_before = before.map(|(kind, _)| *kind);
-                let tells = match flow.status {
-                    flows::FlowStatus::Paused { taken_over, .. } => {
-                        let stayed_paused = kind_before == Some(FlowBadgeKind::Paused);
-                        if before == Some(&next) {
-                            false
-                        } else if stayed_paused {
-                            !taken_over
-                        } else {
-                            true
-                        }
-                    }
-                    flows::FlowStatus::ConfirmMerge
-                    | flows::FlowStatus::Merged
-                    | flows::FlowStatus::ReadyToMerge => kind_before != Some(badge_kind),
-                    flows::FlowStatus::Running | flows::FlowStatus::WaitingInteractive => false,
-                };
-                if tells {
-                    transitions.push((name.to_owned(), flow.clone()));
-                }
+            let next = FlowState::of(flow.status, flow.detail.as_deref());
+            if let Some(previous) = self.flow_states.as_ref()
+                && let Some(transition) = flow_transition(previous.get(&key), name, flow, &next)
+            {
+                transitions.push(transition);
             }
             current.insert(key, next);
         }
         self.flow_states = Some(current);
-        for (name, flow) in transitions {
-            match flow.status.kind() {
-                FlowBadgeKind::Paused => {
-                    let detail = flow.detail.as_deref().unwrap_or("flow paused");
-                    self.desktop.tell(Told::flow(
-                        format!("Flow paused — {name}: {}", flow.badge),
-                        detail.to_owned(),
-                    ));
+        for transition in transitions {
+            match transition {
+                FlowTransition::Paused {
+                    name,
+                    badge,
+                    detail,
+                } => {
+                    self.desktop
+                        .tell(Told::flow(format!("Flow paused — {name}: {badge}"), detail));
                 }
-                FlowBadgeKind::ConfirmMerge => {
+                FlowTransition::ConfirmMerge { name, detail } => {
                     self.sidebar.notify(
                         Level::Warn,
                         format!("flow {name}: ready to merge, advance to land it"),
                     );
-                    self.desktop.tell(Told::flow(
-                        format!("Flow ready to merge — {name}"),
-                        flow.detail
-                            .clone()
-                            .unwrap_or_else(|| flow.stage_label.as_str().to_owned()),
-                    ));
+                    self.desktop
+                        .tell(Told::flow(format!("Flow ready to merge — {name}"), detail));
                 }
-                FlowBadgeKind::Merged => {
+                FlowTransition::Merged { name } => {
                     self.sidebar
                         .notify(Level::Info, format!("flow {name}: merged"));
                 }
-                FlowBadgeKind::ReadyToMerge => {
+                FlowTransition::ReadyToMerge { name } => {
                     self.sidebar
                         .notify(Level::Info, format!("flow {name}: ready to merge"));
                 }
-                FlowBadgeKind::Running | FlowBadgeKind::WaitingInteractive => {}
             }
         }
     }
@@ -6399,6 +6426,65 @@ fn take_over_notice(summary: &luned::api::FlowSummary) -> Result<String, String>
     }
     let what = flows::step_and_skill(row.step, &row.stage_label, row.stage_skill.as_ref());
     Ok(format!("ship: took over {what}"))
+}
+
+fn flow_transition(
+    before: Option<&FlowState>,
+    name: &str,
+    flow: &rows::FlowRow,
+    next: &FlowState,
+) -> Option<FlowTransition> {
+    match flow.status {
+        flows::FlowStatus::Paused {
+            taken_over,
+            notice_dismissed: false,
+            ..
+        } => {
+            if before == Some(next) {
+                return None;
+            }
+            if matches!(before, Some(FlowState::Paused { .. })) && taken_over {
+                return None;
+            }
+            Some(FlowTransition::Paused {
+                name: name.to_owned(),
+                badge: flow.badge.clone(),
+                detail: flow
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "flow paused".to_owned()),
+            })
+        }
+        flows::FlowStatus::Paused {
+            notice_dismissed: true,
+            ..
+        }
+        | flows::FlowStatus::Running
+        | flows::FlowStatus::WaitingInteractive => None,
+        flows::FlowStatus::ConfirmMerge => {
+            (!matches!(before, Some(FlowState::ConfirmMerge))).then(|| {
+                FlowTransition::ConfirmMerge {
+                    name: name.to_owned(),
+                    detail: flow
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| flow.stage_label.as_str().to_owned()),
+                }
+            })
+        }
+        flows::FlowStatus::Merged => {
+            (!matches!(before, Some(FlowState::Merged))).then(|| FlowTransition::Merged {
+                name: name.to_owned(),
+            })
+        }
+        flows::FlowStatus::ReadyToMerge => {
+            (!matches!(before, Some(FlowState::ReadyToMerge))).then(|| {
+                FlowTransition::ReadyToMerge {
+                    name: name.to_owned(),
+                }
+            })
+        }
+    }
 }
 
 fn ignores_repeat(chord: Chord) -> bool {
@@ -10750,6 +10836,8 @@ mod tests {
                 past_steps: Vec::new(),
                 stage_skill: stage_skill.map(str::to_owned),
                 taken_over: true,
+                notice_dismissed: false,
+                status: None,
             };
         assert_eq!(
             take_over_notice(&summary(
@@ -10775,6 +10863,79 @@ mod tests {
 
         let control_label = summary(2, "\x07", None);
         assert!(take_over_notice(&control_label).is_err());
+    }
+
+    #[test]
+    fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
+        let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
+            flow_name: flows::FlowLabel::parse("flow name", "default").unwrap(),
+            mode: FlowMode::Unattended,
+            step: flows::StepAt::of(1, 5).unwrap(),
+            stage_label: flows::FlowLabel::parse("stage label", "implement").unwrap(),
+            stage_skill: None,
+            badge: "step failed".to_owned(),
+            status,
+            detail: detail.map(str::to_owned),
+            active_view: None,
+            resume_session: None,
+            controls: Vec::new(),
+        };
+        let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
+            reason: flows::PauseReason::StepFailed,
+            taken_over,
+            notice_dismissed,
+        };
+        let running_state = FlowState::of(flows::FlowStatus::Running, None);
+        let shown_row = row(paused(false, false), Some("step failed"));
+        let shown_state = FlowState::of(shown_row.status, shown_row.detail.as_deref());
+        let dismissed_row = row(paused(false, true), Some("step failed"));
+        let dismissed_state = FlowState::of(dismissed_row.status, dismissed_row.detail.as_deref());
+
+        assert_eq!(
+            flow_transition(Some(&running_state), "feat", &shown_row, &shown_state),
+            Some(FlowTransition::Paused {
+                name: "feat".to_owned(),
+                badge: "step failed".to_owned(),
+                detail: "step failed".to_owned(),
+            })
+        );
+        assert_eq!(
+            flow_transition(Some(&shown_state), "feat", &shown_row, &shown_state),
+            None
+        );
+        assert_eq!(
+            flow_transition(None, "feat", &dismissed_row, &dismissed_state),
+            None
+        );
+        assert_eq!(
+            flow_transition(Some(&shown_state), "feat", &dismissed_row, &dismissed_state),
+            None
+        );
+        assert_eq!(
+            flow_transition(Some(&dismissed_state), "feat", &shown_row, &shown_state),
+            Some(FlowTransition::Paused {
+                name: "feat".to_owned(),
+                badge: "step failed".to_owned(),
+                detail: "step failed".to_owned(),
+            }),
+            "a fresh pause after a dismissed pause alerts even when its detail matches"
+        );
+        let taken_row = row(paused(true, false), Some("you took over"));
+        let taken_state = FlowState::of(taken_row.status, taken_row.detail.as_deref());
+        assert_eq!(
+            flow_transition(Some(&shown_state), "feat", &taken_row, &taken_state),
+            None
+        );
+        let another_row = row(paused(false, false), Some("another failure"));
+        let another_state = FlowState::of(another_row.status, another_row.detail.as_deref());
+        assert_eq!(
+            flow_transition(Some(&shown_state), "feat", &another_row, &another_state),
+            Some(FlowTransition::Paused {
+                name: "feat".to_owned(),
+                badge: "step failed".to_owned(),
+                detail: "another failure".to_owned(),
+            })
+        );
     }
 
     #[test]

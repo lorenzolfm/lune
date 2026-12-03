@@ -122,11 +122,37 @@ extension Landed {
     }
 }
 
+extension WorktreeFlow {
+    var active: Flow? {
+        if case .active(let flow) = self { flow } else { nil }
+    }
+
+    var unread: String? {
+        if case .unread(let why) = self { why } else { nil }
+    }
+
+    var canStartNew: Bool {
+        switch self {
+        case .none: true
+        case .active(let flow): flow.canStartNew
+        case .unread: false
+        }
+    }
+}
+
 extension Flow {
     var canStartNew: Bool {
-        switch badgeKind {
+        switch state {
         case .merged, .readyToMerge: true
         case .running, .waitingInteractive, .confirmMerge, .paused: false
+        }
+    }
+
+    var showsDetail: Bool {
+        switch state {
+        case .paused(let noticeDismissed): !noticeDismissed
+        case .confirmMerge: true
+        case .running, .waitingInteractive, .merged, .readyToMerge: false
         }
     }
 }
@@ -141,6 +167,7 @@ extension FlowControl {
         case .retryStep: "Retry step"
         case .skipStep: "Skip step"
         case .takeOver: "Take over"
+        case .dismissNotice: "Dismiss notice"
         case .abort: "Abort flow"
         }
     }
@@ -154,6 +181,7 @@ extension FlowControl {
         case .retryStep: "arrow.clockwise"
         case .skipStep: "forward.end"
         case .takeOver: "person.fill"
+        case .dismissNotice: "bell.slash"
         case .abort: "xmark.octagon"
         }
     }

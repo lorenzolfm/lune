@@ -1586,6 +1586,7 @@ impl Context {
             | Action::FlowRetryStep
             | Action::FlowSkipStep
             | Action::FlowTakeOver
+            | Action::FlowDismissNotice
             | Action::FlowAbort => {
                 let (worktree, flow) = self.worktree_flow()?;
                 let control = action
@@ -5353,6 +5354,7 @@ mod tests {
             status: lune_domain::flows::FlowStatus::Paused {
                 reason: lune_domain::flows::PauseReason::UserPaused,
                 taken_over: false,
+                notice_dismissed: false,
             },
             detail: None,
             active_view: None,
@@ -5365,6 +5367,7 @@ mod tests {
                 FlowControl::RetryStep,
                 FlowControl::SkipStep,
                 FlowControl::TakeOver,
+                FlowControl::DismissNotice,
                 FlowControl::Abort,
             ],
         }));
@@ -7561,6 +7564,7 @@ mod tests {
             status: lune_domain::flows::FlowStatus::Paused {
                 reason: lune_domain::flows::PauseReason::DirtyTree,
                 taken_over: false,
+                notice_dismissed: false,
             },
             detail: Some("uncommitted files".to_owned()),
             active_view: None,
@@ -7568,6 +7572,7 @@ mod tests {
             controls: vec![
                 FlowControl::Resume,
                 FlowControl::TakeOver,
+                FlowControl::DismissNotice,
                 FlowControl::Abort,
             ],
         };
@@ -7579,7 +7584,7 @@ mod tests {
             wt_row,
             Origin::Sidebar,
         );
-        let (menu, _) = stays(opened(paused_target, Some('s')));
+        let (menu, _) = stays(opened(paused_target.clone(), Some('s')));
         assert_eq!(
             text(&menu.lines(40, 10, SpinnerFrame::REST).0),
             [
@@ -7587,6 +7592,7 @@ mod tests {
                 " l  From link…",
                 " o  Take over",
                 " r  Resume",
+                " d  Dismiss notice",
                 " x  Abort",
                 " \u{ec82} claude  <TAB> another agent",
                 " <BS> - Back, <ESC> - Close",
@@ -7598,6 +7604,15 @@ mod tests {
                 on: Machine::Local,
                 worktree: worktree(),
                 control: FlowControl::TakeOver,
+            }
+        );
+        let (menu, _) = stays(opened(paused_target, Some('s')));
+        assert_eq!(
+            closed(menu.key(&char('d'))),
+            Done::ControlFlow {
+                on: Machine::Local,
+                worktree: worktree(),
+                control: FlowControl::DismissNotice,
             }
         );
     }
