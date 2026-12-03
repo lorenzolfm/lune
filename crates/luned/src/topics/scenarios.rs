@@ -449,7 +449,7 @@ mod tests {
             made: OwnMade::from_nanos(60),
         };
         let codex_terminal = MuxTerminal::of(&server::Terminal {
-            tag: Vec::new(),
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
             cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
             title: String::new(),
@@ -462,15 +462,15 @@ mod tests {
                 }),
                 doing: None,
                 resumes: None,
-            },
-            statuses: ProgramStatuses {
-                root: Some(ProgramStatus {
-                    phase: ProgramPhase::Working { progress: None },
-                    app: Some(AppName::parse("codex").unwrap()),
-                    title: None,
-                    at: None,
-                }),
-                children: Vec::new(),
+                statuses: ProgramStatuses {
+                    root: Some(ProgramStatus {
+                        phase: ProgramPhase::Working { progress: None },
+                        app: Some(AppName::parse("codex").unwrap()),
+                        title: None,
+                        at: None,
+                    }),
+                    children: Vec::new(),
+                },
             },
         })
         .unwrap();

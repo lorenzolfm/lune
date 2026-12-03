@@ -302,7 +302,16 @@ pub(super) enum ViewerEvent {
     Frame(Frame),
     Copied(Copied),
     Refused(String),
-    Closed,
+    Closed(
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "validated at the wire boundary; viewer stream ignores closed events"
+            )
+        )]
+        TerminalKey,
+    ),
 }
 
 pub(super) fn to_viewer_heard(said: api::ToViewer) -> Result<ViewerEvent, String> {
@@ -316,7 +325,9 @@ pub(super) fn to_viewer_heard(said: api::ToViewer) -> Result<ViewerEvent, String
         Some(to_viewer::Event::Refused(api::Refused { reason })) => {
             Ok(ViewerEvent::Refused(reason))
         }
-        Some(to_viewer::Event::Closed(_)) => Ok(ViewerEvent::Closed),
+        Some(to_viewer::Event::Closed(closed)) => TerminalKey::read(closed.terminal)
+            .map(ViewerEvent::Closed)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
         None => Err("lune-mux said nothing to its viewer".to_owned()),
     }
 }
@@ -384,7 +395,7 @@ async fn stream(
                 Err(TryAcquireError::Closed) => return Err(Dropped),
             },
             Ok(ViewerEvent::Refused(reason)) => told(Seen::Refused(reason)),
-            Ok(ViewerEvent::Closed) => {}
+            Ok(ViewerEvent::Closed(_)) => {}
             Err(why) => return Ok(why),
         }
     }
@@ -472,6 +483,41 @@ mod tests {
             1,
             "the permit returns once take finishes"
         );
+    }
+
+    #[test]
+    fn a_closed_viewer_event_requires_a_valid_terminal_key() {
+        let key = TerminalKey {
+            id: NonZeroU32::MIN,
+            made: OwnMade::from_nanos(60),
+        };
+        let valid = super::api::ToViewer {
+            event: Some(super::to_viewer::Event::Closed(super::api::Closed {
+                terminal: Some(key.said()),
+            })),
+        };
+        assert!(matches!(
+            super::to_viewer_heard(valid),
+            Ok(super::ViewerEvent::Closed(heard)) if heard == key
+        ));
+        let missing = super::api::ToViewer {
+            event: Some(super::to_viewer::Event::Closed(super::api::Closed {
+                terminal: None,
+            })),
+        };
+        assert!(super::to_viewer_heard(missing).is_err());
+        let zero_id = super::api::ToViewer {
+            event: Some(super::to_viewer::Event::Closed(super::api::Closed {
+                terminal: Some(super::api::TerminalKey {
+                    id: 0,
+                    made_at: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }),
+            })),
+        };
+        assert!(super::to_viewer_heard(zero_id).is_err());
     }
 
     #[test]

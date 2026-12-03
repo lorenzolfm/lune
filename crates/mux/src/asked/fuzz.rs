@@ -1,16 +1,18 @@
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use lune_protocol::program_resume::{ARGV_BYTES_MAX, ARGV_ELEMENTS_MAX};
+use lune_protocol::tag::TAG_BYTES_MAX;
 use lune_protocol::wire_fuzz::{
     FUZZ_BYTES_MAX, RUNS_LONG_DEFAULT, RUNS_SHORT_PER_SEED, Rng, SeedGuard, WIRE_DEPTH_MAX,
-    WireProfile, encode_varint, env_u64,
+    WireProfile, encode_varint, env_nonzero_usize, env_u64,
 };
 use prost::Message as _;
 
 use crate::api;
 use crate::asked::{
-    self, Dumped, Input, Launch, Opens, PRESSED_MAX, Press, SHOWN_MAX, SIDE_MAX, Size,
-    TAG_BYTES_MAX, Tag, TerminalKey, ViewerHeard,
+    self, Dumped, Input, Launch, Opens, PRESSED_MAX, Press, SHOWN_MAX, SIDE_MAX, Size, Tag,
+    TerminalKey, ViewerHeard,
 };
 use crate::serve::MESSAGE_BYTES_MAX;
 
@@ -46,11 +48,9 @@ const INTERESTING_VARINTS: [u64; 16] = [
     u64::MAX,
 ];
 
-const WIRE_PROFILE: WireProfile<'static> = WireProfile {
-    interesting_varints: &INTERESTING_VARINTS,
-    payload_sample: b"/bin/sh\0\x1b[31m\r\n",
-    fields_per_level_max: 12,
-};
+const WIRE_PROFILE: WireProfile<'static> =
+    WireProfile::try_new(&INTERESTING_VARINTS, b"/bin/sh\0\x1b[31m\r\n", 12)
+        .expect("lune-mux wire profile is valid");
 
 fn valid_key() -> api::TerminalKey {
     api::TerminalKey {
@@ -161,7 +161,7 @@ fn corpus() -> Vec<Vec<u8>> {
         let bytes = new_terminal.encode_to_vec();
         let decoded = api::NewTerminalRequest::decode(bytes.as_slice()).unwrap();
         assert!(Opens::parse("opens", decoded.opens).is_ok());
-        assert!(Tag::parse("tag", decoded.tag).is_ok());
+        assert!(asked::tag_heard("tag", decoded.tag).is_ok());
         assert!(Size::parse("size", decoded.size).is_ok());
         push_checked(bytes);
     }
@@ -191,7 +191,7 @@ fn corpus() -> Vec<Vec<u8>> {
     .encode_to_vec();
     let decoded_tag = api::TagTerminalRequest::decode(tag_bytes.as_slice()).unwrap();
     assert!(TerminalKey::parse("terminal", decoded_tag.terminal).is_ok());
-    assert!(Tag::parse("tag", decoded_tag.tag).is_ok());
+    assert!(asked::tag_heard("tag", decoded_tag.tag).is_ok());
     push_checked(tag_bytes);
 
     let hello_bytes = api::FromViewer {
@@ -320,21 +320,21 @@ fn assert_opens_bounds(opens: &Opens, wire_len: usize) {
     assert!(Path::new(opens.cwd.as_str()).is_absolute());
     assert!(opens.cwd.as_str().len() <= wire_len);
     match &opens.launch {
-        Launch::Direct { program, args, .. } => {
-            assert_ne!(program, "");
-            assert!(!program.contains('\0'));
-            let mut bytes = program.len();
-            for arg in args {
+        Launch::Direct { program, .. } => {
+            assert_ne!(program.program(), "");
+            assert!(!program.program().contains('\0'));
+            let mut bytes = program.program().len();
+            for arg in program.args() {
                 assert!(!arg.contains('\0'));
                 bytes += arg.len();
             }
             assert!(bytes <= wire_len);
             assert!(bytes <= MESSAGE_BYTES_MAX);
         }
-        Launch::ResumeInShell { shell, resume, .. } => {
-            assert_ne!(shell, "");
-            assert!(!shell.contains('\0'));
-            assert!(shell.len() <= wire_len);
+        Launch::ResumeInShell { shell, resume } => {
+            assert_ne!(shell.path(), "");
+            assert!(!shell.path().contains('\0'));
+            assert!(shell.path().len() <= wire_len);
             assert!((1..=ARGV_ELEMENTS_MAX).contains(&resume.words().len()));
             let bytes: usize = resume.words().iter().map(String::len).sum();
             assert!(bytes <= ARGV_BYTES_MAX);
@@ -400,7 +400,7 @@ fn fuzz_all_requests(seed: u64, iteration: usize, bytes: &[u8]) {
             if let Ok(opens) = Opens::parse("opens", request.opens) {
                 assert_opens_bounds(&opens, wire_len);
             }
-            if let Ok(tag) = Tag::parse("tag", request.tag) {
+            if let Ok(tag) = asked::tag_heard("tag", request.tag) {
                 assert_tag_bounds(&tag);
             }
             if let Ok(size) = Size::parse("size", request.size) {
@@ -445,7 +445,7 @@ fn fuzz_all_requests(seed: u64, iteration: usize, bytes: &[u8]) {
         };
         if let Ok(request) = api::TagTerminalRequest::decode(bytes) {
             let _ = TerminalKey::parse("terminal", request.terminal);
-            if let Ok(tag) = Tag::parse("tag", request.tag) {
+            if let Ok(tag) = asked::tag_heard("tag", request.tag) {
                 assert_tag_bounds(&tag);
             }
         }
@@ -489,15 +489,14 @@ fn fuzz_all_requests(seed: u64, iteration: usize, bytes: &[u8]) {
     }
 }
 
-fn drive(seed: u64, runs: usize) {
-    assert!(runs > 0);
+fn drive(seed: u64, runs: NonZeroUsize) {
     let mut rng = Rng::new(seed);
     let seeds = corpus();
     assert_ne!(seeds.len(), 0);
     for (index, valid) in seeds.iter().enumerate() {
         fuzz_all_requests(seed, index, valid);
     }
-    for iteration in 0..runs {
+    for iteration in 0..runs.get() {
         let bytes = match rng.next_usize(4) {
             0 => rng.random_bytes(512),
             1 => rng.random_wire(512, WIRE_DEPTH_MAX, WIRE_PROFILE),
@@ -549,15 +548,14 @@ fn repeated_empty_wire_elements_refuse_past_their_bounds() {
     .encode_to_vec();
     assert!(huge_tag.len() <= MESSAGE_BYTES_MAX);
     let decoded = api::TagTerminalRequest::decode(huge_tag.as_slice()).unwrap();
-    assert!(Tag::parse("tag", decoded.tag).is_err());
+    assert!(asked::tag_heard("tag", decoded.tag).is_err());
 }
 
 #[test]
 #[ignore = "long seeded fuzz run; set LUNE_FUZZ_SEED and LUNE_FUZZ_RUNS to control"]
 fn client_requests_fuzz_long() {
     let seed = env_u64("LUNE_FUZZ_SEED", SEED_LONG_DEFAULT).unwrap_or_else(|why| panic!("{why}"));
-    let runs_raw =
-        env_u64("LUNE_FUZZ_RUNS", RUNS_LONG_DEFAULT as u64).unwrap_or_else(|why| panic!("{why}"));
-    let runs = usize::try_from(runs_raw).unwrap();
+    let runs = env_nonzero_usize("LUNE_FUZZ_RUNS", RUNS_LONG_DEFAULT)
+        .unwrap_or_else(|why| panic!("{why}"));
     drive(seed, runs);
 }

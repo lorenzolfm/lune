@@ -88,7 +88,7 @@ impl Shown {
                     .and_then(|front| Said::new(front.argv.join(" "))),
                 doing: doing.clone(),
             },
-            Is::Ended(_) => Program::Ended,
+            Is::Ended { .. } => Program::Ended,
         };
         Shown::Listed {
             key,
@@ -114,19 +114,23 @@ pub struct MuxTerminal {
 impl MuxTerminal {
     #[must_use]
     pub fn of(terminal: &server::Terminal) -> Option<MuxTerminal> {
-        assert!(terminal.statuses.children.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
         let Is::Running {
-            root, front, doing, ..
+            root,
+            front,
+            doing,
+            statuses,
+            ..
         } = &terminal.is
         else {
             return None;
         };
-        let children = &terminal.statuses.children;
+        assert!(statuses.children.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
+        let children = &statuses.children;
         let reads_of = |status: &ProgramStatus| {
             let app = status.app.as_ref()?;
             Some((Harness::from_osc_7501_app(app.as_str())?, app.clone()))
         };
-        let (reads, app) = match &terminal.statuses.root {
+        let (reads, app) = match &statuses.root {
             Some(root) => reads_of(root)?,
             None => children.iter().find_map(|child| {
                 let (reads, app) = reads_of(&child.status)?;
@@ -142,7 +146,7 @@ impl MuxTerminal {
             .iter()
             .map(|dialog| &dialog.status)
             .find(|dialog| matches!(dialog.phase, ProgramPhase::Blocked { .. }));
-        let told = asked.or(terminal.statuses.root.as_ref())?;
+        let told = asked.or(statuses.root.as_ref())?;
         let subagents: Vec<Subagent> = others.into_iter().map(osc_7501::subagent).collect();
         assert!(subagents.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
         let shell_idle = matches!(
@@ -2097,7 +2101,7 @@ mod tests {
         let mut screen = lune_mux::screen::Screen::new(square, 0).unwrap();
         screen.write(written.as_bytes()).unwrap();
         server::Terminal {
-            tag: Vec::new(),
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
             cwd: Some(dir("/w")),
             title: String::new(),
@@ -2107,8 +2111,8 @@ mod tests {
                 front: None,
                 doing: None,
                 resumes: None,
+                statuses: screen.program_statuses(),
             },
-            statuses: screen.program_statuses(),
         }
     }
 
@@ -2237,7 +2241,7 @@ mod tests {
             (
                 terminal,
                 server::Terminal {
-                    tag: Vec::new(),
+                    tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                     size: None,
                     cwd: Some(dir("/w")),
                     title: String::new(),
@@ -2250,8 +2254,8 @@ mod tests {
                         }),
                         doing: None,
                         resumes: None,
+                        statuses,
                     },
-                    statuses,
                 },
             )
         };
@@ -2426,7 +2430,7 @@ mod tests {
             (
                 key(9),
                 server::Terminal {
-                    tag: Vec::new(),
+                    tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                     size: None,
                     cwd: Some(dir("/w")),
                     title: String::new(),
@@ -2439,15 +2443,15 @@ mod tests {
                         }),
                         doing,
                         resumes: None,
-                    },
-                    statuses: ProgramStatuses {
-                        root: Some(ProgramStatus {
-                            phase: ProgramPhase::Working { progress: None },
-                            app: Some(app.clone()),
-                            title: None,
-                            at: Some(recorded_at),
-                        }),
-                        children: Vec::new(),
+                        statuses: ProgramStatuses {
+                            root: Some(ProgramStatus {
+                                phase: ProgramPhase::Working { progress: None },
+                                app: Some(app.clone()),
+                                title: None,
+                                at: Some(recorded_at),
+                            }),
+                            children: Vec::new(),
+                        },
                     },
                 },
             )
@@ -2505,7 +2509,7 @@ mod tests {
         let root_pid = AgentPid::new(if pid.get() == 100 { 101 } else { 100 }).unwrap();
         let running = |program: &str, app: &str| {
             let terminal = server::Terminal {
-                tag: Vec::new(),
+                tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                 size: None,
                 cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
                 title: String::new(),
@@ -2518,15 +2522,15 @@ mod tests {
                     }),
                     doing: None,
                     resumes: None,
-                },
-                statuses: ProgramStatuses {
-                    root: Some(ProgramStatus {
-                        phase: ProgramPhase::Working { progress: None },
-                        app: Some(AppName::parse(app).unwrap()),
-                        title: None,
-                        at: Some(SystemTime::now()),
-                    }),
-                    children: Vec::new(),
+                    statuses: ProgramStatuses {
+                        root: Some(ProgramStatus {
+                            phase: ProgramPhase::Working { progress: None },
+                            app: Some(AppName::parse(app).unwrap()),
+                            title: None,
+                            at: Some(SystemTime::now()),
+                        }),
+                        children: Vec::new(),
+                    },
                 },
             };
             Command::MuxTerminals(mux_terminals([(key(11), terminal)]))
@@ -2700,7 +2704,7 @@ mod tests {
             (
                 terminal,
                 server::Terminal {
-                    tag: Vec::new(),
+                    tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                     size: None,
                     cwd: Some(dir("/w")),
                     title: String::new(),
@@ -2713,18 +2717,18 @@ mod tests {
                         }),
                         doing: None,
                         resumes: None,
-                    },
-                    statuses: ProgramStatuses {
-                        root: Some(ProgramStatus {
-                            phase: ProgramPhase::Blocked {
-                                kind: Some(OscBlockedKind::Permission),
-                                message: None,
-                            },
-                            app: Some(AppName::parse("claude-code").unwrap()),
-                            title: None,
-                            at: Some(at(20)),
-                        }),
-                        children: Vec::new(),
+                        statuses: ProgramStatuses {
+                            root: Some(ProgramStatus {
+                                phase: ProgramPhase::Blocked {
+                                    kind: Some(OscBlockedKind::Permission),
+                                    message: None,
+                                },
+                                app: Some(AppName::parse("claude-code").unwrap()),
+                                title: None,
+                                at: Some(at(20)),
+                            }),
+                            children: Vec::new(),
+                        },
                     },
                 },
             )
@@ -2827,7 +2831,7 @@ mod tests {
             terminals.push((
                 term,
                 server::Terminal {
-                    tag: Vec::new(),
+                    tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                     size: None,
                     cwd: Some(dir("/w")),
                     title: String::new(),
@@ -2840,15 +2844,15 @@ mod tests {
                         }),
                         doing: None,
                         resumes: None,
-                    },
-                    statuses: ProgramStatuses {
-                        root: Some(ProgramStatus {
-                            phase: ProgramPhase::Working { progress: None },
-                            app: Some(app.clone()),
-                            title: None,
-                            at: Some(at),
-                        }),
-                        children,
+                        statuses: ProgramStatuses {
+                            root: Some(ProgramStatus {
+                                phase: ProgramPhase::Working { progress: None },
+                                app: Some(app.clone()),
+                                title: None,
+                                at: Some(at),
+                            }),
+                            children,
+                        },
                     },
                 },
             ));
@@ -2883,13 +2887,15 @@ mod tests {
         .unwrap();
         let make_terminal = |id: u32, cwd: Option<Directory>| {
             let terminal = server::Terminal {
-                tag: Vec::new(),
+                tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                 size: None,
                 cwd,
                 title: String::new(),
                 tty: None,
-                is: Is::Ended(lune_domain::flows::TerminalExit::Code(0)),
-                statuses: ProgramStatuses::default(),
+                is: Is::Ended {
+                    exit: lune_domain::flows::TerminalExit::Code(0),
+                    statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+                },
             };
             (
                 ViewId::of(u64::from(id)).unwrap(),
@@ -3041,13 +3047,12 @@ mod tests {
 
         let term_key = key(5);
         let frame = |title: &str, cwd: &str, is: Is| server::Terminal {
-            tag: b"t".to_vec(),
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
             cwd: Some(dir(cwd)),
             title: title.to_owned(),
             tty: None,
             is,
-            statuses: ProgramStatuses::default(),
         };
         let running = Is::Running {
             root: AgentPid::new(10).unwrap(),
@@ -3057,6 +3062,7 @@ mod tests {
             }),
             doing: Some(Doing::Ready),
             resumes: None,
+            statuses: ProgramStatuses::default(),
         };
         let unlisted = Shown::unlisted(term_key);
         let first = Shown::listed(
@@ -3129,7 +3135,10 @@ mod tests {
             &frame(
                 "✳ Fixing the tests",
                 "/w/lune/main/src",
-                Is::Ended(lune_domain::flows::TerminalExit::Code(0)),
+                Is::Ended {
+                    exit: lune_domain::flows::TerminalExit::Code(0),
+                    statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+                },
             ),
         );
         core.send(Command::Terminals(BTreeMap::from([(

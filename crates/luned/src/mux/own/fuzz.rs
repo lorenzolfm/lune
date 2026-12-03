@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::mux::{OwnMade, TerminalKey};
@@ -8,13 +9,15 @@ use lune_protocol::program_resume::{
     TerminalResumes,
 };
 use lune_protocol::program_status::{
-    AppName, ChildId, ChildProgramStatus, Message, OscBlockedKind, ProgramPhase, ProgramStatus,
-    ProgramStatuses, Progress, Title,
+    AppName, ChildId, ChildProgramStatus, EndedChildProgramStatus, EndedProgramStatus,
+    EndedProgramStatuses, Message, OscBlockedKind, ProgramPhase, ProgramStatus, ProgramStatuses,
+    Progress, TerminalPhase, Title,
 };
 use lune_protocol::shell::{Doing, Ending as ShellEnding, Front};
+use lune_protocol::tag::TAG_BYTES_MAX;
 use lune_protocol::wire_fuzz::{
     FUZZ_BYTES_MAX, RUNS_LONG_DEFAULT, RUNS_SHORT_PER_SEED, Rng, SeedGuard, WIRE_DEPTH_MAX,
-    WireProfile, env_u64,
+    WireProfile, env_nonzero_usize, env_u64,
 };
 use lune_protocol::{
     CLIPBOARD_BYTES_MAX, MUX_TERMINALS_MAX, PROGRAM_STATUS_RECORDS_MAX, RPC_MESSAGE_BYTES_MAX,
@@ -61,11 +64,9 @@ const INTERESTING_VARINTS: [u64; 18] = [
     u64::MAX,
 ];
 
-const WIRE_PROFILE: WireProfile<'static> = WireProfile {
-    interesting_varints: &INTERESTING_VARINTS,
-    payload_sample: b"/w\0\x1b[2J\xe2\x80\xae",
-    fields_per_level_max: 14,
-};
+const WIRE_PROFILE: WireProfile<'static> =
+    WireProfile::try_new(&INTERESTING_VARINTS, b"/w\0\x1b[2J\xe2\x80\xae", 14)
+        .expect("luned mux wire profile is valid");
 
 fn valid_key(id: u32) -> api::TerminalKey {
     assert!(id > 0);
@@ -148,20 +149,21 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
                 },
             }],
         }
+        .to_mux()
     } else {
-        ProgramStatuses {
-            root: Some(ProgramStatus {
-                phase: ProgramPhase::Done {
+        EndedProgramStatuses {
+            root: Some(EndedProgramStatus {
+                phase: TerminalPhase::Done {
                     message: Some(Message::parse("message", "finished").unwrap()),
                 },
                 app: Some(AppName::parse("claude").unwrap()),
                 title: Some(Title::parse("title", "built").unwrap()),
                 at: Some(at),
             }),
-            children: vec![ChildProgramStatus {
+            children: vec![EndedChildProgramStatus {
                 id: ChildId::parse("build/test").unwrap(),
-                status: ProgramStatus {
-                    phase: ProgramPhase::Error {
+                status: EndedProgramStatus {
+                    phase: TerminalPhase::Error {
                         message: Some(Message::parse("message", "failed").unwrap()),
                     },
                     app: None,
@@ -170,6 +172,7 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
                 },
             }],
         }
+        .to_mux()
     };
     let program = if running {
         let resume = ResumeRecord::new(
@@ -216,7 +219,7 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
         title: "shell".to_owned(),
         cwd: "/tmp".to_owned(),
         program: Some(program),
-        statuses: statuses.to_mux(),
+        statuses,
         tty: Some("/dev/pts/1".to_owned()),
     }
 }
@@ -304,6 +307,7 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
     let ended_listing = api::Listing {
         terminals: vec![api::Terminal {
             key: Some(valid_key(4)),
+            tag: b"ended".to_vec(),
             cwd: "/w".to_owned(),
             program: Some(api::terminal::Program::Runs(api::Running {
                 pid: 55,
@@ -323,6 +327,7 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
     let going_listing = api::Listing {
         terminals: vec![api::Terminal {
             key: Some(valid_key(3)),
+            tag: b"going".to_vec(),
             cwd: "/w".to_owned(),
             program: Some(api::terminal::Program::Runs(api::Running {
                 pid: 55,
@@ -480,8 +485,8 @@ fn assert_terminals_bounds(listed: Vec<api::Terminal>, wire_len: usize) {
     let (parsed, _, _) = terminals(listed);
     assert!(parsed.len() <= MUX_TERMINALS_MAX);
     for terminal in parsed.values() {
-        assert!(terminal.tag.len() <= wire_len);
-        assert!(terminal.statuses.children.len() <= PROGRAM_STATUS_RECORDS_MAX);
+        assert!((1..=TAG_BYTES_MAX).contains(&terminal.tag.as_bytes().len()));
+        assert!(terminal.tag.as_bytes().len() <= wire_len);
         if let Some(size) = terminal.size {
             let (columns, rows) = size.get();
             assert!((1..=SIDE_MAX).contains(&columns));
@@ -492,10 +497,18 @@ fn assert_terminals_bounds(listed: Vec<api::Terminal>, wire_len: usize) {
             assert!(cwd.as_str().starts_with('/'));
             assert!(!cwd.as_str().contains('\0'));
         }
-        if let Is::Running { resumes, .. } = &terminal.is
-            && let Some(resumes) = resumes
-        {
-            assert!(resumes.count() <= RECORDS_PER_TERMINAL_MAX);
+        match &terminal.is {
+            Is::Running {
+                resumes, statuses, ..
+            } => {
+                assert!(statuses.children.len() <= PROGRAM_STATUS_RECORDS_MAX);
+                if let Some(resumes) = resumes {
+                    assert!(resumes.count() <= RECORDS_PER_TERMINAL_MAX);
+                }
+            }
+            Is::Ended { statuses, .. } => {
+                assert!(statuses.children.len() <= PROGRAM_STATUS_RECORDS_MAX);
+            }
         }
     }
 }
@@ -523,7 +536,7 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
                     assert!(text.as_str().len() <= wire_len);
                 }
                 ViewerEvent::Refused(reason) => assert!(reason.len() <= wire_len),
-                ViewerEvent::Closed => {}
+                ViewerEvent::Closed(_) => {}
             }
         }
     }
@@ -552,6 +565,9 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
         if let Ok(listing) = api::Listing::decode(bytes) {
             if let Ok(tags) = tags_of(listing.terminals.clone()) {
                 assert!(tags.len() <= MUX_TERMINALS_MAX);
+                for (tag, _) in &tags {
+                    assert!((1..=TAG_BYTES_MAX).contains(&tag.as_bytes().len()));
+                }
             }
             assert_terminals_bounds(listing.terminals, wire_len);
         }
@@ -626,8 +642,7 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
     }
 }
 
-fn drive(seed: u64, runs: usize) {
-    assert!(runs > 0);
+fn drive(seed: u64, runs: NonZeroUsize) {
     lune_protocol::stamp!();
     let since = Instant::now();
     let mut rng = Rng::new(seed);
@@ -636,7 +651,7 @@ fn drive(seed: u64, runs: usize) {
     for (index, valid) in seeds.iter().enumerate() {
         fuzz_all_server_messages(seed, index, valid, since);
     }
-    for iteration in 0..runs {
+    for iteration in 0..runs.get() {
         let bytes = match rng.next_usize(4) {
             0 => rng.random_bytes(512),
             1 => rng.random_wire(512, WIRE_DEPTH_MAX, WIRE_PROFILE),
@@ -663,7 +678,11 @@ fn listing_with_i64_min_shell_duration_warns_instead_of_panicking() {
         0x03, 0x18, 0x00, 0x2a, 0x0d, 0x08, 0x05, 0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
         0x80, 0x80, 0x01,
     ];
-    let listing = api::Listing::decode(seed_bytes).unwrap();
+    let mut listing = api::Listing::decode(seed_bytes).unwrap();
+    let (untagged, unread, _) = terminals(listing.terminals.clone());
+    assert!(untagged.is_empty());
+    assert_eq!(unread.len(), 1, "{unread:?}");
+    listing.terminals[0].tag = b"t".to_vec();
     let (parsed, unread, unsaid) = terminals(listing.terminals);
     assert_eq!(parsed.len(), 1);
     assert!(unread.is_empty(), "{unread:?}");
@@ -736,6 +755,7 @@ fn server_wire_messages_refuse_or_bound_past_their_limits() {
         terminals: (1..=u32::try_from(MUX_TERMINALS_MAX + 64).unwrap())
             .map(|id| api::Terminal {
                 key: Some(valid_key(id)),
+                tag: b"t".to_vec(),
                 cwd: "/w".to_owned(),
                 program: Some(api::terminal::Program::Ended(api::Exit::default())),
                 ..api::Terminal::default()
@@ -766,8 +786,7 @@ fn server_wire_messages_refuse_or_bound_past_their_limits() {
 #[ignore = "long seeded fuzz run; set LUNE_FUZZ_SEED and LUNE_FUZZ_RUNS to control"]
 fn server_messages_fuzz_long() {
     let seed = env_u64("LUNE_FUZZ_SEED", SEED_LONG_DEFAULT).unwrap_or_else(|why| panic!("{why}"));
-    let runs_raw =
-        env_u64("LUNE_FUZZ_RUNS", RUNS_LONG_DEFAULT as u64).unwrap_or_else(|why| panic!("{why}"));
-    let runs = usize::try_from(runs_raw).unwrap();
+    let runs = env_nonzero_usize("LUNE_FUZZ_RUNS", RUNS_LONG_DEFAULT)
+        .unwrap_or_else(|why| panic!("{why}"));
     drive(seed, runs);
 }

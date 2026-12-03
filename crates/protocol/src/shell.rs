@@ -166,16 +166,22 @@ fn told_took(took: Duration) -> prost_types::Duration {
         .expect("a command ran for under 2^63 seconds")
 }
 
+const NANOS_PER_SECOND: u32 = 1_000_000_000;
+
 fn took(took: Option<prost_types::Duration>) -> Result<Duration, String> {
-    let mut took = took.ok_or("no took")?;
-    took.normalize();
+    let took = took.ok_or("no took")?;
     let Ok(seconds) = u64::try_from(took.seconds) else {
         return Err("its took: negative duration".to_owned());
     };
-    let Ok(nanos) = u32::try_from(took.nanos) else {
-        return Err("its took: negative duration".to_owned());
+    let Some(nanos) = u32::try_from(took.nanos)
+        .ok()
+        .filter(|&nanos| nanos < NANOS_PER_SECOND)
+    else {
+        return Err(format!(
+            "its took: {} nanoseconds are no part of a second",
+            took.nanos
+        ));
     };
-    assert!(nanos < 1_000_000_000);
     Ok(Duration::new(seconds, nanos))
 }
 
@@ -409,6 +415,26 @@ mod tests {
             seconds: 0,
             nanos: i32::MIN,
         });
+        let mixed_positive_negative = Some(prost_types::Duration {
+            seconds: 5,
+            nanos: -1,
+        });
+        let mixed_negative_positive = Some(prost_types::Duration {
+            seconds: -1,
+            nanos: 1_000_000_000,
+        });
+        let billion_nanos = Some(prost_types::Duration {
+            seconds: 0,
+            nanos: 1_000_000_000,
+        });
+        let two_billion_nanos = Some(prost_types::Duration {
+            seconds: 0,
+            nanos: 2_000_000_000,
+        });
+        let max_overflow_nanos = Some(prost_types::Duration {
+            seconds: i64::MAX,
+            nanos: i32::MAX,
+        });
         let holed = [
             None,
             Some(Is::Going(Going {
@@ -445,6 +471,26 @@ mod tests {
             })),
             Some(Is::Ended(Ended {
                 took: zero_min_nanos,
+                ..ended.clone()
+            })),
+            Some(Is::Ended(Ended {
+                took: mixed_positive_negative,
+                ..ended.clone()
+            })),
+            Some(Is::Ended(Ended {
+                took: mixed_negative_positive,
+                ..ended.clone()
+            })),
+            Some(Is::Ended(Ended {
+                took: billion_nanos,
+                ..ended.clone()
+            })),
+            Some(Is::Ended(Ended {
+                took: two_billion_nanos,
+                ..ended.clone()
+            })),
+            Some(Is::Ended(Ended {
+                took: max_overflow_nanos,
                 ..ended.clone()
             })),
             Some(Is::Ended(Ended {

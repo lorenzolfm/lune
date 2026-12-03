@@ -7,6 +7,7 @@ use std::time::Instant;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Size, TerminalViewId, VIEWS_MAX, ViewId};
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
+use lune_protocol::tag::Tag;
 
 use super::{Command, tag, tagged};
 use crate::Directory;
@@ -92,7 +93,7 @@ pub enum Answer {
     Closed(CloseCall, Result<bool, Unclosed>),
     Shut(ShutCall, Closed),
     Reaped(ReapCall, Result<(), String>),
-    Tags(TagsCall, Result<Vec<(Vec<u8>, TerminalKey)>, String>),
+    Tags(TagsCall, Result<Vec<(Tag, TerminalKey)>, String>),
 }
 
 pub enum Unclosed {
@@ -258,7 +259,7 @@ fn answer(id: CallId, call: Call) -> Answer {
     }
 }
 
-fn looked(shuts: &[Shut]) -> Result<Vec<(Vec<u8>, TerminalKey)>, String> {
+fn looked(shuts: &[Shut]) -> Result<Vec<(Tag, TerminalKey)>, String> {
     if shuts.iter().any(|shut| matches!(shut, Shut::Tagged(_))) {
         Terminals.tags().map_err(|failure| failure.to_string())
     } else {
@@ -266,7 +267,7 @@ fn looked(shuts: &[Shut]) -> Result<Vec<(Vec<u8>, TerminalKey)>, String> {
     }
 }
 
-fn key_of(shut: Shut, tags: &[(Vec<u8>, TerminalKey)]) -> Option<TerminalKey> {
+fn key_of(shut: Shut, tags: &[(Tag, TerminalKey)]) -> Option<TerminalKey> {
     match shut {
         Shut::Key(key) => Some(key),
         Shut::Tagged(view) => tags

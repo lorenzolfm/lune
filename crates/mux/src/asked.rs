@@ -7,6 +7,7 @@ use libghostty_vt::key::{self as keys, Mods};
 use libghostty_vt::mouse;
 use lune_protocol::made::Made;
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
+pub use lune_protocol::tag::Tag;
 use tonic::Status;
 
 use crate::api;
@@ -14,8 +15,6 @@ use crate::id::TerminalId;
 use crate::screen::{Click, RgbColor, Wheel};
 
 pub const SIDE_MAX: u16 = 1000;
-
-pub const TAG_BYTES_MAX: usize = 256;
 
 pub const SHOWN_MAX: usize = 1024;
 
@@ -114,15 +113,76 @@ pub struct SpawnSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectProgram {
+    program: String,
+    args: Vec<String>,
+}
+
+impl DirectProgram {
+    pub fn parse(field: &str, words: Vec<String>) -> Result<DirectProgram, Status> {
+        let mut words = words.into_iter();
+        let Some(program) = words.next() else {
+            return Err(refused(field, "is empty"));
+        };
+        if program.is_empty() {
+            return Err(refused(field, "names no program"));
+        }
+        let args: Vec<String> = words.collect();
+        if program.contains('\0') || args.iter().any(|arg| arg.contains('\0')) {
+            return Err(refused(field, "has a NUL"));
+        }
+        Ok(DirectProgram { program, args })
+    }
+
+    #[must_use]
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    #[must_use]
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeShell {
+    path: String,
+    kind: ShellKind,
+}
+
+impl ResumeShell {
+    pub fn parse(field: &str, path: String) -> Result<ResumeShell, Status> {
+        if path.is_empty() {
+            return Err(refused(field, "is empty"));
+        }
+        if path.contains('\0') {
+            return Err(refused(field, "has a NUL"));
+        }
+        let kind =
+            ShellKind::of_path(&path).ok_or_else(|| refused(field, "is not a supported shell"))?;
+        Ok(ResumeShell { path, kind })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> ShellKind {
+        self.kind
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Launch {
     Direct {
-        program: String,
-        args: Vec<String>,
+        program: DirectProgram,
         ends: Ends,
     },
     ResumeInShell {
-        shell: String,
-        kind: ShellKind,
+        shell: ResumeShell,
         resume: ResumeArgv,
     },
 }
@@ -156,38 +216,21 @@ impl Opens {
                     "cannot be set with resume_in_shell",
                 ));
             }
-            let shell_field = format!("{field}.resume_in_shell.shell");
-            if resume.shell.is_empty() {
-                return Err(refused(&shell_field, "is empty"));
-            }
-            if resume.shell.contains('\0') {
-                return Err(refused(&shell_field, "has a NUL"));
-            }
-            let kind = ShellKind::of_path(&resume.shell)
-                .ok_or_else(|| refused(&shell_field, "is not a supported shell"))?;
+            let shell =
+                ResumeShell::parse(&format!("{field}.resume_in_shell.shell"), resume.shell)?;
             let argv_field = format!("{field}.resume_in_shell.argv");
             let api::Program { argv } = present(&argv_field, resume.argv)?;
             let resume_argv = ResumeArgv::parse(argv).map_err(|why| refused(&argv_field, why))?;
             return Ok(Opens {
                 cwd,
                 launch: Launch::ResumeInShell {
-                    shell: resume.shell,
-                    kind,
+                    shell,
                     resume: resume_argv,
                 },
             });
         }
         let api::Program { argv } = present(&format!("{field}.program"), opens.program)?;
-        let argv_field = format!("{field}.program.argv");
-        let Some(first) = argv.first() else {
-            return Err(refused(&argv_field, "is empty"));
-        };
-        if first.is_empty() {
-            return Err(refused(&argv_field, "names no program"));
-        }
-        if argv.iter().any(|arg| arg.contains('\0')) {
-            return Err(refused(&argv_field, "has a NUL"));
-        }
+        let program = DirectProgram::parse(&format!("{field}.program.argv"), argv)?;
         let ends = match api::Ends::try_from(opens.ends) {
             Ok(api::Ends::Closes) => Ends::Closes,
             Ok(api::Ends::Holds) => Ends::Holds,
@@ -198,16 +241,9 @@ impl Opens {
                 ));
             }
         };
-        let mut words = argv.into_iter();
-        let program = words.next().expect("argv is non-empty");
-        let args: Vec<String> = words.collect();
         Ok(Opens {
             cwd,
-            launch: Launch::Direct {
-                program,
-                args,
-                ends,
-            },
+            launch: Launch::Direct { program, ends },
         })
     }
 }
@@ -329,27 +365,8 @@ impl TerminalKey {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Tag(Vec<u8>);
-
-impl Tag {
-    pub fn parse(field: &str, tag: Vec<u8>) -> Result<Tag, Status> {
-        if tag.is_empty() {
-            return Err(refused(field, "is empty"));
-        }
-        if tag.len() > TAG_BYTES_MAX {
-            return Err(refused(
-                field,
-                format_args!("is over {TAG_BYTES_MAX} bytes"),
-            ));
-        }
-        Ok(Tag(tag))
-    }
-
-    #[must_use]
-    pub fn said(&self) -> Vec<u8> {
-        self.0.clone()
-    }
+pub fn tag_heard(field: &str, tag: Vec<u8>) -> Result<Tag, Status> {
+    Tag::parse(tag).map_err(|why| refused(field, why))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -715,8 +732,8 @@ mod tests {
         assert_eq!(
             opened.launch,
             Launch::Direct {
-                program: "ls".to_owned(),
-                args: vec!["-l".to_owned()],
+                program: DirectProgram::parse("argv", vec!["ls".to_owned(), "-l".to_owned()])
+                    .unwrap(),
                 ends: Ends::Holds,
             }
         );
@@ -778,8 +795,7 @@ mod tests {
         assert_eq!(
             parsed_resume.launch,
             Launch::ResumeInShell {
-                shell: "/bin/bash".to_owned(),
-                kind: ShellKind::Bash,
+                shell: ResumeShell::parse("shell", "/bin/bash".to_owned()).unwrap(),
                 resume: ResumeArgv::parse(vec!["nvim".to_owned()]).unwrap(),
             }
         );

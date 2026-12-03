@@ -337,15 +337,23 @@ impl Frame {
         cursor: Option<Cursor>,
         tracks_mouse: bool,
     ) -> Result<Frame, String> {
+        let rows_max = usize::from(size.rows.get());
         let lines: Vec<&Line> = match &rows {
             Rows::Whole(lines) => {
-                if lines.len() != usize::from(size.rows.get()) {
+                if lines.len() != rows_max {
                     return Err(format!("a frame of {} rows has {}", size.rows, lines.len()));
                 }
                 lines.iter().collect()
             }
             Rows::Changed(rows) => {
-                let mut changed = vec![false; usize::from(size.rows.get())];
+                if rows.len() > rows_max {
+                    return Err(format!(
+                        "a frame of {} rows changes {}",
+                        size.rows,
+                        rows.len()
+                    ));
+                }
+                let mut changed = vec![false; rows_max];
                 for (index, _) in rows {
                     let Some(seen) = changed.get_mut(usize::from(*index)) else {
                         return Err(format!("a frame has no row {index}"));
@@ -367,12 +375,7 @@ impl Frame {
                 size.columns
             ));
         }
-        if let Some(cursor) = cursor
-            && (cursor.row >= size.rows.get() || cursor.column >= size.columns.get())
-        {
-            let at = format!("{}:{}", cursor.row, cursor.column);
-            return Err(format!("the cursor is off the frame, at {at}"));
-        }
+        let cursor = cursor_in_bounds(cursor, size)?;
         Ok(Frame {
             terminal,
             size,
@@ -469,8 +472,25 @@ impl Frame {
             .cursor
             .map(|cursor| cursor_heard(&cursor))
             .transpose()?;
-        Frame::new(terminal, size, rows, cursor, frame.mouse_tracking)
+        let cursor = cursor_in_bounds(cursor, size)?;
+        Ok(Frame {
+            terminal,
+            size,
+            rows,
+            cursor,
+            tracks_mouse: frame.mouse_tracking,
+        })
     }
+}
+
+fn cursor_in_bounds(cursor: Option<Cursor>, size: Size) -> Result<Option<Cursor>, String> {
+    if let Some(cursor) = cursor
+        && (cursor.row >= size.rows.get() || cursor.column >= size.columns.get())
+    {
+        let at = format!("{}:{}", cursor.row, cursor.column);
+        return Err(format!("the cursor is off the frame, at {at}"));
+    }
+    Ok(cursor)
 }
 
 fn cursor_heard(cursor: &api::Cursor) -> Result<Cursor, String> {
@@ -830,9 +850,21 @@ mod tests {
         assert_eq!(none.unwrap_err(), "a frame of 1 rows has 0");
         let past = made(Rows::Changed(vec![(1, two.clone())]), None);
         assert_eq!(past.unwrap_err(), "a frame has no row 1");
-        let twice = made(
+        let too_many = made(
             Rows::Changed(vec![(0, two.clone()), (0, two.clone())]),
             None,
+        );
+        assert_eq!(too_many.unwrap_err(), "a frame of 1 rows changes 2");
+        let two_rows = Size {
+            columns: Side::new(2).unwrap(),
+            rows: Side::new(2).unwrap(),
+        };
+        let twice = Frame::new(
+            key(),
+            two_rows,
+            Rows::Changed(vec![(0, two.clone()), (0, two.clone())]),
+            None,
+            false,
         );
         assert_eq!(twice.unwrap_err(), "a frame changes row 0 twice");
         let off = made(Rows::Whole(vec![two]), cursor(2));

@@ -1,8 +1,11 @@
 use std::env;
+use std::num::{NonZeroU64, NonZeroUsize};
 
-pub const RUNS_SHORT_PER_SEED: usize = 512;
+pub const RUNS_SHORT_PER_SEED: NonZeroUsize =
+    NonZeroUsize::new(512).expect("short fuzz runs is non-zero");
 
-pub const RUNS_LONG_DEFAULT: usize = 50_000;
+pub const RUNS_LONG_DEFAULT: NonZeroUsize =
+    NonZeroUsize::new(50_000).expect("long fuzz runs is non-zero");
 
 pub const FUZZ_BYTES_MAX: usize = 4096;
 
@@ -33,8 +36,7 @@ const MUTATE_FIELD_REPEATS_MAX: usize = 32;
 const SEED_GUARD_HEX_BYTES_MAX: usize = 256;
 
 const _: () = assert!(FUZZ_BYTES_MAX <= crate::RPC_MESSAGE_BYTES_MAX);
-const _: () = assert!(RUNS_SHORT_PER_SEED > 0);
-const _: () = assert!(RUNS_LONG_DEFAULT >= RUNS_SHORT_PER_SEED);
+const _: () = assert!(RUNS_LONG_DEFAULT.get() >= RUNS_SHORT_PER_SEED.get());
 const _: () = assert!(WIRE_DEPTH_MAX > 0);
 const _: () = assert!(WIRE_FIELDS_MAX > 0);
 const _: () = assert!(VARINT_BYTES_MAX == 10);
@@ -49,16 +51,29 @@ const SPECIAL_INSERT_BYTES: [u8; 8] = [0x00, 0x1b, b'\r', b'\n', b'/', 0xe2, 0x8
 
 #[derive(Clone, Copy)]
 pub struct WireProfile<'a> {
-    pub interesting_varints: &'a [u64],
-    pub payload_sample: &'a [u8],
-    pub fields_per_level_max: usize,
+    interesting_varints: &'a [u64],
+    payload_sample: &'a [u8],
+    fields_per_level_max: usize,
 }
 
-impl WireProfile<'_> {
-    fn assert_valid(self) {
-        assert_ne!(self.interesting_varints.len(), 0);
-        assert!(self.fields_per_level_max > 0);
-        assert!(self.fields_per_level_max <= RANDOM_WIRE_FIELDS_MAX);
+impl<'a> WireProfile<'a> {
+    #[must_use]
+    pub const fn try_new(
+        interesting_varints: &'a [u64],
+        payload_sample: &'a [u8],
+        fields_per_level_max: usize,
+    ) -> Option<Self> {
+        if interesting_varints.is_empty()
+            || fields_per_level_max == 0
+            || fields_per_level_max > RANDOM_WIRE_FIELDS_MAX
+        {
+            return None;
+        }
+        Some(Self {
+            interesting_varints,
+            payload_sample,
+            fields_per_level_max,
+        })
     }
 }
 
@@ -77,9 +92,26 @@ enum WireValue {
     Fixed32([u8; 4]),
 }
 
+impl WireValue {
+    const fn wire_type(&self) -> u64 {
+        match self {
+            WireValue::Varint(_) => 0,
+            WireValue::Fixed64(_) => 1,
+            WireValue::Bytes(_) => 2,
+            WireValue::Fixed32(_) => 5,
+        }
+    }
+}
+
 struct WireField {
-    tag: u64,
+    number: NonZeroU64,
     value: WireValue,
+}
+
+impl WireField {
+    const fn tag(&self) -> u64 {
+        (self.number.get() << 3) | self.value.wire_type()
+    }
 }
 
 impl Rng {
@@ -148,7 +180,6 @@ impl Rng {
     ) -> Vec<u8> {
         assert!(bytes_max <= FUZZ_BYTES_MAX);
         assert!(depth_max <= WIRE_DEPTH_MAX);
-        profile.assert_valid();
 
         let mut stack = Vec::with_capacity(depth_max + 1);
         stack.push(RandomWireFrame {
@@ -241,7 +272,6 @@ impl Rng {
     ) -> Vec<u8> {
         assert_ne!(corpus.len(), 0);
         assert!(bytes_max <= FUZZ_BYTES_MAX);
-        profile.assert_valid();
 
         let mut data = corpus[self.next_usize(corpus.len())].clone();
         let edits = self.next_usize(MUTATE_EDITS_MAX) + 1;
@@ -326,7 +356,6 @@ impl Rng {
     ) -> Vec<u8> {
         assert_ne!(corpus.len(), 0);
         assert!(bytes_max <= FUZZ_BYTES_MAX);
-        profile.assert_valid();
 
         let seed = &corpus[self.next_usize(corpus.len())];
         if seed.len() > FUZZ_BYTES_MAX {
@@ -391,9 +420,7 @@ fn decode_wire(bytes: &[u8]) -> Option<Vec<WireField>> {
             break;
         }
         let tag = read_varint(bytes, &mut offset)?;
-        if (tag >> 3) == 0 {
-            return None;
-        }
+        let number = NonZeroU64::new(tag >> 3)?;
         let value = match tag & 7 {
             0 => WireValue::Varint(read_varint(bytes, &mut offset)?),
             1 => {
@@ -417,7 +444,7 @@ fn decode_wire(bytes: &[u8]) -> Option<Vec<WireField>> {
             }
             _ => return None,
         };
-        fields.push(WireField { tag, value });
+        fields.push(WireField { number, value });
     }
     if offset < bytes.len() {
         return None;
@@ -433,7 +460,7 @@ fn encode_wire(fields: &[WireField], bytes_max: usize) -> Vec<u8> {
     let mut out = Vec::new();
     for field in fields {
         let before = out.len();
-        encode_varint(&mut out, field.tag);
+        encode_varint(&mut out, field.tag());
         match &field.value {
             WireValue::Varint(value) => encode_varint(&mut out, *value),
             WireValue::Fixed64(bytes) => out.extend_from_slice(bytes),
@@ -494,7 +521,7 @@ fn mutate_wire_level(rng: &mut Rng, fields: &mut Vec<WireField>, profile: WirePr
                     WireValue::Fixed32(bytes) => WireValue::Fixed32(*bytes),
                 };
                 fields.push(WireField {
-                    tag: fields[index].tag,
+                    number: fields[index].number,
                     value: cloned,
                 });
             }
@@ -503,16 +530,17 @@ fn mutate_wire_level(rng: &mut Rng, fields: &mut Vec<WireField>, profile: WirePr
             fields.remove(index);
         }
         5 => {
-            let wire_type = fields[index].tag & 7;
-            let field_number = (rng.next_usize(12) + 1) as u64;
-            fields[index].tag = (field_number << 3) | wire_type;
+            let number = NonZeroU64::new((rng.next_usize(12) + 1) as u64)
+                .expect("mutated field number is non-zero");
+            fields[index].number = number;
         }
         _ => {
             if fields.len() < WIRE_FIELDS_MAX {
-                let field_number = (rng.next_usize(12) + 1) as u64;
+                let number = NonZeroU64::new((rng.next_usize(12) + 1) as u64)
+                    .expect("inserted field number is non-zero");
                 let pick = rng.next_usize(profile.interesting_varints.len());
                 fields.push(WireField {
-                    tag: field_number << 3,
+                    number,
                     value: WireValue::Varint(profile.interesting_varints[pick]),
                 });
             }
@@ -635,17 +663,29 @@ pub fn env_u64(name: &str, default: u64) -> Result<u64, String> {
     }
 }
 
+pub fn env_nonzero_usize(name: &str, default: NonZeroUsize) -> Result<NonZeroUsize, String> {
+    let raw = env_u64(name, default.get() as u64)?;
+    let value = usize::try_from(raw)
+        .map_err(|error| format!("{name}={raw} does not fit usize: {error}"))?;
+    NonZeroUsize::new(value).ok_or_else(|| format!("{name} must be at least 1"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SAMPLE_VARINTS: [u64; 5] = [0, 1, 127, 128, u64::MAX];
 
-    const SAMPLE_PROFILE: WireProfile<'static> = WireProfile {
-        interesting_varints: &SAMPLE_VARINTS,
-        payload_sample: b"/tmp\0",
-        fields_per_level_max: 12,
-    };
+    const SAMPLE_PROFILE: WireProfile<'static> =
+        WireProfile::try_new(&SAMPLE_VARINTS, b"/tmp\0", 12).expect("sample profile is valid");
+
+    #[test]
+    fn wire_profile_rejects_empty_varints_and_out_of_range_field_limits() {
+        assert!(WireProfile::try_new(&[], b"x", 1).is_none());
+        assert!(WireProfile::try_new(&SAMPLE_VARINTS, b"x", 0).is_none());
+        assert!(WireProfile::try_new(&SAMPLE_VARINTS, b"x", RANDOM_WIRE_FIELDS_MAX + 1).is_none());
+        assert!(WireProfile::try_new(&SAMPLE_VARINTS, b"", RANDOM_WIRE_FIELDS_MAX).is_some());
+    }
 
     #[test]
     fn varint_round_trips_edge_values() {

@@ -1877,7 +1877,7 @@ impl Layouts {
                             Is::Running {
                                 front: Some(front), ..
                             } => front.argv.first().cloned(),
-                            Is::Running { front: None, .. } | Is::Ended(_) => None,
+                            Is::Running { front: None, .. } | Is::Ended { .. } => None,
                         });
                         (terminal.id().view(), tty, command)
                     }
@@ -2982,7 +2982,7 @@ impl Layouts {
             return matches!(known.heard, Heard::Made(_));
         };
         match &listed.is {
-            Is::Ended(_) => false,
+            Is::Ended { .. } => false,
             Is::Running { front: None, .. } => true,
             Is::Running {
                 front: Some(front), ..
@@ -3740,7 +3740,7 @@ impl Layouts {
     fn adopt(
         &mut self,
         lost: BTreeMap<ViewId, TerminalViewId>,
-        tags: Result<Vec<(Vec<u8>, TerminalKey)>, String>,
+        tags: Result<Vec<(lune_protocol::tag::Tag, TerminalKey)>, String>,
     ) {
         assert!(
             self.restore_round.is_empty(),
@@ -5048,7 +5048,7 @@ impl Layouts {
                 .known
                 .iter()
                 .filter_map(|(&terminal, known)| {
-                    let Is::Ended(exit) = self.listed.get(&known.key)?.is else {
+                    let Is::Ended { exit, .. } = self.listed.get(&known.key)?.is else {
                         return None;
                     };
                     if self.awaiting.closes(terminal) {
@@ -5056,7 +5056,7 @@ impl Layouts {
                     }
                     let was_running = before
                         .get(&known.key)
-                        .is_none_or(|was| !matches!(was.is, Is::Ended(_)));
+                        .is_none_or(|was| !matches!(was.is, Is::Ended { .. }));
                     was_running.then_some((terminal.view(), exit))
                 })
                 .collect();
@@ -5068,7 +5068,7 @@ impl Layouts {
                 let already_ended = before_keys
                     .get(&terminal)
                     .and_then(|key| before.get(key))
-                    .is_some_and(|was| matches!(was.is, Is::Ended(_)));
+                    .is_some_and(|was| matches!(was.is, Is::Ended { .. }));
                 if !already_ended {
                     self.queue_flow_exit(
                         terminal.view(),
@@ -5152,7 +5152,7 @@ impl Layouts {
                     resumes: Some(resumes),
                     ..
                 } => Some(resumes.chosen().clone()),
-                Is::Running { resumes: None, .. } | Is::Ended(_) => None,
+                Is::Running { resumes: None, .. } | Is::Ended { .. } => None,
             };
             let chosen_synth = resume_synth.get(*terminal).cloned();
             let has_live_resume = chosen_osc.is_some() || chosen_synth.is_some();
@@ -5265,7 +5265,7 @@ impl Layouts {
                 let stored = self.resume_store.get(terminal.id().view());
                 let osc_resumes = listed.and_then(|listed| match &listed.is {
                     Is::Running { resumes, .. } => resumes.as_deref(),
-                    Is::Ended(_) => None,
+                    Is::Ended { .. } => None,
                 });
                 let mut records = Vec::new();
                 if let Some(resumes) = osc_resumes {
@@ -5337,7 +5337,7 @@ impl Layouts {
             }
             let osc_resumes = match &listed.is {
                 Is::Running { resumes, .. } => resumes.as_deref(),
-                Is::Ended(_) => None,
+                Is::Ended { .. } => None,
             };
             if osc_resumes.is_none() && terminal_id.is_none() {
                 continue;
@@ -5700,6 +5700,42 @@ impl Layouts {
     }
 }
 
+fn same_run(before: Option<&server::Terminal>, after: Option<&server::Terminal>) -> bool {
+    match (before, after) {
+        (None, None) => true,
+        (Some(was), Some(now)) => {
+            was.cwd == now.cwd
+                && match (&was.is, &now.is) {
+                    (Is::Ended { exit: a, .. }, Is::Ended { exit: b, .. }) => a == b,
+                    (
+                        Is::Running {
+                            root: a_root,
+                            front: a_front,
+                            doing: a_doing,
+                            resumes: a_resumes,
+                            ..
+                        },
+                        Is::Running {
+                            root: b_root,
+                            front: b_front,
+                            doing: b_doing,
+                            resumes: b_resumes,
+                            ..
+                        },
+                    ) => {
+                        a_root == b_root
+                            && a_front == b_front
+                            && a_doing == b_doing
+                            && a_resumes == b_resumes
+                    }
+                    (Is::Ended { .. }, Is::Running { .. })
+                    | (Is::Running { .. }, Is::Ended { .. }) => false,
+                }
+        }
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
 fn runs_changed(
     known: &BTreeMap<TerminalViewId, Known>,
     before_keys: &BTreeMap<TerminalViewId, TerminalKey>,
@@ -5710,9 +5746,7 @@ fn runs_changed(
         if before_keys.get(terminal) != Some(&known.key) {
             return true;
         }
-        let was = before.get(&known.key).map(|it| (&it.cwd, &it.is));
-        let now = after.get(&known.key).map(|it| (&it.cwd, &it.is));
-        was != now
+        !same_run(before.get(&known.key), after.get(&known.key))
     })
 }
 
@@ -5999,7 +6033,7 @@ fn ran(is: &Is) -> bool {
         Is::Running { doing, .. } => {
             matches!(doing, Some(Doing::Ended { .. } | Doing::Stopped { .. }))
         }
-        Is::Ended(_) => true,
+        Is::Ended { .. } => true,
     }
 }
 
@@ -6011,7 +6045,7 @@ fn runs_in_front(is: &Is) -> bool {
             matches!(doing, Some(Doing::Going { .. }))
                 || front.as_ref().is_some_and(|it| it.pid != *root)
         }
-        Is::Ended(_) => false,
+        Is::Ended { .. } => false,
     }
 }
 
@@ -6074,6 +6108,7 @@ fn listed_close_state<'a>(
         front,
         doing,
         resumes,
+        ..
     } = &listed.is
     else {
         return ClosedListing::Active { osc: None };
@@ -6329,8 +6364,9 @@ fn arrival(worktree: WorktreeRef<'_>) -> Option<ViewId> {
     arrived
 }
 
-fn tag(terminal: ViewId) -> Vec<u8> {
-    format!("{TAG}{terminal}").into_bytes()
+fn tag(terminal: ViewId) -> lune_protocol::tag::Tag {
+    lune_protocol::tag::Tag::parse(format!("{TAG}{terminal}").into_bytes())
+        .expect("a layout view tag fits within TAG_BYTES_MAX")
 }
 
 fn tagged(tag: &[u8]) -> Option<ViewId> {
@@ -6507,13 +6543,12 @@ mod tests {
 
     fn listed(is: Is) -> server::Terminal {
         server::Terminal {
-            tag: Vec::new(),
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
             cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
             title: String::new(),
             tty: None,
             is,
-            statuses: ProgramStatuses::default(),
         }
     }
 
@@ -6527,6 +6562,7 @@ mod tests {
             front,
             doing,
             resumes: None,
+            statuses: ProgramStatuses::default(),
         })
     }
 
@@ -6600,9 +6636,10 @@ mod tests {
         assert_eq!(of(&running(None, None)), before);
         assert_eq!(of(&running(None, Some(going(None)))), before);
         assert_eq!(
-            of(&listed(Is::Ended(lune_domain::flows::TerminalExit::Code(
-                0
-            )))),
+            of(&listed(Is::Ended {
+                exit: lune_domain::flows::TerminalExit::Code(0),
+                statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+            })),
             before
         );
         let long = "é".repeat(LINE_BYTES_MAX);
@@ -6649,7 +6686,10 @@ mod tests {
         let started = running(Some((10, &["fish"])), None);
         let going = running(Some((10, &["fish"])), Some(going(Some("ls"))));
         let vim = running(Some((20, &["vim"])), None);
-        let ended = listed(Is::Ended(lune_domain::flows::TerminalExit::Code(0)));
+        let ended = listed(Is::Ended {
+            exit: lune_domain::flows::TerminalExit::Code(0),
+            statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+        });
         let ran_ls = running(Some((10, &["fish"])), Some(ended_ls()));
         for is in [&prompts, &started, &going, &vim, &ended, &ran_ls] {
             assert!(!keeps(None, &shell, &is.is), "{is:?}");
@@ -6731,7 +6771,10 @@ mod tests {
         let vim = running(Some((20, &["vim"])), None);
         let going = running(Some((10, &["fish"])), Some(going(Some("vim"))));
         let ran_ls = running(Some((10, &["fish"])), Some(ended_ls()));
-        let ended = listed(Is::Ended(lune_domain::flows::TerminalExit::Code(0)));
+        let ended = listed(Is::Ended {
+            exit: lune_domain::flows::TerminalExit::Code(0),
+            statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+        });
         let at = |is: Option<&server::Terminal>, now| pasted(is.map(|it| &it.is), due, by, now);
         assert_eq!(
             at(Some(&prompts), early),
@@ -7000,29 +7043,30 @@ mod tests {
         )]);
         let before_keys = BTreeMap::from([(terminal, key)]);
 
-        let make_listed =
-            |title: &str, cwd: &str, size: Option<Size>, is: Is, statuses: ProgramStatuses| {
-                BTreeMap::from([(
-                    key,
-                    server::Terminal {
-                        tag: tag(terminal.view()),
-                        size,
-                        cwd: Directory::parse(cwd.to_owned()).ok(),
-                        title: title.to_owned(),
-                        tty: None,
-                        is,
-                        statuses,
-                    },
-                )])
-            };
-        let running = |pid: u32, argv: &[&str], doing: Option<Doing>| Is::Running {
-            root: AgentPid::new(10).unwrap(),
-            front: Some(Foreground {
-                pid: AgentPid::new(pid).unwrap(),
-                argv: own(argv),
-            }),
-            doing,
-            resumes: None,
+        let make_listed = |title: &str, cwd: &str, size: Option<Size>, is: Is| {
+            BTreeMap::from([(
+                key,
+                server::Terminal {
+                    tag: tag(terminal.view()),
+                    size,
+                    cwd: Directory::parse(cwd.to_owned()).ok(),
+                    title: title.to_owned(),
+                    tty: None,
+                    is,
+                },
+            )])
+        };
+        let running = |pid: u32, argv: &[&str], doing: Option<Doing>, statuses: ProgramStatuses| {
+            Is::Running {
+                root: AgentPid::new(10).unwrap(),
+                front: Some(Foreground {
+                    pid: AgentPid::new(pid).unwrap(),
+                    argv: own(argv),
+                }),
+                doing,
+                resumes: None,
+                statuses,
+            }
         };
 
         let (core, commands) = mpsc::sync_channel(8);
@@ -7039,8 +7083,7 @@ mod tests {
             "⠋ Fixing the tests",
             "/w/lune/main",
             Some(Size::of(80, 24).unwrap()),
-            running(20, &["claude"], None),
-            ProgramStatuses::default(),
+            running(20, &["claude"], None, ProgramStatuses::default()),
         );
         assert!(matches!(
             tell(&mut told, &mut troubles, &first),
@@ -7056,8 +7099,7 @@ mod tests {
                 spinner,
                 "/w/lune/main",
                 Some(Size::of(80, 24).unwrap()),
-                running(20, &["claude"], None),
-                ProgramStatuses::default(),
+                running(20, &["claude"], None, ProgramStatuses::default()),
             );
             assert!(tell(&mut told, &mut troubles, &next).is_none(), "{spinner}");
             assert!(
@@ -7070,16 +7112,20 @@ mod tests {
             "⠸ Fixing the tests",
             "/w/lune/main",
             Some(Size::of(120, 40).unwrap()),
-            running(20, &["claude"], None),
-            ProgramStatuses {
-                root: Some(ProgramStatus {
-                    phase: ProgramPhase::Working { progress: None },
-                    app: Some(AppName::parse("claude-code").unwrap()),
-                    title: None,
-                    at: None,
-                }),
-                children: Vec::new(),
-            },
+            running(
+                20,
+                &["claude"],
+                None,
+                ProgramStatuses {
+                    root: Some(ProgramStatus {
+                        phase: ProgramPhase::Working { progress: None },
+                        app: Some(AppName::parse("claude-code").unwrap()),
+                        title: None,
+                        at: None,
+                    }),
+                    children: Vec::new(),
+                },
+            ),
         );
         assert!(tell(&mut told, &mut troubles, &resized_and_osc).is_none());
         assert!(!runs_changed(
@@ -7093,8 +7139,7 @@ mod tests {
             "⠼ Fixing the tests",
             "/w/lune/main",
             Some(Size::of(80, 24).unwrap()),
-            running(21, &["claude"], None),
-            ProgramStatuses::default(),
+            running(21, &["claude"], None, ProgramStatuses::default()),
         );
         assert!(tell(&mut told, &mut troubles, &other_pid_same_command).is_none());
         assert!(runs_changed(
@@ -7108,8 +7153,7 @@ mod tests {
             "✳ Updating the docs",
             "/w/lune/main",
             Some(Size::of(80, 24).unwrap()),
-            running(20, &["claude"], None),
-            ProgramStatuses::default(),
+            running(20, &["claude"], None, ProgramStatuses::default()),
         );
         assert!(matches!(
             tell(&mut told, &mut troubles, &new_topic),
@@ -7120,8 +7164,7 @@ mod tests {
             "vim a.rs",
             "/w/lune/main",
             Some(Size::of(80, 24).unwrap()),
-            running(20, &["claude"], None),
-            ProgramStatuses::default(),
+            running(20, &["claude"], None, ProgramStatuses::default()),
         );
         assert!(matches!(
             tell(&mut told, &mut troubles, &plain_one),
@@ -7132,8 +7175,7 @@ mod tests {
             "vim b.rs",
             "/w/lune/main",
             Some(Size::of(80, 24).unwrap()),
-            running(20, &["claude"], None),
-            ProgramStatuses::default(),
+            running(20, &["claude"], None, ProgramStatuses::default()),
         );
         assert!(tell(&mut told, &mut troubles, &plain_two).is_none());
 
@@ -7141,8 +7183,7 @@ mod tests {
             "vim b.rs",
             "/w/lune/main/src",
             Some(Size::of(80, 24).unwrap()),
-            running(20, &["claude"], None),
-            ProgramStatuses::default(),
+            running(20, &["claude"], None, ProgramStatuses::default()),
         );
         assert!(matches!(
             tell(&mut told, &mut troubles, &moved),
@@ -7154,8 +7195,7 @@ mod tests {
             "vim b.rs",
             "/w/lune/main/src",
             Some(Size::of(80, 24).unwrap()),
-            running(20, &["cargo", "test"], None),
-            ProgramStatuses::default(),
+            running(20, &["cargo", "test"], None, ProgramStatuses::default()),
         );
         assert!(matches!(
             tell(&mut told, &mut troubles, &new_command),
@@ -7166,8 +7206,12 @@ mod tests {
             "vim b.rs",
             "/w/lune/main/src",
             Some(Size::of(80, 24).unwrap()),
-            running(20, &["cargo", "test"], Some(Doing::Ready)),
-            ProgramStatuses::default(),
+            running(
+                20,
+                &["cargo", "test"],
+                Some(Doing::Ready),
+                ProgramStatuses::default(),
+            ),
         );
         assert!(matches!(
             tell(&mut told, &mut troubles, &prompted),
@@ -7178,8 +7222,10 @@ mod tests {
             "vim b.rs",
             "/w/lune/main/src",
             Some(Size::of(80, 24).unwrap()),
-            Is::Ended(lune_domain::flows::TerminalExit::Code(0)),
-            ProgramStatuses::default(),
+            Is::Ended {
+                exit: lune_domain::flows::TerminalExit::Code(0),
+                statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+            },
         );
         assert!(matches!(
             tell(&mut told, &mut troubles, &ended),
@@ -7219,7 +7265,7 @@ mod tests {
         let own_record = OwnedResumeRecord::try_for_current_user(make_record(our_uid)).unwrap();
 
         let osc_other = server::Terminal {
-            tag: Vec::new(),
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
             cwd: None,
             title: String::new(),
@@ -7231,11 +7277,11 @@ mod tests {
                 resumes: Some(Box::new(
                     TerminalResumes::new(other_record.clone(), Vec::new()).unwrap(),
                 )),
+                statuses: ProgramStatuses::default(),
             },
-            statuses: ProgramStatuses::default(),
         };
         let running_shell = server::Terminal {
-            tag: Vec::new(),
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
             cwd: None,
             title: String::new(),
@@ -7245,8 +7291,8 @@ mod tests {
                 front: None,
                 doing: Some(Doing::Ready),
                 resumes: None,
+                statuses: ProgramStatuses::default(),
             },
-            statuses: ProgramStatuses::default(),
         };
         let shell = Shell::of("/bin/sh".into()).unwrap();
         assert_eq!(
@@ -7274,9 +7320,10 @@ mod tests {
         );
         assert_eq!(
             listed_close_state(
-                Some(&listed(Is::Ended(
-                    lune_domain::flows::TerminalExit::Unknown
-                ))),
+                Some(&listed(Is::Ended {
+                    exit: lune_domain::flows::TerminalExit::Unknown,
+                    statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+                })),
                 false,
                 &shell,
             ),

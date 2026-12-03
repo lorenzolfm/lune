@@ -17,8 +17,9 @@ use hyper_util::rt::TokioIo;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Line, Size, VIEWS_MAX};
 use lune_protocol::program_resume::TerminalResumes;
-use lune_protocol::program_status::ProgramStatuses;
+use lune_protocol::program_status::{EndedProgramStatuses, ProgramStatuses};
 use lune_protocol::shell::Doing;
+use lune_protocol::tag::Tag;
 use rustix::process::{Pid, Signal};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
@@ -944,23 +945,26 @@ pub struct TerminalsListed {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
-    pub tag: Vec<u8>,
+    pub tag: Tag,
     pub size: Option<Size>,
     pub cwd: Option<Directory>,
     pub title: String,
     pub tty: Option<String>,
     pub is: Is,
-    pub statuses: ProgramStatuses,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Is {
-    Ended(lune_domain::flows::TerminalExit),
+    Ended {
+        exit: lune_domain::flows::TerminalExit,
+        statuses: EndedProgramStatuses,
+    },
     Running {
         root: AgentPid,
         front: Option<Foreground>,
         doing: Option<Doing>,
         resumes: Option<Box<TerminalResumes>>,
+        statuses: ProgramStatuses,
     },
 }
 
@@ -1005,6 +1009,7 @@ pub(super) fn terminals(
 
 fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<String>), String> {
     let key = TerminalKey::read(terminal.key)?;
+    let tag = Tag::parse(terminal.tag).map_err(|why| format!("terminal {}'s tag {why}", key.id))?;
     let size = terminal.size.map(|size| Size::of(size.columns, size.rows));
     let size = size
         .transpose()
@@ -1020,14 +1025,18 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
     let is = match terminal.program {
         None => return Err(format!("terminal {} runs nothing it says", key.id)),
         Some(api::terminal::Program::Ended(exit)) => {
-            let parsed = match exit.how {
+            let exit = match exit.how {
                 Some(api::exit::How::Code(code)) => lune_domain::flows::TerminalExit::Code(code),
                 Some(api::exit::How::Signal(signal)) => {
                     lune_domain::flows::TerminalExit::Signal(signal)
                 }
                 None => lune_domain::flows::TerminalExit::Unknown,
             };
-            Is::Ended(parsed)
+            let (statuses, status_warnings) =
+                EndedProgramStatuses::of_mux(terminal.statuses, key.id.get())?;
+            assert!(statuses.children.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
+            warnings.extend(status_warnings);
+            Is::Ended { exit, statuses }
         }
         Some(api::terminal::Program::Runs(runs)) => {
             let root = AgentPid::new(runs.pid)
@@ -1063,20 +1072,20 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
             };
             let (resumes, resume_warnings) = TerminalResumes::of_mux(runs.resumes, key.id.get());
             warnings.extend(resume_warnings);
+            let (statuses, status_warnings) =
+                ProgramStatuses::of_mux(terminal.statuses, key.id.get())?;
+            assert!(statuses.children.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
+            warnings.extend(status_warnings);
             Is::Running {
                 root,
                 front,
                 doing,
                 resumes: resumes.map(Box::new),
+                statuses,
             }
         }
     };
-    let ended = matches!(is, Is::Ended(_));
-    let (statuses, status_warnings) =
-        ProgramStatuses::of_mux(terminal.statuses, key.id.get(), ended)?;
-    warnings.extend(status_warnings);
-    assert!(statuses.children.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
-    let (tag, title, tty) = (terminal.tag, terminal.title, terminal.tty);
+    let (title, tty) = (terminal.title, terminal.tty);
     Ok((
         key,
         Terminal {
@@ -1086,7 +1095,6 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
             title,
             tty,
             is,
-            statuses,
         },
         warnings,
     ))
@@ -1099,7 +1107,7 @@ impl Terminals {
         &self,
         cwd: &Directory,
         runs: Runs<'_>,
-        tag: Vec<u8>,
+        tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Failure> {
         let opens = opens(cwd, runs);
@@ -1110,7 +1118,7 @@ impl Terminals {
         });
         let request = api::NewTerminalRequest {
             opens: Some(opens),
-            tag,
+            tag: tag.into_bytes(),
             size,
         };
         let (_, made) = on_started(|server| {
@@ -1121,12 +1129,13 @@ impl Terminals {
     }
 
     pub fn tagged(&self, tag: &[u8]) -> Result<Option<TerminalKey>, Failure> {
-        let found = listed()?.into_iter().find(|terminal| terminal.tag == tag);
-        let key = found.map(|terminal| TerminalKey::read(terminal.key));
-        key.transpose().map_err(Failure::Unread)
+        Ok(tags_of(listed()?)?
+            .into_iter()
+            .find(|(listed_tag, _)| listed_tag.as_bytes() == tag)
+            .map(|(_, key)| key))
     }
 
-    pub fn tags(&self) -> Result<Vec<(Vec<u8>, TerminalKey)>, Failure> {
+    pub fn tags(&self) -> Result<Vec<(Tag, TerminalKey)>, Failure> {
         tags_of(listed()?)
     }
 
@@ -1355,7 +1364,7 @@ impl Terminals {
     }
 }
 
-pub(super) fn tags_of(listed: Vec<api::Terminal>) -> Result<Vec<(Vec<u8>, TerminalKey)>, Failure> {
+pub(super) fn tags_of(listed: Vec<api::Terminal>) -> Result<Vec<(Tag, TerminalKey)>, Failure> {
     if listed.len() > lune_protocol::MUX_TERMINALS_MAX {
         return Err(Failure::Unread(format!(
             "lune-mux listed {} terminals, over the limit of {}",
@@ -1365,11 +1374,20 @@ pub(super) fn tags_of(listed: Vec<api::Terminal>) -> Result<Vec<(Vec<u8>, Termin
     }
     let listed_count = listed.len();
     assert!(listed_count <= lune_protocol::MUX_TERMINALS_MAX);
-    let tags = listed.into_iter().map(|terminal| {
+    let mut ids = HashSet::with_capacity(listed_count);
+    let mut tags = Vec::with_capacity(listed_count);
+    for terminal in listed {
         let key = TerminalKey::read(terminal.key).map_err(Failure::Unread)?;
-        Ok((terminal.tag, key))
-    });
-    let tags: Vec<(Vec<u8>, TerminalKey)> = tags.collect::<Result<_, _>>()?;
+        if !ids.insert(key.id) {
+            return Err(Failure::Unread(format!(
+                "terminal {} is listed twice",
+                key.id
+            )));
+        }
+        let tag = Tag::parse(terminal.tag)
+            .map_err(|why| Failure::Unread(format!("terminal {}'s tag {why}", key.id)))?;
+        tags.push((tag, key));
+    }
     assert_eq!(tags.len(), listed_count);
     assert!(tags.len() <= lune_protocol::MUX_TERMINALS_MAX);
     Ok(tags)
@@ -1949,6 +1967,7 @@ mod tests {
         });
         let listed = (1..).zip(shells).map(|(id, ran)| api::Terminal {
             key: Some(api::TerminalKey { id, made_at }),
+            tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
             program: Some(api::terminal::Program::Runs(api::Running {
                 pid: 70,
@@ -1968,7 +1987,7 @@ mod tests {
             .iter()
             .map(|(key, terminal)| match &terminal.is {
                 Is::Running { doing, .. } => (key.id.get(), doing.as_ref()),
-                Is::Ended(_) => panic!("terminal {} runs", key.id),
+                Is::Ended { .. } => panic!("terminal {} runs", key.id),
             })
             .collect();
         let going = Doing::Going {
@@ -1993,6 +2012,7 @@ mod tests {
         let ended = Some(api::terminal::Program::Ended(api::Exit::default()));
         let terminal = |id| api::Terminal {
             key: Some(api::TerminalKey { id, made_at }),
+            tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
             program: ended.clone(),
             ..api::Terminal::default()
@@ -2025,6 +2045,7 @@ mod tests {
         let ended = Some(api::terminal::Program::Ended(api::Exit::default()));
         let terminal = |id, cwd: &str| api::Terminal {
             key: Some(api::TerminalKey { id, made_at }),
+            tag: b"t".to_vec(),
             cwd: cwd.to_owned(),
             program: ended.clone(),
             ..api::Terminal::default()
@@ -2068,6 +2089,7 @@ mod tests {
         };
         let bad_terminal = api::Terminal {
             key: Some(api::TerminalKey { id: 1, made_at }),
+            tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
             program: running.clone(),
             statuses: Some(api::ProgramStatuses {
@@ -2106,6 +2128,7 @@ mod tests {
             .collect();
         let excess_terminal = api::Terminal {
             key: Some(api::TerminalKey { id: 2, made_at }),
+            tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
             program: running,
             statuses: Some(api::ProgramStatuses {
@@ -2116,6 +2139,7 @@ mod tests {
         };
         let ended_non_terminal = api::Terminal {
             key: Some(api::TerminalKey { id: 3, made_at }),
+            tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
             program: Some(api::terminal::Program::Ended(api::Exit::default())),
             statuses: Some(api::ProgramStatuses {
@@ -2128,10 +2152,16 @@ mod tests {
             super::terminals(vec![bad_terminal, excess_terminal, ended_non_terminal]);
         let terminals: Vec<&Terminal> = terminals.values().collect();
         assert_eq!(terminals.len(), 2);
-        assert!(terminals[0].statuses.root.is_some());
-        assert_eq!(terminals[0].statuses.children.len(), 1);
-        assert_eq!(terminals[0].statuses.children[0].id.as_str(), "good");
-        assert_eq!(terminals[1].statuses.root, None);
+        let Is::Running { statuses, .. } = &terminals[0].is else {
+            panic!("expected running terminal");
+        };
+        assert!(statuses.root.is_some());
+        assert_eq!(statuses.children.len(), 1);
+        assert_eq!(statuses.children[0].id.as_str(), "good");
+        let Is::Ended { statuses, .. } = &terminals[1].is else {
+            panic!("expected ended terminal");
+        };
+        assert_eq!(statuses.root, None);
         assert_eq!(unread.len(), 1, "{unread:?}");
         assert_eq!(unsaid.len(), 7, "{unsaid:?}");
     }
@@ -2144,6 +2174,7 @@ mod tests {
         });
         let missing_chosen = api::Terminal {
             key: Some(api::TerminalKey { id: 1, made_at }),
+            tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
             program: Some(api::terminal::Program::Runs(api::Running {
                 pid: 70,
@@ -2206,6 +2237,7 @@ mod tests {
         .into_iter()
         .map(|(id, foreground)| api::Terminal {
             key: Some(api::TerminalKey { id, made_at }),
+            tag: b"t".to_vec(),
             cwd: "/w".to_owned(),
             program: Some(api::terminal::Program::Runs(api::Running {
                 pid: 70,
@@ -2225,9 +2257,38 @@ mod tests {
             .iter()
             .map(|(key, terminal)| match &terminal.is {
                 Is::Running { front, .. } => front.as_ref().map(|front| front.pid.get()),
-                Is::Ended(_) => panic!("terminal {} runs", key.id),
+                Is::Ended { .. } => panic!("terminal {} runs", key.id),
             })
             .collect();
         assert_eq!(fronts, [None, None, None, Some(42)]);
+    }
+
+    #[test]
+    fn tags_of_refuses_duplicate_ids_and_invalid_tags() {
+        let made_at = Some(prost_types::Timestamp {
+            seconds: 60,
+            nanos: 0,
+        });
+        let terminal = |id, tag: Vec<u8>| api::Terminal {
+            key: Some(api::TerminalKey { id, made_at }),
+            tag,
+            ..api::Terminal::default()
+        };
+        assert!(
+            super::tags_of(vec![terminal(1, b"a".to_vec()), terminal(1, b"b".to_vec())]).is_err()
+        );
+        assert!(super::tags_of(vec![terminal(1, Vec::new())]).is_err());
+        assert!(
+            super::tags_of(vec![terminal(
+                1,
+                vec![b't'; lune_protocol::tag::TAG_BYTES_MAX + 1]
+            )])
+            .is_err()
+        );
+        let valid =
+            super::tags_of(vec![terminal(1, b"a".to_vec()), terminal(2, b"b".to_vec())]).unwrap();
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[0].0.as_bytes(), b"a");
+        assert_eq!(valid[1].0.as_bytes(), b"b");
     }
 }
