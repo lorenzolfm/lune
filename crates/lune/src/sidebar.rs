@@ -2231,6 +2231,10 @@ pub enum Asked {
         worktree: WorktreeId,
         view: Option<ViewKey>,
     },
+    DiffPanel {
+        on: Machine,
+        worktree: WorktreeId,
+    },
     Arrange {
         asking: Held,
         on: Machine,
@@ -2400,6 +2404,7 @@ impl Asked {
             | Asked::Welcome { .. }
             | Asked::Browser { .. }
             | Asked::Review { .. }
+            | Asked::DiffPanel { .. }
             | Asked::Arrange { .. }
             | Asked::OpenIn { .. }
             | Asked::StartFlow { .. }
@@ -5642,6 +5647,22 @@ impl SidebarState {
         self.lit.as_ref().map(Lit::spot)
     }
 
+    fn lit_worktree_target(&self) -> Option<(Machine, WorktreeId)> {
+        let spot = self.lit_spot()?;
+        self.row_of(spot)?;
+        let (machine, place) = match spot {
+            Spot::Machine(_) | Spot::Making(..) => return None,
+            Spot::Local(place) => (Machine::Local, place),
+            Spot::Remote(destination, place) => (Machine::Remote(destination.clone()), place),
+        };
+        let worktree = match place {
+            Place::Session(_) => return None,
+            Place::Worktree(place) => place.worktree,
+            Place::View(place) => place.worktree.worktree,
+        };
+        Some((machine, worktree))
+    }
+
     fn light(&mut self, spot: Spot) {
         match &mut self.lit {
             Some(Lit::Closing { spot: closing, .. }) if closing.same(&spot) => {
@@ -5945,6 +5966,11 @@ impl SidebarState {
                 Some(Top::Command(Command::NeedsYou)) => self.light_needs_you(),
                 Some(Top::Command(Command::Reorder)) => self.select(),
                 Some(Top::Command(Command::Dismiss)) => self.dismiss_notice(),
+                Some(Top::Command(Command::DiffPanel)) => {
+                    if let Some((on, worktree)) = self.lit_worktree_target() {
+                        return Asked::DiffPanel { on, worktree };
+                    }
+                }
                 Some(Top::Command(Command::Quit)) if chord => {}
                 Some(Top::Command(Command::Quit)) => return Asked::Quit,
                 Some(Top::Shift(_)) | None => {}
@@ -7197,6 +7223,7 @@ impl SidebarState {
                         worktree,
                         view,
                     },
+                    Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
                     Done::Arrange {
                         on,
                         worktree,

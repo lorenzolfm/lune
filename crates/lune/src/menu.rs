@@ -1001,6 +1001,7 @@ impl Chain {
             | Offer::OpenTerminal(_)
             | Offer::NewWelcome(..)
             | Offer::NewReview(..)
+            | Offer::DiffPanel(_)
             | Offer::Arrange(..)
             | Offer::CloseView(_)
             | Offer::CloseWorktree(_)
@@ -1322,6 +1323,7 @@ enum Offer<'t> {
     OpenTerminal(OpenPlace<'t>),
     NewWelcome(WorktreeId, Option<ViewKey>),
     NewReview(WorktreeId, Option<ViewKey>),
+    DiffPanel(WorktreeId),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
     RenameProject(&'t ProjectRow),
@@ -1710,6 +1712,12 @@ impl Context {
                     Offer::NewReview(worktree.place.worktree, Some(view.view()))
                 }
                 Focus::Worktree { worktree, .. } => Offer::NewReview(worktree.place.worktree, None),
+                Focus::Machine | Focus::Project(_) => return None,
+            },
+            Action::DiffPanel => match &self.focus {
+                Focus::View { worktree, .. } | Focus::Worktree { worktree, .. } => {
+                    Offer::DiffPanel(worktree.place.worktree)
+                }
                 Focus::Machine | Focus::Project(_) => return None,
             },
             Action::Review | Action::IllegalStates | Action::TigerStyle => match &self.focus {
@@ -2379,6 +2387,10 @@ pub enum Done {
         worktree: WorktreeId,
         view: Option<ViewKey>,
     },
+    DiffPanel {
+        on: Machine,
+        worktree: WorktreeId,
+    },
     Arrange {
         on: Machine,
         worktree: WorktreeId,
@@ -2816,6 +2828,10 @@ impl InteractiveMenu {
                 on: context.machine().clone(),
                 worktree,
                 view,
+            }),
+            Offer::DiffPanel(worktree) => Did::Closed(Done::DiffPanel {
+                on: context.machine().clone(),
+                worktree,
             }),
             Offer::Arrange(worktree, view, arranged) => Did::Closed(Done::Arrange {
                 on: context.machine().clone(),

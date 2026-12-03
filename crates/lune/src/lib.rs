@@ -20,6 +20,7 @@ mod copied;
 mod daemon;
 mod desktop;
 mod dictation;
+mod diff_panel;
 mod due;
 mod embedded;
 mod flow;

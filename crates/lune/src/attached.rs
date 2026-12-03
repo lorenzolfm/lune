@@ -130,6 +130,25 @@ impl<'a> Clean<'a> {
         )
     }
 
+    pub(crate) fn trim_right(self, width: u16) -> (Clean<'a>, Rect) {
+        let width = width.min(self.area.width);
+        let left_width = self.area.width - width;
+        let left = Rect::new(self.area.x, self.area.y, left_width, self.area.height);
+        let right = Rect::new(
+            self.area.x + left_width,
+            self.area.y,
+            width,
+            self.area.height,
+        );
+        (
+            Clean {
+                buffer: self.buffer,
+                area: left,
+            },
+            right,
+        )
+    }
+
     pub(crate) fn paint_left<R>(
         self,
         width: u16,
