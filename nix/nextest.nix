@@ -72,6 +72,22 @@ let
         esac
       }
     '';
+  mkPackagesFn = ''
+    nextest_uses_default_packages() {
+      local arg
+      for arg in "$@"; do
+        case "$arg" in
+          --)
+            break
+            ;;
+          -p | -p* | --package | --package=* | --workspace | --all)
+            return 1
+            ;;
+        esac
+      done
+      return 0
+    }
+  '';
   inMemory = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
     ${mkCleanupFn {
       chmodBin = chmod;
@@ -202,6 +218,20 @@ let
     [ "$shm_state" = "cleaned" ]
     [ -z "$shm_tmpdir" ]
     EOF
+
+    ${bash} -euo pipefail <<'EOF'
+    ${mkPackagesFn}
+    nextest_uses_default_packages
+    nextest_uses_default_packages --cargo-profile checks --profile ci --test-threads 9
+    nextest_uses_default_packages -P quick -E 'package(luned)'
+    nextest_uses_default_packages -- -p lune --package lune
+    ! nextest_uses_default_packages -p lune
+    ! nextest_uses_default_packages -plune
+    ! nextest_uses_default_packages --package lune --lib --no-default-features
+    ! nextest_uses_default_packages --package=lune --lib
+    ! nextest_uses_default_packages --workspace
+    ! nextest_uses_default_packages --all
+    EOF
     touch "$out"
   '';
 in
@@ -233,11 +263,16 @@ pkgs.writeShellApplication {
           if ((from(resolved) || from(given)) && index(before, " " pid " ") == 0) printf "%s ", pid
         }'
     }
+    ${mkPackagesFn}
     before=" $(muxes " ")"
     tested=0
     ${inMemory}
     unset NEXTEST_RETRIES NEXTEST_CONFIG_FILE
-    cargo nextest run --locked ${devPackages} "$@" || tested=$?
+    packages=()
+    if nextest_uses_default_packages "$@"; then
+      packages=(${devPackages})
+    fi
+    cargo nextest run --locked "''${packages[@]}" "$@" || tested=$?
     left="$(muxes "$before")"
     for _ in $(${seq} 100); do
       [ -z "$left" ] && break

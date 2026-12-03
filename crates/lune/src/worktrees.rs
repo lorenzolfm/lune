@@ -271,18 +271,20 @@ pub fn add_worktree(
     added.map_err(|unchanged| said_unmade(unchanged, "worktree"))
 }
 
-pub fn branched(
+fn branched_target(
     path: &Path,
     machine: &Machine,
-    project: ProjectId,
+    project: u64,
+    folder: Option<String>,
     branch: &Branch,
 ) -> Result<Landed, String> {
-    let (on, project, branch) = (on(machine), project.get(), branch.as_str().to_owned());
+    let (on, branch) = (on(machine), branch.as_str().to_owned());
     let request = MakeWorktreeRequest {
         on,
         project,
         branch,
         opens: None,
+        folder,
     };
     let late = |late: String| Unready::InDoubt(format!("{late}, so the worktree may be made"));
     let asking = async |daemon: &Shared| {
@@ -311,6 +313,24 @@ pub fn branched(
         Unready::Nowhere(why) | Unready::Failed(why) => format!("no worktree made: {why}"),
         Unready::InDoubt(why) => why,
     })
+}
+
+pub fn branched(
+    path: &Path,
+    machine: &Machine,
+    project: ProjectId,
+    branch: &Branch,
+) -> Result<Landed, String> {
+    branched_target(path, machine, project.get(), None, branch)
+}
+
+pub fn branched_at(
+    path: &Path,
+    machine: &Machine,
+    folder: &Folder,
+    branch: &Branch,
+) -> Result<Landed, String> {
+    branched_target(path, machine, 0, Some(folder.to_string()), branch)
 }
 
 pub fn work(path: &Path, machine: &Machine, project: ProjectId) -> Result<Listed, String> {

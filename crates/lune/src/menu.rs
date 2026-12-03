@@ -637,9 +637,28 @@ pub enum BrowserPlace {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeTarget {
+    Project(ProjectRow),
+    Folder {
+        folder: crate::worktrees::Folder,
+        label: String,
+    },
+}
+
+impl WorktreeTarget {
+    #[must_use]
+    pub fn aimed(&self) -> ChainTarget {
+        match self {
+            WorktreeTarget::Project(project) => ChainTarget::Project(project.clone()),
+            WorktreeTarget::Folder { label, .. } => ChainTarget::Named(label.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Typing {
     Machine,
-    Branch(ProjectId),
+    Branch(WorktreeTarget),
     Rename(Renames),
     Browser(BrowserPlace),
     FlowPrompt {
@@ -732,8 +751,15 @@ impl Typing {
                 Ok(destination) => Entered::Done(Done::Ssh(destination)),
                 Err(why) => Entered::Wrong(format!("not a destination: {why}")),
             },
-            Typing::Branch(project) => match Branch::parse(typed) {
-                Ok(branch) => Entered::Done(Done::Worktree(on.clone(), project, branch)),
+            Typing::Branch(target) => match Branch::parse(typed) {
+                Ok(branch) => Entered::Done(match target {
+                    WorktreeTarget::Project(project) => {
+                        Done::Worktree(on.clone(), project.id(), branch)
+                    }
+                    WorktreeTarget::Folder { folder, .. } => {
+                        Done::WorktreeAt(on.clone(), folder, branch)
+                    }
+                }),
                 Err(why) => Entered::Wrong(why),
             },
             Typing::Rename(asked) => {
@@ -803,41 +829,58 @@ fn named<N>(typed: &str, parse: fn(&str) -> Result<N, String>) -> Result<Option<
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Chain(ChainStep);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ChainStep {
-    Typing {
-        typing: Typing,
-        typed: SingleLine<TYPED_BYTES_MAX>,
-        wrong: Option<String>,
-    },
-    Skills {
-        place: Resolves,
-        search: Search,
-    },
+pub struct Prompt {
+    typing: Typing,
+    typed: SingleLine<TYPED_BYTES_MAX>,
+    wrong: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Chained {
-    Stays(Chain),
+pub enum Prompted {
+    Typing(Prompt),
     Back,
     Close,
     Done(Done),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillsChain {
+    place: Resolves,
+    search: Search,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SkillKeyed {
+    Stays(SkillsChain),
+    Back,
+    Close,
+    Done(Done),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chain {
+    Prompt {
+        prompt: Prompt,
+        on: Machine,
+        aimed: ChainTarget,
+    },
+    PickProject,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChainTarget {
     Palette,
     Project(ProjectRow),
     Worktree { place: WorktreePlace, name: String },
+    Named(String),
 }
 
 #[derive(Debug)]
 pub enum ChainOffer {
-    Typing(Box<(Chain, ChainTarget)>),
+    Chain(Box<Chain>),
     Skills {
-        chain: Box<Chain>,
+        skills: Box<SkillsChain>,
+        on: Machine,
         dir: Directory,
         ask: skills::AskId,
     },
@@ -851,26 +894,89 @@ pub enum Says<'a> {
     Wrong(&'a str),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChainBody<'a> {
-    Typing(Says<'a>),
-    Skills(&'a Search),
-}
-
-impl Chain {
-    fn new(typing: Typing) -> Chain {
-        Chain(ChainStep::Typing {
+impl Prompt {
+    fn new(typing: Typing) -> Prompt {
+        Prompt {
             typing,
             typed: SingleLine::new(),
             wrong: None,
-        })
+        }
     }
 
-    fn skills(
+    #[must_use]
+    pub fn branch(project: ProjectRow) -> Prompt {
+        Prompt::branch_in(WorktreeTarget::Project(project))
+    }
+
+    #[must_use]
+    pub fn branch_in(target: WorktreeTarget) -> Prompt {
+        Prompt::new(Typing::Branch(target))
+    }
+
+    #[must_use]
+    pub fn rename(renames: Renames) -> Prompt {
+        Prompt::new(Typing::Rename(renames))
+    }
+
+    #[must_use]
+    pub fn launches_agent(&self) -> bool {
+        self.typing.launches_agent()
+    }
+
+    #[must_use]
+    pub fn key(mut self, key: &KeyEvent, on: &Machine, harness: Harness) -> Prompted {
+        match type_key(key, &mut self.typed) {
+            Typed::Close => Prompted::Close,
+            Typed::Back => Prompted::Back,
+            Typed::Typing => {
+                self.wrong = None;
+                Prompted::Typing(self)
+            }
+            Typed::Enter => match self.typing.clone().typed(self.typed.as_str(), on, harness) {
+                Entered::Done(done) => Prompted::Done(done),
+                Entered::Wrong(why) => {
+                    self.wrong = Some(why);
+                    Prompted::Typing(self)
+                }
+            },
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        let _ = self.typed.push_str(text);
+        self.wrong = None;
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &'static str {
+        self.typing.title()
+    }
+
+    #[must_use]
+    pub fn enter(&self) -> &'static str {
+        self.typing.enter()
+    }
+
+    #[must_use]
+    pub fn typed(&self) -> &str {
+        self.typed.as_str()
+    }
+
+    #[must_use]
+    pub fn says(&self) -> Says<'_> {
+        match &self.wrong {
+            Some(wrong) => Says::Wrong(wrong),
+            None => Says::Hint(self.typing.hint()),
+        }
+    }
+}
+
+impl SkillsChain {
+    fn new(
         where_in: &SkillsIn<'_>,
         next_ask: impl FnOnce() -> skills::AskId,
         agent: Harness,
-    ) -> Result<(Chain, Directory, skills::AskId), String> {
+    ) -> Result<(SkillsChain, Directory, skills::AskId), String> {
         let (place, dir) = match *where_in {
             SkillsIn::View(row) => {
                 let beside = row.beside()?;
@@ -883,42 +989,11 @@ impl Chain {
             ),
         };
         let ask = next_ask();
-        let chain = Chain(ChainStep::Skills {
+        let skills = SkillsChain {
             place,
             search: Search::new(dir.clone(), ask, agent),
-        });
-        Ok((chain, dir, ask))
-    }
-
-    #[must_use]
-    pub fn of(
-        context: &Context,
-        action: Action,
-        agent: Harness,
-        next_ask: impl FnOnce() -> skills::AskId,
-    ) -> ChainOffer {
-        match context.offer(action) {
-            Some(offer) => Chain::offered(&offer, agent, next_ask),
-            None => ChainOffer::None,
-        }
-    }
-
-    #[must_use]
-    pub fn branch(project: ProjectId) -> Chain {
-        Chain::new(Typing::Branch(project))
-    }
-
-    #[must_use]
-    pub fn rename(renames: Renames) -> Chain {
-        Chain::new(Typing::Rename(renames))
-    }
-
-    #[must_use]
-    pub fn launches_agent(&self) -> bool {
-        match &self.0 {
-            ChainStep::Typing { typing, .. } => typing.launches_agent(),
-            ChainStep::Skills { .. } => true,
-        }
+        };
+        Ok((skills, dir, ask))
     }
 
     #[must_use]
@@ -926,13 +1001,10 @@ impl Chain {
         &mut self,
         next_ask: impl FnOnce() -> skills::AskId,
         agent: Harness,
-    ) -> Option<(&Directory, skills::AskId)> {
-        let ChainStep::Skills { search, .. } = &mut self.0 else {
-            return None;
-        };
+    ) -> (&Directory, skills::AskId) {
         let ask = next_ask();
-        search.refind(ask, agent);
-        Some((search.dir(), ask))
+        self.search.refind(ask, agent);
+        (self.search.dir(), ask)
     }
 
     pub fn found(
@@ -941,58 +1013,142 @@ impl Chain {
         agent: Harness,
         skills: Result<Vec<crate::skills::Skill>, String>,
     ) {
-        if let ChainStep::Skills { search, .. } = &mut self.0 {
-            let _ = search.fill(ask, agent, skills);
-        }
+        let _ = self.search.fill(ask, agent, skills);
     }
 
     pub fn scroll(&mut self, by: isize) {
-        if let ChainStep::Skills { search, .. } = &mut self.0 {
-            search.move_by(by);
-        }
+        self.search.move_by(by);
     }
 
     #[must_use]
     pub fn pick(&mut self, name: &Name, on: &Machine, harness: Harness) -> Option<Done> {
-        let ChainStep::Skills { place, search } = &mut self.0 else {
-            return None;
-        };
-        let chosen = search.select(name)?.name.as_name();
-        Some(start_skill(harness, on, place, chosen).unwrap_or_else(Done::Wrong))
+        let chosen = self.search.select(name)?.name.as_name();
+        Some(start_skill(harness, on, &self.place, chosen).unwrap_or_else(Done::Wrong))
+    }
+
+    #[must_use]
+    pub fn key(mut self, key: &KeyEvent, on: &Machine, harness: Harness) -> SkillKeyed {
+        if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+            return SkillKeyed::Close;
+        }
+        if !bare(key) {
+            return SkillKeyed::Stays(self);
+        }
+        match key.code {
+            KeyCode::Esc => SkillKeyed::Back,
+            KeyCode::Backspace => {
+                if self.search.pop() {
+                    SkillKeyed::Stays(self)
+                } else {
+                    SkillKeyed::Back
+                }
+            }
+            KeyCode::Down => {
+                self.search.move_by(1);
+                SkillKeyed::Stays(self)
+            }
+            KeyCode::Up => {
+                self.search.move_by(-1);
+                SkillKeyed::Stays(self)
+            }
+            KeyCode::Enter => match self.search.chosen() {
+                Some(skill) => {
+                    let done = start_skill(harness, on, &self.place, skill.name.as_name())
+                        .unwrap_or_else(Done::Wrong);
+                    SkillKeyed::Done(done)
+                }
+                None => SkillKeyed::Stays(self),
+            },
+            KeyCode::Char(c) => {
+                self.search.push(c);
+                SkillKeyed::Stays(self)
+            }
+            _ => SkillKeyed::Stays(self),
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        self.search.push_str(text);
+    }
+
+    #[must_use]
+    pub const fn title() -> &'static str {
+        SEARCH_TITLE
+    }
+
+    #[must_use]
+    pub const fn enter() -> &'static str {
+        "Start"
+    }
+
+    #[must_use]
+    pub fn typed(&self) -> &str {
+        self.search.term()
+    }
+
+    #[must_use]
+    pub fn search(&self) -> &Search {
+        &self.search
+    }
+}
+
+impl Chain {
+    #[must_use]
+    pub fn of(
+        context: &Context,
+        action: Action,
+        agent: Harness,
+        next_ask: impl FnOnce() -> skills::AskId,
+    ) -> ChainOffer {
+        match context.offer(action) {
+            Some(offer) => Chain::offered(context.machine(), &offer, agent, next_ask),
+            None => ChainOffer::None,
+        }
     }
 
     fn offered(
+        on: &Machine,
         offer: &Offer<'_>,
         agent: Harness,
         next_ask: impl FnOnce() -> skills::AskId,
     ) -> ChainOffer {
         match offer {
-            Offer::SearchSkills(where_in) => match Chain::skills(where_in, next_ask, agent) {
-                Ok((chain, dir, ask)) => ChainOffer::Skills {
-                    chain: Box::new(chain),
+            Offer::SearchSkills(where_in) => match SkillsChain::new(where_in, next_ask, agent) {
+                Ok((skills, dir, ask)) => ChainOffer::Skills {
+                    skills: Box::new(skills),
+                    on: on.clone(),
                     dir,
                     ask,
                 },
                 Err(why) => ChainOffer::Refused(why),
             },
-            Offer::NewWorktree(project) => ChainOffer::Typing(Box::new((
-                Chain::branch(project.id()),
-                ChainTarget::Project((*project).clone()),
-            ))),
-            Offer::RenameProject(project) => ChainOffer::Typing(Box::new((
-                Chain::rename(Renames::Project(project.id())),
-                ChainTarget::Project((*project).clone()),
-            ))),
-            Offer::RenameWorktree(worktree) => ChainOffer::Typing(Box::new((
-                Chain::rename(Renames::Worktree(worktree.place.worktree)),
-                ChainTarget::Worktree {
+            Offer::NewWorktree(project) => {
+                let project = (*project).clone();
+                ChainOffer::Chain(Box::new(Chain::Prompt {
+                    prompt: Prompt::branch(project.clone()),
+                    on: on.clone(),
+                    aimed: ChainTarget::Project(project),
+                }))
+            }
+            Offer::NewWorktreeIn => ChainOffer::Chain(Box::new(Chain::PickProject)),
+            Offer::RenameProject(project) => ChainOffer::Chain(Box::new(Chain::Prompt {
+                prompt: Prompt::rename(Renames::Project(project.id())),
+                on: on.clone(),
+                aimed: ChainTarget::Project((*project).clone()),
+            })),
+            Offer::RenameWorktree(worktree) => ChainOffer::Chain(Box::new(Chain::Prompt {
+                prompt: Prompt::rename(Renames::Worktree(worktree.place.worktree)),
+                on: on.clone(),
+                aimed: ChainTarget::Worktree {
                     place: worktree.place.clone(),
                     name: worktree.name.clone(),
                 },
-            ))),
-            Offer::Typed(typing) => {
-                ChainOffer::Typing(Box::new((Chain::new(typing.clone()), ChainTarget::Palette)))
-            }
+            })),
+            Offer::Typed(typing) => ChainOffer::Chain(Box::new(Chain::Prompt {
+                prompt: Prompt::new(typing.clone()),
+                on: on.clone(),
+                aimed: ChainTarget::Palette,
+            })),
             Offer::FlowStartPr { .. }
             | Offer::FlowControl(..)
             | Offer::Skill(..)
@@ -1023,115 +1179,69 @@ impl Chain {
             | Offer::Quit => ChainOffer::None,
         }
     }
+}
+
+pub const PROJECT_QUERY_BYTES_MAX: usize = projects::PATH_BYTES_MAX;
+
+const _: () = assert!(
+    PROJECT_QUERY_BYTES_MAX > 0,
+    "project query accepts at least one byte"
+);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectQuery(String);
+
+impl ProjectQuery {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 
     #[must_use]
-    pub fn key(mut self, key: &KeyEvent, on: &Machine, harness: Harness) -> Chained {
-        match &mut self.0 {
-            ChainStep::Typing {
-                typing,
-                typed,
-                wrong,
-            } => match type_key(key, typed) {
-                Typed::Close => Chained::Close,
-                Typed::Back => Chained::Back,
-                Typed::Typing => {
-                    *wrong = None;
-                    Chained::Stays(self)
-                }
-                Typed::Enter => match typing.clone().typed(typed.as_str(), on, harness) {
-                    Entered::Done(done) => Chained::Done(done),
-                    Entered::Wrong(why) => {
-                        *wrong = Some(why);
-                        Chained::Stays(self)
-                    }
-                },
-            },
-            ChainStep::Skills { place, search } => {
-                if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-                    return Chained::Close;
-                }
-                if !bare(key) {
-                    return Chained::Stays(self);
-                }
-                match key.code {
-                    KeyCode::Esc => Chained::Back,
-                    KeyCode::Backspace => {
-                        if search.pop() {
-                            Chained::Stays(self)
-                        } else {
-                            Chained::Back
-                        }
-                    }
-                    KeyCode::Down => {
-                        search.move_by(1);
-                        Chained::Stays(self)
-                    }
-                    KeyCode::Up => {
-                        search.move_by(-1);
-                        Chained::Stays(self)
-                    }
-                    KeyCode::Enter => match search.chosen() {
-                        Some(skill) => {
-                            let done = start_skill(harness, on, place, skill.name.as_name())
-                                .unwrap_or_else(Done::Wrong);
-                            Chained::Done(done)
-                        }
-                        None => Chained::Stays(self),
-                    },
-                    KeyCode::Char(c) => {
-                        search.push(c);
-                        Chained::Stays(self)
-                    }
-                    _ => Chained::Stays(self),
+    pub fn edit(&mut self, key: &KeyEvent) -> QueryKey {
+        let before = self.0.len();
+        let result = match type_key_bounded(key, &mut self.0, PROJECT_QUERY_BYTES_MAX) {
+            Typed::Close => QueryKey::Close,
+            Typed::Back => QueryKey::Back,
+            Typed::Typing | Typed::Enter => {
+                if self.0.len() == before {
+                    QueryKey::Unchanged
+                } else {
+                    QueryKey::Changed
                 }
             }
-        }
+        };
+        assert!(
+            self.0.len() <= PROJECT_QUERY_BYTES_MAX,
+            "edited project query stays within PROJECT_QUERY_BYTES_MAX"
+        );
+        result
     }
 
     pub fn paste(&mut self, text: &str) {
-        match &mut self.0 {
-            ChainStep::Typing { typed, wrong, .. } => {
-                let _ = typed.push_str(text);
-                *wrong = None;
-            }
-            ChainStep::Skills { search, .. } => search.push_str(text),
-        }
+        push_bounded(&mut self.0, text, PROJECT_QUERY_BYTES_MAX);
     }
+}
 
-    #[must_use]
-    pub fn title(&self) -> &'static str {
-        match &self.0 {
-            ChainStep::Typing { typing, .. } => typing.title(),
-            ChainStep::Skills { .. } => SEARCH_TITLE,
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryKey {
+    Changed,
+    Unchanged,
+    Back,
+    Close,
+}
 
-    #[must_use]
-    pub fn enter(&self) -> &'static str {
-        match &self.0 {
-            ChainStep::Typing { typing, .. } => typing.enter(),
-            ChainStep::Skills { .. } => "Start",
+fn push_bounded(into: &mut String, text: &str, max_bytes: usize) {
+    for c in text.chars().filter(|c| !c.is_control()) {
+        if into.len() + c.len_utf8() > max_bytes {
+            break;
         }
+        into.push(c);
     }
-
-    #[must_use]
-    pub fn typed(&self) -> &str {
-        match &self.0 {
-            ChainStep::Typing { typed, .. } => typed.as_str(),
-            ChainStep::Skills { search, .. } => search.term(),
-        }
-    }
-
-    #[must_use]
-    pub fn body(&self) -> ChainBody<'_> {
-        match &self.0 {
-            ChainStep::Typing { typing, wrong, .. } => ChainBody::Typing(match wrong {
-                Some(wrong) => Says::Wrong(wrong),
-                None => Says::Hint(typing.hint()),
-            }),
-            ChainStep::Skills { search, .. } => ChainBody::Skills(search),
-        }
-    }
+    assert!(
+        into.len() <= max_bytes,
+        "pasted input stays within its byte bound"
+    );
 }
 
 enum Typed {
@@ -1158,6 +1268,31 @@ fn type_key(key: &KeyEvent, typed: &mut SingleLine<TYPED_BYTES_MAX>) -> Typed {
         KeyCode::Enter => Typed::Enter,
         KeyCode::Char(c) => {
             let _ = typed.push(c);
+            Typed::Typing
+        }
+        _ => Typed::Typing,
+    }
+}
+
+fn type_key_bounded(key: &KeyEvent, typed: &mut String, max_bytes: usize) -> Typed {
+    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+        return Typed::Close;
+    }
+    if !bare(key) {
+        return Typed::Typing;
+    }
+    match key.code {
+        KeyCode::Esc => Typed::Back,
+        KeyCode::Backspace if typed.is_empty() => Typed::Back,
+        KeyCode::Backspace => {
+            typed.pop();
+            Typed::Typing
+        }
+        KeyCode::Enter => Typed::Enter,
+        KeyCode::Char(c) if !c.is_control() => {
+            if typed.len().saturating_add(c.len_utf8()) <= max_bytes {
+                typed.push(c);
+            }
             Typed::Typing
         }
         _ => Typed::Typing,
@@ -1326,6 +1461,7 @@ enum Offer<'t> {
     DiffPanel(WorktreeId),
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
+    NewWorktreeIn,
     RenameProject(&'t ProjectRow),
     RenameWorktree(&'t WorktreeRow),
     OpenWorktree(ProjectRow),
@@ -1634,6 +1770,7 @@ impl Context {
             },
             Action::Worktrees => Offer::Shortcut(Shortcut::Worktrees),
             Action::NewWorktree => Offer::NewWorktree(self.project_row()?),
+            Action::NewWorktreeIn => Offer::NewWorktreeIn,
             Action::OpenWorktree => Offer::OpenWorktree(self.project()?),
             Action::WorktreeFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Worktree,
@@ -2372,6 +2509,8 @@ pub enum Done {
     Ssh(Destination),
     Forget(Destination),
     Worktree(Machine, ProjectId, Branch),
+    WorktreeAt(Machine, crate::worktrees::Folder, Branch),
+    NewWorktreeIn(Machine),
     OpenWorktree(Machine, ProjectRow),
     Browse(Link),
     Copy(Link),
@@ -2639,9 +2778,13 @@ enum InteractiveStage {
         agent: Harness,
         wrong: Option<String>,
     },
-    Chain {
+    Typing {
         keys: Keys,
-        chain: Chain,
+        prompt: Prompt,
+    },
+    Skills {
+        keys: Keys,
+        skills: SkillsChain,
     },
 }
 
@@ -2793,7 +2936,8 @@ impl InteractiveMenu {
             InteractiveStage::PullChoosing { wrong: None, .. }
             | InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
-            | InteractiveStage::Chain { .. } => None,
+            | InteractiveStage::Typing { .. }
+            | InteractiveStage::Skills { .. } => None,
         }
     }
 
@@ -2804,16 +2948,26 @@ impl InteractiveMenu {
             InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
-            | InteractiveStage::Chain { .. } => None,
+            | InteractiveStage::Typing { .. }
+            | InteractiveStage::Skills { .. } => None,
         }
     }
 
     pub fn paste(&mut self, text: &str) -> bool {
-        let InteractiveStage::Chain { chain, .. } = &mut self.stage else {
-            return false;
-        };
-        chain.paste(text);
-        true
+        match &mut self.stage {
+            InteractiveStage::Typing { prompt, .. } => {
+                prompt.paste(text);
+                true
+            }
+            InteractiveStage::Skills { skills, .. } => {
+                skills.paste(text);
+                true
+            }
+            InteractiveStage::Choosing(_)
+            | InteractiveStage::Asking { .. }
+            | InteractiveStage::Swept { .. }
+            | InteractiveStage::PullChoosing { .. } => false,
+        }
     }
 
     fn act(
@@ -2866,10 +3020,14 @@ impl InteractiveMenu {
         match offer {
             Offer::SearchSkills(where_in) => {
                 let agent = keys.agent.harness();
-                match Chain::skills(&where_in, || next_skills_ask(&mut skills_asked), agent) {
-                    Ok((chain, dir, ask)) => {
+                match SkillsChain::new(&where_in, || next_skills_ask(&mut skills_asked), agent) {
+                    Ok((skills, dir, ask)) => {
                         let wants = InteractiveWants::Skills { dir, agent, ask };
-                        stays(InteractiveStage::Chain { keys, chain }, wants, skills_asked)
+                        stays(
+                            InteractiveStage::Skills { keys, skills },
+                            wants,
+                            skills_asked,
+                        )
                     }
                     Err(reason) => wrong(reason),
                 }
@@ -2971,26 +3129,29 @@ impl InteractiveMenu {
                 menu: InteractiveMenu {
                     number,
                     context: context.clone(),
-                    stage: InteractiveStage::Chain {
+                    stage: InteractiveStage::Typing {
                         keys,
-                        chain: Chain::branch(project.id()),
+                        prompt: Prompt::branch((*project).clone()),
                     },
                     skills_asked,
                 },
                 project: project.id(),
             },
+            Offer::NewWorktreeIn => {
+                InteractiveDid::Closed(Done::NewWorktreeIn(context.machine().clone()))
+            }
             Offer::RenameProject(project) => stays(
-                InteractiveStage::Chain {
+                InteractiveStage::Typing {
                     keys,
-                    chain: Chain::rename(Renames::Project(project.id())),
+                    prompt: Prompt::rename(Renames::Project(project.id())),
                 },
                 InteractiveWants::Nothing,
                 skills_asked,
             ),
             Offer::RenameWorktree(worktree) => stays(
-                InteractiveStage::Chain {
+                InteractiveStage::Typing {
                     keys,
-                    chain: Chain::rename(Renames::Worktree(worktree.place.worktree)),
+                    prompt: Prompt::rename(Renames::Worktree(worktree.place.worktree)),
                 },
                 InteractiveWants::Nothing,
                 skills_asked,
@@ -3032,9 +3193,9 @@ impl InteractiveMenu {
                 control,
             }),
             Offer::Typed(typing) => stays(
-                InteractiveStage::Chain {
+                InteractiveStage::Typing {
                     keys,
-                    chain: Chain::new(typing),
+                    prompt: Prompt::new(typing),
                 },
                 InteractiveWants::Nothing,
                 skills_asked,
@@ -3144,36 +3305,65 @@ impl InteractiveMenu {
                     ),
                 },
             },
-            InteractiveStage::Chain {
-                mut keys,
-                mut chain,
-            } if key.code == KeyCode::Tab && bare(key) && chain.launches_agent() => {
+            InteractiveStage::Typing { mut keys, prompt }
+                if key.code == KeyCode::Tab && bare(key) && prompt.launches_agent() =>
+            {
                 keys.agent = keys.agent.next();
                 let harness = keys.agent.harness();
-                let wants = match chain.refind(|| next_skills_ask(&mut skills_asked), harness) {
-                    Some((dir, ask)) => InteractiveWants::Refind {
-                        dir: dir.clone(),
-                        agent: harness,
-                        ask,
-                    },
-                    None => InteractiveWants::Keep(harness),
-                };
-                stays(InteractiveStage::Chain { keys, chain }, wants, skills_asked)
+                stays(
+                    InteractiveStage::Typing { keys, prompt },
+                    InteractiveWants::Keep(harness),
+                    skills_asked,
+                )
             }
-            InteractiveStage::Chain { keys, chain } => {
-                match chain.key(key, context.machine(), keys.agent.harness()) {
-                    Chained::Close => InteractiveDid::Closed(Done::Nothing),
-                    Chained::Back => stays(
+            InteractiveStage::Typing { keys, prompt } => {
+                match prompt.key(key, context.machine(), keys.agent.harness()) {
+                    Prompted::Close => InteractiveDid::Closed(Done::Nothing),
+                    Prompted::Back => stays(
                         InteractiveStage::Choosing(keys),
                         InteractiveWants::Nothing,
                         skills_asked,
                     ),
-                    Chained::Stays(chain) => stays(
-                        InteractiveStage::Chain { keys, chain },
+                    Prompted::Typing(prompt) => stays(
+                        InteractiveStage::Typing { keys, prompt },
                         InteractiveWants::Nothing,
                         skills_asked,
                     ),
-                    Chained::Done(done) => InteractiveDid::Closed(done),
+                    Prompted::Done(done) => InteractiveDid::Closed(done),
+                }
+            }
+            InteractiveStage::Skills {
+                mut keys,
+                mut skills,
+            } if key.code == KeyCode::Tab && bare(key) => {
+                keys.agent = keys.agent.next();
+                let harness = keys.agent.harness();
+                let (dir, ask) = skills.refind(|| next_skills_ask(&mut skills_asked), harness);
+                let wants = InteractiveWants::Refind {
+                    dir: dir.clone(),
+                    agent: harness,
+                    ask,
+                };
+                stays(
+                    InteractiveStage::Skills { keys, skills },
+                    wants,
+                    skills_asked,
+                )
+            }
+            InteractiveStage::Skills { keys, skills } => {
+                match skills.key(key, context.machine(), keys.agent.harness()) {
+                    SkillKeyed::Close => InteractiveDid::Closed(Done::Nothing),
+                    SkillKeyed::Back => stays(
+                        InteractiveStage::Choosing(keys),
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    ),
+                    SkillKeyed::Stays(skills) => stays(
+                        InteractiveStage::Skills { keys, skills },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    ),
+                    SkillKeyed::Done(done) => InteractiveDid::Closed(done),
                 }
             }
             InteractiveStage::PullChoosing { .. } if closes(key) => {
@@ -3288,7 +3478,10 @@ impl InteractiveMenu {
         ask: skills::AskId,
         skills: Result<Vec<crate::skills::Skill>, String>,
     ) {
-        if let InteractiveStage::Chain { keys, chain } = &mut self.stage
+        if let InteractiveStage::Skills {
+            keys,
+            skills: chain,
+        } = &mut self.stage
             && keys.agent.harness() == agent
         {
             chain.found(ask, agent, skills);
@@ -3296,8 +3489,8 @@ impl InteractiveMenu {
     }
 
     pub fn pick(mut self, name: &Name) -> InteractiveDid {
-        if let InteractiveStage::Chain { keys, chain } = &mut self.stage
-            && let Some(done) = chain.pick(name, self.context.machine(), keys.agent.harness())
+        if let InteractiveStage::Skills { keys, skills } = &mut self.stage
+            && let Some(done) = skills.pick(name, self.context.machine(), keys.agent.harness())
         {
             return InteractiveDid::Closed(done);
         }
@@ -3305,8 +3498,8 @@ impl InteractiveMenu {
     }
 
     pub fn scroll(&mut self, by: isize) {
-        if let InteractiveStage::Chain { chain, .. } = &mut self.stage {
-            chain.scroll(by);
+        if let InteractiveStage::Skills { skills, .. } = &mut self.stage {
+            skills.scroll(by);
         }
     }
 
@@ -3342,7 +3535,10 @@ impl InteractiveMenu {
     }
 
     fn searching(&self) -> bool {
-        matches!(&self.stage, InteractiveStage::Chain { .. })
+        matches!(
+            &self.stage,
+            InteractiveStage::Typing { .. } | InteractiveStage::Skills { .. }
+        )
     }
 
     fn shown(&self, width: usize, body_room: usize, _frame: SpinnerFrame) -> Shown {
@@ -3406,55 +3602,57 @@ impl InteractiveMenu {
                     keyed(width, hints),
                 )
             }
-            InteractiveStage::Chain { keys, chain } => match chain.body() {
-                ChainBody::Typing(says) => {
-                    let typed =
-                        sidebar::tail(&format!("{}_", chain.typed()), width.saturating_sub(2));
-                    let mut body = vec![Line::from(vec![
-                        Span::raw(" "),
-                        Span::styled(typed, Style::new().fg(ACCENT)),
-                    ])];
-                    body.extend(says_lines(says, width));
-                    if chain.launches_agent() {
-                        spots.add(
-                            body.len(),
-                            0..width,
-                            Choice::Key(KeyEvent::from(KeyCode::Tab)),
-                        );
-                        body.push(agent_line(keys.agent, inner));
-                    }
-                    let hints = [(Hint::Enter, chain.enter()), (Hint::Esc, "Back")];
-                    (
-                        chain.title().to_owned(),
-                        String::new(),
-                        body,
-                        keyed(width, &hints),
-                    )
+            InteractiveStage::Typing { keys, prompt } => {
+                let typed = sidebar::tail(&format!("{}_", prompt.typed()), width.saturating_sub(2));
+                let mut body = vec![Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(typed, Style::new().fg(ACCENT)),
+                ])];
+                body.extend(says_lines(prompt.says(), width));
+                if prompt.launches_agent() {
+                    spots.add(
+                        body.len(),
+                        0..width,
+                        Choice::Key(KeyEvent::from(KeyCode::Tab)),
+                    );
+                    body.push(agent_line(keys.agent, inner));
                 }
-                ChainBody::Skills(search) => {
-                    let moves = [
-                        (Hint::Moves, "Move"),
-                        (Hint::Enter, chain.enter()),
-                        (Hint::Esc, "Back"),
-                    ];
-                    let (search_rows_max, show_agent) = if body_room > 2 {
-                        (body_room - 1, true)
-                    } else {
-                        (body_room, false)
-                    };
-                    let (mut body, skills) = search_lines(search, width, search_rows_max);
-                    spots = skills;
-                    if show_agent {
-                        spots.add(
-                            body.len(),
-                            0..width,
-                            Choice::Key(KeyEvent::from(KeyCode::Tab)),
-                        );
-                        body.push(agent_line(keys.agent, inner));
-                    }
-                    (chain.title().to_owned(), right, body, keyed(width, &moves))
+                let hints = [(Hint::Enter, prompt.enter()), (Hint::Esc, "Back")];
+                (
+                    prompt.title().to_owned(),
+                    String::new(),
+                    body,
+                    keyed(width, &hints),
+                )
+            }
+            InteractiveStage::Skills { keys, skills } => {
+                let moves = [
+                    (Hint::Moves, "Move"),
+                    (Hint::Enter, SkillsChain::enter()),
+                    (Hint::Esc, "Back"),
+                ];
+                let (search_rows_max, show_agent) = if body_room > 2 {
+                    (body_room - 1, true)
+                } else {
+                    (body_room, false)
+                };
+                let (mut body, found) = search_lines(skills.search(), width, search_rows_max);
+                spots = found;
+                if show_agent {
+                    spots.add(
+                        body.len(),
+                        0..width,
+                        Choice::Key(KeyEvent::from(KeyCode::Tab)),
+                    );
+                    body.push(agent_line(keys.agent, inner));
                 }
-            },
+                (
+                    SkillsChain::title().to_owned(),
+                    right,
+                    body,
+                    keyed(width, &moves),
+                )
+            }
         };
         Shown {
             title,
@@ -5621,10 +5819,10 @@ mod tests {
                 .chars()
                 .fold(asked(own_view()), |menu, c| stays(menu.key(&char(c))).0);
             let (menu, _) = stays(menu.key(&enter));
-            let InteractiveStage::Chain { chain, .. } = &menu.stage else {
+            let InteractiveStage::Typing { prompt, .. } = &menu.stage else {
                 panic!("{typed:?} keeps the box open, saying why");
             };
-            let ChainBody::Typing(Says::Wrong(wrong)) = chain.body() else {
+            let Says::Wrong(wrong) = prompt.says() else {
                 panic!("{typed:?} keeps the box open, saying why");
             };
             (wrong.to_owned(), menu)
@@ -6502,19 +6700,19 @@ mod tests {
         );
         let long = "x".repeat(projects::NAME_CHARS_MAX + 1);
         let (menu, _) = stays(renamed(worktree_on(Machine::Local), 'w', &long));
-        let InteractiveStage::Chain { chain, .. } = &menu.stage else {
+        let InteractiveStage::Typing { prompt, .. } = &menu.stage else {
             panic!("a name too long keeps its box open, saying why");
         };
-        let ChainBody::Typing(Says::Wrong(wrong)) = chain.body() else {
+        let Says::Wrong(wrong) = prompt.says() else {
             panic!("a name too long keeps its box open, saying why");
         };
-        assert_eq!(chain.typed(), long);
+        assert_eq!(prompt.typed(), long);
         assert!(wrong.contains("longer than 64 characters"), "{wrong}");
         let (menu, _) = stays(renamed(session_row(), 'p', "api/v2"));
-        let InteractiveStage::Chain { chain, .. } = &menu.stage else {
+        let InteractiveStage::Typing { prompt, .. } = &menu.stage else {
             panic!("a project's name the sidebar cannot list keeps its box open, saying why");
         };
-        let ChainBody::Typing(Says::Wrong(wrong)) = chain.body() else {
+        let Says::Wrong(wrong) = prompt.says() else {
             panic!("a project's name the sidebar cannot list keeps its box open, saying why");
         };
         assert!(wrong.contains("names no project"), "{wrong}");
@@ -6954,6 +7152,7 @@ mod tests {
             [
                 " s  Switch",
                 " n  New…",
+                " i  New in…",
                 " o  Open unopened",
                 " l  From link…",
                 " <BS> - Back, <ESC> - Close",
@@ -6964,6 +7163,7 @@ mod tests {
             [
                 " s  Switch",
                 " n  New…",
+                " i  New in…",
                 " o  Open unopened",
                 " l  From link…",
                 " r  Rename…",
@@ -7066,14 +7266,14 @@ mod tests {
 
     #[test]
     fn chain_paste_bounds_typed_input_to_typed_bytes_max() {
-        let mut chain = Chain::branch(ProjectId::of(1).unwrap());
+        let mut prompt = Prompt::branch(project());
         let oversized = format!("\n{}\t", "x".repeat(TYPED_BYTES_MAX + 64));
-        chain.paste(&oversized);
-        assert_eq!(chain.typed().len(), TYPED_BYTES_MAX);
-        let Chained::Stays(chain) = chain.key(&char('z'), &Machine::Local, CLAUDE) else {
-            panic!("typing past TYPED_BYTES_MAX keeps the chain open");
+        prompt.paste(&oversized);
+        assert_eq!(prompt.typed().len(), TYPED_BYTES_MAX);
+        let Prompted::Typing(prompt) = prompt.key(&char('z'), &Machine::Local, CLAUDE) else {
+            panic!("typing past TYPED_BYTES_MAX keeps the prompt open");
         };
-        assert_eq!(chain.typed().len(), TYPED_BYTES_MAX);
+        assert_eq!(prompt.typed().len(), TYPED_BYTES_MAX);
     }
 
     #[test]
@@ -8335,8 +8535,8 @@ mod tests {
         assert!(
             matches!(
                 &menu.stage,
-                InteractiveStage::Chain { chain, .. }
-                    if matches!(chain.body(), ChainBody::Typing(Says::Wrong(why)) if why.contains("pull request link"))
+                InteractiveStage::Typing { prompt, .. }
+                    if matches!(prompt.says(), Says::Wrong(why) if why.contains("pull request link"))
             ),
             "Review => From link rejects an issue link inline"
         );
@@ -8362,8 +8562,8 @@ mod tests {
         assert!(
             matches!(
                 &menu.stage,
-                InteractiveStage::Chain { chain, .. }
-                    if matches!(chain.body(), ChainBody::Typing(Says::Wrong(why)) if why.contains("issue link"))
+                InteractiveStage::Typing { prompt, .. }
+                    if matches!(prompt.says(), Says::Wrong(why) if why.contains("issue link"))
             ),
             "Issue => Tackle link rejects a PR link inline"
         );
@@ -8390,8 +8590,8 @@ mod tests {
         assert!(
             matches!(
                 &menu.stage,
-                InteractiveStage::Chain { chain, .. }
-                    if matches!(chain.body(), ChainBody::Typing(Says::Wrong(why)) if why.contains("no repository in context"))
+                InteractiveStage::Typing { prompt, .. }
+                    if matches!(prompt.says(), Says::Wrong(why) if why.contains("no repository in context"))
             ),
             "#issue without repository context asks for a full link inline"
         );
@@ -8426,8 +8626,8 @@ mod tests {
         assert!(
             matches!(
                 &menu.stage,
-                InteractiveStage::Chain { chain, .. }
-                    if matches!(chain.body(), ChainBody::Typing(Says::Wrong(why)) if !why.is_empty())
+                InteractiveStage::Typing { prompt, .. }
+                    if matches!(prompt.says(), Says::Wrong(why) if !why.is_empty())
             ),
             "Ship => From link with Codex rejects inline and keeps the prompt open"
         );
@@ -8447,7 +8647,7 @@ mod tests {
     fn browser_is_direct_leaf_on_terminal_and_group_on_browser_view() {
         let (menu, _) = stays(opened(view_row(), Some('o')));
         assert!(
-            matches!(menu.stage, InteractiveStage::Chain { .. }),
+            matches!(menu.stage, InteractiveStage::Typing { .. }),
             "o on a terminal directly prompts for URL"
         );
 
@@ -8575,5 +8775,125 @@ mod tests {
                 "{omitted:?} must not fit a browser row"
             );
         }
+    }
+
+    #[test]
+    fn new_worktree_in_chains_project_pick_then_branch_and_backs_up_one_step_at_a_time() {
+        assert!(local_header().fits(Action::NewWorktreeIn));
+        assert!(view_row().fits(Action::NewWorktreeIn));
+
+        let (menu, _) = stays(opened(local_header(), Some('w')));
+        assert_eq!(
+            closed(menu.key(&char('i'))),
+            Done::NewWorktreeIn(Machine::Local)
+        );
+
+        assert!(matches!(
+            Chain::of(
+                &view_row(),
+                Action::NewWorktreeIn,
+                CLAUDE,
+                skills::AskId::first
+            ),
+            ChainOffer::Chain(chain) if *chain == Chain::PickProject
+        ));
+
+        let bs = KeyEvent::from(KeyCode::Backspace);
+        let esc = KeyEvent::from(KeyCode::Esc);
+        let enter = KeyEvent::from(KeyCode::Enter);
+
+        let mut query = ProjectQuery::default();
+        assert_eq!(query.as_str(), "");
+        assert_eq!(
+            query.edit(&bs),
+            QueryKey::Back,
+            "Backspace on empty project query leaves step 1"
+        );
+        assert_eq!(query.edit(&esc), QueryKey::Back, "Esc leaves step 1");
+        assert_eq!(query.edit(&char('a')), QueryKey::Changed);
+        assert_eq!(query.as_str(), "a");
+        assert_eq!(
+            query.edit(&esc),
+            QueryKey::Back,
+            "Esc on non-empty project query leaves step 1"
+        );
+        assert_eq!(query.edit(&bs), QueryKey::Changed);
+        assert_eq!(query.as_str(), "");
+
+        let id = ProjectId::of(7).unwrap();
+        let project = ProjectRow::new("alpha", 7);
+        let target = WorktreeTarget::Project(project.clone());
+        assert_eq!(target.aimed(), ChainTarget::Project(project));
+        let branch_step = Prompt::branch_in(target);
+
+        assert_eq!(
+            branch_step.clone().key(&bs, &Machine::Local, CLAUDE),
+            Prompted::Back,
+            "Backspace on empty branch backs up"
+        );
+        let Prompted::Typing(typed) = branch_step.key(&char('f'), &Machine::Local, CLAUDE) else {
+            panic!("typing enters branch name");
+        };
+        let Prompted::Typing(typed) = typed.key(&char('x'), &Machine::Local, CLAUDE) else {
+            panic!("typing second char");
+        };
+        assert_eq!(
+            typed.clone().key(&esc, &Machine::Local, CLAUDE),
+            Prompted::Back,
+            "Esc on non-empty branch backs up"
+        );
+        assert_eq!(
+            typed.key(&enter, &Machine::Local, CLAUDE),
+            Prompted::Done(Done::Worktree(
+                Machine::Local,
+                id,
+                Branch::parse("fx").unwrap()
+            ))
+        );
+
+        let remote = Machine::Remote("vps".parse().unwrap());
+        let folder = crate::worktrees::Folder::typed("/tmp/unkept-clone").unwrap();
+        let target = WorktreeTarget::Folder {
+            folder: folder.clone(),
+            label: "unkept-clone".to_owned(),
+        };
+        assert_eq!(
+            target.aimed(),
+            ChainTarget::Named("unkept-clone".to_owned())
+        );
+        let folder_step = Prompt::branch_in(target);
+        let Prompted::Typing(folder_step) = folder_step.key(&char('b'), &remote, CLAUDE) else {
+            panic!("typing branch for folder");
+        };
+        assert_eq!(
+            folder_step.key(&enter, &remote, CLAUDE),
+            Prompted::Done(Done::WorktreeAt(
+                remote,
+                folder,
+                Branch::parse("b").unwrap()
+            ))
+        );
+    }
+
+    #[test]
+    fn project_query_editing_and_pasting_stay_within_byte_bound() {
+        let mut query = ProjectQuery::default();
+        let oversized = format!("{}\n{}", "a".repeat(PROJECT_QUERY_BYTES_MAX - 1), "é");
+        query.paste(&oversized);
+        assert_eq!(
+            query.as_str().len(),
+            PROJECT_QUERY_BYTES_MAX - 1,
+            "multibyte character that would exceed the bound is not split or appended"
+        );
+
+        assert_eq!(query.edit(&char('x')), QueryKey::Changed);
+        assert_eq!(query.as_str().len(), PROJECT_QUERY_BYTES_MAX);
+        assert_eq!(query.edit(&char('b')), QueryKey::Unchanged);
+        assert_eq!(query.as_str().len(), PROJECT_QUERY_BYTES_MAX);
+        assert_eq!(
+            query.edit(&KeyEvent::from(KeyCode::Backspace)),
+            QueryKey::Changed
+        );
+        assert_eq!(query.as_str().len(), PROJECT_QUERY_BYTES_MAX - 1);
     }
 }

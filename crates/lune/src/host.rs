@@ -3278,7 +3278,7 @@ impl App {
     fn open_picker(&mut self, list: List, now: SystemTime) {
         self.pickers += 1;
         let aim = match (list, self.pane.side()) {
-            (List::Projects, SplitSide::Sidebar) => self.sidebar.on_header(),
+            (List::Projects | List::Actions, SplitSide::Sidebar) => self.sidebar.on_header(),
             _ => None,
         };
         let aim = aim.unwrap_or_default();
@@ -4280,6 +4280,7 @@ impl App {
         match asked {
             Asked::Nothing => {}
             Asked::OpenWorktree { on, project } => self.open_worktree(on, project.id(), wall),
+            Asked::NewWorktreeIn { on } => self.open_new_worktree_in(on, wall),
             Asked::Take => self.give(SplitSide::Sidebar, None, wall),
             Asked::Log(command) => self.log_command(command, wall),
             Asked::Leave => self.leave(wall),
@@ -4359,6 +4360,12 @@ impl App {
             } => {
                 self.make_worktree(on, move |luned, on| {
                     worktrees::branched(luned, on, project, &branch).map(Landing::Worktree)
+                });
+                self.leave(wall);
+            }
+            Asked::NewWorktreeAt { on, folder, branch } => {
+                self.make_worktree(on, move |luned, on| {
+                    worktrees::branched_at(luned, on, &folder, &branch).map(Landing::Worktree)
                 });
                 self.leave(wall);
             }
@@ -5382,6 +5389,13 @@ impl App {
             (on, project),
             palette,
         ));
+        self.give(self.pane.side(), Some(Over::Picker(picker)), now);
+    }
+
+    fn open_new_worktree_in(&mut self, on: Machine, now: SystemTime) {
+        self.pickers += 1;
+        let (listing, palette) = (self.sidebar.listing(), self.palette());
+        let picker = Box::new(Picker::new_worktree_in(self.pickers, listing, on, palette));
         self.give(self.pane.side(), Some(Over::Picker(picker)), now);
     }
 

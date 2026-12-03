@@ -289,8 +289,7 @@ pub fn run_prefix(command: &mut Command, limit: Duration, most: u64) -> io::Resu
 
 pub fn run_alone(command: &mut Command, limit: Duration) -> io::Result<Ran> {
     let kills = Kills::Group;
-    let (command, stdin) = (alone(command), Stdio::null());
-    let (ran, _) = running_always(command, limit, kills, stdin, FIRST)?;
+    let (ran, _) = running_always(command, limit, kills, Stdio::null(), FIRST)?;
     Ok(ran)
 }
 
@@ -357,11 +356,14 @@ fn running(
         return Ok(None);
     }
     let deadline = Instant::now() + limit;
-    let mut child = command
+    command
         .stdin(stdin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = match kills {
+        Kills::Program => command.spawn()?,
+        Kills::Group => spawn_alone(command)?,
+    };
     let heard = hear(&mut child, deadline, wanted, keeps);
     if !matches!(heard, Ok(Heard::Ended { .. })) {
         kill(&mut child, kills)?;
@@ -505,11 +507,18 @@ pub fn ends_with_its_starter(command: &mut Command) -> &mut Command {
     command
 }
 
+static FORKING: Mutex<()> = Mutex::new(());
+
+fn spawn_alone(command: &mut Command) -> io::Result<Child> {
+    let _forking = FORKING.lock().unwrap_or_else(PoisonError::into_inner);
+    alone(command).spawn()
+}
+
 pub struct Alone(Child);
 
 impl Alone {
     pub fn started(command: &mut Command) -> io::Result<Alone> {
-        alone(command).spawn().map(Alone)
+        spawn_alone(command).map(Alone)
     }
 
     pub fn child(&mut self) -> &mut Child {

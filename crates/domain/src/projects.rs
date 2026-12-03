@@ -637,6 +637,12 @@ impl Project {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloneTarget {
+    Existing(ProjectId),
+    New,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plain {
     pub dir: Dir,
@@ -1551,6 +1557,33 @@ impl Projects {
         let mut pairs = projects.iter().zip(&other.projects);
         projects.len() == other.projects.len()
             && pairs.all(|(one, two)| one.alike_but_laid_out(two))
+    }
+
+    pub fn clone_target(
+        &self,
+        root: &Dir,
+        owned: Option<&OwnedFolder>,
+    ) -> Result<CloneTarget, String> {
+        if let Some(project) = self.projects.iter().find(|it| it.dir == *root) {
+            return match project.holds {
+                Holds::Clone(_) => Ok(CloneTarget::Existing(project.id)),
+                Holds::Folder(_) => Err(folder_has_one_worktree(&project.name)),
+            };
+        }
+        if let Some(other) = self.projects.iter().find(|other| other.dir.nests(root)) {
+            return Err(nested(root, other));
+        }
+        let mut owned = owned.into_iter().flat_map(OwnedFolder::folders);
+        if let Some(owned) = owned.find(|it| root.below(it).is_some()) {
+            return Err(holds_owned(root, owned));
+        }
+        if self.projects.len() >= PROJECTS_MAX {
+            return Err(format!(
+                "there are {PROJECTS_MAX} projects, as many as are kept"
+            ));
+        }
+        ProjectName::of_folder(root).map_err(|why| format!("name it: {why}"))?;
+        Ok(CloneTarget::New)
     }
 
     pub fn changed(
@@ -5411,5 +5444,54 @@ mod tests {
             Some(dir("/w/plain/main")),
             "rooting skips overlong subfolders and picks a fitting candidate"
         );
+    }
+
+    #[test]
+    fn clone_target_matches_exact_clone_and_rejects_nested_owned_or_plain_folders() {
+        let mut projects = Projects::default();
+        let (projects_next, made) = change(
+            &projects,
+            Change::AddProject {
+                spot: Spot::in_clone(dir("/w/parent"), Listed::of(BTreeSet::new()).unwrap(), None),
+                name: None,
+            },
+        )
+        .unwrap();
+        let Some(Made::Project(parent)) = made else {
+            panic!("expected clone project id");
+        };
+        projects = projects_next;
+        let (projects, _) = change(
+            &projects,
+            Change::AddProject {
+                spot: Spot::in_folder(dir("/w/plain"), None),
+                name: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            projects.clone_target(&dir("/w/parent"), None),
+            Ok(CloneTarget::Existing(parent))
+        );
+        assert_eq!(
+            projects.clone_target(&dir("/w/other"), None),
+            Ok(CloneTarget::New)
+        );
+        let nested = projects
+            .clone_target(&dir("/w/parent/nested"), None)
+            .unwrap_err();
+        assert!(nested.contains("parent"), "{nested}");
+        let plain = projects.clone_target(&dir("/w/plain"), None).unwrap_err();
+        assert!(plain.contains(&folder_has_one_worktree("plain")), "{plain}");
+        let owned = OwnedFolder::of(dir("/w/owned"), None);
+        assert_eq!(
+            projects.clone_target(&dir("/w/owned/repo"), Some(&owned)),
+            Ok(CloneTarget::New)
+        );
+        let holds_it = projects
+            .clone_target(&dir("/w/owned"), Some(&owned))
+            .unwrap_err();
+        assert!(holds_it.contains("/w/owned"), "{holds_it}");
     }
 }

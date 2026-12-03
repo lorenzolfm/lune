@@ -1275,3 +1275,75 @@ fn renaming_a_project_from_the_tui_updates_the_sidebar_and_luned() {
     assert!(names().iter().any(|name| name == "alpha"));
     drop(alpha);
 }
+
+#[test]
+fn new_worktree_in_from_the_palette_picks_another_project_and_makes_its_worktree() {
+    let owned = Owned::new();
+    let alpha = work_in(&owned, "alpha");
+    git(
+        &alpha.path.parent().unwrap().join(".bare"),
+        &["update-ref", "refs/remotes/origin/main", "refs/heads/main"],
+    );
+    let beta = work_in(&owned, "beta");
+    let mut window = Window::open(&owned.host, &beta, &[]);
+    eventually("lune shows beta", || shown(&owned, &beta.path));
+    window.seated("beta/main");
+
+    window.send(PALETTE);
+    window.spot_of("─ Commands ");
+    window.send("worktree\r");
+    window.spot_of("─ Worktree ");
+    window.send("in\r");
+    window.spot_of("─ Project ─");
+
+    window.send("alpha\r");
+    window.spot_of("─ alpha ─");
+    window.spot_of("its branch:");
+
+    window.send(ESC);
+    window.spot_of("─ Project ─");
+    window.send(ESC);
+    window.spot_of("─ Worktree ");
+    window.spot_of("New in…");
+
+    window.send("\r");
+    window.spot_of("─ Project ─");
+    window.send("alpha\r");
+    window.spot_of("─ alpha ─");
+    window.send("feat-other\r");
+
+    let feat = alpha.path.parent().unwrap().join("feat-other");
+    eventually_showing("luned makes feat-other in alpha and lune shows it", || {
+        if let Some(worktree) = feat.is_dir().then(|| shown(&owned, &feat)).flatten() {
+            Ok(worktree)
+        } else {
+            Err(window.screen().join("\n"))
+        }
+    });
+    window.seated("alpha/feat-other");
+
+    let gamma = cloned("gamma", &[]);
+    git(
+        &gamma.path.join(".bare"),
+        &["update-ref", "refs/remotes/origin/main", "refs/heads/main"],
+    );
+    window.send(PALETTE);
+    window.spot_of("─ Commands ");
+    window.send("worktree\r");
+    window.spot_of("─ Worktree ");
+    window.send("in\r");
+    window.spot_of("─ Project ─");
+    window.send(&format!("{}\r", gamma.path.display()));
+    window.spot_of("its branch:");
+    window.send("feat-unkept\r");
+
+    let unkept = gamma.path.join("feat-unkept");
+    eventually_showing("luned adds gamma and makes feat-unkept in it", || {
+        if let Some(worktree) = unkept.is_dir().then(|| shown(&owned, &unkept)).flatten() {
+            Ok(worktree)
+        } else {
+            Err(window.screen().join("\n"))
+        }
+    });
+    window.seated("gamma/feat-unkept");
+}

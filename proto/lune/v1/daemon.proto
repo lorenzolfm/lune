@@ -1164,6 +1164,7 @@ message MakeWorktreeRequest {
   fixed64 project = 2;
   string branch = 3;
   Opens opens = 4;
+  optional string folder = 5;
 }
 
 message MakeWorktreeResponse {

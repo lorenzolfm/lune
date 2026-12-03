@@ -632,6 +632,7 @@ impl Core {
             project,
             branch,
             opens,
+            folder: None,
         };
         self.on_runtime(async move {
             let said = rpc
