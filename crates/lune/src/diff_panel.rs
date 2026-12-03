@@ -11,7 +11,8 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use lune_diff::patch::{Block, FileBody, FileChange, FilePatch, FilePath, Hunk, Patch};
-use lune_domain::projects::WorktreeId;
+use lune_domain::projects::{Dir, WorktreeId};
+use lune_protocol::said::Said;
 use luned::log;
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use ratatui::buffer::Buffer;
@@ -23,7 +24,6 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::actions::DIFF_PANEL;
 use crate::host::{Event, ToLoop};
-use crate::machines::Machine;
 use crate::moonlight;
 use crate::review::LoadedDiff;
 use crate::sidebar::ACCENT;
@@ -99,19 +99,152 @@ pub enum DiffPanelAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LineKind {
-    Context,
-    Deleted,
-    Added,
+enum NoticeKind {
+    Binary,
+    RenamedWithoutChanges,
+    EmptyFile,
+    NoLineChanges,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LineAddress {
-    file: usize,
-    hunk: usize,
-    block: usize,
-    line: usize,
+mod address {
+    use lune_diff::patch::{Block, ChangedLine, ContextLine, FilePatch};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct ContextAddress {
+        file: usize,
+        hunk: usize,
+        block: usize,
+        line: usize,
+    }
+
+    impl ContextAddress {
+        pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
+            Self {
+                file,
+                hunk,
+                block,
+                line,
+            }
+        }
+
+        pub(super) const fn file(self) -> usize {
+            self.file
+        }
+
+        pub(super) fn get(self, file: &FilePatch) -> &ContextLine {
+            let hunks = file.hunks();
+            assert!(
+                self.hunk < hunks.len(),
+                "context row references an existing hunk"
+            );
+            let hunk = &hunks[self.hunk];
+            assert!(
+                self.block < hunk.blocks.len(),
+                "context row references an existing block"
+            );
+            let Block::Context(lines) = &hunk.blocks[self.block] else {
+                unreachable!("ContextAddress is only constructed for Context blocks");
+            };
+            assert!(
+                self.line < lines.len(),
+                "context row references an existing line"
+            );
+            &lines[self.line]
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct DeletedAddress {
+        file: usize,
+        hunk: usize,
+        block: usize,
+        line: usize,
+    }
+
+    impl DeletedAddress {
+        pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
+            Self {
+                file,
+                hunk,
+                block,
+                line,
+            }
+        }
+
+        pub(super) const fn file(self) -> usize {
+            self.file
+        }
+
+        pub(super) fn get(self, file: &FilePatch) -> &ChangedLine {
+            let hunks = file.hunks();
+            assert!(
+                self.hunk < hunks.len(),
+                "deleted row references an existing hunk"
+            );
+            let hunk = &hunks[self.hunk];
+            assert!(
+                self.block < hunk.blocks.len(),
+                "deleted row references an existing block"
+            );
+            let Block::Changed(changed) = &hunk.blocks[self.block] else {
+                unreachable!("DeletedAddress is only constructed for Changed blocks");
+            };
+            let deleted = changed.deleted();
+            assert!(
+                self.line < deleted.len(),
+                "deleted row references an existing line"
+            );
+            &deleted[self.line]
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct AddedAddress {
+        file: usize,
+        hunk: usize,
+        block: usize,
+        line: usize,
+    }
+
+    impl AddedAddress {
+        pub(super) const fn new(file: usize, hunk: usize, block: usize, line: usize) -> Self {
+            Self {
+                file,
+                hunk,
+                block,
+                line,
+            }
+        }
+
+        pub(super) const fn file(self) -> usize {
+            self.file
+        }
+
+        pub(super) fn get(self, file: &FilePatch) -> &ChangedLine {
+            let hunks = file.hunks();
+            assert!(
+                self.hunk < hunks.len(),
+                "added row references an existing hunk"
+            );
+            let hunk = &hunks[self.hunk];
+            assert!(
+                self.block < hunk.blocks.len(),
+                "added row references an existing block"
+            );
+            let Block::Changed(changed) = &hunk.blocks[self.block] else {
+                unreachable!("AddedAddress is only constructed for Changed blocks");
+            };
+            let added = changed.added();
+            assert!(
+                self.line < added.len(),
+                "added row references an existing line"
+            );
+            &added[self.line]
+        }
+    }
 }
+
+use address::{AddedAddress, ContextAddress, DeletedAddress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelRow {
@@ -122,11 +255,12 @@ enum PanelRow {
         file_index: usize,
         hunk_index: usize,
     },
-    Context(LineAddress),
-    Deleted(LineAddress),
-    Added(LineAddress),
+    Context(ContextAddress),
+    Deleted(DeletedAddress),
+    Added(AddedAddress),
     Notice {
         file_index: usize,
+        kind: NoticeKind,
     },
 }
 
@@ -135,16 +269,68 @@ impl PanelRow {
         match self {
             PanelRow::FileHeader { file_index }
             | PanelRow::HunkHeader { file_index, .. }
-            | PanelRow::Context(LineAddress {
-                file: file_index, ..
-            })
-            | PanelRow::Deleted(LineAddress {
-                file: file_index, ..
-            })
-            | PanelRow::Added(LineAddress {
-                file: file_index, ..
-            })
-            | PanelRow::Notice { file_index } => file_index,
+            | PanelRow::Notice { file_index, .. } => file_index,
+            PanelRow::Context(address) => address.file(),
+            PanelRow::Deleted(address) => address.file(),
+            PanelRow::Added(address) => address.file(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineAnchor {
+    Context { old_line: u32, new_line: u32 },
+    Deleted { old_line: u32 },
+    Added { new_line: u32 },
+}
+
+impl LineAnchor {
+    const fn same_kind(self, other: LineAnchor) -> bool {
+        matches!(
+            (self, other),
+            (LineAnchor::Context { .. }, LineAnchor::Context { .. })
+                | (LineAnchor::Deleted { .. }, LineAnchor::Deleted { .. })
+                | (LineAnchor::Added { .. }, LineAnchor::Added { .. })
+        )
+    }
+
+    const fn old_line(self) -> Option<u32> {
+        match self {
+            LineAnchor::Context { old_line, .. } | LineAnchor::Deleted { old_line } => {
+                Some(old_line)
+            }
+            LineAnchor::Added { .. } => None,
+        }
+    }
+
+    const fn new_line(self) -> Option<u32> {
+        match self {
+            LineAnchor::Context { new_line, .. } | LineAnchor::Added { new_line } => Some(new_line),
+            LineAnchor::Deleted { .. } => None,
+        }
+    }
+
+    const fn same_line(self, other: LineAnchor) -> bool {
+        let same_new = match (self.new_line(), other.new_line()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        let same_old = match (self.old_line(), other.old_line()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        same_new || same_old
+    }
+
+    const fn distance_to(self, other: LineAnchor) -> Option<u32> {
+        match (
+            self.new_line(),
+            other.new_line(),
+            self.old_line(),
+            other.old_line(),
+        ) {
+            (Some(a), Some(b), _, _) | (_, _, Some(a), Some(b)) => Some(a.abs_diff(b)),
+            _ => None,
         }
     }
 }
@@ -160,10 +346,256 @@ enum RowAnchor {
     },
     Line {
         path: FilePath,
-        kind: LineKind,
-        old_line: Option<u32>,
-        new_line: Option<u32>,
+        line: LineAnchor,
     },
+}
+
+mod populated {
+    use std::collections::BTreeSet;
+
+    use lune_diff::patch::{FilePatch, FilePath, NonEmpty, Patch};
+    use ratatui::layout::Rect;
+
+    use super::{
+        PanelRow, build_rows, resolve_anchor, row_anchor, row_at_body_offset, row_visual_height,
+    };
+
+    #[derive(Debug)]
+    pub(super) struct Rows {
+        folded: BTreeSet<FilePath>,
+        entries: NonEmpty<PanelRow>,
+        cursor: usize,
+        scroll: usize,
+    }
+
+    impl Rows {
+        pub(super) fn new(patch: &Patch) -> Option<Rows> {
+            let folded = BTreeSet::new();
+            let entries = NonEmpty::new(build_rows(patch, &folded))?;
+            let state = Rows {
+                folded,
+                entries,
+                cursor: 0,
+                scroll: 0,
+            };
+            state.assert_invariants(patch);
+            Some(state)
+        }
+
+        pub(super) fn assert_invariants(&self, patch: &Patch) {
+            assert!(
+                !patch.files.is_empty(),
+                "populated rows belong to a non-empty patch"
+            );
+            assert!(self.cursor < self.entries.len(), "cursor stays inside rows");
+            assert!(self.scroll <= self.cursor, "scroll never passes cursor");
+        }
+
+        pub(super) fn rows(&self) -> &[PanelRow] {
+            self.entries.as_slice()
+        }
+
+        pub(super) const fn cursor(&self) -> usize {
+            self.cursor
+        }
+
+        pub(super) const fn scroll(&self) -> usize {
+            self.scroll
+        }
+
+        pub(super) fn current_row(&self) -> PanelRow {
+            self.entries[self.cursor]
+        }
+
+        pub(super) fn is_folded(&self, path: &FilePath) -> bool {
+            self.folded.contains(path)
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_folded_str(&self, path: &str) -> bool {
+            self.folded.iter().any(|entry| entry.as_str() == path)
+        }
+
+        pub(super) fn reload(mut self, old_patch: &Patch, new_patch: &Patch) -> Option<Rows> {
+            let anchor = row_anchor(self.current_row(), old_patch);
+            let old_cursor = self.cursor;
+            let offset = self.cursor.saturating_sub(self.scroll);
+            let present: BTreeSet<&FilePath> =
+                new_patch.files.iter().map(FilePatch::path).collect();
+            self.folded.retain(|path| present.contains(path));
+            let entries = NonEmpty::new(build_rows(new_patch, &self.folded))?;
+            let last = entries.len() - 1;
+            let next = resolve_anchor(&anchor, new_patch, entries.as_slice())
+                .unwrap_or_else(|| old_cursor.min(last));
+            let cursor = next.min(last);
+            let scroll = cursor.saturating_sub(offset).min(cursor);
+            let state = Rows {
+                folded: self.folded,
+                entries,
+                cursor,
+                scroll,
+            };
+            state.assert_invariants(new_patch);
+            Some(state)
+        }
+
+        pub(super) fn move_by(&mut self, patch: &Patch, delta: isize, body: Rect) {
+            let last = self.entries.len() - 1;
+            self.cursor = self.cursor.saturating_add_signed(delta).min(last);
+            self.scroll = self.scroll.min(self.cursor);
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn jump_start(&mut self, patch: &Patch, body: Rect) {
+            self.cursor = 0;
+            self.scroll = 0;
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn jump_end(&mut self, patch: &Patch, body: Rect) {
+            self.cursor = self.entries.len() - 1;
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn toggle_fold_at_cursor(&mut self, patch: &Patch, body: Rect) {
+            let row = self.current_row();
+            let file_index = row.file_index();
+            assert!(
+                file_index < patch.files.len(),
+                "panel row references an existing file"
+            );
+            let file_path = patch.files[file_index].path().clone();
+            let on_header = matches!(row, PanelRow::FileHeader { .. });
+            if on_header {
+                if !self.folded.remove(&file_path) {
+                    self.folded.insert(file_path);
+                }
+            } else {
+                self.folded.insert(file_path);
+            }
+            let offset = self.cursor.saturating_sub(self.scroll);
+            self.entries = NonEmpty::new(build_rows(patch, &self.folded))
+                .expect("non-empty patch always emits file header rows");
+            let header_row = self
+                .entries
+                .iter()
+                .position(|entry| {
+                    matches!(
+                        entry,
+                        PanelRow::FileHeader {
+                            file_index: entry_file_index
+                        } if *entry_file_index == file_index
+                    )
+                })
+                .expect("folded file still has its header row");
+            self.cursor = header_row;
+            if on_header {
+                self.scroll = self.cursor.saturating_sub(offset).min(self.cursor);
+            } else {
+                self.scroll = self.scroll.min(self.cursor);
+            }
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn jump_file(&mut self, patch: &Patch, forward: bool, body: Rect) {
+            let file_index_current = self.current_row().file_index();
+            let files_count = patch.files.len();
+            assert!(
+                file_index_current < files_count,
+                "current row references an existing file"
+            );
+            let file_index_target = if forward {
+                if file_index_current + 1 < files_count {
+                    file_index_current + 1
+                } else {
+                    return;
+                }
+            } else {
+                file_index_current.saturating_sub(1)
+            };
+            assert!(
+                file_index_target < files_count,
+                "target file index stays within files_count"
+            );
+            self.cursor = self
+                .entries
+                .iter()
+                .position(|entry| {
+                    matches!(
+                        entry,
+                        PanelRow::FileHeader { file_index } if *file_index == file_index_target
+                    )
+                })
+                .expect("target file has its header row");
+            self.scroll = self.scroll.min(self.cursor);
+            self.keep_visible(patch, body);
+        }
+
+        pub(super) fn click_at(&mut self, patch: &Patch, body: Rect, offset: usize) {
+            self.keep_visible(patch, body);
+            if let Some(row_index) = row_at_body_offset(self, patch, body, offset) {
+                assert!(
+                    row_index < self.entries.len(),
+                    "clicked row index lies inside rows"
+                );
+                let already_selected = self.cursor == row_index;
+                self.cursor = row_index;
+                self.scroll = self.scroll.min(self.cursor);
+                if already_selected
+                    && matches!(self.entries[row_index], PanelRow::FileHeader { .. })
+                {
+                    self.toggle_fold_at_cursor(patch, body);
+                    return;
+                }
+                self.keep_visible(patch, body);
+            }
+        }
+
+        pub(super) fn keep_visible(&mut self, patch: &Patch, body: Rect) {
+            let body_height = usize::from(body.height);
+            let body_width = usize::from(body.width);
+            if body_height == 0 {
+                self.scroll = self.scroll.min(self.cursor);
+                self.assert_invariants(patch);
+                return;
+            }
+            if self.cursor < self.scroll {
+                self.scroll = self.cursor;
+                self.assert_invariants(patch);
+                return;
+            }
+            let mut used = row_visual_height(self.entries[self.cursor], patch, body_width);
+            assert!(used >= 1, "every row occupies at least one visual line");
+            let mut top = self.cursor;
+            let mut steps = 0usize;
+            while top > self.scroll {
+                let previous = top - 1;
+                let row_height = row_visual_height(self.entries[previous], patch, body_width);
+                assert!(
+                    row_height >= 1,
+                    "every row occupies at least one visual line"
+                );
+                if used.saturating_add(row_height) > body_height {
+                    break;
+                }
+                used += row_height;
+                top = previous;
+                steps += 1;
+                assert!(
+                    steps <= body_height,
+                    "viewport scroll search stays bounded by body_height"
+                );
+            }
+            self.scroll = top;
+            self.assert_invariants(patch);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum LoadedContent {
+    Empty,
+    Populated(populated::Rows),
 }
 
 #[derive(Debug)]
@@ -171,41 +603,20 @@ struct LoadedState {
     diff: Arc<LoadedDiff>,
     revision: NonZeroU64,
     stale: bool,
-    folded: BTreeSet<FilePath>,
-    rows: Vec<PanelRow>,
-    cursor: usize,
-    scroll: usize,
+    content: LoadedContent,
 }
 
 impl LoadedState {
     fn new(diff: Arc<LoadedDiff>, revision: NonZeroU64) -> LoadedState {
-        let folded = BTreeSet::new();
-        let rows = build_rows(diff.patch(), &folded);
-        let state = LoadedState {
+        let content = match populated::Rows::new(diff.patch()) {
+            Some(rows) => LoadedContent::Populated(rows),
+            None => LoadedContent::Empty,
+        };
+        LoadedState {
             diff,
             revision,
             stale: false,
-            folded,
-            rows,
-            cursor: 0,
-            scroll: 0,
-        };
-        state.assert_invariants();
-        state
-    }
-
-    fn assert_invariants(&self) {
-        assert_eq!(
-            self.rows.is_empty(),
-            self.diff.patch().files.is_empty(),
-            "rows exist whenever patch has files"
-        );
-        if self.rows.is_empty() {
-            assert_eq!(self.cursor, 0, "empty diff cursor stays at zero");
-            assert_eq!(self.scroll, 0, "empty diff scroll stays at zero");
-        } else {
-            assert!(self.cursor < self.rows.len(), "cursor stays inside rows");
-            assert!(self.scroll <= self.cursor, "scroll never passes cursor");
+            content,
         }
     }
 
@@ -214,170 +625,27 @@ impl LoadedState {
             revision > self.revision,
             "reload revision strictly advances"
         );
-        let anchor = self.cursor_anchor();
-        let old_cursor = self.cursor;
-        let offset = self.cursor.saturating_sub(self.scroll);
-        let present: BTreeSet<&FilePath> = diff.patch().files.iter().map(FilePatch::path).collect();
-        self.folded.retain(|path| present.contains(path));
+        let old_diff = Arc::clone(&self.diff);
+        let old_content = std::mem::replace(&mut self.content, LoadedContent::Empty);
+        self.content = match old_content {
+            LoadedContent::Populated(rows) => match rows.reload(old_diff.patch(), diff.patch()) {
+                Some(reloaded) => LoadedContent::Populated(reloaded),
+                None => LoadedContent::Empty,
+            },
+            LoadedContent::Empty => match populated::Rows::new(diff.patch()) {
+                Some(rows) => LoadedContent::Populated(rows),
+                None => LoadedContent::Empty,
+            },
+        };
         self.diff = diff;
         self.revision = revision;
         self.stale = false;
-        self.rows = build_rows(self.diff.patch(), &self.folded);
-        if self.rows.is_empty() {
-            self.cursor = 0;
-            self.scroll = 0;
-            self.assert_invariants();
-            return;
-        }
-        let next = anchor
-            .as_ref()
-            .and_then(|saved| resolve_anchor(saved, self.diff.patch(), &self.rows))
-            .unwrap_or_else(|| old_cursor.min(self.rows.len() - 1));
-        self.cursor = next.min(self.rows.len() - 1);
-        self.scroll = self.cursor.saturating_sub(offset).min(self.cursor);
-        self.assert_invariants();
-    }
-
-    fn cursor_anchor(&self) -> Option<RowAnchor> {
-        let &row = self.rows.get(self.cursor)?;
-        Some(row_anchor(row, self.diff.patch()))
-    }
-
-    fn move_by(&mut self, delta: isize) {
-        if self.rows.is_empty() {
-            self.cursor = 0;
-            return;
-        }
-        let last = self.rows.len() - 1;
-        self.cursor = self.cursor.saturating_add_signed(delta).min(last);
-        assert!(
-            self.cursor < self.rows.len(),
-            "moved cursor stays inside rows"
-        );
-    }
-
-    fn toggle_fold_at_cursor(&mut self) {
-        let Some(&row) = self.rows.get(self.cursor) else {
-            return;
-        };
-        let file_index = row.file_index();
-        assert!(
-            file_index < self.diff.patch().files.len(),
-            "panel row references an existing file"
-        );
-        let path = self.diff.patch().files[file_index].path().clone();
-        let on_header = matches!(row, PanelRow::FileHeader { .. });
-        if on_header {
-            if !self.folded.remove(&path) {
-                self.folded.insert(path);
-            }
-        } else {
-            self.folded.insert(path);
-        }
-        let offset = self.cursor.saturating_sub(self.scroll);
-        self.rows = build_rows(self.diff.patch(), &self.folded);
-        let header_row = self
-            .rows
-            .iter()
-            .position(|entry| {
-                matches!(
-                    entry,
-                    PanelRow::FileHeader {
-                        file_index: entry_file_index
-                    } if *entry_file_index == file_index
-                )
-            })
-            .expect("folded file still has its header row");
-        self.cursor = header_row;
-        if on_header {
-            self.scroll = self.cursor.saturating_sub(offset).min(self.cursor);
-        } else {
-            self.scroll = self.scroll.min(self.cursor);
-        }
-        self.assert_invariants();
-    }
-
-    fn jump_file(&mut self, forward: bool) {
-        let Some(&row) = self.rows.get(self.cursor) else {
-            return;
-        };
-        let file_index_current = row.file_index();
-        let files_count = self.diff.patch().files.len();
-        assert!(
-            file_index_current < files_count,
-            "current row references an existing file"
-        );
-        let file_index_target = if forward {
-            if file_index_current + 1 < files_count {
-                file_index_current + 1
-            } else {
-                return;
-            }
-        } else {
-            file_index_current.saturating_sub(1)
-        };
-        assert!(
-            file_index_target < files_count,
-            "target file index stays within files_count"
-        );
-        self.cursor = self
-            .rows
-            .iter()
-            .position(|entry| {
-                matches!(
-                    entry,
-                    PanelRow::FileHeader { file_index } if *file_index == file_index_target
-                )
-            })
-            .expect("target file has its header row");
-        assert!(
-            self.cursor < self.rows.len(),
-            "jumped cursor stays inside rows"
-        );
     }
 
     fn keep_visible(&mut self, body: Rect) {
-        let body_height = usize::from(body.height);
-        let body_width = usize::from(body.width);
-        if self.rows.is_empty() {
-            self.cursor = 0;
-            self.scroll = 0;
-            return;
+        if let LoadedContent::Populated(rows) = &mut self.content {
+            rows.keep_visible(self.diff.patch(), body);
         }
-        self.cursor = self.cursor.min(self.rows.len() - 1);
-        if body_height == 0 {
-            self.scroll = self.cursor.min(self.scroll);
-            return;
-        }
-        if self.cursor < self.scroll {
-            self.scroll = self.cursor;
-            self.assert_invariants();
-            return;
-        }
-        let mut used = row_visual_height(self.rows[self.cursor], self.diff.patch(), body_width);
-        assert!(used >= 1, "every row occupies at least one visual line");
-        let mut top = self.cursor;
-        let mut steps = 0usize;
-        while top > self.scroll {
-            let previous = top - 1;
-            let row_height = row_visual_height(self.rows[previous], self.diff.patch(), body_width);
-            assert!(
-                row_height >= 1,
-                "every row occupies at least one visual line"
-            );
-            if used.saturating_add(row_height) > body_height {
-                break;
-            }
-            used += row_height;
-            top = previous;
-            steps += 1;
-            assert!(
-                steps <= body_height,
-                "viewport scroll search stays bounded by body_height"
-            );
-        }
-        self.scroll = top;
-        self.assert_invariants();
     }
 }
 
@@ -390,19 +658,28 @@ enum PanelState {
 
 #[derive(Debug)]
 pub struct DiffPanel {
-    label: String,
+    label: Said,
     state: PanelState,
     last_area: Rect,
 }
 
 impl DiffPanel {
     #[must_use]
-    pub fn loading(label: String) -> DiffPanel {
+    pub fn loading(label: Said) -> DiffPanel {
         DiffPanel {
             label,
             state: PanelState::Loading,
             last_area: Rect::default(),
         }
+    }
+
+    #[must_use]
+    pub fn set_label(&mut self, label: Said) -> bool {
+        if self.label == label {
+            return false;
+        }
+        self.label = label;
+        true
     }
 
     #[must_use]
@@ -473,26 +750,25 @@ impl DiffPanel {
         let PanelState::Loaded(loaded) = &mut self.state else {
             return DiffPanelAction::None;
         };
+        let LoadedContent::Populated(rows) = &mut loaded.content else {
+            return DiffPanelAction::None;
+        };
+        let patch = loaded.diff.patch();
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down if bare => loaded.move_by(1),
-            KeyCode::Char('k') | KeyCode::Up if bare => loaded.move_by(-1),
-            KeyCode::Enter if bare => loaded.toggle_fold_at_cursor(),
-            KeyCode::Char('n') if bare => loaded.jump_file(true),
-            KeyCode::Char('N') if shift || bare => loaded.jump_file(false),
-            KeyCode::PageDown if bare => loaded.move_by(page),
-            KeyCode::PageUp if bare => loaded.move_by(-page),
-            KeyCode::Char('d') if ctrl => loaded.move_by(half),
-            KeyCode::Char('u') if ctrl => loaded.move_by(-half),
-            KeyCode::Char('g') | KeyCode::Home if bare => loaded.cursor = 0,
-            KeyCode::Char('G') if shift || bare => {
-                loaded.cursor = loaded.rows.len().saturating_sub(1);
-            }
-            KeyCode::End if bare => {
-                loaded.cursor = loaded.rows.len().saturating_sub(1);
-            }
+            KeyCode::Char('j') | KeyCode::Down if bare => rows.move_by(patch, 1, body),
+            KeyCode::Char('k') | KeyCode::Up if bare => rows.move_by(patch, -1, body),
+            KeyCode::Enter if bare => rows.toggle_fold_at_cursor(patch, body),
+            KeyCode::Char('n') if bare => rows.jump_file(patch, true, body),
+            KeyCode::Char('N') if shift || bare => rows.jump_file(patch, false, body),
+            KeyCode::PageDown if bare => rows.move_by(patch, page, body),
+            KeyCode::PageUp if bare => rows.move_by(patch, -page, body),
+            KeyCode::Char('d') if ctrl => rows.move_by(patch, half, body),
+            KeyCode::Char('u') if ctrl => rows.move_by(patch, -half, body),
+            KeyCode::Char('g') | KeyCode::Home if bare => rows.jump_start(patch, body),
+            KeyCode::Char('G') if shift || bare => rows.jump_end(patch, body),
+            KeyCode::End if bare => rows.jump_end(patch, body),
             _ => {}
         }
-        self.keep_visible();
         DiffPanelAction::None
     }
 
@@ -506,30 +782,20 @@ impl DiffPanel {
         let PanelState::Loaded(loaded) = &mut self.state else {
             return;
         };
+        let LoadedContent::Populated(rows) = &mut loaded.content else {
+            return;
+        };
+        let patch = loaded.diff.patch();
         match mouse.kind {
-            MouseEventKind::ScrollDown => loaded.move_by(3),
-            MouseEventKind::ScrollUp => loaded.move_by(-3),
+            MouseEventKind::ScrollDown => rows.move_by(patch, 3, body),
+            MouseEventKind::ScrollUp => rows.move_by(patch, -3, body),
             MouseEventKind::Down(MouseButton::Left) if body.contains(at) => {
-                loaded.keep_visible(body);
                 assert!(at.y >= body.y, "body.contains guarantees y >= body.y");
                 let offset = usize::from(at.y - body.y);
-                if let Some(row_index) = row_at_body_offset(loaded, body, offset) {
-                    assert!(
-                        row_index < loaded.rows.len(),
-                        "clicked row index lies inside rows"
-                    );
-                    let already_selected = loaded.cursor == row_index;
-                    loaded.cursor = row_index;
-                    if already_selected
-                        && matches!(loaded.rows[row_index], PanelRow::FileHeader { .. })
-                    {
-                        loaded.toggle_fold_at_cursor();
-                    }
-                }
+                rows.click_at(patch, body, offset);
             }
             _ => {}
         }
-        self.keep_visible();
     }
 
     pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
@@ -570,13 +836,18 @@ impl DiffPanel {
                 }
             }
             PanelState::Loaded(loaded) => {
-                loaded.keep_visible(body);
                 draw_loaded_header(buffer, header, &self.label, &loaded.diff, loaded.stale);
-                if !body.is_empty() {
-                    if loaded.diff.patch().files.is_empty() {
-                        draw_empty_diff(buffer, body, &loaded.diff);
-                    } else {
-                        draw_rows(buffer, body, loaded);
+                match &mut loaded.content {
+                    LoadedContent::Empty => {
+                        if !body.is_empty() {
+                            draw_empty_diff(buffer, body, &loaded.diff);
+                        }
+                    }
+                    LoadedContent::Populated(rows) => {
+                        rows.keep_visible(loaded.diff.patch(), body);
+                        if !body.is_empty() {
+                            draw_rows(buffer, body, loaded.diff.patch(), rows);
+                        }
                     }
                 }
             }
@@ -598,21 +869,24 @@ impl DiffPanel {
         let PanelState::Loaded(loaded) = &self.state else {
             return None;
         };
-        let row = *loaded.rows.get(loaded.cursor)?;
+        let LoadedContent::Populated(rows) = &loaded.content else {
+            return None;
+        };
+        let row = rows.current_row();
         let diff_patch = loaded.diff.patch();
         let file = &diff_patch.files[row.file_index()];
         let file_path = file.path().as_str().to_owned();
         match row {
             PanelRow::Context(address) => {
-                let line = context_line(file, address);
+                let line = address.get(file);
                 Some((file_path, Some(line.old_line), Some(line.new_line)))
             }
             PanelRow::Deleted(address) => {
-                let line = deleted_line(file, address);
+                let line = address.get(file);
                 Some((file_path, Some(line.line), None))
             }
             PanelRow::Added(address) => {
-                let line = added_line(file, address);
+                let line = address.get(file);
                 Some((file_path, None, Some(line.line)))
             }
             PanelRow::FileHeader { .. } | PanelRow::HunkHeader { .. } | PanelRow::Notice { .. } => {
@@ -626,13 +900,19 @@ impl DiffPanel {
         let PanelState::Loaded(loaded) = &self.state else {
             return false;
         };
-        loaded.folded.iter().any(|entry| entry.as_str() == path)
+        let LoadedContent::Populated(rows) = &loaded.content else {
+            return false;
+        };
+        rows.is_folded_str(path)
     }
 
     #[cfg(test)]
     pub(crate) fn row_count(&self) -> usize {
         match &self.state {
-            PanelState::Loaded(loaded) => loaded.rows.len(),
+            PanelState::Loaded(loaded) => match &loaded.content {
+                LoadedContent::Populated(rows) => rows.rows().len(),
+                LoadedContent::Empty => 0,
+            },
             PanelState::Loading | PanelState::Failed { .. } => 0,
         }
     }
@@ -640,7 +920,10 @@ impl DiffPanel {
     #[cfg(test)]
     pub(crate) fn cursor(&self) -> usize {
         match &self.state {
-            PanelState::Loaded(loaded) => loaded.cursor,
+            PanelState::Loaded(loaded) => match &loaded.content {
+                LoadedContent::Populated(rows) => rows.cursor(),
+                LoadedContent::Empty => 0,
+            },
             PanelState::Loading | PanelState::Failed { .. } => 0,
         }
     }
@@ -657,18 +940,28 @@ impl DiffPanel {
             PanelState::Loading | PanelState::Loaded(_) => None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn label(&self) -> &str {
+        self.label.as_str()
+    }
 }
 
-fn row_at_body_offset(loaded: &LoadedState, body: Rect, target_offset: usize) -> Option<usize> {
+fn row_at_body_offset(
+    rows: &populated::Rows,
+    patch: &Patch,
+    body: Rect,
+    target_offset: usize,
+) -> Option<usize> {
     let body_height = usize::from(body.height);
     let body_width = usize::from(body.width);
     assert!(target_offset < body_height, "click offset lies inside body");
     let mut visual_row = 0usize;
-    for (row_index, &row) in loaded.rows.iter().enumerate().skip(loaded.scroll) {
+    for (row_index, &row) in rows.rows().iter().enumerate().skip(rows.scroll()) {
         if visual_row >= body_height {
             break;
         }
-        let height = row_visual_height(row, loaded.diff.patch(), body_width);
+        let height = row_visual_height(row, patch, body_width);
         assert!(height >= 1, "every row occupies at least one visual line");
         if target_offset < visual_row.saturating_add(height) {
             return Some(row_index);
@@ -714,8 +1007,18 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
             continue;
         }
         match &file.body {
-            FileBody::Binary => rows.push(PanelRow::Notice { file_index }),
-            FileBody::Text(hunks) if hunks.is_empty() => rows.push(PanelRow::Notice { file_index }),
+            FileBody::Binary => rows.push(PanelRow::Notice {
+                file_index,
+                kind: NoticeKind::Binary,
+            }),
+            FileBody::Text(hunks) if hunks.is_empty() => {
+                let kind = match file.change {
+                    FileChange::Renamed { .. } => NoticeKind::RenamedWithoutChanges,
+                    FileChange::Added(_) | FileChange::Deleted(_) => NoticeKind::EmptyFile,
+                    FileChange::Modified(_) => NoticeKind::NoLineChanges,
+                };
+                rows.push(PanelRow::Notice { file_index, kind });
+            }
             FileBody::Text(hunks) => {
                 for (hunk_index, hunk) in hunks.iter().enumerate() {
                     rows.push(PanelRow::HunkHeader {
@@ -726,30 +1029,30 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
                         match block {
                             Block::Context(lines) => {
                                 for line_index in 0..lines.len() {
-                                    rows.push(PanelRow::Context(LineAddress {
-                                        file: file_index,
-                                        hunk: hunk_index,
-                                        block: block_index,
-                                        line: line_index,
-                                    }));
+                                    rows.push(PanelRow::Context(ContextAddress::new(
+                                        file_index,
+                                        hunk_index,
+                                        block_index,
+                                        line_index,
+                                    )));
                                 }
                             }
                             Block::Changed(changed) => {
                                 for line_index in 0..changed.deleted().len() {
-                                    rows.push(PanelRow::Deleted(LineAddress {
-                                        file: file_index,
-                                        hunk: hunk_index,
-                                        block: block_index,
-                                        line: line_index,
-                                    }));
+                                    rows.push(PanelRow::Deleted(DeletedAddress::new(
+                                        file_index,
+                                        hunk_index,
+                                        block_index,
+                                        line_index,
+                                    )));
                                 }
                                 for line_index in 0..changed.added().len() {
-                                    rows.push(PanelRow::Added(LineAddress {
-                                        file: file_index,
-                                        hunk: hunk_index,
-                                        block: block_index,
-                                        line: line_index,
-                                    }));
+                                    rows.push(PanelRow::Added(AddedAddress::new(
+                                        file_index,
+                                        hunk_index,
+                                        block_index,
+                                        line_index,
+                                    )));
                                 }
                             }
                         }
@@ -764,71 +1067,6 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
         "non-empty patch emits at least one file header row"
     );
     rows
-}
-
-fn context_line(file: &FilePatch, address: LineAddress) -> &lune_diff::patch::ContextLine {
-    let hunks = file.hunks();
-    assert!(
-        address.hunk < hunks.len(),
-        "context row references an existing hunk"
-    );
-    let hunk = &hunks[address.hunk];
-    assert!(
-        address.block < hunk.blocks.len(),
-        "context row references an existing block"
-    );
-    let Block::Context(lines) = &hunk.blocks[address.block] else {
-        unreachable!("context row references a context block");
-    };
-    assert!(
-        address.line < lines.len(),
-        "context row references an existing line"
-    );
-    &lines[address.line]
-}
-
-fn deleted_line(file: &FilePatch, address: LineAddress) -> &lune_diff::patch::ChangedLine {
-    let hunks = file.hunks();
-    assert!(
-        address.hunk < hunks.len(),
-        "deleted row references an existing hunk"
-    );
-    let hunk = &hunks[address.hunk];
-    assert!(
-        address.block < hunk.blocks.len(),
-        "deleted row references an existing block"
-    );
-    let Block::Changed(changed) = &hunk.blocks[address.block] else {
-        unreachable!("deleted row references a changed block");
-    };
-    let deleted = changed.deleted();
-    assert!(
-        address.line < deleted.len(),
-        "deleted row references an existing line"
-    );
-    &deleted[address.line]
-}
-
-fn added_line(file: &FilePatch, address: LineAddress) -> &lune_diff::patch::ChangedLine {
-    let hunks = file.hunks();
-    assert!(
-        address.hunk < hunks.len(),
-        "added row references an existing hunk"
-    );
-    let hunk = &hunks[address.hunk];
-    assert!(
-        address.block < hunk.blocks.len(),
-        "added row references an existing block"
-    );
-    let Block::Changed(changed) = &hunk.blocks[address.block] else {
-        unreachable!("added row references a changed block");
-    };
-    let added = changed.added();
-    assert!(
-        address.line < added.len(),
-        "added row references an existing line"
-    );
-    &added[address.line]
 }
 
 fn row_anchor(row: PanelRow, patch: &Patch) -> RowAnchor {
@@ -856,30 +1094,31 @@ fn row_anchor(row: PanelRow, patch: &Patch) -> RowAnchor {
             }
         }
         PanelRow::Context(address) => {
-            let line = context_line(file, address);
+            let line = address.get(file);
             RowAnchor::Line {
                 path: file_path,
-                kind: LineKind::Context,
-                old_line: Some(line.old_line),
-                new_line: Some(line.new_line),
+                line: LineAnchor::Context {
+                    old_line: line.old_line,
+                    new_line: line.new_line,
+                },
             }
         }
         PanelRow::Deleted(address) => {
-            let line = deleted_line(file, address);
+            let line = address.get(file);
             RowAnchor::Line {
                 path: file_path,
-                kind: LineKind::Deleted,
-                old_line: Some(line.line),
-                new_line: None,
+                line: LineAnchor::Deleted {
+                    old_line: line.line,
+                },
             }
         }
         PanelRow::Added(address) => {
-            let line = added_line(file, address);
+            let line = address.get(file);
             RowAnchor::Line {
                 path: file_path,
-                kind: LineKind::Added,
-                old_line: None,
-                new_line: Some(line.line),
+                line: LineAnchor::Added {
+                    new_line: line.line,
+                },
             }
         }
     }
@@ -917,7 +1156,8 @@ fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Optio
                 matches!(
                     row,
                     PanelRow::Notice {
-                        file_index: row_file_index
+                        file_index: row_file_index,
+                        ..
                     } if *row_file_index == file_index
                 )
             })
@@ -964,13 +1204,8 @@ fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Optio
                 })
                 .or(file_header)
         }
-        RowAnchor::Line {
-            kind,
-            old_line,
-            new_line,
-            ..
-        } => {
-            resolve_line_anchor(file_index, file, *kind, *old_line, *new_line, rows).or(file_header)
+        RowAnchor::Line { line, .. } => {
+            resolve_line_anchor(file_index, file, *line, rows).or(file_header)
         }
     }
 }
@@ -978,9 +1213,7 @@ fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Optio
 fn resolve_line_anchor(
     file_index: usize,
     file: &FilePatch,
-    kind: LineKind,
-    old_line: Option<u32>,
-    new_line: Option<u32>,
+    target: LineAnchor,
     rows: &[PanelRow],
 ) -> Option<usize> {
     let mut best_same_line: Option<usize> = None;
@@ -989,39 +1222,39 @@ fn resolve_line_anchor(
         if row.file_index() != file_index {
             continue;
         }
-        let (row_kind, row_old, row_new) = match row {
+        let candidate = match row {
             PanelRow::Context(address) => {
-                let line = context_line(file, address);
-                (LineKind::Context, Some(line.old_line), Some(line.new_line))
+                let line = address.get(file);
+                LineAnchor::Context {
+                    old_line: line.old_line,
+                    new_line: line.new_line,
+                }
             }
             PanelRow::Deleted(address) => {
-                let line = deleted_line(file, address);
-                (LineKind::Deleted, Some(line.line), None)
+                let line = address.get(file);
+                LineAnchor::Deleted {
+                    old_line: line.line,
+                }
             }
             PanelRow::Added(address) => {
-                let line = added_line(file, address);
-                (LineKind::Added, None, Some(line.line))
+                let line = address.get(file);
+                LineAnchor::Added {
+                    new_line: line.line,
+                }
             }
             PanelRow::FileHeader { .. } | PanelRow::HunkHeader { .. } | PanelRow::Notice { .. } => {
                 continue;
             }
         };
-        let same_new = new_line.is_some() && new_line == row_new;
-        let same_old = old_line.is_some() && old_line == row_old;
-        let same_line = same_new || same_old;
-        if same_line {
-            if row_kind == kind {
+        if target.same_line(candidate) {
+            if target.same_kind(candidate) {
                 return Some(position);
             }
             if best_same_line.is_none() {
                 best_same_line = Some(position);
             }
         }
-        let distance = match (new_line, row_new, old_line, row_old) {
-            (Some(a), Some(b), _, _) | (_, _, Some(a), Some(b)) => Some(a.abs_diff(b)),
-            _ => None,
-        };
-        if let Some(delta) = distance
+        if let Some(delta) = target.distance_to(candidate)
             && nearest.is_none_or(|(best, _)| delta < best)
         {
             nearest = Some((delta, position));
@@ -1067,10 +1300,11 @@ fn fill_row(buffer: &mut Buffer, area: Rect, style: Style) {
     }
 }
 
-fn draw_loading_header(buffer: &mut Buffer, area: Rect, label: &str) {
+fn draw_loading_header(buffer: &mut Buffer, area: Rect, label: &Said) {
     let bg = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(bg));
     let width = usize::from(area.width);
+    let label = label.as_str();
     let full = format!(" diff: {label} · loading…");
     let medium = format!(" diff: {label}");
     let narrow = format!(" {label}");
@@ -1092,10 +1326,11 @@ fn draw_loading_header(buffer: &mut Buffer, area: Rect, label: &str) {
     );
 }
 
-fn draw_failed_header(buffer: &mut Buffer, area: Rect, label: &str) {
+fn draw_failed_header(buffer: &mut Buffer, area: Rect, label: &Said) {
     let bg = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(bg));
     let width = usize::from(area.width);
+    let label = label.as_str();
     let full = format!(" diff: {label} · failed");
     let medium = format!(" diff: {label}");
     let narrow = format!(" {label}");
@@ -1120,7 +1355,7 @@ fn draw_failed_header(buffer: &mut Buffer, area: Rect, label: &str) {
 fn draw_loaded_header(
     buffer: &mut Buffer,
     area: Rect,
-    label: &str,
+    label: &Said,
     diff: &LoadedDiff,
     stale: bool,
 ) {
@@ -1128,11 +1363,7 @@ fn draw_loaded_header(
     fill_row(buffer, area, Style::new().bg(background));
     let width = usize::from(area.width);
     let patch = diff.patch();
-    let title = if label.is_empty() {
-        diff.head().as_str()
-    } else {
-        label
-    };
+    let title = label.as_str();
     let stats_text = if patch.added > 0 || patch.deleted > 0 {
         Some((format!("+{}", patch.added), format!("-{}", patch.deleted)))
     } else {
@@ -1287,15 +1518,14 @@ struct CodeRowStyle {
     background: Color,
 }
 
-fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
+fn draw_rows(buffer: &mut Buffer, body: Rect, patch: &Patch, rows: &populated::Rows) {
     let width = usize::from(body.width);
-    let patch = loaded.diff.patch();
     let mut y = body.top();
-    for (row_index, &row) in loaded.rows.iter().enumerate().skip(loaded.scroll) {
+    for (row_index, &row) in rows.rows().iter().enumerate().skip(rows.scroll()) {
         if y >= body.bottom() {
             break;
         }
-        let active = row_index == loaded.cursor;
+        let active = row_index == rows.cursor();
         match row {
             PanelRow::FileHeader { file_index } => {
                 assert!(
@@ -1303,7 +1533,7 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
                     "file header row references an existing file"
                 );
                 let file = &patch.files[file_index];
-                let folded = loaded.folded.contains(file.path());
+                let folded = rows.is_folded(file.path());
                 let lines = file_header_lines(file, folded, width);
                 let background = if active {
                     CURSOR_BACKGROUND
@@ -1354,11 +1584,12 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
                 y += 1;
             }
             PanelRow::Context(address) => {
+                let file_index = address.file();
                 assert!(
-                    address.file < patch.files.len(),
+                    file_index < patch.files.len(),
                     "context row references an existing file"
                 );
-                let line = context_line(&patch.files[address.file], address);
+                let line = address.get(&patch.files[file_index]);
                 let background = if active {
                     CURSOR_BACKGROUND
                 } else {
@@ -1367,7 +1598,7 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
                 draw_code_row(
                     buffer,
                     Rect::new(body.x, y, body.width, 1),
-                    Some(line.new_line),
+                    line.new_line,
                     ' ',
                     &line.text,
                     CodeRowStyle {
@@ -1379,11 +1610,12 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
                 y += 1;
             }
             PanelRow::Deleted(address) => {
+                let file_index = address.file();
                 assert!(
-                    address.file < patch.files.len(),
+                    file_index < patch.files.len(),
                     "deleted row references an existing file"
                 );
-                let line = deleted_line(&patch.files[address.file], address);
+                let line = address.get(&patch.files[file_index]);
                 let background = if active {
                     CURSOR_BACKGROUND
                 } else {
@@ -1392,7 +1624,7 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
                 draw_code_row(
                     buffer,
                     Rect::new(body.x, y, body.width, 1),
-                    Some(line.line),
+                    line.line,
                     '-',
                     &line.text,
                     CodeRowStyle {
@@ -1404,11 +1636,12 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
                 y += 1;
             }
             PanelRow::Added(address) => {
+                let file_index = address.file();
                 assert!(
-                    address.file < patch.files.len(),
+                    file_index < patch.files.len(),
                     "added row references an existing file"
                 );
-                let line = added_line(&patch.files[address.file], address);
+                let line = address.get(&patch.files[file_index]);
                 let background = if active {
                     CURSOR_BACKGROUND
                 } else {
@@ -1417,7 +1650,7 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
                 draw_code_row(
                     buffer,
                     Rect::new(body.x, y, body.width, 1),
-                    Some(line.line),
+                    line.line,
                     '+',
                     &line.text,
                     CodeRowStyle {
@@ -1428,12 +1661,11 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
                 );
                 y += 1;
             }
-            PanelRow::Notice { file_index } => {
+            PanelRow::Notice { file_index, kind } => {
                 assert!(
                     file_index < patch.files.len(),
                     "notice row references an existing file"
                 );
-                let file = &patch.files[file_index];
                 let background = if active {
                     CURSOR_BACKGROUND
                 } else {
@@ -1444,7 +1676,7 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
                     Rect::new(body.x, y, body.width, 1),
                     Style::new().bg(background),
                 );
-                let message = notice_text(file, width);
+                let message = notice_text(kind, width);
                 buffer.set_stringn(
                     body.x,
                     y,
@@ -1459,24 +1691,14 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, loaded: &LoadedState) {
     assert!(y <= body.bottom(), "drawn rows never overflow body");
 }
 
-fn notice_text(file: &FilePatch, width: usize) -> &'static str {
-    if file.is_binary() {
-        if "  binary file".width() <= width {
-            "  binary file"
-        } else {
-            " binary"
-        }
-    } else if matches!(file.change, FileChange::Renamed { .. }) {
-        if "  renamed (no line changes)".width() <= width {
-            "  renamed (no line changes)"
-        } else {
-            " renamed"
-        }
-    } else if "  empty file".width() <= width {
-        "  empty file"
-    } else {
-        " empty"
-    }
+fn notice_text(kind: NoticeKind, width: usize) -> &'static str {
+    let (full, short) = match kind {
+        NoticeKind::Binary => ("  binary file", " binary"),
+        NoticeKind::RenamedWithoutChanges => ("  renamed (no line changes)", " renamed"),
+        NoticeKind::EmptyFile => ("  empty file", " empty"),
+        NoticeKind::NoLineChanges => ("  no line changes", " unchanged"),
+    };
+    if full.width() <= width { full } else { short }
 }
 
 fn rebackground_line(line: Line<'static>, bg: Color) -> Line<'static> {
@@ -1805,7 +2027,7 @@ fn format_hunk_header(hunk: &Hunk, width: usize) -> String {
 fn draw_code_row(
     buffer: &mut Buffer,
     area: Rect,
-    line_number: Option<u32>,
+    line_number: u32,
     sign: char,
     text: &str,
     style: CodeRowStyle,
@@ -1814,12 +2036,9 @@ fn draw_code_row(
     let width = usize::from(area.width);
     let clean = sanitize_code(text);
     let (gutter, sign_text) = if width >= 16 {
-        let formatted =
-            line_number.map_or_else(|| "    ".to_owned(), |number| format!("{number:>4}"));
-        (format!(" {formatted} "), format!("{sign} "))
+        (format!(" {line_number:>4} "), format!("{sign} "))
     } else if width >= 10 {
-        let formatted = line_number.map_or_else(String::new, |number| format!("{number}"));
-        (formatted, format!("{sign}"))
+        (format!("{line_number}"), format!("{sign}"))
     } else {
         (String::new(), format!("{sign}"))
     };
@@ -1860,38 +2079,58 @@ pub struct WorktreeWatch {
 }
 
 impl WorktreeWatch {
-    #[must_use]
     pub fn start(
-        root: PathBuf,
-        on: Machine,
+        root: &Dir,
         worktree: WorktreeId,
         events: ToLoop,
-    ) -> WorktreeWatch {
-        assert!(
-            !root.as_os_str().is_empty(),
-            "worktree watch starts with a non-empty root path"
-        );
+    ) -> Result<WorktreeWatch, String> {
         let stopped = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel::<WatchMessage>(WATCH_QUEUE_MAX);
-        let worker_stop = Arc::clone(&stopped);
         let callback_sender = sender.clone();
-        let spawned = thread::Builder::new()
+        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            let event = match result {
+                Ok(event) => event,
+                Err(error) => {
+                    log::say(&format!("diff panel watch error: {error}"));
+                    match callback_sender.try_send(WatchMessage::Changed(None)) {
+                        Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+                    }
+                    return;
+                }
+            };
+            if is_ignored_event(&event) {
+                return;
+            }
+            let created_directory = if matches!(event.kind, EventKind::Create(_)) {
+                event
+                    .paths
+                    .iter()
+                    .find(|path| !should_skip_directory(path) && is_real_directory(path))
+                    .cloned()
+            } else {
+                None
+            };
+            match callback_sender.try_send(WatchMessage::Changed(created_directory)) {
+                Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+            }
+        })
+        .map_err(|error| format!("diff panel watch could not start: {error}"))?;
+        let root_path = PathBuf::from(root.as_str());
+        let worker_stop = Arc::clone(&stopped);
+        thread::Builder::new()
             .name("diff-watch".to_owned())
             .spawn(move || {
                 run_watch(
-                    &root,
-                    &on,
+                    watcher,
+                    &root_path,
                     worktree,
                     &events,
                     &worker_stop,
-                    callback_sender,
                     &receiver,
                 );
-            });
-        if let Err(error) = spawned {
-            log::say(&format!("diff panel watch did not start: {error}"));
-        }
-        WorktreeWatch { stopped, sender }
+            })
+            .map_err(|error| format!("diff panel watch did not start: {error}"))?;
+        Ok(WorktreeWatch { stopped, sender })
     }
 }
 
@@ -2021,52 +2260,13 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, start: &Path, seen: &mut
 }
 
 fn run_watch(
+    mut watcher: notify::RecommendedWatcher,
     root: &Path,
-    on: &Machine,
     worktree: WorktreeId,
     events: &ToLoop,
     stopped: &AtomicBool,
-    callback_sender: mpsc::SyncSender<WatchMessage>,
     receiver: &mpsc::Receiver<WatchMessage>,
 ) {
-    assert!(
-        !root.as_os_str().is_empty(),
-        "run_watch starts with a non-empty root path"
-    );
-    let mut watcher =
-        match notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-            let event = match result {
-                Ok(event) => event,
-                Err(error) => {
-                    log::say(&format!("diff panel watch error: {error}"));
-                    match callback_sender.try_send(WatchMessage::Changed(None)) {
-                        Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
-                    }
-                    return;
-                }
-            };
-            if is_ignored_event(&event) {
-                return;
-            }
-            let created_directory = if matches!(event.kind, EventKind::Create(_)) {
-                event
-                    .paths
-                    .iter()
-                    .find(|path| !should_skip_directory(path) && is_real_directory(path))
-                    .cloned()
-            } else {
-                None
-            };
-            match callback_sender.try_send(WatchMessage::Changed(created_directory)) {
-                Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
-            }
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                log::say(&format!("diff panel watch could not start: {error}"));
-                return;
-            }
-        };
     let mut seen = HashSet::new();
     watch_tree(&mut watcher, root, &mut seen);
     while !stopped.load(Ordering::Acquire) {
@@ -2110,13 +2310,7 @@ fn run_watch(
                 watch_tree(&mut watcher, &directory, &mut seen);
             }
         }
-        if events
-            .send(Event::DiffPanelChanged {
-                on: on.clone(),
-                worktree,
-            })
-            .is_err()
-        {
+        if events.send(Event::DiffPanelChanged { worktree }).is_err() {
             break;
         }
     }
@@ -2128,9 +2322,13 @@ mod tests {
     use lune_protocol::diff::ReadDiff;
     use lune_protocol::said::Said;
 
+    fn said(text: &str) -> Said {
+        Said::new(text.to_owned()).unwrap()
+    }
+
     fn loaded_from(patch_bytes: &[u8]) -> Arc<LoadedDiff> {
-        let base = Said::new("main".to_owned()).unwrap();
-        let head = Said::new("feat".to_owned()).unwrap();
+        let base = said("main");
+        let head = said("feat");
         let read = ReadDiff::new(base, head, patch_bytes.to_vec(), false, Vec::new()).unwrap();
         Arc::new(LoadedDiff::of_diff(&read))
     }
@@ -2182,7 +2380,7 @@ index 3333333..4444444 100644
 
     #[test]
     fn navigation_fold_file_jumps_and_close_keys_work() {
-        let mut panel = DiffPanel::loading("feat".to_owned());
+        let mut panel = DiffPanel::loading(said("feat"));
         panel.resize(Rect::new(0, 0, 60, 20));
         assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
 
@@ -2237,7 +2435,7 @@ index 3333333..4444444 100644
 
     #[test]
     fn reload_preserves_cursor_file_and_line_and_fold_state() {
-        let mut panel = DiffPanel::loading("feat".to_owned());
+        let mut panel = DiffPanel::loading(said("feat"));
         panel.resize(Rect::new(0, 0, 60, 20));
         assert!(panel.loaded(Ok(loaded_from(sample_patch())), NonZeroU64::new(1).unwrap()));
 
@@ -2302,7 +2500,7 @@ index 3333333..5555555 100644
              +added\n\
              +more\n"
         );
-        let mut panel = DiffPanel::loading("issue-1013".to_owned());
+        let mut panel = DiffPanel::loading(said("issue-1013"));
         assert!(panel.loaded(
             Ok(loaded_from(patch.as_bytes())),
             NonZeroU64::new(1).unwrap()
@@ -2363,14 +2561,10 @@ index 3333333..5555555 100644
     #[test]
     fn worktree_watch_notifies_when_a_file_is_written() {
         let dir = tempfile::tempdir().unwrap();
+        let watch_dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
         let (events, heard) = crate::host::events();
         let worktree = WorktreeId::of(7).unwrap();
-        let watch = WorktreeWatch::start(
-            dir.path().to_path_buf(),
-            Machine::Local,
-            worktree,
-            events.to_loop(),
-        );
+        let watch = WorktreeWatch::start(&watch_dir, worktree, events.to_loop()).unwrap();
         let mut seq = 0u32;
         lune_waits::eventually("watcher reports written file", || {
             seq += 1;
@@ -2380,13 +2574,7 @@ index 3333333..5555555 100644
             )
             .unwrap();
             while let Ok(event) = heard.try_recv() {
-                if matches!(
-                    event,
-                    Event::DiffPanelChanged {
-                        on: Machine::Local,
-                        worktree: seen,
-                    } if seen == worktree
-                ) {
+                if matches!(event, Event::DiffPanelChanged { worktree: seen } if seen == worktree) {
                     return Some(());
                 }
             }
@@ -2397,7 +2585,7 @@ index 3333333..5555555 100644
 
     #[test]
     fn failed_load_and_stale_reload_reject_duplicate_or_older_revisions() {
-        let mut panel = DiffPanel::loading("feat".to_owned());
+        let mut panel = DiffPanel::loading(said("feat"));
         let rev1 = NonZeroU64::new(1).unwrap();
         let rev2 = NonZeroU64::new(2).unwrap();
         let rev3 = NonZeroU64::new(3).unwrap();
@@ -2442,7 +2630,7 @@ index 3333333..5555555 100644
               line one\n\
              +added\n"
         );
-        let mut panel = DiffPanel::loading("feat".to_owned());
+        let mut panel = DiffPanel::loading(said("feat"));
         panel.resize(Rect::new(0, 0, 28, 16));
         assert!(panel.loaded(
             Ok(loaded_from(patch.as_bytes())),
@@ -2495,5 +2683,40 @@ index 3333333..5555555 100644
         assert!(seen.contains(root.path()));
         assert!(seen.contains(&real_dir));
         assert!(!seen.contains(&linked));
+    }
+
+    #[test]
+    fn mode_only_modified_file_shows_no_line_changes_instead_of_empty_file() {
+        let mode_only = b"diff --git a/bin/run.sh b/bin/run.sh\n\
+old mode 100644\n\
+new mode 100755\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(Ok(loaded_from(mode_only)), NonZeroU64::new(1).unwrap()));
+        let (_, lines) = render_lines(&mut panel, 48, 10);
+        let text = lines.join("\n");
+        assert!(text.contains("no line changes"), "{text}");
+        assert!(!text.contains("empty file"), "{text}");
+    }
+
+    #[test]
+    fn empty_diff_ignores_navigation_and_set_label_updates_header() {
+        let mut panel = DiffPanel::loading(said("worktree 1"));
+        panel.resize(Rect::new(0, 0, 48, 10));
+        assert!(panel.loaded(Ok(loaded_from(b"")), NonZeroU64::new(1).unwrap()));
+        assert_eq!(panel.row_count(), 0);
+        assert_eq!(panel.cursor_location(), None);
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('g'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.key(&shift_key(KeyCode::Char('G'))),
+            DiffPanelAction::None
+        );
+        assert_eq!(panel.key(&key(KeyCode::Enter)), DiffPanelAction::None);
+
+        assert!(!panel.set_label(said("worktree 1")));
+        assert!(panel.set_label(said("issue-1013")));
+        assert_eq!(panel.label(), "issue-1013");
+        let (_, lines) = render_lines(&mut panel, 48, 10);
+        assert!(lines[0].contains("issue-1013"), "{}", lines[0]);
     }
 }
