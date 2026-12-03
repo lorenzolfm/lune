@@ -9,11 +9,19 @@ use lune_domain::projects::{Dir, OwnedFolder, ProjectName};
 use crate::projects::spot;
 use crate::{Directory, zoxide};
 
+mod github;
+
+pub use github::{
+    CLONE_PATIENCE, DESCRIPTION_CHARS_MAX, FoundGitHub, GITHUB_LIST_PATIENCE,
+    GITHUB_REPOSITORIES_MAX, GitHubRepository,
+};
+pub(crate) use github::{clone_github, found_github};
+
 pub const OWNED_FOLDER: &str = "lune";
 
 pub const REPOSITORIES_MAX: usize = 512;
 
-const OWNED_ENTRIES_MAX: usize = 1024;
+pub(crate) const OWNED_ENTRIES_MAX: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {

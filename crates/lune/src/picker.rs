@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 
 use luned::links::{Branch, Work};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
-use luned::repositories::{self, Repository};
+use luned::repositories::{self, GitHubRepository, Repository};
 use luned::screens::{self, ScreenDump};
 use luned::transcripts::SessionId;
 use luned::{Destination, Directory};
@@ -357,6 +357,10 @@ pub enum Picked {
         on: Machine,
         folder: Folder,
     },
+    Clone {
+        on: Machine,
+        repository: GitHubRepository,
+    },
     Plan {
         on: Machine,
         session: Listed,
@@ -395,6 +399,11 @@ pub enum Heard {
         ask: u64,
         found: Result<repositories::Found, String>,
     },
+    GitHubRepositories {
+        on: Machine,
+        ask: u64,
+        found: Result<repositories::FoundGitHub, String>,
+    },
     Listed {
         on: Machine,
         path: Directory,
@@ -415,6 +424,10 @@ pub enum Ask {
         asked: Option<TerminalKey>,
     },
     Repositories {
+        on: Machine,
+        ask: u64,
+    },
+    GitHubRepositories {
         on: Machine,
         ask: u64,
     },
@@ -439,6 +452,11 @@ fn refused_heard(ask: Ask, why: String) -> Heard {
             peek: Err(why),
         },
         Ask::Repositories { on, ask } => Heard::Repositories {
+            on,
+            ask,
+            found: Err(why),
+        },
+        Ask::GitHubRepositories { on, ask } => Heard::GitHubRepositories {
             on,
             ask,
             found: Err(why),
@@ -482,6 +500,11 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Opt
         Ask::Repositories { on, ask } => Box::new(move || {
             let found = Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.repositories());
             Heard::Repositories { on, ask, found }
+        }),
+        Ask::GitHubRepositories { on, ask } => Box::new(move || {
+            let found =
+                Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.github_repositories());
+            Heard::GitHubRepositories { on, ask, found }
         }),
         Ask::List { on, path } => Box::new(move || {
             let listed = Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.contents(&path));
@@ -557,6 +580,10 @@ pub enum Key {
     Folder {
         on: Machine,
         folder: Folder,
+    },
+    GitHub {
+        on: Machine,
+        repository: GitHubRepository,
     },
     New {
         on: Machine,
@@ -639,6 +666,14 @@ impl Key {
                     repository: other_repository,
                     ..
                 } if on == other_on && repository == other_repository
+            ),
+            Key::GitHub { on, repository } => matches!(
+                other,
+                Key::GitHub {
+                    on: other_on,
+                    repository: other_repository,
+                } if on == other_on
+                    && repository.name_with_owner() == other_repository.name_with_owner()
             ),
             Key::Machine { .. }
             | Key::Folder { .. }
@@ -988,6 +1023,13 @@ enum Lookup {
 }
 
 #[derive(Debug)]
+enum GitHubLookup {
+    Asking(u64),
+    Listed(repositories::FoundGitHub),
+    Failed(String),
+}
+
+#[derive(Debug)]
 pub struct Picker {
     number: u64,
     mode: Mode,
@@ -997,6 +1039,8 @@ pub struct Picker {
     lookups: HashMap<Machine, Lookup>,
     lookups_sent: u64,
     skills_asked: Option<skills::AskId>,
+    github_lookups: HashMap<Machine, GitHubLookup>,
+    github_lookups_sent: u64,
     worktrees: Rows,
     agents: Rows,
     projects: Rows,
@@ -1059,6 +1103,8 @@ impl Picker {
             lookups: HashMap::new(),
             lookups_sent: 0,
             skills_asked: None,
+            github_lookups: HashMap::new(),
+            github_lookups_sent: 0,
             worktrees: Rows::default(),
             agents: Rows::default(),
             projects: Rows::default(),
@@ -1073,6 +1119,9 @@ impl Picker {
             actions: Rows::default(),
         };
         picker.ask_repositories();
+        if matches!(picker.mode, Mode::Browse(Browse::Projects)) {
+            picker.ask_github_repositories();
+        }
         picker.rebuild(true);
         picker
     }
@@ -1089,7 +1138,11 @@ impl Picker {
         self.listing = listing;
         let machines = self.machines();
         self.lookups.retain(|on, _| machines.contains(on));
+        self.github_lookups.retain(|on, _| machines.contains(on));
         self.ask_repositories();
+        if matches!(self.mode, Mode::Browse(Browse::Projects)) {
+            self.ask_github_repositories();
+        }
         self.rebuild(false);
     }
 
@@ -1131,6 +1184,13 @@ impl Picker {
         match self.lookups.get(on) {
             Some(Lookup::Listed(found)) => &found.repositories,
             Some(Lookup::Asking(_) | Lookup::Failed(_)) | None => &[],
+        }
+    }
+
+    fn github_found_on(&self, on: &Machine) -> &[GitHubRepository] {
+        match self.github_lookups.get(on) {
+            Some(GitHubLookup::Listed(found)) => &found.repositories,
+            Some(GitHubLookup::Asking(_) | GitHubLookup::Failed(_)) | None => &[],
         }
     }
 
@@ -1201,6 +1261,18 @@ impl Picker {
         }
     }
 
+    fn ask_github_repositories(&mut self) {
+        for on in self.machines() {
+            if !self.github_lookups.contains_key(&on) {
+                self.github_lookups_sent += 1;
+                let ask = self.github_lookups_sent;
+                self.github_lookups
+                    .insert(on.clone(), GitHubLookup::Asking(ask));
+                self.asking.push(Ask::GitHubRepositories { on, ask });
+            }
+        }
+    }
+
     pub fn heard(&mut self, heard: Heard) -> Picked {
         match heard {
             Heard::Peek {
@@ -1224,6 +1296,20 @@ impl Picker {
                     Err(why) => Lookup::Failed(why),
                 };
                 self.lookups.insert(on, lookup);
+                self.rebuild(false);
+            }
+            Heard::GitHubRepositories { on, ask, found } => {
+                if !matches!(
+                    self.github_lookups.get(&on),
+                    Some(GitHubLookup::Asking(asked)) if *asked == ask
+                ) {
+                    return Picked::Nothing;
+                }
+                let lookup = match found {
+                    Ok(found) => GitHubLookup::Listed(found),
+                    Err(why) => GitHubLookup::Failed(why),
+                };
+                self.github_lookups.insert(on, lookup);
                 self.rebuild(false);
             }
             Heard::Listed { on, path, listed } => {
@@ -1644,6 +1730,9 @@ impl Picker {
     fn switch_browse(&mut self, kind: BrowseKind) {
         let was_scoped = self.worktree_scope().is_some();
         self.mode = Mode::Browse(Browse::of(kind));
+        if kind == BrowseKind::Projects {
+            self.ask_github_repositories();
+        }
         if was_scoped {
             self.rebuild(true);
         }
@@ -1955,6 +2044,10 @@ impl Picker {
                 on: on.clone(),
                 folder: folder.clone(),
             },
+            Key::GitHub { on, repository } => Picked::Clone {
+                on: on.clone(),
+                repository: repository.clone(),
+            },
             Key::New {
                 on,
                 project,
@@ -2237,6 +2330,7 @@ impl Picker {
             | Key::Housed { .. }
             | Key::Repository { .. }
             | Key::Folder { .. }
+            | Key::GitHub { .. }
             | Key::New { .. }
             | Key::Domain(_)
             | Key::Action(_)
@@ -2279,6 +2373,7 @@ impl Picker {
                 | Key::Agent { .. }
                 | Key::Repository { .. }
                 | Key::Folder { .. }
+                | Key::GitHub { .. }
                 | Key::New { .. }
                 | Key::Unopened { .. }
                 | Key::Domain(_)
@@ -2536,6 +2631,12 @@ impl Picker {
                     };
                     rows.push(Row::plain(key, folder.to_string()));
                 }
+                rows.extend(github_rows(
+                    &fuzzy,
+                    term,
+                    on,
+                    self.github_found_on(on),
+                ));
                 (!rows.is_empty()).then_some((on, rows))
             });
             per_machine.collect()
@@ -2584,6 +2685,7 @@ impl Picker {
                 Key::Project { .. }
                 | Key::Machine { .. }
                 | Key::Folder { .. }
+                | Key::GitHub { .. }
                 | Key::New { .. }
                 | Key::Domain(_)
                 | Key::Action(_)
@@ -2632,8 +2734,12 @@ impl Picker {
             }
             Mode::Browse(Browse::Projects) => {
                 for on in self.machines() {
+                    let mut local_failed = None;
                     match self.lookups.get(&on) {
-                        Some(Lookup::Failed(why)) => notes.extend(menu::wrap(why, width, error)),
+                        Some(Lookup::Failed(why)) => {
+                            local_failed = Some(why.as_str());
+                            notes.extend(menu::wrap(why, width, error));
+                        }
                         Some(Lookup::Listed(found)) => {
                             for why in &found.unread {
                                 notes.extend(menu::wrap(why, width, error));
@@ -2652,6 +2758,17 @@ impl Picker {
                             }
                         }
                         Some(Lookup::Asking(_)) | None => {}
+                    }
+                    match self.github_lookups.get(&on) {
+                        Some(GitHubLookup::Failed(why)) if local_failed != Some(why.as_str()) => {
+                            notes.extend(menu::wrap(why, width, error));
+                        }
+                        Some(GitHubLookup::Listed(found)) => {
+                            for why in &found.unread {
+                                notes.extend(menu::wrap(why, width, error));
+                            }
+                        }
+                        Some(GitHubLookup::Failed(_) | GitHubLookup::Asking(_)) | None => {}
                     }
                 }
             }
@@ -2846,6 +2963,16 @@ impl Picker {
                 let lead = Span::styled("+", Style::new().fg(moonlight::GREEN));
                 (Some(lead), bold, vec![Span::styled("new project", grey)])
             }
+            Key::GitHub { repository, .. } => {
+                let usable = width.saturating_sub(fixed(0));
+                let spare = usable.saturating_sub(row.shown().width().min(usable / 2));
+                let clone_into = sidebar::cut(&repository.clone_into(), spare);
+                (
+                    None,
+                    Style::new().fg(moonlight::TEXT),
+                    vec![Span::styled(clone_into, grey)],
+                )
+            }
             Key::New { .. } => {
                 let lead = Span::styled("+", Style::new().fg(moonlight::GREEN));
                 (Some(lead), bold, vec![Span::styled("new worktree", grey)])
@@ -3019,6 +3146,28 @@ impl Picker {
                      project",
                 );
                 framed(buffer, area, row.shown(), "", said(caption, &words));
+                return cadence;
+            }
+            Key::GitHub { on, repository } => {
+                let mut caption = vec![Span::raw(" ")];
+                caption.extend(machined(on, inner));
+                caption.push(Span::styled(repository.clone_into(), grey));
+                let mut lines = vec![Line::from(caption), Line::default()];
+                if !repository.description().is_empty() {
+                    lines.extend(menu::wrap(
+                        repository.description(),
+                        inner,
+                        Style::new().fg(moonlight::TEXT),
+                    ));
+                    lines.push(Line::default());
+                }
+                let words = format!(
+                    "Enter clones {} into {} and opens its default branch",
+                    repository.name_with_owner(),
+                    repository.target(),
+                );
+                lines.extend(menu::wrap(&words, inner, grey));
+                framed(buffer, area, row.shown(), "", lines);
                 return cadence;
             }
             Key::New {
@@ -3213,6 +3362,10 @@ impl Picker {
                 Key::Folder { on, .. } => {
                     PromptRight::Enter(Cow::Owned(there("Make the project", on)))
                 }
+                Key::GitHub { on, repository } => PromptRight::Enter(Cow::Owned(there(
+                    &format!("Clone into {}", repository.target()),
+                    on,
+                ))),
                 Key::New {
                     project, branch, ..
                 } => {
@@ -3564,6 +3717,47 @@ fn place_rows(
             );
             let exact = name == term || path.last() == term;
             let row = Row::named(key, label::Named::whole(name), hits);
+            matched.push(Matched {
+                exact,
+                score,
+                at,
+                row,
+            });
+        }
+    }
+    matched.sort_by_key(|it| (Reverse(it.exact), Reverse(it.score), it.at));
+    matched.into_iter().map(|it| it.row).collect()
+}
+
+fn github_rows(
+    fuzzy: &Fuzzy,
+    term: &str,
+    on: &Machine,
+    repositories: &[GitHubRepository],
+) -> Vec<Row> {
+    let mut matched: Vec<Matched> = Vec::new();
+    for (at, repository) in repositories.iter().enumerate() {
+        let shown = repository.name_with_owner().to_string();
+        let hit = if term.is_empty() {
+            Some((0, Vec::new()))
+        } else {
+            fuzzy.hits(&shown)
+        };
+        if let Some((score, hits)) = hit {
+            assert!(
+                hits.iter().all(|hit| *hit < shown.len()),
+                "a hit is in the GitHub repository name"
+            );
+            let exact = shown.eq_ignore_ascii_case(term)
+                || repository
+                    .name_with_owner()
+                    .name()
+                    .eq_ignore_ascii_case(term);
+            let key = Key::GitHub {
+                on: on.clone(),
+                repository: repository.clone(),
+            };
+            let row = Row::named(key, label::Named::whole(shown), hits);
             matched.push(Matched {
                 exact,
                 score,
@@ -5508,7 +5702,16 @@ mod tests {
             on: Machine::Local,
             path: path(),
         };
-        assert_eq!(picker.asks(), [list()]);
+        assert_eq!(
+            picker.asks(),
+            [
+                Ask::GitHubRepositories {
+                    on: Machine::Local,
+                    ask: 1,
+                },
+                list(),
+            ]
+        );
         let failed = Err("Permission denied".to_owned());
         picker.heard(Heard::Listed {
             on: Machine::Local,
@@ -5899,9 +6102,15 @@ mod tests {
     fn every_machine_s_projects_go_under_its_rule_this_one_s_first() {
         let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
         let sought = |on: Machine, ask: u64| Ask::Repositories { on, ask };
+        let github = |on: Machine, ask: u64| Ask::GitHubRepositories { on, ask };
         assert_eq!(
             picker.asks(),
-            [sought(Machine::Local, 1), sought(nixos(), 2)]
+            [
+                sought(Machine::Local, 1),
+                sought(nixos(), 2),
+                github(Machine::Local, 1),
+                github(nixos(), 2),
+            ]
         );
         let api = "/home/me/Projects/api";
         let there = vec![repository(api), repository("/home/me/blog")];
@@ -6104,6 +6313,182 @@ mod tests {
         let mut picker = Picker::open(1, List::Projects, listing, Machine::Local, at_host());
         picker.heard(heard_here(Ok(vec![repository("/srv/api")])));
         assert_eq!(grouped(&picker), ["── desk", "api", "── nixos", "api"]);
+    }
+
+    fn gh_repo(owner: &str, name: &str, folder: &str, description: &str) -> GitHubRepository {
+        GitHubRepository::new(
+            lune_protocol::github::NameWithOwner::parse(owner, name).unwrap(),
+            ProjectName::parse(folder).unwrap(),
+            description,
+        )
+    }
+
+    #[test]
+    fn github_repositories_are_asked_once_when_projects_opens_and_cached_across_tabs() {
+        let mut picker = Picker::open(1, List::Worktrees, works(), Machine::Local, at_host());
+        assert_eq!(
+            picker.asks(),
+            [Ask::Repositories {
+                on: Machine::Local,
+                ask: 1
+            }],
+            "opening worktrees does not ask gh"
+        );
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(picker.asks(), [] as [Ask; 0], "agents does not ask gh");
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(
+            picker.asks(),
+            [Ask::GitHubRepositories {
+                on: Machine::Local,
+                ask: 1
+            }],
+            "switching to Projects asks gh once"
+        );
+        let cdk = gh_repo("cashubtc", "cdk", "cdk", "Cashu Development Kit");
+        picker.heard(Heard::GitHubRepositories {
+            on: Machine::Local,
+            ask: 1,
+            found: Ok(repositories::FoundGitHub {
+                repositories: vec![cdk],
+                unread: Vec::new(),
+            }),
+        });
+        press(&mut picker, KeyCode::Tab);
+        press(&mut picker, KeyCode::Tab);
+        press(&mut picker, KeyCode::Tab);
+        assert_eq!(
+            picker.asks(),
+            [] as [Ask; 0],
+            "revisiting Projects reuses the cached gh answer"
+        );
+        assert!(rows(&picker).iter().any(|row| row == "cashubtc/cdk"));
+    }
+
+    #[test]
+    fn github_rows_come_after_every_local_row_show_clone_target_and_emit_clone() {
+        let mut picker = Picker::open(1, List::Projects, works(), Machine::Local, at_host());
+        picker.asks();
+        picker.heard(heard_here(Ok(vec![repository("/home/you/Work/cdk-local")])));
+        let local_before = rows(&picker);
+        assert!(
+            local_before.iter().any(|row| row == "cdk-local"),
+            "local rows appear without waiting on gh: {local_before:?}"
+        );
+
+        let cdk = gh_repo("cashubtc", "cdk", "cdk", "Cashu Development Kit");
+        let fork = gh_repo("other", "cdk", "cdk-other", "");
+        picker.heard(Heard::GitHubRepositories {
+            on: Machine::Local,
+            ask: 1,
+            found: Ok(repositories::FoundGitHub {
+                repositories: vec![cdk.clone(), fork],
+                unread: Vec::new(),
+            }),
+        });
+
+        let all = rows(&picker);
+        let local_last = all.iter().position(|row| row == "cdk-local").unwrap();
+        let gh_first = all.iter().position(|row| row == "cashubtc/cdk").unwrap();
+        assert!(
+            gh_first > local_last,
+            "GitHub rows come after every local row: {all:?}"
+        );
+
+        typed(&mut picker, "cdk");
+        assert_eq!(rows(&picker), ["cdk-local", "cashubtc/cdk", "other/cdk"]);
+        let (lines, _) = list(&picker);
+        assert!(
+            lines[1].contains("cashubtc/cdk") && lines[1].contains("clone into ~/lune/cdk"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].contains("other/cdk") && lines[2].contains("clone into ~/lune/cdk-other"),
+            "{lines:?}"
+        );
+
+        press(&mut picker, KeyCode::Down);
+        assert_eq!(lit(&picker), "cashubtc/cdk");
+        assert!(
+            said(&picker).contains("<ENTER> Clone into ~/lune/cdk"),
+            "{}",
+            said(&picker)
+        );
+        let (_, preview) = parts();
+        let shown = text(&drawn(&picker), preview);
+        assert_eq!(shown[0], "clone into ~/lune/cdk");
+        assert_eq!(shown[2], "Cashu Development Kit");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Clone {
+                on: Machine::Local,
+                repository: cdk,
+            }
+        );
+    }
+
+    #[test]
+    fn github_rows_on_another_machine_show_under_its_rule_and_deduplicate_errors() {
+        let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
+        picker.asks();
+        picker.heard(heard_here(Ok(vec![repository("/home/you/lune")])));
+        picker.heard(heard_there(2, Ok(vec![repository("/home/me/api")])));
+        let remote_cdk = gh_repo("cashubtc", "cdk", "cdk", "");
+        picker.heard(Heard::GitHubRepositories {
+            on: nixos(),
+            ask: 2,
+            found: Ok(repositories::FoundGitHub {
+                repositories: vec![remote_cdk.clone()],
+                unread: Vec::new(),
+            }),
+        });
+        picker.heard(Heard::GitHubRepositories {
+            on: Machine::Local,
+            ask: 1,
+            found: Err("gh is not on the PATH".to_owned()),
+        });
+        let (lines, _) = list(&picker);
+        assert_eq!(lines[0], "gh is not on the PATH");
+        assert_eq!(
+            grouped(&picker)[1..],
+            ["── desk", "lune", "── nixos", "api", "cashubtc/cdk"]
+        );
+
+        typed(&mut picker, "cdk");
+        assert_eq!(lit(&picker), "cashubtc/cdk");
+        assert!(
+            said(&picker).contains("<ENTER> Clone into ~/lune/cdk on nixos"),
+            "{}",
+            said(&picker)
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Clone {
+                on: nixos(),
+                repository: remote_cdk,
+            }
+        );
+
+        let mut failed = Picker::open(
+            1,
+            List::Projects,
+            Listing::default(),
+            Machine::Local,
+            at_host(),
+        );
+        let why = "luned did not answer".to_owned();
+        failed.heard(heard_here(Err(why.clone())));
+        failed.heard(Heard::GitHubRepositories {
+            on: Machine::Local,
+            ask: 1,
+            found: Err(why.clone()),
+        });
+        let (lines, _) = list(&failed);
+        assert_eq!(
+            lines.iter().filter(|line| line.as_str() == why).count(),
+            1,
+            "identical local and gh errors are shown once: {lines:?}"
+        );
     }
 
     #[test]

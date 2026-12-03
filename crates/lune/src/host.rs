@@ -5005,6 +5005,24 @@ impl App {
                 self.make_worktree(on, move |luned, on| worktrees::made_at(luned, on, &folder));
                 self.give(self.pane.side().session(), None, wall);
             }
+            Picked::Clone { on, repository } => {
+                let was_idle = self.naming == Naming::Idle;
+                let repo = repository.name_with_owner().clone();
+                let notice = match &on {
+                    Machine::Local => format!("cloning {repo} into {}", repository.target()),
+                    Machine::Remote(destination) => {
+                        format!(
+                            "cloning {repo} into {} on {destination}",
+                            repository.target()
+                        )
+                    }
+                };
+                self.make_worktree(on, move |luned, on| worktrees::cloned(luned, on, &repo));
+                if was_idle && self.naming == Naming::Busy {
+                    self.sidebar.notify(Level::Info, notice);
+                }
+                self.give(self.pane.side().session(), None, wall);
+            }
             Picked::Plan { on, session, scope } => {
                 let plan = self.sidebar.plan(&on, &session, scope);
                 if let Some(Over::Picker(picker)) = &mut self.over {

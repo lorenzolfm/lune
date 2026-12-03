@@ -752,6 +752,28 @@ impl Shared {
         .await
     }
 
+    pub async fn list_github_repositories(
+        &self,
+        answer: Answer,
+        request: api::ListGithubRepositoriesRequest,
+    ) -> Result<Held<Streaming<api::ListGithubRepositoriesResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.list_github_repositories(request).await
+        })
+        .await
+    }
+
+    pub async fn clone_repository(
+        &self,
+        answer: Answer,
+        request: api::CloneRepositoryRequest,
+    ) -> Result<Held<Streaming<api::CloneRepositoryResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.clone_repository(request).await
+        })
+        .await
+    }
+
     pub async fn list_contents(
         &self,
         answer: Answer,
@@ -1785,14 +1807,16 @@ mod tests {
     use crate::api::daemon_server::{Daemon as DaemonService, DaemonServer};
     use crate::api::{
         self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
-        ChangeProjectsResponse, FileIssueRequest, FileIssueResponse, FramesRequest, InfoResponse,
-        IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse,
-        KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
-        ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListRepositoriesRequest,
-        ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-        ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse,
-        PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest,
-        ReadDiffResponse, RebaseRequest, RebaseResponse, SayRequest, ShowRequest, ShowResponse,
+        ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, FileIssueRequest,
+        FileIssueResponse, FramesRequest, InfoResponse, IssueRepositoriesRequest,
+        IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
+        KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
+        ListContentsRequest, ListContentsResponse, ListGithubRepositoriesRequest,
+        ListGithubRepositoriesResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+        ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse,
+        MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest,
+        PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
+        RebaseRequest, RebaseResponse, SayRequest, ShowRequest, ShowResponse,
         TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest, WaitingResponse,
         WatchChangesRequest, WatchLocalChangesRequest, WatchLocalResponse, WatchRequest,
     };
@@ -1934,6 +1958,8 @@ mod tests {
     impl DaemonService for Stub {
         type AskReviewStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
         type AskStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
+        type CloneRepositoryStream =
+            Pin<Box<dyn Stream<Item = Result<CloneRepositoryResponse, Status>> + Send>>;
         type FileIssueStream =
             Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
         type FramesStream = Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>>;
@@ -1941,6 +1967,8 @@ mod tests {
             Pin<Box<dyn Stream<Item = Result<KeepChecksResponse, Status>> + Send>>;
         type KeepImageStream =
             Pin<Box<dyn Stream<Item = Result<KeepImageResponse, Status>> + Send>>;
+        type ListGithubRepositoriesStream =
+            Pin<Box<dyn Stream<Item = Result<ListGithubRepositoriesResponse, Status>> + Send>>;
         type ListWorkStream = Pin<Box<dyn Stream<Item = Result<ListWorkResponse, Status>> + Send>>;
         type MakeWorktreeStream =
             Pin<Box<dyn Stream<Item = Result<MakeWorktreeResponse, Status>> + Send>>;
@@ -2117,6 +2145,20 @@ mod tests {
             &self,
             _: GrpcRequest<ListRepositoriesRequest>,
         ) -> Result<GrpcResponse<ListRepositoriesResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_github_repositories(
+            &self,
+            _: GrpcRequest<ListGithubRepositoriesRequest>,
+        ) -> Result<GrpcResponse<Self::ListGithubRepositoriesStream>, Status> {
+            Err(unserved())
+        }
+
+        async fn clone_repository(
+            &self,
+            _: GrpcRequest<CloneRepositoryRequest>,
+        ) -> Result<GrpcResponse<Self::CloneRepositoryStream>, Status> {
             Err(unserved())
         }
 

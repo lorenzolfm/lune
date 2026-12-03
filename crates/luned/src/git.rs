@@ -174,6 +174,17 @@ impl Git {
         self
     }
 
+    pub fn orphan_branch(&mut self, branch: &NamedBranch) -> &mut Git {
+        assert!(
+            !branch.as_str().starts_with('-'),
+            "an orphan branch name never starts with a dash"
+        );
+        self.words.push("--orphan".into());
+        self.words.push("-b".into());
+        self.words.push(branch.as_str().into());
+        self
+    }
+
     pub fn leased(&mut self, branch: &str, at: &str) -> &mut Git {
         self.words
             .push(format!("--force-with-lease=refs/heads/{branch}:{at}").into());
@@ -548,10 +559,24 @@ pub struct NamedBranch(String);
 
 impl NamedBranch {
     pub fn parse(dir: &str, name: &str, limit: Duration) -> Result<Option<NamedBranch>, String> {
+        Self::check(Git::at(dir, "check-ref-format"), name, limit)
+    }
+
+    pub fn parse_of(
+        common: &Directory,
+        name: &str,
+        limit: Duration,
+    ) -> Result<Option<NamedBranch>, String> {
+        if name.starts_with('-') {
+            return Ok(None);
+        }
+        Self::check(Git::of(common, "check-ref-format"), name, limit)
+    }
+
+    fn check(mut git: Git, name: &str, limit: Duration) -> Result<Option<NamedBranch>, String> {
         if name == "HEAD" {
             return Ok(None);
         }
-        let mut git = Git::at(dir, "check-ref-format");
         git.branch_ref(name);
         let ran = git
             .run(limit)

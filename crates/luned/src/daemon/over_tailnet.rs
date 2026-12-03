@@ -10,15 +10,16 @@ use crate::api::change_projects_request::Change;
 use crate::api::daemon_server::Daemon;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
-    ChangeProjectsResponse, ControlFlowRequest, FileIssueRequest, FlowStateResponse, FramesRequest,
-    HardwareRequest, HardwareResponse, InfoResponse, IssueRepositoriesRequest,
-    IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest, KeepPrintedRequest,
-    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListFlowsRequest, ListFlowsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    MakeWorktreeRequest, PasteRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest, StartFlowRequest,
-    TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+    ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, FileIssueRequest,
+    FlowStateResponse, FramesRequest, HardwareRequest, HardwareResponse, InfoResponse,
+    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepImageRequest,
+    KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
+    ListContentsResponse, ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
+    ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
+    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, PasteRequest,
+    PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest, ReloadResumeRequest,
+    ReloadResumeResponse, SayRequest, ShowRequest, StartFlowRequest, TranscriptEndsRequest,
+    TranscriptEndsResponse, WaitingRequest, WaitingResponse,
 };
 use crate::mux::own::api::FromViewer;
 
@@ -89,10 +90,12 @@ fn served_said(said: &FromViewer) -> Result<(), UnservedCall> {
 impl Daemon for OverTailnet {
     type AskReviewStream = <Host as Daemon>::AskReviewStream;
     type AskStream = <Host as Daemon>::AskStream;
+    type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
     type FramesStream = <Host as Daemon>::FramesStream;
     type KeepChecksStream = <Host as Daemon>::KeepChecksStream;
     type KeepImageStream = <Host as Daemon>::KeepImageStream;
+    type ListGithubRepositoriesStream = <Host as Daemon>::ListGithubRepositoriesStream;
     type ListWorkStream = <Host as Daemon>::ListWorkStream;
     type MakeWorktreeStream = <Host as Daemon>::MakeWorktreeStream;
     type PasteStream = <Host as Daemon>::PasteStream;
@@ -250,6 +253,20 @@ impl Daemon for OverTailnet {
         _: Request<ListRepositoriesRequest>,
     ) -> Result<Response<ListRepositoriesResponse>, Status> {
         Err(unserved("ListRepositories").into())
+    }
+
+    async fn list_github_repositories(
+        &self,
+        _: Request<ListGithubRepositoriesRequest>,
+    ) -> Result<Response<Self::ListGithubRepositoriesStream>, Status> {
+        Err(unserved("ListGithubRepositories").into())
+    }
+
+    async fn clone_repository(
+        &self,
+        _: Request<CloneRepositoryRequest>,
+    ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
+        Err(unserved("CloneRepository").into())
     }
 
     async fn list_contents(
@@ -581,6 +598,20 @@ mod tests {
                         .map(drop),
                 ),
                 (
+                    "ListGithubRepositories",
+                    device
+                        .list_github_repositories(api::ListGithubRepositoriesRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "CloneRepository",
+                    device
+                        .clone_repository(api::CloneRepositoryRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
                     "ListContents",
                     device
                         .list_contents(api::ListContentsRequest::default())
@@ -817,11 +848,12 @@ mod tests {
         use crate::api::frames_request::{Event as RequestEvent, Hello};
         use crate::api::{
             AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
-            ChangeProjectsResponse, ControlFlowRequest, FileIssueRequest, FlowStateResponse,
-            HardwareRequest, HardwareResponse, InfoResponse, IssueRepositoriesRequest,
-            IssueRepositoriesResponse, KeepChecksRequest, KeepPrintedRequest, KeepPrintedResponse,
-            ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
-            ListFlowsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+            ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, FileIssueRequest,
+            FlowStateResponse, HardwareRequest, HardwareResponse, InfoResponse,
+            IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest,
+            KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
+            ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+            ListGithubRepositoriesRequest, ListRepositoriesRequest, ListRepositoriesResponse,
             ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse,
             ListWorkRequest, MakeWorktreeRequest, On, PasteRequest, PruneRequest, PrunesRequest,
             ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
@@ -840,10 +872,12 @@ mod tests {
         impl Daemon for UpstreamFrames {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
             type AskStream = <Host as Daemon>::AskStream;
+            type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
             type FileIssueStream = <Host as Daemon>::FileIssueStream;
             type FramesStream = NeverStream<ToViewer>;
             type KeepChecksStream = <Host as Daemon>::KeepChecksStream;
             type KeepImageStream = <Host as Daemon>::KeepImageStream;
+            type ListGithubRepositoriesStream = <Host as Daemon>::ListGithubRepositoriesStream;
             type ListWorkStream = <Host as Daemon>::ListWorkStream;
             type MakeWorktreeStream = <Host as Daemon>::MakeWorktreeStream;
             type PasteStream = <Host as Daemon>::PasteStream;
@@ -997,6 +1031,18 @@ mod tests {
                 &self,
                 _: Request<ListRepositoriesRequest>,
             ) -> Result<Response<ListRepositoriesResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_github_repositories(
+                &self,
+                _: Request<ListGithubRepositoriesRequest>,
+            ) -> Result<Response<Self::ListGithubRepositoriesStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn clone_repository(
+                &self,
+                _: Request<CloneRepositoryRequest>,
+            ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_contents(

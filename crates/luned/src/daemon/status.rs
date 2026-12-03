@@ -39,6 +39,7 @@ pub(crate) enum DaemonError {
     Projects(Failed),
     Unready(Unready),
     WorktreeUnopened(WorktreeUnopened),
+    CloneUnopened(CloneUnopened),
     Unrebased(Unrebased),
     Unfiled(Unfiled),
     Unanswered(Unanswered),
@@ -83,6 +84,7 @@ impl DaemonError {
             DaemonError::Projects(Failed::Stale(_))
             | DaemonError::Unready(Unready::InDoubt(_))
             | DaemonError::WorktreeUnopened(_)
+            | DaemonError::CloneUnopened(_)
             | DaemonError::Unrebased(Unrebased::InDoubt(_))
             | DaemonError::Unfiled(Unfiled::InDoubt(_))
             | DaemonError::Unanswered(Unanswered::Changed) => ErrorCode::Aborted,
@@ -153,6 +155,7 @@ impl fmt::Display for DaemonError {
             DaemonError::Projects(error) => write!(f, "{error}"),
             DaemonError::Unready(error) => write!(f, "{error}"),
             DaemonError::WorktreeUnopened(error) => write!(f, "{error}"),
+            DaemonError::CloneUnopened(error) => write!(f, "{error}"),
             DaemonError::Unrebased(error) => write!(f, "{error}"),
             DaemonError::Unfiled(error) => write!(f, "{error}"),
             DaemonError::Unanswered(error) => write!(f, "{error}"),
@@ -531,6 +534,21 @@ impl fmt::Display for WorktreeUnopened {
 
 impl std::error::Error for WorktreeUnopened {}
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CloneUnopened {
+    pub(crate) folder: Directory,
+    pub(crate) error: ChangeError,
+}
+
+impl fmt::Display for CloneUnopened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let CloneUnopened { folder, error } = self;
+        write!(f, "{folder} is cloned, and it is not opened: {error}")
+    }
+}
+
+impl std::error::Error for CloneUnopened {}
+
 impl From<TailnetOpensError> for DaemonError {
     fn from(error: TailnetOpensError) -> DaemonError {
         match error {
@@ -620,6 +638,7 @@ daemon_error_from! {
     Failed => Projects,
     Unready => Unready,
     WorktreeUnopened => WorktreeUnopened,
+    CloneUnopened => CloneUnopened,
     Unrebased => Unrebased,
     Unfiled => Unfiled,
     Unanswered => Unanswered,

@@ -18,11 +18,11 @@ use luned::api::projects::Held;
 use luned::api::remote::unreached::{self, Stopped};
 use luned::api::remote::{self, Reached};
 use luned::api::{
-    self, AskRequest, AskReviewRequest, ClientWaiter, DaemonStanding, FileIssueRequest,
-    HardwareRequest, IssueRepositoriesRequest, IssueRepository, KeepChecksRequest,
-    KeepImageRequest, ListContentsRequest, ListRepositoriesRequest, ListSkillsRequest, On,
-    PasteRequest, PrintedFile as File, TranscriptEndsRequest, WatchChangesRequest,
-    WatchLocalChangesRequest,
+    self, AskRequest, AskReviewRequest, ClientWaiter, CloneRepositoryRequest, DaemonStanding,
+    FileIssueRequest, HardwareRequest, IssueRepositoriesRequest, IssueRepository,
+    KeepChecksRequest, KeepImageRequest, ListContentsRequest, ListGithubRepositoriesRequest,
+    ListRepositoriesRequest, ListSkillsRequest, On, PasteRequest, PrintedFile as File,
+    TranscriptEndsRequest, WatchChangesRequest, WatchLocalChangesRequest,
 };
 use luned::asks::{Asked, ReviewAsk, Step, Turn};
 use luned::hardware::Use;
@@ -1838,6 +1838,241 @@ fn another_machine_s_repositories_are_listed_there() {
         assert!(listed.starts_with("far: ") && listed.ends_with(&format!(" -- {notes}\n")));
         let relative = daemon.list_contents(contents("notes")).await.unwrap_err();
         assert_eq!(relative.code(), Code::InvalidArgument, "{relative:?}");
+    });
+}
+
+#[test]
+fn github_repositories_are_listed_and_cloned_locally_and_on_another_machine() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+
+    let origins = tempfile::tempdir().unwrap();
+    let cdk_origin = origins.path().join("cdk-origin");
+    let empty_origin = origins.path().join("empty-origin");
+    fs::create_dir(&cdk_origin).unwrap();
+    fs::create_dir(&empty_origin).unwrap();
+    let git_in = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_in(&cdk_origin, &["init", "-q", "-b", "main"]);
+    git_in(
+        &cdk_origin,
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    git_in(&empty_origin, &["init", "-q", "-b", "main"]);
+
+    let local_cloned = here.home.path().join("lune").join("local-only");
+    fs::create_dir_all(local_cloned.join(".bare")).unwrap();
+    git_in(&local_cloned.join(".bare"), &["init", "--bare", "-q"]);
+    git_in(
+        &local_cloned.join(".bare"),
+        &[
+            "config",
+            "remote.origin.url",
+            "git@github.com:alice/local-only.git",
+        ],
+    );
+    fs::write(local_cloned.join(".git"), "gitdir: ./.bare\n").unwrap();
+    fs::create_dir_all(here.home.path().join("lune").join("cdk")).unwrap();
+
+    script(&here.bin().join("zoxide"), "exit 0\n");
+    script(&far.bin().join("zoxide"), "exit 0\n");
+
+    let here_gh = format!(
+        r#"
+if [ "$1 $2" = "org list" ]; then
+    printf 'cashubtc\n'
+    exit 0
+fi
+if [ "$1 $2 $3" = "repo list cashubtc" ]; then
+    printf '[{{"nameWithOwner":"cashubtc/cdk","description":"Cashu Development Kit"}}]\n'
+    exit 0
+fi
+if [ "$1 $2" = "repo list" ]; then
+    printf '[{{"nameWithOwner":"alice/local-only","description":"Already here"}}]\n'
+    exit 0
+fi
+if [ "$1 $2" = "repo clone" ] && [ "$3" = "cashubtc/cdk" ]; then
+    git clone --bare -q '{cdk}' "$4" || exit 1
+    git --git-dir="$4" remote add github https://github.com/cashubtc/cdk.git || exit 1
+    exit 0
+fi
+echo "unexpected here gh: $*" >&2
+exit 2
+"#,
+        cdk = cdk_origin.display(),
+    );
+    let far_gh = format!(
+        r#"
+if [ "$1 $2" = "org list" ]; then
+    printf 'cashubtc\nblocked\n'
+    exit 0
+fi
+if [ "$1 $2 $3" = "repo list cashubtc" ]; then
+    printf '[{{"nameWithOwner":"cashubtc/cdk","description":"Cashu"}}]\n'
+    exit 0
+fi
+if [ "$1 $2 $3" = "repo list blocked" ]; then
+    echo "HTTP 403: SAML enforcement" >&2
+    exit 1
+fi
+if [ "$1 $2" = "repo list" ]; then
+    printf '[{{"nameWithOwner":"bob/remote-app","description":"Empty app"}}]\n'
+    exit 0
+fi
+if [ "$1 $2" = "repo clone" ] && [ "$3" = "bob/remote-app" ]; then
+    git clone --bare -q '{empty}' "$4" || exit 1
+    git --git-dir="$4" remote add github https://github.com/bob/remote-app.git || exit 1
+    exit 0
+fi
+echo "unexpected far gh: $*" >&2
+exit 2
+"#,
+        empty = empty_origin.display(),
+    );
+    script(&here.bin().join("gh"), &here_gh);
+    script(&far.bin().join("gh"), &far_gh);
+
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+
+    let on = |destination: &str| {
+        Some(On {
+            destination: destination.to_owned(),
+        })
+    };
+    let folder = folder_in(here.runtime.path()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
+
+        let mut stream = daemon
+            .list_github_repositories(ListGithubRepositoriesRequest { on: None })
+            .await
+            .unwrap()
+            .into_inner();
+        let listed = stream.message().await.unwrap().unwrap();
+        assert!(listed.unread.is_empty(), "{:?}", listed.unread);
+        assert_eq!(listed.repositories.len(), 1);
+        assert_eq!(listed.repositories[0].owner, "cashubtc");
+        assert_eq!(listed.repositories[0].name, "cdk");
+        assert_eq!(listed.repositories[0].folder, "cdk-cashubtc");
+        assert_eq!(listed.repositories[0].description, "Cashu Development Kit");
+
+        let mut far_stream = daemon
+            .list_github_repositories(ListGithubRepositoriesRequest { on: on("far") })
+            .await
+            .unwrap()
+            .into_inner();
+        let far_listed = far_stream.message().await.unwrap().unwrap();
+        let far_names: Vec<(&str, &str, &str)> = far_listed
+            .repositories
+            .iter()
+            .map(|r| (r.owner.as_str(), r.name.as_str(), r.folder.as_str()))
+            .collect();
+        assert_eq!(
+            far_names,
+            [
+                ("bob", "remote-app", "remote-app"),
+                ("cashubtc", "cdk", "cdk"),
+            ]
+        );
+        assert_eq!(far_listed.unread.len(), 1, "{:?}", far_listed.unread);
+        assert!(
+            far_listed.unread[0].contains("blocked"),
+            "{:?}",
+            far_listed.unread
+        );
+
+        let mut cloned = daemon
+            .clone_repository(CloneRepositoryRequest {
+                on: None,
+                owner: "cashubtc".to_owned(),
+                name: "cdk".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let landed = cloned.message().await.unwrap().unwrap().landed;
+        assert!(
+            matches!(
+                landed,
+                Some(luned::api::clone_repository_response::Landed::Worktree(id)) if id > 0
+            ),
+            "{landed:?}"
+        );
+        let cdk_clone = here.home.path().join("lune").join("cdk-cashubtc");
+        assert!(cdk_clone.join(".bare").is_dir());
+        assert!(cdk_clone.join("main").is_dir());
+
+        let mut after = daemon
+            .list_github_repositories(ListGithubRepositoriesRequest { on: None })
+            .await
+            .unwrap()
+            .into_inner();
+        let after = after.message().await.unwrap().unwrap();
+        assert!(
+            after.repositories.is_empty(),
+            "cloned repo is no longer offered: {:?}",
+            after.repositories
+        );
+
+        let mut far_cloned = daemon
+            .clone_repository(CloneRepositoryRequest {
+                on: on("far"),
+                owner: "bob".to_owned(),
+                name: "remote-app".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let far_landed = far_cloned.message().await.unwrap().unwrap().landed;
+        assert!(
+            matches!(
+                far_landed,
+                Some(luned::api::clone_repository_response::Landed::Worktree(id)) if id > 0
+            ),
+            "{far_landed:?}"
+        );
+        let far_clone = far.home.path().join("lune").join("remote-app");
+        assert!(far_clone.join(".bare").is_dir());
+        assert!(far_clone.join("main").is_dir());
+
+        let bad = daemon
+            .clone_repository(CloneRepositoryRequest {
+                on: None,
+                owner: "-flag".to_owned(),
+                name: "repo".to_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code(), Code::InvalidArgument, "{bad:?}");
     });
 }
 
