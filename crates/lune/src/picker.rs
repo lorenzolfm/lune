@@ -1780,8 +1780,7 @@ impl Picker {
                 self.follow();
                 self.enter()
             }
-            other
-            @ (Stage::Planning { .. }
+            other @ (Stage::Planning { .. }
             | Stage::Asking { .. }
             | Stage::Prompt { .. }
             | Stage::Skills { .. }) => {
@@ -2229,7 +2228,7 @@ impl Picker {
             assert_eq!(lines.len(), rows);
             assert!(body_at <= rows);
             let count = count(search.selected(), search.count());
-            framed(buffer, full, skills.title(), &count, lines);
+            framed(buffer, full, SkillsChain::title(), &count, lines);
             spots.extend(
                 picks
                     .map(Pick::Skill)
@@ -2238,7 +2237,7 @@ impl Picker {
             );
         }
         let right_hint = match search.listing() {
-            skills::Listing::Matched(_) => PromptRight::Enter(Cow::Borrowed(skills.enter())),
+            skills::Listing::Matched(_) => PromptRight::Enter(Cow::Borrowed(SkillsChain::enter())),
             skills::Listing::Finding
             | skills::Listing::Failed(_)
             | skills::Listing::Empty
@@ -4125,9 +4124,9 @@ impl Picker {
                 hints.push((Hint::Esc, "Back"));
                 hints
             }
-            (Stage::Skills { skills, .. }, _) => vec![
+            (Stage::Skills { .. }, _) => vec![
                 (Hint::Moves, "Move"),
-                (Hint::Enter, skills.enter()),
+                (Hint::Enter, SkillsChain::enter()),
                 (Hint::Tab, agents::name(self.palette.agent.harness())),
                 (Hint::Esc, "Back"),
             ],

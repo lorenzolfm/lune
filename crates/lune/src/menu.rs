@@ -1072,12 +1072,12 @@ impl SkillsChain {
     }
 
     #[must_use]
-    pub fn title(&self) -> &'static str {
+    pub const fn title() -> &'static str {
         SEARCH_TITLE
     }
 
     #[must_use]
-    pub fn enter(&self) -> &'static str {
+    pub const fn enter() -> &'static str {
         "Start"
     }
 
@@ -3023,7 +3023,11 @@ impl InteractiveMenu {
                 match SkillsChain::new(&where_in, || next_skills_ask(&mut skills_asked), agent) {
                     Ok((skills, dir, ask)) => {
                         let wants = InteractiveWants::Skills { dir, agent, ask };
-                        stays(InteractiveStage::Skills { keys, skills }, wants, skills_asked)
+                        stays(
+                            InteractiveStage::Skills { keys, skills },
+                            wants,
+                            skills_asked,
+                        )
                     }
                     Err(reason) => wrong(reason),
                 }
@@ -3340,7 +3344,11 @@ impl InteractiveMenu {
                     agent: harness,
                     ask,
                 };
-                stays(InteractiveStage::Skills { keys, skills }, wants, skills_asked)
+                stays(
+                    InteractiveStage::Skills { keys, skills },
+                    wants,
+                    skills_asked,
+                )
             }
             InteractiveStage::Skills { keys, skills } => {
                 match skills.key(key, context.machine(), keys.agent.harness()) {
@@ -3620,7 +3628,7 @@ impl InteractiveMenu {
             InteractiveStage::Skills { keys, skills } => {
                 let moves = [
                     (Hint::Moves, "Move"),
-                    (Hint::Enter, skills.enter()),
+                    (Hint::Enter, SkillsChain::enter()),
                     (Hint::Esc, "Back"),
                 ];
                 let (search_rows_max, show_agent) = if body_room > 2 {
@@ -3638,7 +3646,12 @@ impl InteractiveMenu {
                     );
                     body.push(agent_line(keys.agent, inner));
                 }
-                (skills.title().to_owned(), right, body, keyed(width, &moves))
+                (
+                    SkillsChain::title().to_owned(),
+                    right,
+                    body,
+                    keyed(width, &moves),
+                )
             }
         };
         Shown {
