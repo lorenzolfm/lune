@@ -1,15 +1,18 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
-use std::fs;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_domain::projects::{Dir, NAME_CHARS_MAX, PROJECTS_MAX, ProjectName};
-use lune_protocol::github::{NameWithOwner, OWNER_BYTES_MAX, is_owner};
+use lune_domain::projects::{BARE, Dir, NAME_CHARS_MAX, PROJECTS_MAX, ProjectName};
+use lune_protocol::github::{GitHubOwner, NameWithOwner, OWNER_BYTES_MAX};
 use serde::Deserialize;
 use wt::repo::Repo;
 
@@ -24,6 +27,18 @@ pub const DESCRIPTION_CHARS_MAX: usize = 200;
 pub const GITHUB_LIST_PATIENCE: Duration = Duration::from_secs(30);
 
 pub const CLONE_PATIENCE: Duration = Duration::from_secs(200);
+
+pub(crate) const CLONING_FOLDER: &str = ".cloning";
+
+const GIT_FOLDER: &str = ".git";
+
+const STAGE_PREFIX: &str = "stage-";
+
+const STAGE_LOCK_SUFFIX: &str = ".lock";
+
+const PUBLISH_LOCK: &str = ".publish.lock";
+
+const STAGE_TRIES_MAX: usize = 64;
 
 const GITHUB_LIST_DEADLINE_MAX: Duration = Duration::from_secs(25);
 
@@ -49,6 +64,8 @@ const SSH_HOSTS_MAX: usize = 256;
 
 const WORKERS_MAX: usize = 4;
 
+static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 const _: () = assert!(GITHUB_REPOSITORIES_MAX > 0);
 const _: () = assert!(DESCRIPTION_CHARS_MAX > 0);
 const _: () = assert!(DESCRIPTION_INPUT_CHARS_MAX >= DESCRIPTION_CHARS_MAX);
@@ -61,15 +78,44 @@ const _: () = assert!(REMOTE_LINES_MAX > 0);
 const _: () = assert!(SSH_HOSTS_MAX > 0);
 const _: () = assert!(WORKERS_MAX >= 1);
 const _: () = assert!(WORKERS_MAX <= 8);
+const _: () = assert!(STAGE_TRIES_MAX > 0);
 const _: () = assert!(NAME_CHARS_MAX > OWNER_BYTES_MAX + 1);
 const _: () = assert!(GITHUB_LIST_DEADLINE_MAX.as_secs() < GITHUB_LIST_PATIENCE.as_secs());
 const _: () = assert!(CLONE_DURATION_MAX.as_secs() < CLONE_PATIENCE.as_secs());
 const _: () = assert!(GIT_STEP_MAX.as_secs() <= CLONE_DURATION_MAX.as_secs());
 
+#[must_use]
+pub(crate) fn is_reserved_owned_entry(name: &str) -> bool {
+    matches!(name, BARE | GIT_FOLDER | CLONING_FOLDER)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CloneFolder(ProjectName);
+
+impl CloneFolder {
+    pub fn parse(text: &str) -> Result<CloneFolder, String> {
+        if is_reserved_owned_entry(text) {
+            return Err(format!("{text:?} is reserved inside ~/{OWNED_FOLDER}"));
+        }
+        ProjectName::parse(text).map(CloneFolder)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for CloneFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitHubRepository {
     repository: NameWithOwner,
-    folder: ProjectName,
+    folder: CloneFolder,
     description: String,
 }
 
@@ -77,13 +123,9 @@ impl GitHubRepository {
     #[must_use]
     pub fn new(
         repository: NameWithOwner,
-        folder: ProjectName,
+        folder: CloneFolder,
         description: &str,
     ) -> GitHubRepository {
-        assert!(
-            !repository.owner().starts_with('-'),
-            "a GitHub repository owner never starts with a dash"
-        );
         let cleaned = clean_description(description);
         assert!(
             cleaned.chars().count() <= DESCRIPTION_CHARS_MAX,
@@ -102,7 +144,7 @@ impl GitHubRepository {
     }
 
     #[must_use]
-    pub fn folder(&self) -> &ProjectName {
+    pub fn folder(&self) -> &CloneFolder {
         &self.folder
     }
 
@@ -124,9 +166,96 @@ impl GitHubRepository {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FoundGitHub {
-    pub repositories: Vec<GitHubRepository>,
-    pub unread: Vec<String>,
+    repositories: Vec<GitHubRepository>,
+    unread: Vec<String>,
 }
+
+impl FoundGitHub {
+    #[must_use]
+    pub fn new(
+        repositories: impl IntoIterator<Item = GitHubRepository>,
+        unread: Vec<String>,
+    ) -> FoundGitHub {
+        FoundGitHub::collect(repositories, unread).0
+    }
+
+    #[must_use]
+    pub fn collect(
+        repositories: impl IntoIterator<Item = GitHubRepository>,
+        unread: Vec<String>,
+    ) -> (FoundGitHub, usize) {
+        let mut seen = HashSet::new();
+        let mut kept = Vec::new();
+        let mut unique_total = 0_usize;
+        for entry in repositories {
+            if !seen.insert(entry.name_with_owner().clone()) {
+                continue;
+            }
+            unique_total += 1;
+            if kept.len() < GITHUB_REPOSITORIES_MAX {
+                kept.push(entry);
+            }
+        }
+        assert!(
+            kept.len() <= GITHUB_REPOSITORIES_MAX,
+            "GitHub repositories stop at GITHUB_REPOSITORIES_MAX"
+        );
+        assert!(
+            kept.len() <= unique_total,
+            "kept GitHub repositories never outnumber unique repositories"
+        );
+        (
+            FoundGitHub {
+                repositories: kept,
+                unread,
+            },
+            unique_total,
+        )
+    }
+
+    #[must_use]
+    pub fn repositories(&self) -> &[GitHubRepository] {
+        &self.repositories
+    }
+
+    #[must_use]
+    pub fn unread(&self) -> &[String] {
+        &self.unread
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<GitHubRepository>, Vec<String>) {
+        (self.repositories, self.unread)
+    }
+
+    #[must_use]
+    pub fn with_unread(mut self, unread: Vec<String>) -> FoundGitHub {
+        self.unread = unread;
+        self
+    }
+
+    #[must_use]
+    pub fn map_unread(mut self, f: impl FnMut(String) -> String) -> FoundGitHub {
+        self.unread = self.unread.into_iter().map(f).collect();
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CloneError {
+    AlreadyCloned(String),
+    Failed(String),
+}
+
+impl fmt::Display for CloneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CloneError::AlreadyCloned(why) | CloneError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for CloneError {}
 
 #[derive(Deserialize)]
 struct RawRepository {
@@ -149,7 +278,7 @@ struct ParsedRepositories {
 }
 
 struct LocalClones {
-    cloned: HashSet<String>,
+    cloned: HashSet<NameWithOwner>,
     unread: Vec<String>,
 }
 
@@ -174,16 +303,27 @@ impl GhError {
     }
 }
 
-pub(crate) fn found_github(kept_dirs: &[Dir]) -> Result<FoundGitHub, String> {
-    assert!(
-        kept_dirs.len() <= PROJECTS_MAX,
-        "kept project directories stop at PROJECTS_MAX"
-    );
+pub(crate) fn found_github(kept_dirs: Result<&[Dir], &str>) -> Result<FoundGitHub, String> {
+    let (kept_slice, unkept_note) = match kept_dirs {
+        Ok(dirs) => {
+            assert!(
+                dirs.len() <= PROJECTS_MAX,
+                "kept project directories stop at PROJECTS_MAX"
+            );
+            (dirs, None)
+        }
+        Err(why) => (
+            &[][..],
+            Some(format!(
+                "kept projects could not be read ({why}), so some already-cloned repositories may appear"
+            )),
+        ),
+    };
     let deadline = Instant::now() + GITHUB_LIST_DEADLINE_MAX;
     let (user_listed, orgs_listed, local_clones) = thread::scope(|scope| {
         let user = scope.spawn(|| list_repos(None, deadline));
         let orgs = scope.spawn(|| list_orgs(deadline));
-        let local = scope.spawn(|| cloned_on_machine(kept_dirs, deadline));
+        let local = scope.spawn(|| cloned_on_machine(kept_slice, deadline));
         let user = user
             .join()
             .unwrap_or_else(|_| Err(GhError::Failed("gh repo list did not finish".to_owned())));
@@ -204,6 +344,9 @@ pub(crate) fn found_github(kept_dirs: &[Dir]) -> Result<FoundGitHub, String> {
     }
 
     let LocalClones { cloned, mut unread } = local_clones;
+    if let Some(note) = unkept_note {
+        unread.push(note);
+    }
     let mut batches: Vec<Vec<ListedRepository>> = Vec::new();
     let mut first_error: Option<String> = None;
     let mut succeeded = 0_usize;
@@ -262,16 +405,13 @@ pub(crate) fn found_github(kept_dirs: &[Dir]) -> Result<FoundGitHub, String> {
         return Err(why);
     }
 
-    let owned_root = owned_root_path();
+    let owned_root = owned_root_dir();
+    let owned_path = owned_root.as_ref().map(|dir| Path::new(dir.as_str()));
     let MergedRepositories {
-        repositories,
+        found,
         unnamed,
         cut,
-    } = merge_listed(
-        batches.into_iter().flatten(),
-        &cloned,
-        owned_root.as_deref(),
-    );
+    } = merge_listed(batches.into_iter().flatten(), &cloned, owned_path);
     if skipped > 0 {
         unread.push(format!(
             "left out {skipped} GitHub repositories lune can't read"
@@ -287,111 +427,368 @@ pub(crate) fn found_github(kept_dirs: &[Dir]) -> Result<FoundGitHub, String> {
             "listed the first {GITHUB_REPOSITORIES_MAX} GitHub repositories, and no more"
         ));
     }
-    assert!(
-        repositories.len() <= GITHUB_REPOSITORIES_MAX,
-        "GitHub repositories stop at GITHUB_REPOSITORIES_MAX"
-    );
-    Ok(FoundGitHub {
-        repositories,
-        unread,
-    })
+    Ok(found.with_unread(unread))
 }
 
-pub(crate) fn clone_github(repository: &NameWithOwner) -> Result<Directory, String> {
+pub(crate) fn clone_github(
+    repository: &NameWithOwner,
+    kept_dirs: &[Dir],
+) -> Result<Directory, CloneError> {
     assert!(
-        !repository.owner().starts_with('-'),
-        "a repository owner never starts with a dash"
+        kept_dirs.len() <= PROJECTS_MAX,
+        "kept project directories stop at PROJECTS_MAX"
     );
-    let Some(owned_root) = owned_root_path() else {
-        return Err(format!(
-            "HOME is not set, so lune cannot clone into ~/{OWNED_FOLDER}"
-        ));
+    let Some(owned_root) = owned_root_dir() else {
+        return Err(CloneError::Failed(format!(
+            "HOME is not set to an absolute path, so lune cannot clone into ~/{OWNED_FOLDER}"
+        )));
     };
-    fs::create_dir_all(&owned_root)
-        .map_err(|error| format!("{}: {error}", owned_root.display()))?;
-    let primary = primary_folder(repository)
-        .ok_or_else(|| format!("{repository} names no folder lune can keep"))?;
+    let owned_path = Path::new(owned_root.as_str());
+    fs::create_dir_all(owned_path)
+        .map_err(|error| CloneError::Failed(format!("{}: {error}", owned_path.display())))?;
+    let cloning_root = owned_path.join(CLONING_FOLDER);
+    fs::create_dir_all(&cloning_root)
+        .map_err(|error| CloneError::Failed(format!("{}: {error}", cloning_root.display())))?;
+    sweep_stale_staging(&cloning_root);
+
+    let primary = primary_folder(repository);
     let with_owner = owner_folder(repository)
-        .ok_or_else(|| format!("{repository} names no folder lune can keep"))?;
+        .ok_or_else(|| CloneError::Failed(format!("{repository} names no folder lune can keep")))?;
+
+    if let Some(existing) = existing_clone_of(
+        repository,
+        owned_path,
+        primary.as_ref(),
+        &with_owner,
+        kept_dirs,
+    ) {
+        return Err(CloneError::AlreadyCloned(format!(
+            "{repository} is already cloned at {existing}"
+        )));
+    }
 
     let deadline = Instant::now() + CLONE_DURATION_MAX;
-    let container = claim_container(&owned_root, &primary, &with_owner)?;
-    match populate_clone(&container, repository, deadline) {
-        Ok(worktree) => Ok(worktree),
-        Err(why) => match fs::remove_dir_all(&container) {
-            Ok(()) => Err(why),
-            Err(cleanup) => Err(format!(
-                "{why}; cleanup of {} failed: {cleanup}",
-                container.display()
-            )),
-        },
+    let staged = StagedClone::create(&cloning_root).map_err(CloneError::Failed)?;
+    let staged_repo = staged.repo_dir();
+    fs::create_dir(&staged_repo)
+        .map_err(|error| CloneError::Failed(format!("{}: {error}", staged_repo.display())))?;
+
+    let bare = stage_bare_clone(&staged_repo, repository, deadline).map_err(CloneError::Failed)?;
+
+    let published = publish_staged(
+        &cloning_root,
+        owned_path,
+        &staged_repo,
+        repository,
+        primary.as_ref(),
+        &with_owner,
+    )?;
+    drop(staged);
+
+    match finish_worktree(published.path(), &bare, deadline) {
+        Ok(worktree) => {
+            published.disarm();
+            Ok(worktree)
+        }
+        Err(why) => Err(CloneError::Failed(published.cleanup_with(why))),
     }
 }
 
-fn claim_container(
-    owned_root: &Path,
-    primary: &ProjectName,
-    with_owner: &ProjectName,
-) -> Result<PathBuf, String> {
-    assert!(owned_root.is_dir(), "owned root exists before claiming");
-    assert!(
-        !primary.as_str().contains('/'),
-        "primary folder name has no path separator"
-    );
-    assert!(
-        !with_owner.as_str().contains('/'),
-        "owner-qualified folder name has no path separator"
-    );
-    let first = owned_root.join(primary.as_str());
-    match fs::create_dir(&first) {
-        Ok(()) => {
-            assert!(
-                first.starts_with(owned_root),
-                "claimed container stays under owned root"
-            );
-            assert!(first.is_dir(), "claimed container exists as a directory");
-            return Ok(first);
+struct StagedClone {
+    lock_path: PathBuf,
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl StagedClone {
+    fn create(cloning_root: &Path) -> Result<StagedClone, String> {
+        assert!(cloning_root.is_dir(), "cloning root exists before staging");
+        let pid = std::process::id();
+        for _ in 0..STAGE_TRIES_MAX {
+            let seq = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let stem = format!("{STAGE_PREFIX}{pid}-{seq}");
+            let lock_path = cloning_root.join(format!("{stem}{STAGE_LOCK_SUFFIX}"));
+            let lock_file = match OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("{}: {error}", lock_path.display())),
+            };
+            if let Err(error) = lock_file.try_lock() {
+                let _ = fs::remove_file(&lock_path);
+                return Err(format!("locking {}: {error}", lock_path.display()));
+            }
+            let dir = cloning_root.join(&stem);
+            if let Err(error) = fs::create_dir(&dir) {
+                let _ = fs::remove_file(&lock_path);
+                return Err(format!("{}: {error}", dir.display()));
+            }
+            return Ok(StagedClone {
+                lock_path,
+                dir,
+                _lock: lock_file,
+            });
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(format!("{}: {error}", first.display())),
+        Err(format!(
+            "could not allocate a staging folder under {} after {STAGE_TRIES_MAX} tries",
+            cloning_root.display()
+        ))
+    }
+
+    fn repo_dir(&self) -> PathBuf {
+        self.dir.join("repo")
+    }
+}
+
+impl Drop for StagedClone {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+struct PublishedClone {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PublishedClone {
+    fn armed(path: PathBuf) -> PublishedClone {
+        PublishedClone { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+
+    fn cleanup_with(mut self, why: String) -> String {
+        self.armed = false;
+        match fs::remove_dir_all(&self.path) {
+            Ok(()) => why,
+            Err(cleanup) => format!(
+                "{why}; cleanup of {} failed: {cleanup}",
+                self.path.display()
+            ),
+        }
+    }
+}
+
+impl Drop for PublishedClone {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn sweep_stale_staging(cloning_root: &Path) {
+    let Ok(entries) = fs::read_dir(cloning_root) else {
+        return;
+    };
+    for entry in entries.take(super::OWNED_ENTRIES_MAX) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(stem) = name
+            .strip_prefix(STAGE_PREFIX)
+            .and_then(|rest| rest.strip_suffix(STAGE_LOCK_SUFFIX))
+        else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        let lock_path = entry.path();
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let stage_dir = cloning_root.join(format!("{STAGE_PREFIX}{stem}"));
+                let _ = fs::remove_dir_all(&stage_dir);
+                let _ = fs::remove_file(&lock_path);
+            }
+            Err(TryLockError::WouldBlock | TryLockError::Error(_)) => {}
+        }
+    }
+}
+
+fn existing_clone_of(
+    repository: &NameWithOwner,
+    owned_root: &Path,
+    primary: Option<&CloneFolder>,
+    with_owner: &CloneFolder,
+    kept_dirs: &[Dir],
+) -> Option<String> {
+    let mut ssh_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut candidates = BTreeSet::new();
+    if let Some(primary) = primary {
+        let first = owned_root.join(primary.as_str());
+        if first.is_dir()
+            && let Some(text) = first.to_str()
+        {
+            candidates.insert(text.to_owned());
+        }
     }
     let second = owned_root.join(with_owner.as_str());
-    match fs::create_dir(&second) {
-        Ok(()) => {
-            assert!(
-                second.starts_with(owned_root),
-                "claimed fallback container stays under owned root"
-            );
-            assert!(
-                second.is_dir(),
-                "claimed fallback container exists as a directory"
-            );
-            Ok(second)
+    if second.is_dir()
+        && let Some(text) = second.to_str()
+    {
+        candidates.insert(text.to_owned());
+    }
+    for dir in kept_dirs {
+        candidates.insert(dir.as_str().to_owned());
+    }
+    candidates
+        .into_iter()
+        .take(LOCAL_DIRS_MAX)
+        .find(|dir| directory_holds_repository(dir, repository, &mut ssh_cache))
+}
+
+fn directory_holds_repository(
+    dir: &str,
+    repository: &NameWithOwner,
+    ssh_cache: &mut HashMap<String, Option<String>>,
+) -> bool {
+    let Ok(Some(listed)) = links::remotes(dir) else {
+        return false;
+    };
+    let mut found = HashSet::new();
+    collect_remote_repos(&listed, &mut found, |host| {
+        resolve_ssh_host(host, ssh_cache)
+    });
+    found.contains(repository)
+}
+
+fn resolve_ssh_host(host: &str, ssh_cache: &mut HashMap<String, Option<String>>) -> Option<String> {
+    if let Some(cached) = ssh_cache.get(host) {
+        return cached.clone();
+    }
+    let resolved = links::ssh_host(host);
+    if ssh_cache.len() < SSH_HOSTS_MAX {
+        ssh_cache.insert(host.to_owned(), resolved.clone());
+    }
+    resolved
+}
+
+fn publish_staged(
+    cloning_root: &Path,
+    owned_root: &Path,
+    staged_repo: &Path,
+    repository: &NameWithOwner,
+    primary: Option<&CloneFolder>,
+    with_owner: &CloneFolder,
+) -> Result<PublishedClone, CloneError> {
+    assert!(owned_root.is_dir(), "owned root exists before publishing");
+    assert!(
+        staged_repo.is_dir(),
+        "staged repository exists before publishing"
+    );
+    let lock_path = cloning_root.join(PUBLISH_LOCK);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| CloneError::Failed(format!("{}: {error}", lock_path.display())))?;
+    lock_file
+        .lock()
+        .map_err(|error| CloneError::Failed(format!("locking {}: {error}", lock_path.display())))?;
+
+    let mut ssh_cache: HashMap<String, Option<String>> = HashMap::new();
+    let target = pick_publish_target(owned_root, repository, primary, with_owner, &mut ssh_cache)?;
+    assert!(
+        target.starts_with(owned_root),
+        "published container stays under owned root"
+    );
+    fs::rename(staged_repo, &target).map_err(|error| {
+        CloneError::Failed(format!(
+            "moving staged clone into {}: {error}",
+            target.display()
+        ))
+    })?;
+    assert!(target.is_dir(), "published container exists as a directory");
+    Ok(PublishedClone::armed(target))
+}
+
+fn pick_publish_target(
+    owned_root: &Path,
+    repository: &NameWithOwner,
+    primary: Option<&CloneFolder>,
+    with_owner: &CloneFolder,
+    ssh_cache: &mut HashMap<String, Option<String>>,
+) -> Result<PathBuf, CloneError> {
+    if let Some(primary) = primary {
+        let first = owned_root.join(primary.as_str());
+        match fs::symlink_metadata(&first) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(first),
+            Err(error) => {
+                return Err(CloneError::Failed(format!("{}: {error}", first.display())));
+            }
+            Ok(_) => {
+                if let Some(text) = first.to_str()
+                    && directory_holds_repository(text, repository, ssh_cache)
+                {
+                    return Err(CloneError::AlreadyCloned(format!(
+                        "{repository} is already cloned at {text}"
+                    )));
+                }
+            }
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            Err(format!("~/{OWNED_FOLDER}/{with_owner} is already present"))
+    }
+    let second = owned_root.join(with_owner.as_str());
+    match fs::symlink_metadata(&second) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(second),
+        Err(error) => Err(CloneError::Failed(format!("{}: {error}", second.display()))),
+        Ok(_) => {
+            if let Some(text) = second.to_str()
+                && directory_holds_repository(text, repository, ssh_cache)
+            {
+                return Err(CloneError::AlreadyCloned(format!(
+                    "{repository} is already cloned at {text}"
+                )));
+            }
+            Err(CloneError::Failed(format!(
+                "~/{OWNED_FOLDER}/{with_owner} is already present"
+            )))
         }
-        Err(error) => Err(format!("{}: {error}", second.display())),
     }
 }
 
-fn populate_clone(
+struct StagedBare {
+    branch: NamedBranch,
+    empty: bool,
+}
+
+fn stage_bare_clone(
     container: &Path,
     repository: &NameWithOwner,
     deadline: Instant,
-) -> Result<Directory, String> {
-    assert!(container.is_dir(), "clone container exists as a directory");
+) -> Result<StagedBare, String> {
     assert!(
-        !repository.owner().starts_with('-'),
-        "a cloned repository owner never starts with a dash"
+        container.is_dir(),
+        "staging container exists as a directory"
     );
     let container =
         fs::canonicalize(container).map_err(|error| format!("{}: {error}", container.display()))?;
     assert!(
         container.is_absolute(),
-        "canonicalized clone container is absolute"
+        "canonicalized staging container is absolute"
     );
-    let bare_path = container.join(".bare");
+    let bare_path = container.join(BARE);
     let bare_str = bare_path
         .to_str()
         .ok_or_else(|| format!("{} is no UTF-8 path", bare_path.display()))?
@@ -421,8 +818,8 @@ fn populate_clone(
         .map_err(|why| format!("gh repo clone {repository}: {why}"))?;
     assert!(bare_path.is_dir(), "gh repo clone created .bare directory");
 
-    fs::write(container.join(".git"), "gitdir: ./.bare\n")
-        .map_err(|error| format!("{}: {error}", container.join(".git").display()))?;
+    fs::write(container.join(GIT_FOLDER), format!("gitdir: ./{BARE}\n"))
+        .map_err(|error| format!("{}: {error}", container.join(GIT_FOLDER).display()))?;
 
     let config_step = remaining_within(deadline, GIT_STEP_MAX, "git config")?;
     let mut config = Git::of(&bare_dir, "config");
@@ -463,10 +860,6 @@ fn populate_clone(
         point_step,
     )?;
 
-    let repo =
-        Repo::discover(Some(&container)).map_err(|error| format!("wt discover: {error:#}"))?;
-    wt::cmd::init::run(&repo).map_err(|error| format!("wt init: {error:#}"))?;
-
     let refs_step = remaining_within(deadline, GIT_STEP_MAX, "git for-each-ref")?;
     let mut refs = Git::of(&bare_dir, "for-each-ref");
     refs.arg("--count=1");
@@ -477,18 +870,47 @@ fn populate_clone(
         .map_err(|why| format!("git for-each-ref: {why}"))?
         .is_empty();
 
-    let subfolder = branch.as_str().replace('/', "-");
+    Ok(StagedBare { branch, empty })
+}
+
+fn finish_worktree(
+    container: &Path,
+    bare: &StagedBare,
+    deadline: Instant,
+) -> Result<Directory, String> {
+    assert!(
+        container.is_dir(),
+        "published container exists as a directory"
+    );
+    let container =
+        fs::canonicalize(container).map_err(|error| format!("{}: {error}", container.display()))?;
+    assert!(
+        container.is_absolute(),
+        "canonicalized clone container is absolute"
+    );
+    let bare_path = container.join(BARE);
+    let bare_str = bare_path
+        .to_str()
+        .ok_or_else(|| format!("{} is no UTF-8 path", bare_path.display()))?
+        .to_owned();
+    let bare_dir = Directory::parse(bare_str)?;
+
+    let repo =
+        Repo::discover(Some(&container)).map_err(|error| format!("wt discover: {error:#}"))?;
+    wt::cmd::init::run(&repo).map_err(|error| format!("wt init: {error:#}"))?;
+
+    let subfolder = bare.branch.as_str().replace('/', "-");
     assert!(!subfolder.is_empty(), "worktree subfolder is non-empty");
     assert!(
         !subfolder.starts_with('-'),
         "worktree subfolder never starts with a dash"
     );
     assert_ne!(
-        subfolder, ".bare",
+        subfolder, BARE,
         "worktree subfolder never collides with .bare"
     );
     assert_ne!(
-        subfolder, ".git",
+        subfolder, GIT_FOLDER,
         "worktree subfolder never collides with .git"
     );
     let worktree_path = container.join(&subfolder);
@@ -500,14 +922,14 @@ fn populate_clone(
     let worktree_step = remaining_within(deadline, GIT_STEP_MAX, "git worktree add")?;
     let mut worktree = Git::of(&bare_dir, "worktree");
     worktree.arg("add");
-    let ran = if empty {
-        worktree.orphan_branch(&branch);
+    let ran = if bare.empty {
+        worktree.orphan_branch(&bare.branch);
         worktree
             .named([worktree_dir.as_str()])
             .run_alone(worktree_step)
     } else {
         worktree
-            .named([worktree_dir.as_str(), branch.as_str()])
+            .named([worktree_dir.as_str(), bare.branch.as_str()])
             .run_alone(worktree_step)
     };
     ran.map_err(|error| format!("git worktree add could not be run: {error}"))?
@@ -523,7 +945,7 @@ fn populate_clone(
 
 type OrgRepositories = Result<ParsedRepositories, GhError>;
 
-fn list_org_repos(orgs: &[String], deadline: Instant) -> Vec<OrgRepositories> {
+fn list_org_repos(orgs: &[GitHubOwner], deadline: Instant) -> Vec<OrgRepositories> {
     assert!(orgs.len() <= ORGS_MAX, "organizations stop at ORGS_MAX");
     let workers = orgs.len().min(WORKERS_MAX);
     assert!(workers <= WORKERS_MAX, "workers stop at WORKERS_MAX");
@@ -588,7 +1010,7 @@ fn remaining(deadline: Instant) -> Result<Duration, GhError> {
     remaining_within(deadline, GH_STEP_MAX, "gh").map_err(GhError::Failed)
 }
 
-fn list_orgs(deadline: Instant) -> Result<Vec<String>, GhError> {
+fn list_orgs(deadline: Instant) -> Result<Vec<GitHubOwner>, GhError> {
     let limit = remaining(deadline)?;
     let max_arg = ORGS_MAX.to_string();
     let mut gh = Command::new("gh");
@@ -604,17 +1026,16 @@ fn list_orgs(deadline: Instant) -> Result<Vec<String>, GhError> {
     Ok(orgs)
 }
 
-fn list_repos(owner: Option<&str>, deadline: Instant) -> Result<ParsedRepositories, GhError> {
+fn list_repos(
+    owner: Option<&GitHubOwner>,
+    deadline: Instant,
+) -> Result<ParsedRepositories, GhError> {
     let limit = remaining(deadline)?;
     let max_arg = PER_OWNER_REPOSITORIES_MAX.to_string();
     let mut gh = Command::new("gh");
     gh.args(["repo", "list"]);
     if let Some(owner) = owner {
-        assert!(
-            !owner.starts_with('-'),
-            "an organization name never starts with a dash"
-        );
-        gh.arg(owner);
+        gh.arg(owner.as_str());
     }
     gh.args(["--limit", &max_arg, "--json", "nameWithOwner,description"]);
     git::local(&mut gh);
@@ -626,20 +1047,19 @@ fn list_repos(owner: Option<&str>, deadline: Instant) -> Result<ParsedRepositori
     parse_repos(&said).map_err(GhError::Failed)
 }
 
-fn parse_orgs(bytes: &[u8]) -> Vec<String> {
+fn parse_orgs(bytes: &[u8]) -> Vec<GitHubOwner> {
     let text = String::from_utf8_lossy(bytes);
     let mut seen = HashSet::new();
     let mut orgs = Vec::new();
     for line in text.lines().take(ORGS_LINES_MAX) {
-        let org = line.trim();
-        if !is_owner(org) {
+        let Ok(org) = GitHubOwner::parse(line.trim()) else {
             continue;
-        }
-        if !seen.insert(org.to_ascii_lowercase()) {
+        };
+        if !seen.insert(org.clone()) {
             continue;
         }
         if orgs.len() < ORGS_MAX {
-            orgs.push(org.to_owned());
+            orgs.push(org);
         } else {
             break;
         }
@@ -750,15 +1170,26 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
     for repository in super::found().repositories {
         dirs.insert(repository.path().as_str().to_owned());
     }
-    if let Some(owned) = owned_root_path() {
-        match fs::read_dir(&owned) {
+    if let Some(owned) = owned_root_dir() {
+        let owned = Path::new(owned.as_str());
+        match fs::read_dir(owned) {
             Ok(entries) => {
                 let mut unreadable_entries = 0_usize;
+                let mut reserved_entries = BTreeSet::new();
                 for entry in entries.take(super::OWNED_ENTRIES_MAX) {
                     let Ok(entry) = entry else {
                         unreadable_entries += 1;
                         continue;
                     };
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name == CLONING_FOLDER {
+                            continue;
+                        }
+                        if is_reserved_owned_entry(name) {
+                            reserved_entries.insert(name.to_owned());
+                            continue;
+                        }
+                    }
                     match entry.file_type() {
                         Ok(kind) if kind.is_dir() => {
                             if let Some(path) = entry.path().to_str() {
@@ -770,6 +1201,11 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
                             unreadable_entries += 1;
                         }
                     }
+                }
+                for name in reserved_entries {
+                    unread.push(format!(
+                        "~/{OWNED_FOLDER}: skipping reserved directory {name}"
+                    ));
                 }
                 if unreadable_entries > 0 {
                     unread.push(format!(
@@ -793,14 +1229,7 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
         match links::remotes(&dir) {
             Ok(Some(listed)) => {
                 collect_remote_repos(&listed, &mut cloned, |host| {
-                    if let Some(cached) = ssh_cache.get(host) {
-                        return cached.clone();
-                    }
-                    let resolved = links::ssh_host(host);
-                    if ssh_cache.len() < SSH_HOSTS_MAX {
-                        ssh_cache.insert(host.to_owned(), resolved.clone());
-                    }
-                    resolved
+                    resolve_ssh_host(host, &mut ssh_cache)
                 });
             }
             Ok(None) => {}
@@ -829,7 +1258,7 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
 
 fn collect_remote_repos(
     listed: &str,
-    into: &mut HashSet<String>,
+    into: &mut HashSet<NameWithOwner>,
     mut ssh_host: impl FnMut(&str) -> Option<String>,
 ) {
     let before = into.len();
@@ -845,7 +1274,7 @@ fn collect_remote_repos(
             continue;
         }
         if let Some(repository) = links::github_repository_of(url.trim(), &mut ssh_host) {
-            into.insert(repo_key(&repository));
+            into.insert(repository);
         }
     }
     assert!(
@@ -854,62 +1283,55 @@ fn collect_remote_repos(
     );
 }
 
-fn repo_key(repository: &NameWithOwner) -> String {
-    format!("{}/{}", repository.owner(), repository.name()).to_ascii_lowercase()
-}
-
 struct MergedRepositories {
-    repositories: Vec<GitHubRepository>,
+    found: FoundGitHub,
     unnamed: usize,
     cut: bool,
 }
 
 fn merge_listed(
     listed: impl IntoIterator<Item = ListedRepository>,
-    cloned: &HashSet<String>,
+    cloned: &HashSet<NameWithOwner>,
     owned_root: Option<&Path>,
 ) -> MergedRepositories {
     let mut seen = HashSet::new();
-    let mut repositories = Vec::new();
+    let mut candidates = Vec::new();
     let mut unnamed = 0_usize;
-    let mut cut = false;
     for entry in listed {
-        let key = repo_key(&entry.repository);
-        if cloned.contains(&key) || !seen.insert(key) {
+        if cloned.contains(&entry.repository) || !seen.insert(entry.repository.clone()) {
             continue;
         }
         let Some(folder) = target_folder(&entry.repository, owned_root) else {
             unnamed += 1;
             continue;
         };
-        if repositories.len() < GITHUB_REPOSITORIES_MAX {
-            repositories.push(GitHubRepository::new(
-                entry.repository,
-                folder,
-                &entry.description,
-            ));
-        } else {
-            cut = true;
-            break;
-        }
+        candidates.push(GitHubRepository::new(
+            entry.repository,
+            folder,
+            &entry.description,
+        ));
     }
+    let (found, unique_total) = FoundGitHub::collect(candidates, Vec::new());
+    let cut = unique_total > GITHUB_REPOSITORIES_MAX;
     assert!(
-        repositories.len() <= GITHUB_REPOSITORIES_MAX,
+        found.repositories().len() <= GITHUB_REPOSITORIES_MAX,
         "merged GitHub repositories stop at GITHUB_REPOSITORIES_MAX"
     );
     assert!(
-        repositories.len() <= seen.len(),
+        found.repositories().len() <= seen.len(),
         "merged GitHub repositories never outnumber deduplicated keys"
     );
     MergedRepositories {
-        repositories,
+        found,
         unnamed,
         cut,
     }
 }
 
-fn target_folder(repository: &NameWithOwner, owned_root: Option<&Path>) -> Option<ProjectName> {
-    let primary = primary_folder(repository)?;
+fn target_folder(repository: &NameWithOwner, owned_root: Option<&Path>) -> Option<CloneFolder> {
+    let Some(primary) = primary_folder(repository) else {
+        return owner_folder(repository);
+    };
     let taken = owned_root.is_some_and(|root| root.join(primary.as_str()).exists());
     if taken {
         owner_folder(repository)
@@ -918,15 +1340,15 @@ fn target_folder(repository: &NameWithOwner, owned_root: Option<&Path>) -> Optio
     }
 }
 
-fn primary_folder(repository: &NameWithOwner) -> Option<ProjectName> {
+fn primary_folder(repository: &NameWithOwner) -> Option<CloneFolder> {
     let name = repository.name();
     assert!(name.is_ascii(), "a GitHub repository name is ASCII");
     let end = name.len().min(NAME_CHARS_MAX);
     assert!(end <= name.len(), "primary folder slice stays in bounds");
-    ProjectName::parse(&name[..end]).ok()
+    CloneFolder::parse(&name[..end]).ok()
 }
 
-fn owner_folder(repository: &NameWithOwner) -> Option<ProjectName> {
+fn owner_folder(repository: &NameWithOwner) -> Option<CloneFolder> {
     let owner = repository.owner();
     let name = repository.name();
     assert!(owner.is_ascii(), "a GitHub owner is ASCII");
@@ -946,12 +1368,23 @@ fn owner_folder(repository: &NameWithOwner) -> Option<ProjectName> {
         head.len() + suffix.len() <= NAME_CHARS_MAX,
         "owner-qualified folder fits within NAME_CHARS_MAX"
     );
-    ProjectName::parse(&format!("{head}{suffix}")).ok()
+    CloneFolder::parse(&format!("{head}{suffix}")).ok()
 }
 
-fn owned_root_path() -> Option<PathBuf> {
+fn owned_root_dir() -> Option<Dir> {
     let home = env::var_os("HOME")?;
-    Some(Path::new(&home).join(OWNED_FOLDER))
+    owned_root_dir_from(Some(&home))
+}
+
+fn owned_root_dir_from(home: Option<&OsStr>) -> Option<Dir> {
+    let home = Path::new(home?);
+    if !home.is_absolute() {
+        return None;
+    }
+    let base = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let joined = base.join(OWNED_FOLDER);
+    let text = joined.to_str()?.trim_end_matches('/');
+    Dir::parse(text).ok()
 }
 
 #[cfg(test)]
@@ -964,10 +1397,17 @@ mod tests {
         NameWithOwner::parse(owner, name).unwrap()
     }
 
+    fn owner(name: &str) -> GitHubOwner {
+        GitHubOwner::parse(name).unwrap()
+    }
+
     #[test]
     fn orgs_are_parsed_deduplicated_and_bounded() {
         let raw = b"cashubtc\n\n-bad\nCashuBTC\nfloripasat\nbad/org\n...\nvalid.org\n";
-        assert_eq!(parse_orgs(raw), ["cashubtc", "floripasat", "valid.org"]);
+        assert_eq!(
+            parse_orgs(raw),
+            [owner("cashubtc"), owner("floripasat"), owner("valid.org")]
+        );
 
         let mut many = String::new();
         for i in 0..=ORGS_MAX {
@@ -1045,28 +1485,28 @@ mod tests {
                 description: "Bitcoin".to_owned(),
             },
         ];
-        let cloned = HashSet::from(["lorenzolfm/lune".to_owned()]);
+        let cloned = HashSet::from([nwo("LorenzoLFM", "LUNE")]);
         let merged = merge_listed(listed, &cloned, Some(owned.path()));
         assert_eq!((merged.unnamed, merged.cut), (0, false));
-        assert_eq!(merged.repositories.len(), 2);
-        assert_eq!(
-            merged.repositories[0].name_with_owner(),
-            &nwo("cashubtc", "cdk")
-        );
-        assert_eq!(merged.repositories[0].folder().as_str(), "cdk-cashubtc");
-        assert_eq!(
-            merged.repositories[0].clone_into(),
-            "clone into ~/lune/cdk-cashubtc"
-        );
-        assert_eq!(
-            merged.repositories[1].name_with_owner(),
-            &nwo("getfloresta", "Floresta")
-        );
-        assert_eq!(merged.repositories[1].folder().as_str(), "Floresta");
-        assert_eq!(
-            merged.repositories[1].clone_into(),
-            "clone into ~/lune/Floresta"
-        );
+        let repos = merged.found.repositories();
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].name_with_owner(), &nwo("cashubtc", "cdk"));
+        assert_eq!(repos[0].folder().as_str(), "cdk-cashubtc");
+        assert_eq!(repos[0].clone_into(), "clone into ~/lune/cdk-cashubtc");
+        assert_eq!(repos[1].name_with_owner(), &nwo("getfloresta", "Floresta"));
+        assert_eq!(repos[1].folder().as_str(), "Floresta");
+        assert_eq!(repos[1].clone_into(), "clone into ~/lune/Floresta");
+    }
+
+    #[test]
+    fn reserved_repo_names_fall_back_to_owner_qualified_clone_folders() {
+        for reserved in [BARE, GIT_FOLDER, CLONING_FOLDER] {
+            assert!(CloneFolder::parse(reserved).is_err(), "{reserved}");
+            let repo = nwo("alice", reserved);
+            assert!(primary_folder(&repo).is_none(), "{reserved}");
+            let chosen = target_folder(&repo, None).unwrap();
+            assert_eq!(chosen.as_str(), format!("{reserved}-alice"));
+        }
     }
 
     #[test]
@@ -1088,8 +1528,8 @@ mod tests {
                       remote.lab.url git@gitlab.com:o/other.git\n";
         let mut cloned = HashSet::new();
         collect_remote_repos(listed, &mut cloned, |_| None);
-        assert!(cloned.contains("lorenzolfm/cdk"));
-        assert!(cloned.contains("cashubtc/cdk"));
+        assert!(cloned.contains(&nwo("lorenzolfm", "cdk")));
+        assert!(cloned.contains(&nwo("cashubtc", "cdk")));
         assert_eq!(cloned.len(), 2);
     }
 
@@ -1101,23 +1541,116 @@ mod tests {
         });
         let merged = merge_listed(many, &HashSet::new(), None);
         assert_eq!(
-            (merged.repositories.len(), merged.unnamed, merged.cut),
+            (
+                merged.found.repositories().len(),
+                merged.unnamed,
+                merged.cut
+            ),
             (GITHUB_REPOSITORIES_MAX, 0, true)
         );
     }
 
     #[test]
-    fn claim_container_falls_back_to_owner_folder_and_refuses_when_both_exist() {
+    fn publish_target_falls_back_on_other_repo_and_refuses_duplicate_or_occupied() {
         let owned = tempfile::tempdir().unwrap();
-        let primary = ProjectName::parse("cdk").unwrap();
-        let with_owner = ProjectName::parse("cdk-cashubtc").unwrap();
+        let repo = nwo("cashubtc", "cdk");
+        let primary = primary_folder(&repo).unwrap();
+        let with_owner = owner_folder(&repo).unwrap();
+        let mut ssh_cache = HashMap::new();
 
-        let first = claim_container(owned.path(), &primary, &with_owner).unwrap();
+        let first = pick_publish_target(
+            owned.path(),
+            &repo,
+            Some(&primary),
+            &with_owner,
+            &mut ssh_cache,
+        )
+        .unwrap();
         assert_eq!(first, owned.path().join("cdk"));
-        let second = claim_container(owned.path(), &primary, &with_owner).unwrap();
+        fs::create_dir(&first).unwrap();
+
+        let second = pick_publish_target(
+            owned.path(),
+            &repo,
+            Some(&primary),
+            &with_owner,
+            &mut ssh_cache,
+        )
+        .unwrap();
         assert_eq!(second, owned.path().join("cdk-cashubtc"));
-        let refused = claim_container(owned.path(), &primary, &with_owner).unwrap_err();
-        assert!(refused.contains("already present"), "{refused}");
+        fs::create_dir(&second).unwrap();
+
+        let refused = pick_publish_target(
+            owned.path(),
+            &repo,
+            Some(&primary),
+            &with_owner,
+            &mut ssh_cache,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refused, CloneError::Failed(ref why) if why.contains("already present")),
+            "{refused:?}"
+        );
+
+        let existing = owned.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        let mut init = Git::at(&existing, "init");
+        init.arg("-q");
+        init.run(GIT_STEP_MAX).unwrap().answer().unwrap();
+        let mut remote = Git::at(&existing, "remote");
+        remote.args(["add", "origin", "https://github.com/cashubtc/existing.git"]);
+        remote.run(GIT_STEP_MAX).unwrap().answer().unwrap();
+
+        let existing_repo = nwo("cashubtc", "existing");
+        let existing_primary = primary_folder(&existing_repo).unwrap();
+        let existing_with_owner = owner_folder(&existing_repo).unwrap();
+        let duplicate = pick_publish_target(
+            owned.path(),
+            &existing_repo,
+            Some(&existing_primary),
+            &existing_with_owner,
+            &mut ssh_cache,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(duplicate, CloneError::AlreadyCloned(ref why) if why.contains("already cloned")),
+            "{duplicate:?}"
+        );
+    }
+
+    #[test]
+    fn owned_root_dir_rejects_unset_empty_and_relative_home() {
+        assert!(owned_root_dir_from(None).is_none());
+        assert!(owned_root_dir_from(Some(OsStr::new(""))).is_none());
+        assert!(owned_root_dir_from(Some(OsStr::new("relative/home"))).is_none());
+        let scratch = tempfile::tempdir().unwrap();
+        let root = owned_root_dir_from(Some(scratch.path().as_os_str())).unwrap();
+        assert!(root.as_str().ends_with(&format!("/{OWNED_FOLDER}")));
+    }
+
+    #[test]
+    fn stale_staging_sweep_removes_unlocked_and_preserves_locked_dirs() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cloning = scratch.path().join(CLONING_FOLDER);
+        fs::create_dir(&cloning).unwrap();
+
+        let active = StagedClone::create(&cloning).unwrap();
+        let active_dir = active.dir.clone();
+
+        let stale_lock = cloning.join("stage-999999-0.lock");
+        let stale_dir = cloning.join("stage-999999-0");
+        fs::write(&stale_lock, b"").unwrap();
+        fs::create_dir(&stale_dir).unwrap();
+
+        sweep_stale_staging(&cloning);
+
+        assert!(!stale_dir.exists(), "unlocked stale staging dir is swept");
+        assert!(!stale_lock.exists(), "unlocked stale staging lock is swept");
+        assert!(active_dir.is_dir(), "locked active staging dir is kept");
+
+        drop(active);
+        assert!(!active_dir.exists(), "dropped staging guard cleans up dir");
     }
 
     #[test]

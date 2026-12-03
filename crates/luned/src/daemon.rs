@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write as _};
 use std::mem;
@@ -6,18 +6,16 @@ use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowEntry;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{
-    Dir, Holders, Opens, OwnedFolder, PROJECTS_MAX, folder_has_one_worktree,
-};
+use lune_domain::projects::{Holders, Opens, OwnedFolder, folder_has_one_worktree};
 use lune_domain::projects::{ProjectId, WorktreeId};
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::machine::MachineId;
@@ -37,7 +35,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tower::layer::layer_fn;
 
 use crate::answers::{self, Answer, Runs};
-use crate::api::change_projects_request::{self, AddWorktree, Start};
+use crate::api::change_projects_request::{self, AddWorktree};
 use crate::api::clone_repository_response::Landed as ClonedLanded;
 use crate::api::daemon_server::{Daemon, DaemonServer};
 use crate::api::keep_checks_response::{self, Failed as FailedCheck};
@@ -98,7 +96,7 @@ use over_tailnet::OverTailnet;
 use status::{
     BridgeError, ChangeError, CloneUnopened, CoreError, DaemonError, HeldBridgeError, HoldersError,
     IdField, InternalError, InvalidRequest, PreconditionFailed, RequestField, RootError,
-    UnsentBridge, UnservedCall, WorktreeUnopened,
+    StartError, UnsentBridge, UnservedCall, WorktreeUnopened,
 };
 use watching::{Counted, Waits, Watching};
 
@@ -346,6 +344,7 @@ pub async fn serve(
         git_refresher,
         ask_sessions,
         hardware: Arc::default(),
+        cloning: Arc::default(),
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -715,6 +714,35 @@ struct Host {
     git_refresher: git::Refresher,
     ask_sessions: Arc<SessionModes>,
     hardware: Arc<hardware::Gauge>,
+    cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
+}
+
+struct CloningGuard {
+    cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
+    repository: NameWithOwner,
+}
+
+impl CloningGuard {
+    fn try_acquire(
+        cloning: &Arc<Mutex<HashSet<NameWithOwner>>>,
+        repository: &NameWithOwner,
+    ) -> Option<CloningGuard> {
+        let mut active = cloning.lock().unwrap_or_else(PoisonError::into_inner);
+        if !active.insert(repository.clone()) {
+            return None;
+        }
+        Some(CloningGuard {
+            cloning: Arc::clone(cloning),
+            repository: repository.clone(),
+        })
+    }
+}
+
+impl Drop for CloningGuard {
+    fn drop(&mut self) {
+        let mut active = self.cloning.lock().unwrap_or_else(PoisonError::into_inner);
+        active.remove(&self.repository);
+    }
 }
 
 #[tonic::async_trait]
@@ -941,24 +969,14 @@ impl Daemon for Host {
                 .into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let kept_dirs: Vec<Dir> = match &self.host_local().await?.into_local().projects {
-            api::projects::Held::Kept(kept) => kept
-                .projects
-                .iter()
-                .take(PROJECTS_MAX)
-                .filter_map(|project| Dir::parse(&project.dir).ok())
-                .collect(),
-            api::projects::Held::Unkept(_) => Vec::new(),
-        };
-        assert!(
-            kept_dirs.len() <= PROJECTS_MAX,
-            "kept project directories stop at PROJECTS_MAX"
-        );
+        let kept_dirs = self.ask(Command::KeptProjectDirs).await?;
         let answer = late(move || -> Result<_, PreconditionFailed> {
-            let repositories::FoundGitHub {
-                repositories,
-                unread,
-            } = repositories::found_github(&kept_dirs).map_err(PreconditionFailed::new)?;
+            let kept = match &kept_dirs {
+                Ok(dirs) => Ok(dirs.as_slice()),
+                Err(why) => Err(why.as_str()),
+            };
+            let found = repositories::found_github(kept).map_err(PreconditionFailed::new)?;
+            let (repositories, unread) = found.into_parts();
             let repository = |it: repositories::GitHubRepository| ApiGitHubRepository {
                 owner: it.name_with_owner().owner().to_owned(),
                 name: it.name_with_owner().name().to_owned(),
@@ -982,10 +1000,6 @@ impl Daemon for Host {
     ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
         let CloneRepositoryRequest { on, owner, name } = request.into_inner();
         let repository = NameWithOwner::parse(&owner, &name).map_err(InvalidRequest::new)?;
-        assert!(
-            !repository.owner().starts_with('-'),
-            "a parsed repository owner never starts with a dash"
-        );
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let asked = CloneRepositoryRequest {
                 on: None,
@@ -995,24 +1009,25 @@ impl Daemon for Host {
             let answer = daemon.clone_repository(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
+        let Some(guard) = CloningGuard::try_acquire(&self.cloning, &repository) else {
+            return Err(repositories::CloneError::AlreadyCloned(format!(
+                "{repository} is already being cloned"
+            ))
+            .into());
+        };
+        let kept_dirs = self
+            .ask(Command::KeptProjectDirs)
+            .await?
+            .unwrap_or_default();
         let layouts = self.layouts.clone();
         let answer = late(move || -> Result<_, DaemonError> {
-            let folder =
-                repositories::clone_github(&repository).map_err(PreconditionFailed::new)?;
-            let start = change_projects_request::Change::Start(Start {
-                folder: folder.to_string(),
-                name: None,
-            });
-            let Changed { outcome, .. } =
-                change_made(&layouts, start).map_err(|error| CloneUnopened { folder, error })?;
-            let landed = match outcome {
-                Outcome::Worktree { worktree, .. } | Outcome::Found { worktree, .. } => {
-                    ClonedLanded::Worktree(worktree.get())
-                }
-                Outcome::Project(project) => ClonedLanded::Project(project.get()),
-                outcome => {
-                    unreachable!("a started clone lands on a worktree or project, not {outcome:?}")
-                }
+            let _guard = guard;
+            let folder = repositories::clone_github(&repository, &kept_dirs)?;
+            let landed = match start_project(&layouts, &folder)
+                .map_err(|error| CloneUnopened { folder, error })?
+            {
+                StartedLanding::Worktree(worktree) => ClonedLanded::Worktree(worktree.get()),
+                StartedLanding::Project(project) => ClonedLanded::Project(project.get()),
             };
             Ok(CloneRepositoryResponse {
                 landed: Some(landed),
@@ -2214,6 +2229,34 @@ fn worktree_folder(
     Ok(dir?)
 }
 
+enum StartedLanding {
+    Worktree(WorktreeId),
+    Project(ProjectId),
+}
+
+fn start_project(
+    layouts: &SyncSender<layouts::Command>,
+    folder: &Directory,
+) -> Result<StartedLanding, StartError> {
+    let change = projects::start_ask(folder).map_err(InvalidRequest::new)?;
+    let changed = ask_layouts(layouts, |answer| layouts::Command::Change {
+        change,
+        answer,
+    })?;
+    let Changed { outcome, .. } = changed?;
+    match outcome {
+        Outcome::Worktree { worktree, .. } | Outcome::Found { worktree, .. } => {
+            Ok(StartedLanding::Worktree(worktree))
+        }
+        Outcome::Project(project) => Ok(StartedLanding::Project(project)),
+        Outcome::Done | Outcome::Taken { .. } | Outcome::Untaken { .. } => {
+            Err(StartError::UnexpectedOutcome(format!(
+                "starting {folder} returned unexpected layout outcome {outcome:?}"
+            )))
+        }
+    }
+}
+
 fn change_made(
     layouts: &SyncSender<layouts::Command>,
     change: change_projects_request::Change,
@@ -2725,6 +2768,7 @@ mod tests {
                 git_refresher,
                 ask_sessions: Arc::new(SessionModes::in_memory()),
                 hardware: Arc::default(),
+                cloning: Arc::default(),
             }
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3057,8 +3101,8 @@ mod tests {
 
         use crate::api::daemon_server::Daemon as _;
         use crate::api::{
-            self, AnswerRequest, ControlFlowRequest, ListFlowsRequest, MakeWorktreeRequest, On,
-            PruneRequest, RebaseRequest, StartFlowRequest, WaitingRequest,
+            self, AnswerRequest, CloneRepositoryRequest, ControlFlowRequest, ListFlowsRequest,
+            MakeWorktreeRequest, On, PruneRequest, RebaseRequest, StartFlowRequest, WaitingRequest,
         };
         use crate::asks::SessionModes;
 
@@ -3078,6 +3122,7 @@ mod tests {
             git_refresher: crate::git::Refresher::disconnected(),
             ask_sessions: Arc::new(SessionModes::in_memory()),
             hardware: Arc::default(),
+            cloning: Arc::default(),
         };
         let far = || {
             Some(On {
@@ -3144,11 +3189,21 @@ mod tests {
                 .await
                 .err()
                 .expect("disconnected bridge refuses rebase");
+            let clone_repository = host
+                .clone_repository(Request::new(CloneRepositoryRequest {
+                    on: far(),
+                    owner: "cashubtc".to_owned(),
+                    name: "cdk".to_owned(),
+                }))
+                .await
+                .err()
+                .expect("disconnected bridge refuses clone_repository");
             for status in [
                 answer,
                 start_flow,
                 control_flow,
                 make_worktree,
+                clone_repository,
                 prune,
                 rebase,
             ] {

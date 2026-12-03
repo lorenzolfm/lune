@@ -553,6 +553,7 @@ mod tests {
                 git_refresher,
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                 hardware: Arc::default(),
+                cloning: Arc::default(),
             };
             let incoming = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
             let served =
@@ -1165,6 +1166,7 @@ mod tests {
                     git_refresher: crate::git::Refresher::disconnected(),
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
                     hardware: Arc::default(),
+                    cloning: Arc::default(),
                 }
             };
 

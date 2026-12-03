@@ -382,6 +382,7 @@ fn unbranched(status: &Status) -> Unready {
     let why = status.message().to_owned();
     match status.code() {
         Code::NotFound => Unready::Nowhere(why),
+        Code::AlreadyExists => Unready::Failed(why),
         code if RefusalScope::Others.is_refusal_i32(code as i32) => Unready::Failed(why),
         _ => Unready::InDoubt(why),
     }

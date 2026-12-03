@@ -2064,6 +2064,22 @@ exit 2
         assert!(far_clone.join(".bare").is_dir());
         assert!(far_clone.join("main").is_dir());
 
+        let mut duplicate = daemon
+            .clone_repository(CloneRepositoryRequest {
+                on: on("far"),
+                owner: "bob".to_owned(),
+                name: "remote-app".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let duplicate = duplicate.message().await.unwrap_err();
+        assert_eq!(duplicate.code(), Code::AlreadyExists, "{duplicate:?}");
+        assert!(
+            !far.home.path().join("lune").join("remote-app-bob").exists(),
+            "re-cloning an already-cloned repository must not create a fallback duplicate"
+        );
+
         let bad = daemon
             .clone_repository(CloneRepositoryRequest {
                 on: None,

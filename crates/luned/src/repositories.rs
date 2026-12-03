@@ -12,10 +12,12 @@ use crate::{Directory, zoxide};
 mod github;
 
 pub use github::{
-    CLONE_PATIENCE, DESCRIPTION_CHARS_MAX, FoundGitHub, GITHUB_LIST_PATIENCE,
+    CLONE_PATIENCE, CloneFolder, DESCRIPTION_CHARS_MAX, FoundGitHub, GITHUB_LIST_PATIENCE,
     GITHUB_REPOSITORIES_MAX, GitHubRepository,
 };
-pub(crate) use github::{clone_github, found_github};
+pub(crate) use github::{
+    CLONING_FOLDER, CloneError, clone_github, found_github, is_reserved_owned_entry,
+};
 
 pub const OWNED_FOLDER: &str = "lune";
 
@@ -72,7 +74,16 @@ pub fn owned_folder() -> Option<OwnedFolder> {
 pub(crate) fn found() -> Found {
     let mut unread = Vec::new();
     let owned = match owned() {
-        Ok(Owned { folders, left_out }) => {
+        Ok(Owned {
+            folders,
+            left_out,
+            reserved,
+        }) => {
+            for name in reserved {
+                unread.push(format!(
+                    "~/{OWNED_FOLDER}: skipping reserved directory {name}"
+                ));
+            }
             if left_out > 0 {
                 let left = format!("~/{OWNED_FOLDER}: left out {left_out} folders lune can't name");
                 unread.push(left);
@@ -123,12 +134,13 @@ pub(crate) fn found() -> Found {
 struct Owned {
     folders: Vec<Dir>,
     left_out: usize,
+    reserved: Vec<String>,
 }
 
 fn owned() -> Result<Owned, String> {
-    let Some(home) = env::var_os("HOME") else {
+    let Some(home) = env::var_os("HOME").filter(|home| Path::new(home).is_absolute()) else {
         return Err(format!(
-            "HOME is not set, so no clone in ~/{OWNED_FOLDER} is listed"
+            "HOME is not set to an absolute path, so no clone in ~/{OWNED_FOLDER} is listed"
         ));
     };
     let folder = Path::new(&home).join(OWNED_FOLDER);
@@ -138,14 +150,28 @@ fn owned() -> Result<Owned, String> {
             return Ok(Owned {
                 folders: Vec::new(),
                 left_out: 0,
+                reserved: Vec::new(),
             });
         }
         Err(error) => return Err(format!("{}: {error}", folder.display())),
     };
-    let (mut folders, mut left_out) = (Vec::new(), 0);
+    let (mut folders, mut left_out, mut reserved) = (Vec::new(), 0, Vec::new());
     for entry in entries {
-        let named = entry.ok().map(|entry| entry.path());
-        let named = named.as_deref().and_then(Path::to_str);
+        let Ok(entry) = entry else {
+            left_out += 1;
+            continue;
+        };
+        if let Some(name) = entry.file_name().to_str() {
+            if name == CLONING_FOLDER {
+                continue;
+            }
+            if is_reserved_owned_entry(name) {
+                reserved.push(name.to_owned());
+                continue;
+            }
+        }
+        let named = entry.path();
+        let named = named.to_str();
         let Some(path) = named.and_then(|path| Dir::parse(path).ok()) else {
             left_out += 1;
             continue;
@@ -160,11 +186,16 @@ fn owned() -> Result<Owned, String> {
         folders.push(path);
     }
     folders.sort_by(|one, other| one.as_str().cmp(other.as_str()));
+    reserved.sort();
     assert!(
         folders.len() <= OWNED_ENTRIES_MAX,
         "~/lune's folders stop at OWNED_ENTRIES_MAX"
     );
-    Ok(Owned { folders, left_out })
+    Ok(Owned {
+        folders,
+        left_out,
+        reserved,
+    })
 }
 
 struct Roots {

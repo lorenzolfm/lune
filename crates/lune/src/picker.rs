@@ -1187,10 +1187,10 @@ impl Picker {
         }
     }
 
-    fn github_found_on(&self, on: &Machine) -> &[GitHubRepository] {
+    fn github_found_on(&self, on: &Machine) -> Option<&repositories::FoundGitHub> {
         match self.github_lookups.get(on) {
-            Some(GitHubLookup::Listed(found)) => &found.repositories,
-            Some(GitHubLookup::Asking(_) | GitHubLookup::Failed(_)) | None => &[],
+            Some(GitHubLookup::Listed(found)) => Some(found),
+            Some(GitHubLookup::Asking(_) | GitHubLookup::Failed(_)) | None => None,
         }
     }
 
@@ -2631,12 +2631,9 @@ impl Picker {
                     };
                     rows.push(Row::plain(key, folder.to_string()));
                 }
-                rows.extend(github_rows(
-                    &fuzzy,
-                    term,
-                    on,
-                    self.github_found_on(on),
-                ));
+                if let Some(found) = self.github_found_on(on) {
+                    rows.extend(github_rows(&fuzzy, term, on, found));
+                }
                 (!rows.is_empty()).then_some((on, rows))
             });
             per_machine.collect()
@@ -2764,7 +2761,7 @@ impl Picker {
                             notes.extend(menu::wrap(why, width, error));
                         }
                         Some(GitHubLookup::Listed(found)) => {
-                            for why in &found.unread {
+                            for why in found.unread() {
                                 notes.extend(menu::wrap(why, width, error));
                             }
                         }
@@ -3733,12 +3730,9 @@ fn github_rows(
     fuzzy: &Fuzzy,
     term: &str,
     on: &Machine,
-    repositories: &[GitHubRepository],
+    found: &repositories::FoundGitHub,
 ) -> Vec<Row> {
-    assert!(
-        repositories.len() <= repositories::GITHUB_REPOSITORIES_MAX,
-        "GitHub rows stop at GITHUB_REPOSITORIES_MAX"
-    );
+    let repositories = found.repositories();
     let mut matched: Vec<Matched> = Vec::new();
     for (at, repository) in repositories.iter().enumerate() {
         let shown = repository.name_with_owner().to_string();
@@ -6326,7 +6320,7 @@ mod tests {
     fn gh_repo(owner: &str, name: &str, folder: &str, description: &str) -> GitHubRepository {
         GitHubRepository::new(
             lune_protocol::github::NameWithOwner::parse(owner, name).unwrap(),
-            ProjectName::parse(folder).unwrap(),
+            repositories::CloneFolder::parse(folder).unwrap(),
             description,
         )
     }
@@ -6357,10 +6351,7 @@ mod tests {
         picker.heard(Heard::GitHubRepositories {
             on: Machine::Local,
             ask: 1,
-            found: Ok(repositories::FoundGitHub {
-                repositories: vec![cdk],
-                unread: Vec::new(),
-            }),
+            found: Ok(repositories::FoundGitHub::new(vec![cdk], Vec::new())),
         });
         press(&mut picker, KeyCode::Tab);
         press(&mut picker, KeyCode::Tab);
@@ -6389,10 +6380,10 @@ mod tests {
         picker.heard(Heard::GitHubRepositories {
             on: Machine::Local,
             ask: 1,
-            found: Ok(repositories::FoundGitHub {
-                repositories: vec![cdk.clone(), fork],
-                unread: Vec::new(),
-            }),
+            found: Ok(repositories::FoundGitHub::new(
+                vec![cdk.clone(), fork],
+                Vec::new(),
+            )),
         });
 
         let all = rows(&picker);
@@ -6445,10 +6436,10 @@ mod tests {
         picker.heard(Heard::GitHubRepositories {
             on: nixos(),
             ask: 2,
-            found: Ok(repositories::FoundGitHub {
-                repositories: vec![remote_cdk.clone()],
-                unread: Vec::new(),
-            }),
+            found: Ok(repositories::FoundGitHub::new(
+                vec![remote_cdk.clone()],
+                Vec::new(),
+            )),
         });
         picker.heard(Heard::GitHubRepositories {
             on: Machine::Local,

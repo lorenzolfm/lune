@@ -18,6 +18,7 @@ use crate::mux::own::viewer::Unrelayed;
 use crate::projects::Failed;
 use crate::rebases::Unrebased;
 use crate::remote::{self, Destination};
+use crate::repositories::CloneError;
 use crate::{client, daemon};
 
 #[derive(Debug)]
@@ -39,6 +40,7 @@ pub(crate) enum DaemonError {
     Projects(Failed),
     Unready(Unready),
     WorktreeUnopened(WorktreeUnopened),
+    Clone(CloneError),
     CloneUnopened(CloneUnopened),
     Unrebased(Unrebased),
     Unfiled(Unfiled),
@@ -66,6 +68,7 @@ impl DaemonError {
             | DaemonError::ShowEnded(ShowEnded::Unkept(_))
             | DaemonError::Projects(Failed::NotKept(_) | Failed::Unwritten(_))
             | DaemonError::Unready(Unready::Failed(_))
+            | DaemonError::Clone(CloneError::Failed(_))
             | DaemonError::Unrebased(Unrebased::Refused(_))
             | DaemonError::Unfiled(Unfiled::Refused(_))
             | DaemonError::Unanswered(Unanswered::Refused(_))
@@ -79,7 +82,8 @@ impl DaemonError {
             | DaemonError::Projects(Failed::Gone(_))
             | DaemonError::Unready(Unready::Nowhere(_)) => ErrorCode::NotFound,
 
-            DaemonError::Projects(Failed::Nests(_)) => ErrorCode::AlreadyExists,
+            DaemonError::Projects(Failed::Nests(_))
+            | DaemonError::Clone(CloneError::AlreadyCloned(_)) => ErrorCode::AlreadyExists,
 
             DaemonError::Projects(Failed::Stale(_))
             | DaemonError::Unready(Unready::InDoubt(_))
@@ -155,6 +159,7 @@ impl fmt::Display for DaemonError {
             DaemonError::Projects(error) => write!(f, "{error}"),
             DaemonError::Unready(error) => write!(f, "{error}"),
             DaemonError::WorktreeUnopened(error) => write!(f, "{error}"),
+            DaemonError::Clone(error) => write!(f, "{error}"),
             DaemonError::CloneUnopened(error) => write!(f, "{error}"),
             DaemonError::Unrebased(error) => write!(f, "{error}"),
             DaemonError::Unfiled(error) => write!(f, "{error}"),
@@ -535,9 +540,44 @@ impl fmt::Display for WorktreeUnopened {
 impl std::error::Error for WorktreeUnopened {}
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StartError {
+    Change(ChangeError),
+    UnexpectedOutcome(String),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StartError::Change(error) => write!(f, "{error}"),
+            StartError::UnexpectedOutcome(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+impl From<InvalidRequest> for StartError {
+    fn from(invalid: InvalidRequest) -> StartError {
+        StartError::Change(invalid.into())
+    }
+}
+
+impl From<layouts::Stopped> for StartError {
+    fn from(stopped: layouts::Stopped) -> StartError {
+        StartError::Change(stopped.into())
+    }
+}
+
+impl From<Failed> for StartError {
+    fn from(failed: Failed) -> StartError {
+        StartError::Change(failed.into())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CloneUnopened {
     pub(crate) folder: Directory,
-    pub(crate) error: ChangeError,
+    pub(crate) error: StartError,
 }
 
 impl fmt::Display for CloneUnopened {
@@ -638,6 +678,7 @@ daemon_error_from! {
     Failed => Projects,
     Unready => Unready,
     WorktreeUnopened => WorktreeUnopened,
+    CloneError => Clone,
     CloneUnopened => CloneUnopened,
     Unrebased => Unrebased,
     Unfiled => Unfiled,
