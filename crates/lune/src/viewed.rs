@@ -531,12 +531,24 @@ impl Layout {
         (Some(key) != self.runs_in).then_some(key)
     }
 
+    fn phone_held_size(&self, view: &View) -> Option<Size> {
+        match view.found {
+            Found::Key { key, phone_size } if Some(key) != self.runs_in => phone_size,
+            Found::Key { .. }
+            | Found::Lost
+            | Found::Looking
+            | Found::Welcome
+            | Found::Browser { .. }
+            | Found::Review => None,
+        }
+    }
+
     fn phone_controlled(&self) -> Option<ViewId> {
         if self.awaiting.is_some() {
             return None;
         }
         let focused = self.laid().and_then(Laid::focused)?;
-        focused.phone_size.map(|_| focused.id)
+        self.phone_held_size(focused).map(|_| focused.id)
     }
 
     fn typing(&self) -> Typing {
@@ -546,14 +558,17 @@ impl Layout {
         let Some(focused) = self.laid().and_then(Laid::focused) else {
             return Typing::Later;
         };
-        if focused.phone_size.is_some() {
-            return Typing::Never;
-        }
         match &focused.found {
-            Found::Key(key) if Some(*key) == self.runs_in => Typing::Never,
-            Found::Key(key) => Typing::Into(*key),
+            Found::Key {
+                key,
+                phone_size: None,
+            } if Some(*key) != self.runs_in => Typing::Into(*key),
             Found::Looking => Typing::Later,
-            Found::Lost | Found::Welcome | Found::Browser { .. } | Found::Review => Typing::Never,
+            Found::Key { .. }
+            | Found::Lost
+            | Found::Welcome
+            | Found::Browser { .. }
+            | Found::Review => Typing::Never,
         }
     }
 
@@ -747,7 +762,9 @@ impl Layout {
             return LaidOut::Ignored;
         }
         if self.focused() != laid.focused().map(|view| view.id)
-            || laid.focused().is_some_and(|view| view.phone_size.is_some())
+            || laid
+                .focused()
+                .is_some_and(|view| self.phone_held_size(view).is_some())
         {
             self.pointer = Pointer::Free;
             if matches!(self.closing, Closing::Armed { .. }) {
@@ -871,7 +888,7 @@ impl Layout {
                         .get(&view.id)
                         .map_or_else(|| review::TAB.to_owned(), ReviewPane::tab_label)
                 }),
-            Found::Key(_) | Found::Lost | Found::Looking => self
+            Found::Key { .. } | Found::Lost | Found::Looking => self
                 .titles
                 .get(&view.id)
                 .map(String::as_str)
@@ -927,7 +944,7 @@ impl Layout {
             return Moused::Focus(under);
         }
         if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
-            && view.phone_size.is_some()
+            && self.phone_held_size(view).is_some()
         {
             let inner = screen_rect(view_rect(Rect::default(), placed));
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -1125,10 +1142,10 @@ impl Layout {
         let focused = self.focused();
         let selection = self.pointer.selection();
         let pointed = hover.and_then(|at| self.pointed(at));
-        let drawn_views: Vec<(ViewId, Found, Option<Size>, Placed)> = self
+        let drawn_views: Vec<(ViewId, Found, Placed)> = self
             .drawn()
             .into_iter()
-            .map(|(view, placed)| (view.id, view.found.clone(), view.phone_size, placed))
+            .map(|(view, placed)| (view.id, view.found.clone(), placed))
             .collect();
         assert!(
             drawn_views.len() <= LAYOUT_VIEWS_MAX,
@@ -1137,7 +1154,7 @@ impl Layout {
         let mut cursor = None;
         let mut overlays = Vec::new();
         let mut review_slot = 0u32;
-        for (view_id, view_found, phone_size, placed) in drawn_views {
+        for (view_id, view_found, placed) in drawn_views {
             let mine = Some(view_id) == focused;
             let outer = view_rect(views, placed);
             let edge = if mine {
@@ -1179,8 +1196,8 @@ impl Layout {
                 continue;
             }
             let said = match &view_found {
-                Found::Key(key) if Some(*key) == self.runs_in => HERE,
-                Found::Key(key) => {
+                Found::Key { key, .. } if Some(*key) == self.runs_in => HERE,
+                Found::Key { key, phone_size } => {
                     if let Some(screen) = self.screens.get(key) {
                         let lit =
                             |span: Option<Selection>| span.filter(|_| mine && phone_size.is_none());
@@ -1189,7 +1206,7 @@ impl Layout {
                             cursor = drawn;
                         }
                     }
-                    if let Some(phone_size) = phone_size {
+                    if let Some(phone_size) = *phone_size {
                         draw_phone_overlay(buffer, seen, phone_size, mine);
                     }
                     continue;
@@ -1949,7 +1966,7 @@ impl Viewed {
     pub fn focused_view(&self) -> Option<FocusedView> {
         let view = self.layout.laid()?.focused()?;
         Some(match &view.found {
-            Found::Key(key) => FocusedView::Terminal {
+            Found::Key { key, .. } => FocusedView::Terminal {
                 id: view.id,
                 key: Some(*key),
             },
@@ -4789,6 +4806,47 @@ diff --git a/src/lib.rs b/src/lib.rs
             one_row_button,
             Rect::new(0, 0, u16::try_from(PHONE_TAKE_BACK.width()).unwrap(), 1),
             "a single-row compact pane sizes the take-back hit area to the button width"
+        );
+
+        let mut hosted = Layout::new(worktree(1), Some(key(1)));
+        let mut hosted_view = view(11, (0, 0, 40, 12), Some(1));
+        hosted_view.phone_size = Some(show_request::Size {
+            columns: 42,
+            rows: 20,
+        });
+        let laid_hosted = Laid::heard(show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 40,
+                rows: 12,
+            }),
+            views: vec![hosted_view],
+            shown: Some(show_response::laid::Shown::Tiled(11)),
+            version: None,
+        })
+        .unwrap();
+        assert_eq!(hosted.laid_out(laid_hosted), LaidOut::Shown);
+        assert!(
+            hosted.phone_controlled().is_none(),
+            "lune's own host terminal is not phone-controlled"
+        );
+        assert_eq!(
+            hosted.moused(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: button.x,
+                    row: button.y + TAB_BAR_ROWS,
+                    modifiers: KeyModifiers::empty(),
+                },
+                Spot {
+                    column: button.x,
+                    row: button.y + TAB_BAR_ROWS,
+                },
+                40,
+                None,
+            ),
+            Moused::Nothing,
+            "clicking on lune's own host terminal does not hit an undrawn take-back button"
         );
     }
 }

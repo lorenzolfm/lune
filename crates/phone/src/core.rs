@@ -27,7 +27,7 @@ use crate::api::change_projects_request::{
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
 use crate::model::{FlowControl, Telling, TerminalKey};
-use crate::terminal::{SizeHold, TerminalView};
+use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Refusals, Unanswered};
 use crate::verbs::{
     Answer, Filed, Goes, Heard, IssueRepository, Landed, Listed, Marked, Order, Plan, Pruned,
@@ -556,15 +556,15 @@ impl Core {
         TerminalView::open(self.rpc.clone(), &self.handle, on, terminal)
     }
 
+    #[must_use]
     pub fn hold_size(
         &self,
         on: Option<String>,
         terminal: &TerminalKey,
-        columns: u16,
-        rows: u16,
-    ) -> Result<Arc<SizeHold>, Unanswered> {
+        size: &TerminalSize,
+    ) -> Arc<SizeHold> {
         let on = self::on(on);
-        SizeHold::open(self.rpc.clone(), &self.handle, on, terminal, columns, rows)
+        SizeHold::open(self.rpc.clone(), &self.handle, on, terminal, size.domain())
     }
 
     pub async fn waiting(

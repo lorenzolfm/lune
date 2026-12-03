@@ -1,5 +1,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub use lune_domain::projects::layout::SIDE_MAX;
+use lune_domain::projects::{Side, Size};
 use lune_protocol::grapheme::Grapheme;
 use lune_protocol::moonlight;
 use lune_protocol::mux::v1 as mux;
@@ -18,8 +20,6 @@ pub const SAID_HELD: usize = 256;
 
 pub const SIZE_SAID_HELD: usize = 64;
 
-pub const SIDE_MAX: u16 = 1000;
-
 const FIRST_WORDS: usize = 2;
 
 const HOLD_EVENTS_MAX: usize = 2;
@@ -34,9 +34,48 @@ const _: () = assert!(HOLD_TRANSITIONS_MAX == HOLD_EVENTS_MAX + 1);
 
 const CLOSED: &str = "the phone closed this terminal";
 
-const SIZE_RELEASED: &str = "the phone released this terminal's size";
-
 const HELD: &str = "the view holds the sender of what it is shown";
+
+#[uniffi::export]
+#[must_use]
+pub fn terminal_side_max() -> u16 {
+    SIDE_MAX
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Object)]
+#[uniffi::export(Eq, Hash)]
+pub struct TerminalSize(Size);
+
+#[uniffi::export]
+impl TerminalSize {
+    #[uniffi::constructor]
+    pub fn new(columns: u16, rows: u16) -> Result<Arc<TerminalSize>, Unanswered> {
+        TerminalSize::of(columns, rows).map(Arc::new)
+    }
+
+    #[must_use]
+    pub fn columns(&self) -> u16 {
+        self.0.columns.get()
+    }
+
+    #[must_use]
+    pub fn rows(&self) -> u16 {
+        self.0.rows.get()
+    }
+}
+
+impl TerminalSize {
+    pub fn of(columns: u16, rows: u16) -> Result<TerminalSize, Unanswered> {
+        Size::of(columns.into(), rows.into())
+            .map(TerminalSize)
+            .map_err(|why| Unanswered::refused(format!("size: {why}")))
+    }
+
+    #[must_use]
+    pub(crate) fn domain(self) -> Size {
+        self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct Rgb {
@@ -452,35 +491,18 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
     Ok(Row { runs })
 }
 
-fn side(what: &str, count: u32) -> Result<u16, String> {
-    let fits = u16::try_from(count)
-        .ok()
-        .filter(|side| (1..=SIDE_MAX).contains(side));
-    fits.ok_or_else(|| format!("a frame's {what} are {count}"))
+fn frame_size(size: Option<mux::Size>) -> Result<Size, String> {
+    let size = size.ok_or("a frame has no size")?;
+    let columns = Side::of("columns", size.columns)
+        .map_err(|_| format!("a frame's columns are {}", size.columns))?;
+    let rows =
+        Side::of("rows", size.rows).map_err(|_| format!("a frame's rows are {}", size.rows))?;
+    Ok(Size { columns, rows })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Size {
-    width: u16,
-    height: u16,
-}
-
-impl Size {
-    fn of(size: Option<mux::Size>) -> Result<Size, String> {
-        let size = size.ok_or("a frame has no size")?;
-        Ok(Size {
-            width: side("columns", size.columns)?,
-            height: side("rows", size.rows)?,
-        })
-    }
-
-    fn shown(grid: &Grid) -> Size {
-        let height = u16::try_from(grid.rows.len()).expect("a grid has at most SIDE_MAX rows");
-        Size {
-            width: grid.width,
-            height,
-        }
-    }
+fn shown_size(grid: &Grid) -> Size {
+    let rows = u32::try_from(grid.rows.len()).expect("a grid has at most SIDE_MAX rows");
+    Size::of(u32::from(grid.width), rows).expect("a shown grid has a valid size")
 }
 
 enum Seen {
@@ -508,7 +530,8 @@ impl Painter {
                 frame.terminal
             ));
         }
-        let size = Size::of(frame.size)?;
+        let size = frame_size(frame.size)?;
+        let (width, height) = size.get();
         let (scrolled_back, scrollback) = (frame.scrolled_back, frame.scrollback);
         if scrolled_back > scrollback {
             return Err(format!(
@@ -521,17 +544,12 @@ impl Painter {
             .transpose()?;
         match frame.rows.ok_or("a frame has no rows")? {
             mux::frame::Rows::Whole(mux::Whole { lines }) => {
-                if lines.len() != usize::from(size.height) {
-                    return Err(format!(
-                        "a frame of {} rows has {}",
-                        size.height,
-                        lines.len()
-                    ));
+                if lines.len() != usize::from(height) {
+                    return Err(format!("a frame of {height} rows has {}", lines.len()));
                 }
-                let rows = lines.into_iter().map(|line| row(line, size.width));
+                let rows = lines.into_iter().map(|line| row(line, width));
                 let rows = rows.collect::<Result<_, _>>()?;
                 let (foreground, background) = (MOONLIGHT.foreground, MOONLIGHT.background);
-                let width = size.width;
                 let grid = Grid {
                     width,
                     rows,
@@ -545,15 +563,14 @@ impl Painter {
             }
             mux::frame::Rows::Changed(mux::Changed { rows }) => {
                 let grid = match seen {
-                    Seen::Shown(grid) if Size::shown(grid) == size => grid,
+                    Seen::Shown(grid) if shown_size(grid) == size => grid,
                     Seen::Opening | Seen::Shown(_) | Seen::Ended(_) => {
-                        let Size { width, height } = size;
                         return Err(format!(
                             "a frame changes rows of a {width}x{height} screen the phone has not seen whole"
                         ));
                     }
                 };
-                let mut changed = vec![false; usize::from(size.height)];
+                let mut changed = vec![false; usize::from(height)];
                 let mut rows_painted = Vec::new();
                 for mux::Row { index, line } in rows {
                     let at = usize::try_from(index).ok().filter(|at| *at < changed.len());
@@ -561,10 +578,8 @@ impl Painter {
                     if std::mem::replace(&mut changed[at], true) {
                         return Err(format!("a frame changes row {index} twice"));
                     }
-                    rows_painted.push((
-                        at,
-                        row(line.ok_or("a row of a frame has no line")?, size.width)?,
-                    ));
+                    rows_painted
+                        .push((at, row(line.ok_or("a row of a frame has no line")?, width)?));
                 }
                 for (at, row) in rows_painted {
                     grid.rows[at] = row;
@@ -578,6 +593,7 @@ impl Painter {
 }
 
 fn cursor_of(cursor: &mux::Cursor, size: Size) -> Result<Cursor, String> {
+    let (width, height) = size.get();
     let off = || {
         format!(
             "the cursor is off the frame, at {}:{}",
@@ -586,11 +602,11 @@ fn cursor_of(cursor: &mux::Cursor, size: Size) -> Result<Cursor, String> {
     };
     let row = u16::try_from(cursor.row)
         .ok()
-        .filter(|row| *row < size.height)
+        .filter(|row| *row < height)
         .ok_or_else(off)?;
     let column = u16::try_from(cursor.column)
         .ok()
-        .filter(|column| *column < size.width)
+        .filter(|column| *column < width)
         .ok_or_else(off)?;
     let shape = match mux::CursorShape::try_from(cursor.shape) {
         Ok(mux::CursorShape::Bar) => CursorShape::Bar,
@@ -864,22 +880,25 @@ impl Drop for TerminalView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum SizeEvent {
-    Held,
+pub enum HoldEnd {
     TakenBack,
     Closed,
     Unsupported,
+    Released,
     Lost { why: String },
     Refused { why: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum HoldEnd {
-    TakenBack,
-    Closed,
-    Unsupported,
-    Lost { why: String },
-    Refused { why: String },
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum HoldStart {
+    Held,
+    Ended { end: HoldEnd },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum HoldResize {
+    Sent,
+    Ended,
 }
 
 impl HoldEnd {
@@ -902,16 +921,6 @@ impl HoldEnd {
             why: Unanswered::unread(why).why().to_owned(),
         }
     }
-
-    fn event(&self) -> SizeEvent {
-        match self {
-            HoldEnd::TakenBack => SizeEvent::TakenBack,
-            HoldEnd::Closed => SizeEvent::Closed,
-            HoldEnd::Unsupported => SizeEvent::Unsupported,
-            HoldEnd::Lost { why } => SizeEvent::Lost { why: why.clone() },
-            HoldEnd::Refused { why } => SizeEvent::Refused { why: why.clone() },
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -921,37 +930,11 @@ enum HoldSeen {
     Ended(HoldEnd),
 }
 
-fn validated_side(what: &str, count: u16) -> Result<u16, Unanswered> {
-    if (1..=SIDE_MAX).contains(&count) {
-        Ok(count)
-    } else {
-        Err(Unanswered::refused(format!("a size's {what} are {count}")))
-    }
-}
-
-fn validated_size(columns: u16, rows: u16) -> Result<Size, Unanswered> {
-    let width = validated_side("columns", columns)?;
-    let height = validated_side("rows", rows)?;
-    assert!(
-        (1..=SIDE_MAX).contains(&width),
-        "columns fit within SIDE_MAX"
-    );
-    assert!((1..=SIDE_MAX).contains(&height), "rows fit within SIDE_MAX");
-    Ok(Size { width, height })
-}
-
 fn api_size(size: Size) -> show_request::Size {
-    assert!(
-        (1..=SIDE_MAX).contains(&size.width),
-        "columns fit within SIDE_MAX"
-    );
-    assert!(
-        (1..=SIDE_MAX).contains(&size.height),
-        "rows fit within SIDE_MAX"
-    );
+    let (columns, rows) = size.get();
     show_request::Size {
-        columns: size.width.into(),
-        rows: size.height.into(),
+        columns: columns.into(),
+        rows: rows.into(),
     }
 }
 
@@ -1035,10 +1018,8 @@ impl SizeHold {
         handle: &Handle,
         on: Option<api::On>,
         key: &TerminalKey,
-        columns: u16,
-        rows: u16,
-    ) -> Result<Arc<SizeHold>, Unanswered> {
-        let size = validated_size(columns, rows)?;
+        size: Size,
+    ) -> Arc<SizeHold> {
         let (says, heard) = mpsc::channel(SIZE_SAID_HELD);
         let hello = hold_size_request::Hello {
             on,
@@ -1063,46 +1044,58 @@ impl SizeHold {
                 .take();
             hold_ended(&telling, end);
         });
-        Ok(Arc::new(SizeHold {
+        Arc::new(SizeHold {
             active,
             tell,
             seen: tokio::sync::Mutex::new(seen),
             reading,
-        }))
+        })
     }
 }
 
 #[uniffi::export]
 impl SizeHold {
-    pub async fn next(&self) -> SizeEvent {
+    pub async fn started(&self) -> HoldStart {
         let mut seen = self.seen.lock().await;
-        let mut woken = false;
         for _ in 0..HOLD_TRANSITIONS_MAX {
             {
                 let now = seen.borrow_and_update();
                 match &*now {
-                    HoldSeen::Ended(end) => return end.event(),
-                    HoldSeen::Held if woken || now.has_changed() => return SizeEvent::Held,
-                    HoldSeen::Opening | HoldSeen::Held => {}
+                    HoldSeen::Opening => {}
+                    HoldSeen::Held => return HoldStart::Held,
+                    HoldSeen::Ended(end) => return HoldStart::Ended { end: end.clone() },
                 }
             }
             seen.changed().await.expect(HELD);
-            woken = true;
         }
-        unreachable!("HoldSeen transitions at most twice")
+        unreachable!("HoldSeen leaves Opening in one transition")
     }
 
-    pub fn resize(&self, columns: u16, rows: u16) -> Result<(), Unanswered> {
-        if let HoldSeen::Ended(_) = *self.tell.borrow() {
-            return Err(Unanswered::refused("the terminal's size is held no more"));
+    pub async fn ended(&self) -> HoldEnd {
+        let mut seen = self.seen.lock().await;
+        for _ in 0..HOLD_TRANSITIONS_MAX {
+            {
+                let now = seen.borrow_and_update();
+                if let HoldSeen::Ended(end) = &*now {
+                    return end.clone();
+                }
+            }
+            seen.changed().await.expect(HELD);
         }
-        let size = validated_size(columns, rows)?;
+        unreachable!("HoldSeen reaches Ended in at most two transitions")
+    }
+
+    pub fn resize(&self, size: &TerminalSize) -> Result<HoldResize, Unanswered> {
+        if let HoldSeen::Ended(_) = *self.tell.borrow() {
+            return Ok(HoldResize::Ended);
+        }
+        let size = size.domain();
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(active) = active.as_mut() else {
-            return Err(Unanswered::refused("the terminal's size is held no more"));
+            return Ok(HoldResize::Ended);
         };
         if active.last == size {
-            return Ok(());
+            return Ok(HoldResize::Sent);
         }
         let word = api::HoldSizeRequest {
             event: Some(hold_size_request::Event::Size(api_size(size))),
@@ -1110,15 +1103,12 @@ impl SizeHold {
         match active.says.try_send(word) {
             Ok(()) => {
                 active.last = size;
-                assert_eq!(active.last, size, "sent resize updates last size");
-                Ok(())
+                Ok(HoldResize::Sent)
             }
             Err(mpsc::error::TrySendError::Full(_)) => Err(Unanswered::refused(format!(
                 "{SIZE_SAID_HELD} sizes to luned wait already"
             ))),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(Unanswered::refused("the terminal's size is held no more"))
-            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Ok(HoldResize::Ended),
         }
     }
 
@@ -1129,12 +1119,7 @@ impl SizeHold {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         self.reading.abort();
-        hold_ended(
-            &self.tell,
-            HoldEnd::Lost {
-                why: SIZE_RELEASED.to_owned(),
-            },
-        );
+        hold_ended(&self.tell, HoldEnd::Released);
     }
 }
 
@@ -1680,17 +1665,14 @@ mod tests {
 
     #[test]
     fn size_hold_validates_deduplicates_resizes_and_reports_held_then_end() {
-        assert!(validated_size(0, 24).is_err());
-        assert!(validated_size(80, 0).is_err());
-        assert!(validated_size(SIDE_MAX + 1, 24).is_err());
-        assert!(validated_size(80, SIDE_MAX + 1).is_err());
-        assert_eq!(
-            validated_size(42, 20).unwrap(),
-            Size {
-                width: 42,
-                height: 20,
-            }
-        );
+        assert!(TerminalSize::of(0, 24).is_err());
+        assert!(TerminalSize::of(80, 0).is_err());
+        assert!(TerminalSize::of(SIDE_MAX + 1, 24).is_err());
+        assert!(TerminalSize::of(80, SIDE_MAX + 1).is_err());
+        let initial = TerminalSize::of(42, 20).unwrap();
+        assert_eq!((initial.columns(), initial.rows()), (42, 20));
+        let resized = TerminalSize::of(50, 25).unwrap();
+        let after_end = TerminalSize::of(60, 30).unwrap();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1703,21 +1685,18 @@ mod tests {
         let hold = SizeHold {
             active: Arc::new(Mutex::new(Some(ActiveHold {
                 says,
-                last: Size {
-                    width: 42,
-                    height: 20,
-                },
+                last: initial.domain(),
             }))),
             tell: Arc::clone(&tell),
             seen: tokio::sync::Mutex::new(seen),
             reading,
         };
-        hold.resize(42, 20).unwrap();
+        assert_eq!(hold.resize(&initial).unwrap(), HoldResize::Sent);
         assert!(
             heard.try_recv().is_err(),
             "an unchanged size sends nothing over the wire"
         );
-        hold.resize(50, 25).unwrap();
+        assert_eq!(hold.resize(&resized).unwrap(), HoldResize::Sent);
         let sent = heard.try_recv().unwrap();
         assert_eq!(
             sent.event,
@@ -1726,19 +1705,32 @@ mod tests {
                 rows: 25,
             }))
         );
-        assert!(matches!(
-            hold.resize(0, 25),
-            Err(Unanswered::Refused { .. })
-        ));
 
         tell.send_replace(HoldSeen::Held);
-        assert_eq!(runtime.block_on(hold.next()), SizeEvent::Held);
+        assert_eq!(runtime.block_on(hold.started()), HoldStart::Held);
         hold_ended(&tell, HoldEnd::TakenBack);
-        assert_eq!(runtime.block_on(hold.next()), SizeEvent::TakenBack);
-        assert_eq!(runtime.block_on(hold.next()), SizeEvent::TakenBack);
-        assert!(matches!(
-            hold.resize(60, 30),
-            Err(Unanswered::Refused { .. })
-        ));
+        assert_eq!(runtime.block_on(hold.ended()), HoldEnd::TakenBack);
+        assert_eq!(runtime.block_on(hold.ended()), HoldEnd::TakenBack);
+        assert_eq!(hold.resize(&after_end).unwrap(), HoldResize::Ended);
+
+        let (says2, _heard2) = mpsc::channel(SIZE_SAID_HELD);
+        let (tell2, seen2) = watch::channel(HoldSeen::Opening);
+        let released = SizeHold {
+            active: Arc::new(Mutex::new(Some(ActiveHold {
+                says: says2,
+                last: initial.domain(),
+            }))),
+            tell: Arc::new(tell2),
+            seen: tokio::sync::Mutex::new(seen2),
+            reading: runtime.spawn(async {}),
+        };
+        released.release();
+        assert_eq!(
+            runtime.block_on(released.started()),
+            HoldStart::Ended {
+                end: HoldEnd::Released
+            }
+        );
+        assert_eq!(runtime.block_on(released.ended()), HoldEnd::Released);
     }
 }

@@ -19,6 +19,40 @@ private struct Viewing: Equatable {
     let active: Bool
 }
 
+private enum SizeMode {
+    case wantPhone
+    case opening(SizeHold)
+    case holding(SizeHold)
+    case desktop(notice: String?)
+    case unsupported
+
+    var wantsPhone: Bool {
+        switch self {
+        case .wantPhone, .opening, .holding: true
+        case .desktop, .unsupported: false
+        }
+    }
+
+    var isHolding: Bool { if case .holding = self { true } else { false } }
+
+    var activeHold: SizeHold? {
+        switch self {
+        case .opening(let hold), .holding(let hold): hold
+        case .wantPhone, .desktop, .unsupported: nil
+        }
+    }
+
+    var notice: String? { if case .desktop(let notice) = self { notice } else { nil } }
+
+    var toggled: SizeMode? {
+        switch self {
+        case .wantPhone, .opening, .holding: .desktop(notice: nil)
+        case .desktop: .wantPhone
+        case .unsupported: nil
+        }
+    }
+}
+
 private struct SizeHolding: Equatable {
     let opens: UInt64
     let active: Bool
@@ -36,19 +70,11 @@ struct TerminalPage: View {
     @State private var ctrl = false
     @State private var keystrokes: UInt64 = 0
     @State private var size = TerminalFont.readable
-    @State private var viewport: CellSize?
-    @State private var wantPhoneSize = true
-    @State private var sizeUnsupported = false
-    @State private var sizeHold: SizeHold?
-    @State private var sizeNotice: String?
+    @State private var viewport: TerminalSize?
+    @State private var sizeMode = SizeMode.wantPhone
     @State private var failed: String?
 
-    private var isShown: Bool {
-        if case .shown = seeing {
-            return true
-        }
-        return false
-    }
+    private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
     var body: some View {
         content
@@ -56,14 +82,13 @@ struct TerminalPage: View {
             .navigationTitle(place.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if !sizeUnsupported, isShown {
+                if isShown, let next = sizeMode.toggled {
                     Button {
-                        sizeNotice = nil
-                        wantPhoneSize.toggle()
+                        sizeMode = next
                     } label: {
                         Label(
-                            wantPhoneSize ? "Desktop size" : "Fit phone",
-                            systemImage: wantPhoneSize ? "desktopcomputer" : "iphone")
+                            sizeMode.wantsPhone ? "Desktop size" : "Fit phone",
+                            systemImage: sizeMode.wantsPhone ? "desktopcomputer" : "iphone")
                     }
                 }
             }
@@ -77,17 +102,14 @@ struct TerminalPage: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Palette.surface)
                     }
-                    if let sizeNotice {
+                    if let notice = sizeMode.notice {
                         HStack {
-                            Text(sizeNotice)
+                            Text(notice)
                                 .font(.caption)
                                 .foregroundStyle(Palette.mute)
                             Spacer()
-                            Button("Fit phone") {
-                                sizeNotice = nil
-                                wantPhoneSize = true
-                            }
-                            .font(.caption.bold())
+                            Button("Fit phone") { sizeMode = .wantPhone }
+                                .font(.caption.bold())
                         }
                         .padding(.horizontal)
                         .padding(.vertical, 6)
@@ -106,21 +128,15 @@ struct TerminalPage: View {
             .onAppear { luned.saw(place.terminal) }
             .onDisappear { luned.saw(place.terminal) }
             .onChange(of: viewport) { _, updated in
-                guard let updated, let hold = sizeHold else { return }
-                said { try hold.resize(columns: updated.columns, rows: updated.rows) }
+                guard let updated, case .holding(let hold) = sizeMode else { return }
+                resizeHold(hold, to: updated)
             }
-            .task(id: Viewing(opens: opens, active: phase == .active)) {
-                await show()
-            }
+            .task(id: Viewing(opens: opens, active: phase == .active)) { await show() }
             .task(
                 id: SizeHolding(
-                    opens: opens,
-                    active: phase == .active,
-                    wanted: wantPhoneSize,
+                    opens: opens, active: phase == .active, wanted: sizeMode.wantsPhone,
                     ready: isShown && viewport != nil)
-            ) {
-                await holdSize()
-            }
+            ) { await holdSize() }
     }
 
     @ViewBuilder
@@ -131,7 +147,7 @@ struct TerminalPage: View {
         case .shown(let grid, let view):
             TerminalScreen(
                 grid: grid, size: $size, typing: $typing, viewport: $viewport,
-                holdingSize: sizeHold != nil, input: input(into: view))
+                holdingSize: sizeMode.isHolding, input: input(into: view))
         case .paused(let grid):
             TerminalScreen(
                 grid: grid, size: $size, typing: $typing, viewport: $viewport,
@@ -151,65 +167,73 @@ struct TerminalPage: View {
         }
     }
 
-    private static let sizeHoldEventsMax = 2
-
     private func holdSize() async {
-        guard phase == .active, wantPhoneSize, !sizeUnsupported, isShown, let cells = viewport
+        guard phase == .active, sizeMode.wantsPhone, isShown, let cells = viewport
         else { return }
         guard let hold = openSizeHold(cells) else { return }
-        sizeHold = hold
-        sizeNotice = nil
+        sizeMode = .opening(hold)
         defer {
             hold.release()
-            if sizeHold === hold {
-                sizeHold = nil
+            if sizeMode.activeHold === hold {
+                sizeMode = .wantPhone
             }
         }
-        for _ in 0..<TerminalPage.sizeHoldEventsMax {
-            guard !Task.isCancelled else { return }
-            let event = await withTaskCancellationHandler {
-                await hold.next()
-            } onCancel: {
-                hold.release()
+        let started = await withTaskCancellationHandler {
+            await hold.started()
+        } onCancel: {
+            hold.release()
+        }
+        guard !Task.isCancelled else { return }
+        switch started {
+        case .held:
+            sizeMode = .holding(hold)
+            if let latest = viewport {
+                resizeHold(hold, to: latest)
             }
-            guard !Task.isCancelled else { return }
-            if case .held = event {
-                if let latest = viewport {
-                    said { try hold.resize(columns: latest.columns, rows: latest.rows) }
-                }
-                continue
-            }
-            endSizeHold(event)
+        case .ended(let end):
+            endSizeHold(end)
             return
         }
-        preconditionFailure("SizeHold emitted more than \(TerminalPage.sizeHoldEventsMax) events")
+        let end = await withTaskCancellationHandler {
+            await hold.ended()
+        } onCancel: {
+            hold.release()
+        }
+        guard !Task.isCancelled else { return }
+        endSizeHold(end)
     }
 
-    private func openSizeHold(_ cells: CellSize) -> SizeHold? {
+    private func openSizeHold(_ cells: TerminalSize) -> SizeHold? {
         do {
-            return try luned.holdSize(
-                place.terminal, columns: cells.columns, rows: cells.rows)
+            return try luned.holdSize(place.terminal, size: cells)
         } catch {
-            wantPhoneSize = false
+            sizeMode = .desktop(notice: nil)
             failed = reason(error)
             return nil
         }
     }
 
-    private func endSizeHold(_ event: SizeEvent) {
-        switch event {
-        case .held:
-            preconditionFailure("endSizeHold handles only terminal SizeEvents")
+    private func resizeHold(_ hold: SizeHold, to cells: TerminalSize) {
+        said {
+            switch try hold.resize(size: cells) {
+            case .sent, .ended:
+                break
+            }
+        }
+    }
+
+    private func endSizeHold(_ end: HoldEnd) {
+        switch end {
         case .takenBack:
-            wantPhoneSize = false
-            sizeNotice = "Desktop took back control"
+            sizeMode = .desktop(notice: "Desktop took back control")
         case .unsupported:
-            sizeUnsupported = true
-            wantPhoneSize = false
+            sizeMode = .unsupported
         case .closed:
+            sizeMode = .desktop(notice: nil)
+        case .released:
             break
         case .lost(let why), .refused(let why):
-            wantPhoneSize = false
+            sizeMode = .desktop(notice: nil)
             failed = why
         }
     }

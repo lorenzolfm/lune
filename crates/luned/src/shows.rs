@@ -136,11 +136,16 @@ fn cells(rect: Rect) -> u64 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Found {
-    Key(TerminalKey),
+    Key {
+        key: TerminalKey,
+        phone_size: Option<Size>,
+    },
     Lost,
     Looking,
     Welcome,
-    Browser { url: Option<BrowserUrl> },
+    Browser {
+        url: Option<BrowserUrl>,
+    },
     Review,
 }
 
@@ -149,14 +154,25 @@ pub struct View {
     pub id: ViewId,
     pub rect: Rect,
     pub found: Found,
-    pub phone_size: Option<Size>,
 }
 
 impl View {
     #[must_use]
     pub fn key(&self) -> Option<TerminalKey> {
         match &self.found {
-            Found::Key(key) => Some(*key),
+            Found::Key { key, .. } => Some(*key),
+            Found::Lost
+            | Found::Looking
+            | Found::Welcome
+            | Found::Browser { .. }
+            | Found::Review => None,
+        }
+    }
+
+    #[must_use]
+    pub fn phone_size(&self) -> Option<Size> {
+        match &self.found {
+            Found::Key { phone_size, .. } => *phone_size,
             Found::Lost
             | Found::Looking
             | Found::Welcome
@@ -344,38 +360,41 @@ fn heard_view(view: show_response::View) -> Result<View, String> {
     if columns <= 2 * FRAME_CELLS || rows <= 2 * FRAME_CELLS {
         return Err(format!("view {id} has no room inside its frame"));
     }
-    let found = match view
-        .found
-        .ok_or_else(|| format!("view {id} is found nowhere"))?
-    {
-        Said::Key(key) => Found::Key(TerminalKey::of(&key)?),
-        Said::Lost(()) => Found::Lost,
-        Said::Looking(()) => Found::Looking,
-        Said::Welcome(()) => Found::Welcome,
-        Said::Browser(browser) => {
-            let url = browser
-                .url
-                .as_deref()
-                .map(BrowserUrl::parse)
-                .transpose()
-                .map_err(|why| format!("view {id}: {why}"))?;
-            Found::Browser { url }
-        }
-        Said::Review(()) => Found::Review,
-    };
     let phone_size = view
         .phone_size
         .map(|size| Size::of(size.columns, size.rows).map_err(|why| format!("view {id}: {why}")))
         .transpose()?;
-    if phone_size.is_some() && !matches!(found, Found::Key(_)) {
-        return Err(format!("view {id} has a phone size without a terminal"));
-    }
-    Ok(View {
-        id,
-        rect,
-        found,
-        phone_size,
-    })
+    let found = match view
+        .found
+        .ok_or_else(|| format!("view {id} is found nowhere"))?
+    {
+        Said::Key(key) => Found::Key {
+            key: TerminalKey::of(&key)?,
+            phone_size,
+        },
+        other => {
+            if phone_size.is_some() {
+                return Err(format!("view {id} has a phone size without a terminal"));
+            }
+            match other {
+                Said::Lost(()) => Found::Lost,
+                Said::Looking(()) => Found::Looking,
+                Said::Welcome(()) => Found::Welcome,
+                Said::Browser(browser) => {
+                    let url = browser
+                        .url
+                        .as_deref()
+                        .map(BrowserUrl::parse)
+                        .transpose()
+                        .map_err(|why| format!("view {id}: {why}"))?;
+                    Found::Browser { url }
+                }
+                Said::Review(()) => Found::Review,
+                Said::Key(_) => unreachable!("live terminal handled above"),
+            }
+        }
+    };
+    Ok(View { id, rect, found })
 }
 
 fn tiles(views: &[View], size: Size, shows: Shows) -> Result<(), String> {
@@ -1071,7 +1090,7 @@ mod tests {
         });
         let read = Laid::heard(laid(vec![held], Some(tiled(1)))).unwrap();
         assert_eq!(
-            read.focused().unwrap().phone_size,
+            read.focused().unwrap().phone_size(),
             Some(Size::of(42, 20).unwrap())
         );
 

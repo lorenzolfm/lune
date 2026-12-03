@@ -3,9 +3,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    At, Came, Core, Found, Framed, Grid, Held, KeyName, Landed, Listed, Marked, Model,
-    NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase, Refusals, SizeEvent, Step,
-    Telling, TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered, waits,
+    At, Came, Core, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName, Landed,
+    Listed, Marked, Model, NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase,
+    Refusals, Step, Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched,
+    Worktree, gathered, waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
 
@@ -1734,11 +1735,12 @@ fn the_phone_takes_over_one_terminal_s_size_and_the_desktop_takes_it_back() {
         .then_some(())
     });
 
+    let size = |columns, rows| TerminalSize::of(columns, rows).unwrap();
     let patience = Patience::begun();
-    let hold = phone.core.hold_size(None, &first_key, 42, 20).unwrap();
+    let hold = phone.core.hold_size(None, &first_key, &size(42, 20));
     assert_eq!(
-        phone.block_on(patience.awaited("phone hold confirmed", hold.next())),
-        SizeEvent::Held
+        phone.block_on(patience.awaited("phone hold confirmed", hold.started())),
+        HoldStart::Held
     );
     eventually(
         "first pane resizes to phone size while second stays desktop size",
@@ -1752,7 +1754,7 @@ fn the_phone_takes_over_one_terminal_s_size_and_the_desktop_takes_it_back() {
         view_phone_size(laid, first) == Some((42, 20)) && view_phone_size(laid, second).is_none()
     });
 
-    hold.resize(36, 18).unwrap();
+    assert_eq!(hold.resize(&size(36, 18)).unwrap(), HoldResize::Sent);
     eventually("first pane follows phone resize", || {
         (mux_size(&owned, first_mux) == Some((36, 18))).then_some(())
     });
@@ -1775,18 +1777,18 @@ fn the_phone_takes_over_one_terminal_s_size_and_the_desktop_takes_it_back() {
         view_phone_size(laid, first).is_none()
     });
     assert_eq!(
-        phone.block_on(patience.awaited("phone hears desktop take-back", hold.next())),
-        SizeEvent::TakenBack
+        phone.block_on(patience.awaited("phone hears desktop take-back", hold.ended())),
+        HoldEnd::TakenBack
     );
     eventually(
         "first pane returns to the updated desktop layout size",
         || (mux_size(&owned, first_mux) == Some((58, 32))).then_some(()),
     );
 
-    let hold_again = phone.core.hold_size(None, &first_key, 44, 19).unwrap();
+    let hold_again = phone.core.hold_size(None, &first_key, &size(44, 19));
     assert_eq!(
-        phone.block_on(patience.awaited("second hold confirmed", hold_again.next())),
-        SizeEvent::Held
+        phone.block_on(patience.awaited("second hold confirmed", hold_again.started())),
+        HoldStart::Held
     );
     eventually("first pane takes phone size again", || {
         (mux_size(&owned, first_mux) == Some((44, 19))).then_some(())
@@ -1803,23 +1805,24 @@ fn the_phone_takes_over_one_terminal_s_size_and_the_desktop_takes_it_back() {
         || (mux_size(&owned, first_mux) == Some((58, 32))).then_some(()),
     );
 
-    let first_phone = phone.core.hold_size(None, &first_key, 40, 16).unwrap();
+    let first_phone = phone.core.hold_size(None, &first_key, &size(40, 16));
     assert_eq!(
-        phone.block_on(patience.awaited("first phone holds", first_phone.next())),
-        SizeEvent::Held
+        phone.block_on(patience.awaited("first phone holds", first_phone.started())),
+        HoldStart::Held
     );
-    let second_phone = phone.core.hold_size(None, &first_key, 50, 22).unwrap();
+    let second_phone = phone.core.hold_size(None, &first_key, &size(50, 22));
     assert_eq!(
-        phone.block_on(patience.awaited("first phone taken over by second", first_phone.next())),
-        SizeEvent::TakenBack
-    );
-    assert!(
-        matches!(first_phone.resize(41, 17), Err(Unanswered::Refused { .. })),
-        "a taken-back hold refuses further resizes immediately"
+        phone.block_on(patience.awaited("first phone taken over by second", first_phone.ended())),
+        HoldEnd::TakenBack
     );
     assert_eq!(
-        phone.block_on(patience.awaited("second phone holds", second_phone.next())),
-        SizeEvent::Held
+        first_phone.resize(&size(41, 17)).unwrap(),
+        HoldResize::Ended,
+        "a taken-back hold reports Ended for further resizes immediately"
+    );
+    assert_eq!(
+        phone.block_on(patience.awaited("second phone holds", second_phone.started())),
+        HoldStart::Held
     );
     eventually("terminal takes second phone's size", || {
         (mux_size(&owned, first_mux) == Some((50, 22))).then_some(())
@@ -1830,8 +1833,8 @@ fn the_phone_takes_over_one_terminal_s_size_and_the_desktop_takes_it_back() {
         laid.views.iter().all(|view| view.id != first)
     });
     assert_eq!(
-        phone.block_on(patience.awaited("closing terminal ends the hold", second_phone.next())),
-        SizeEvent::Closed
+        phone.block_on(patience.awaited("closing terminal ends the hold", second_phone.ended())),
+        HoldEnd::Closed
     );
 }
 
@@ -1893,13 +1896,11 @@ fn the_phone_holds_a_terminal_s_size_over_a_bridge_and_restores_it_when_unshown(
     };
 
     let patience = Patience::begun();
-    let hold = phone
-        .core
-        .hold_size(far_route, &bridged_key, 40, 18)
-        .unwrap();
+    let bridged_size = TerminalSize::of(40, 18).unwrap();
+    let hold = phone.core.hold_size(far_route, &bridged_key, &bridged_size);
     assert_eq!(
-        phone.block_on(patience.awaited("bridged hold confirmed", hold.next())),
-        SizeEvent::Held
+        phone.block_on(patience.awaited("bridged hold confirmed", hold.started())),
+        HoldStart::Held
     );
     eventually(
         "far terminal resizes over bridge even with no desktop Show",

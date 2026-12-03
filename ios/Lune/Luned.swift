@@ -218,9 +218,9 @@ final class Luned {
         return core.terminal(on: far, terminal: terminal)
     }
 
-    func holdSize(_ terminal: TerminalKey, columns: UInt16, rows: UInt16) throws -> SizeHold {
+    func holdSize(_ terminal: TerminalKey, size: TerminalSize) throws -> SizeHold {
         let (core, far) = try route(to: terminal.machine())
-        return try core.holdSize(on: far, terminal: terminal, columns: columns, rows: rows)
+        return core.holdSize(on: far, terminal: terminal, size: size)
     }
 
     private func projects(on machine: String) -> [Project] {

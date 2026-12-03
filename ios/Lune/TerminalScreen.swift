@@ -2,16 +2,11 @@ import LunePhone
 import SwiftUI
 import UIKit
 
-struct CellSize: Equatable {
-    let columns: UInt16
-    let rows: UInt16
-}
-
 struct TerminalFont {
     static let readable: CGFloat = 11
     static let largest: CGFloat = 28
     static let smallest: CGFloat = 2
-    static let sideMax: UInt16 = 1000
+    static let sideMax: UInt16 = terminalSideMax()
 
     private static let measured: CGFloat = 100
     private static let measuring = UIFont.monospacedSystemFont(ofSize: measured, weight: .regular)
@@ -27,7 +22,7 @@ struct TerminalFont {
         return min(max(fit, smallest), largest)
     }
 
-    static func cells(in bounds: CGSize, fontSize: CGFloat) -> CellSize? {
+    static func cells(in bounds: CGSize, fontSize: CGFloat) -> TerminalSize? {
         guard bounds.width.isFinite, bounds.height.isFinite, fontSize.isFinite,
             bounds.width > 0, bounds.height > 0, fontSize > 0
         else {
@@ -43,9 +38,7 @@ struct TerminalFont {
         guard rawColumns >= 1, rawRows >= 1 else { return nil }
         let columns = UInt16(min(rawColumns, limit))
         let rows = UInt16(min(rawRows, limit))
-        precondition(columns >= 1 && columns <= sideMax, "columns stay within sideMax")
-        precondition(rows >= 1 && rows <= sideMax, "rows stay within sideMax")
-        return CellSize(columns: columns, rows: rows)
+        return try? TerminalSize(columns: columns, rows: rows)
     }
 }
 
@@ -65,7 +58,7 @@ struct TerminalScreen: View {
     let grid: TerminalGrid
     @Binding var size: CGFloat
     @Binding var typing: Bool
-    @Binding var viewport: CellSize?
+    @Binding var viewport: TerminalSize?
     let holdingSize: Bool
     let input: TerminalInput?
     @State private var pinched: CGFloat = 1

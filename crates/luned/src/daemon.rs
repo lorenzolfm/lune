@@ -1538,18 +1538,25 @@ impl Daemon for Host {
             .map_err(|why| Status::invalid_argument(format!("terminal: {why}")))?;
         let size = layouts::size_of(size).map_err(Status::invalid_argument)?;
         let (out, answers) = tokio::sync::mpsc::channel(layouts::HOLD_ANSWERS_MAX);
+        let (answer_tx, answer_rx) = oneshot::channel();
         let layouts = self.layouts.clone();
-        let held = task::spawn_blocking(move || {
-            let hold = |answer| layouts::Command::HoldSize {
-                terminal,
-                size,
-                out,
-                answer,
-            };
-            layouts::ask(&layouts, hold)
+        let sent = task::spawn_blocking(move || {
+            layouts
+                .send(layouts::Command::HoldSize {
+                    terminal,
+                    size,
+                    out,
+                    answer: answer_tx,
+                })
+                .is_ok()
         });
-        let held = held.await.map_err(|error| unfinished(&error))?;
-        let holder = held.ok_or_else(|| Status::unavailable("the layouts have stopped"))??;
+        let sent = sent.await.map_err(|error| unfinished(&error))?;
+        if !sent {
+            return Err(Status::unavailable("the layouts have stopped"));
+        }
+        let holder = answer_rx
+            .await
+            .map_err(|_| Status::unavailable("the layouts have stopped"))??;
         let layouts = self.layouts.clone();
         let (stop, mut stopped) = oneshot::channel::<()>();
         tokio::spawn(async move {
