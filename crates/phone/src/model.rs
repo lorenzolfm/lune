@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-pub use lune_domain::flows::FlowBadgeKind;
+use lune_domain::flows::FlowBadgeKind;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::ParsedPullRequests;
@@ -263,17 +263,24 @@ pub struct Worktree {
     pub checkout: Option<Checkout>,
     pub seen: Seen,
     pub views: Vec<View>,
-    pub flow: Option<Flow>,
+    pub flow: WorktreeFlow,
     pub browsers: Option<Vec<u64>>,
     pub tally: Tally,
 }
 
-#[uniffi::remote(Enum)]
-pub enum FlowBadgeKind {
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum WorktreeFlow {
+    None,
+    Active { flow: Flow },
+    Unread { why: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FlowState {
     Running,
     WaitingInteractive,
     ConfirmMerge,
-    Paused,
+    Paused { notice_dismissed: bool },
     Merged,
     ReadyToMerge,
 }
@@ -311,26 +318,18 @@ impl FlowControl {
 pub struct Flow {
     pub flow_name: String,
     pub badge: String,
-    pub badge_kind: FlowBadgeKind,
+    pub state: FlowState,
     pub detail: Option<String>,
     pub controls: Vec<FlowControl>,
     pub interactive: bool,
-    pub notice_dismissed: bool,
 }
 
 impl Flow {
     fn needs_you(&self) -> bool {
-        if self.notice_dismissed {
-            assert_eq!(
-                self.badge_kind,
-                FlowBadgeKind::Paused,
-                "only a paused flow can have a dismissed notice"
-            );
-        }
-        match self.badge_kind {
-            FlowBadgeKind::Paused => !self.notice_dismissed,
-            FlowBadgeKind::WaitingInteractive | FlowBadgeKind::ConfirmMerge => true,
-            FlowBadgeKind::Running | FlowBadgeKind::Merged | FlowBadgeKind::ReadyToMerge => false,
+        match self.state {
+            FlowState::Paused { notice_dismissed } => !notice_dismissed,
+            FlowState::WaitingInteractive | FlowState::ConfirmMerge => true,
+            FlowState::Running | FlowState::Merged | FlowState::ReadyToMerge => false,
         }
     }
 }
@@ -615,9 +614,12 @@ fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
     let mut flows = Vec::new();
     for project in projects {
         for worktree in project.holds.worktrees() {
-            let Some(flow) = worktree.flow.as_ref().filter(|flow| flow.needs_you()) else {
+            let WorktreeFlow::Active { flow } = &worktree.flow else {
                 continue;
             };
+            if !flow.needs_you() {
+                continue;
+            }
             flows.push(FlowAlert {
                 machine: machine.name.clone(),
                 project: project.tag.clone(),
@@ -754,43 +756,79 @@ fn worktree_of(
             .iter()
             .map(|it| view_of(machine, it, noting))
             .collect(),
-        flow: worktree.flow.as_ref().and_then(flow_of),
+        flow: match worktree.flow.as_ref() {
+            None => WorktreeFlow::None,
+            Some(said) => match flow_of(said) {
+                Ok(flow) => WorktreeFlow::Active { flow },
+                Err(why) => WorktreeFlow::Unread { why },
+            },
+        },
         browsers,
         tally: Tally::default(),
     }
 }
 
-fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
-    let flow_name = lune_domain::flows::FlowLabel::parse("flow name", &said.flow_name).ok()?;
-    let _stage_label =
-        lune_domain::flows::FlowLabel::parse("stage label", &said.stage_label).ok()?;
+fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
+    if let Some(status) = &said.status {
+        return match status {
+            api::flow_summary::Status::Running(()) => Ok(FlowState::Running),
+            api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowState::WaitingInteractive),
+            api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowState::ConfirmMerge),
+            api::flow_summary::Status::Paused(paused) => {
+                if paused.reason == api::FlowPauseReason::Unspecified as i32 {
+                    return Err("paused flow has unspecified pause reason".to_owned());
+                }
+                Ok(FlowState::Paused {
+                    notice_dismissed: paused.notice_dismissed,
+                })
+            }
+            api::flow_summary::Status::Merged(()) => Ok(FlowState::Merged),
+            api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowState::ReadyToMerge),
+        };
+    }
+    let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
+    if said.taken_over && badge_kind != FlowBadgeKind::Paused {
+        return Err("only a paused flow can be taken over".to_owned());
+    }
+    if said.notice_dismissed && badge_kind != FlowBadgeKind::Paused {
+        return Err("only a paused flow can have a dismissed notice".to_owned());
+    }
+    if said.pause_reason.is_some() != (badge_kind == FlowBadgeKind::Paused)
+        || said.pause_reason == Some(api::FlowPauseReason::Unspecified.into())
+    {
+        return Err("flow has a pause reason exactly when it is paused".to_owned());
+    }
+    Ok(match badge_kind {
+        FlowBadgeKind::Running => FlowState::Running,
+        FlowBadgeKind::WaitingInteractive => FlowState::WaitingInteractive,
+        FlowBadgeKind::ConfirmMerge => FlowState::ConfirmMerge,
+        FlowBadgeKind::Paused => FlowState::Paused {
+            notice_dismissed: said.notice_dismissed,
+        },
+        FlowBadgeKind::Merged => FlowState::Merged,
+        FlowBadgeKind::ReadyToMerge => FlowState::ReadyToMerge,
+    })
+}
+
+fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
+    let flow_name = lune_domain::flows::FlowLabel::parse("flow name", &said.flow_name)?;
+    let _stage_label = lune_domain::flows::FlowLabel::parse("stage label", &said.stage_label)?;
     if let Some(skill) = said.stage_skill.as_deref() {
-        let _stage_skill = lune_domain::flows::FlowLabel::parse("stage skill", skill).ok()?;
+        let _stage_skill = lune_domain::flows::FlowLabel::parse("stage skill", skill)?;
     }
     if said.badge.trim().is_empty() || said.badge.len() > lune_domain::flows::BADGE_BYTES_MAX {
-        return None;
+        return Err("flow has an invalid badge".to_owned());
     }
     if said
         .detail
         .as_ref()
         .is_some_and(|detail| detail.len() > lune_domain::flows::REASON_BYTES_MAX)
     {
-        return None;
+        return Err("flow detail exceeds limit".to_owned());
     }
-    let badge_kind = FlowBadgeKind::of_api(said.badge_kind).ok()?;
-    if said.taken_over && badge_kind != FlowBadgeKind::Paused {
-        return None;
-    }
-    if said.notice_dismissed && badge_kind != FlowBadgeKind::Paused {
-        return None;
-    }
-    if said.pause_reason.is_some() != (badge_kind == FlowBadgeKind::Paused)
-        || said.pause_reason == Some(api::FlowPauseReason::Unspecified.into())
-    {
-        return None;
-    }
+    let state = flow_state_of(said)?;
     if said.controls.len() > lune_domain::flows::FlowControl::ALL.len() {
-        return None;
+        return Err("flow lists too many controls".to_owned());
     }
     let mut controls = Vec::with_capacity(said.controls.len());
     for raw in &said.controls {
@@ -804,30 +842,40 @@ fn flow_of(said: &api::FlowSummary) -> Option<Flow> {
             Ok(api::FlowControl::TakeOver) => FlowControl::TakeOver,
             Ok(api::FlowControl::DismissNotice) => FlowControl::DismissNotice,
             Ok(api::FlowControl::Abort) => FlowControl::Abort,
-            Ok(api::FlowControl::Unspecified) | Err(_) => continue,
+            Ok(api::FlowControl::Unspecified) => {
+                return Err("flow lists an unspecified control".to_owned());
+            }
+            Err(_) => continue,
         };
-        if !controls.contains(&control) {
-            controls.push(control);
+        if controls.contains(&control) {
+            return Err("flow lists a control twice".to_owned());
         }
+        controls.push(control);
     }
     assert!(controls.len() <= lune_domain::flows::FlowControl::ALL.len());
     if controls.contains(&FlowControl::DismissNotice)
-        && (badge_kind != FlowBadgeKind::Paused || said.notice_dismissed)
+        && !matches!(
+            state,
+            FlowState::Paused {
+                notice_dismissed: false
+            }
+        )
     {
-        return None;
+        return Err(
+            "Dismiss notice is offered only while a paused flow's notice is shown".to_owned(),
+        );
     }
     let interactive = matches!(
         api::FlowMode::try_from(said.mode),
         Ok(api::FlowMode::Interactive)
     );
-    Some(Flow {
+    Ok(Flow {
         flow_name: flow_name.as_str().to_owned(),
         badge: said.badge.clone(),
-        badge_kind,
+        state,
         detail: said.detail.clone(),
         controls,
         interactive,
-        notice_dismissed: said.notice_dismissed,
     })
 }
 
@@ -1104,6 +1152,7 @@ mod tests {
             stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
             taken_over: false,
             notice_dismissed: false,
+            status: None,
         }
     }
 
@@ -1867,10 +1916,17 @@ mod tests {
         let Held::Kept { projects } = here(&model) else {
             panic!("the projects are kept");
         };
-        let flow = projects[0].holds.worktrees()[0].flow.as_ref().unwrap();
+        let WorktreeFlow::Active { flow } = &projects[0].holds.worktrees()[0].flow else {
+            panic!("the worktree has an active flow");
+        };
         assert_eq!(flow.flow_name, "default");
         assert_eq!(flow.badge, "paused");
-        assert_eq!(flow.badge_kind, FlowBadgeKind::Paused);
+        assert_eq!(
+            flow.state,
+            FlowState::Paused {
+                notice_dismissed: false
+            }
+        );
         assert_eq!(
             flow.detail.as_deref(),
             Some("working tree has uncommitted changes")
@@ -1907,32 +1963,46 @@ mod tests {
             stage_skill: None,
             taken_over: false,
             notice_dismissed: false,
+            status: None,
         };
         let confirming = flow_of(&summary(api::FlowBadgeKind::ConfirmMerge)).unwrap();
-        assert_eq!(confirming.badge_kind, FlowBadgeKind::ConfirmMerge);
-        assert_eq!(flow_of(&summary(api::FlowBadgeKind::Unspecified)), None);
+        assert_eq!(confirming.state, FlowState::ConfirmMerge);
+        assert!(flow_of(&summary(api::FlowBadgeKind::Unspecified)).is_err());
         let mut unknown = summary(api::FlowBadgeKind::Paused);
         unknown.badge_kind = 99;
-        assert_eq!(flow_of(&unknown), None);
+        assert!(flow_of(&unknown).is_err());
 
         let mut running_taken_over = summary(api::FlowBadgeKind::Running);
         running_taken_over.taken_over = true;
-        assert_eq!(flow_of(&running_taken_over), None);
+        assert!(flow_of(&running_taken_over).is_err());
 
         let mut running_dismissed = summary(api::FlowBadgeKind::Running);
         running_dismissed.notice_dismissed = true;
-        assert_eq!(flow_of(&running_dismissed), None);
+        assert!(flow_of(&running_dismissed).is_err());
 
         let mut running_with_dismiss = summary(api::FlowBadgeKind::Running);
         running_with_dismiss
             .controls
             .push(api::FlowControl::DismissNotice.into());
-        assert_eq!(flow_of(&running_with_dismiss), None);
+        assert!(flow_of(&running_with_dismiss).is_err());
+
+        let mut unspecified_control = summary(api::FlowBadgeKind::Running);
+        unspecified_control
+            .controls
+            .push(api::FlowControl::Unspecified.into());
+        assert!(flow_of(&unspecified_control).is_err());
+
+        let mut duplicate_control = summary(api::FlowBadgeKind::Running);
+        duplicate_control.controls = vec![
+            api::FlowControl::Advance.into(),
+            api::FlowControl::Advance.into(),
+        ];
+        assert!(flow_of(&duplicate_control).is_err());
 
         let mut too_many_controls = summary(api::FlowBadgeKind::Running);
         too_many_controls.controls =
             vec![api::FlowControl::Pause.into(); lune_domain::flows::FlowControl::ALL.len() + 1];
-        assert_eq!(flow_of(&too_many_controls), None);
+        assert!(flow_of(&too_many_controls).is_err());
 
         let mut paused_with_dismiss = paused(5);
         paused_with_dismiss
@@ -1947,26 +2017,74 @@ mod tests {
 
         let mut dismissed_with_dismiss = paused_with_dismiss;
         dismissed_with_dismiss.notice_dismissed = true;
-        assert_eq!(flow_of(&dismissed_with_dismiss), None);
+        assert!(flow_of(&dismissed_with_dismiss).is_err());
 
         let mut dismissed = paused(5);
         dismissed.notice_dismissed = true;
         let parsed_dismissed = flow_of(&dismissed).unwrap();
-        assert!(parsed_dismissed.notice_dismissed);
+        assert_eq!(
+            parsed_dismissed.state,
+            FlowState::Paused {
+                notice_dismissed: true
+            }
+        );
         assert!(!parsed_dismissed.needs_you());
+
+        let mut structured = summary(api::FlowBadgeKind::Unspecified);
+        structured.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: true,
+        }));
+        let parsed_structured = flow_of(&structured).unwrap();
+        assert_eq!(
+            parsed_structured.state,
+            FlowState::Paused {
+                notice_dismissed: true
+            }
+        );
+
+        let mut structured_unspecified = structured;
+        structured_unspecified.status =
+            Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::Unspecified.into(),
+                taken_over: false,
+                notice_dismissed: false,
+            }));
+        assert!(flow_of(&structured_unspecified).is_err());
 
         let mut control_label = summary(api::FlowBadgeKind::Running);
         control_label.stage_label = "\x07".to_owned();
-        assert_eq!(flow_of(&control_label), None);
+        assert!(flow_of(&control_label).is_err());
 
         let mut future_pause = summary(api::FlowBadgeKind::Paused);
         future_pause.pause_reason = Some(999);
         future_pause.controls = vec![api::FlowControl::Resume.into(), 999];
         future_pause.mode = 99;
         let parsed = flow_of(&future_pause).unwrap();
-        assert_eq!(parsed.badge_kind, FlowBadgeKind::Paused);
+        assert_eq!(
+            parsed.state,
+            FlowState::Paused {
+                notice_dismissed: false
+            }
+        );
         assert_eq!(parsed.controls, vec![FlowControl::Resume]);
         assert!(!parsed.interactive);
+
+        let mut wt = worktree_with(5, "fix", 9);
+        wt.flow = Some(running_dismissed);
+        let host = api::Host {
+            projects: Some(kept(vec![clone_of(vec![wt])])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let Held::Kept { projects } = here(&model) else {
+            panic!("the projects are kept");
+        };
+        assert!(matches!(
+            projects[0].holds.worktrees()[0].flow,
+            WorktreeFlow::Unread { .. }
+        ));
     }
 
     #[test]

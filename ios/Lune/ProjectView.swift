@@ -147,7 +147,7 @@ private struct WorktreeHeader: View {
                     if let badge = badgeOf(tally: worktree.tally, folded: false) {
                         BadgeMark(badge: badge)
                     }
-                    if let flow = worktree.flow {
+                    if let flow = worktree.flow.active {
                         FlowBadge(flow: flow)
                     }
                 }
@@ -155,17 +155,23 @@ private struct WorktreeHeader: View {
                 if !caption.isEmpty {
                     Text(caption.joined(separator: " · ")).font(.caption2).textCase(nil)
                 }
-                if let flow = worktree.flow, flow.showsDetail, let detail = flow.detail {
+                if let flow = worktree.flow.active, flow.showsDetail, let detail = flow.detail {
                     Text(detail)
                         .font(.caption2)
-                        .foregroundStyle(Palette.flow(flow.badgeKind))
+                        .foregroundStyle(Palette.flow(flow.state))
+                        .textCase(nil)
+                        .lineLimit(2)
+                } else if let why = worktree.flow.unread {
+                    Label(why, systemImage: "exclamationmark.triangle")
+                        .font(.caption2)
+                        .foregroundStyle(Palette.mute)
                         .textCase(nil)
                         .lineLimit(2)
                 }
             }
             Spacer()
             Menu {
-                if let flow = worktree.flow, !flow.controls.isEmpty {
+                if let flow = worktree.flow.active, !flow.controls.isEmpty {
                     Section("Flow") {
                         ForEach(flow.controls, id: \.self) { control in
                             Button(
@@ -179,7 +185,7 @@ private struct WorktreeHeader: View {
                         }
                     }
                 }
-                if worktree.flow == nil || worktree.flow?.canStartNew == true {
+                if worktree.flow.canStartNew {
                     Section("Flow") {
                         Button("Start PR flow (auto)", systemImage: "bolt") {
                             startFlow(false)
@@ -216,13 +222,7 @@ private struct FlowBadge: View {
     }
 
     private var tint: Color {
-        precondition(
-            !flow.noticeDismissed || flow.badgeKind == .paused,
-            "only a paused flow can have a dismissed notice"
-        )
-        return flow.badgeKind == .paused && flow.noticeDismissed
-            ? Palette.mute
-            : Palette.flow(flow.badgeKind)
+        Palette.flow(flow.state)
     }
 }
 

@@ -17,9 +17,9 @@ pub use crate::marks::{
     Badge, Mark, Stamp, Tally, VISITS_MAX, Visit, Visits, badge_of, mark_is_news,
 };
 pub use crate::model::{
-    Agent, At, Flow, FlowAlert, FlowBadgeKind, FlowControl, Found, Held, Holds, Machine, Model,
-    Placed, Project, ProjectTag, Reached, Seen, Status, Telling, TerminalKey, Unopened, View, Why,
-    Worktree,
+    Agent, At, Flow, FlowAlert, FlowControl, FlowState, Found, Held, Holds, Machine, Model, Placed,
+    Project, ProjectTag, Reached, Seen, Status, Telling, TerminalKey, Unopened, View, Why,
+    Worktree, WorktreeFlow,
 };
 pub use crate::moonlight::{Moonlight, flow_hue, moonlight};
 pub use crate::terminal::{

@@ -122,23 +122,37 @@ extension Landed {
     }
 }
 
+extension WorktreeFlow {
+    var active: Flow? {
+        if case .active(let flow) = self { flow } else { nil }
+    }
+
+    var unread: String? {
+        if case .unread(let why) = self { why } else { nil }
+    }
+
+    var canStartNew: Bool {
+        switch self {
+        case .none: true
+        case .active(let flow): flow.canStartNew
+        case .unread: false
+        }
+    }
+}
+
 extension Flow {
     var canStartNew: Bool {
-        switch badgeKind {
+        switch state {
         case .merged, .readyToMerge: true
         case .running, .waitingInteractive, .confirmMerge, .paused: false
         }
     }
 
     var showsDetail: Bool {
-        precondition(
-            !noticeDismissed || badgeKind == .paused,
-            "only a paused flow can have a dismissed notice"
-        )
-        switch badgeKind {
-        case .paused: return !noticeDismissed
-        case .confirmMerge: return true
-        case .running, .waitingInteractive, .merged, .readyToMerge: return false
+        switch state {
+        case .paused(let noticeDismissed): !noticeDismissed
+        case .confirmMerge: true
+        case .running, .waitingInteractive, .merged, .readyToMerge: false
         }
     }
 }

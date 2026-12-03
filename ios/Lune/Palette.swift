@@ -13,8 +13,8 @@ enum Palette {
     static let mute = Color(moon.mute)
     static let accent = Color(moon.accent)
 
-    static func flow(_ kind: FlowBadgeKind) -> Color {
-        Color(flowHue(kind: kind))
+    static func flow(_ state: FlowState) -> Color {
+        Color(flowHue(state: state))
     }
 
     static func status(waits: Bool) -> Color {

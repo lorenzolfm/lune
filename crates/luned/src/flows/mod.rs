@@ -800,6 +800,7 @@ impl Actor {
             ));
         }
         let before = run.phase().clone();
+        let was_dirty = self.dirty;
         self.take_over_prior = match run.phase() {
             FlowPhase::Paused(paused) => paused.take_over_snapshot(),
             _ => PauseTakeOverSnapshot::default(),
@@ -812,6 +813,34 @@ impl Actor {
             );
         }
         self.dirty = true;
+        if control == FlowControl::DismissNotice {
+            let persist_error = if self.persist_blocked {
+                Some(
+                    "flows state cannot be saved until the unreadable flows file is moved"
+                        .to_owned(),
+                )
+            } else {
+                match self.store.save(&self.registry) {
+                    Ok(()) => {
+                        self.dirty = false;
+                        self.persist_failure = None;
+                        None
+                    }
+                    Err(why) => {
+                        if self.persist_failure.as_ref() != Some(&why) {
+                            log::say(&format!("flows state not saved, retrying: {why}"));
+                        }
+                        self.persist_failure = Some(why.clone());
+                        Some(format!("flows state not saved: {why}"))
+                    }
+                }
+            };
+            if let Some(why) = persist_error {
+                self.registry.revert_dismiss_notice(worktree);
+                self.dirty = was_dirty;
+                return Err(why);
+            }
+        }
         let moved = self
             .registry
             .get(worktree)
@@ -2062,6 +2091,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .map(|skill| skill.as_str().to_owned()),
         taken_over: summary.status.is_taken_over(),
         notice_dismissed: summary.status.is_notice_dismissed(),
+        status: Some(summary.status.to_api_status()),
     }
 }
 
@@ -2493,7 +2523,10 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the failed step pauses the flow: {:?}", h.phase());
         };
-        assert_eq!(paused.step.and_then(|step| step.view.id()), Some(step_view));
+        assert_eq!(
+            paused.step().and_then(|step| step.view.id()),
+            Some(step_view)
+        );
     }
 
     #[test]
@@ -2915,7 +2948,7 @@ mod tests {
             panic!("the flow stays paused: {:?}", h.phase());
         };
         assert!(
-            paused.step.is_some_and(|step| step.view.id().is_some()),
+            paused.step().is_some_and(|step| step.view.id().is_some()),
             "the pause holds the late step's view"
         );
 
@@ -2961,7 +2994,7 @@ mod tests {
             "the take-over shows the stopped step"
         );
         assert_eq!(
-            paused.step.map(|step| step.view),
+            paused.step().map(|step| step.view),
             Some(PausedView::TakenOver(step_view))
         );
     }
@@ -3040,7 +3073,10 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the flow stays paused: {:?}", h.phase());
         };
-        assert_eq!(paused.step.and_then(|step| step.view.id()), Some(step_view));
+        assert_eq!(
+            paused.step().and_then(|step| step.view.id()),
+            Some(step_view)
+        );
     }
 
     #[test]
@@ -3103,7 +3139,10 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the flow stays paused: {:?}", h.phase());
         };
-        assert_eq!(paused.step.and_then(|step| step.view.id()), Some(view(501)));
+        assert_eq!(
+            paused.step().and_then(|step| step.view.id()),
+            Some(view(501))
+        );
         h
     }
 
@@ -3140,8 +3179,8 @@ mod tests {
             panic!("the failed step pauses the flow: {:?}", h.phase());
         };
         assert_eq!(
-            paused.detail,
-            PauseDetail::Because("tigerstyle ran past its 30m limit".to_owned())
+            paused.detail(),
+            &PauseDetail::Because("tigerstyle ran past its 30m limit".to_owned())
         );
     }
 
@@ -3252,5 +3291,24 @@ mod tests {
             h.actor.registry.get(wt(1)).unwrap().active_view(),
             Some(step_view)
         );
+    }
+
+    #[test]
+    fn dismissing_a_paused_notice_reverts_and_errors_when_store_save_is_blocked() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        h.open_the_step();
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        h.actor.persist_blocked = true;
+        let refused = h
+            .actor
+            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx);
+        assert!(refused.is_err());
+        let summary = h.actor.registry.summary(wt(1)).unwrap();
+        assert!(!summary.status.is_notice_dismissed());
+        assert!(summary.controls.contains(&FlowControl::DismissNotice));
     }
 }

@@ -1609,6 +1609,12 @@ enum FlowPauseReason {
   FLOW_PAUSE_REASON_CHECKS_NEVER_STARTED = 21;
 }
 
+message FlowPausedStatus {
+  FlowPauseReason reason = 1;
+  bool taken_over = 2;
+  bool notice_dismissed = 3;
+}
+
 message FlowSummary {
   fixed64 worktree = 1;
   string flow_name = 2;
@@ -1628,6 +1634,14 @@ message FlowSummary {
   optional string stage_skill = 16;
   bool taken_over = 17;
   bool notice_dismissed = 18;
+  oneof status {
+    google.protobuf.Empty running = 19;
+    google.protobuf.Empty waiting_interactive = 20;
+    google.protobuf.Empty confirm_merge = 21;
+    FlowPausedStatus paused = 22;
+    google.protobuf.Empty merged = 23;
+    google.protobuf.Empty ready_to_merge = 24;
+  }
 }
 
 message FlowPastStep {

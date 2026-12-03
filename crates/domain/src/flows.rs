@@ -1174,6 +1174,7 @@ impl FlowEffect {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActiveStep {
     #[serde(with = "opt_view_id")]
     pub view: Option<ViewId>,
@@ -1700,12 +1701,12 @@ pub struct PauseTakeOverSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "PauseStateOnDisk", into = "PauseStateOnDisk")]
 pub struct PauseState {
-    pub reason: PauseReason,
-    pub detail: PauseDetail,
-    pub step: Option<PausedStep>,
-    pub resumes: Resumes,
-    pub taken_over_agent: bool,
-    pub notice_dismissed: bool,
+    reason: PauseReason,
+    detail: PauseDetail,
+    step: Option<PausedStep>,
+    resumes: Resumes,
+    taken_over_agent: bool,
+    notice_dismissed: bool,
 }
 
 impl PauseState {
@@ -1721,6 +1722,26 @@ impl PauseState {
     }
 
     #[must_use]
+    pub const fn reason(&self) -> PauseReason {
+        self.reason
+    }
+
+    #[must_use]
+    pub fn detail(&self) -> &PauseDetail {
+        &self.detail
+    }
+
+    #[must_use]
+    pub fn step(&self) -> Option<&PausedStep> {
+        self.step.as_ref()
+    }
+
+    #[must_use]
+    pub fn resumes(&self) -> &Resumes {
+        &self.resumes
+    }
+
+    #[must_use]
     pub fn is_taken_over(&self) -> bool {
         self.taken_over_agent || self.holds_paused_view()
     }
@@ -1730,6 +1751,27 @@ impl PauseState {
         self.step
             .as_ref()
             .is_some_and(|step| step.view.is_taken_over())
+    }
+
+    #[must_use]
+    pub const fn is_notice_dismissed(&self) -> bool {
+        self.notice_dismissed
+    }
+
+    fn dismiss_notice(&mut self) {
+        assert!(
+            !self.notice_dismissed,
+            "Dismiss notice is only offered while the notice is shown"
+        );
+        self.notice_dismissed = true;
+    }
+
+    fn revert_dismiss_notice(&mut self) {
+        assert!(
+            self.notice_dismissed,
+            "only a dismissed notice can be reverted"
+        );
+        self.notice_dismissed = false;
     }
 
     #[must_use]
@@ -1992,8 +2034,7 @@ impl FlowBadgeKind {
         }
     }
 
-    #[must_use]
-    pub const fn needs_you(self) -> bool {
+    const fn needs_you(self) -> bool {
         match self {
             FlowBadgeKind::WaitingInteractive
             | FlowBadgeKind::ConfirmMerge
@@ -2109,6 +2150,53 @@ impl FlowStatus {
                 notice_dismissed: true,
                 ..
             }
+        )
+    }
+
+    #[must_use]
+    pub const fn to_api_status(self) -> api::flow_summary::Status {
+        match self {
+            FlowStatus::Running => api::flow_summary::Status::Running(()),
+            FlowStatus::WaitingInteractive => api::flow_summary::Status::WaitingInteractive(()),
+            FlowStatus::ConfirmMerge => api::flow_summary::Status::ConfirmMerge(()),
+            FlowStatus::Paused {
+                reason,
+                taken_over,
+                notice_dismissed,
+            } => api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: reason.to_api() as i32,
+                taken_over,
+                notice_dismissed,
+            }),
+            FlowStatus::Merged => api::flow_summary::Status::Merged(()),
+            FlowStatus::ReadyToMerge => api::flow_summary::Status::ReadyToMerge(()),
+        }
+    }
+
+    pub fn of_api_summary(said: &api::FlowSummary) -> Result<FlowStatus, String> {
+        if let Some(status) = &said.status {
+            return match status {
+                api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
+                api::flow_summary::Status::WaitingInteractive(()) => {
+                    Ok(FlowStatus::WaitingInteractive)
+                }
+                api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowStatus::ConfirmMerge),
+                api::flow_summary::Status::Paused(paused) => Ok(FlowStatus::Paused {
+                    reason: PauseReason::of_api(paused.reason)?,
+                    taken_over: paused.taken_over,
+                    notice_dismissed: paused.notice_dismissed,
+                }),
+                api::flow_summary::Status::Merged(()) => Ok(FlowStatus::Merged),
+                api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowStatus::ReadyToMerge),
+            };
+        }
+        let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
+        let pause_reason = said.pause_reason.map(PauseReason::of_api).transpose()?;
+        FlowStatus::of_api(
+            badge_kind,
+            pause_reason,
+            said.taken_over,
+            said.notice_dismissed,
         )
     }
 
@@ -2562,6 +2650,7 @@ struct LoadedRun {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FlowRunOnDisk {
     #[serde(with = "worktree_id")]
     worktree: WorktreeId,
@@ -3449,10 +3538,6 @@ impl FlowRun {
     }
 
     fn pause(&mut self, paused: PauseState, effects: &mut Vec<FlowEffect>, urgent: bool) {
-        assert!(
-            !paused.notice_dismissed,
-            "a new pause starts with its notice shown"
-        );
         let title = format!("Flow paused: {}", paused.reason.label());
         let detail = match paused.detail {
             PauseDetail::TookOverHere => PauseDetail::TookOverHere,
@@ -4516,11 +4601,7 @@ impl FlowRun {
                 let FlowPhase::Paused(paused) = &mut self.phase else {
                     unreachable!("Dismiss notice is only available while paused");
                 };
-                assert!(
-                    !paused.notice_dismissed,
-                    "Dismiss notice is only offered while the notice is shown"
-                );
-                paused.notice_dismissed = true;
+                paused.dismiss_notice();
             }
         }
     }
@@ -4580,10 +4661,6 @@ impl FlowRun {
             }
             _ => unreachable!("Pause is only available while a step runs or a PR is awaited"),
         };
-        assert!(
-            !paused.notice_dismissed,
-            "a new pause starts with its notice shown"
-        );
         self.stop_running_step(effects);
         self.phase = FlowPhase::Paused(paused);
     }
@@ -4607,10 +4684,6 @@ impl FlowRun {
                     .paused_for_take_over(Resumes::ResolveRebase { onto: onto.clone() }),
                 _ => unreachable!("Take over is only available while a step runs or at a pause"),
             };
-            assert!(
-                !paused.notice_dismissed,
-                "a new pause starts with its notice shown"
-            );
             self.stop_running_step(effects);
             self.phase = FlowPhase::Paused(paused);
         }
@@ -4672,6 +4745,15 @@ impl FlowRun {
             };
             paused.detail = PauseDetail::Because(detail);
         }
+        self.assert_invariants();
+    }
+
+    pub fn revert_dismiss_notice(&mut self) {
+        self.assert_invariants();
+        let FlowPhase::Paused(paused) = &mut self.phase else {
+            unreachable!("only a paused flow can revert a notice dismissal");
+        };
+        paused.revert_dismiss_notice();
         self.assert_invariants();
     }
 
@@ -4861,6 +4943,7 @@ pub struct FlowRegistry {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FlowRegistryOnDisk {
     flows: Vec<FlowRunOnDisk>,
 }
@@ -5140,6 +5223,12 @@ impl FlowRegistry {
     ) {
         if let Some(run) = self.flows.get_mut(&worktree) {
             run.revert_take_over(prior, failure);
+        }
+    }
+
+    pub fn revert_dismiss_notice(&mut self, worktree: WorktreeId) {
+        if let Some(run) = self.flows.get_mut(&worktree) {
+            run.revert_dismiss_notice();
         }
     }
 
@@ -8950,5 +9039,21 @@ mod tests {
         assert!(!again.status.is_notice_dismissed());
         assert!(again.status.needs_you());
         assert!(again.controls.contains(&FlowControl::DismissNotice));
+
+        let (running, _) = FlowRun::start(
+            wt(2),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        let mut stray_in_step = serde_json::to_value(&running).unwrap();
+        stray_in_step["phase"]["RunningStage"]["notice_dismissed"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<FlowRun>(stray_in_step).is_err());
+
+        let mut stray_on_run = serde_json::to_value(&running).unwrap();
+        stray_on_run["notice_dismissed"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<FlowRun>(stray_on_run).is_err());
     }
 }

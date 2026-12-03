@@ -5,8 +5,8 @@ use lune_protocol::shell::Doing;
 use lune_protocol::v1::{self as api, terminal};
 
 use crate::flows::{
-    BADGE_BYTES_MAX, FlowBadgeKind, FlowControl, FlowLabel, FlowMode, FlowStatus, PauseReason,
-    REASON_BYTES_MAX, SessionId, StepAt,
+    BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, REASON_BYTES_MAX, SessionId,
+    StepAt,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
@@ -56,14 +56,7 @@ impl FlowRow {
         }
         let step = StepAt::of(said.step_number, said.step_total)?;
         let mode = FlowMode::of_api(said.mode)?;
-        let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
-        let pause_reason = said.pause_reason.map(PauseReason::of_api).transpose()?;
-        let status = FlowStatus::of_api(
-            badge_kind,
-            pause_reason,
-            said.taken_over,
-            said.notice_dismissed,
-        )?;
+        let status = FlowStatus::of_api_summary(said)?;
         let resume_session = said.resume_session.as_deref().map(SessionId::parse);
         let resume_session = resume_session.transpose()?;
         if said.controls.len() > FlowControl::ALL.len() {
@@ -724,6 +717,7 @@ fn project(project: &api::Project) -> Result<Project, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flows::PauseReason;
 
     fn key(id: u32) -> api::TerminalKey {
         api::TerminalKey {
@@ -1187,6 +1181,7 @@ mod tests {
             stage_skill: Some("tigerstyle".to_owned()),
             taken_over: false,
             notice_dismissed: false,
+            status: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
@@ -1306,6 +1301,32 @@ mod tests {
         assert!(row.status.is_notice_dismissed());
         assert!(!row.status.needs_you());
         assert_eq!(row.status.hue(), lune_protocol::moonlight::MUTE);
+
+        let mut structured = valid();
+        structured.badge_kind = api::FlowBadgeKind::Unspecified.into();
+        structured.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::StepFailed.into(),
+            taken_over: true,
+            notice_dismissed: true,
+        }));
+        let structured_row = FlowRow::of_api(&structured).unwrap();
+        assert_eq!(
+            structured_row.status,
+            FlowStatus::Paused {
+                reason: crate::flows::PauseReason::StepFailed,
+                taken_over: true,
+                notice_dismissed: true,
+            }
+        );
+
+        let mut structured_bad_reason = structured;
+        structured_bad_reason.status =
+            Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::Unspecified.into(),
+                taken_over: false,
+                notice_dismissed: false,
+            }));
+        assert!(FlowRow::of_api(&structured_bad_reason).is_err());
     }
 
     #[test]
