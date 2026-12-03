@@ -79,7 +79,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use luned::{folder, release};
+use luned::release;
 
 pub use host::{App, Inbox, Launch};
 
@@ -132,8 +132,7 @@ enum Command {
 #[must_use]
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
-    let folder: Result<PathBuf, String> =
-        folder::find().map_err(|unfound| format!("{unfound}, to find luned in"));
+    let folder = daemon::folder();
     let Some(command) = cli.command else {
         return host::run(cli.name.as_deref(), folder);
     };

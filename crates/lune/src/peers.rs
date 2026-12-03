@@ -12,12 +12,13 @@ use std::thread;
 use std::time::Duration;
 
 use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use luned::folder;
 
 use crate::alerts::Key;
 use crate::aloud::NothingToRead;
 use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
-use crate::notices::Level;
+use crate::notices::{Level, Standing};
 use crate::voiced::Voiced;
 
 const LOCK: &str = "alerts.lock";
@@ -43,10 +44,8 @@ const _: () =
 const _: () =
     assert!("brief ".len() + SELECTED_BYTES.div_ceil(3) * 4 + "\n".len() <= LINE_BYTES as usize);
 
-pub const NO_READER: &str = "this lune reads nothing aloud, and reaches no other that does";
-
 pub enum Heard {
-    Holding(File, Result<PathBuf, String>),
+    Holding(File, Result<PathBuf, folder::Refusal>),
     Peering(PathBuf),
     Peer(u64, Peered),
 }
@@ -61,7 +60,7 @@ pub enum Peered {
 }
 
 pub enum VoiceHeard {
-    Holding(Voiced, File, Result<PathBuf, String>),
+    Holding(Voiced, File, Result<PathBuf, folder::Refusal>),
     Peering(Voiced, PathBuf),
     Peer(Voiced, u64, VoicePeered),
 }
@@ -268,8 +267,8 @@ fn key_of(group: &str) -> Option<Key> {
     })
 }
 
-fn checked(path: &Path) -> Result<PathBuf, String> {
-    let folder = luned::folder::make(path).map_err(|refusal| refusal.to_string())?;
+fn checked(path: &Path) -> Result<PathBuf, folder::Refusal> {
+    let folder = folder::make(path)?;
     Ok(folder.path().to_owned())
 }
 
@@ -297,9 +296,9 @@ fn take_lock(
     socket_name: &str,
     events: &ToLoop,
     peering: impl FnOnce(PathBuf) -> Event,
-    holding: impl FnOnce(File, Result<PathBuf, String>) -> Event,
+    holding: impl FnOnce(File, Result<PathBuf, folder::Refusal>) -> Event,
 ) -> Result<(), String> {
-    let folder = checked(path)?;
+    let folder = checked(path).map_err(|refusal| refusal.to_string())?;
     let at = folder.join(lock_name);
     let lock = File::create(&at).map_err(|error| format!("{}: {error}", at.display()))?;
     match lock.try_lock() {
@@ -718,7 +717,7 @@ impl VoiceReaching {
 }
 
 fn unreached(events: &ToLoop) {
-    let _ = events.send(Event::Notice(Level::Info, NO_READER.to_owned()));
+    let _ = events.send(Event::Standing(Standing::NoReader));
 }
 
 fn reach(socket: &Path, telling: &Receiver<Tell>, mut focused: bool, events: &ToLoop) {
@@ -1228,6 +1227,14 @@ mod tests {
     }
 
     #[cfg(feature = "voice")]
+    fn standing(heard: &Receiver<Event>) -> Standing {
+        Patience::begun().heard_first("it says why", heard, |event| match event {
+            Event::Standing(standing) => Some(standing),
+            _ => None,
+        })
+    }
+
+    #[cfg(feature = "voice")]
     #[test]
     fn a_key_of_what_is_read_aloud_that_reaches_no_lune_says_so() {
         let folder = tempfile::tempdir().expect("a folder");
@@ -1235,17 +1242,17 @@ mod tests {
         let (events, heard) = crate::host::events();
         let reaching = VoiceReaching::to(voiced(), socket.clone(), events.to_loop());
         reaching.stopped();
-        assert_eq!(note(&heard), NO_READER);
+        assert_eq!(standing(&heard), Standing::NoReader);
         reaching.selected("words");
-        assert_eq!(note(&heard), NO_READER);
+        assert_eq!(standing(&heard), Standing::NoReader);
         reaching.brief("- lune: done");
-        assert_eq!(note(&heard), NO_READER);
+        assert_eq!(standing(&heard), Standing::NoReader);
 
         let listener = UnixListener::bind(&socket).expect("it listens");
         let (stream, _) = listener.accept().expect("the other comes");
         drop((stream, listener));
         reaching.stopped();
-        assert_eq!(note(&heard), NO_READER);
+        assert_eq!(standing(&heard), Standing::NoReader);
     }
 
     #[cfg(feature = "voice")]
@@ -1338,7 +1345,10 @@ mod tests {
         });
     }
 
-    fn socket_after_waiting(path: &Path, change: impl FnOnce()) -> Result<PathBuf, String> {
+    fn socket_after_waiting(
+        path: &Path,
+        change: impl FnOnce(),
+    ) -> Result<PathBuf, folder::Refusal> {
         let another = File::create(checked(path).expect("a folder").join(LOCK)).expect("a lock");
         another.try_lock().expect("another holds it");
         let (events, heard) = crate::host::events();
@@ -1363,14 +1373,21 @@ mod tests {
             .join("lune");
 
         let gone = || fs::remove_dir_all(&folder).expect("it goes");
-        assert_eq!(socket_after_waiting(&folder, gone), Ok(real.join(SOCKET)));
+        let remade = socket_after_waiting(&folder, gone);
+        assert!(
+            matches!(&remade, Ok(socket) if socket == &real.join(SOCKET)),
+            "{remade:?}"
+        );
         assert!(folder.is_dir(), "it makes the folder again");
 
         let open = || {
             fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("it opens");
         };
-        let refused = format!("{} is open to other users", folder.display());
-        assert_eq!(socket_after_waiting(&folder, open), Err(refused));
+        let refused = socket_after_waiting(&folder, open);
+        assert!(
+            matches!(&refused, Err(folder::Refusal::Open(path)) if path == &folder),
+            "{refused:?}"
+        );
     }
 
     #[cfg(feature = "voice")]

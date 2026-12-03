@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Debug;
+use std::fmt::{self, Debug};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -109,9 +109,32 @@ pub fn moment(nanos: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos)
 }
 
+#[derive(Debug)]
+pub enum Lost {
+    Io(PathBuf, io::Error),
+    Moment(PathBuf),
+}
+
+impl fmt::Display for Lost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Lost::Io(path, error) => write!(f, "{}: {error}", path.display()),
+            Lost::Moment(dir) => {
+                write!(
+                    f,
+                    "{}: a moment from before 1970 or after 2554",
+                    dir.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Lost {}
+
 enum Shared {
     Through(PathBuf),
-    Lost(String),
+    Lost(Lost),
     Alone,
 }
 
@@ -142,7 +165,7 @@ impl<M: Mark> Ledger<M> {
                 swept_of_old_names::<M>(&dir);
                 Shared::Through(dir)
             }
-            Err(error) => Shared::Lost(format!("{}: {error}", dir.display())),
+            Err(error) => Shared::Lost(Lost::Io(dir, error)),
         };
         let mut ledger = Ledger {
             shared,
@@ -152,13 +175,6 @@ impl<M: Mark> Ledger<M> {
         ledger
     }
 
-    pub fn unshared(why: String) -> Self {
-        Ledger {
-            shared: Shared::Lost(why),
-            ..Ledger::default()
-        }
-    }
-
     pub fn dir(&self) -> Option<&Path> {
         match &self.shared {
             Shared::Through(dir) => Some(dir),
@@ -166,7 +182,7 @@ impl<M: Mark> Ledger<M> {
         }
     }
 
-    pub fn lost(&self) -> Option<&str> {
+    pub fn lost(&self) -> Option<&Lost> {
         match &self.shared {
             Shared::Lost(why) => Some(why),
             Shared::Through(_) | Shared::Alone => None,
@@ -294,7 +310,7 @@ fn write<M: Mark>(
     unfinished: &str,
     mark: M,
     moment: Option<SystemTime>,
-) -> Result<(), String> {
+) -> Result<(), Lost> {
     let name = mark.name();
     assert_eq!(
         of_file(&name),
@@ -304,8 +320,7 @@ fn write<M: Mark>(
     let file = dir.join(&name);
     let kept = match moment {
         Some(moment) => {
-            let unnamed = || format!("{}: a moment from before 1970 or after 2554", dir.display());
-            let nanos = nanos(moment).ok_or_else(unnamed)?;
+            let nanos = nanos(moment).ok_or_else(|| Lost::Moment(dir.to_owned()))?;
             let unfinished = format!("{name}.{unfinished}");
             let swept = of_file(&unfinished);
             assert_eq!(
@@ -322,7 +337,7 @@ fn write<M: Mark>(
             _ => Err(error),
         }),
     };
-    kept.map_err(|error| format!("{}: {error}", file.display()))
+    kept.map_err(|error| Lost::Io(file, error))
 }
 
 #[cfg(test)]
@@ -370,7 +385,7 @@ mod tests {
             (here.get(key(10, 3)), here.get(key(20, u64::MAX))),
             (None, Some(at(7)))
         );
-        assert_eq!((here.lost(), there.lost()), (None, None));
+        assert!(here.lost().is_none() && there.lost().is_none());
     }
 
     #[test]
@@ -455,7 +470,7 @@ mod tests {
             .collect();
         for writer in writers {
             let mut ledger = writer.join().unwrap();
-            assert_eq!(ledger.lost(), None);
+            assert!(ledger.lost().is_none());
             ledger.set(key(10, 4), Some(at(1)));
             assert_eq!(
                 Ledger::within(scratch.path().to_owned()).get(key(10, 4)),
@@ -528,11 +543,12 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let file = scratch.path().join("not a folder");
         fs::write(&file, "").unwrap();
-        let mut ledger = Ledger::within(file.join("seen"));
+        let dir = file.join("seen");
+        let mut ledger = Ledger::within(dir.clone());
         assert!(
-            ledger
-                .lost()
-                .is_some_and(|lost| lost.contains("not a folder"))
+            matches!(ledger.lost(), Some(Lost::Io(path, _)) if path == &dir),
+            "{:?}",
+            ledger.lost()
         );
         ledger.set(key(10, 1), Some(at(5)));
         assert_eq!(ledger.get(key(10, 1)), Some(at(5)));
@@ -546,9 +562,9 @@ mod tests {
         let before = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
         ledger.set(key(10, 1), Some(before));
         assert!(
-            ledger
-                .lost()
-                .is_some_and(|lost| lost.contains("before 1970"))
+            matches!(ledger.lost(), Some(Lost::Moment(path)) if path == scratch.path()),
+            "{:?}",
+            ledger.lost()
         );
         assert_eq!(ledger.get(key(10, 1)), Some(before));
         assert_eq!(

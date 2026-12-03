@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -6,12 +7,34 @@ use luned::folder;
 use notify::RecommendedWatcher;
 
 use crate::host::{Event, ToLoop};
-use crate::ledger::{Key, Ledger, Session};
+use crate::ledger::{self, Key, Ledger, Session};
 use crate::live::{Lists, Missing};
 use crate::machines::Machine;
 use crate::state;
 
 const DWELL: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+pub enum Lost<'a> {
+    Folder(&'a folder::Refusal),
+    Unshared(&'a str),
+    Ledger(&'a ledger::Lost),
+}
+
+impl fmt::Display for Lost<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Lost::Folder(refusal) => refusal.fmt(f),
+            Lost::Unshared(why) => f.write_str(why),
+            Lost::Ledger(lost) => lost.fmt(f),
+        }
+    }
+}
+
+enum Unshared {
+    Folder(folder::Refusal),
+    Why(String),
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dwell {
@@ -30,6 +53,7 @@ pub struct News {
     seen: Ledger<Key>,
     stayed: Ledger<Session>,
     unread: Ledger<Key>,
+    unshared: Option<Unshared>,
     dwelling: Option<(Machine, Key, SystemTime, Instant)>,
     projects_missing: Missing<Session>,
     views_missing: Missing<Key>,
@@ -45,24 +69,31 @@ impl News {
                 unread: Ledger::within(folder.path().join("unread")),
                 ..News::default()
             },
-            Err(refusal) => News::unshared(&refusal.to_string()),
+            Err(refusal) => News {
+                unshared: Some(Unshared::Folder(refusal)),
+                ..News::default()
+            },
         }
     }
 
     pub fn unshared(why: &str) -> Self {
         News {
-            seen: Ledger::unshared(why.to_owned()),
-            stayed: Ledger::unshared(why.to_owned()),
-            unread: Ledger::unshared(why.to_owned()),
+            unshared: Some(Unshared::Why(why.to_owned())),
             ..News::default()
         }
     }
 
-    pub fn lost(&self) -> Option<&str> {
-        self.seen
-            .lost()
-            .or(self.stayed.lost())
-            .or(self.unread.lost())
+    pub fn lost(&self) -> Option<Lost<'_>> {
+        match &self.unshared {
+            Some(Unshared::Folder(refusal)) => Some(Lost::Folder(refusal)),
+            Some(Unshared::Why(why)) => Some(Lost::Unshared(why)),
+            None => self
+                .seen
+                .lost()
+                .or(self.stayed.lost())
+                .or(self.unread.lost())
+                .map(Lost::Ledger),
+        }
     }
 
     pub fn reload(&mut self) -> bool {
@@ -498,14 +529,16 @@ mod tests {
         let runtime = scratch.path().join("lune");
         let news = News::within(&runtime);
         assert!(matches!(folder::open(&runtime), Ok(Some(_))));
-        assert_eq!((news.lost(), news.dirs().len()), (None, 3));
+        assert!(news.lost().is_none());
+        assert_eq!(news.dirs().len(), 3);
 
         fs::set_permissions(&runtime, Permissions::from_mode(0o755)).unwrap();
         let news = News::within(&runtime);
-        let open = news
-            .lost()
-            .is_some_and(|lost| lost.contains("is open to other users"));
-        assert!(open, "{:?}", news.lost());
+        assert!(
+            matches!(news.lost(), Some(Lost::Folder(folder::Refusal::Open(path))) if path == &runtime),
+            "{:?}",
+            news.lost()
+        );
     }
 
     #[test]

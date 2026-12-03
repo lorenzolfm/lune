@@ -99,6 +99,10 @@ impl From<Unreached> for String {
     }
 }
 
+pub fn folder() -> Result<PathBuf, String> {
+    folder::find().map_err(|unfound| format!("{unfound}, to find luned in"))
+}
+
 pub async fn running(path: &Path) -> Result<Shared, Unreached> {
     let refused = |refusal: folder::Refusal| Unreached::Failed(refusal.to_string());
     let folder = folder::open(path).map_err(refused)?;

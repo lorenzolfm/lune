@@ -63,6 +63,29 @@ impl Level {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    NoReader,
+    Reviving,
+}
+
+impl Standing {
+    #[must_use]
+    pub const fn level(self) -> Level {
+        match self {
+            Standing::NoReader | Standing::Reviving => Level::Info,
+        }
+    }
+
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Standing::NoReader => "this lune reads nothing aloud, and reaches no other that does",
+            Standing::Reviving => "lune revives a view already: try again once it has answered",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark(u64);
 
@@ -70,6 +93,7 @@ pub struct Mark(u64);
 pub struct Notice {
     said: Mark,
     level: Level,
+    standing: Option<Standing>,
     text: String,
     at: Moment,
 }
@@ -83,6 +107,12 @@ impl Notice {
     #[must_use]
     pub fn level(&self) -> Level {
         self.level
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn standing(&self) -> Option<Standing> {
+        self.standing
     }
 
     #[must_use]
@@ -134,6 +164,14 @@ impl Notices {
     }
 
     pub fn push(&mut self, level: Level, text: String) -> &Notice {
+        self.record(level, None, text)
+    }
+
+    pub fn say(&mut self, standing: Standing) -> &Notice {
+        self.record(standing.level(), Some(standing), standing.text().to_owned())
+    }
+
+    fn record(&mut self, level: Level, standing: Option<Standing>, text: String) -> &Notice {
         assert!(!text.is_empty(), "a notice says something");
         let text = bounded(text);
         assert!(text.len() <= TEXT_MAX, "a notice stays within its bound");
@@ -147,10 +185,16 @@ impl Notices {
         let notice = Notice {
             said: Mark(self.said),
             level,
+            standing,
             text,
             at: self.now,
         };
-        self.toasts.retain(|toast| toast.text != notice.text);
+        self.toasts.retain(|toast| {
+            toast.text != notice.text
+                && notice
+                    .standing
+                    .is_none_or(|standing| toast.standing != Some(standing))
+        });
         if self.toasts.len() == TOASTS_MAX {
             let oldest = self.toasts.pop_front();
             assert!(oldest.is_some(), "full toasts have an oldest one");
@@ -179,6 +223,16 @@ impl Notices {
             1,
             "a notice is toasted once"
         );
+        if let Some(standing) = newest.standing {
+            assert_eq!(
+                self.toasts
+                    .iter()
+                    .filter(|toast| toast.standing == Some(standing))
+                    .count(),
+                1,
+                "a standing notice is toasted once"
+            );
+        }
         assert!(
             self.toasts
                 .iter()
@@ -229,11 +283,11 @@ impl Notices {
     }
 
     #[must_use]
-    pub fn forget(&mut self, text: &str) -> bool {
+    pub fn forget(&mut self, standing: Standing) -> bool {
         let before = self.toasts.len();
-        self.toasts.retain(|toast| toast.text != text);
+        self.toasts.retain(|toast| toast.standing != Some(standing));
         let forgotten = before - self.toasts.len();
-        assert!(forgotten <= 1, "a notice is toasted once");
+        assert!(forgotten <= 1, "a standing notice is toasted once");
         forgotten == 1
     }
 
@@ -432,11 +486,15 @@ mod tests {
 
     #[test]
     fn forgetting_a_notice_leaves_the_others_and_the_log() {
-        let mut notices = held(Level::Info, &["a", "b", "c"]);
-        assert!(notices.forget("b"));
-        assert!(!notices.forget("b"));
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Info, "a".to_owned());
+        notices.say(Standing::NoReader);
+        notices.push(Level::Info, "c".to_owned());
+        assert!(!notices.forget(Standing::Reviving));
+        assert!(notices.forget(Standing::NoReader));
+        assert!(!notices.forget(Standing::NoReader));
         assert_eq!(texts(notices.toasts()), ["c", "a"]);
-        assert_eq!(texts(notices.log()), ["c", "b", "a"]);
+        assert_eq!(texts(notices.log()), ["c", Standing::NoReader.text(), "a"]);
     }
 
     #[test]

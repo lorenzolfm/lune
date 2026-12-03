@@ -10,9 +10,7 @@ use luned::links::Link;
 use crate::alerts::{Alert, Key, Sound};
 use crate::host::{Event, Events, ToLoop};
 use crate::notices::Level;
-use crate::peers::{
-    self, Heard, NO_READER, Peers, Reaching, VoiceHeard, VoicePeers, VoiceReaching,
-};
+use crate::peers::{self, Heard, Peers, Reaching, VoiceHeard, VoicePeers, VoiceReaching};
 use crate::voiced::{self, Voiced};
 
 pub fn elsewhere() -> bool {
@@ -132,10 +130,16 @@ pub enum Taken {
     Holding { clicks: Result<(), String> },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nobody {
+    Unreached,
+    Unavailable(&'static str),
+}
+
 pub enum Reader<'a> {
     This(Voiced),
     Another(&'a VoiceReaching),
-    Nobody(&'static str),
+    Nobody(Nobody),
 }
 
 impl Desktop {
@@ -208,6 +212,7 @@ impl Desktop {
             Heard::Holding(lock, socket) => {
                 self.role = Role::Undecided;
                 let socket = socket
+                    .map_err(|refusal| refusal.to_string())
                     .and_then(|socket| peers::listening(&socket, &self.events).map(|()| socket));
                 let (socket, clicks) = match socket {
                     Ok(socket) => (Some(socket), Ok(())),
@@ -246,9 +251,11 @@ impl Desktop {
                     return None;
                 }
                 self.voice = Voice::Undecided(voiced);
-                let socket = socket.and_then(|socket| {
-                    peers::listening_voice(voiced, &socket, &self.events).map(|()| socket)
-                });
+                let socket = socket
+                    .map_err(|refusal| refusal.to_string())
+                    .and_then(|socket| {
+                        peers::listening_voice(voiced, &socket, &self.events).map(|()| socket)
+                    });
                 let (socket, problem) = match socket {
                     Ok(socket) => (Some(socket), None),
                     Err(why) => (
@@ -303,8 +310,8 @@ impl Desktop {
         match &self.voice {
             Voice::Holder { voiced, .. } => Reader::This(*voiced),
             Voice::Peer(reaching) => Reader::Another(reaching),
-            Voice::Undecided(_) => Reader::Nobody(NO_READER),
-            Voice::Unavailable(why) => Reader::Nobody(why),
+            Voice::Undecided(_) => Reader::Nobody(Nobody::Unreached),
+            Voice::Unavailable(why) => Reader::Nobody(Nobody::Unavailable(why)),
         }
     }
 
@@ -1000,20 +1007,14 @@ mod tests {
             Reader::Another(_)
         ));
 
-        let why = |voice| match desktop(voice).reader() {
-            Reader::Nobody(why) => why,
-            Reader::This(_) | Reader::Another(_) => panic!("it says why nothing reads"),
-        };
-        assert!(
-            why(Voice::Unavailable(NO_SPEAKERS)).contains("speakers"),
-            "{}",
-            why(Voice::Unavailable(NO_SPEAKERS))
-        );
-        assert!(
-            !why(Voice::Undecided(voiced())).contains("speakers"),
-            "{}",
-            why(Voice::Undecided(voiced()))
-        );
+        assert!(matches!(
+            desktop(Voice::Unavailable(NO_SPEAKERS)).reader(),
+            Reader::Nobody(Nobody::Unavailable(NO_SPEAKERS))
+        ));
+        assert!(matches!(
+            desktop(Voice::Undecided(voiced())).reader(),
+            Reader::Nobody(Nobody::Unreached)
+        ));
     }
 
     #[cfg(feature = "voice")]
@@ -1058,7 +1059,10 @@ mod tests {
             over_ssh.heard_voice(VoiceHeard::Peering(voiced(), socket)),
             None
         );
-        assert!(matches!(over_ssh.reader(), Reader::Nobody(NO_SPEAKERS)));
+        assert!(matches!(
+            over_ssh.reader(),
+            Reader::Nobody(Nobody::Unavailable(NO_SPEAKERS))
+        ));
     }
 
     #[test]
@@ -1105,12 +1109,10 @@ mod tests {
         };
 
         let lock = File::create(folder.path().join("voice.lock")).expect("a lock");
-        let problem =
-            desktop.heard_voice(VoiceHeard::Holding(voiced(), lock, Err("why".to_owned())));
-        assert_eq!(
-            problem.as_deref(),
-            Some("another lune cannot ask this one to read aloud: why")
-        );
+        let refusal = luned::folder::Refusal::Open(folder.path().to_owned());
+        let expected = format!("another lune cannot ask this one to read aloud: {refusal}");
+        let problem = desktop.heard_voice(VoiceHeard::Holding(voiced(), lock, Err(refusal)));
+        assert_eq!(problem.as_deref(), Some(expected.as_str()));
         assert!(desktop.reads_aloud());
         assert!(matches!(desktop.voice, Voice::Holder { socket: None, .. }));
     }
@@ -1141,7 +1143,10 @@ mod tests {
         ];
         for role in roles {
             let desktop = desktop(role);
-            assert!(matches!(desktop.reader(), Reader::Nobody(voiced::NO_VOICE)));
+            assert!(matches!(
+                desktop.reader(),
+                Reader::Nobody(Nobody::Unavailable(voiced::NO_VOICE))
+            ));
             assert!(!desktop.reads());
         }
     }

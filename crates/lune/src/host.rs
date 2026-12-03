@@ -81,7 +81,7 @@ use crate::menu::{self, Choice, MenuId, Origin, Rename};
 use crate::models::Fetched;
 use crate::named;
 use crate::news::{self, News};
-use crate::notices::{Level, NOTHING_TO_YANK};
+use crate::notices::{Level, NOTHING_TO_YANK, Standing};
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
@@ -151,8 +151,6 @@ impl Opener {
 
 const NAMING: &str = "lune names a session already: try again once it has made it";
 
-const REVIVING: &str = "lune revives a view already: try again once it has answered";
-
 const LOG_NO_ROOM: &str = "log: the views have too little room to show it";
 
 const MAKE_PANICKED: &str = "lune could not ask luned for the worktree: asking panicked";
@@ -216,6 +214,7 @@ pub enum Event {
     },
     Daemon(Result<Host, String>),
     Notice(Level, String),
+    Standing(Standing),
     Revived {
         on: Machine,
         revived: Result<worktrees::Revived, Unchanged>,
@@ -2219,6 +2218,10 @@ impl App {
                 self.sidebar.notify(level, notice);
                 true
             }
+            Event::Standing(standing) => {
+                self.sidebar.say(standing);
+                true
+            }
             Event::Revived { on, revived } => {
                 self.revived(&on, revived, now.system);
                 true
@@ -2285,7 +2288,7 @@ impl App {
                     self.sidebar.notify(Level::Warn, problem);
                     dirty = true;
                 }
-                dirty |= self.sidebar.unsay(peers::NO_READER);
+                dirty |= self.sidebar.unsay(Standing::NoReader);
                 self.hold_aloud();
                 dirty
             }
@@ -3581,7 +3584,7 @@ impl App {
 
     fn revive_view(&mut self) {
         if self.reviving == Reviving::Busy {
-            self.sidebar.notify(Level::Info, REVIVING.to_owned());
+            self.sidebar.say(Standing::Reviving);
             return;
         }
         assert_eq!(
@@ -3617,7 +3620,7 @@ impl App {
             "a view was revived only while revive_view was in flight"
         );
         self.reviving = Reviving::Idle;
-        let _ = self.sidebar.unsay(REVIVING);
+        let _ = self.sidebar.unsay(Standing::Reviving);
         let revived = match revived {
             Ok(revived) => revived,
             Err(unchanged) => {
@@ -5160,8 +5163,8 @@ impl App {
                 holder.selected(self.copies.excerpt().unwrap_or_default());
                 None
             }
-            Reader::Nobody(why) => {
-                self.sidebar.notify(Level::Info, why.to_owned());
+            Reader::Nobody(nobody) => {
+                self.say_nobody(nobody);
                 dirty = true;
                 None
             }
@@ -5225,8 +5228,8 @@ impl App {
                 }
             },
             Reader::Another(holder) => holder.brief(brief),
-            Reader::Nobody(why) => {
-                self.sidebar.notify(Level::Info, why.to_owned());
+            Reader::Nobody(nobody) => {
+                self.say_nobody(nobody);
                 dirty = true;
             }
         }
@@ -5239,12 +5242,19 @@ impl App {
         match self.desktop.reader() {
             Reader::This(voiced) => self.aloud(voiced).press(aloud::Button::Stop),
             Reader::Another(holder) => holder.stopped(),
-            Reader::Nobody(why) => {
-                self.sidebar.notify(Level::Info, why.to_owned());
+            Reader::Nobody(nobody) => {
+                self.say_nobody(nobody);
                 dirty = true;
             }
         }
         dirty
+    }
+
+    fn say_nobody(&mut self, nobody: desktop::Nobody) {
+        match nobody {
+            desktop::Nobody::Unreached => self.sidebar.say(Standing::NoReader),
+            desktop::Nobody::Unavailable(why) => self.sidebar.notify(Level::Info, why.to_owned()),
+        }
     }
 
     fn hold_aloud(&mut self) {
@@ -6964,11 +6974,12 @@ mod tests {
             "a live topic update on the shown worktree redraws its view tab"
         );
         written.borrow_mut().clear();
-        assert!(
-            app.sidebar
-                .unsay(&lost_layout("luned has made no folder yet")),
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some(lost_layout("luned has made no folder yet").as_str()),
             "a view no luned serves says why at once"
         );
+        app.sidebar.dismiss_notice();
 
         let mut screen = emulated(80, 20);
         let mut title_row = |written: &Written| {
@@ -9633,14 +9644,15 @@ mod tests {
         assert_eq!(app.reviving, Reviving::Idle);
         assert!(app.pane.right().is_none());
         assert!(
-            !app.sidebar.unsay(REVIVING),
+            !app.sidebar.unsay(Standing::Reviving),
             "the busy notice goes once the revive answers"
         );
-        assert!(
-            app.sidebar
-                .unsay("no view revived: nothing closed to revive"),
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some("no view revived: nothing closed to revive"),
             "a refusal with the sidebar open is a sidebar notice"
         );
+        app.sidebar.dismiss_notice();
 
         app.reviving = Reviving::Busy;
         app.handle_at(
@@ -9655,11 +9667,12 @@ mod tests {
         assert_eq!(app.reviving, Reviving::Idle);
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
         assert_eq!(app.pane.side(), SplitSide::Session);
-        assert!(
-            app.sidebar
-                .unsay(&lost_layout("luned has made no folder yet")),
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some(lost_layout("luned has made no folder yet").as_str()),
             "a view no luned serves says why at once"
         );
+        app.sidebar.dismiss_notice();
 
         let toast = |app: &App| {
             let newest = app.sidebar.notices().toasts().next();
@@ -9669,8 +9682,12 @@ mod tests {
         app.reviving = Reviving::Busy;
         assert!(app.key(&press, now));
         assert_eq!(
-            toast(&app),
-            Some((Level::Info, REVIVING.to_owned())),
+            app.sidebar
+                .notices()
+                .toasts()
+                .next()
+                .and_then(Notice::standing),
+            Some(Standing::Reviving),
             "second press while collapsed toasts the busy note"
         );
         assert!(app.sidebar.floating().is_none(), "no note floats");
@@ -9691,18 +9708,23 @@ mod tests {
             "the refusal toasts"
         );
         assert!(
-            !app.sidebar.unsay(REVIVING),
+            !app.sidebar.unsay(Standing::Reviving),
             "the busy toast goes once the revive comes back"
         );
-        assert!(
-            app.sidebar.unsay(refused),
-            "a refusal waits in the toasts for x"
-        );
+        app.sidebar.dismiss_notice();
+        assert_eq!(toast(&app), None, "a refusal waits in the toasts for x");
 
         app.give(SplitSide::Collapsed, None, now.system);
         app.reviving = Reviving::Busy;
         assert!(app.key(&press, now));
-        assert_eq!(toast(&app), Some((Level::Info, REVIVING.to_owned())));
+        assert_eq!(
+            app.sidebar
+                .notices()
+                .toasts()
+                .next()
+                .and_then(Notice::standing),
+            Some(Standing::Reviving)
+        );
         app.handle_at(
             Event::Revived {
                 on: Machine::Local,
@@ -10279,6 +10301,42 @@ mod tests {
             .unwrap();
         assert_eq!(app.unheard_goes, None);
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn hearing_a_voice_peer_clears_no_reader_and_leaves_other_toasts() {
+        let (mut terminal, _written) = test_terminal(80, 20);
+        let (mut app, _inbox, state) = test_app(80, 20);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+
+        app.handle_at(
+            Event::Notice(Level::Error, "kept".to_owned()),
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        app.handle_at(Event::Standing(Standing::NoReader), &mut terminal, now)
+            .unwrap();
+        assert_eq!(
+            app.sidebar
+                .notices()
+                .toasts()
+                .next()
+                .and_then(Notice::standing),
+            Some(Standing::NoReader)
+        );
+
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        assert_eq!(app.sidebar.notices().newest(), Some("kept"));
+        assert!(!app.sidebar.unsay(Standing::NoReader));
     }
 
     #[cfg(feature = "voice")]
