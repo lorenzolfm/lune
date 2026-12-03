@@ -1,6 +1,8 @@
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 #[cfg(target_os = "macos")]
 use std::os::unix::process::CommandExt as _;
+#[cfg(target_os = "macos")]
+use std::process::Child;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -75,15 +77,13 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut opening = detached(&mut opener)
-        .spawn()
-        .map_err(|error| match error.kind() {
-            ErrorKind::NotFound => format!("{program} is not on the PATH"),
-            _ => format!("{program}: {error}"),
-        })?;
+    let mut opening = spawn_detached(&mut opener).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => format!("{program} is not on the PATH"),
+        _ => format!("{program}: {error}"),
+    })?;
     let events = events.to_loop();
     slot.run(move || {
-        let why = match opening.wait() {
+        let why = match opening.child().wait() {
             Ok(status) if status.success() => return,
             Ok(status) => format!("{program} did not open the link: {status}"),
             Err(error) => format!("{program}: {error}"),
@@ -95,13 +95,23 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
 }
 
 #[cfg(target_os = "macos")]
-fn detached(opener: &mut Command) -> &mut Command {
-    opener.process_group(0)
+struct Opening(Child);
+
+#[cfg(target_os = "macos")]
+impl Opening {
+    fn child(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_detached(opener: &mut Command) -> io::Result<Opening> {
+    opener.process_group(0).spawn().map(Opening)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn detached(opener: &mut Command) -> &mut Command {
-    luned::program::alone(opener)
+fn spawn_detached(opener: &mut Command) -> io::Result<luned::program::Alone> {
+    luned::program::Alone::started(opener)
 }
 
 #[cfg(test)]
@@ -153,7 +163,7 @@ mod tests {
 
     #[test]
     fn a_key_held_opens_its_page_once() {
-        let (events, _heard) = crate::host::events();
+        let (events, heard) = crate::host::events();
         let page = Link::parse(URL).expect("a link");
         let other = Link::parse("https://github.com/owner/repo/pull/250").expect("a link");
         let mut browser = Browser::default();
@@ -182,6 +192,8 @@ mod tests {
         let pressed_again = next_repeat + HELD;
         assert!(asks(&page, pressed_again), "the same page, later");
         assert!(asks(&page, pressed_again), "what could not start");
+        drop(events);
+        assert_eq!(heard.into_iter().count(), 0);
     }
 
     #[test]
@@ -217,11 +229,11 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = detached(&mut sleeps).spawn().expect("sleep runs");
-        let pid = rustix::process::Pid::from_child(&child);
+        let mut opening = spawn_detached(&mut sleeps).expect("sleep runs");
+        let pid = rustix::process::Pid::from_child(opening.child());
         let group = rustix::process::getpgid(Some(pid));
-        child.kill().expect("sleep is killed");
-        child.wait().expect("sleep ends");
+        opening.child().kill().expect("sleep is killed");
+        opening.child().wait().expect("sleep ends");
         assert_eq!(group, Ok(pid));
     }
 }
