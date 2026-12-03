@@ -20296,9 +20296,10 @@ mod tests {
         };
         assert_eq!(sidebar.key(&char('m'), now), asks);
         let goes = prunes::Goes {
-            folder: "/w/one".to_owned(),
-            branch: "one".to_owned(),
-            head: "abc".to_owned(),
+            folder: Directory::parse("/w/one".to_owned()).unwrap(),
+            branch: prunes::ShortBranch::parse("one").unwrap(),
+            head: lune_domain::flows::GitOid::parse("abcabcabcabcabcabcabcabcabcabcabcabcabca")
+                .unwrap(),
             number: github::PullNumber::of(1).unwrap(),
             pushed: prunes::Pushed::Nowhere,
             bytes: None,
@@ -20337,7 +20338,7 @@ mod tests {
         sidebar.key(&char('y'), now);
         let came = prunes::Came::Stays("it has a view".to_owned());
         let stays = prunes::Outcome {
-            folder: goes.folder,
+            folder: goes.folder.into(),
             came,
         };
         assert_eq!(

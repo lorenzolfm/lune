@@ -1,16 +1,14 @@
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::fmt;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, ErrorKind, PipeWriter, Read as _};
 use std::iter;
-use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
-use std::str::FromStr;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -24,7 +22,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc as wakes;
 use tokio::sync::oneshot;
 use tokio::sync::watch::{self as latest, Receiver};
-use tonic::{Code, Status};
+use tonic::Status;
 
 use crate::api;
 use crate::api::remote::{self, unreached};
@@ -50,10 +48,18 @@ const _: () = assert!(WATCH_PACE.as_millis() < crate::daemon::WATCH.as_millis())
 
 const SAID_MAX: u64 = 4096;
 
+const SAID_LINES_MAX: usize = 1024;
+
 const HEARD_BEFORE: Duration = Duration::from_secs(1);
 
 const HEARD_LAST: Duration = Duration::from_secs(2);
 
+const _: () = assert!(HOSTS_MAX > 0);
+const _: () = assert!(HELD_MAX > 0);
+const _: () = assert!(!AGAIN_MAX.is_zero());
+const _: () = assert!(!WATCH_PACE.is_zero());
+const _: () = assert!(SAID_MAX > 0);
+const _: () = assert!(SAID_LINES_MAX > 0);
 const _: () = assert!(HEARD_LAST.as_millis() > HEARD_BEFORE.as_millis());
 
 const SSH_SAID_CHARS_MAX: usize = 240;
@@ -67,8 +73,146 @@ const SOCKET_PATH_MAX: usize = 103;
 
 const SOCKET_MAKING: usize = 17;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Destination(String);
+mod sealed {
+    use std::collections::HashSet;
+    use std::fmt;
+    use std::net::IpAddr;
+    use std::str::FromStr;
+
+    use tonic::{Code, Status};
+
+    use super::{HOSTS_MAX, Line, node};
+
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Destination(String);
+
+    impl Destination {
+        #[must_use]
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+
+        #[must_use]
+        pub fn said(&self, status: &Status) -> String {
+            match status.code() {
+                Code::Unimplemented => {
+                    format!("{self}: its luned, or this one, is older than what lune asked of it")
+                }
+                _ if status.message().is_empty() => format!("{self}: luned: {}", status.code()),
+                _ => format!("{self}: {}", status.message()),
+            }
+        }
+
+        #[must_use]
+        pub fn is_here(&self) -> bool {
+            self.is_on(&node())
+        }
+
+        pub(super) fn is_on(&self, node: &str) -> bool {
+            let host = self.host();
+            let host = host.strip_suffix('.').unwrap_or(host);
+            let short = node.split('.').next().unwrap_or_default();
+            let named = |name: &str| !name.is_empty() && host.eq_ignore_ascii_case(name);
+            let last = host.rsplit('.').next().unwrap_or_default();
+            let loopback = host.parse::<IpAddr>().is_ok_and(|address| {
+                let address = address.to_canonical();
+                address.is_loopback() || address.is_unspecified()
+            });
+            named(node) || named(short) || last.eq_ignore_ascii_case("localhost") || loopback
+        }
+
+        fn host(&self) -> &str {
+            lune_protocol::machine::host_of(&self.0)
+        }
+    }
+
+    impl FromStr for Destination {
+        type Err = String;
+
+        fn from_str(text: &str) -> Result<Destination, String> {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err("a destination is not blank".to_owned());
+            }
+            if text.starts_with('-') {
+                return Err(format!(
+                    "{text:?} is led by a '-', which ssh would take for an option"
+                ));
+            }
+            if text
+                .chars()
+                .any(|char| char.is_whitespace() || char.is_control())
+            {
+                return Err(format!("{text:?} is more than one word"));
+            }
+            Ok(Destination(text.to_owned()))
+        }
+    }
+
+    impl fmt::Display for Destination {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Named {
+        lines: Vec<Line>,
+        unread: u32,
+    }
+
+    impl Named {
+        pub fn new(lines: Vec<Line>, unread: u32) -> Result<Self, &'static str> {
+            if lines.len() > HOSTS_MAX {
+                return Err("too many machines named");
+            }
+            let mut unique = HashSet::with_capacity(lines.len());
+            if !lines.iter().all(|line| unique.insert(line.destination())) {
+                return Err("a machine is named twice");
+            }
+            Ok(Self { lines, unread })
+        }
+
+        #[must_use]
+        pub fn unread(unread: u32) -> Self {
+            Self {
+                lines: Vec::new(),
+                unread,
+            }
+        }
+
+        #[must_use]
+        pub fn with_unread(&self, unread: u32) -> Self {
+            Self {
+                lines: self.lines.clone(),
+                unread,
+            }
+        }
+
+        #[must_use]
+        pub fn lines(&self) -> &[Line] {
+            &self.lines
+        }
+
+        #[cfg(test)]
+        pub(super) fn unread_count(&self) -> u32 {
+            self.unread
+        }
+
+        pub(crate) fn into_parts(self) -> (Vec<Line>, u32) {
+            (self.lines, self.unread)
+        }
+
+        pub(super) fn far(&self) -> impl Iterator<Item = &Destination> {
+            self.lines.iter().filter_map(|line| match line {
+                Line::Far(destination) => Some(destination),
+                Line::Here(_) => None,
+            })
+        }
+    }
+}
+
+pub use sealed::{Destination, Named};
 
 #[must_use]
 pub fn told_by(on: Option<&Destination>, why: &str) -> String {
@@ -84,70 +228,6 @@ pub fn said_by(on: Option<&Destination>, status: &Status) -> String {
         (Some(on), _) => on.said(status),
         (None, code) if status.message().is_empty() => format!("luned: {code}"),
         (None, _) => status.message().to_owned(),
-    }
-}
-
-impl Destination {
-    #[must_use]
-    pub fn said(&self, status: &Status) -> String {
-        match status.code() {
-            Code::Unimplemented => {
-                format!("{self}: its luned, or this one, is older than what lune asked of it")
-            }
-            _ if status.message().is_empty() => format!("{self}: luned: {}", status.code()),
-            _ => format!("{self}: {}", status.message()),
-        }
-    }
-
-    #[must_use]
-    pub fn is_here(&self) -> bool {
-        self.is_on(&node())
-    }
-
-    fn is_on(&self, node: &str) -> bool {
-        let host = self.host();
-        let host = host.strip_suffix('.').unwrap_or(host);
-        let short = node.split('.').next().unwrap_or_default();
-        let named = |name: &str| !name.is_empty() && host.eq_ignore_ascii_case(name);
-        let last = host.rsplit('.').next().unwrap_or_default();
-        let loopback = host.parse::<IpAddr>().is_ok_and(|address| {
-            let address = address.to_canonical();
-            address.is_loopback() || address.is_unspecified()
-        });
-        named(node) || named(short) || last.eq_ignore_ascii_case("localhost") || loopback
-    }
-
-    fn host(&self) -> &str {
-        lune_protocol::machine::host_of(&self.0)
-    }
-}
-
-impl FromStr for Destination {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Destination, String> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Err("a destination is not blank".to_owned());
-        }
-        if text.starts_with('-') {
-            return Err(format!(
-                "{text:?} is led by a '-', which ssh would take for an option"
-            ));
-        }
-        if text
-            .chars()
-            .any(|char| char.is_whitespace() || char.is_control())
-        {
-            return Err(format!("{text:?} is more than one word"));
-        }
-        Ok(Destination(text.to_owned()))
-    }
-}
-
-impl fmt::Display for Destination {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
     }
 }
 
@@ -193,10 +273,6 @@ pub enum Reached {
 
 impl Reached {
     pub fn into_api(self, destination: &Destination) -> api::Remote {
-        assert!(
-            !destination.0.is_empty(),
-            "a remote destination is not blank"
-        );
         let reached = match self {
             Reached::Reaching => remote::Reached::Reaching(()),
             Reached::Host(host) => remote::Reached::Host(host),
@@ -216,7 +292,7 @@ impl Reached {
             }
         };
         let remote = api::Remote {
-            destination: destination.0.clone(),
+            destination: destination.as_str().to_owned(),
             reached: Some(reached),
         };
         assert!(remote.reached.is_some());
@@ -246,13 +322,20 @@ pub struct Bridging {
     pub held: Arc<Semaphore>,
 }
 
+fn wake_bridge(wake: &wakes::Sender<()>) {
+    match wake.try_send(()) {
+        Ok(())
+        | Err(wakes::error::TrySendError::Full(()) | wakes::error::TrySendError::Closed(())) => {}
+    }
+}
+
 impl Bridges {
     pub async fn to(&self, destination: &Destination) -> Option<Bridging> {
         let (mut kept, held) = {
             let bridges = locked(&self.0);
             let bridge = bridges.get(destination)?;
             if matches!(*bridge.daemon.borrow(), Kept::None) {
-                let _ = bridge.wake.try_send(());
+                wake_bridge(&bridge.wake);
             }
             (bridge.daemon.subscribe(), Arc::clone(&bridge.held))
         };
@@ -289,7 +372,7 @@ impl Bridges {
                 return true;
             }
             if matches!(*bridge.daemon.borrow(), Kept::None) {
-                let _ = bridge.wake.try_send(());
+                wake_bridge(&bridge.wake);
             }
             synced
         };
@@ -354,10 +437,10 @@ impl Bridged {
             .filter(|bridge| bridge.watch == self.watch)
     }
 
-    fn agree(&self, seen: &Seen, daemon: Option<&client::Daemon>) {
-        let kept = match (seen, daemon) {
-            (Seen::Following(_), Some(daemon)) => Kept::Daemon(daemon.clone()),
-            (Seen::Following(_), None) | (Seen::Initial(_), _) => Kept::None,
+    fn agree(&self, seen: &Seen) {
+        let kept = match seen {
+            Seen::Following(FollowingSeen::Answered { daemon, .. }) => Kept::Daemon(daemon.clone()),
+            Seen::Following(FollowingSeen::Broke { .. }) | Seen::Initial(_) => Kept::None,
         };
         self.keep(kept);
     }
@@ -368,10 +451,8 @@ impl Bridged {
         }
     }
 
-    fn coming(&self, seen: &Seen) {
-        if let Seen::Following(FollowingSeen::Broke { .. }) = seen {
-            self.keep(Kept::Coming);
-        }
+    fn coming(&self) {
+        self.keep(Kept::Coming);
     }
 
     fn keep(&self, kept: Kept) {
@@ -389,7 +470,11 @@ impl Bridged {
     }
 
     fn awake(&mut self) {
-        let _ = self.woken.try_recv();
+        match self.woken.try_recv() {
+            Ok(())
+            | Err(wakes::error::TryRecvError::Empty | wakes::error::TryRecvError::Disconnected) => {
+            }
+        }
     }
 }
 
@@ -405,7 +490,7 @@ impl Drop for Bridged {
 #[must_use]
 pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in destination.0.bytes() {
+    for byte in destination.as_str().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -415,6 +500,7 @@ pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
     if too_long || folder.iter().copied().any(misread) {
         return Vec::new();
     }
+    assert!(folder.len() <= SOCKET_PATH_MAX);
     let mut path = Vec::new();
     for &byte in folder {
         path.extend_from_slice(if byte == b'%' {
@@ -441,57 +527,6 @@ pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
 
 fn misread(byte: u8) -> bool {
     byte == b' ' || byte.is_ascii_control() || matches!(byte, b'\'' | b'"' | b'\\')
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Named {
-    lines: Vec<Line>,
-    unread: u32,
-}
-
-impl Named {
-    pub fn new(lines: Vec<Line>, unread: u32) -> Result<Self, &'static str> {
-        if lines.len() > HOSTS_MAX {
-            return Err("too many machines named");
-        }
-        let mut unique = HashSet::with_capacity(lines.len());
-        if !lines.iter().all(|line| unique.insert(line.destination())) {
-            return Err("a machine is named twice");
-        }
-        Ok(Self { lines, unread })
-    }
-
-    #[must_use]
-    pub fn unread(unread: u32) -> Self {
-        Self {
-            lines: Vec::new(),
-            unread,
-        }
-    }
-
-    #[must_use]
-    pub fn with_unread(&self, unread: u32) -> Self {
-        Self {
-            lines: self.lines.clone(),
-            unread,
-        }
-    }
-
-    #[must_use]
-    pub fn lines(&self) -> &[Line] {
-        &self.lines
-    }
-
-    pub(crate) fn into_parts(self) -> (Vec<Line>, u32) {
-        (self.lines, self.unread)
-    }
-
-    fn far(&self) -> impl Iterator<Item = &Destination> {
-        self.lines.iter().filter_map(|line| match line {
-            Line::Far(destination) => Some(destination),
-            Line::Here(_) => None,
-        })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -592,11 +627,13 @@ pub enum Standing {
 
 impl Standing {
     #[must_use]
-    pub fn of(kept: bool, window: bool) -> Self {
-        match (kept, window) {
-            (false, _) => Standing::Idle,
-            (true, false) => Standing::Kept,
-            (true, true) => Standing::Window,
+    pub fn of(active: bool, window: bool) -> Self {
+        if window {
+            Standing::Window
+        } else if active {
+            Standing::Kept
+        } else {
+            Standing::Idle
         }
     }
 
@@ -638,7 +675,8 @@ pub fn follow(
         Ok(file) => file,
         Err(unset) => {
             log::say(&format!("no other machine is watched: {unset}"));
-            let _ = core.send(Command::Hosts(Named::unread(1)));
+            core.send(Command::Hosts(Named::unread(1)))
+                .map_err(|_| io::Error::other("core stopped before hearing hosts"))?;
             return Ok(());
         }
     };
@@ -653,7 +691,7 @@ pub fn follow(
         named
     };
     let mut told = Named::default();
-    let mut watched: Vec<(Destination, oneshot::Sender<()>)> = Vec::new();
+    let mut watched: Vec<(Destination, tasks::AbortOnDrop<()>)> = Vec::new();
     let mut begun: u64 = 0;
     let tell = move |named: Option<Named>| {
         let named = match named {
@@ -677,6 +715,7 @@ pub fn follow(
             let ends = watch(daemon, core.clone(), standing.clone(), folder.clone());
             watched.push((destination.clone(), ends));
         }
+        assert!(watched.len() <= HOSTS_MAX);
         true
     };
     let wanted = |path: &Path| path.file_name() == Some(OsStr::new(FILE));
@@ -732,26 +771,26 @@ fn parsed_on(text: &str, node: &str) -> Parsed {
 }
 
 pub fn named_by(text: &str, mut trouble: impl FnMut(String)) -> Named {
-    let Parsed { lines, unread } = parsed(text);
-    let mut named = Named { lines, unread: 0 };
+    let Parsed { mut lines, unread } = parsed(text);
+    let mut unread_count: u32 = 0;
     for why in unread {
         trouble(format!("{why}, and is left out"));
-        named.unread = named.unread.saturating_add(1);
+        unread_count = unread_count.saturating_add(1);
     }
-    if named.lines.len() > HOSTS_MAX {
-        let past = named
-            .lines
+    if lines.len() > HOSTS_MAX {
+        let past = lines
             .drain(HOSTS_MAX..)
             .map(|line| line.destination().to_string());
         let past: Vec<String> = past.collect();
         let many = u32::try_from(past.len()).unwrap_or(u32::MAX);
-        named.unread = named.unread.saturating_add(many);
+        unread_count = unread_count.saturating_add(many);
         let past = past.join(", ");
         trouble(format!(
             "{past} are left out, as the daemon watches {HOSTS_MAX} at the most"
         ));
     }
-    for line in &named.lines {
+    let named = Named::new(lines, unread_count).expect("parsed lines are unique and bounded");
+    for line in named.lines() {
         if let Line::Here(destination) = line {
             trouble(format!(
                 "{destination}: {THIS_MACHINE}, so no ssh runs to it"
@@ -766,15 +805,9 @@ fn watch(
     core: SyncSender<Command>,
     standing: Receiver<Standing>,
     folder: PathBuf,
-) -> oneshot::Sender<()> {
+) -> tasks::AbortOnDrop<()> {
     let tasks = tasks::shared();
-    let (ends, ending) = oneshot::channel::<()>();
-    let watching = tasks.spawn(watched(bridged, core, standing, folder));
-    tasks.spawn(async move {
-        let _ = ending.await;
-        watching.abort();
-    });
-    ends
+    tasks::AbortOnDrop::new(tasks.spawn(watched(bridged, core, standing, folder)))
 }
 
 async fn watched(
@@ -784,13 +817,12 @@ async fn watched(
     folder: PathBuf,
 ) {
     let destination = bridged.destination.clone();
-    let mut connected: Option<client::Daemon> = None;
     let mut seen = Seen::Initial(InitialSeen::Reaching {
         since: SystemTime::now(),
     });
     let mut anomalies = Troubles::default();
     let said = Arc::default();
-    loop {
+    let _endless: Infallible = loop {
         let current = {
             let Ok(standing) = standing
                 .wait_for(|standing| *standing != Standing::Idle)
@@ -802,17 +834,26 @@ async fn watched(
         };
         bridged.awake();
         let asked_at = tokio::time::Instant::now();
-        let mut daemon = match connect(&bridged, &seen, connected.take(), &said, &folder).await {
-            Ok(daemon) => daemon,
-            Err(failed) => {
-                if !handle_failure(&destination, &mut seen, failed, &mut bridged, &core).await {
-                    return;
-                }
-                continue;
-            }
-        };
         let (version, mut host) = match seen {
             Seen::Initial(initial) => {
+                let mut daemon = match connect(&bridged, false, &said, &folder).await {
+                    Ok(daemon) => daemon,
+                    Err(failed) => {
+                        let Some(next) = handle_failure(
+                            &destination,
+                            Seen::Initial(initial),
+                            failed,
+                            &mut bridged,
+                            &core,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        seen = next;
+                        continue;
+                    }
+                };
                 let question = current.question(None);
                 match ask_watch(&mut daemon, question, api::WatchLocalResponse::read_host).await {
                     Ok(local) => {
@@ -824,34 +865,77 @@ async fn watched(
                         }
                         let (version, host) = local.into_parts();
                         seen = Seen::Following(FollowingSeen::Answered {
+                            daemon,
                             after: version,
                             at: SystemTime::now(),
                             projects: host.projects.clone(),
                         });
-                        bridged.agree(&seen, Some(&daemon));
-                        connected = Some(daemon);
+                        bridged.agree(&seen);
                         (version, host)
                     }
                     Err(failed) => {
-                        seen = Seen::Initial(initial);
-                        if !handle_failure(&destination, &mut seen, failed, &mut bridged, &core)
-                            .await
-                        {
+                        let Some(next) = handle_failure(
+                            &destination,
+                            Seen::Initial(initial),
+                            failed,
+                            &mut bridged,
+                            &core,
+                        )
+                        .await
+                        else {
                             return;
-                        }
+                        };
+                        seen = next;
                         continue;
                     }
                 }
             }
             Seen::Following(following) => {
-                let after = following.after();
+                let (mut daemon, was_broke, after, at, projects) = match following {
+                    FollowingSeen::Answered {
+                        daemon,
+                        after,
+                        at,
+                        projects,
+                    } => (daemon, false, after, at, projects),
+                    FollowingSeen::Broke {
+                        after,
+                        at,
+                        projects,
+                    } => match connect(&bridged, true, &said, &folder).await {
+                        Ok(daemon) => (daemon, true, after, at, projects),
+                        Err(failed) => {
+                            let Some(next) = handle_failure(
+                                &destination,
+                                Seen::Following(FollowingSeen::Broke {
+                                    after,
+                                    at,
+                                    projects,
+                                }),
+                                failed,
+                                &mut bridged,
+                                &core,
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            seen = next;
+                            continue;
+                        }
+                    },
+                };
                 let question = current.question(Some(after));
                 match ask_watch(&mut daemon, question, |response| response.read_after(after)).await
                 {
                     Ok(WatchedLocalAfter::Unchanged) => {
-                        seen = Seen::Following(following.unchanged(SystemTime::now()));
-                        bridged.agree(&seen, Some(&daemon));
-                        connected = Some(daemon);
+                        seen = Seen::Following(FollowingSeen::Answered {
+                            daemon,
+                            after,
+                            at: SystemTime::now(),
+                            projects,
+                        });
+                        bridged.agree(&seen);
                         tokio::time::sleep_until(asked_at + WATCH_PACE).await;
                         continue;
                     }
@@ -859,12 +943,12 @@ async fn watched(
                         let (version, host) = local.into_parts();
                         let told_already = after == version;
                         seen = Seen::Following(FollowingSeen::Answered {
+                            daemon,
                             after: version,
                             at: SystemTime::now(),
                             projects: host.projects.clone(),
                         });
-                        bridged.agree(&seen, Some(&daemon));
-                        connected = Some(daemon);
+                        bridged.agree(&seen);
                         if told_already {
                             tokio::time::sleep_until(asked_at + WATCH_PACE).await;
                             continue;
@@ -872,12 +956,26 @@ async fn watched(
                         (version, host)
                     }
                     Err(failed) => {
-                        seen = Seen::Following(following);
-                        if !handle_failure(&destination, &mut seen, failed, &mut bridged, &core)
-                            .await
-                        {
+                        let before = if was_broke {
+                            Seen::Following(FollowingSeen::Broke {
+                                after,
+                                at,
+                                projects,
+                            })
+                        } else {
+                            Seen::Following(FollowingSeen::Answered {
+                                daemon,
+                                after,
+                                at,
+                                projects,
+                            })
+                        };
+                        let Some(next) =
+                            handle_failure(&destination, before, failed, &mut bridged, &core).await
+                        else {
                             return;
-                        }
+                        };
+                        seen = next;
                         continue;
                     }
                 }
@@ -894,7 +992,7 @@ async fn watched(
             return;
         }
         bridged.synced(Some(version));
-    }
+    };
 }
 
 fn sanitize_remote_host(
@@ -957,39 +1055,34 @@ fn sanitize_remote_host(
 
 async fn handle_failure(
     destination: &Destination,
-    seen: &mut Seen,
+    seen: Seen,
     failed: Failed,
     bridged: &mut Bridged,
     core: &SyncSender<Command>,
-) -> bool {
-    let logged = match seen {
+) -> Option<Seen> {
+    let logged = match &seen {
         Seen::Initial(InitialSeen::Unreached { failed: logged, .. }) => logged.why == failed.why,
         Seen::Initial(InitialSeen::Reaching { .. }) | Seen::Following(_) => false,
     };
-    let next = std::mem::replace(
-        seen,
-        Seen::Initial(InitialSeen::Reaching {
-            since: SystemTime::now(),
-        }),
-    )
-    .failed(failed);
-    *seen = next;
-    bridged.agree(seen, None);
-    if matches!(seen, Seen::Initial(_)) {
+    let next = seen.failed(failed);
+    bridged.agree(&next);
+    if matches!(next, Seen::Initial(_)) {
         bridged.synced(None);
     }
-    if let Seen::Initial(InitialSeen::Unreached { failed, .. }) = seen
+    if let Seen::Initial(InitialSeen::Unreached { failed, .. }) = &next
         && !logged
     {
         log::say(&format!("{destination}: unreached: {}", failed.why));
     }
-    if let Some(reached) = seen.unreached()
+    if let Some(reached) = next.unreached()
         && !told(core, destination, reached).await
     {
-        return false;
+        return None;
     }
-    bridged.waits(again(seen.failures())).await;
-    true
+    let wait = again(next.failures());
+    assert!(wait <= AGAIN_MAX);
+    bridged.waits(wait).await;
+    Some(next)
 }
 
 enum Seen {
@@ -1011,6 +1104,7 @@ enum InitialSeen {
 
 enum FollowingSeen {
     Answered {
+        daemon: client::Daemon,
         after: LocalVersion,
         at: SystemTime,
         projects: Option<api::Projects>,
@@ -1023,13 +1117,8 @@ enum FollowingSeen {
 }
 
 impl FollowingSeen {
-    const fn after(&self) -> LocalVersion {
-        match self {
-            FollowingSeen::Answered { after, .. } | FollowingSeen::Broke { after, .. } => *after,
-        }
-    }
-
-    fn unchanged(self, at: SystemTime) -> FollowingSeen {
+    #[cfg(test)]
+    fn unchanged(self, daemon: client::Daemon, at: SystemTime) -> FollowingSeen {
         let (after, projects) = match self {
             FollowingSeen::Answered {
                 after, projects, ..
@@ -1039,6 +1128,7 @@ impl FollowingSeen {
             } => (after, projects),
         };
         FollowingSeen::Answered {
+            daemon,
             after,
             at,
             projects,
@@ -1062,6 +1152,7 @@ impl Seen {
                 after,
                 at,
                 projects,
+                ..
             }) => Seen::Following(FollowingSeen::Broke {
                 after,
                 at,
@@ -1139,17 +1230,17 @@ async fn told(core: &SyncSender<Command>, destination: &Destination, reached: Re
 
 async fn connect(
     bridged: &Bridged,
-    seen: &Seen,
-    connected: Option<client::Daemon>,
+    reconnecting: bool,
     said: &Arc<Mutex<Said>>,
     folder: &Path,
 ) -> Result<client::Daemon, Failed> {
-    if let Some(daemon) = connected {
-        return Ok(daemon);
+    if reconnecting {
+        bridged.coming();
     }
-    bridged.coming(seen);
     let daemon = matched(&bridged.destination, said, folder).await?;
-    bridged.agree(seen, Some(&daemon));
+    if reconnecting {
+        bridged.keep(Kept::Daemon(daemon.clone()));
+    }
     Ok(daemon)
 }
 
@@ -1223,9 +1314,15 @@ fn ssh(
     let mut ssh = Process::new("ssh");
     ssh.args(["-T", "-o", "BatchMode=yes"])
         .args(sharing(folder, destination));
-    ssh.args([&destination.0, "lune", "bridge"]);
-    let Ok((saying, last)) = heard(&destination.0, said) else {
-        return (ssh, None);
+    ssh.args([destination.as_str(), "lune", "bridge"]);
+    let (saying, last) = match heard(destination, said) {
+        Ok(heard) => heard,
+        Err(error) => {
+            log::say(&format!(
+                "{destination}: ssh stderr is not watched: {error}"
+            ));
+            return (ssh, None);
+        }
     };
     ssh.stderr(saying);
     (ssh, Some(last))
@@ -1234,34 +1331,45 @@ fn ssh(
 #[derive(Default)]
 struct Said {
     lines: HashSet<String>,
-    last: Option<mpsc::Receiver<()>>,
+    last: Option<mpsc::Receiver<Infallible>>,
 }
 
 fn heard(
-    destination: &str,
+    destination: &Destination,
     said: &Arc<Mutex<Said>>,
 ) -> io::Result<(PipeWriter, oneshot::Receiver<SshSaid>)> {
     let (heard, saying) = io::pipe()?;
-    let (ends, ended) = mpsc::channel::<()>();
+    let (ends, ended) = mpsc::channel::<Infallible>();
     let (says_last, last) = oneshot::channel();
     let before = locked(said).last.replace(ended);
-    let (destination, said) = (destination.to_owned(), Arc::clone(said));
+    let (destination, said) = (destination.clone(), Arc::clone(said));
     thread::Builder::new()
         .name(format!("ssh {destination}"))
         .spawn(move || {
             if let Some(before) = before {
-                let _ = before.recv_timeout(HEARD_BEFORE);
+                match before.recv_timeout(HEARD_BEFORE) {
+                    Ok(never) => match never {},
+                    Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => {
+                    }
+                }
             }
             let mut heard = BufReader::new(heard);
             let mut line = Vec::new();
             let mut lines = HashSet::new();
             let mut last = None;
+            let mut hit_bound = false;
             loop {
                 line.clear();
-                match (&mut heard).take(SAID_MAX).read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
+                let read = match (&mut heard).take(SAID_MAX).read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(error) => {
+                        log::say(&format!("{destination}: ssh stderr read failed: {error}"));
+                        break;
+                    }
+                };
+                assert!(read > 0);
+                assert!(u64::try_from(read).is_ok_and(|bytes| bytes <= SAID_MAX));
                 let line = String::from_utf8_lossy(&line).trim_end().to_owned();
                 if line.is_empty() {
                     continue;
@@ -1269,16 +1377,30 @@ fn heard(
                 if let Some(said) = SshSaid::of(&line) {
                     last = Some(said);
                 }
-                if !lines.insert(line.clone()) {
+                if lines.contains(&line) {
                     continue;
                 }
+                if lines.len() >= SAID_LINES_MAX {
+                    if !hit_bound {
+                        hit_bound = true;
+                        log::say(&format!(
+                            "{destination}: ssh wrote more than {SAID_LINES_MAX} distinct lines \
+                             to stderr, muting further lines"
+                        ));
+                    }
+                    continue;
+                }
+                lines.insert(line.clone());
                 if !locked(&said).lines.contains(&line) {
                     log::say(&format!("{destination}: {line}"));
                 }
             }
+            assert!(lines.len() <= SAID_LINES_MAX);
             locked(&said).lines = lines;
             if let Some(last) = last {
-                let _ = says_last.send(last);
+                match says_last.send(last) {
+                    Ok(()) | Err(_) => {}
+                }
             }
             drop(ends);
         })?;
@@ -1319,6 +1441,7 @@ mod tests {
     fn answered_with(projects: Option<api::Projects>) -> Seen {
         let after = LocalVersion::new(NonZeroU32::new(1).unwrap(), 1);
         Seen::Following(FollowingSeen::Answered {
+            daemon: unreached_daemon(),
             after,
             at: SystemTime::now(),
             projects,
@@ -1346,11 +1469,11 @@ mod tests {
         let named = named(&file, &mut Troubles::default()).unwrap();
         (
             named
-                .lines
+                .lines()
                 .iter()
                 .map(|line| line.destination().to_string())
                 .collect(),
-            named.unread,
+            named.unread_count(),
         )
     }
 
@@ -1419,7 +1542,7 @@ mod tests {
         assert_eq!(said_by(Some(&far), &refused), "far: is in no repository");
         assert_eq!(said_by(None, &refused), "is in no repository");
         let blank = said_by(None, &Status::unavailable(""));
-        assert_eq!(blank, format!("luned: {}", Code::Unavailable));
+        assert_eq!(blank, format!("luned: {}", tonic::Code::Unavailable));
     }
 
     #[test]
@@ -1448,7 +1571,7 @@ mod tests {
             named.far().collect::<Vec<_>>(),
             [&"vps".parse::<Destination>().unwrap()]
         );
-        assert_eq!(named.unread, 0);
+        assert_eq!(named.unread_count(), 0);
         assert_eq!(
             said,
             [format!("localhost: {THIS_MACHINE}, so no ssh runs to it")]
@@ -1474,8 +1597,9 @@ mod tests {
 
     #[test]
     fn the_line_ssh_said_last_is_the_last_with_something_shown_in_it() {
+        let nixos: Destination = "nixos".parse().unwrap();
         let said = Arc::new(Mutex::new(Said::default()));
-        let (mut saying, last) = heard("nixos", &said).unwrap();
+        let (mut saying, last) = heard(&nixos, &said).unwrap();
         saying
             .write_all(b"Warning: added\r\nPermission denied (publickey).\r\n\x1b\n\n")
             .unwrap();
@@ -1485,13 +1609,32 @@ mod tests {
             "Permission denied (publickey)."
         );
 
-        let (mut saying, last) = heard("nixos", &said).unwrap();
+        let (mut saying, last) = heard(&nixos, &said).unwrap();
         saying.write_all(b"\x07\n").unwrap();
         drop(saying);
         assert!(
             last.blocking_recv().is_err(),
             "a line of controls alone is no line"
         );
+    }
+
+    #[test]
+    fn ssh_stderr_is_bounded_by_said_lines_max() {
+        let nixos: Destination = "nixos".parse().unwrap();
+        let said = Arc::new(Mutex::new(Said::default()));
+        let (mut saying, last) = heard(&nixos, &said).unwrap();
+        let writer = thread::spawn(move || {
+            for index in 0..(SAID_LINES_MAX + 50) {
+                writeln!(saying, "line {index}")
+                    .expect("stderr pipe stays open so ssh/ProxyCommand never gets SIGPIPE");
+            }
+            writeln!(saying, "Permission denied (publickey).")
+                .expect("stderr pipe drains through trailing error line");
+        });
+        let received = last.blocking_recv().unwrap().0;
+        writer.join().unwrap();
+        assert_eq!(received, "Permission denied (publickey).");
+        assert_eq!(locked(&said).lines.len(), SAID_LINES_MAX);
     }
 
     #[test]
@@ -1513,15 +1656,14 @@ mod tests {
             .build()
             .unwrap();
         let _entered = runtime.enter();
-        let daemon = unreached_daemon();
         let bridges = Arc::new(Bridges::default());
         let destination: Destination = "nixos".parse().unwrap();
         let of_watch = |watch| Bridged::new(Arc::clone(&bridges), destination.clone(), watch);
         let ending = of_watch(1);
         let later = of_watch(2);
-        later.agree(&answered(), Some(&daemon));
-        ending.agree(&answered(), Some(&daemon));
-        ending.agree(&lost(), None);
+        later.agree(&answered());
+        ending.agree(&answered());
+        ending.agree(&lost());
         drop(ending);
         let watch = locked(&bridges.0)
             .get(&destination)
@@ -1559,8 +1701,7 @@ mod tests {
             "a watch awake takes the wake it was given"
         );
 
-        let daemon = unreached_daemon();
-        watch.agree(&answered(), Some(&daemon));
+        watch.agree(&answered());
         assert!(runtime.block_on(bridges.to(&destination)).is_some());
         assert!(
             watch.woken.is_empty(),
@@ -1570,6 +1711,11 @@ mod tests {
 
     #[test]
     fn a_machine_lost_keeps_the_projects_last_heard_and_one_never_reached_has_none() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
         let shown = |seen: &Seen| {
             let reached = seen
                 .unreached()?
@@ -1609,7 +1755,7 @@ mod tests {
         let Seen::Following(broke) = answered_with(heard.clone()).failed(refused()) else {
             panic!("first failure after answering moves to broke");
         };
-        let recovered = broke.unchanged(SystemTime::now());
+        let recovered = broke.unchanged(unreached_daemon(), SystemTime::now());
         let FollowingSeen::Answered {
             after, projects, ..
         } = recovered
@@ -1618,6 +1764,14 @@ mod tests {
         };
         assert_eq!(after, LocalVersion::new(NonZeroU32::new(1).unwrap(), 1));
         assert_eq!(projects, heard);
+    }
+
+    #[test]
+    fn standing_of_window_is_always_window() {
+        assert_eq!(Standing::of(false, false), Standing::Idle);
+        assert_eq!(Standing::of(true, false), Standing::Kept);
+        assert_eq!(Standing::of(false, true), Standing::Window);
+        assert_eq!(Standing::of(true, true), Standing::Window);
     }
 
     #[test]

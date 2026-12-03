@@ -904,13 +904,13 @@ fn the_daemon_deletes_only_what_it_would_plan_itself() {
         let mut daemon: DaemonClient<_> = luned::connect(&folder, PATIENT).await.unwrap();
         let main = Directory::parse(repository.at("main").display().to_string()).unwrap();
         let deleting = |name: &str, head: &str, remote: Option<&str>| Deleting {
-            folder: repository.at(name).display().to_string(),
-            branch: name.to_owned(),
-            head: head.to_owned(),
+            folder: Directory::parse(repository.at(name).display().to_string()).unwrap(),
+            branch: prunes::ShortBranch::parse(name).unwrap(),
+            head: lune_domain::flows::GitOid::parse(head).unwrap(),
             number: lune_protocol::github::PullNumber::of(1).unwrap(),
             remote: remote.map(|branch| RemoteBranch {
-                remote: "origin".to_owned(),
-                branch: branch.to_owned(),
+                remote: prunes::RemoteName::parse("origin").unwrap(),
+                branch: prunes::ShortBranch::parse(branch).unwrap(),
             }),
         };
         for agreed in [
@@ -1170,8 +1170,8 @@ fn a_far_row_lists_and_deletes_on_its_own_machine() {
         assert_eq!(plan.kept[0].why, "it has a view");
         let Goes { pushed, .. } = &plan.goes[0];
         let origin = Pushed::Goes(RemoteBranch {
-            remote: "origin".to_owned(),
-            branch: "one".to_owned(),
+            remote: prunes::RemoteName::parse("origin").unwrap(),
+            branch: prunes::ShortBranch::parse("one").unwrap(),
         });
         assert_eq!(pushed, &origin);
         assert_eq!(here.gh.asked(), [] as [String; 0]);

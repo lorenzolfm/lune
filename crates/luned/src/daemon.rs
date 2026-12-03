@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write as _};
 use std::mem;
@@ -31,7 +32,7 @@ use tokio::time::{timeout, timeout_at};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::transport::Server;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Code, Request, Response, Status, Streaming};
 use tower::layer::layer_fn;
 
 use crate::answers::{self, Answer, Runs};
@@ -122,6 +123,9 @@ const PULL_REQUEST_RESTS: github::Rests =
         .expect("pending rest cannot exceed settled rest, nor settled the streamed one");
 
 const KEEPS_SWEEP: Duration = Duration::from_hours(1);
+
+const _: () = assert!(!SWEEP.is_zero(), "daemon sweep interval is positive");
+const _: () = assert!(!KEEPS_SWEEP.is_zero(), "keeps sweep interval is positive");
 
 pub const WATCH: Duration = Duration::from_secs(4);
 
@@ -364,8 +368,11 @@ pub async fn serve(
         if let Err(error) = bound.unbind() {
             log::say(&format!("{}: {error}", bound.socket().display()));
         }
-        let _ = closing.send(true);
-        let _ = begun.send(());
+        let was_closed = closing.send_replace(true);
+        assert!(!was_closed, "luned closes only once");
+        match begun.send(()) {
+            Ok(()) | Err(()) => {}
+        }
     };
     let router = |server: Server| {
         server
@@ -378,7 +385,9 @@ pub async fn serve(
     let mut tailnet_served = if let Some(devices_file) = devices_file {
         let mut closed = closed;
         let closed = async move {
-            let _ = closed.wait_for(|closed| *closed).await;
+            match closed.wait_for(|closed| *closed).await {
+                Ok(_) | Err(_) => {}
+            }
         };
         let incoming = tailnet::incoming(SWEEP, devices_file);
         let served = router(tailnet::server())
@@ -400,7 +409,9 @@ pub async fn serve(
     if detached {
         announce_ready(claim);
     }
-    let _ = beginning.await;
+    if beginning.await.is_err() {
+        log::say("luned server exited before shutdown was signalled");
+    }
     let drained = async move {
         let tailnet_ended = match tailnet_served.as_mut() {
             Some(tailnet_served) => tailnet_served.await,
@@ -448,7 +459,12 @@ fn announce_ready(claim: &Claim) {
     }
 }
 
-async fn sweep_keeps(folder: PathBuf) {
+async fn sweep_keeps(folder: PathBuf) -> Infallible {
+    assert!(
+        folder.is_absolute(),
+        "keeps folder to sweep is absolute: {}",
+        folder.display()
+    );
     let mut sweeps = tokio::time::interval(KEEPS_SWEEP);
     loop {
         sweeps.tick().await;
@@ -459,23 +475,35 @@ async fn sweep_keeps(folder: PathBuf) {
             keeps::sweep_kind(&folder, printed::FOLDER, now);
             keeps::sweep_kind(&folder, checks::FOLDER, now);
         });
-        let _ = swept.await;
+        if let Err(error) = swept.await
+            && !error.is_cancelled()
+        {
+            log::say(&format!("sweeping kept files failed: {error}"));
+        }
     }
 }
 
 #[derive(Default)]
-struct Alone {
-    since: Option<Instant>,
+enum Alone {
+    #[default]
+    Kept,
+    Since(Instant),
 }
 
 impl Alone {
-    fn saw(&mut self, alone: bool, now: Instant) -> Duration {
+    fn saw(&mut self, alone: bool, now: Instant) -> Option<Duration> {
         if !alone {
-            self.since = None;
-            return Duration::ZERO;
+            *self = Alone::Kept;
+            return None;
         }
-        let since = *self.since.get_or_insert(now);
-        now.saturating_duration_since(since)
+        let since = match *self {
+            Alone::Since(since) => since,
+            Alone::Kept => {
+                *self = Alone::Since(now);
+                now
+            }
+        };
+        Some(now.saturating_duration_since(since))
     }
 }
 
@@ -570,6 +598,12 @@ fn follow(
     codex::follow(core.clone(), codex_folder.into_path_buf(), SWEEP)
 }
 
+fn signal_end(end: oneshot::Sender<()>) {
+    match end.send(()) {
+        Ok(()) | Err(()) => {}
+    }
+}
+
 async fn stand(
     watchers: Arc<Watchers>,
     owns: Arc<AtomicBool>,
@@ -579,13 +613,13 @@ async fn stand(
     let mut sweeps = tokio::time::interval(SWEEP);
     let mut alone = Alone::default();
     let mut unlooked_said = false;
-    loop {
+    let _endless: Infallible = loop {
         sweeps.tick().await;
         match bound.found() {
             Ok(Found::Ours) => unlooked_said = false,
             Ok(Found::Lost(unreached)) => {
                 log::say(&format!("{unreached}: luned ends"));
-                let _ = end.send(());
+                signal_end(end);
                 return;
             }
             Err(error) => {
@@ -602,7 +636,7 @@ async fn stand(
         let streams = watchers.streams.looked();
         let (window, far_window) = (watchers.windows.looked(), watchers.far_windows.looked());
         let terminals = owns.load(Ordering::Relaxed);
-        let standing = Standing::of(terminals || clients || window, window);
+        let standing = Standing::of(terminals || clients, window);
         watchers
             .standing
             .send_if_modified(|was| mem::replace(was, standing) != standing);
@@ -611,16 +645,19 @@ async fn stand(
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
         let kept = standing != Standing::Idle || daemons || streams;
-        if alone.saw(!kept, Instant::now()) >= ALONE {
+        if alone
+            .saw(!kept, Instant::now())
+            .is_some_and(|for_| for_ >= ALONE)
+        {
             let secs = ALONE.as_secs();
             let none = format!(
                 "lune-mux has had no terminal for {secs}s, nor luned a watcher or an open stream"
             );
             log::say(&format!("{none}, and so luned ends"));
-            let _ = end.send(());
+            signal_end(end);
             return;
         }
-    }
+    };
 }
 
 #[derive(Default)]
@@ -1108,6 +1145,7 @@ impl Daemon for Host {
         let agents = self.ask(Command::AllAgents).await?;
         let runs_in = transcripts::RunsIn::of(&agents);
         let read = blocking(move || reading.ends(&folders, &runs_in)).await?;
+        assert!(read.len() <= transcripts::IDS_MAX);
         let mut ends = HashMap::with_capacity(read.len());
         let mut typed_ends = HashMap::with_capacity(read.len());
         let mut unread = HashMap::new();
@@ -1447,8 +1485,20 @@ impl Daemon for Host {
         })
         .await??;
         let layouts = self.layouts.clone();
+        const { assert!(layouts::ANSWERS_MAX > 0) };
         tokio::spawn(async move {
-            loop {
+            let leave = |layouts: SyncSender<layouts::Command>| async move {
+                let left = move || layouts.send(layouts::Command::Left(client));
+                match task::spawn_blocking(left).await {
+                    Ok(Ok(()) | Err(_)) => {}
+                    Err(error) => {
+                        if !error.is_cancelled() {
+                            log::say(&format!("show leave notification failed: {error}"));
+                        }
+                    }
+                }
+            };
+            let _endless: Infallible = loop {
                 let (asked_number, asked) = match heard.message().await {
                     Ok(Some(ShowRequest {
                         event: Some(event),
@@ -1458,11 +1508,21 @@ impl Daemon for Host {
                         crate::AskNumber::of(asked),
                         Err("a word says nothing".to_owned()),
                     ),
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => {
+                        leave(layouts).await;
+                        return;
+                    }
+                    Err(error) => {
+                        if error.code() != Code::Cancelled {
+                            log::say(&format!("show stream ended with error: {error}"));
+                        }
+                        leave(layouts).await;
+                        return;
+                    }
                 };
-                let layouts = layouts.clone();
+                let told_layouts = layouts.clone();
                 let told = task::spawn_blocking(move || {
-                    layouts
+                    told_layouts
                         .send(layouts::Command::Asked {
                             client,
                             asked_number,
@@ -1470,12 +1530,18 @@ impl Daemon for Host {
                         })
                         .is_ok()
                 });
-                if !matches!(told.await, Ok(true)) {
-                    return;
+                match told.await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        if !error.is_cancelled() {
+                            log::say(&format!("show command forwarding failed: {error}"));
+                        }
+                        leave(layouts).await;
+                        return;
+                    }
                 }
-            }
-            let left = move || layouts.send(layouts::Command::Left(client));
-            let _ = task::spawn_blocking(left).await;
+            };
         });
         let answers = ReceiverStream::new(answers).map(|word| word.map_err(Status::from));
         Ok(Response::new(self.counted(answers)))
@@ -1992,26 +2058,38 @@ fn kept_image(
     mut parts: Streaming<KeepImageRequest>,
     size: Size,
 ) -> Result<String, String> {
+    const { assert!(!images::PATIENCE.is_zero()) };
+    const { assert!(images::PARTS_MAX > 0) };
     let runtime = folder::find().map_err(|unfound| format!("{unfound}, to keep it in"))?;
     let mut keeping = Keeping::new(&runtime, size, SystemTime::now())?;
     let deadline = tokio::time::Instant::now() + images::PATIENCE;
     let minutes = images::PATIENCE.as_secs() / 60;
-    loop {
+    let mut next_part = || -> Result<Option<KeepImageRequest>, String> {
         let next =
             handle.block_on(async { tokio::time::timeout_at(deadline, parts.message()).await });
         let next =
             next.map_err(|_| format!("the image had not all come after {minutes} minutes"))?;
-        let next =
-            next.map_err(|status| format!("the image did not all come: {}", status.message()))?;
-        match next {
-            None => return keeping.kept(),
-            Some(KeepImageRequest {
+        next.map_err(|status| format!("the image did not all come: {}", status.message()))
+    };
+    for _ in 0..images::PARTS_MAX {
+        let Some(part) = next_part()? else {
+            return keeping.kept();
+        };
+        match part {
+            KeepImageRequest {
                 part: Some(Part::Bytes(bytes)),
-            }) => {
+            } => {
                 keeping = keeping.write(&bytes)?;
             }
-            Some(_) => return Err("a part after the first is not the image's bytes".to_owned()),
+            _ => return Err("a part after the first is not the image's bytes".to_owned()),
         }
+    }
+    match next_part()? {
+        None => keeping.kept(),
+        Some(_) => Err(format!(
+            "the image came in more than {} parts",
+            images::PARTS_MAX
+        )),
     }
 }
 
@@ -2244,6 +2322,7 @@ where
     });
     task::spawn(async move {
         let job = task::spawn_blocking(move || job(tell));
+        const { assert!(links::TELLS_MAX > 0) };
         for _ in 0..links::TELLS_MAX {
             if told.changed().await.is_err() {
                 break;
@@ -2260,7 +2339,9 @@ where
             Ok(Err(error)) => Err(Status::from(error.into())),
             Err(error) => Err(Status::from(InternalError::TaskLost(error))),
         };
-        let _ = answer.send(done).await;
+        match answer.send(done).await {
+            Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
+        }
     });
     ReceiverStream::new(answered)
 }
@@ -2283,6 +2364,7 @@ where
     T: FnOnce(&program::Wanted, &dyn Fn(Step)) -> Option<Result<(), String>> + Send + 'static,
 {
     let (heard, steps) = tokio::sync::mpsc::channel(STEPS_WAITING);
+    const { assert!(STEPS_WAITING > 0) };
     let (cancel, wanted) = program::cancel();
     let (done, mut finished) = oneshot::channel::<()>();
     let closed = heard.clone();
@@ -2306,18 +2388,30 @@ where
             if let Step::Session { id, .. } = &step {
                 sessions.record(id.clone(), mode);
             }
-            let _ = heard.blocking_send(Ok(step.answer()));
+            match heard.blocking_send(Ok(step.answer())) {
+                Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
+            }
         };
         if let Some(Err(why)) = talk(&wanted, &hear) {
-            let _ = heard.blocking_send(Err(Status::from(PreconditionFailed::new(why))));
+            match heard.blocking_send(Err(Status::from(PreconditionFailed::new(why)))) {
+                Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
+            }
         }
-        let _ = done.send(());
+        match done.send(()) {
+            Ok(()) | Err(()) => {}
+        }
     });
     task::spawn(async move {
-        if talking.await.is_err() {
-            let _ = failed
+        if let Err(error) = talking.await {
+            if !error.is_cancelled() {
+                log::say(&format!("ask task failed: {error}"));
+            }
+            match failed
                 .send(Err(Status::from(InternalError::TurnRunnerFailed)))
-                .await;
+                .await
+            {
+                Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
+            }
         }
     });
     ReceiverStream::new(steps)
@@ -2483,7 +2577,9 @@ impl Host {
             let refuse = refuse
                 .take()
                 .expect("the words for frames end at the first refused");
-            drop(refuse.send(refusal));
+            match refuse.send(refusal) {
+                Ok(()) | Err(_) => {}
+            }
             None
         });
         if let Some((mut daemon, permit)) = self.bridged_held(on).await? {
@@ -2855,12 +2951,12 @@ mod tests {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
         let mut alone = Alone::default();
-        assert_eq!(alone.saw(true, at(0)), Duration::ZERO);
-        assert_eq!(alone.saw(true, at(20)), Duration::from_secs(20));
-        assert_eq!(alone.saw(false, at(25)), Duration::ZERO);
-        assert_eq!(alone.saw(true, at(40)), Duration::ZERO);
-        assert_eq!(alone.saw(true, at(69)), Duration::from_secs(29));
-        assert_eq!(alone.saw(true, at(70)), Duration::from_secs(30));
+        assert_eq!(alone.saw(true, at(0)), Some(Duration::ZERO));
+        assert_eq!(alone.saw(true, at(20)), Some(Duration::from_secs(20)));
+        assert_eq!(alone.saw(false, at(25)), None);
+        assert_eq!(alone.saw(true, at(40)), Some(Duration::ZERO));
+        assert_eq!(alone.saw(true, at(69)), Some(Duration::from_secs(29)));
+        assert_eq!(alone.saw(true, at(70)), Some(Duration::from_secs(30)));
     }
 
     #[test]

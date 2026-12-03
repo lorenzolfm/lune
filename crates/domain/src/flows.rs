@@ -135,7 +135,7 @@ const ELLIPSIS: &str = "…";
 
 const GIT_OID_HEX_LENGTHS: [usize; 2] = [40, 64];
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct GitOid(String);
 
