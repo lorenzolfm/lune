@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub use lune_domain::agent::Harness;
 use lune_domain::projects::Argv;
 use luned::api;
+use luned::skills::NameRef;
 
 use notify::RecommendedWatcher;
 
@@ -48,7 +49,7 @@ impl Picked {
     }
 }
 
-pub fn spelled(harness: Harness, skill: &str) -> String {
+pub fn spelled(harness: Harness, skill: NameRef<'_>) -> String {
     match harness {
         Harness::ClaudeCode | Harness::Antigravity => format!("/{skill}"),
         Harness::Pi => format!("/skill:{skill}"),
@@ -66,7 +67,7 @@ pub fn of(agent: &api::Agent) -> Option<Harness> {
     }
 }
 
-pub fn on_skill(harness: Harness, skill: &str, given: Option<&str>) -> Result<Argv, String> {
+pub fn on_skill(harness: Harness, skill: NameRef<'_>, given: Option<&str>) -> Result<Argv, String> {
     let spelled = spelled(harness, skill);
     let prompt = match given {
         Some(given) => format!("{spelled} {given}"),
@@ -237,48 +238,48 @@ mod tests {
 
     #[test]
     fn a_skill_starts_an_unnamed_agent_in_its_harness_s_spelling() {
+        let tigerstyle = NameRef::from_static("tigerstyle");
+        let code_review = NameRef::from_static("code-review");
         assert_eq!(
-            on_skill(Harness::ClaudeCode, "tigerstyle", None)
+            on_skill(Harness::ClaudeCode, tigerstyle, None)
                 .unwrap()
                 .words(),
             ["claude", "/tigerstyle"]
         );
         assert_eq!(
-            on_skill(Harness::ClaudeCode, "code-review", Some("since main"))
+            on_skill(Harness::ClaudeCode, code_review, Some("since main"))
                 .unwrap()
                 .words(),
             ["claude", "/code-review since main"]
         );
         assert_eq!(
-            on_skill(Harness::Pi, "tigerstyle", None).unwrap().words(),
+            on_skill(Harness::Pi, tigerstyle, None).unwrap().words(),
             ["pi", "/skill:tigerstyle"]
         );
         assert_eq!(
-            on_skill(Harness::Pi, "code-review", Some("since main"))
+            on_skill(Harness::Pi, code_review, Some("since main"))
                 .unwrap()
                 .words(),
             ["pi", "/skill:code-review since main"]
         );
         assert_eq!(
-            on_skill(Harness::Antigravity, "tigerstyle", None)
+            on_skill(Harness::Antigravity, tigerstyle, None)
                 .unwrap()
                 .words(),
             ["agy", "-i", "/tigerstyle"]
         );
         assert_eq!(
-            on_skill(Harness::Antigravity, "code-review", Some("since main"))
+            on_skill(Harness::Antigravity, code_review, Some("since main"))
                 .unwrap()
                 .words(),
             ["agy", "-i", "/code-review since main"]
         );
         assert_eq!(
-            on_skill(Harness::Codex, "tigerstyle", None)
-                .unwrap()
-                .words(),
+            on_skill(Harness::Codex, tigerstyle, None).unwrap().words(),
             ["codex", "$tigerstyle"]
         );
         assert_eq!(
-            on_skill(Harness::Codex, "code-review", Some("since main"))
+            on_skill(Harness::Codex, code_review, Some("since main"))
                 .unwrap()
                 .words(),
             ["codex", "$code-review since main"]
@@ -304,7 +305,11 @@ mod tests {
             refused
         );
         assert_eq!(
-            on_skill(Harness::Pi, "tdd", Some(&"x".repeat(LINE_BYTES_MAX))),
+            on_skill(
+                Harness::Pi,
+                NameRef::from_static("tdd"),
+                Some(&"x".repeat(LINE_BYTES_MAX)),
+            ),
             refused
         );
     }

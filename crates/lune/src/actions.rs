@@ -1,5 +1,6 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 use lune_domain::flows::FlowControl;
+use luned::skills::NameRef;
 
 use crate::aloud;
 use crate::dictation;
@@ -44,7 +45,7 @@ pub fn revives((code, modifiers): Chord) -> bool {
     }
 }
 
-pub const REVIEW: &str = "thermo-nuclear-review";
+pub const REVIEW: NameRef<'static> = NameRef::from_static("thermo-nuclear-review");
 
 pub const QUIT: char = 'q';
 pub const DISMISS: char = 'x';
@@ -988,11 +989,13 @@ impl Action {
     }
 
     #[must_use]
-    pub const fn skill(self) -> Option<&'static str> {
+    pub const fn skill(self) -> Option<NameRef<'static>> {
         match self {
             Action::Review | Action::PastedReview => Some(REVIEW),
-            Action::IllegalStates => Some("make-illegal-states-unrepresentable"),
-            Action::TigerStyle => Some("tigerstyle"),
+            Action::IllegalStates => {
+                Some(NameRef::from_static("make-illegal-states-unrepresentable"))
+            }
+            Action::TigerStyle => Some(NameRef::from_static("tigerstyle")),
             _ => None,
         }
     }

@@ -243,6 +243,7 @@ pub enum Event {
     Skills {
         menu: MenuId,
         agent: agents::Harness,
+        ask: skills::AskId,
         skills: Result<Vec<Skill>, String>,
     },
     Pulled {
@@ -2359,8 +2360,9 @@ impl App {
             Event::Skills {
                 menu,
                 agent,
+                ask,
                 skills,
-            } => self.sidebar.found(menu, agent, skills),
+            } => self.sidebar.found(menu, agent, ask, skills),
             Event::Named(made) => {
                 self.named(made, now.system);
                 true
@@ -4362,14 +4364,16 @@ impl App {
                 on,
                 dir,
                 agent,
+                ask,
             } => {
                 let said = move |skills| Event::Skills {
                     menu,
                     agent,
+                    ask,
                     skills,
                 };
                 if let Err(busy) = skills::find(&on, &dir, agent, &self.events, said)
-                    && self.sidebar.found(menu, agent, Err(busy.to_string()))
+                    && self.sidebar.found(menu, agent, ask, Err(busy.to_string()))
                 {
                     self.pacing.mark_dirty();
                 }
@@ -6392,7 +6396,7 @@ fn whole<W: io::Write, T>(
 }
 
 fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
-    let spelled = |command: &skills::Name| agents::spelled(harness, command.as_str());
+    let spelled = |command: &skills::Name| agents::spelled(harness, command.as_name());
     let command = written
         .command
         .iter()
@@ -8398,6 +8402,7 @@ mod tests {
                     move |skills| Event::Skills {
                         menu,
                         agent: agents::Harness::ClaudeCode,
+                        ask: skills::AskId::first(),
                         skills,
                     },
                 )
@@ -8425,6 +8430,26 @@ mod tests {
             assert!(matches!(
                 picker_refused,
                 Some(picker::Heard::Listed { listed: Err(_), .. })
+            ));
+            let first_ask = skills::AskId::first();
+            let skills_refused = picker::ask(
+                1,
+                picker::Ask::Skills {
+                    on: Machine::Local,
+                    dir: dir.clone(),
+                    agent: agents::Harness::ClaudeCode,
+                    ask: first_ask,
+                },
+                &Projected::default(),
+                &events,
+            );
+            assert!(matches!(
+                skills_refused,
+                Some(picker::Heard::Skills {
+                    agent: agents::Harness::ClaudeCode,
+                    ask,
+                    skills: Err(_),
+                }) if ask == first_ask
             ));
             let issue = Issue::open(
                 1,

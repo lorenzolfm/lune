@@ -2295,6 +2295,7 @@ pub enum Asked {
         on: Machine,
         dir: Directory,
         agent: agents::Harness,
+        ask: crate::skills::AskId,
     },
     Printed {
         menu: MenuId,
@@ -3634,9 +3635,10 @@ impl Sidebar {
         &mut self,
         menu: MenuId,
         agent: agents::Harness,
+        ask: crate::skills::AskId,
         skills: Result<Vec<Skill>, String>,
     ) -> bool {
-        self.edit_if(|state| state.found(menu, agent, skills))
+        self.edit_if(|state| state.found(menu, agent, ask, skills))
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, wall: SystemTime) -> Asked {
@@ -7308,19 +7310,21 @@ impl SidebarState {
                 self.keep_agent(harness);
                 Asked::Nothing
             }
-            Wants::Skills { dir, agent } => Asked::Find {
+            Wants::Skills { dir, agent, ask } => Asked::Find {
                 menu: number,
                 on,
                 dir,
                 agent,
+                ask,
             },
-            Wants::Refind { dir, agent } => {
+            Wants::Refind { dir, agent, ask } => {
                 self.keep_agent(agent);
                 Asked::Find {
                     menu: number,
                     on,
                     dir,
                     agent,
+                    ask,
                 }
             }
             Wants::Printed {
@@ -7780,10 +7784,11 @@ impl SidebarState {
         &mut self,
         menu: MenuId,
         agent: agents::Harness,
+        ask: crate::skills::AskId,
         skills: Result<Vec<Skill>, String>,
     ) -> bool {
         if let Some(Menu::Interactive(open)) = self.open_mut().filter(|it| it.number() == menu) {
-            open.found(agent, skills);
+            open.found(agent, ask, skills);
             return true;
         }
         false
@@ -16482,11 +16487,13 @@ mod tests {
         type_in(&mut sidebar, "mc");
         let dir = directory("/w/lune/main");
         let agent = agents::Harness::ClaudeCode;
+        let ask = crate::skills::AskId::first();
         let find = Asked::Find {
             menu: MenuId::of(1),
             on: Machine::Local,
             dir,
             agent,
+            ask,
         };
         assert_eq!(sidebar.key(&char('/'), moment(160_000)), find);
         let name = |name: &str| Name::new(name.to_owned()).expect("a name");
@@ -16498,6 +16505,7 @@ mod tests {
         let _ = sidebar.found(
             MenuId::of(1),
             agent,
+            ask,
             Ok(vec![skill("code-review"), skill("tigerstyle")]),
         );
         let clicked = clicks(&mut sidebar, 14);
