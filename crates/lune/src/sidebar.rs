@@ -3388,7 +3388,13 @@ impl Sidebar {
     }
 
     pub fn notify(&mut self, level: Level, notice: String) {
-        self.edit_without_layout(|state| state.notify(level, notice));
+        if let Some(notice) = Said::new(notice) {
+            self.notify_said(level, notice);
+        }
+    }
+
+    pub fn notify_said(&mut self, level: Level, notice: Said) {
+        self.edit_without_layout(|state| state.notify_said(level, notice));
     }
 
     pub fn say(&mut self, standing: Standing) {
@@ -4887,6 +4893,12 @@ impl SidebarState {
     }
 
     fn notify(&mut self, level: Level, notice: String) {
+        if let Some(notice) = Said::new(notice) {
+            self.notify_said(level, notice);
+        }
+    }
+
+    fn notify_said(&mut self, level: Level, notice: Said) {
         let notice = self.notices.push(level, notice);
         log::say_at(notice.text(), notice.at().system);
     }

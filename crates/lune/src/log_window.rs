@@ -369,13 +369,17 @@ mod tests {
         }
     }
 
+    fn said(text: &str) -> lune_protocol::said::Said {
+        lune_protocol::said::Said::new(text.to_owned()).unwrap()
+    }
+
     fn notices() -> Notices {
         let mut notices = Notices::new(moment(0));
-        notices.push(Level::Warn, "folds: unread".to_owned());
+        notices.push(Level::Warn, said("folds: unread"));
         notices.clock(moment(10));
-        notices.push(Level::Error, "width: denied".to_owned());
+        notices.push(Level::Error, said("width: denied"));
         notices.clock(moment(20));
-        notices.push(Level::Info, "nothing needs you".to_owned());
+        notices.push(Level::Info, said("nothing needs you"));
         notices
     }
 
@@ -491,7 +495,7 @@ mod tests {
     fn the_window_scrolls_to_keep_the_cursor_shown() {
         let mut notices = Notices::new(moment(0));
         for n in 0..20 {
-            notices.push(Level::Error, format!("failure {n}"));
+            notices.push(Level::Error, said(&format!("failure {n}")));
         }
         let mut window = LogWindow::default();
         let _ = press(&mut window, &notices, KeyCode::Char('G'));
@@ -503,9 +507,9 @@ mod tests {
     #[test]
     fn an_entry_taller_than_the_window_scrolls_rather_than_being_cut() {
         let mut notices = Notices::new(moment(0));
-        notices.push(Level::Warn, "folds: unread".to_owned());
+        notices.push(Level::Warn, said("folds: unread"));
         let words: Vec<String> = (0..40).map(|n| format!("word{n:02}")).collect();
-        notices.push(Level::Error, words.join(" "));
+        notices.push(Level::Error, said(&words.join(" ")));
         let mut window = LogWindow::default();
         let area = Rect::new(0, 0, 30, 10);
         let mut seen = String::new();
@@ -549,7 +553,7 @@ mod tests {
     fn a_notice_said_while_the_log_is_open_leaves_its_page_in_place() {
         let mut notices = Notices::new(moment(0));
         for n in 0..20 {
-            notices.push(Level::Error, format!("failure {n}"));
+            notices.push(Level::Error, said(&format!("failure {n}")));
         }
         let mut window = LogWindow::default();
         let area = Rect::new(0, 0, 60, 10);
@@ -560,7 +564,7 @@ mod tests {
         let before = drawn(&mut window, &notices, area).join("\n");
         assert!(before.contains("failure 0"), "{before}");
         assert!(!before.contains("failure 5"), "{before}");
-        notices.push(Level::Error, "failure 20".to_owned());
+        notices.push(Level::Error, said("failure 20"));
         let after = drawn(&mut window, &notices, area).join("\n");
         assert!(after.contains("failure 0"), "{after}");
         assert!(!after.contains("failure 5"), "{after}");

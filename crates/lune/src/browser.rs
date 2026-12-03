@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::BrowserUrl;
+use lune_protocol::said::Said;
 
 use crate::desktop;
 use crate::host::{Event, Events};
@@ -85,6 +86,7 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
             Ok(status) => format!("{program} did not open the link: {status}"),
             Err(error) => format!("{program}: {error}"),
         };
+        let why = Said::new(why).expect("an opener error says why");
         let _ = events.send(Event::Notice(Level::Error, why));
     });
     Ok(())
@@ -102,7 +104,7 @@ mod tests {
         let started = open_by(opener, &Link::parse(URL).expect("a link").url(), &events);
         drop(events);
         let notice = |event| match event {
-            Event::Notice(_, notice) => notice,
+            Event::Notice(_, notice) => notice.into(),
             _ => panic!("an event other than a notice"),
         };
         (started, heard.into_iter().map(notice).collect())

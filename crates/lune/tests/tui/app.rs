@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use lune::{App, Launch};
+use lune_protocol::said::Said;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -20,7 +21,9 @@ const KEPT: u16 = 60;
 fn screen(state_folder: &Path, folder: Result<&Path, &str>) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let launch = Launch {
-        folder: folder.map(Path::to_owned).map_err(str::to_owned),
+        folder: folder
+            .map(Path::to_owned)
+            .map_err(|why| Said::new(why.to_owned()).unwrap()),
         dir: dir.path().to_owned(),
         columns: COLUMNS,
         rows: ROWS,

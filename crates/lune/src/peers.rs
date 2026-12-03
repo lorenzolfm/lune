@@ -1,8 +1,9 @@
 use base64::Engine as _;
 use std::collections::HashMap;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::Shutdown;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +13,8 @@ use std::thread;
 use std::time::Duration;
 
 use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
-use luned::folder;
+use lune_protocol::said::Said;
+use luned::{FolderNames, folder};
 
 use crate::alerts::Key;
 use crate::aloud::NothingToRead;
@@ -28,6 +30,12 @@ pub const SOCKET: &str = "alerts.sock";
 const VOICE_LOCK: &str = "voice.lock";
 
 pub const VOICE_SOCKET: &str = "voice.sock";
+
+const ALERTS: FolderNames =
+    FolderNames::try_new(SOCKET, LOCK).expect("alerts socket and lock names are valid");
+
+const VOICE: FolderNames =
+    FolderNames::try_new(VOICE_SOCKET, VOICE_LOCK).expect("voice socket and lock names are valid");
 
 const GROUPS: &str = "lune-";
 
@@ -45,7 +53,7 @@ const _: () =
     assert!("brief ".len() + SELECTED_BYTES.div_ceil(3) * 4 + "\n".len() <= LINE_BYTES as usize);
 
 pub enum Heard {
-    Holding(File, Result<PathBuf, folder::Refusal>),
+    Holding(File, Result<folder::Folder, folder::Refusal>),
     Peering(PathBuf),
     Peer(u64, Peered),
 }
@@ -60,7 +68,7 @@ pub enum Peered {
 }
 
 pub enum VoiceHeard {
-    Holding(Voiced, File, Result<PathBuf, folder::Refusal>),
+    Holding(Voiced, File, Result<folder::Folder, folder::Refusal>),
     Peering(Voiced, PathBuf),
     Peer(Voiced, u64, VoicePeered),
 }
@@ -267,87 +275,109 @@ fn key_of(group: &str) -> Option<Key> {
     })
 }
 
-fn checked(path: &Path) -> Result<PathBuf, folder::Refusal> {
-    let folder = folder::make(path)?;
-    Ok(folder.path().to_owned())
-}
-
-pub fn wait(events: ToLoop, luned: Result<PathBuf, String>) {
+pub fn wait(events: ToLoop, luned: PathBuf) {
     thread::spawn(move || {
-        if let Err(why) = luned.and_then(|folder| take(&folder, &events)) {
-            let why = format!("no notifications: {why}");
+        if let Err(why) = take(&luned, &events) {
+            let why = Said::new(format!("no notifications: {why}"))
+                .expect("a notification wait error says why");
             let _ = events.send(Event::Notice(Level::Warn, why));
         }
     });
 }
 
-pub fn wait_voice(voiced: Voiced, events: ToLoop, luned: Result<PathBuf, String>) {
+pub fn wait_voice(voiced: Voiced, events: ToLoop, luned: PathBuf) {
     thread::spawn(move || {
-        if let Err(why) = luned.and_then(|folder| take_voice(voiced, &folder, &events)) {
-            let why = format!("nothing read aloud: {why}");
+        if let Err(why) = take_voice(voiced, &luned, &events) {
+            let why = Said::new(format!("nothing read aloud: {why}"))
+                .expect("a voice wait error says why");
             let _ = events.send(Event::Notice(Level::Warn, why));
         }
     });
+}
+
+fn same_file(path: &Path, held: &File) -> bool {
+    let Ok(live) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(held) = held.metadata() else {
+        return false;
+    };
+    live.dev() == held.dev() && live.ino() == held.ino()
 }
 
 fn take_lock(
     path: &Path,
-    lock_name: &str,
-    socket_name: &str,
+    names: FolderNames,
     events: &ToLoop,
     peering: impl FnOnce(PathBuf) -> Event,
-    holding: impl FnOnce(File, Result<PathBuf, folder::Refusal>) -> Event,
+    holding: impl FnOnce(File, Result<folder::Folder, folder::Refusal>) -> Event,
 ) -> Result<(), String> {
-    assert!(!lock_name.is_empty(), "a lock file has a name");
-    assert!(!socket_name.is_empty(), "a socket file has a name");
-    assert_ne!(lock_name, socket_name, "lock and socket are distinct files");
-    let folder = checked(path).map_err(|refusal| refusal.to_string())?;
-    let at = folder.join(lock_name);
-    let lock = File::create(&at).map_err(|error| format!("{}: {error}", at.display()))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            if events.send(peering(folder.join(socket_name))).is_err() {
+    let mut peering = Some(peering);
+    loop {
+        let folder = folder::make(path).map_err(|refusal| refusal.to_string())?;
+        let at = folder.path().join(names.lock());
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&at)
+            .map_err(|error| format!("{}: {error}", at.display()))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                if let Some(peering) = peering.take()
+                    && events
+                        .send(peering(folder.path().join(names.socket())))
+                        .is_err()
+                {
+                    return Ok(());
+                }
+                lock.lock().map_err(|error| error.to_string())?;
+            }
+            Err(TryLockError::Error(error)) => return Err(error.to_string()),
+        }
+        match folder::make(path) {
+            Ok(now) => {
+                if !same_file(&now.path().join(names.lock()), &lock) {
+                    continue;
+                }
+                let _ = events.send(holding(lock, Ok(now)));
                 return Ok(());
             }
-            lock.lock().map_err(|error| error.to_string())?;
+            Err(refusal) => {
+                let _ = events.send(holding(lock, Err(refusal)));
+                return Ok(());
+            }
         }
-        Err(TryLockError::Error(error)) => return Err(error.to_string()),
     }
-    let socket = checked(path).map(|folder| folder.join(socket_name));
-    let _ = events.send(holding(lock, socket));
-    Ok(())
 }
 
 fn take(path: &Path, events: &ToLoop) -> Result<(), String> {
     take_lock(
         path,
-        LOCK,
-        SOCKET,
+        ALERTS,
         events,
         |socket| Event::Peers(Heard::Peering(socket)),
-        |lock, socket| Event::Peers(Heard::Holding(lock, socket)),
+        |lock, folder| Event::Peers(Heard::Holding(lock, folder)),
     )
 }
 
 fn take_voice(voiced: Voiced, path: &Path, events: &ToLoop) -> Result<(), String> {
     take_lock(
         path,
-        VOICE_LOCK,
-        VOICE_SOCKET,
+        VOICE,
         events,
         |socket| Event::VoicePeers(VoiceHeard::Peering(voiced, socket)),
-        |lock, socket| Event::VoicePeers(VoiceHeard::Holding(voiced, lock, socket)),
+        |lock, folder| Event::VoicePeers(VoiceHeard::Holding(voiced, lock, folder)),
     )
 }
 
-pub fn listening(socket: &Path, events: &Events) -> Result<(), String> {
-    listen(socket, events.to_loop()).map_err(|error| format!("{}: {error}", socket.display()))
+pub fn listening(socket: &Path, events: &Events) -> io::Result<()> {
+    listen(socket, events.to_loop())
 }
 
-pub fn listening_voice(voiced: Voiced, socket: &Path, events: &Events) -> Result<(), String> {
+pub fn listening_voice(voiced: Voiced, socket: &Path, events: &Events) -> io::Result<()> {
     listen_voice(voiced, socket, events.to_loop())
-        .map_err(|error| format!("{}: {error}", socket.display()))
 }
 
 fn listen(socket: &Path, events: ToLoop) -> io::Result<()> {
@@ -719,8 +749,17 @@ impl VoiceReaching {
     }
 }
 
-fn unreached(events: &ToLoop) -> bool {
-    events.send(Event::Standing(Standing::NoReader)).is_ok()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Talk {
+    Reconnect,
+    Stop,
+}
+
+fn unreached(events: &ToLoop) -> Talk {
+    match events.send(Event::Standing(Standing::NoReader)) {
+        Ok(()) => Talk::Reconnect,
+        Err(_) => Talk::Stop,
+    }
 }
 
 fn reach(socket: &Path, telling: &Receiver<Tell>, mut focused: bool, events: &ToLoop) {
@@ -797,14 +836,14 @@ fn reach_voice(socket: &Path, telling: &Receiver<VoiceTell>, events: &ToLoop) {
     let mut dictating = false;
     loop {
         if let Ok(stream) = UnixStream::connect(socket)
-            && !talk_voice(&stream, telling, &mut dictating, events)
+            && talk_voice(&stream, telling, &mut dictating, events) == Talk::Stop
         {
             return;
         }
         match telling.recv_timeout(AGAIN) {
             Ok(VoiceTell::Dictating(now)) => dictating = now,
             Ok(VoiceTell::Selected(_) | VoiceTell::Brief(_) | VoiceTell::Stopped) => {
-                if !unreached(events) {
+                if unreached(events) == Talk::Stop {
                     return;
                 }
             }
@@ -819,7 +858,7 @@ fn talk_voice(
     telling: &Receiver<VoiceTell>,
     dictating: &mut bool,
     events: &ToLoop,
-) -> bool {
+) -> Talk {
     let _ = stream.set_write_timeout(Some(WRITES));
     let gone = Arc::new(AtomicBool::new(false));
     if let Ok(reads) = stream.try_clone() {
@@ -827,9 +866,11 @@ fn talk_voice(
         thread::spawn(move || {
             for line in lines(reads, FromVoiceHolder::parse) {
                 let event = match line {
-                    FromVoiceHolder::NothingToRead => {
-                        Event::Notice(Level::Info, NothingToRead.to_string())
-                    }
+                    FromVoiceHolder::NothingToRead => Event::Notice(
+                        Level::Info,
+                        Said::new(NothingToRead.to_string())
+                            .expect("nothing-to-read message is non-empty"),
+                    ),
                 };
                 if events.send(event).is_err() {
                     break;
@@ -839,33 +880,43 @@ fn talk_voice(
         });
     }
     let tell = |line: ToVoiceHolder| (&*stream).write_all(line.said().as_bytes()).is_ok();
-    let mut loop_alive = true;
-    let mut key = |line: ToVoiceHolder| {
-        let told = tell(line);
-        if !told {
-            loop_alive = unreached(events);
+    let outcome = if *dictating && !tell(ToVoiceHolder::Dictating(true)) {
+        Talk::Reconnect
+    } else {
+        loop {
+            match telling.recv_timeout(AGAIN) {
+                Ok(VoiceTell::Selected(selected)) => {
+                    if !tell(ToVoiceHolder::Selected(selected)) {
+                        break unreached(events);
+                    }
+                }
+                Ok(VoiceTell::Brief(brief)) => {
+                    if !tell(ToVoiceHolder::Brief(brief)) {
+                        break unreached(events);
+                    }
+                }
+                Ok(VoiceTell::Stopped) => {
+                    if !tell(ToVoiceHolder::Stopped) {
+                        break unreached(events);
+                    }
+                }
+                Ok(VoiceTell::Dictating(now)) => {
+                    *dictating = now;
+                    if !tell(ToVoiceHolder::Dictating(now)) {
+                        break Talk::Reconnect;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if gone.load(Ordering::Relaxed) {
+                        break Talk::Reconnect;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break Talk::Stop,
+            }
         }
-        told
     };
-    let mut talking = !*dictating || tell(ToVoiceHolder::Dictating(true));
-    while talking {
-        match telling.recv_timeout(AGAIN) {
-            Ok(VoiceTell::Selected(selected)) => talking = key(ToVoiceHolder::Selected(selected)),
-            Ok(VoiceTell::Brief(brief)) => talking = key(ToVoiceHolder::Brief(brief)),
-            Ok(VoiceTell::Stopped) => talking = key(ToVoiceHolder::Stopped),
-            Ok(VoiceTell::Dictating(now)) => {
-                *dictating = now;
-                talking = tell(ToVoiceHolder::Dictating(now));
-            }
-            Err(RecvTimeoutError::Timeout) => talking = !gone.load(Ordering::Relaxed),
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = stream.shutdown(Shutdown::Both);
-                return false;
-            }
-        }
-    }
     let _ = stream.shutdown(Shutdown::Both);
-    loop_alive
+    outcome
 }
 
 #[cfg(test)]
@@ -1227,7 +1278,7 @@ mod tests {
     #[cfg(feature = "voice")]
     fn note(heard: &Receiver<Event>) -> String {
         Patience::begun().heard_first("it says why", heard, |event| match event {
-            Event::Notice(_, note) => Some(note),
+            Event::Notice(_, note) => Some(note.into()),
             _ => None,
         })
     }
@@ -1351,11 +1402,12 @@ mod tests {
         });
     }
 
-    fn socket_after_waiting(
+    fn held_after_waiting(
         path: &Path,
         change: impl FnOnce(),
-    ) -> Result<PathBuf, folder::Refusal> {
-        let another = File::create(checked(path).expect("a folder").join(LOCK)).expect("a lock");
+    ) -> (File, Result<folder::Folder, folder::Refusal>) {
+        let another =
+            File::create(folder::make(path).expect("a folder").path().join(LOCK)).expect("a lock");
         another.try_lock().expect("another holds it");
         let (events, heard) = crate::host::events();
         let taking = path.to_owned();
@@ -1365,7 +1417,7 @@ mod tests {
         change();
         drop(another);
         match lune_waits::heard("it comes to hold the lock", &heard) {
-            Event::Peers(Heard::Holding(_, socket)) => socket,
+            Event::Peers(Heard::Holding(lock, folder)) => (lock, folder),
             _ => panic!("it holds the lock"),
         }
     }
@@ -1379,17 +1431,36 @@ mod tests {
             .join("lune");
 
         let gone = || fs::remove_dir_all(&folder).expect("it goes");
-        let remade = socket_after_waiting(&folder, gone);
+        let (held, remade) = held_after_waiting(&folder, gone);
         assert!(
-            matches!(&remade, Ok(socket) if socket == &real.join(SOCKET)),
+            matches!(&remade, Ok(now) if now.path() == real),
             "{remade:?}"
         );
         assert!(folder.is_dir(), "it makes the folder again");
 
+        let (events, second_heard) = crate::host::events();
+        let taking = folder.clone();
+        thread::spawn(move || take(&taking, &events.to_loop()));
+        assert!(
+            matches!(
+                lune_waits::heard("a second lune waits behind the remade lock", &second_heard),
+                Event::Peers(Heard::Peering(_))
+            ),
+            "remaking the folder keeps single-holder exclusion"
+        );
+        drop(held);
+        assert!(matches!(
+            lune_waits::heard(
+                "the second lune takes the lock once released",
+                &second_heard
+            ),
+            Event::Peers(Heard::Holding(_, Ok(_)))
+        ));
+
         let open = || {
             fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("it opens");
         };
-        let refused = socket_after_waiting(&folder, open);
+        let (_lock, refused) = held_after_waiting(&folder, open);
         assert!(
             matches!(&refused, Err(folder::Refusal::Open(path)) if path == &folder),
             "{refused:?}"
@@ -1445,8 +1516,8 @@ mod tests {
     fn holding_the_alerts_lock_does_not_block_the_voice_lock() {
         let root = tempfile::tempdir().expect("a folder");
         let folder = root.path().join("lune");
-        let alerts =
-            File::create(checked(&folder).expect("a folder").join(LOCK)).expect("an alerts lock");
+        let alerts = File::create(folder::make(&folder).expect("a folder").path().join(LOCK))
+            .expect("an alerts lock");
         alerts.try_lock().expect("alerts lock is held");
 
         let (events, heard) = crate::host::events();

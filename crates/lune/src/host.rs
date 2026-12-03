@@ -28,6 +28,7 @@ use lune_domain::flows::{self, FlowBadgeKind, FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
+use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentUsage;
 use luned::api::{Host, Version};
 use luned::asks::Marked;
@@ -213,7 +214,7 @@ pub enum Event {
         heard: embedded::Heard,
     },
     Daemon(Result<Host, String>),
-    Notice(Level, String),
+    Notice(Level, Said),
     Standing(Standing),
     Revived {
         on: Machine,
@@ -1049,7 +1050,7 @@ pub struct App {
     unheard_goes: Option<peers::Goes>,
 }
 
-pub fn run(named: Option<&str>, folder: Result<PathBuf, String>) -> ExitCode {
+pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
     let heard = input::Ends::heard();
     let unkept = log::start(Process::Lune).err();
     let mut ends = match heard {
@@ -1060,14 +1061,11 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, String>) -> ExitCode {
         Ok(dir) => dir,
         Err(error) => return did_not_start(&format!("no directory to start in: {error}")),
     };
-    let news = match &folder {
-        Ok(runtime) => News::within(runtime),
-        Err(why) => News::unshared(why),
+    let luned = match folder {
+        Ok(luned) => luned,
+        Err(why) => return did_not_start(why.as_str()),
     };
-    let luned = match &folder {
-        Ok(luned) => luned.clone(),
-        Err(why) => return did_not_start(why),
-    };
+    let news = News::within(&luned);
     let cwd = match worktrees::real(&dir) {
         Ok(cwd) => cwd,
         Err(why) => return did_not_start(&format!("no directory to start in: {why}")),
@@ -1122,11 +1120,11 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, String>) -> ExitCode {
             graphics: Graphics::of(answers.graphics),
             cell: answers.cell,
             window_pixels: answers.window_pixels,
-            desktop: Desktop::start(&events, folder.clone()),
+            desktop: Desktop::start(&events, luned.clone()),
         };
         run_in(
             &mut terminal,
-            (folder, &dir),
+            (luned, &dir),
             arriving,
             events,
             &mut inbox,
@@ -1227,7 +1225,7 @@ fn put_back(terminal: &mut impl io::Write) -> io::Result<()> {
 
 fn run_in(
     terminal: &mut DefaultTerminal,
-    (folder, dir): (Result<PathBuf, String>, &Path),
+    (folder, dir): (PathBuf, &Path),
     arriving: Arriving,
     events: Events,
     inbox: &mut Inbox,
@@ -1236,7 +1234,7 @@ fn run_in(
     let area = Rect::from((Position::ORIGIN, terminal.size()?));
     let (columns, rows) = (area.width, area.height);
     let launch = Launch {
-        folder,
+        folder: Ok(folder),
         dir: dir.to_owned(),
         columns,
         rows,
@@ -1274,7 +1272,7 @@ fn put_away(
 }
 
 pub struct Launch {
-    pub folder: Result<PathBuf, String>,
+    pub folder: Result<PathBuf, Said>,
     pub dir: PathBuf,
     pub columns: u16,
     pub rows: u16,
@@ -1298,7 +1296,7 @@ impl App {
     pub fn open(launch: Launch, state_folder: &Path) -> (App, Inbox) {
         let news = match &launch.folder {
             Ok(runtime) => News::within(runtime),
-            Err(why) => News::unshared(why),
+            Err(why) => News::unshared(why.clone()),
         };
         let (events, inbox) = events();
         let arriving = Arriving {
@@ -1413,7 +1411,7 @@ impl App {
         let daemon = match folder {
             Ok(folder) => Some(folder),
             Err(why) => {
-                let _ = sidebar.lost(why);
+                let _ = sidebar.lost(String::from(why));
                 None
             }
         };
@@ -1647,7 +1645,9 @@ impl Renamer {
                     }
                 };
                 if let Err(unchanged) = doubted(RENAME_PANICKED, asked) {
-                    let _ = events.send(Event::Notice(Level::Error, unrenamed(&rename, unchanged)));
+                    let note = Said::new(unrenamed(&rename, unchanged))
+                        .expect("a rename failure says why");
+                    let _ = events.send(Event::Notice(Level::Error, note));
                 }
             }
         });
@@ -2215,7 +2215,7 @@ impl App {
             }
             Event::Daemon(Err(why)) => self.sidebar.lost(why),
             Event::Notice(level, notice) => {
-                self.sidebar.notify(level, notice);
+                self.sidebar.notify_said(level, notice);
                 true
             }
             Event::Standing(standing) => {
@@ -2272,8 +2272,11 @@ impl App {
                 let mut dirty = false;
                 if let desktop::Taken::Holding { clicks } = self.desktop.heard(heard, self.focused)
                 {
-                    if let Err(why) = clicks {
-                        self.sidebar.notify(Level::Error, why);
+                    if let Err(lost) = clicks {
+                        self.sidebar.notify(
+                            Level::Error,
+                            format!("a click on a notification goes nowhere: {lost}"),
+                        );
                         dirty = true;
                     }
                     let acts = self.alerts.again();
@@ -2284,11 +2287,22 @@ impl App {
             }
             Event::VoicePeers(heard) => {
                 let mut dirty = false;
-                if let Some(problem) = self.desktop.heard_voice(heard) {
-                    self.sidebar.notify(Level::Warn, problem);
-                    dirty = true;
+                match self.desktop.heard_voice(heard) {
+                    desktop::VoiceTaken::Holding { peers } => {
+                        if let Err(lost) = peers {
+                            self.sidebar.notify(
+                                Level::Warn,
+                                format!("another lune cannot ask this one to read aloud: {lost}"),
+                            );
+                            dirty = true;
+                        }
+                        dirty |= self.sidebar.unsay(Standing::NoReader);
+                    }
+                    desktop::VoiceTaken::Peering => {
+                        dirty |= self.sidebar.unsay(Standing::NoReader);
+                    }
+                    desktop::VoiceTaken::Unchanged => {}
                 }
-                dirty |= self.sidebar.unsay(Standing::NoReader);
                 self.hold_aloud();
                 dirty
             }
@@ -4160,8 +4174,10 @@ impl App {
                         let started = Luned::at(&luned, &on, reach::ANSWER)
                             .and_then(|mut client| client.start_flow(request));
                         if let Err(why) = started {
-                            let notice =
-                                format!("flow: {name} was made, but no flow started: {why}");
+                            let notice = Said::new(format!(
+                                "flow: {name} was made, but no flow started: {why}"
+                            ))
+                            .expect("a flow start failure says why");
                             let _app_gone = events.send(Event::Notice(Level::Error, notice));
                         }
                         Ok(Pulled { on, pulled })
@@ -4448,7 +4464,8 @@ impl App {
                 Luned::at(&luned, &on, reach::ANSWER)?.start_flow(request)
             });
             if let Err(why) = result {
-                let _ = events.send(Event::Notice(Level::Error, format!("flow: {why}")));
+                let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                let _ = events.send(Event::Notice(Level::Error, note));
             }
         }));
     }
@@ -4471,23 +4488,25 @@ impl App {
                 Ok(Some(summary)) if control == FlowControl::TakeOver => {
                     match take_over_notice(&summary) {
                         Ok(note) => {
+                            let note = Said::new(note).expect("a take-over notice says what");
                             let _ = events.send(Event::Notice(Level::Info, note));
                         }
                         Err(why) => {
-                            let _ =
-                                events.send(Event::Notice(Level::Error, format!("flow: {why}")));
+                            let note =
+                                Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                            let _ = events.send(Event::Notice(Level::Error, note));
                         }
                     }
                 }
                 Ok(None) if control == FlowControl::TakeOver => {
-                    let _ = events.send(Event::Notice(
-                        Level::Error,
-                        "flow: take over returned no flow".to_owned(),
-                    ));
+                    let note = Said::new("flow: take over returned no flow".to_owned())
+                        .expect("a take-over failure says why");
+                    let _ = events.send(Event::Notice(Level::Error, note));
                 }
                 Ok(_) => {}
                 Err(why) => {
-                    let _ = events.send(Event::Notice(Level::Error, format!("flow: {why}")));
+                    let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                    let _ = events.send(Event::Notice(Level::Error, note));
                 }
             }
         }));
@@ -5080,7 +5099,7 @@ impl App {
         );
         let number = self.next_dictation();
         let dictation = match voiced::VOICE {
-            Err(why) => Dictation::wrong(number, why),
+            Err(voiced::NoVoice) => Dictation::wrong(number, voiced::NoVoice::TEXT),
             Ok(voiced) if speech::fetched() => {
                 let skills = self.nameable(number, &under);
                 if let Skills::Failed(why) = &skills {
@@ -5253,7 +5272,9 @@ impl App {
     fn say_nobody(&mut self, nobody: desktop::Nobody) {
         match nobody {
             desktop::Nobody::Unreached => self.sidebar.say(Standing::NoReader),
-            desktop::Nobody::Unavailable(why) => self.sidebar.notify(Level::Info, why.to_owned()),
+            desktop::Nobody::Unavailable(why) => {
+                self.sidebar.notify(Level::Info, why.text().to_owned());
+            }
         }
     }
 
@@ -6783,7 +6804,7 @@ mod tests {
     fn test_app(columns: u16, rows: u16) -> (App, Inbox, tempfile::TempDir) {
         let state = tempfile::tempdir().unwrap();
         let launch = Launch {
-            folder: Err("none".to_owned()),
+            folder: Err(Said::new("none".to_owned()).unwrap()),
             dir: state.path().to_owned(),
             columns,
             rows,
@@ -7033,7 +7054,7 @@ mod tests {
             let offset = Duration::from_millis(step * 4);
             let now = at(offset);
             app.handle_at(
-                Event::Notice(Level::Info, format!("line {step}")),
+                Event::Notice(Level::Info, Said::new(format!("line {step}")).unwrap()),
                 &mut terminal,
                 now,
             )
@@ -7049,7 +7070,7 @@ mod tests {
 
         let trailing = Duration::from_millis(84);
         app.handle_at(
-            Event::Notice(Level::Info, "final".to_owned()),
+            Event::Notice(Level::Info, Said::new("final".to_owned()).unwrap()),
             &mut terminal,
             at(trailing),
         )
@@ -8111,7 +8132,10 @@ mod tests {
         for number in 0..EVENTS_MAX {
             events
                 .0
-                .try_send(Event::Notice(Level::Info, number.to_string()))
+                .try_send(Event::Notice(
+                    Level::Info,
+                    Said::new(number.to_string()).unwrap(),
+                ))
                 .unwrap();
         }
         assert!(matches!(
@@ -8122,7 +8146,7 @@ mod tests {
 
     fn noticed(inbox: &mut Inbox) -> Vec<String> {
         let notice = |event| match event {
-            Event::Notice(_, notice) => notice,
+            Event::Notice(_, notice) => String::from(notice),
             _ => panic!("only notices were sent"),
         };
         iter::from_fn(|| inbox.try_next()).map(notice).collect()
@@ -8137,7 +8161,10 @@ mod tests {
             let events = events.to_loop();
             thread::spawn(move || {
                 events
-                    .send(Event::Notice(Level::Info, "waited".to_owned()))
+                    .send(Event::Notice(
+                        Level::Info,
+                        Said::new("waited".to_owned()).unwrap(),
+                    ))
                     .is_ok()
             })
         };
@@ -8146,7 +8173,7 @@ mod tests {
         });
 
         let first = inbox.try_next();
-        assert!(matches!(first, Some(Event::Notice(_, notice)) if notice == "0"));
+        assert!(matches!(first, Some(Event::Notice(_, notice)) if notice.as_str() == "0"));
         assert!(worker.join().unwrap());
         let rest = (1..EVENTS_MAX).map(|number| number.to_string());
         let sent: Vec<String> = rest.chain(["waited".to_owned()]).collect();
@@ -8162,7 +8189,7 @@ mod tests {
         let excerpt = Excerpt::of("copied while full".to_owned()).unwrap();
         app.follow(Asked::CopyText(excerpt), Moment::now());
         app.handle(
-            Event::Notice(Level::Info, "handled".to_owned()),
+            Event::Notice(Level::Info, Said::new("handled".to_owned()).unwrap()),
             &mut terminal,
         )
         .unwrap();
@@ -8170,7 +8197,7 @@ mod tests {
         assert_eq!(osc52_texts(&written), ["copied while full"]);
         assert!(app.clip_pending.is_none());
         let notice = |event| match event {
-            Event::Notice(_, notice) => Some(notice),
+            Event::Notice(_, notice) => Some(String::from(notice)),
             _ => None,
         };
         let noticed: Vec<String> = iter::from_fn(|| inbox.try_next())
@@ -8182,10 +8209,10 @@ mod tests {
     fn filled_beside_watchers(events: &Events) -> Vec<String> {
         let mut sent = Vec::new();
         for number in 0..EVENTS_MAX {
-            match events
-                .0
-                .try_send(Event::Notice(Level::Info, number.to_string()))
-            {
+            match events.0.try_send(Event::Notice(
+                Level::Info,
+                Said::new(number.to_string()).unwrap(),
+            )) {
                 Ok(()) => sent.push(number.to_string()),
                 Err(TrySendError::Full(_)) => return sent,
                 Err(TrySendError::Disconnected(_)) => panic!("the app holds its inbox"),
@@ -8220,7 +8247,10 @@ mod tests {
             thread::spawn(move || {
                 for number in 0..EVENTS_MAX {
                     events
-                        .send(Event::Notice(Level::Info, number.to_string()))
+                        .send(Event::Notice(
+                            Level::Info,
+                            Said::new(number.to_string()).unwrap(),
+                        ))
                         .unwrap();
                 }
                 events.send(filed).unwrap();
@@ -8483,7 +8513,10 @@ mod tests {
         let worker = thread::spawn(move || {
             for number in 0..=EVENTS_MAX {
                 sender
-                    .send(Event::Notice(Level::Info, number.to_string()))
+                    .send(Event::Notice(
+                        Level::Info,
+                        Said::new(number.to_string()).unwrap(),
+                    ))
                     .unwrap();
             }
         });
@@ -10312,7 +10345,7 @@ mod tests {
         let voiced = voiced::VOICE.expect("voice feature is enabled");
 
         app.handle_at(
-            Event::Notice(Level::Error, "kept".to_owned()),
+            Event::Notice(Level::Error, Said::new("kept".to_owned()).unwrap()),
             &mut terminal,
             now,
         )
@@ -10464,10 +10497,10 @@ mod tests {
         assert!(app.fetching.is_none());
         assert!(app.aloud.is_none());
 
-        let lock = std::fs::File::create(state.path().join("lock")).unwrap();
-        let socket = state.path().join("alerts.sock");
+        let folder = luned::folder::make(&state.path().join("lune")).unwrap();
+        let lock = std::fs::File::create(folder.path().join("alerts.lock")).unwrap();
         app.handle_at(
-            Event::Peers(peers::Heard::Holding(lock, Ok(socket))),
+            Event::Peers(peers::Heard::Holding(lock, Ok(folder))),
             &mut terminal,
             now,
         )
@@ -10498,8 +10531,12 @@ mod tests {
         said: &str,
         now: Moment,
     ) {
-        app.handle_at(Event::Notice(level, said.to_owned()), terminal, now)
-            .unwrap();
+        app.handle_at(
+            Event::Notice(level, Said::new(said.to_owned()).unwrap()),
+            terminal,
+            now,
+        )
+        .unwrap();
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lune_protocol::said::Said;
 use luned::api::InfoResponse;
 use luned::folder::{self, ANOTHER_RUNS, Claimed, Folder, LOCK, LOG, SOCKET};
 use luned::release::{self, Build, Other};
@@ -99,8 +100,10 @@ impl From<Unreached> for String {
     }
 }
 
-pub fn folder() -> Result<PathBuf, String> {
-    folder::find().map_err(|unfound| format!("{unfound}, to find luned in"))
+pub fn folder() -> Result<PathBuf, Said> {
+    folder::find().map_err(|unfound| {
+        Said::new(format!("{unfound}, to find luned in")).expect("an unfound folder says why")
+    })
 }
 
 pub async fn running(path: &Path) -> Result<Shared, Unreached> {

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use lune_protocol::said::Said;
 use luned::log;
 use ratatui::style::Color;
 
@@ -121,8 +122,25 @@ const _: () = {
     }
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoundedText(String);
+
+impl BoundedText {
+    fn new(text: Said) -> Self {
+        let text = bounded(String::from(text));
+        assert!(!text.is_empty(), "a cut notice stays non-empty");
+        assert!(text.len() <= TEXT_MAX, "a notice stays within its bound");
+        Self(text)
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
-    Free(Level, String),
+    Free { level: Level, text: BoundedText },
     Standing(Standing),
 }
 
@@ -132,9 +150,7 @@ pub struct Mark(u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
     said: Mark,
-    level: Level,
-    standing: Option<Standing>,
-    text: String,
+    kind: Kind,
     at: Moment,
 }
 
@@ -146,18 +162,26 @@ impl Notice {
 
     #[must_use]
     pub fn level(&self) -> Level {
-        self.level
+        match &self.kind {
+            Kind::Free { level, .. } => *level,
+            Kind::Standing(standing) => standing.level(),
+        }
     }
 
-    #[cfg(test)]
     #[must_use]
     pub fn standing(&self) -> Option<Standing> {
-        self.standing
+        match self.kind {
+            Kind::Free { .. } => None,
+            Kind::Standing(standing) => Some(standing),
+        }
     }
 
     #[must_use]
     pub fn text(&self) -> &str {
-        &self.text
+        match &self.kind {
+            Kind::Free { text, .. } => text.as_str(),
+            Kind::Standing(standing) => standing.text(),
+        }
     }
 
     #[must_use]
@@ -167,12 +191,12 @@ impl Notice {
 
     #[must_use]
     pub fn line(&self) -> String {
-        let (at, level) = (log::utc(self.at.system), self.level.name());
-        format!("{at} {level} {}", self.text)
+        let (at, level) = (log::utc(self.at.system), self.level().name());
+        format!("{at} {level} {}", self.text())
     }
 
     fn fades_at(&self) -> Option<Instant> {
-        if !self.level.fades() {
+        if !self.level().fades() {
             return None;
         }
         let fades = self.at.steady.checked_add(INFO_SHOWS);
@@ -203,8 +227,11 @@ impl Notices {
         self.now = now;
     }
 
-    pub fn push(&mut self, level: Level, text: String) -> &Notice {
-        self.record(Kind::Free(level, text))
+    pub fn push(&mut self, level: Level, text: Said) -> &Notice {
+        self.record(Kind::Free {
+            level,
+            text: BoundedText::new(text),
+        })
     }
 
     pub fn say(&mut self, standing: Standing) -> &Notice {
@@ -212,22 +239,6 @@ impl Notices {
     }
 
     fn record(&mut self, kind: Kind) -> &Notice {
-        let (level, standing, text) = match kind {
-            Kind::Free(level, text) => (level, None, text),
-            Kind::Standing(standing) => {
-                (standing.level(), Some(standing), standing.text().to_owned())
-            }
-        };
-        assert!(!text.is_empty(), "a notice says something");
-        let text = bounded(text);
-        assert!(text.len() <= TEXT_MAX, "a notice stays within its bound");
-        if let Some(standing) = standing {
-            assert_eq!(
-                text,
-                standing.text(),
-                "a standing notice is never cut short"
-            );
-        }
         assert!(
             self.log
                 .back()
@@ -237,9 +248,7 @@ impl Notices {
         self.said += 1;
         let notice = Notice {
             said: Mark(self.said),
-            level,
-            standing,
-            text,
+            kind,
             at: self.now,
         };
         self.toasts.retain(|toast| !same_toast(toast, &notice));
@@ -266,21 +275,11 @@ impl Notices {
         assert_eq!(
             self.toasts
                 .iter()
-                .filter(|toast| toast.text == newest.text)
+                .filter(|toast| same_toast(toast, newest))
                 .count(),
             1,
             "a notice is toasted once"
         );
-        if let Some(standing) = newest.standing {
-            assert_eq!(
-                self.toasts
-                    .iter()
-                    .filter(|toast| toast.standing == Some(standing))
-                    .count(),
-                1,
-                "a standing notice is toasted once"
-            );
-        }
         assert!(
             self.toasts
                 .iter()
@@ -333,7 +332,8 @@ impl Notices {
     #[must_use]
     pub fn forget(&mut self, standing: Standing) -> bool {
         let before = self.toasts.len();
-        self.toasts.retain(|toast| toast.standing != Some(standing));
+        self.toasts
+            .retain(|toast| toast.standing() != Some(standing));
         let forgotten = before - self.toasts.len();
         assert!(forgotten <= 1, "a standing notice is toasted once");
         forgotten == 1
@@ -359,7 +359,7 @@ impl Notices {
     #[cfg(test)]
     #[must_use]
     pub fn newest(&self) -> Option<&str> {
-        self.toasts.back().map(|toast| toast.text.as_str())
+        self.toasts.back().map(Notice::text)
     }
 
     #[cfg(test)]
@@ -385,13 +385,11 @@ fn bounded(mut text: String) -> String {
 }
 
 fn same_toast(toast: &Notice, notice: &Notice) -> bool {
-    if toast.text == notice.text {
-        return true;
+    match (&toast.kind, &notice.kind) {
+        (Kind::Standing(a), Kind::Standing(b)) => a == b,
+        (Kind::Free { text: a, .. }, Kind::Free { text: b, .. }) => a == b,
+        (Kind::Standing(_), Kind::Free { .. }) | (Kind::Free { .. }, Kind::Standing(_)) => false,
     }
-    if let Some(standing) = notice.standing {
-        return toast.standing == Some(standing);
-    }
-    false
 }
 
 #[cfg(test)]
@@ -411,10 +409,14 @@ mod tests {
         }
     }
 
+    fn said(text: &str) -> Said {
+        Said::new(text.to_owned()).unwrap()
+    }
+
     fn held(level: Level, notices: &[&str]) -> Notices {
         let mut held = Notices::new(moment(0));
         for notice in notices {
-            held.push(level, (*notice).to_owned());
+            held.push(level, said(notice));
         }
         held
     }
@@ -427,14 +429,14 @@ mod tests {
     fn a_notice_past_its_bound_is_cut_on_a_char_boundary() {
         let mut notices = Notices::new(moment(0));
         let long = format!("{}é{}", "a".repeat(TEXT_MAX - 4), "b".repeat(TEXT_MAX));
-        let kept = notices.push(Level::Error, long).text().to_owned();
+        let kept = notices.push(Level::Error, said(&long)).text().to_owned();
         assert!(kept.len() <= TEXT_MAX, "{}", kept.len());
         assert!(
             kept.ends_with("a…"),
             "the cut falls before the é it would split"
         );
         let exact = "c".repeat(TEXT_MAX);
-        assert_eq!(notices.push(Level::Error, exact.clone()).text(), exact);
+        assert_eq!(notices.push(Level::Error, said(&exact)).text(), exact);
     }
 
     #[test]
@@ -487,9 +489,9 @@ mod tests {
     #[test]
     fn a_toast_kept_past_the_log_s_bound_stays_in_the_log() {
         let mut notices = Notices::new(moment(0));
-        notices.push(Level::Warn, "no notifications: no session bus".to_owned());
+        notices.push(Level::Warn, said("no notifications: no session bus"));
         for _ in 0..=LOG_MAX {
-            notices.push(Level::Info, "nothing needs you".to_owned());
+            notices.push(Level::Info, said("nothing needs you"));
         }
         assert_eq!(
             texts(notices.toasts()),
@@ -511,9 +513,9 @@ mod tests {
     #[test]
     fn info_fades_and_warnings_and_errors_stay() {
         let mut notices = Notices::new(moment(0));
-        notices.push(Level::Error, "width: denied".to_owned());
-        notices.push(Level::Warn, "folds: unread".to_owned());
-        notices.push(Level::Info, "nothing needs you".to_owned());
+        notices.push(Level::Error, said("width: denied"));
+        notices.push(Level::Warn, said("folds: unread"));
+        notices.push(Level::Info, said("nothing needs you"));
         assert_eq!(notices.due(), Some(moment(0).steady + INFO_SHOWS));
         let shows = u64::try_from(INFO_SHOWS.as_millis()).unwrap();
         notices.clock(moment(shows - 1));
@@ -532,9 +534,9 @@ mod tests {
     #[test]
     fn an_info_said_later_fades_later() {
         let mut notices = Notices::new(moment(0));
-        notices.push(Level::Info, "first".to_owned());
+        notices.push(Level::Info, said("first"));
         notices.clock(moment(2_000));
-        notices.push(Level::Info, "second".to_owned());
+        notices.push(Level::Info, said("second"));
         assert_eq!(notices.due(), Some(moment(0).steady + INFO_SHOWS));
         notices.clock(moment(3_000));
         assert!(notices.fade());
@@ -545,9 +547,9 @@ mod tests {
     #[test]
     fn forgetting_a_notice_leaves_the_others_and_the_log() {
         let mut notices = Notices::new(moment(0));
-        notices.push(Level::Info, "a".to_owned());
+        notices.push(Level::Info, said("a"));
         notices.say(Standing::NoReader);
-        notices.push(Level::Info, "c".to_owned());
+        notices.push(Level::Info, said("c"));
         assert!(!notices.forget(Standing::Reviving));
         assert!(notices.forget(Standing::NoReader));
         assert!(!notices.forget(Standing::NoReader));
@@ -556,12 +558,22 @@ mod tests {
     }
 
     #[test]
+    fn a_free_notice_with_standing_words_does_not_steal_the_standing_toast() {
+        let mut notices = Notices::new(moment(0));
+        notices.say(Standing::NoReader);
+        notices.push(Level::Info, said(Standing::NoReader.text()));
+        assert!(notices.forget(Standing::NoReader));
+        assert!(!notices.forget(Standing::NoReader));
+        assert_eq!(texts(notices.toasts()), [Standing::NoReader.text()]);
+    }
+
+    #[test]
     fn the_logged_text_has_a_line_per_notice_newest_first_with_time_and_level() {
         assert_eq!(Notices::new(moment(0)).logged(), None);
         let mut notices = Notices::new(moment(0));
-        notices.push(Level::Warn, "folds: unread".to_owned());
+        notices.push(Level::Warn, said("folds: unread"));
         notices.clock(moment(1_500));
-        notices.push(Level::Info, "nothing needs you".to_owned());
+        notices.push(Level::Info, said("nothing needs you"));
         assert_eq!(
             notices.logged().as_deref(),
             Some(

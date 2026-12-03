@@ -233,6 +233,16 @@ impl FolderNames {
         }
         Some(Self { socket, lock })
     }
+
+    #[must_use]
+    pub const fn socket(self) -> &'static str {
+        self.socket
+    }
+
+    #[must_use]
+    pub const fn lock(self) -> &'static str {
+        self.lock
+    }
 }
 
 const fn is_entry_name(name: &str) -> bool {

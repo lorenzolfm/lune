@@ -68,7 +68,7 @@ pub struct Luned {
 
 impl Luned {
     pub fn on(on: &Machine, patience: Answer) -> Result<Luned, String> {
-        let folder = daemon::folder()?;
+        let folder = daemon::folder().map_err(String::from)?;
         Luned::at(&folder, on, patience)
     }
 
