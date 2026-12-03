@@ -9387,6 +9387,16 @@ fn build_view_status(
                 Told::Unhooked | Told::Unread => None,
             };
             let (marked, ran) = shell.unzip();
+            if let Some(marked) = &marked {
+                assert!(
+                    marked.ended().is_none(),
+                    "status bar only shows active long-running shell marks"
+                );
+                assert!(
+                    marked.since.is_some(),
+                    "an active shell mark carries a start time"
+                );
+            }
             let ran = ran.flatten().filter(|cmd| !cmd.trim().is_empty());
             let view_label = ran.unwrap_or_else(|| label(None, terminal));
             let icon = terminal
@@ -17499,6 +17509,53 @@ mod tests {
             spots.at(Position::new(issue_col, 0)),
             Link::parse("https://github.com/owner/repo/issues/1018").as_ref()
         );
+    }
+
+    #[test]
+    fn status_bar_reads_long_running_shell_mark_and_age_from_watch() {
+        let wall_secs = 1_800_000_007i64;
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(wall_secs as u64);
+        let started_secs = wall_secs - 91;
+        let shell_view = in_shell(1, going("cargo test", started_secs, Front::Working));
+        let watched = host(vec![session("s", 10, vec![shell_view])], vec![]);
+
+        let mut sidebar = fresh();
+        sidebar.hear(watched);
+        let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
+            .worktrees()
+            .first()
+            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .unwrap();
+        let target = RightTarget::Worktree {
+            on: Machine::Local,
+            worktree: worktree_id,
+            focused: Some(FocusedView::Terminal {
+                id: view_id,
+                key: None,
+            }),
+        };
+        let snapshot = sidebar.status_bar(&target, None, None, false, false, wall);
+
+        let view = snapshot.view.as_ref().unwrap();
+        let expected_since = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(started_secs as u64)
+            + Duration::from_millis(999);
+        assert_eq!(
+            view.marked,
+            Some(Marked {
+                mark: Mark::Busy,
+                since: Some(expected_since),
+            })
+        );
+        assert_eq!(view.label, "cargo test");
+
+        let area = Rect::new(0, 0, 120, 1);
+        let mut buffer = Buffer::empty(area);
+        let (_, cadence) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::F2, wall);
+        let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(rendered.contains("⠹ "), "{rendered}");
+        assert!(rendered.contains("cargo test 1m"), "{rendered}");
+        assert_ne!(cadence, Cadence::default());
     }
 
     #[test]

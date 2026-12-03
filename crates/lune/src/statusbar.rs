@@ -37,6 +37,7 @@ const HIGH_PERMILLE: u16 = 800;
 
 const MIN_RULE_GAP: usize = 3;
 const VIEW_LABEL_SOFT_MIN: usize = 12;
+const WORKTREE_SPOTS_MAX: usize = 2;
 
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3600;
@@ -225,10 +226,6 @@ impl FitTier {
         (self as u8) <= (Self::NoBranch as u8)
     }
 
-    const fn show_view_age(self) -> bool {
-        (self as u8) <= (Self::NoBranch as u8)
-    }
-
     const fn show_flow(self) -> bool {
         (self as u8) <= (Self::NoView as u8)
     }
@@ -274,7 +271,7 @@ const _: () = {
     while index < FitTier::WHOLE.len() {
         let tier = FitTier::WHOLE[index];
         assert!(tier.show_view());
-        assert!(tier.show_view_age());
+        assert!(tier.show_pr());
         assert!(tier.show_issue());
         assert!(tier.show_flow());
         assert!(tier.show_flow_skill());
@@ -286,19 +283,85 @@ const _: () = {
         if tier.show_flow_skill() {
             assert!(tier.show_flow());
         }
-        if tier.show_view_age() {
-            assert!(tier.show_view());
-        }
         if tier.show_pr_marks() {
             assert!(tier.show_pr());
         }
+        if tier.show_pr() {
+            assert!(tier.show_worktree());
+        }
+        if tier.show_issue() {
+            assert!(tier.show_worktree());
+        }
         index += 1;
     }
+    assert!(!FitTier::Minimal.show_issue());
+    assert!(!FitTier::Minimal.show_view());
 };
+
+struct LinkSpots {
+    entries: [Option<(Range<usize>, Link)>; WORKTREE_SPOTS_MAX],
+    len: usize,
+}
+
+impl LinkSpots {
+    const fn empty() -> Self {
+        Self {
+            entries: [None, None],
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        assert!(self.len <= WORKTREE_SPOTS_MAX);
+        self.len
+    }
+
+    fn push(&mut self, columns: Range<usize>, link: Link) {
+        assert!(
+            columns.start < columns.end,
+            "a link spot has positive width"
+        );
+        assert!(
+            self.len < WORKTREE_SPOTS_MAX,
+            "a status bar has at most PR and issue link spots"
+        );
+        if self.len > 0 {
+            let previous = self.entries[self.len - 1]
+                .as_ref()
+                .expect("populated link spot slot is present");
+            assert!(
+                previous.0.end < columns.start,
+                "link spots are strictly ordered and separated"
+            );
+        }
+        self.entries[self.len] = Some((columns, link));
+        self.len += 1;
+    }
+}
+
+impl IntoIterator for LinkSpots {
+    type Item = (Range<usize>, Link);
+    type IntoIter =
+        std::iter::Flatten<std::array::IntoIter<Option<(Range<usize>, Link)>, WORKTREE_SPOTS_MAX>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        assert!(self.len <= WORKTREE_SPOTS_MAX);
+        assert_eq!(
+            self.entries.iter().filter(|entry| entry.is_some()).count(),
+            self.len
+        );
+        self.entries.into_iter().flatten()
+    }
+}
 
 struct WorktreeRendered {
     spans: Vec<Span<'static>>,
-    spots: Vec<(Range<usize>, Link)>,
+    link_spots: LinkSpots,
+}
+
+struct ViewRendered {
+    spans: Vec<Span<'static>>,
+    age_since: Option<SystemTime>,
 }
 
 struct Built {
@@ -306,7 +369,7 @@ struct Built {
     left_width: usize,
     right: Vec<Span<'static>>,
     right_width: usize,
-    spots: Vec<(Range<usize>, Link)>,
+    link_spots: LinkSpots,
     cadence: Cadence,
 }
 
@@ -392,7 +455,13 @@ pub fn draw(
     buffer.set_line(area.x, area.y, &line, area.width);
 
     let mut spots = Spots::default();
-    for (columns, link) in built.spots {
+    assert!(built.link_spots.len() <= WORKTREE_SPOTS_MAX);
+    for (columns, link) in built.link_spots {
+        assert!(columns.start < columns.end);
+        assert!(
+            columns.end + pad <= width,
+            "status bar link spot stays within the painted row"
+        );
         spots.add(0, (columns.start + pad)..(columns.end + pad), link);
     }
     (spots.placed(area), built.cadence)
@@ -441,7 +510,7 @@ fn build(
     wall: SystemTime,
 ) -> Built {
     let mut left: Vec<Span<'static>> = Vec::new();
-    let mut spots: Vec<(Range<usize>, Link)> = Vec::new();
+    let mut link_spots = LinkSpots::empty();
     let mut cadence = Cadence::default();
 
     push_segment(&mut left, build_luneta(snapshot, policy));
@@ -452,14 +521,28 @@ fn build(
         push_segment(&mut left, project);
     }
     if let Some(worktree) = build_worktree(snapshot, policy) {
+        let worktree_width = spans_width(&worktree.spans);
         let base_col = spans_width(&left) + if left.is_empty() { 0 } else { SEP.width() };
-        for (range, link) in worktree.spots {
-            spots.push(((base_col + range.start)..(base_col + range.end), link));
-        }
         push_segment(&mut left, worktree.spans);
+        let left_after = spans_width(&left);
+        assert_eq!(
+            base_col + worktree_width,
+            left_after,
+            "worktree link base column matches pushed segment offset"
+        );
+        assert!(worktree.link_spots.len() <= WORKTREE_SPOTS_MAX);
+        for (columns, link) in worktree.link_spots {
+            assert!(columns.end <= worktree_width);
+            let shifted = (base_col + columns.start)..(base_col + columns.end);
+            assert!(shifted.end <= left_after);
+            link_spots.push(shifted, link);
+        }
     }
-    if let Some(view) = build_view(snapshot, policy, spinner_frame, wall, &mut cadence) {
-        push_segment(&mut left, view);
+    if let Some(view) = build_view(snapshot, policy, spinner_frame, wall) {
+        if let Some(since) = view.age_since {
+            cadence.age(since, wall);
+        }
+        push_segment(&mut left, view.spans);
     }
     if let Some(flow) = build_taken_over_flow(snapshot, policy) {
         push_segment(&mut left, flow);
@@ -483,7 +566,7 @@ fn build(
         left_width,
         right,
         right_width,
-        spots,
+        link_spots,
         cadence,
     }
 }
@@ -644,7 +727,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
     {
         push_changed(&mut spans, changed);
     }
-    let mut spots = Vec::with_capacity(2);
+    let mut link_spots = LinkSpots::empty();
     if policy.tier().show_pr()
         && let Some(pr) = &worktree.pull_request
     {
@@ -657,7 +740,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         let end = spans_width(&spans);
         assert!(end > start, "a pull request number has positive width");
         if let Some(link) = &pr.link {
-            spots.push((start..end, link.clone()));
+            link_spots.push(start..end, link.clone());
         }
         if policy.tier().show_pr_marks() {
             if let Some(verdict) = pr.verdict {
@@ -680,20 +763,21 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         let end = spans_width(&spans);
         assert!(end > start, "an issue number has positive width");
         if let Some(link) = &issue.link {
-            spots.push((start..end, link.clone()));
+            link_spots.push(start..end, link.clone());
         }
-        if issue.others != Others::NONE {
+        let others = issue.others.get();
+        if others > 0 {
             spans.push(Span::styled(
-                format!("+{}", issue.others.get()),
+                format!("+{others}"),
                 Style::new().fg(moonlight::MUTE),
             ));
         }
     }
     assert!(
-        spots.len() <= 2,
+        link_spots.len() <= WORKTREE_SPOTS_MAX,
         "a worktree has at most PR and issue spots"
     );
-    Some(WorktreeRendered { spans, spots })
+    Some(WorktreeRendered { spans, link_spots })
 }
 
 fn push_changed(spans: &mut Vec<Span<'static>>, changed: Changed) {
@@ -760,8 +844,7 @@ fn build_view(
     policy: FitPolicy,
     spinner_frame: SpinnerFrame,
     wall: SystemTime,
-    cadence: &mut Cadence,
-) -> Option<Vec<Span<'static>>> {
+) -> Option<ViewRendered> {
     if !policy.tier().show_view() {
         return None;
     }
@@ -776,11 +859,12 @@ fn build_view(
     if let Some(mark) = mark {
         let (glyph, style) = mark.glyph(spinner_frame);
         spans.push(Span::styled(glyph, style));
-        spans.push(Span::raw(" "));
     }
     if let Some(icon) = view.icon {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
+        }
         spans.push(Span::styled(icon, label_style));
-        spans.push(Span::raw(" "));
     }
     let shown = match policy {
         FitPolicy::CutLabel { room } => {
@@ -789,26 +873,27 @@ fn build_view(
         }
         FitPolicy::Tier(_) => whole(&view.label),
     };
-    if shown.is_empty() && spans.is_empty() {
-        return None;
-    }
-    let has_label = !shown.is_empty();
-    if has_label {
-        spans.push(Span::styled(shown, label_style));
-    }
-    if policy.tier().show_view_age()
-        && let Some(since) = view.marked.as_ref().and_then(|marked| marked.since)
-    {
-        if has_label {
+    if !shown.is_empty() {
+        if !spans.is_empty() {
             spans.push(Span::raw(" "));
         }
-        spans.push(Span::styled(
-            sidebar::age(since, wall),
-            Style::new().fg(moonlight::MUTE),
-        ));
-        cadence.age(since, wall);
+        spans.push(Span::styled(shown, label_style));
     }
-    Some(spans)
+    let age_since = view.marked.as_ref().and_then(|marked| marked.since);
+    if let Some(since) = age_since {
+        let age = sidebar::age(since, wall);
+        assert!(age.width() > 0, "a formatted age has positive width");
+        assert!(
+            !spans.is_empty(),
+            "a marked view with an age has a mark glyph before it"
+        );
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(age, Style::new().fg(moonlight::MUTE)));
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    Some(ViewRendered { spans, age_since })
 }
 
 fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
@@ -1176,7 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn full_status_bar_renders_all_segments_rule_colors_and_pr_spot() {
+    fn full_status_bar_renders_all_segments_rule_colors_and_link_spots() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let snapshot = full_snapshot(wall);
         let area = Rect::new(0, 0, 140, 1);
@@ -1730,10 +1815,15 @@ mod tests {
             assert_eq!(cadence.wait(drawn, drawn), Some(expected_wait));
 
             let narrow = Rect::new(0, 0, 25, 1);
-            let mut narrow_buf = Buffer::empty(narrow);
-            let (_, narrow_cadence) =
-                draw(&mut narrow_buf, narrow, &snapshot, SpinnerFrame::F2, wall);
-            let narrow_row = row_text(&narrow_buf, narrow);
+            let mut narrow_buffer = Buffer::empty(narrow);
+            let (_, narrow_cadence) = draw(
+                &mut narrow_buffer,
+                narrow,
+                &snapshot,
+                SpinnerFrame::F2,
+                wall,
+            );
+            let narrow_row = row_text(&narrow_buffer, narrow);
             assert!(!narrow_row.contains("Status bar"), "{narrow_row}");
             assert!(!narrow_row.contains(expected_age), "{narrow_row}");
             assert_eq!(
@@ -1742,5 +1832,52 @@ mod tests {
                 "hidden view age must not schedule wakeups"
             );
         }
+    }
+
+    #[test]
+    fn marked_view_with_empty_label_spaces_age_cleanly_and_leaves_no_trailing_space() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let area = Rect::new(0, 0, 80, 1);
+
+        let with_age = Snapshot {
+            view: Some(ViewInfo {
+                marked: Some(Marked {
+                    mark: Mark::Busy,
+                    since: Some(wall - Duration::from_mins(3)),
+                }),
+                icon: None,
+                label: String::new(),
+                harness: None,
+                telemetry: None,
+            }),
+            taken_over_flow: Some(FlowInfo {
+                step: StepAt::of(1, 2).unwrap(),
+                stage_label: FlowLabel::parse("label", "review").unwrap(),
+                stage_skill: None,
+            }),
+            ..Snapshot::default()
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &with_age, SpinnerFrame::F2, wall);
+        let row = row_text(&buffer, area);
+        assert!(row.contains("☾ › ⠹ 3m › ⏸ 1/2 review"), "{row}");
+
+        let without_age = Snapshot {
+            view: Some(ViewInfo {
+                marked: Some(Marked {
+                    mark: Mark::Busy,
+                    since: None,
+                }),
+                icon: None,
+                label: String::new(),
+                harness: None,
+                telemetry: None,
+            }),
+            ..with_age
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &without_age, SpinnerFrame::F2, wall);
+        let row = row_text(&buffer, area);
+        assert!(row.contains("☾ › ⠹ › ⏸ 1/2 review"), "{row}");
     }
 }
