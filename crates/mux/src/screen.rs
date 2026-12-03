@@ -1,4 +1,6 @@
 mod answering;
+#[cfg(test)]
+mod fuzz;
 mod input;
 
 use std::cell::RefCell;
@@ -808,9 +810,16 @@ fn line(
         );
         spacer_owed = wide == CellWide::Wide;
         let glyph = match wide {
-            CellWide::Narrow if text.is_empty() => Some(Glyph::Blank),
-            CellWide::Narrow => Some(Glyph::Narrow(text)),
+            CellWide::Narrow => {
+                text.retain(|ch| !ch.is_control());
+                if text.is_empty() {
+                    Some(Glyph::Blank)
+                } else {
+                    Some(Glyph::Narrow(text))
+                }
+            }
             CellWide::Wide => {
+                text.retain(|ch| !ch.is_control());
                 assert!(!text.is_empty(), "a wide cell that shows nothing");
                 Some(Glyph::Wide(text))
             }
@@ -1747,5 +1756,33 @@ mod tests {
         let over = "AAAA".repeat((CLIPBOARD_BYTES_MAX / 3) + 2);
         let huge = format!("\x1b]52;c;{over}\x07");
         assert_eq!(screen.write(huge.as_bytes()).unwrap().copied, None);
+    }
+
+    #[test]
+    fn control_characters_in_cells_never_reach_a_glyph_or_frame() {
+        let mut screen = screen(8, 1);
+        let bytes = "\x1b[44m\x7fa\u{0080}\u{009b}b";
+        assert_eq!(answered(&mut screen, bytes.as_bytes()), b"");
+        let drawn = screen.drawn().unwrap();
+        let cells = drawn.view().lines()[0].cells();
+        for cell in cells {
+            match &cell.glyph {
+                Glyph::Blank => {}
+                Glyph::Narrow(text) | Glyph::Wide(text) => {
+                    assert_ne!(text, "");
+                    assert!(
+                        !text.chars().any(char::is_control),
+                        "cell kept control character in {text:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(cells[0].glyph, Glyph::Blank);
+        assert!(matches!(
+            cells[0].style.bg_color,
+            StyleColor::Palette(index) if index.0 == 4
+        ));
+        let wire = crate::frame::line_said(&drawn.view().lines()[0]);
+        assert_eq!(wire.glyphs.len(), cells.len());
     }
 }

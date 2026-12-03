@@ -66,12 +66,20 @@ pub fn line_said(line: &Line) -> api::Line {
 fn glyph_said(cell: &Cell) -> api::Glyph {
     let shows = match &cell.glyph {
         Glyph::Blank => api::glyph::Shows::Blank(api::Blank {}),
-        Glyph::Narrow(grapheme) => api::glyph::Shows::Narrow(api::Narrow {
-            grapheme: grapheme.clone(),
-        }),
-        Glyph::Wide(grapheme) => api::glyph::Shows::Wide(api::Wide {
-            grapheme: grapheme.clone(),
-        }),
+        Glyph::Narrow(grapheme) => {
+            assert_ne!(grapheme, "");
+            assert!(!grapheme.chars().any(char::is_control));
+            api::glyph::Shows::Narrow(api::Narrow {
+                grapheme: grapheme.clone(),
+            })
+        }
+        Glyph::Wide(grapheme) => {
+            assert_ne!(grapheme, "");
+            assert!(!grapheme.chars().any(char::is_control));
+            api::glyph::Shows::Wide(api::Wide {
+                grapheme: grapheme.clone(),
+            })
+        }
     };
     let style = (cell.style != Style::default()).then(|| style_said(&cell.style));
     api::Glyph {
