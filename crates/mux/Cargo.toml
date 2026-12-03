@@ -43,6 +43,7 @@ sysinfo = { version = "0.36.1", default-features = false, features = ["system"] 
 
 [dev-dependencies]
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+lune-protocol = { path = "../protocol", features = ["wire-fuzz"] }
 lune-waits = { path = "../waits" }
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }

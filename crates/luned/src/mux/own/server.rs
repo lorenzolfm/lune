@@ -1363,11 +1363,14 @@ pub(super) fn tags_of(listed: Vec<api::Terminal>) -> Result<Vec<(Vec<u8>, Termin
             lune_protocol::MUX_TERMINALS_MAX,
         )));
     }
+    let listed_count = listed.len();
+    assert!(listed_count <= lune_protocol::MUX_TERMINALS_MAX);
     let tags = listed.into_iter().map(|terminal| {
         let key = TerminalKey::read(terminal.key).map_err(Failure::Unread)?;
         Ok((terminal.tag, key))
     });
     let tags: Vec<(Vec<u8>, TerminalKey)> = tags.collect::<Result<_, _>>()?;
+    assert_eq!(tags.len(), listed_count);
     assert!(tags.len() <= lune_protocol::MUX_TERMINALS_MAX);
     Ok(tags)
 }

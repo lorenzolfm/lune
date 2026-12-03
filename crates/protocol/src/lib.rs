@@ -21,6 +21,8 @@ pub mod telemetry;
 pub mod turn;
 pub mod unread;
 pub mod watch;
+#[cfg(any(test, feature = "wire-fuzz"))]
+pub mod wire_fuzz;
 pub mod work;
 
 pub const TAILNET_PORT: u16 = 7473;

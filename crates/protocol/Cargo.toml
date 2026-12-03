@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "What lune's daemon and its clients both read: the protocol, the moonlight palette they paint with, the ask box's turns, git's status, the arguments and environment a process was started with, and whether a socket is still the one its server bound"
 
+[features]
+wire-fuzz = []
+
 [dependencies]
 prost = "0.14.4"
 prost-types = "0.14.4"

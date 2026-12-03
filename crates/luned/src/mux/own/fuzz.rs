@@ -1,5 +1,3 @@
-use std::env;
-use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::mux::{OwnMade, TerminalKey};
@@ -14,6 +12,10 @@ use lune_protocol::program_status::{
     ProgramStatuses, Progress, Title,
 };
 use lune_protocol::shell::{Doing, Ending as ShellEnding, Front};
+use lune_protocol::wire_fuzz::{
+    FUZZ_BYTES_MAX, RUNS_LONG_DEFAULT, RUNS_SHORT_PER_SEED, Rng, SeedGuard, WIRE_DEPTH_MAX,
+    WireProfile, env_u64,
+};
 use lune_protocol::{
     CLIPBOARD_BYTES_MAX, MUX_TERMINALS_MAX, PROGRAM_STATUS_RECORDS_MAX, RPC_MESSAGE_BYTES_MAX,
 };
@@ -32,23 +34,11 @@ const FIXED_SEEDS: [u64; 4] = [
     0x1015_1004_d6e7_f809,
 ];
 
-const SHORT_RUNS_PER_SEED: usize = 512;
+const SEED_LONG_DEFAULT: u64 = 0x1015_5e70_0000_0001;
 
-const LONG_RUNS_DEFAULT: usize = 50_000;
-
-const LONG_SEED_DEFAULT: u64 = 0x1015_5e70_0000_0001;
-
-const FUZZ_BYTES_MAX: usize = 4096;
-
-const WIRE_DEPTH_MAX: usize = 8;
+const SUITE_NAME: &str = "luned mux";
 
 const _: () = assert!(FUZZ_BYTES_MAX <= RPC_MESSAGE_BYTES_MAX);
-const _: () = assert!(SHORT_RUNS_PER_SEED > 0);
-const _: () = assert!(LONG_RUNS_DEFAULT >= SHORT_RUNS_PER_SEED);
-
-const INTERESTING_BYTES: [u8; 16] = [
-    0x00, 0x01, 0x08, 0x0a, 0x10, 0x12, 0x18, 0x1a, 0x20, 0x22, 0x28, 0x2a, 0x7f, 0x80, 0xfe, 0xff,
-];
 
 const INTERESTING_VARINTS: [u64; 18] = [
     0,
@@ -71,372 +61,14 @@ const INTERESTING_VARINTS: [u64; 18] = [
     u64::MAX,
 ];
 
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn next_u8(&mut self) -> u8 {
-        self.next_u64() as u8
-    }
-
-    fn next_usize(&mut self, bound: usize) -> usize {
-        assert!(bound > 0);
-        (self.next_u64() % (bound as u64)) as usize
-    }
-
-    fn random_bytes(&mut self, max_len: usize) -> Vec<u8> {
-        let len = self.next_usize(max_len + 1);
-        let mut out = Vec::with_capacity(len);
-        for _ in 0..len {
-            out.push(self.next_u8());
-        }
-        out
-    }
-
-    fn random_wire(&mut self, max_len: usize, depth: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        let fields = self.next_usize(14);
-        for _ in 0..fields {
-            if out.len() >= max_len {
-                break;
-            }
-            let field_num = (self.next_usize(12) + 1) as u64;
-            let wire_type = match self.next_usize(4) {
-                0 => 0u64,
-                1 => 2u64,
-                2 => 5u64,
-                _ => 1u64,
-            };
-            encode_varint(&mut out, (field_num << 3) | wire_type);
-            match wire_type {
-                0 => {
-                    let value = if self.next_usize(3) == 0 {
-                        INTERESTING_VARINTS[self.next_usize(INTERESTING_VARINTS.len())]
-                    } else {
-                        self.next_u64()
-                    };
-                    encode_varint(&mut out, value);
-                }
-                1 => out.extend_from_slice(&self.next_u64().to_le_bytes()),
-                5 => out.extend_from_slice(&(self.next_u64() as u32).to_le_bytes()),
-                _ => {
-                    let room = max_len.saturating_sub(out.len() + 4);
-                    let chunk = if depth > 0 && self.next_usize(2) == 0 && room > 0 {
-                        self.random_wire(room.min(128), depth - 1)
-                    } else if self.next_usize(3) == 0 {
-                        b"/w\0\x1b[2J\xe2\x80\xae".to_vec()
-                    } else {
-                        self.random_bytes(room.min(64))
-                    };
-                    encode_varint(&mut out, chunk.len() as u64);
-                    out.extend_from_slice(&chunk);
-                }
-            }
-        }
-        out.truncate(max_len);
-        out
-    }
-
-    fn mutate(&mut self, corpus: &[Vec<u8>], max_len: usize) -> Vec<u8> {
-        assert_ne!(corpus.len(), 0);
-        let mut data = corpus[self.next_usize(corpus.len())].clone();
-        let edits = self.next_usize(6) + 1;
-        for _ in 0..edits {
-            match self.next_usize(8) {
-                0 if !data.is_empty() => {
-                    let index = self.next_usize(data.len());
-                    data[index] ^= 1u8 << self.next_usize(8);
-                }
-                1 if !data.is_empty() => {
-                    let index = self.next_usize(data.len());
-                    data[index] = if self.next_usize(2) == 0 {
-                        INTERESTING_BYTES[self.next_usize(INTERESTING_BYTES.len())]
-                    } else {
-                        self.next_u8()
-                    };
-                }
-                2 => {
-                    let mut varint = Vec::new();
-                    let value = INTERESTING_VARINTS[self.next_usize(INTERESTING_VARINTS.len())];
-                    encode_varint(&mut varint, value);
-                    let at = self.next_usize(data.len() + 1);
-                    let drop_len = varint.len().min(data.len() - at);
-                    data.splice(at..at + drop_len, varint);
-                }
-                3 if !data.is_empty() => {
-                    let new_len = self.next_usize(data.len());
-                    data.truncate(new_len);
-                }
-                4 if !data.is_empty() => {
-                    let start = self.next_usize(data.len());
-                    let max_remove = (data.len() - start).min(16);
-                    let remove = self.next_usize(max_remove) + 1;
-                    data.drain(start..start + remove);
-                }
-                5 => {
-                    let at = self.next_usize(data.len() + 1);
-                    let insert = if self.next_usize(2) == 0 {
-                        let special = [0x00u8, 0x1b, b'\r', b'\n', b'/', 0xe2, 0x80, 0xae];
-                        vec![special[self.next_usize(special.len())]]
-                    } else {
-                        self.random_bytes(8)
-                    };
-                    data.splice(at..at, insert);
-                }
-                6 if !data.is_empty() => {
-                    let start = self.next_usize(data.len());
-                    let end = (start + self.next_usize(16) + 1).min(data.len());
-                    let piece = data[start..end].to_vec();
-                    let repeats = self.next_usize(64) + 2;
-                    for _ in 0..repeats {
-                        if data.len() + piece.len() > max_len {
-                            break;
-                        }
-                        data.extend_from_slice(&piece);
-                    }
-                }
-                _ => {
-                    let other = &corpus[self.next_usize(corpus.len())];
-                    if !other.is_empty() {
-                        let start = self.next_usize(other.len());
-                        let end =
-                            (start + self.next_usize(other.len() - start) + 1).min(other.len());
-                        let at = self.next_usize(data.len() + 1);
-                        data.splice(at..at, other[start..end].iter().copied());
-                    }
-                }
-            }
-            if data.len() > max_len {
-                data.truncate(max_len);
-            }
-        }
-        data
-    }
-}
-
-enum WireValue {
-    Varint(u64),
-    Fixed64([u8; 8]),
-    Bytes(Vec<u8>),
-    Fixed32([u8; 4]),
-}
-
-struct WireField {
-    tag: u64,
-    value: WireValue,
-}
-
-fn read_varint(bytes: &[u8], offset: &mut usize) -> Option<u64> {
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    while *offset < bytes.len() && shift < 64 {
-        let byte = bytes[*offset];
-        *offset += 1;
-        result |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some(result);
-        }
-        shift += 7;
-    }
-    None
-}
-
-fn decode_wire(bytes: &[u8]) -> Option<Vec<WireField>> {
-    let mut offset = 0;
-    let mut fields = Vec::new();
-    while offset < bytes.len() {
-        let tag = read_varint(bytes, &mut offset)?;
-        if (tag >> 3) == 0 {
-            return None;
-        }
-        let value = match tag & 7 {
-            0 => WireValue::Varint(read_varint(bytes, &mut offset)?),
-            1 => {
-                let end = offset.checked_add(8)?;
-                let chunk: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
-                offset = end;
-                WireValue::Fixed64(chunk)
-            }
-            2 => {
-                let len = usize::try_from(read_varint(bytes, &mut offset)?).ok()?;
-                let end = offset.checked_add(len)?;
-                let chunk = bytes.get(offset..end)?.to_vec();
-                offset = end;
-                WireValue::Bytes(chunk)
-            }
-            5 => {
-                let end = offset.checked_add(4)?;
-                let chunk: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
-                offset = end;
-                WireValue::Fixed32(chunk)
-            }
-            _ => return None,
-        };
-        fields.push(WireField { tag, value });
-    }
-    Some(fields)
-}
-
-fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
-    for _ in 0..10 {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-fn encode_wire(fields: &[WireField], max_len: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    for field in fields {
-        let before = out.len();
-        encode_varint(&mut out, field.tag);
-        match &field.value {
-            WireValue::Varint(v) => encode_varint(&mut out, *v),
-            WireValue::Fixed64(b) => out.extend_from_slice(b),
-            WireValue::Bytes(b) => {
-                encode_varint(&mut out, b.len() as u64);
-                out.extend_from_slice(b);
-            }
-            WireValue::Fixed32(b) => out.extend_from_slice(b),
-        }
-        if out.len() > max_len {
-            out.truncate(before);
-            break;
-        }
-    }
-    out
-}
-
-fn mutate_wire_fields(rng: &mut Rng, fields: &mut Vec<WireField>, max_len: usize, depth: usize) {
-    if fields.is_empty() {
-        return;
-    }
-    let index = rng.next_usize(fields.len());
-    if depth > 0
-        && rng.next_usize(4) != 0
-        && let WireValue::Bytes(payload) = &mut fields[index].value
-        && let Some(mut nested) = decode_wire(payload)
-        && !nested.is_empty()
-    {
-        mutate_wire_fields(rng, &mut nested, max_len, depth - 1);
-        *payload = encode_wire(&nested, max_len);
-        return;
-    }
-    match rng.next_usize(7) {
-        0..=2 => match &mut fields[index].value {
-            WireValue::Varint(value) => {
-                *value = match rng.next_usize(4) {
-                    0 | 1 => INTERESTING_VARINTS[rng.next_usize(INTERESTING_VARINTS.len())],
-                    2 => *value ^ (1u64 << rng.next_usize(64)),
-                    _ => value.wrapping_add(1),
-                };
-            }
-            WireValue::Bytes(payload) => match rng.next_usize(4) {
-                0 => payload.clear(),
-                1 => payload.push(0x00),
-                2 => payload.extend_from_slice(b"\x1b[2J\r\n\xe2\x80\xae"),
-                _ => *payload = rng.random_bytes(32),
-            },
-            WireValue::Fixed64(bytes) => {
-                bytes[rng.next_usize(8)] ^= 1u8 << rng.next_usize(8);
-            }
-            WireValue::Fixed32(bytes) => {
-                bytes[rng.next_usize(4)] ^= 1u8 << rng.next_usize(8);
-            }
-        },
-        3 => {
-            let repeats = rng.next_usize(32) + 1;
-            for _ in 0..repeats {
-                if fields.len() >= 256 {
-                    break;
-                }
-                let cloned = match &fields[index].value {
-                    WireValue::Varint(v) => WireValue::Varint(*v),
-                    WireValue::Fixed64(b) => WireValue::Fixed64(*b),
-                    WireValue::Bytes(b) => WireValue::Bytes(b.clone()),
-                    WireValue::Fixed32(b) => WireValue::Fixed32(*b),
-                };
-                fields.push(WireField {
-                    tag: fields[index].tag,
-                    value: cloned,
-                });
-            }
-        }
-        4 => {
-            fields.remove(index);
-        }
-        5 => {
-            let wire_type = fields[index].tag & 7;
-            let field_num = (rng.next_usize(12) + 1) as u64;
-            fields[index].tag = (field_num << 3) | wire_type;
-        }
-        _ => {
-            let field_num = (rng.next_usize(12) + 1) as u64;
-            let value = INTERESTING_VARINTS[rng.next_usize(INTERESTING_VARINTS.len())];
-            fields.push(WireField {
-                tag: field_num << 3,
-                value: WireValue::Varint(value),
-            });
-        }
-    }
-}
-
-impl Rng {
-    fn mutate_wire(&mut self, corpus: &[Vec<u8>], max_len: usize) -> Vec<u8> {
-        let seed = &corpus[self.next_usize(corpus.len())];
-        let Some(mut fields) = decode_wire(seed) else {
-            return self.mutate(corpus, max_len);
-        };
-        let edits = self.next_usize(4) + 1;
-        for _ in 0..edits {
-            mutate_wire_fields(self, &mut fields, max_len, WIRE_DEPTH_MAX);
-        }
-        encode_wire(&fields, max_len)
-    }
-}
-
-struct SeedGuard<'a> {
-    seed: u64,
-    iteration: usize,
-    target: &'static str,
-    bytes: &'a [u8],
-}
-
-impl Drop for SeedGuard<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let mut hex = String::with_capacity(self.bytes.len().min(256) * 2);
-            for byte in self.bytes.iter().take(256) {
-                let _ = write!(hex, "{byte:02x}");
-            }
-            eprintln!(
-                "luned mux wire fuzz failed: LUNE_FUZZ_SEED=0x{:016x} iteration={} target={} len={} hex={}",
-                self.seed,
-                self.iteration,
-                self.target,
-                self.bytes.len(),
-                hex,
-            );
-        }
-    }
-}
+const WIRE_PROFILE: WireProfile<'static> = WireProfile {
+    interesting_varints: &INTERESTING_VARINTS,
+    payload_sample: b"/w\0\x1b[2J\xe2\x80\xae",
+    fields_per_level_max: 14,
+};
 
 fn valid_key(id: u32) -> api::TerminalKey {
+    assert!(id > 0);
     TerminalKey {
         id: std::num::NonZeroU32::new(id).unwrap(),
         made: OwnMade::from_nanos(1_700_000_000_123_456_789),
@@ -445,7 +77,7 @@ fn valid_key(id: u32) -> api::TerminalKey {
 }
 
 fn valid_line() -> api::Line {
-    api::Line {
+    let line = api::Line {
         glyphs: vec![
             api::Glyph {
                 shows: Some(api::glyph::Shows::Narrow(api::Narrow {
@@ -486,32 +118,58 @@ fn valid_line() -> api::Line {
             },
         ],
         ending: api::Ending::Here.into(),
-    }
+    };
+    assert_eq!(line.glyphs.len(), 3);
+    line
 }
 
 fn valid_terminal(id: u32, running: bool) -> api::Terminal {
     let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let statuses = ProgramStatuses {
-        root: Some(ProgramStatus {
-            phase: ProgramPhase::Working {
-                progress: Progress::new(40),
-            },
-            app: Some(AppName::parse("claude").unwrap()),
-            title: Some(Title::parse("title", "building").unwrap()),
-            at: Some(at),
-        }),
-        children: vec![ChildProgramStatus {
-            id: ChildId::parse("build/test").unwrap(),
-            status: ProgramStatus {
-                phase: ProgramPhase::Blocked {
-                    kind: Some(OscBlockedKind::Permission),
-                    message: Some(Message::parse("message", "approve?").unwrap()),
+    let statuses = if running {
+        ProgramStatuses {
+            root: Some(ProgramStatus {
+                phase: ProgramPhase::Working {
+                    progress: Progress::new(40),
                 },
-                app: None,
-                title: None,
+                app: Some(AppName::parse("claude").unwrap()),
+                title: Some(Title::parse("title", "building").unwrap()),
                 at: Some(at),
-            },
-        }],
+            }),
+            children: vec![ChildProgramStatus {
+                id: ChildId::parse("build/test").unwrap(),
+                status: ProgramStatus {
+                    phase: ProgramPhase::Blocked {
+                        kind: Some(OscBlockedKind::Permission),
+                        message: Some(Message::parse("message", "approve?").unwrap()),
+                    },
+                    app: None,
+                    title: None,
+                    at: Some(at),
+                },
+            }],
+        }
+    } else {
+        ProgramStatuses {
+            root: Some(ProgramStatus {
+                phase: ProgramPhase::Done {
+                    message: Some(Message::parse("message", "finished").unwrap()),
+                },
+                app: Some(AppName::parse("claude").unwrap()),
+                title: Some(Title::parse("title", "built").unwrap()),
+                at: Some(at),
+            }),
+            children: vec![ChildProgramStatus {
+                id: ChildId::parse("build/test").unwrap(),
+                status: ProgramStatus {
+                    phase: ProgramPhase::Error {
+                        message: Some(Message::parse("message", "failed").unwrap()),
+                    },
+                    app: None,
+                    title: None,
+                    at: Some(at),
+                },
+            }],
+        }
     };
     let program = if running {
         let resume = ResumeRecord::new(
@@ -563,14 +221,14 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
     }
 }
 
-fn corpus() -> Vec<Vec<u8>> {
+fn corpus(since: Instant) -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
-    let mut push = |bytes: Vec<u8>| {
+    let mut push_checked = |bytes: Vec<u8>| {
         assert!(bytes.len() <= RPC_MESSAGE_BYTES_MAX);
         seeds.push(bytes);
     };
 
-    push(
+    for to_viewer in [
         api::ToViewer {
             event: Some(api::to_viewer::Event::Frame(api::Frame {
                 terminal: Some(valid_key(1)),
@@ -592,10 +250,7 @@ fn corpus() -> Vec<Vec<u8>> {
                 scrolled_back: 0,
                 scrollback: 10,
             })),
-        }
-        .encode_to_vec(),
-    );
-    push(
+        },
         api::ToViewer {
             event: Some(api::to_viewer::Event::Frame(api::Frame {
                 terminal: Some(valid_key(1)),
@@ -612,54 +267,93 @@ fn corpus() -> Vec<Vec<u8>> {
                 cursor: None,
                 ..api::Frame::default()
             })),
-        }
-        .encode_to_vec(),
-    );
-    push(
+        },
         api::ToViewer {
             event: Some(api::to_viewer::Event::Copied(api::Copied {
                 terminal: Some(valid_key(1)),
                 text: "copied text".to_owned(),
             })),
-        }
-        .encode_to_vec(),
-    );
-    push(
+        },
         api::ToViewer {
             event: Some(api::to_viewer::Event::Refused(api::Refused {
                 reason: "too busy".to_owned(),
             })),
-        }
-        .encode_to_vec(),
-    );
-    push(
+        },
         api::ToViewer {
             event: Some(api::to_viewer::Event::Closed(api::Closed {
                 terminal: Some(valid_key(1)),
             })),
-        }
-        .encode_to_vec(),
-    );
+        },
+    ] {
+        let bytes = to_viewer.encode_to_vec();
+        let decoded = api::ToViewer::decode(bytes.as_slice()).unwrap();
+        assert!(to_viewer_heard(decoded).is_ok());
+        push_checked(bytes);
+    }
 
     let listing = api::Listing {
         terminals: vec![valid_terminal(1, true), valid_terminal(2, false)],
     };
-    push(listing.encode_to_vec());
-    push(
+    let ended = Doing::Ended {
+        command: None,
+        at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ending: Some(ShellEnding::Exited(0)),
+        took: Duration::from_secs(5),
+    }
+    .to_mux();
+    let ended_listing = api::Listing {
+        terminals: vec![api::Terminal {
+            key: Some(valid_key(4)),
+            cwd: "/w".to_owned(),
+            program: Some(api::terminal::Program::Runs(api::Running {
+                pid: 55,
+                foreground: None,
+                ran: Some(ended),
+                resumes: None,
+            })),
+            ..api::Terminal::default()
+        }],
+    };
+    let going = Doing::Going {
+        command: lune_protocol::said::Said::new("make".to_owned()),
+        since: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        front: Front::Working,
+    }
+    .to_mux();
+    let going_listing = api::Listing {
+        terminals: vec![api::Terminal {
+            key: Some(valid_key(3)),
+            cwd: "/w".to_owned(),
+            program: Some(api::terminal::Program::Runs(api::Running {
+                pid: 55,
+                foreground: None,
+                ran: Some(going),
+                resumes: None,
+            })),
+            ..api::Terminal::default()
+        }],
+    };
+    for listing_seed in [&listing, &ended_listing, &going_listing] {
+        let expected_count = listing_seed.terminals.len();
+        let bytes = listing_seed.encode_to_vec();
+        let decoded = api::Listing::decode(bytes.as_slice()).unwrap();
+        assert!(tags_of(decoded.terminals.clone()).is_ok());
+        let (parsed, unread, unsaid) = terminals(decoded.terminals);
+        assert_eq!(parsed.len(), expected_count);
+        assert!(unread.is_empty(), "{unread:?}");
+        assert!(unsaid.is_empty(), "{unsaid:?}");
+        push_checked(bytes);
+    }
+
+    for watched in [
         api::Watched {
             is: Some(api::watched::Is::Listing(listing)),
-        }
-        .encode_to_vec(),
-    );
-    push(
+        },
         api::Watched {
             is: Some(api::watched::Is::Ended(api::watched::Ended {
                 why: Some(api::watched::ended::Why::Emptied(api::watched::Emptied {})),
             })),
-        }
-        .encode_to_vec(),
-    );
-    push(
+        },
         api::Watched {
             is: Some(api::watched::Is::Ended(api::watched::Ended {
                 why: Some(api::watched::ended::Why::Unreached(
@@ -668,91 +362,69 @@ fn corpus() -> Vec<Vec<u8>> {
                     },
                 )),
             })),
-        }
-        .encode_to_vec(),
-    );
-
-    let ended = Doing::Ended {
-        command: None,
-        at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-        ending: Some(ShellEnding::Exited(0)),
-        took: Duration::from_secs(5),
+        },
+    ] {
+        let bytes = watched.encode_to_vec();
+        let decoded = api::Watched::decode(bytes.as_slice()).unwrap();
+        assert!(heard(Some(decoded), since).is_ok());
+        push_checked(bytes);
     }
-    .to_mux();
-    push(
-        api::Listing {
-            terminals: vec![api::Terminal {
-                key: Some(valid_key(4)),
-                cwd: "/w".to_owned(),
-                program: Some(api::terminal::Program::Runs(api::Running {
-                    pid: 55,
-                    foreground: None,
-                    ran: Some(ended),
-                    resumes: None,
-                })),
-                ..api::Terminal::default()
-            }],
-        }
-        .encode_to_vec(),
-    );
 
-    let going = Doing::Going {
-        command: lune_protocol::said::Said::new("make".to_owned()),
-        since: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-        front: Front::Working,
+    let new_terminal_bytes = api::NewTerminalResponse {
+        terminal: Some(valid_key(9)),
     }
-    .to_mux();
-    push(
-        api::Listing {
-            terminals: vec![api::Terminal {
-                key: Some(valid_key(3)),
-                cwd: "/w".to_owned(),
-                program: Some(api::terminal::Program::Runs(api::Running {
-                    pid: 55,
-                    foreground: None,
-                    ran: Some(going),
-                    resumes: None,
-                })),
-                ..api::Terminal::default()
-            }],
-        }
-        .encode_to_vec(),
-    );
+    .encode_to_vec();
+    let decoded_new = api::NewTerminalResponse::decode(new_terminal_bytes.as_slice()).unwrap();
+    assert!(TerminalKey::read(decoded_new.terminal).is_ok());
+    push_checked(new_terminal_bytes);
 
-    push(
-        api::NewTerminalResponse {
-            terminal: Some(valid_key(9)),
-        }
-        .encode_to_vec(),
-    );
-    push(
-        api::DumpResponse {
-            text: "\x1b[2Jhello".to_owned(),
-            size: Some(api::Size {
-                columns: 80,
-                rows: 24,
-            }),
-        }
-        .encode_to_vec(),
-    );
-    push(
-        api::Looked {
-            text: "prompt> ".to_owned(),
-            shown: 12,
-        }
-        .encode_to_vec(),
-    );
-    push(
-        api::InfoResponse {
-            version: "0.3.0".to_owned(),
-            built: Some(1_793_301_121),
-        }
-        .encode_to_vec(),
-    );
-    push(api::PressResponse {}.encode_to_vec());
-    push(api::CloseTerminalResponse {}.encode_to_vec());
-    push(api::SizeTerminalResponse {}.encode_to_vec());
-    push(api::TagTerminalResponse {}.encode_to_vec());
+    let dump_bytes = api::DumpResponse {
+        text: "\x1b[2Jhello".to_owned(),
+        size: Some(api::Size {
+            columns: 80,
+            rows: 24,
+        }),
+    }
+    .encode_to_vec();
+    let decoded_dump = api::DumpResponse::decode(dump_bytes.as_slice()).unwrap();
+    assert!(size_heard("a dump of a screen", decoded_dump.size).is_ok());
+    push_checked(dump_bytes);
+
+    let looked_bytes = api::Looked {
+        text: "prompt> ".to_owned(),
+        shown: 12,
+    }
+    .encode_to_vec();
+    let decoded_looked = api::Looked::decode(looked_bytes.as_slice()).unwrap();
+    assert_eq!(decoded_looked.shown, 12);
+    push_checked(looked_bytes);
+
+    let info_bytes = api::InfoResponse {
+        version: "0.3.0".to_owned(),
+        built: Some(1_793_301_121),
+    }
+    .encode_to_vec();
+    let decoded_info = api::InfoResponse::decode(info_bytes.as_slice()).unwrap();
+    assert_eq!(decoded_info.version, "0.3.0");
+    push_checked(info_bytes);
+
+    let press_bytes = api::PressResponse {}.encode_to_vec();
+    assert!(api::PressResponse::decode(press_bytes.as_slice()).is_ok());
+    push_checked(press_bytes);
+
+    let close_bytes = api::CloseTerminalResponse {}.encode_to_vec();
+    assert!(api::CloseTerminalResponse::decode(close_bytes.as_slice()).is_ok());
+    push_checked(close_bytes);
+
+    let size_bytes = api::SizeTerminalResponse {}.encode_to_vec();
+    assert!(api::SizeTerminalResponse::decode(size_bytes.as_slice()).is_ok());
+    push_checked(size_bytes);
+
+    let tag_bytes = api::TagTerminalResponse {}.encode_to_vec();
+    assert!(api::TagTerminalResponse::decode(tag_bytes.as_slice()).is_ok());
+    push_checked(tag_bytes);
+
+    assert_ne!(seeds.len(), 0);
     seeds
 }
 
@@ -834,6 +506,7 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
 
     {
         let _guard = SeedGuard {
+            suite: SUITE_NAME,
             seed,
             iteration,
             target: "ToViewer",
@@ -856,6 +529,7 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
     }
     {
         let _guard = SeedGuard {
+            suite: SUITE_NAME,
             seed,
             iteration,
             target: "Watched",
@@ -869,6 +543,7 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
     }
     {
         let _guard = SeedGuard {
+            suite: SUITE_NAME,
             seed,
             iteration,
             target: "Listing",
@@ -883,25 +558,27 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
     }
     {
         let _guard = SeedGuard {
+            suite: SUITE_NAME,
             seed,
             iteration,
             target: "NewTerminalResponse",
             bytes,
         };
-        if let Ok(resp) = api::NewTerminalResponse::decode(bytes) {
-            let _ = TerminalKey::read(resp.terminal);
+        if let Ok(response) = api::NewTerminalResponse::decode(bytes) {
+            let _ = TerminalKey::read(response.terminal);
         }
     }
     {
         let _guard = SeedGuard {
+            suite: SUITE_NAME,
             seed,
             iteration,
             target: "DumpResponse",
             bytes,
         };
-        if let Ok(resp) = api::DumpResponse::decode(bytes) {
-            assert!(resp.text.len() <= wire_len);
-            if let Ok(size) = size_heard("a dump of a screen", resp.size) {
+        if let Ok(response) = api::DumpResponse::decode(bytes) {
+            assert!(response.text.len() <= wire_len);
+            if let Ok(size) = size_heard("a dump of a screen", response.size) {
                 let (columns, rows) = size.get();
                 assert!((1..=SIDE_MAX).contains(&columns));
                 assert!((1..=SIDE_MAX).contains(&rows));
@@ -910,30 +587,33 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
     }
     {
         let _guard = SeedGuard {
+            suite: SUITE_NAME,
             seed,
             iteration,
             target: "Looked",
             bytes,
         };
-        if let Ok(resp) = api::Looked::decode(bytes) {
-            assert!(resp.text.len() <= wire_len);
-            let _ = Shown::of(resp.shown);
+        if let Ok(response) = api::Looked::decode(bytes) {
+            assert!(response.text.len() <= wire_len);
+            let _ = Shown::of(response.shown);
         }
     }
     {
         let _guard = SeedGuard {
+            suite: SUITE_NAME,
             seed,
             iteration,
             target: "InfoResponse",
             bytes,
         };
-        if let Ok(resp) = api::InfoResponse::decode(bytes) {
-            assert!(resp.version.len() <= wire_len);
-            let _ = release::of(&resp.version, resp.built);
+        if let Ok(response) = api::InfoResponse::decode(bytes) {
+            assert!(response.version.len() <= wire_len);
+            let _ = release::of(&response.version, response.built);
         }
     }
     {
         let _guard = SeedGuard {
+            suite: SUITE_NAME,
             seed,
             iteration,
             target: "EmptyResponses",
@@ -947,46 +627,30 @@ fn fuzz_all_server_messages(seed: u64, iteration: usize, bytes: &[u8], since: In
 }
 
 fn drive(seed: u64, runs: usize) {
+    assert!(runs > 0);
     lune_protocol::stamp!();
     let since = Instant::now();
     let mut rng = Rng::new(seed);
-    let seeds = corpus();
+    let seeds = corpus(since);
+    assert_ne!(seeds.len(), 0);
     for (index, valid) in seeds.iter().enumerate() {
         fuzz_all_server_messages(seed, index, valid, since);
     }
     for iteration in 0..runs {
         let bytes = match rng.next_usize(4) {
             0 => rng.random_bytes(512),
-            1 => rng.random_wire(512, WIRE_DEPTH_MAX),
-            2 => rng.mutate(&seeds, FUZZ_BYTES_MAX),
-            _ => rng.mutate_wire(&seeds, FUZZ_BYTES_MAX),
+            1 => rng.random_wire(512, WIRE_DEPTH_MAX, WIRE_PROFILE),
+            2 => rng.mutate(&seeds, FUZZ_BYTES_MAX, WIRE_PROFILE),
+            _ => rng.mutate_wire(&seeds, FUZZ_BYTES_MAX, WIRE_PROFILE),
         };
         fuzz_all_server_messages(seed, iteration, &bytes, since);
-    }
-}
-
-fn env_u64(name: &str, default: u64) -> u64 {
-    let Ok(raw) = env::var(name) else {
-        return default;
-    };
-    let trimmed = raw.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        u64::from_str_radix(hex, 16)
-            .unwrap_or_else(|error| panic!("{name}={raw:?} is not a hex u64: {error}"))
-    } else {
-        trimmed
-            .parse::<u64>()
-            .unwrap_or_else(|error| panic!("{name}={raw:?} is not a u64: {error}"))
     }
 }
 
 #[test]
 fn server_messages_decode_and_parse_within_bounds() {
     for seed in FIXED_SEEDS {
-        drive(seed, SHORT_RUNS_PER_SEED);
+        drive(seed, RUNS_SHORT_PER_SEED);
     }
 }
 
@@ -1101,7 +765,9 @@ fn server_wire_messages_refuse_or_bound_past_their_limits() {
 #[test]
 #[ignore = "long seeded fuzz run; set LUNE_FUZZ_SEED and LUNE_FUZZ_RUNS to control"]
 fn server_messages_fuzz_long() {
-    let seed = env_u64("LUNE_FUZZ_SEED", LONG_SEED_DEFAULT);
-    let runs = usize::try_from(env_u64("LUNE_FUZZ_RUNS", LONG_RUNS_DEFAULT as u64)).unwrap();
+    let seed = env_u64("LUNE_FUZZ_SEED", SEED_LONG_DEFAULT).unwrap_or_else(|why| panic!("{why}"));
+    let runs_raw =
+        env_u64("LUNE_FUZZ_RUNS", RUNS_LONG_DEFAULT as u64).unwrap_or_else(|why| panic!("{why}"));
+    let runs = usize::try_from(runs_raw).unwrap();
     drive(seed, runs);
 }

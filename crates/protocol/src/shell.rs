@@ -401,6 +401,14 @@ mod tests {
             seconds: i64::MIN,
             nanos: i32::MIN,
         });
+        let zero_negative_nanos = Some(prost_types::Duration {
+            seconds: 0,
+            nanos: -1,
+        });
+        let zero_min_nanos = Some(prost_types::Duration {
+            seconds: 0,
+            nanos: i32::MIN,
+        });
         let holed = [
             None,
             Some(Is::Going(Going {
@@ -429,6 +437,14 @@ mod tests {
             })),
             Some(Is::Ended(Ended {
                 took: min_negative_nanos,
+                ..ended.clone()
+            })),
+            Some(Is::Ended(Ended {
+                took: zero_negative_nanos,
+                ..ended.clone()
+            })),
+            Some(Is::Ended(Ended {
+                took: zero_min_nanos,
                 ..ended.clone()
             })),
             Some(Is::Ended(Ended {

@@ -140,6 +140,14 @@ impl Line {
     }
 
     pub fn new(glyphs: Vec<Glyph>, ending: Ending, columns: Side) -> Result<Line, String> {
+        let max = glyphs_max(columns, ending);
+        if glyphs.len() > max {
+            return Err(format!(
+                "a row of {columns} columns has {} glyphs",
+                glyphs.len()
+            ));
+        }
+        assert!(glyphs.len() <= max);
         let taken = glyphs
             .iter()
             .fold(usize::from(ending == Ending::WrapsWide), |total, glyph| {
@@ -148,6 +156,7 @@ impl Line {
         if taken != usize::from(columns.get()) {
             return Err(format!("a row of {columns} columns has glyphs of {taken}"));
         }
+        assert_eq!(taken, usize::from(columns.get()));
         Ok(Line {
             glyphs,
             ending,
@@ -165,20 +174,31 @@ impl Line {
                 return Err("a row of a frame does not say how it ends".into());
             }
         };
-        let glyphs_max = usize::from(columns.get()) - usize::from(ending == Ending::WrapsWide);
-        if line.glyphs.len() > glyphs_max {
+        let max = glyphs_max(columns, ending);
+        if line.glyphs.len() > max {
             return Err(format!(
                 "a row of {columns} columns has {} glyphs",
                 line.glyphs.len()
             ));
         }
+        assert!(line.glyphs.len() <= max);
         let glyphs = line
             .glyphs
             .into_iter()
             .map(glyph)
             .collect::<Result<Vec<_>, _>>()?;
-        Line::new(glyphs, ending, columns)
+        let parsed = Line::new(glyphs, ending, columns)?;
+        assert_eq!(parsed.columns(), columns);
+        Ok(parsed)
     }
+}
+
+fn glyphs_max(columns: Side, ending: Ending) -> usize {
+    let reserved = usize::from(ending == Ending::WrapsWide);
+    let max = usize::from(columns.get()) - reserved;
+    assert!(max <= usize::from(SIDE_MAX));
+    assert_eq!(max + reserved, usize::from(columns.get()));
+    max
 }
 
 fn glyph(glyph: api::Glyph) -> Result<Glyph, String> {
@@ -419,8 +439,17 @@ impl Frame {
             }
             api::frame::Rows::Changed(api::Changed { rows }) => {
                 let rows_max = usize::from(size.rows.get());
+                if rows.len() > rows_max {
+                    return Err(format!(
+                        "a frame of {} rows changes {}",
+                        size.rows,
+                        rows.len()
+                    ));
+                }
+                let expected_count = rows.len();
+                assert!(expected_count <= rows_max);
                 let mut seen = vec![false; rows_max];
-                let mut changed = Vec::with_capacity(rows.len().min(rows_max));
+                let mut changed = Vec::with_capacity(expected_count);
                 for row in rows {
                     let index = u16::try_from(row.index)
                         .ok()
@@ -431,6 +460,7 @@ impl Frame {
                     }
                     changed.push((index, Line::heard(row.line, size.columns)?));
                 }
+                assert_eq!(changed.len(), expected_count);
                 assert!(changed.len() <= rows_max);
                 Rows::Changed(changed)
             }
@@ -600,10 +630,24 @@ mod tests {
             index,
             line: Some(row.clone()),
         };
+        let too_many = api::Frame {
+            rows: Some(api::frame::Rows::Changed(api::Changed {
+                rows: vec![twice(0), twice(0)],
+            })),
+            ..frame(1, vec![row.clone()])
+        };
+        assert_eq!(
+            Frame::heard(too_many).unwrap_err(),
+            "a frame of 1 rows changes 2"
+        );
         let changed = api::Changed {
             rows: vec![twice(0), twice(0)],
         };
         let again = api::Frame {
+            size: Some(api::Size {
+                columns: 1,
+                rows: 2,
+            }),
             rows: Some(api::frame::Rows::Changed(changed)),
             ..frame(1, vec![row.clone()])
         };
