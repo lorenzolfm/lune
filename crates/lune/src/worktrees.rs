@@ -14,7 +14,9 @@ use lune_protocol::github::NameWithOwner;
 use lune_protocol::status::RefusalScope;
 use luned::api::ChangeProjectsResponse;
 use luned::api::change_projects_request::RenameProject;
-use luned::api::change_projects_request::{AddProject, AddWorktree, Change, CloseProject};
+use luned::api::change_projects_request::{
+    AddProject, AddWorktree, Change, CloseProject, ForgetProject,
+};
 use luned::api::change_projects_request::{Bring, Join, RenameTerminal, ReviveView};
 use luned::api::change_projects_request::{
     CloseBrowser, CloseView, CloseWorktree, Pull, SeenViews, Start,
@@ -24,6 +26,7 @@ use luned::api::change_projects_response::Made;
 use luned::api::clone_repository_response::Landed as ClonedAnswered;
 use luned::api::make_worktree_response::Landed as Answered;
 use luned::api::projects::Held;
+use luned::api::remote::Reached;
 use luned::api::{
     self, ChangeProjectsRequest, CloneRepositoryRequest, ListWorkRequest, MakeWorktreeRequest, On,
     ReadDiffRequest, Version,
@@ -167,21 +170,45 @@ async fn answered_within<T, E>(
 }
 
 pub fn kept(path: &Path) -> Result<Vec<Project>, String> {
-    rows::listed(&kept_as_said(path)?)
+    kept_on(path, &Machine::Local)
+}
+
+fn kept_on(path: &Path, machine: &Machine) -> Result<Vec<Project>, String> {
+    rows::listed(&kept_as_said_on(path, machine)?)
 }
 
 pub fn holders(path: &Path) -> Result<Holders, String> {
-    Holders::of_api(&kept_as_said(path)?)
+    Holders::of_api(&kept_as_said_on(path, &Machine::Local)?)
 }
 
-fn kept_as_said(path: &Path) -> Result<Vec<api::Project>, String> {
+fn kept_as_said_on(path: &Path, machine: &Machine) -> Result<Vec<api::Project>, String> {
     on_current(path, async |daemon| {
         let host = daemon
             .snapshot(ASKING, luned::LocalWatch::Client)
             .await
             .map_err(|error| error.said(None))?
             .into_host();
-        match host.projects.and_then(|projects| projects.held) {
+        let projects = match machine {
+            Machine::Local => host.projects,
+            Machine::Remote(destination) => {
+                let target = destination.to_string();
+                let remote = host
+                    .remotes
+                    .into_iter()
+                    .find(|remote| remote.destination == target)
+                    .ok_or_else(|| format!("luned does not watch {destination}"))?;
+                match remote.reached {
+                    Some(Reached::Host(host)) => host.projects,
+                    Some(Reached::Unreached(why)) => {
+                        return Err(format!("luned does not reach {destination}: {}", why.why));
+                    }
+                    Some(Reached::Reaching(()) | Reached::Here(())) | None => {
+                        return Err(format!("luned does not reach {destination} now"));
+                    }
+                }
+            }
+        };
+        match projects.and_then(|projects| projects.held) {
             Some(Held::Kept(kept)) => Ok(kept.projects),
             Some(Held::Unkept(why)) => Err(format!("luned keeps no projects: {why}")),
             None => Err("luned is older than its projects".to_owned()),
@@ -229,10 +256,18 @@ fn add_project_on(
     dir: &str,
     name: Option<&str>,
 ) -> Result<ProjectId, Unadded> {
+    assert!(!dir.is_empty(), "a project directory is non-empty");
     let (dir, name) = (dir.to_owned(), name.map(str::to_owned));
     let change = Change::AddProject(AddProject { dir, name });
     let answered = change_answered(path, on(machine), change, Unadded::of_asked)?;
     project_of(answered.made).map_err(Unadded::from)
+}
+
+fn forget_project(path: &Path, machine: &Machine, project: ProjectId) -> Result<(), Unchanged> {
+    let change = Change::ForgetProject(ForgetProject {
+        project: project.get(),
+    });
+    changed_on(path, on(machine), change).map(drop)
 }
 
 fn project_of(made: Option<Made>) -> Result<ProjectId, Unchanged> {
@@ -280,12 +315,19 @@ pub fn add_worktree(
     added.map_err(|unchanged| said_unmade(unchanged, "worktree"))
 }
 
-pub fn branched(
+fn said_unready(unready: Unready) -> String {
+    match unready {
+        Unready::Nowhere(why) | Unready::Failed(why) => format!("no worktree made: {why}"),
+        Unready::InDoubt(why) => why,
+    }
+}
+
+fn branched_raw(
     path: &Path,
     machine: &Machine,
     project: ProjectId,
     branch: &Branch,
-) -> Result<Landed, String> {
+) -> Result<Landed, Unready> {
     let (on, project, branch) = (on(machine), project.get(), branch.as_str().to_owned());
     let request = MakeWorktreeRequest {
         on,
@@ -315,11 +357,36 @@ pub fn branched(
             Answered::Found(found) => id(found).map(Landed::Found),
         }
     };
-    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
-    made.map_err(|unready| match unready {
-        Unready::Nowhere(why) | Unready::Failed(why) => format!("no worktree made: {why}"),
-        Unready::InDoubt(why) => why,
-    })
+    on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)))
+}
+
+pub fn branched(
+    path: &Path,
+    machine: &Machine,
+    project: ProjectId,
+    branch: &Branch,
+) -> Result<Landed, String> {
+    branched_raw(path, machine, project, branch).map_err(said_unready)
+}
+
+fn exact_clone_in(projects: &[Project], root: &projects::Dir) -> Result<Option<ProjectId>, String> {
+    assert!(
+        projects.len() <= projects::PROJECTS_MAX,
+        "kept projects stay within PROJECTS_MAX"
+    );
+    let Some(project) = projects
+        .iter()
+        .find(|project| project.dir.as_str() == root.as_str())
+    else {
+        return Ok(None);
+    };
+    match project.holds {
+        Holds::Clone { .. } => Ok(Some(project.id)),
+        Holds::Folder(_) => Err(format!(
+            "no worktree made: {}",
+            projects::folder_has_one_worktree(&project.name)
+        )),
+    }
 }
 
 pub fn branched_at(
@@ -329,7 +396,8 @@ pub fn branched_at(
     branch: &Branch,
 ) -> Result<Landed, String> {
     let at = folder.to_string();
-    let local_root = match machine {
+    assert!(!at.is_empty(), "a folder formats to a non-empty path");
+    let expected_root = match machine {
         Machine::Local => {
             let spot =
                 luned::projects::spot(&at).map_err(|why| format!("no worktree made: {why}"))?;
@@ -341,27 +409,45 @@ pub fn branched_at(
                     projects::folder_has_one_worktree(&name)
                 ));
             }
+            assert!(spot.is_clone(), "only a bare clone root proceeds to add");
             Some(spot.dir().clone())
         }
-        Machine::Remote(_) => None,
+        Machine::Remote(_) => match folder {
+            Folder::At(dir) => Some(dir.clone()),
+            Folder::Home(_) => None,
+        },
     };
-    let project = match add_project_on(path, machine, &at, None) {
-        Ok(project) => project,
+    let (project, added) = match add_project_on(path, machine, &at, None) {
+        Ok(project) => (project, true),
         Err(Unadded::Nests(why)) => {
-            let found = match local_root {
-                Some(root) => kept(path)?
-                    .into_iter()
-                    .find(|project| holds(project.dir.as_str(), Path::new(root.as_str())))
-                    .map(|project| project.id),
+            let found = match expected_root.as_ref() {
+                Some(root) => exact_clone_in(&kept_on(path, machine)?, root)?,
                 None => None,
             };
-            found.ok_or_else(|| said_unmade(Unchanged::Refused(why), "worktree"))?
+            let project = found.ok_or_else(|| said_unmade(Unchanged::Refused(why), "worktree"))?;
+            (project, false)
         }
         Err(Unadded::Unchanged(unchanged)) => {
-            return Err(said_unmade(unchanged, "project"));
+            return Err(said_unmade(unchanged, "worktree"));
         }
     };
-    branched(path, machine, project, branch)
+    match branched_raw(path, machine, project, branch) {
+        Ok(landed) => Ok(landed),
+        Err(unready @ (Unready::Nowhere(_) | Unready::Failed(_))) => {
+            let why = said_unready(unready);
+            if added && let Err(unforgotten) = forget_project(path, machine, project) {
+                return Err(format!(
+                    "{why}; {}",
+                    unforgotten.said(
+                        "added project could not be forgotten",
+                        "added project may remain kept",
+                    )
+                ));
+            }
+            Err(why)
+        }
+        Err(unready @ Unready::InDoubt(_)) => Err(said_unready(unready)),
+    }
 }
 
 pub fn work(path: &Path, machine: &Machine, project: ProjectId) -> Result<Listed, String> {
@@ -1190,5 +1276,51 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    #[test]
+    fn exact_clone_in_matches_exact_root_and_rejects_ancestors_or_plain_folders() {
+        let clone_id = ProjectId::of(1).unwrap();
+        let projects = rows::listed(&[
+            api::Project {
+                id: 1,
+                name: "parent".to_owned(),
+                dir: "/tmp/parent".to_owned(),
+                missing: false,
+                holds: Some(api::project::Holds::Clone(api::project::Clone::default())),
+            },
+            api::Project {
+                id: 2,
+                name: "plain".to_owned(),
+                dir: "/tmp/plain".to_owned(),
+                missing: false,
+                holds: Some(api::project::Holds::Folder(api::Worktree {
+                    id: 10,
+                    name: "plain".to_owned(),
+                    folder: "/tmp/plain".to_owned(),
+                    seen: Some(api::worktree::Seen::Unread(())),
+                    ..Default::default()
+                })),
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(
+            exact_clone_in(&projects, &projects::Dir::parse("/tmp/parent").unwrap()),
+            Ok(Some(clone_id))
+        );
+        assert_eq!(
+            exact_clone_in(
+                &projects,
+                &projects::Dir::parse("/tmp/parent/nested-clone").unwrap(),
+            ),
+            Ok(None)
+        );
+        let refused =
+            exact_clone_in(&projects, &projects::Dir::parse("/tmp/plain").unwrap()).unwrap_err();
+        assert!(
+            refused.contains(&projects::folder_has_one_worktree("plain")),
+            "{refused}"
+        );
     }
 }

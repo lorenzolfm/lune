@@ -637,7 +637,7 @@ pub enum BrowserPlace {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WorktreeIn {
+pub enum WorktreeTarget {
     Project(ProjectId),
     Folder(crate::worktrees::Folder),
 }
@@ -645,7 +645,7 @@ pub enum WorktreeIn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Typing {
     Machine,
-    Branch(WorktreeIn),
+    Branch(WorktreeTarget),
     Rename(Renames),
     Browser(BrowserPlace),
     FlowPrompt {
@@ -740,8 +740,8 @@ impl Typing {
             },
             Typing::Branch(target) => match Branch::parse(typed) {
                 Ok(branch) => Entered::Done(match target {
-                    WorktreeIn::Project(project) => Done::Worktree(on.clone(), project, branch),
-                    WorktreeIn::Folder(folder) => Done::WorktreeAt(on.clone(), folder, branch),
+                    WorktreeTarget::Project(project) => Done::Worktree(on.clone(), project, branch),
+                    WorktreeTarget::Folder(folder) => Done::WorktreeAt(on.clone(), folder, branch),
                 }),
                 Err(why) => Entered::Wrong(why),
             },
@@ -907,11 +907,11 @@ impl Prompt {
 
     #[must_use]
     fn branch(project: ProjectId) -> Prompt {
-        Prompt::branch_in(WorktreeIn::Project(project))
+        Prompt::branch_in(WorktreeTarget::Project(project))
     }
 
     #[must_use]
-    fn branch_in(target: WorktreeIn) -> Prompt {
+    fn branch_in(target: WorktreeTarget) -> Prompt {
         Prompt::new(Typing::Branch(target))
     }
 
@@ -1125,7 +1125,16 @@ impl Chain {
     }
 
     #[must_use]
-    pub fn branch_in(query: String, on: Machine, target: WorktreeIn, aimed: ChainTarget) -> Chain {
+    pub fn branch_in(
+        query: String,
+        on: Machine,
+        target: WorktreeTarget,
+        aimed: ChainTarget,
+    ) -> Chain {
+        assert!(
+            query.len() <= PROJECT_QUERY_BYTES_MAX,
+            "project query stays within PROJECT_QUERY_BYTES_MAX"
+        );
         Chain::BranchIn {
             query,
             prompt: Prompt::branch_in(target),
@@ -1308,10 +1317,12 @@ impl Chain {
                 SkillKeyed::Close => Chained::Close,
                 SkillKeyed::Done(done) => Chained::Done(done),
             },
-            Chain::PickProject { mut query } => match type_query_key(key, &mut query) {
-                Typed::Close => Chained::Close,
-                Typed::Back => Chained::Back,
-                Typed::Typing | Typed::Enter => Chained::Next(Chain::PickProject { query }),
+            Chain::PickProject { mut query } => match edit_query(key, &mut query) {
+                QueryKey::Close => Chained::Close,
+                QueryKey::Back => Chained::Back,
+                QueryKey::Changed | QueryKey::Unchanged => {
+                    Chained::Next(Chain::PickProject { query })
+                }
             },
             Chain::BranchIn {
                 query,
@@ -1325,7 +1336,13 @@ impl Chain {
                     on,
                     aimed,
                 }),
-                Prompted::Back => Chained::Next(Chain::PickProject { query }),
+                Prompted::Back => {
+                    assert!(
+                        query.len() <= PROJECT_QUERY_BYTES_MAX,
+                        "restored project query stays within PROJECT_QUERY_BYTES_MAX"
+                    );
+                    Chained::Next(Chain::PickProject { query })
+                }
                 Prompted::Close => Chained::Close,
                 Prompted::Done(done) => Chained::Done(done),
             },
@@ -1337,10 +1354,64 @@ impl Chain {
             Chain::Type { prompt, .. } | Chain::BranchIn { prompt, .. } => prompt.paste(text),
             Chain::Skills { skills, .. } => skills.paste(text),
             Chain::PickProject { query } => {
-                query.extend(text.chars().filter(|c| !c.is_control()));
+                push_bounded(query, text, PROJECT_QUERY_BYTES_MAX);
             }
         }
     }
+}
+
+pub const PROJECT_QUERY_BYTES_MAX: usize = projects::PATH_BYTES_MAX;
+
+const _: () = assert!(
+    PROJECT_QUERY_BYTES_MAX > 0,
+    "project query accepts at least one byte"
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryKey {
+    Changed,
+    Unchanged,
+    Back,
+    Close,
+}
+
+#[must_use]
+pub fn edit_query(key: &KeyEvent, query: &mut String) -> QueryKey {
+    assert!(
+        query.len() <= PROJECT_QUERY_BYTES_MAX,
+        "project query stays within PROJECT_QUERY_BYTES_MAX"
+    );
+    let before = query.len();
+    let result = match type_key_bounded(key, query, PROJECT_QUERY_BYTES_MAX) {
+        Typed::Close => QueryKey::Close,
+        Typed::Back => QueryKey::Back,
+        Typed::Typing | Typed::Enter => {
+            if query.len() == before {
+                QueryKey::Unchanged
+            } else {
+                QueryKey::Changed
+            }
+        }
+    };
+    assert!(
+        query.len() <= PROJECT_QUERY_BYTES_MAX,
+        "edited project query stays within PROJECT_QUERY_BYTES_MAX"
+    );
+    result
+}
+
+fn push_bounded(into: &mut String, text: &str, max_bytes: usize) {
+    assert!(into.len() <= max_bytes, "input stays within its byte bound");
+    for c in text.chars().filter(|c| !c.is_control()) {
+        if into.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        into.push(c);
+    }
+    assert!(
+        into.len() <= max_bytes,
+        "pasted input stays within its byte bound"
+    );
 }
 
 enum Typed {
@@ -1373,7 +1444,7 @@ fn type_key(key: &KeyEvent, typed: &mut SingleLine<TYPED_BYTES_MAX>) -> Typed {
     }
 }
 
-fn type_query_key(key: &KeyEvent, typed: &mut String) -> Typed {
+fn type_key_bounded(key: &KeyEvent, typed: &mut String, max_bytes: usize) -> Typed {
     if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
         return Typed::Close;
     }
@@ -1389,7 +1460,9 @@ fn type_query_key(key: &KeyEvent, typed: &mut String) -> Typed {
         }
         KeyCode::Enter => Typed::Enter,
         KeyCode::Char(c) if !c.is_control() => {
-            typed.push(c);
+            if typed.len().saturating_add(c.len_utf8()) <= max_bytes {
+                typed.push(c);
+            }
             Typed::Typing
         }
         _ => Typed::Typing,
@@ -8911,7 +8984,7 @@ mod tests {
         assert_eq!(empty.project_query(), Some(""));
 
         let id = ProjectId::of(7).unwrap();
-        let target = WorktreeIn::Project(id);
+        let target = WorktreeTarget::Project(id);
         let aimed = ChainTarget::Project(ProjectRow::new("alpha", 7));
         let branch_step = Chain::branch_in("a".to_owned(), Machine::Local, target, aimed.clone());
 
@@ -8955,7 +9028,7 @@ mod tests {
         let folder_step = Chain::branch_in(
             String::new(),
             remote.clone(),
-            WorktreeIn::Folder(folder.clone()),
+            WorktreeTarget::Folder(folder.clone()),
             ChainTarget::Named("unkept-clone".to_owned()),
         );
         let Chained::Next(folder_step) = folder_step.key(&char('b'), CLAUDE) else {
@@ -8969,5 +9042,26 @@ mod tests {
                 Branch::parse("b").unwrap()
             ))
         );
+    }
+
+    #[test]
+    fn project_query_editing_and_pasting_stay_within_byte_bound() {
+        let mut chain = Chain::new_worktree_in();
+        let oversized = format!("{}\n{}", "a".repeat(PROJECT_QUERY_BYTES_MAX - 1), "é");
+        chain.paste(&oversized);
+        assert_eq!(
+            chain.project_query().map(str::len),
+            Some(PROJECT_QUERY_BYTES_MAX - 1),
+            "multibyte character that would exceed the bound is not split or appended"
+        );
+
+        let mut query = "a".repeat(PROJECT_QUERY_BYTES_MAX);
+        assert_eq!(edit_query(&char('b'), &mut query), QueryKey::Unchanged);
+        assert_eq!(query.len(), PROJECT_QUERY_BYTES_MAX);
+        assert_eq!(
+            edit_query(&KeyEvent::from(KeyCode::Backspace), &mut query),
+            QueryKey::Changed
+        );
+        assert_eq!(query.len(), PROJECT_QUERY_BYTES_MAX - 1);
     }
 }
