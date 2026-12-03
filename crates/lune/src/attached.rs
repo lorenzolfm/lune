@@ -140,6 +140,16 @@ impl<'a> Clean<'a> {
             width,
             self.area.height,
         );
+        assert_eq!(
+            left.width + right.width,
+            self.area.width,
+            "trimmed areas partition width"
+        );
+        assert_eq!(
+            right.x,
+            left.right(),
+            "trimmed right sits flush beside left"
+        );
         (
             Clean {
                 buffer: self.buffer,

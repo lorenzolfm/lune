@@ -486,44 +486,53 @@ enum Beneath {
     Sidebar,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelOverlay {
+    None,
+    Log,
+    DiffPanel,
+}
+
 impl<'a> Holder<'a> {
     fn of(
         side: SplitSide,
         over: Option<&'a Over>,
-        log: bool,
-        diff_panel: bool,
+        overlay: PanelOverlay,
         holding: Holding,
     ) -> Holder<'a> {
         if let Some(over) = over {
             assert_ne!(holding, Holding::Afloat, "nothing floats under a box");
             return Holder::Box(over);
         }
-        match (holding, side) {
-            (Holding::Nothing | Holding::Press, SplitSide::Sidebar) if log => {
+        match (holding, side, overlay) {
+            (Holding::Nothing | Holding::Press, SplitSide::Sidebar, PanelOverlay::Log) => {
                 Holder::Log(Beneath::Sidebar)
             }
-            (Holding::Nothing | Holding::Press, SplitSide::Session | SplitSide::Collapsed)
-                if log =>
-            {
-                Holder::Log(Beneath::Terminal)
-            }
-            (Holding::Nothing | Holding::Press, SplitSide::Sidebar) if diff_panel => {
+            (
+                Holding::Nothing | Holding::Press,
+                SplitSide::Session | SplitSide::Collapsed,
+                PanelOverlay::Log,
+            ) => Holder::Log(Beneath::Terminal),
+            (Holding::Nothing | Holding::Press, SplitSide::Sidebar, PanelOverlay::DiffPanel) => {
                 Holder::DiffPanel(Beneath::Sidebar)
             }
-            (Holding::Nothing | Holding::Press, SplitSide::Session | SplitSide::Collapsed)
-                if diff_panel =>
-            {
-                Holder::DiffPanel(Beneath::Terminal)
-            }
-            (holding @ Holding::Afloat, _) | (holding, SplitSide::Sidebar) => {
+            (
+                Holding::Nothing | Holding::Press,
+                SplitSide::Session | SplitSide::Collapsed,
+                PanelOverlay::DiffPanel,
+            ) => Holder::DiffPanel(Beneath::Terminal),
+            (holding @ Holding::Afloat, _, _) | (holding, SplitSide::Sidebar, _) => {
                 Holder::Sidebar(holding)
             }
-            (Holding::Nothing | Holding::Press, SplitSide::Session | SplitSide::Collapsed) => {
-                Holder::Terminal
-            }
+            (
+                Holding::Nothing | Holding::Press,
+                SplitSide::Session | SplitSide::Collapsed,
+                PanelOverlay::None,
+            ) => Holder::Terminal,
             (
                 Holding::Chord | Holding::Search | Holding::Reorder | Holding::Menu,
                 SplitSide::Session | SplitSide::Collapsed,
+                _,
             ) => unreachable!("the sidebar's own modes end as its keys go"),
         }
     }
@@ -922,12 +931,18 @@ struct DiffFetch {
     git_status: Option<(Machine, WorktreeId, luned::api::GitStatus)>,
 }
 
+enum PanelFlight {
+    Idle,
+    InFlight { revision: NonZeroU64, refetch: bool },
+}
+
 struct OpenDiffPanel {
     on: Machine,
     worktree: WorktreeId,
-    watched_dir: Option<projects::Dir>,
+    watched_directory: Option<projects::Dir>,
     panel: DiffPanel,
-    fetch: DiffFetch,
+    flight: PanelFlight,
+    git_status: Option<luned::api::GitStatus>,
     watch: Option<WorktreeWatch>,
 }
 
@@ -1090,6 +1105,7 @@ pub struct App {
     over: Option<Over>,
     log: Option<LogWindow>,
     diff_panel: Option<OpenDiffPanel>,
+    diff_panel_revision: Option<NonZeroU64>,
     reported: Reported,
     focused: bool,
     burst: Option<Burst>,
@@ -1558,8 +1574,13 @@ impl App {
         };
         let over: Option<Over> = None;
         sidebar.focus(pane.keys(over.as_ref(), false), wall);
-        let reported =
-            Holder::of(pane.side(), over.as_ref(), false, false, sidebar.holding()).reported();
+        let reported = Holder::of(
+            pane.side(),
+            over.as_ref(),
+            PanelOverlay::None,
+            sidebar.holding(),
+        )
+        .reported();
         let focused = true;
         let watch = daemon
             .map(|folder| crate::watch::start(folder, events.to_loop(), luned::LocalWatch::Window));
@@ -1582,6 +1603,7 @@ impl App {
             over,
             log: None,
             diff_panel: None,
+            diff_panel_revision: None,
             reported,
             focused,
             burst: None,
@@ -2268,21 +2290,18 @@ impl App {
             } => {
                 let mut refetch = false;
                 let mut dirty = false;
-                if let Some(panel) = &mut self.diff_panel
-                    && panel.on == on
-                    && panel.worktree == worktree
-                {
-                    if let FetchFlight::InFlight {
-                        revision: inflight_rev,
+                if let Some(open) = &mut self.diff_panel
+                    && open.on == on
+                    && open.worktree == worktree
+                    && let PanelFlight::InFlight {
+                        revision: inflight_revision,
                         refetch: queued,
-                        ..
-                    } = &panel.fetch.flight
-                        && *inflight_rev == revision
-                    {
-                        refetch = *queued;
-                        panel.fetch.flight = FetchFlight::Idle;
-                    }
-                    dirty = panel.panel.loaded(loaded, revision);
+                    } = open.flight
+                    && inflight_revision == revision
+                {
+                    refetch = queued;
+                    open.flight = PanelFlight::Idle;
+                    dirty = open.panel.loaded(loaded, revision);
                 }
                 if refetch {
                     dirty |= self.fetch_diff_panel();
@@ -4927,9 +4946,9 @@ impl App {
         host: &Host,
         on: &Machine,
         worktree: WorktreeId,
-    ) -> Option<(Machine, WorktreeId, luned::api::GitStatus)> {
-        let (_, wt) = self.projected.holding(on, worktree)?;
-        let dir = wt.folder.as_str();
+    ) -> Option<luned::api::GitStatus> {
+        let (_, worktree_row) = self.projected.holding(on, worktree)?;
+        let directory = worktree_row.folder.as_str();
         let statuses = match on {
             Machine::Local => host.git_statuses.as_slice(),
             Machine::Remote(destination) => {
@@ -4941,8 +4960,10 @@ impl App {
                 }
             }
         };
-        let status = statuses.iter().find(|status| status.dir == dir)?.clone();
-        Some((on.clone(), worktree, status))
+        statuses
+            .iter()
+            .find(|status| status.dir == directory)
+            .cloned()
     }
 
     fn review_git_status(
@@ -4953,15 +4974,27 @@ impl App {
         if !right.has_review() {
             return None;
         }
-        self.worktree_git_status(host, right.machine(), right.worktree())
+        let status = self.worktree_git_status(host, right.machine(), right.worktree())?;
+        Some((right.machine().clone(), right.worktree(), status))
     }
 
-    fn diff_panel_git_status(
-        &self,
-        host: &Host,
-    ) -> Option<(Machine, WorktreeId, luned::api::GitStatus)> {
+    fn diff_panel_git_status(&self, host: &Host) -> Option<luned::api::GitStatus> {
         let open = self.diff_panel.as_ref()?;
         self.worktree_git_status(host, &open.on, open.worktree)
+    }
+
+    fn next_diff_panel_revision(&mut self) -> NonZeroU64 {
+        let next = match self.diff_panel_revision {
+            None => NonZeroU64::MIN,
+            Some(previous) => previous
+                .checked_add(1)
+                .expect("diff panel revisions do not wrap"),
+        };
+        if let Some(previous) = self.diff_panel_revision {
+            assert!(next > previous, "diff panel revisions strictly increase");
+        }
+        self.diff_panel_revision = Some(next);
+        next
     }
 
     fn toggle_diff_panel(&mut self, on: Machine, worktree: WorktreeId, wall: SystemTime) {
@@ -4977,19 +5010,23 @@ impl App {
     }
 
     fn open_diff_panel(&mut self, on: Machine, worktree: WorktreeId, wall: SystemTime) {
+        self.diff_panel = None;
         let (label, folder) = match self.projected.holding(&on, worktree) {
-            Some((_, wt)) => (wt.name.as_str().to_owned(), Some(wt.folder.clone())),
+            Some((_, worktree_row)) => (
+                worktree_row.name.as_str().to_owned(),
+                Some(worktree_row.folder.clone()),
+            ),
             None => (format!("worktree {}", worktree.get()), None),
         };
-        let (watched_dir, watch) = match (&on, folder) {
-            (Machine::Local, Some(dir)) => {
+        let (watched_directory, watch) = match (&on, folder) {
+            (Machine::Local, Some(directory)) => {
                 let watch = WorktreeWatch::start(
-                    PathBuf::from(dir.as_str()),
+                    PathBuf::from(directory.as_str()),
                     on.clone(),
                     worktree,
                     self.events.to_loop(),
                 );
-                (Some(dir), Some(watch))
+                (Some(directory), Some(watch))
             }
             _ => (None, None),
         };
@@ -4997,17 +5034,29 @@ impl App {
         self.diff_panel = Some(OpenDiffPanel {
             on,
             worktree,
-            watched_dir,
+            watched_directory,
             panel,
-            fetch: DiffFetch::new(),
+            flight: PanelFlight::Idle,
+            git_status: None,
             watch,
         });
         self.let_go_chrome();
+        assert!(
+            self.sidebar.floating().is_none(),
+            "opening diff panel closes floating chrome"
+        );
         self.sidebar
             .focus(self.pane.keys(self.over.as_ref(), true), wall);
         self.sync_areas();
         self.tell();
-        let _ = self.fetch_diff_panel();
+        let settled = self.fetch_diff_panel();
+        if settled {
+            assert!(
+                self.diff_panel.is_some(),
+                "diff panel stays open to display busy error"
+            );
+        }
+        assert!(self.diff_panel.is_some(), "open_diff_panel opens the panel");
     }
 
     fn close_diff_panel(&mut self, wall: SystemTime) {
@@ -5017,12 +5066,16 @@ impl App {
             self.sync_areas();
             self.tell();
         }
+        assert!(
+            self.diff_panel.is_none(),
+            "close_diff_panel leaves no panel open"
+        );
     }
 
     #[must_use]
     fn sync_diff_panel_after_daemon(
         &mut self,
-        panel_status: Option<(Machine, WorktreeId, luned::api::GitStatus)>,
+        panel_status: Option<luned::api::GitStatus>,
         wall: SystemTime,
     ) -> bool {
         let Some((on, worktree)) = self
@@ -5032,27 +5085,31 @@ impl App {
         else {
             return false;
         };
-        let Some((_, wt)) = self.projected.holding(&on, worktree) else {
+        let Some((_, worktree_row)) = self.projected.holding(&on, worktree) else {
             self.close_diff_panel(wall);
             return true;
         };
-        let folder = wt.folder.clone();
-        let mut status_changed = false;
-        if let Some(open) = &mut self.diff_panel {
-            if on == Machine::Local && open.watched_dir.as_ref() != Some(&folder) {
-                open.watch = Some(WorktreeWatch::start(
-                    PathBuf::from(folder.as_str()),
-                    on,
-                    worktree,
-                    self.events.to_loop(),
-                ));
-                open.watched_dir = Some(folder);
-            }
-            if panel_status != open.fetch.git_status {
-                open.fetch.git_status = panel_status;
-                status_changed = true;
-            }
+        let folder = worktree_row.folder.clone();
+        let open = self
+            .diff_panel
+            .as_mut()
+            .expect("diff panel stays open while its worktree exists");
+        if on == Machine::Local && open.watched_directory.as_ref() != Some(&folder) {
+            open.watch = None;
+            open.watch = Some(WorktreeWatch::start(
+                PathBuf::from(folder.as_str()),
+                on,
+                worktree,
+                self.events.to_loop(),
+            ));
+            open.watched_directory = Some(folder);
         }
+        let status_changed = if panel_status == open.git_status {
+            false
+        } else {
+            open.git_status = panel_status;
+            true
+        };
         if status_changed {
             self.fetch_diff_panel()
         } else {
@@ -5066,19 +5123,19 @@ impl App {
             return false;
         };
         let (on, worktree) = (open.on.clone(), open.worktree);
-        if let FetchFlight::InFlight {
-            on: inflight_on,
-            worktree: inflight_worktree,
-            refetch,
-            ..
-        } = &mut open.fetch.flight
-            && *inflight_on == on
-            && *inflight_worktree == worktree
-        {
+        if let PanelFlight::InFlight { refetch, .. } = &mut open.flight {
             *refetch = true;
             return false;
         }
-        let revision = open.fetch.next_revision();
+        assert!(
+            matches!(open.flight, PanelFlight::Idle),
+            "a duplicate diff panel fetch returns early above"
+        );
+        let revision = self.next_diff_panel_revision();
+        let open = self
+            .diff_panel
+            .as_mut()
+            .expect("diff panel stays open while scheduling fetch");
         let slot = match jobs::try_slot() {
             Ok(slot) => slot,
             Err(busy) => {
@@ -5087,9 +5144,7 @@ impl App {
             }
         };
         let (luned, events) = (self.luned.clone(), self.events.to_loop());
-        open.fetch.flight = FetchFlight::InFlight {
-            on: on.clone(),
-            worktree,
+        open.flight = PanelFlight::InFlight {
             revision,
             refetch: false,
         };
@@ -6164,11 +6219,17 @@ impl App {
     }
 
     fn holder(&self) -> Holder<'_> {
+        let overlay = if self.log.is_some() {
+            PanelOverlay::Log
+        } else if self.diff_panel.is_some() {
+            PanelOverlay::DiffPanel
+        } else {
+            PanelOverlay::None
+        };
         Holder::of(
             self.pane.side(),
             self.over.as_ref(),
-            self.log.is_some(),
-            self.diff_panel.is_some(),
+            overlay,
             self.sidebar.holding(),
         )
     }
@@ -6218,6 +6279,16 @@ impl App {
         };
         let (sidebar, right, bar) = areas(self.frame, own);
         let (views, diff) = diff_panel::split_right(right, self.diff_panel.is_some());
+        assert_eq!(
+            views.width + diff.width,
+            right.width,
+            "views and diff partition right width"
+        );
+        assert_eq!(
+            sidebar.width + views.width + diff.width,
+            self.frame.width,
+            "sidebar, views, and diff partition frame width"
+        );
         Layout {
             sidebar,
             views,
@@ -11551,13 +11622,7 @@ mod tests {
         assert_eq!(layout.views.width + layout.diff.width, views_before);
 
         let worktree = app.diff_panel.as_ref().unwrap().worktree;
-        let revision = app
-            .diff_panel
-            .as_ref()
-            .unwrap()
-            .fetch
-            .last_revision
-            .unwrap_or(NonZeroU64::MIN);
+        let revision = app.diff_panel_revision.unwrap_or(NonZeroU64::MIN);
         let raw = b"diff --git a/src/one.rs b/src/one.rs\n\
 --- a/src/one.rs\n\
 +++ b/src/one.rs\n\
@@ -11712,5 +11777,103 @@ diff --git a/src/two.rs b/src/two.rs\n\
             .unwrap();
         assert!(app.diff_panel.is_none());
         assert_eq!(app.layout().views.width, views_before);
+    }
+
+    #[test]
+    fn reopening_diff_panel_advances_revision_and_ignores_stale_previous_fetch() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
+            .unwrap();
+        let worktree = WorktreeId::of(1).unwrap();
+        app.follow(
+            Asked::DiffPanel {
+                on: Machine::Local,
+                worktree,
+            },
+            now,
+        );
+        let first_revision = app.diff_panel_revision.unwrap();
+
+        app.close_diff_panel(now.system);
+        app.follow(
+            Asked::DiffPanel {
+                on: Machine::Local,
+                worktree,
+            },
+            now,
+        );
+        let second_revision = app.diff_panel_revision.unwrap();
+        assert!(second_revision > first_revision);
+
+        let make_loaded = |file: &str| {
+            let raw = format!(
+                "diff --git a/{file} b/{file}\n\
+                 --- a/{file}\n\
+                 +++ b/{file}\n\
+                 @@ -1,1 +1,2 @@\n\
+                  fn keep() {{}}\n\
+                 +fn added() {{}}\n"
+            );
+            let read = lune_protocol::diff::ReadDiff::new(
+                lune_protocol::said::Said::new("main".to_owned()).unwrap(),
+                lune_protocol::said::Said::new("work".to_owned()).unwrap(),
+                raw.into_bytes(),
+                false,
+                Vec::new(),
+            )
+            .unwrap();
+            Arc::new(LoadedDiff::of_diff(&read))
+        };
+
+        app.handle_at(
+            Event::DiffPanelLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: first_revision,
+                loaded: Ok(make_loaded("src/stale.rs")),
+            },
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        let still_loading = painted_text(&painted_buffer(&mut app, 120, 24, now)).join("\n");
+        assert!(!still_loading.contains("src/stale.rs"), "{still_loading}");
+
+        app.handle_at(
+            Event::DiffPanelLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: second_revision,
+                loaded: Ok(make_loaded("src/fresh.rs")),
+            },
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        let loaded = painted_text(&painted_buffer(&mut app, 120, 24, now)).join("\n");
+        assert!(loaded.contains("src/fresh.rs"), "{loaded}");
+
+        app.handle_at(
+            Event::DiffPanelLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: first_revision,
+                loaded: Ok(make_loaded("src/stale.rs")),
+            },
+            &mut terminal,
+            now,
+        )
+        .unwrap();
+        let after_late_stale = painted_text(&painted_buffer(&mut app, 120, 24, now)).join("\n");
+        assert!(
+            after_late_stale.contains("src/fresh.rs"),
+            "{after_late_stale}"
+        );
+        assert!(
+            !after_late_stale.contains("src/stale.rs"),
+            "{after_late_stale}"
+        );
     }
 }
