@@ -3735,6 +3735,10 @@ fn github_rows(
     on: &Machine,
     repositories: &[GitHubRepository],
 ) -> Vec<Row> {
+    assert!(
+        repositories.len() <= repositories::GITHUB_REPOSITORIES_MAX,
+        "GitHub rows stop at GITHUB_REPOSITORIES_MAX"
+    );
     let mut matched: Vec<Matched> = Vec::new();
     for (at, repository) in repositories.iter().enumerate() {
         let shown = repository.name_with_owner().to_string();
@@ -3766,6 +3770,10 @@ fn github_rows(
             });
         }
     }
+    assert!(
+        matched.len() <= repositories.len(),
+        "matched GitHub rows never outnumber input repositories"
+    );
     matched.sort_by_key(|it| (Reverse(it.exact), Reverse(it.score), it.at));
     matched.into_iter().map(|it| it.row).collect()
 }

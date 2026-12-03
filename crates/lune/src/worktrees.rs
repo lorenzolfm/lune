@@ -662,6 +662,10 @@ pub fn cloned(
     machine: &Machine,
     repository: &NameWithOwner,
 ) -> Result<Landing, String> {
+    assert!(
+        !repository.owner().starts_with('-'),
+        "a repository owner never starts with a dash"
+    );
     let request = CloneRepositoryRequest {
         on: on(machine),
         owner: repository.owner().to_owned(),

@@ -9,7 +9,7 @@ pub const PULL_REQUESTS_MAX: usize = 2048;
 
 const HOST_BYTES_MAX: usize = 253;
 
-const OWNER_BYTES_MAX: usize = 39;
+pub const OWNER_BYTES_MAX: usize = 39;
 
 const REPOSITORY_BYTES_MAX: usize = 100;
 
@@ -211,17 +211,29 @@ pub struct NameWithOwner {
     name: String,
 }
 
+#[must_use]
+pub fn is_owner(owner: &str) -> bool {
+    owner.len() <= OWNER_BYTES_MAX && !owner.starts_with('-') && is_name_part(owner)
+}
+
+fn is_name_part(part: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    !part.is_empty() && part.chars().all(allowed) && part.chars().any(|c| c != '.')
+}
+
 impl NameWithOwner {
     pub fn parse(owner: &str, name: &str) -> Result<NameWithOwner, String> {
-        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-        let spelled = |part: &str| {
-            !part.is_empty() && part.chars().all(allowed) && part.chars().any(|c| c != '.')
-        };
-        let owner_fits = owner.len() <= OWNER_BYTES_MAX && spelled(owner);
-        let name_fits = name.len() <= REPOSITORY_BYTES_MAX && spelled(name);
+        let owner_fits = is_owner(owner);
+        let name_fits = name.len() <= REPOSITORY_BYTES_MAX && is_name_part(name);
         if !(owner_fits && name_fits) {
             return Err(format!("{owner}/{name} names no repository"));
         }
+        assert!(owner.is_ascii(), "a GitHub owner is ASCII");
+        assert!(
+            !owner.starts_with('-'),
+            "a GitHub owner never starts with a dash"
+        );
+        assert!(name.is_ascii(), "a GitHub repository name is ASCII");
         Ok(NameWithOwner {
             owner: owner.to_owned(),
             name: name.to_owned(),
@@ -1299,6 +1311,9 @@ mod tests {
     #[test]
     fn an_issue_on_github_is_the_page_its_link_names() {
         let repository = NameWithOwner::parse("lorenzolfm", "lune").unwrap();
+        assert!(super::is_owner("lorenzolfm"));
+        assert!(!super::is_owner("-flag"));
+        assert!(NameWithOwner::parse("-flag", "lune").is_err());
         let number = IssueNumber::of(299).unwrap();
         let made = IssuePage::on_github(repository, number);
         let url = "https://github.com/lorenzolfm/lune/issues/299";

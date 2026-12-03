@@ -734,30 +734,36 @@ fn github_repositories_of(answer: ListGithubRepositoriesResponse) -> FoundGitHub
         unread: mut unread_there,
     } = answer;
     let sent = said.len();
-    let repository = |said: luned::api::list_github_repositories_response::GithubRepository| {
-        if said.owner.starts_with('-') {
-            return None;
+    let mut repositories = Vec::with_capacity(sent.min(GITHUB_REPOSITORIES_MAX));
+    let mut valid = 0_usize;
+    for entry in said {
+        let Ok(repository) = NameWithOwner::parse(&entry.owner, &entry.name) else {
+            continue;
+        };
+        let Ok(folder) = ProjectName::parse(&entry.folder) else {
+            continue;
+        };
+        valid += 1;
+        if repositories.len() < GITHUB_REPOSITORIES_MAX {
+            repositories.push(GitHubRepository::new(
+                repository,
+                folder,
+                &entry.description,
+            ));
         }
-        let nwo = NameWithOwner::parse(&said.owner, &said.name).ok()?;
-        let folder = ProjectName::parse(&said.folder).ok()?;
-        Some(GitHubRepository::new(nwo, folder, &said.description))
-    };
-    let read: Vec<GitHubRepository> = said.into_iter().filter_map(repository).collect();
+    }
     let mut unread = Vec::new();
-    let left_out = sent - read.len();
+    let left_out = sent - valid;
     if left_out > 0 {
         unread.push(format!(
             "left out {left_out} GitHub repositories lune can't read"
         ));
     }
-    if read.len() > GITHUB_REPOSITORIES_MAX {
+    if valid > GITHUB_REPOSITORIES_MAX {
         unread.push(format!(
-            "listed the first {GITHUB_REPOSITORIES_MAX} of {} GitHub repositories",
-            read.len()
+            "listed the first {GITHUB_REPOSITORIES_MAX} of {valid} GitHub repositories"
         ));
     }
-    let repositories: Vec<GitHubRepository> =
-        read.into_iter().take(GITHUB_REPOSITORIES_MAX).collect();
     unread_there.truncate(UNREAD_MAX);
     unread.extend(unread_there);
     assert!(

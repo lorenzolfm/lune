@@ -567,14 +567,11 @@ impl NamedBranch {
         name: &str,
         limit: Duration,
     ) -> Result<Option<NamedBranch>, String> {
-        if name.starts_with('-') {
-            return Ok(None);
-        }
         Self::check(Git::of(common, "check-ref-format"), name, limit)
     }
 
     fn check(mut git: Git, name: &str, limit: Duration) -> Result<Option<NamedBranch>, String> {
-        if name == "HEAD" {
+        if name == "HEAD" || name.starts_with('-') {
             return Ok(None);
         }
         git.branch_ref(name);
@@ -582,7 +579,17 @@ impl NamedBranch {
             .run(limit)
             .map_err(|error| format!("git check-ref-format could not be run: {error}"))?;
         match ran {
-            Ran::Ended { status, .. } => Ok(status.success().then(|| NamedBranch(name.to_owned()))),
+            Ran::Ended { status, .. } => {
+                if status.success() {
+                    assert!(
+                        !name.starts_with('-'),
+                        "a named branch never starts with a dash"
+                    );
+                    Ok(Some(NamedBranch(name.to_owned())))
+                } else {
+                    Ok(None)
+                }
+            }
             Ran::Stuck => Err("git check-ref-format did not end in time".to_owned()),
         }
     }

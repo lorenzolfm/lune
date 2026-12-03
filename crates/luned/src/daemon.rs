@@ -15,7 +15,9 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowEntry;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Dir, Holders, Opens, OwnedFolder, folder_has_one_worktree};
+use lune_domain::projects::{
+    Dir, Holders, Opens, OwnedFolder, PROJECTS_MAX, folder_has_one_worktree,
+};
 use lune_domain::projects::{ProjectId, WorktreeId};
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::machine::MachineId;
@@ -943,10 +945,15 @@ impl Daemon for Host {
             api::projects::Held::Kept(kept) => kept
                 .projects
                 .iter()
+                .take(PROJECTS_MAX)
                 .filter_map(|project| Dir::parse(&project.dir).ok())
                 .collect(),
             api::projects::Held::Unkept(_) => Vec::new(),
         };
+        assert!(
+            kept_dirs.len() <= PROJECTS_MAX,
+            "kept project directories stop at PROJECTS_MAX"
+        );
         let answer = late(move || -> Result<_, PreconditionFailed> {
             let repositories::FoundGitHub {
                 repositories,
@@ -975,12 +982,10 @@ impl Daemon for Host {
     ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
         let CloneRepositoryRequest { on, owner, name } = request.into_inner();
         let repository = NameWithOwner::parse(&owner, &name).map_err(InvalidRequest::new)?;
-        if repository.owner().starts_with('-') {
-            return Err(InvalidRequest::new(format!(
-                "{repository} names no repository lune can clone"
-            ))
-            .into());
-        }
+        assert!(
+            !repository.owner().starts_with('-'),
+            "a parsed repository owner never starts with a dash"
+        );
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let asked = CloneRepositoryRequest {
                 on: None,
