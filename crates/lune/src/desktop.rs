@@ -210,6 +210,14 @@ impl Desktop {
     pub fn heard(&mut self, heard: Heard, focused: bool) -> Taken {
         match heard {
             Heard::Holding(lock, socket) => {
+                assert!(
+                    !matches!(self.role, Role::Elsewhere),
+                    "an elsewhere desktop never holds the lock"
+                );
+                assert!(
+                    !matches!(self.role, Role::Holder { .. }),
+                    "a desktop takes the lock once"
+                );
                 self.role = Role::Undecided;
                 let socket = socket
                     .map_err(|refusal| refusal.to_string())
@@ -221,6 +229,11 @@ impl Desktop {
                         Err(format!("a click on a notification goes nowhere: {why}")),
                     ),
                 };
+                assert_eq!(
+                    socket.is_some(),
+                    clicks.is_ok(),
+                    "a held socket matches whether clicks can arrive"
+                );
                 self.order(Order::Hold(socket.clone()));
                 self.role = Role::Holder {
                     _lock: lock,
@@ -250,6 +263,10 @@ impl Desktop {
                 if matches!(self.voice, Voice::Unavailable(_)) {
                     return None;
                 }
+                assert!(
+                    !matches!(self.voice, Voice::Holder { .. }),
+                    "a desktop takes the voice lock once"
+                );
                 self.voice = Voice::Undecided(voiced);
                 let socket = socket
                     .map_err(|refusal| refusal.to_string())
@@ -265,6 +282,11 @@ impl Desktop {
                         )),
                     ),
                 };
+                assert_eq!(
+                    socket.is_some(),
+                    problem.is_none(),
+                    "a held voice socket matches whether peers can ask"
+                );
                 self.voice = Voice::Holder {
                     voiced,
                     _lock: lock,

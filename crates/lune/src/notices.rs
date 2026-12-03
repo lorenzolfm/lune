@@ -70,6 +70,8 @@ pub enum Standing {
 }
 
 impl Standing {
+    const ALL: [Standing; 2] = [Standing::NoReader, Standing::Reviving];
+
     #[must_use]
     pub const fn level(self) -> Level {
         match self {
@@ -84,6 +86,44 @@ impl Standing {
             Standing::Reviving => "lune revives a view already: try again once it has answered",
         }
     }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < Standing::ALL.len() {
+        let text = Standing::ALL[i].text().as_bytes();
+        assert!(!text.is_empty(), "a standing notice says something");
+        assert!(
+            text.len() <= TEXT_MAX,
+            "a standing notice stays within its bound"
+        );
+        let mut j = i + 1;
+        while j < Standing::ALL.len() {
+            let other = Standing::ALL[j].text().as_bytes();
+            let same = if text.len() == other.len() {
+                let mut k = 0;
+                let mut equal = true;
+                while k < text.len() {
+                    if text[k] != other[k] {
+                        equal = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                equal
+            } else {
+                false
+            };
+            assert!(!same, "each standing notice has its own words");
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
+enum Kind {
+    Free(Level, String),
+    Standing(Standing),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -164,17 +204,30 @@ impl Notices {
     }
 
     pub fn push(&mut self, level: Level, text: String) -> &Notice {
-        self.record(level, None, text)
+        self.record(Kind::Free(level, text))
     }
 
     pub fn say(&mut self, standing: Standing) -> &Notice {
-        self.record(standing.level(), Some(standing), standing.text().to_owned())
+        self.record(Kind::Standing(standing))
     }
 
-    fn record(&mut self, level: Level, standing: Option<Standing>, text: String) -> &Notice {
+    fn record(&mut self, kind: Kind) -> &Notice {
+        let (level, standing, text) = match kind {
+            Kind::Free(level, text) => (level, None, text),
+            Kind::Standing(standing) => {
+                (standing.level(), Some(standing), standing.text().to_owned())
+            }
+        };
         assert!(!text.is_empty(), "a notice says something");
         let text = bounded(text);
         assert!(text.len() <= TEXT_MAX, "a notice stays within its bound");
+        if let Some(standing) = standing {
+            assert_eq!(
+                text,
+                standing.text(),
+                "a standing notice is never cut short"
+            );
+        }
         assert!(
             self.log
                 .back()
@@ -189,12 +242,7 @@ impl Notices {
             text,
             at: self.now,
         };
-        self.toasts.retain(|toast| {
-            toast.text != notice.text
-                && notice
-                    .standing
-                    .is_none_or(|standing| toast.standing != Some(standing))
-        });
+        self.toasts.retain(|toast| !same_toast(toast, &notice));
         if self.toasts.len() == TOASTS_MAX {
             let oldest = self.toasts.pop_front();
             assert!(oldest.is_some(), "full toasts have an oldest one");
@@ -334,6 +382,16 @@ fn bounded(mut text: String) -> String {
     text.truncate(end);
     text.push(CUT);
     text
+}
+
+fn same_toast(toast: &Notice, notice: &Notice) -> bool {
+    if toast.text == notice.text {
+        return true;
+    }
+    if let Some(standing) = notice.standing {
+        return toast.standing == Some(standing);
+    }
+    false
 }
 
 #[cfg(test)]

@@ -69,24 +69,48 @@ impl News {
                 unread: Ledger::within(folder.path().join("unread")),
                 ..News::default()
             },
-            Err(refusal) => News {
-                unshared: Some(Unshared::Folder(refusal)),
-                ..News::default()
-            },
+            Err(refusal) => {
+                let news = News {
+                    unshared: Some(Unshared::Folder(refusal)),
+                    ..News::default()
+                };
+                assert!(news.dirs().is_empty(), "unshared news watches no folder");
+                news
+            }
         }
     }
 
     pub fn unshared(why: &str) -> Self {
-        News {
+        assert!(!why.is_empty(), "unshared news says why");
+        let news = News {
             unshared: Some(Unshared::Why(why.to_owned())),
             ..News::default()
-        }
+        };
+        assert!(news.dirs().is_empty(), "unshared news watches no folder");
+        news
     }
 
     pub fn lost(&self) -> Option<Lost<'_>> {
         match &self.unshared {
-            Some(Unshared::Folder(refusal)) => Some(Lost::Folder(refusal)),
-            Some(Unshared::Why(why)) => Some(Lost::Unshared(why)),
+            Some(unshared) => {
+                assert!(self.dirs().is_empty(), "unshared news watches no folder");
+                assert!(
+                    self.seen.lost().is_none(),
+                    "unshared news loses no seen ledger"
+                );
+                assert!(
+                    self.stayed.lost().is_none(),
+                    "unshared news loses no stayed ledger"
+                );
+                assert!(
+                    self.unread.lost().is_none(),
+                    "unshared news loses no unread ledger"
+                );
+                match unshared {
+                    Unshared::Folder(refusal) => Some(Lost::Folder(refusal)),
+                    Unshared::Why(why) => Some(Lost::Unshared(why)),
+                }
+            }
             None => self
                 .seen
                 .lost()

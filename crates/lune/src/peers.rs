@@ -298,6 +298,9 @@ fn take_lock(
     peering: impl FnOnce(PathBuf) -> Event,
     holding: impl FnOnce(File, Result<PathBuf, folder::Refusal>) -> Event,
 ) -> Result<(), String> {
+    assert!(!lock_name.is_empty(), "a lock file has a name");
+    assert!(!socket_name.is_empty(), "a socket file has a name");
+    assert_ne!(lock_name, socket_name, "lock and socket are distinct files");
     let folder = checked(path).map_err(|refusal| refusal.to_string())?;
     let at = folder.join(lock_name);
     let lock = File::create(&at).map_err(|error| format!("{}: {error}", at.display()))?;
@@ -716,8 +719,8 @@ impl VoiceReaching {
     }
 }
 
-fn unreached(events: &ToLoop) {
-    let _ = events.send(Event::Standing(Standing::NoReader));
+fn unreached(events: &ToLoop) -> bool {
+    events.send(Event::Standing(Standing::NoReader)).is_ok()
 }
 
 fn reach(socket: &Path, telling: &Receiver<Tell>, mut focused: bool, events: &ToLoop) {
@@ -801,7 +804,9 @@ fn reach_voice(socket: &Path, telling: &Receiver<VoiceTell>, events: &ToLoop) {
         match telling.recv_timeout(AGAIN) {
             Ok(VoiceTell::Dictating(now)) => dictating = now,
             Ok(VoiceTell::Selected(_) | VoiceTell::Brief(_) | VoiceTell::Stopped) => {
-                unreached(events);
+                if !unreached(events) {
+                    return;
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -834,10 +839,11 @@ fn talk_voice(
         });
     }
     let tell = |line: ToVoiceHolder| (&*stream).write_all(line.said().as_bytes()).is_ok();
-    let key = |line: ToVoiceHolder| {
+    let mut loop_alive = true;
+    let mut key = |line: ToVoiceHolder| {
         let told = tell(line);
         if !told {
-            unreached(events);
+            loop_alive = unreached(events);
         }
         told
     };
@@ -859,7 +865,7 @@ fn talk_voice(
         }
     }
     let _ = stream.shutdown(Shutdown::Both);
-    true
+    loop_alive
 }
 
 #[cfg(test)]

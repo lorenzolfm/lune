@@ -130,7 +130,14 @@ impl fmt::Display for Lost {
     }
 }
 
-impl std::error::Error for Lost {}
+impl std::error::Error for Lost {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Lost::Io(_, error) => Some(error),
+            Lost::Moment(_) => None,
+        }
+    }
+}
 
 enum Shared {
     Through(PathBuf),
@@ -385,7 +392,8 @@ mod tests {
             (here.get(key(10, 3)), here.get(key(20, u64::MAX))),
             (None, Some(at(7)))
         );
-        assert!(here.lost().is_none() && there.lost().is_none());
+        assert!(here.lost().is_none(), "{:?}", here.lost());
+        assert!(there.lost().is_none(), "{:?}", there.lost());
     }
 
     #[test]
@@ -550,6 +558,7 @@ mod tests {
             "{:?}",
             ledger.lost()
         );
+        assert!(ledger.lost().and_then(std::error::Error::source).is_some());
         ledger.set(key(10, 1), Some(at(5)));
         assert_eq!(ledger.get(key(10, 1)), Some(at(5)));
     }
@@ -566,6 +575,7 @@ mod tests {
             "{:?}",
             ledger.lost()
         );
+        assert!(ledger.lost().and_then(std::error::Error::source).is_none());
         assert_eq!(ledger.get(key(10, 1)), Some(before));
         assert_eq!(
             Ledger::within(scratch.path().to_owned()).get(key(10, 1)),
