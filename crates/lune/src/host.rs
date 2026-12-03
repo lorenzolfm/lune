@@ -11359,8 +11359,7 @@ mod tests {
                 taken_over: true,
                 notice_dismissed: false,
                 status: None,
-                step_timeout_secs: None,
-                step_idle_secs: None,
+                step_limits: None,
             };
         assert_eq!(
             take_over_notice(&summary(
@@ -11402,6 +11401,7 @@ mod tests {
             active_view: None,
             resume_session: None,
             controls: Vec::new(),
+            step_limits: None,
         };
         let paused = |taken_over: bool, notice_dismissed: bool| flows::FlowStatus::Paused {
             reason: flows::PauseReason::StepFailed,

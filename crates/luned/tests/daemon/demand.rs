@@ -1050,7 +1050,7 @@ impl Daemon for StandIn {
     async fn set_flow_limits(
         &self,
         _: Request<api::SetFlowLimitsRequest>,
-    ) -> Result<Response<api::FlowStateResponse>, Status> {
+    ) -> Result<Response<api::SetFlowLimitsResponse>, Status> {
         Err(Status::unimplemented("a stand-in runs no flows"))
     }
 

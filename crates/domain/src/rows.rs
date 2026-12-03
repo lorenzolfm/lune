@@ -6,7 +6,7 @@ use lune_protocol::v1::{self as api, terminal};
 
 use crate::flows::{
     BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, REASON_BYTES_MAX, SessionId,
-    StepAt,
+    StepAt, StepLimits,
 };
 use crate::mux::TerminalKey;
 use crate::projects::{
@@ -29,6 +29,7 @@ pub struct FlowRow {
     pub active_view: Option<ViewId>,
     pub resume_session: Option<SessionId>,
     pub controls: Vec<FlowControl>,
+    pub step_limits: Option<StepLimits>,
 }
 
 impl FlowRow {
@@ -94,6 +95,11 @@ impl FlowRow {
                 Some(id)
             }
         };
+        let step_limits = said
+            .step_limits
+            .as_ref()
+            .map(StepLimits::of_api)
+            .transpose()?;
         let row = FlowRow {
             flow_name,
             mode,
@@ -106,6 +112,7 @@ impl FlowRow {
             active_view,
             resume_session,
             controls,
+            step_limits,
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         Ok(row)
@@ -1182,8 +1189,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             status: None,
-            step_timeout_secs: None,
-            step_idle_secs: None,
+            step_limits: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());
@@ -1329,6 +1335,27 @@ mod tests {
                 notice_dismissed: false,
             }));
         assert!(FlowRow::of_api(&structured_bad_reason).is_err());
+
+        let mut bad_limits = valid();
+        bad_limits.step_limits = Some(api::FlowStepLimits {
+            timeout_secs: 0,
+            idle_secs: 120,
+        });
+        assert!(FlowRow::of_api(&bad_limits).is_err());
+
+        let mut good_limits = valid();
+        good_limits.step_limits = Some(api::FlowStepLimits {
+            timeout_secs: 3600,
+            idle_secs: 300,
+        });
+        let row = FlowRow::of_api(&good_limits).unwrap();
+        assert_eq!(
+            row.step_limits,
+            Some(crate::flows::StepLimits::of(
+                crate::flows::StepTimeout::of(3600).unwrap(),
+                crate::flows::StepIdle::of(300).unwrap(),
+            ))
+        );
     }
 
     #[test]

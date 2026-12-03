@@ -44,7 +44,7 @@ service Daemon {
   rpc ReloadResume(ReloadResumeRequest) returns (ReloadResumeResponse);
   rpc StartFlow(StartFlowRequest) returns (FlowStateResponse);
   rpc ControlFlow(ControlFlowRequest) returns (FlowStateResponse);
-  rpc SetFlowLimits(SetFlowLimitsRequest) returns (FlowStateResponse);
+  rpc SetFlowLimits(SetFlowLimitsRequest) returns (SetFlowLimitsResponse);
   rpc ListFlows(ListFlowsRequest) returns (ListFlowsResponse);
   rpc Hardware(HardwareRequest) returns (HardwareResponse);
 }
@@ -1671,6 +1671,11 @@ message FlowPausedStatus {
   bool notice_dismissed = 3;
 }
 
+message FlowStepLimits {
+  uint64 timeout_secs = 1;
+  uint64 idle_secs = 2;
+}
+
 message FlowSummary {
   fixed64 worktree = 1;
   string flow_name = 2;
@@ -1698,8 +1703,7 @@ message FlowSummary {
     google.protobuf.Empty merged = 23;
     google.protobuf.Empty ready_to_merge = 24;
   }
-  optional uint64 step_timeout_secs = 25;
-  optional uint64 step_idle_secs = 26;
+  optional FlowStepLimits step_limits = 25;
 }
 
 message FlowPastStep {
@@ -1730,6 +1734,10 @@ message SetFlowLimitsRequest {
   fixed64 worktree = 2;
   optional uint64 step_timeout_secs = 3;
   optional uint64 step_idle_secs = 4;
+}
+
+message SetFlowLimitsResponse {
+  FlowSummary flow = 1;
 }
 
 message FlowStateResponse {

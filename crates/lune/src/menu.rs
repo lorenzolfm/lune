@@ -5803,6 +5803,7 @@ mod tests {
                 FlowControl::DismissNotice,
                 FlowControl::Abort,
             ],
+            step_limits: None,
         }));
         let flowing_ctx = Context::of_worktree(
             Machine::Local,
@@ -8265,6 +8266,7 @@ mod tests {
                 FlowControl::DismissNotice,
                 FlowControl::Abort,
             ],
+            step_limits: None,
         };
         let mut wt_row = worktree_row_data();
         wt_row.flow = Some(Box::new(paused_flow));

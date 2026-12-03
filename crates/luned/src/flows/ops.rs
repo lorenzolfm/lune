@@ -575,7 +575,6 @@ pub fn interactive_stage_argv(
 pub struct StepFiles {
     pub prompt: PathBuf,
     pub followup: Option<PathBuf>,
-    pub pi_session: Option<PathBuf>,
     pub session_out: PathBuf,
     pub failure_out: PathBuf,
     pub stop: PathBuf,
@@ -597,22 +596,39 @@ impl StepFiles {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PiStep<'a> {
+    Fresh(&'a Path),
+    Resume(&'a SessionId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepRunner<'a> {
+    ClaudeCode(Option<&'a SessionId>),
+    Antigravity(Option<&'a SessionId>),
+    Pi(PiStep<'a>),
+}
+
+impl StepRunner<'_> {
+    #[must_use]
+    pub const fn harness(self) -> FlowHarness {
+        match self {
+            StepRunner::ClaudeCode(_) => FlowHarness::ClaudeCode,
+            StepRunner::Antigravity(_) => FlowHarness::Antigravity,
+            StepRunner::Pi(_) => FlowHarness::Pi,
+        }
+    }
+}
+
 pub fn unattended_step_argv(
     lune_bin: &str,
-    harness: FlowHarness,
+    runner: StepRunner<'_>,
     stage_label: &str,
     files: &StepFiles,
     limits: StepLimits,
-    resume_session: Option<&SessionId>,
 ) -> Result<Argv, String> {
     assert!(!lune_bin.is_empty(), "lune binary path is non-empty");
     assert!(!stage_label.trim().is_empty(), "stage label is non-empty");
-    if resume_session.is_some() {
-        assert!(
-            files.pi_session.is_none(),
-            "a resumed step passes --resume, not a new --pi-session"
-        );
-    }
     let path = |path: &Path| -> Result<String, String> {
         path.to_str()
             .map(str::to_owned)
@@ -622,7 +638,7 @@ pub fn unattended_step_argv(
         lune_bin.to_owned(),
         "_step".to_owned(),
         "--harness".to_owned(),
-        harness.program().to_owned(),
+        runner.harness().program().to_owned(),
         "--stage".to_owned(),
         stage_label.to_owned(),
         "--prompt-file".to_owned(),
@@ -644,14 +660,18 @@ pub fn unattended_step_argv(
         words.push("--followup-file".to_owned());
         words.push(path(followup)?);
     }
-    if let Some(session_id) = resume_session {
-        words.push("--resume".to_owned());
-        words.push(session_id.as_str().to_owned());
-    } else if harness == FlowHarness::Pi
-        && let Some(pi_session) = &files.pi_session
-    {
-        words.push("--pi-session".to_owned());
-        words.push(path(pi_session)?);
+    match runner {
+        StepRunner::ClaudeCode(Some(session_id))
+        | StepRunner::Antigravity(Some(session_id))
+        | StepRunner::Pi(PiStep::Resume(session_id)) => {
+            words.push("--resume".to_owned());
+            words.push(session_id.as_str().to_owned());
+        }
+        StepRunner::Pi(PiStep::Fresh(pi_session)) => {
+            words.push("--pi-session".to_owned());
+            words.push(path(pi_session)?);
+        }
+        StepRunner::ClaudeCode(None) | StepRunner::Antigravity(None) => {}
     }
     Argv::parse(words)
 }
@@ -671,6 +691,82 @@ pub fn takeover_argv(harness: FlowHarness, session_id: Option<&SessionId>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unattended_step_argv_encodes_session_flags_by_runner_variant() {
+        let files = StepFiles {
+            prompt: PathBuf::from("/tmp/prompt.txt"),
+            followup: None,
+            session_out: PathBuf::from("/tmp/session.id"),
+            failure_out: PathBuf::from("/tmp/failure.json"),
+            stop: PathBuf::from("/tmp/stop"),
+            output: PathBuf::from("/tmp/output.txt"),
+        };
+        let limits = StepLimits::of(
+            lune_domain::flows::StepTimeout::of(1800).unwrap(),
+            lune_domain::flows::StepIdle::of(300).unwrap(),
+        );
+        let session = SessionId::parse("sess-1").unwrap();
+
+        let fresh_claude = unattended_step_argv(
+            "/usr/bin/lune",
+            StepRunner::ClaudeCode(None),
+            "review",
+            &files,
+            limits,
+        )
+        .unwrap();
+        assert!(!fresh_claude.words().iter().any(|w| w == "--resume"));
+        assert!(!fresh_claude.words().iter().any(|w| w == "--pi-session"));
+
+        let resumed_claude = unattended_step_argv(
+            "/usr/bin/lune",
+            StepRunner::ClaudeCode(Some(&session)),
+            "review",
+            &files,
+            limits,
+        )
+        .unwrap();
+        assert!(
+            resumed_claude
+                .words()
+                .windows(2)
+                .any(|w| w == ["--resume", "sess-1"])
+        );
+        assert!(!resumed_claude.words().iter().any(|w| w == "--pi-session"));
+
+        let fresh_pi = unattended_step_argv(
+            "/usr/bin/lune",
+            StepRunner::Pi(PiStep::Fresh(Path::new("/tmp/pi.jsonl"))),
+            "review",
+            &files,
+            limits,
+        )
+        .unwrap();
+        assert!(
+            fresh_pi
+                .words()
+                .windows(2)
+                .any(|w| w == ["--pi-session", "/tmp/pi.jsonl"])
+        );
+        assert!(!fresh_pi.words().iter().any(|w| w == "--resume"));
+
+        let resumed_pi = unattended_step_argv(
+            "/usr/bin/lune",
+            StepRunner::Pi(PiStep::Resume(&session)),
+            "review",
+            &files,
+            limits,
+        )
+        .unwrap();
+        assert!(
+            resumed_pi
+                .words()
+                .windows(2)
+                .any(|w| w == ["--resume", "sess-1"])
+        );
+        assert!(!resumed_pi.words().iter().any(|w| w == "--pi-session"));
+    }
 
     #[test]
     fn takeover_argv_uses_each_harness_resume_flag() {

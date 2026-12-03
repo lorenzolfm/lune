@@ -826,6 +826,9 @@ fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
     {
         return Err("flow detail exceeds limit".to_owned());
     }
+    if let Some(limits) = said.step_limits.as_ref() {
+        let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
+    }
     let state = flow_state_of(said)?;
     if said.controls.len() > lune_domain::flows::FlowControl::ALL.len() {
         return Err("flow lists too many controls".to_owned());
@@ -1153,8 +1156,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             status: None,
-            step_timeout_secs: None,
-            step_idle_secs: None,
+            step_limits: None,
         }
     }
 
@@ -1966,8 +1968,7 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             status: None,
-            step_timeout_secs: None,
-            step_idle_secs: None,
+            step_limits: None,
         };
         let confirming = flow_of(&summary(api::FlowBadgeKind::ConfirmMerge)).unwrap();
         assert_eq!(confirming.state, FlowState::ConfirmMerge);
@@ -2060,6 +2061,13 @@ mod tests {
         let mut control_label = summary(api::FlowBadgeKind::Running);
         control_label.stage_label = "\x07".to_owned();
         assert!(flow_of(&control_label).is_err());
+
+        let mut bad_limits = summary(api::FlowBadgeKind::Running);
+        bad_limits.step_limits = Some(api::FlowStepLimits {
+            timeout_secs: 0,
+            idle_secs: 60,
+        });
+        assert!(flow_of(&bad_limits).is_err());
 
         let mut future_pause = summary(api::FlowBadgeKind::Paused);
         future_pause.pause_reason = Some(999);

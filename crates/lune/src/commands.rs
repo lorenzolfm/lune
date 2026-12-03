@@ -144,7 +144,7 @@ pub enum Command {
         #[arg(
             value_name = "ARG",
             num_args = 0..=2,
-            help = "For `lune flow limit`: `<SECS>` (in this worktree) or `<DIR> <SECS>`"
+            help = "For `lune flow limit`: `<SECS>`, `<DIR> <SECS>`, or `<DIR>` with `--timeout-secs`/`--idle-secs`"
         )]
         limit: Vec<String>,
         #[arg(

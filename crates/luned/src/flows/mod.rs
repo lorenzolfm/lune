@@ -19,8 +19,8 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
     FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, PR_INDEX_SECS_MAX,
-    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseTakeOverSnapshot, SessionId,
-    StepFailure, StepLimits, StepLimitsUpdate, TakeOverOpens, TerminalExit, step_and_skill,
+    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, SessionId, StepFailure, StepLimits,
+    StepLimitsUpdate, TakeOverConfirmed, TakeOverOpens, TerminalExit, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
 use lune_protocol::github::PullPage;
@@ -140,7 +140,6 @@ enum WorkerReport {
     StepEnded(TakeOverTerminal),
     TakeOverFailed {
         why: String,
-        prior: PauseTakeOverSnapshot,
     },
 }
 
@@ -152,7 +151,6 @@ enum StepAgent {
 struct TakeOverTerminal {
     view_name: String,
     argv: Argv,
-    prior: PauseTakeOverSnapshot,
 }
 
 struct WorkerSlot {
@@ -343,7 +341,6 @@ impl Actor {
             persist_blocked: false,
             persist_failure: None,
             control_failure: None,
-            take_over_prior: PauseTakeOverSnapshot::default(),
         }
     }
 }
@@ -438,7 +435,6 @@ struct Actor {
     persist_blocked: bool,
     persist_failure: Option<String>,
     control_failure: Option<String>,
-    take_over_prior: PauseTakeOverSnapshot,
 }
 
 struct StepOpening {
@@ -454,9 +450,21 @@ struct Opening {
 struct UnattendedStep {
     opening: Opening,
     harness: FlowHarness,
-    prompt: StepPrompt,
+    work: StepWork,
     limits: StepLimits,
-    resume_session: Option<SessionId>,
+}
+
+enum StepWork {
+    FreshStage {
+        dir: String,
+        stage: AgentStage,
+        pr_url: Option<PullPage>,
+    },
+    FreshHelper(String),
+    Continue {
+        prompt: String,
+        session: SessionId,
+    },
 }
 
 enum StepPrompt {
@@ -465,7 +473,7 @@ enum StepPrompt {
         stage: AgentStage,
         pr_url: Option<PullPage>,
     },
-    Helper(String),
+    Text(String),
 }
 
 impl StepPrompt {
@@ -474,7 +482,35 @@ impl StepPrompt {
             StepPrompt::Stage { dir, stage, pr_url } => {
                 ops::stage_prompts(&dir, harness, &stage, pr_url.as_ref())
             }
-            StepPrompt::Helper(prompt) => (prompt, None),
+            StepPrompt::Text(prompt) => (prompt, None),
+        }
+    }
+}
+
+enum OwnedStepRunner {
+    ClaudeCode(Option<SessionId>),
+    Antigravity(Option<SessionId>),
+    PiFresh(PathBuf),
+    PiResume(SessionId),
+}
+
+impl OwnedStepRunner {
+    fn as_runner(&self) -> ops::StepRunner<'_> {
+        match self {
+            OwnedStepRunner::ClaudeCode(session) => ops::StepRunner::ClaudeCode(session.as_ref()),
+            OwnedStepRunner::Antigravity(session) => ops::StepRunner::Antigravity(session.as_ref()),
+            OwnedStepRunner::PiFresh(path) => ops::StepRunner::Pi(ops::PiStep::Fresh(path)),
+            OwnedStepRunner::PiResume(session) => ops::StepRunner::Pi(ops::PiStep::Resume(session)),
+        }
+    }
+
+    fn resumed_session(&self) -> Option<&SessionId> {
+        match self {
+            OwnedStepRunner::ClaudeCode(session) | OwnedStepRunner::Antigravity(session) => {
+                session.as_ref()
+            }
+            OwnedStepRunner::PiResume(session) => Some(session),
+            OwnedStepRunner::PiFresh(_) => None,
         }
     }
 }
@@ -868,12 +904,6 @@ impl Actor {
         }
         let before = run.phase().clone();
         let was_dirty = self.dirty;
-        if control == FlowControl::TakeOver {
-            self.take_over_prior = match run.phase() {
-                FlowPhase::Paused(paused) => paused.take_over_snapshot(),
-                _ => PauseTakeOverSnapshot::default(),
-            };
-        }
         let effects = self.registry.control(worktree, control, unix_now_secs())?;
         if !touches_execution {
             assert!(
@@ -924,13 +954,15 @@ impl Actor {
             self.stop_step_opening(worktree);
         }
         self.dispatch(effects, worker_tx);
-        self.take_over_prior = PauseTakeOverSnapshot::default();
         if self.control_failure.is_none() {
             let now = match self.registry.summary(worktree) {
                 Some(summary) if control == FlowControl::TakeOver => {
+                    let stopping = self.registry.get(worktree).is_some_and(|run| {
+                        matches!(run.phase(), FlowPhase::StoppingForTakeOver { .. })
+                    });
                     assert!(
-                        summary.status.is_taken_over(),
-                        "TakeOver leaves the flow taken over"
+                        stopping || summary.status.is_taken_over(),
+                        "TakeOver leaves the flow stopping for take-over or taken over"
                     );
                     format!(
                         "{} ({})",
@@ -1181,19 +1213,17 @@ impl Actor {
         }
         let event = match report {
             WorkerReport::StepEnded(terminal) => {
-                let prior = terminal.prior.clone();
-                if let Err(why) = self.take_over_terminal(worktree, terminal) {
-                    self.say(worktree, &format!("the takeover failed: {why}"));
-                    self.registry.revert_take_over(worktree, prior, Some(&why));
-                    self.dirty = true;
+                match self.take_over_terminal(worktree, terminal) {
+                    Ok(()) => FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+                    Err(why) => {
+                        self.say(worktree, &format!("the takeover failed: {why}"));
+                        FlowEvent::TakeOverFailed { why: Some(why) }
+                    }
                 }
-                return;
             }
-            WorkerReport::TakeOverFailed { why, prior } => {
+            WorkerReport::TakeOverFailed { why } => {
                 self.say(worktree, &format!("the takeover failed: {why}"));
-                self.registry.revert_take_over(worktree, prior, Some(&why));
-                self.dirty = true;
-                return;
+                FlowEvent::TakeOverFailed { why: Some(why) }
             }
             WorkerReport::PrPoll(None) => return,
             WorkerReport::PrPoll(Some(event))
@@ -1476,8 +1506,11 @@ impl Actor {
                 resume_session,
                 replaces,
             } => {
-                let prompt = if resume_session.is_some() {
-                    StepPrompt::Helper(ops::continue_stage_prompt(&stage))
+                let work = if let Some(session) = resume_session {
+                    StepWork::Continue {
+                        prompt: ops::continue_stage_prompt(&stage),
+                        session,
+                    }
                 } else {
                     let pr_url = self
                         .registry
@@ -1493,7 +1526,7 @@ impl Actor {
                                 .handle(worktree, FlowEvent::ViewOpenFailed { why });
                         }
                     };
-                    StepPrompt::Stage { dir, stage, pr_url }
+                    StepWork::FreshStage { dir, stage, pr_url }
                 };
                 let step = UnattendedStep {
                     opening: Opening {
@@ -1501,9 +1534,8 @@ impl Actor {
                         replaces,
                     },
                     harness,
-                    prompt,
+                    work,
                     limits,
-                    resume_session,
                 };
                 self.open_unattended_step(worktree, step, worker_tx)
             }
@@ -1515,37 +1547,48 @@ impl Actor {
                 limits,
                 resume_session,
                 replaces,
-            } => self.open_unattended_step(
-                worktree,
-                UnattendedStep {
-                    opening: Opening {
-                        view_name,
-                        replaces,
+            } => {
+                let work = match resume_session {
+                    Some(session) => StepWork::Continue { prompt, session },
+                    None => StepWork::FreshHelper(prompt),
+                };
+                self.open_unattended_step(
+                    worktree,
+                    UnattendedStep {
+                        opening: Opening {
+                            view_name,
+                            replaces,
+                        },
+                        harness,
+                        work,
+                        limits,
                     },
-                    harness,
-                    prompt: StepPrompt::Helper(prompt),
-                    limits,
-                    resume_session,
-                },
-                worker_tx,
-            ),
+                    worker_tx,
+                )
+            }
             FlowEffect::CloseStepView { view, .. } => {
                 self.close_step_view(Some(view));
                 Vec::new()
             }
             FlowEffect::OpenTakeOver { worktree, opens } => {
-                let prior = self.take_over_prior.clone();
                 if self.control_failure.is_some() {
-                    self.registry.revert_take_over(worktree, prior, None);
-                    return Vec::new();
+                    return self
+                        .registry
+                        .handle(worktree, FlowEvent::TakeOverFailed { why: None });
                 }
                 match opens {
                     TakeOverOpens::PausedView(view) => {
-                        if let Err(why) = self.take_over_paused_view(worktree, view) {
-                            self.registry.revert_take_over(worktree, prior, None);
-                            self.control_failure = Some(format!(
-                                "the flow paused, but the takeover did not open: {why}"
-                            ));
+                        match self.take_over_paused_view(worktree, view) {
+                            Ok(()) => self.registry.handle(
+                                worktree,
+                                FlowEvent::TakeOverOpened(TakeOverConfirmed::PausedView(view)),
+                            ),
+                            Err(why) => {
+                                self.control_failure = Some(format!(
+                                    "the flow paused, but the takeover did not open: {why}"
+                                ));
+                                Vec::new()
+                            }
                         }
                     }
                     TakeOverOpens::Agent {
@@ -1555,21 +1598,17 @@ impl Actor {
                         after_stopping,
                     } => match ops::takeover_argv(harness, session_id.as_ref()) {
                         Ok(argv) => {
-                            let terminal = TakeOverTerminal {
-                                view_name,
-                                argv,
-                                prior,
-                            };
-                            self.open_take_over(worktree, terminal, after_stopping, worker_tx);
+                            let terminal = TakeOverTerminal { view_name, argv };
+                            self.open_take_over(worktree, terminal, after_stopping, worker_tx)
                         }
                         Err(why) => {
-                            self.registry.revert_take_over(worktree, prior, None);
                             self.control_failure =
                                 Some(format!("the takeover could not be made: {why}"));
+                            self.registry
+                                .handle(worktree, FlowEvent::TakeOverFailed { why: None })
                         }
                     },
                 }
-                Vec::new()
             }
             FlowEffect::StopStep { worktree, view } => {
                 self.stop_step(worktree, view);
@@ -1791,40 +1830,47 @@ impl Actor {
         let UnattendedStep {
             opening,
             harness,
-            prompt,
+            work,
             limits,
-            resume_session,
         } = plan;
         self.cleanup_step_files(worktree);
         self.steps_opened_count = self.steps_opened_count.wrapping_add(1);
         let stamp = store::step_stamp(std::process::id(), worktree, self.steps_opened_count);
-        let pi_session = match harness {
-            FlowHarness::Pi if resume_session.is_none() => {
-                self.store.pi_session_file(&stamp).map(Some)
+        let (prompt, resume_session) = match work {
+            StepWork::FreshStage { dir, stage, pr_url } => {
+                (StepPrompt::Stage { dir, stage, pr_url }, None)
             }
-            FlowHarness::Pi | FlowHarness::ClaudeCode | FlowHarness::Antigravity => Ok(None),
+            StepWork::FreshHelper(prompt) => (StepPrompt::Text(prompt), None),
+            StepWork::Continue { prompt, session } => (StepPrompt::Text(prompt), Some(session)),
         };
-        let (run_dir, pi_session) =
-            match self.store.run_dir().and_then(|dir| Ok((dir, pi_session?))) {
-                Ok(found) => found,
-                Err(why) => {
-                    self.close_step_view(opening.replaces);
-                    self.dirty = true;
-                    return self
-                        .registry
-                        .handle(worktree, FlowEvent::ViewOpenFailed { why });
-                }
-            };
+        let runner = match (harness, resume_session) {
+            (FlowHarness::ClaudeCode, resume) => Ok(OwnedStepRunner::ClaudeCode(resume)),
+            (FlowHarness::Antigravity, resume) => Ok(OwnedStepRunner::Antigravity(resume)),
+            (FlowHarness::Pi, Some(session)) => Ok(OwnedStepRunner::PiResume(session)),
+            (FlowHarness::Pi, None) => self
+                .store
+                .pi_session_file(&stamp)
+                .map(OwnedStepRunner::PiFresh),
+        };
+        let (run_dir, runner) = match self.store.run_dir().and_then(|dir| Ok((dir, runner?))) {
+            Ok(found) => found,
+            Err(why) => {
+                self.close_step_view(opening.replaces);
+                self.dirty = true;
+                return self
+                    .registry
+                    .handle(worktree, FlowEvent::ViewOpenFailed { why });
+            }
+        };
         let files = ops::StepFiles {
             prompt: run_dir.join(format!("prompt-{stamp}.txt")),
             followup: Some(run_dir.join(format!("followup-{stamp}.txt"))),
-            pi_session,
             session_out: run_dir.join(format!("session-{stamp}.id")),
             failure_out: run_dir.join(format!("failure-{stamp}.json")),
             stop: run_dir.join(format!("stop-{stamp}")),
             output: run_dir.join(format!("output-{stamp}.txt")),
         };
-        let opening_line = match &resume_session {
+        let opening_line = match runner.resumed_session() {
             Some(session_id) => format!(
                 "step {} resumes session {}: lune _step runs {} until it prints nothing for {}s, \
                  for at most {}s; {} keeps what it prints",
@@ -1881,14 +1927,7 @@ impl Actor {
                 followup: followup_file,
                 ..files
             };
-            ops::unattended_step_argv(
-                &lune_bin,
-                harness,
-                &stage_label,
-                &files,
-                limits,
-                resume_session.as_ref(),
-            )
+            ops::unattended_step_argv(&lune_bin, runner.as_runner(), &stage_label, &files, limits)
         };
         let view_name = opening.view_name.clone();
         let opens_step = Some(stop.clone());
@@ -1936,23 +1975,29 @@ impl Actor {
         terminal: TakeOverTerminal,
         after_stopping: Option<ViewId>,
         worker_tx: &SyncSender<WorkerDone>,
-    ) {
-        let prior = terminal.prior.clone();
+    ) -> Vec<FlowEffect> {
         let Some(view) = after_stopping else {
-            if let Err(why) = self.take_over_terminal(worktree, terminal) {
-                self.registry.revert_take_over(worktree, prior, None);
-                self.control_failure = Some(format!(
-                    "the flow paused, but the takeover did not open: {why}"
-                ));
-            }
-            return;
+            return match self.take_over_terminal(worktree, terminal) {
+                Ok(()) => self.registry.handle(
+                    worktree,
+                    FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+                ),
+                Err(why) => {
+                    self.control_failure = Some(format!(
+                        "the flow paused, but the takeover did not open: {why}"
+                    ));
+                    self.registry
+                        .handle(worktree, FlowEvent::TakeOverFailed { why: None })
+                }
+            };
         };
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            self.registry.revert_take_over(worktree, prior, None);
             self.control_failure = Some(format!(
                 "the flow paused, but the takeover did not open: worker limit {WORKERS_MAX} reached"
             ));
-            return;
+            return self
+                .registry
+                .handle(worktree, FlowEvent::TakeOverFailed { why: None });
         };
         let layouts = self.layouts.clone();
         let generation = self.current_generation(worktree);
@@ -1965,10 +2010,7 @@ impl Actor {
                     .unwrap_or(Err("the wait for the step to end panicked".to_owned()));
                 let report = match waited {
                     Ok(()) => WorkerReport::StepEnded(terminal),
-                    Err(why) => WorkerReport::TakeOverFailed {
-                        why,
-                        prior: terminal.prior,
-                    },
+                    Err(why) => WorkerReport::TakeOverFailed { why },
                 };
                 let done = WorkerDone {
                     worktree,
@@ -1981,19 +2023,24 @@ impl Actor {
                 }
             });
         if let Err(error) = spawned {
-            self.registry.revert_take_over(worktree, prior, None);
             self.control_failure = Some(format!(
                 "the flow paused, but the takeover did not open: {error}"
             ));
+            return self
+                .registry
+                .handle(worktree, FlowEvent::TakeOverFailed { why: None });
         }
+        Vec::new()
     }
 
-    fn still_paused(&self, worktree: WorktreeId) -> Result<(), String> {
-        let paused = self
-            .registry
-            .get(worktree)
-            .is_some_and(|run| matches!(run.phase(), FlowPhase::Paused(_)));
-        if paused {
+    fn still_accepts_take_over(&self, worktree: WorktreeId) -> Result<(), String> {
+        let accepts = self.registry.get(worktree).is_some_and(|run| {
+            matches!(
+                run.phase(),
+                FlowPhase::Paused(_) | FlowPhase::StoppingForTakeOver { .. }
+            )
+        });
+        if accepts {
             Ok(())
         } else {
             Err("the flow is no longer paused".to_owned())
@@ -2001,7 +2048,13 @@ impl Actor {
     }
 
     fn take_over_paused_view(&self, worktree: WorktreeId, view: ViewId) -> Result<(), String> {
-        self.still_paused(worktree)?;
+        let paused = self
+            .registry
+            .get(worktree)
+            .is_some_and(|run| matches!(run.phase(), FlowPhase::Paused(_)));
+        if !paused {
+            return Err("the flow is no longer paused".to_owned());
+        }
         layouts::ask(&self.layouts, |answer| layouts::Command::FocusView {
             view,
             answer,
@@ -2014,10 +2067,8 @@ impl Actor {
         worktree: WorktreeId,
         terminal: TakeOverTerminal,
     ) -> Result<(), String> {
-        self.still_paused(worktree)?;
-        let TakeOverTerminal {
-            view_name, argv, ..
-        } = terminal;
+        self.still_accepts_take_over(worktree)?;
+        let TakeOverTerminal { view_name, argv } = terminal;
         layouts::ask(&self.layouts, |answer| {
             layouts::Command::OpenNamedTerminal {
                 worktree,
@@ -2220,8 +2271,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         taken_over: summary.status.is_taken_over(),
         notice_dismissed: summary.status.is_notice_dismissed(),
         status: Some(summary.status.to_api_status()),
-        step_timeout_secs: Some(summary.step_limits.timeout.secs()),
-        step_idle_secs: Some(summary.step_limits.idle.secs()),
+        step_limits: Some(summary.step_limits.to_api()),
     }
 }
 
@@ -2230,9 +2280,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::Receiver;
 
-    use lune_domain::flows::{
-        FlowSpec, GitOid, LandState, PauseDetail, PausedView, StageKind, StageSpec,
-    };
+    use lune_domain::flows::{FlowSpec, GitOid, LandState, PausedView, StageKind, StageSpec};
 
     use super::*;
 
@@ -2663,7 +2711,7 @@ mod tests {
             panic!("the failed step pauses the flow: {:?}", h.phase());
         };
         assert_eq!(
-            paused.step().and_then(|step| step.view.id()),
+            paused.paused_view().and_then(PausedView::id),
             Some(step_view)
         );
     }
@@ -2757,8 +2805,9 @@ mod tests {
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
         let (_, waited) = h.take_over_the_running_step();
+        assert!(matches!(h.phase(), FlowPhase::StoppingForTakeOver { .. }));
         assert!(
-            h.actor
+            !h.actor
                 .registry
                 .summary(wt(1))
                 .unwrap()
@@ -2814,12 +2863,14 @@ mod tests {
         let step_view = h.open_the_step();
         h.capture_a_session(step_view);
         let waited = h.take_over_and_wait();
-        h.actor
-            .control_flow(wt(1), FlowControl::TakeOver, &h.worker_tx)
-            .unwrap();
-        assert_eq!(h.takeovers_opened(), 1);
-        h.actor.handle_worker_done(waited, &h.worker_tx);
+        assert!(
+            h.actor
+                .control_flow(wt(1), FlowControl::TakeOver, &h.worker_tx)
+                .is_err()
+        );
         assert_eq!(h.takeovers_opened(), 0);
+        h.actor.handle_worker_done(waited, &h.worker_tx);
+        assert_eq!(h.takeovers_opened(), 1);
     }
 
     #[test]
@@ -2856,7 +2907,7 @@ mod tests {
     }
 
     #[test]
-    fn a_takeover_whose_flow_is_resumed_while_it_waits_never_opens() {
+    fn a_takeover_whose_flow_is_resumed_while_it_waits_refuses_resume_until_takeover_opens() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
@@ -2868,14 +2919,28 @@ mod tests {
             },
             &h.worker_tx,
         );
+        assert!(
+            h.actor
+                .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+                .is_err(),
+            "Resume cannot skip the stage before the takeover terminal opens"
+        );
+        h.actor.handle_worker_done(waited, &h.worker_tx);
+        assert_eq!(h.takeovers_opened(), 1);
+        assert!(
+            h.actor
+                .registry
+                .summary(wt(1))
+                .unwrap()
+                .status
+                .is_taken_over()
+        );
         h.actor
             .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
             .unwrap();
-        h.actor.handle_worker_done(waited, &h.worker_tx);
         assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
         let checked = h.next_worker_event();
         assert!(matches!(checked, FlowEvent::StagePostConditionsChecked(_)));
-        assert_eq!(h.takeovers_opened(), 0);
     }
 
     #[test]
@@ -3087,7 +3152,7 @@ mod tests {
             panic!("the flow stays paused: {:?}", h.phase());
         };
         assert!(
-            paused.step().is_some_and(|step| step.view.id().is_some()),
+            paused.paused_view().and_then(PausedView::id).is_some(),
             "the pause holds the late step's view"
         );
 
@@ -3132,10 +3197,7 @@ mod tests {
             paused.holds_paused_view(),
             "the take-over shows the stopped step"
         );
-        assert_eq!(
-            paused.step().map(|step| step.view),
-            Some(PausedView::TakenOver(step_view))
-        );
+        assert_eq!(paused.paused_view(), Some(PausedView::TakenOver(step_view)));
     }
 
     #[test]
@@ -3213,7 +3275,7 @@ mod tests {
             panic!("the flow stays paused: {:?}", h.phase());
         };
         assert_eq!(
-            paused.step().and_then(|step| step.view.id()),
+            paused.paused_view().and_then(PausedView::id),
             Some(step_view)
         );
     }
@@ -3279,7 +3341,7 @@ mod tests {
             panic!("the flow stays paused: {:?}", h.phase());
         };
         assert_eq!(
-            paused.step().and_then(|step| step.view.id()),
+            paused.paused_view().and_then(PausedView::id),
             Some(view(501))
         );
         h
@@ -3317,10 +3379,7 @@ mod tests {
         let FlowPhase::Paused(paused) = h.phase() else {
             panic!("the failed step pauses the flow: {:?}", h.phase());
         };
-        assert_eq!(
-            paused.detail(),
-            &PauseDetail::Because("tigerstyle ran past its 30m limit".to_owned())
-        );
+        assert_eq!(paused.detail(), Some("tigerstyle ran past its 30m limit"));
     }
 
     #[test]
@@ -3483,17 +3542,17 @@ mod tests {
     }
 
     #[test]
-    fn an_async_takeover_failure_resurfaces_a_dismissed_pause_notice() {
+    fn an_async_takeover_failure_pauses_with_an_undismissed_notice() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
         let (_, waited) = h.take_over_the_running_step();
-        h.actor
-            .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
-            .unwrap();
-        let dismissed = h.actor.registry.summary(wt(1)).unwrap();
-        assert!(dismissed.status.is_notice_dismissed());
-        assert!(!dismissed.status.needs_you());
+        assert!(
+            h.actor
+                .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
+                .is_err(),
+            "StoppingForTakeOver is not paused, so DismissNotice is refused"
+        );
 
         h.refuse_opens.store(true, Ordering::SeqCst);
         h.actor.handle_worker_done(waited, &h.worker_tx);
@@ -3501,7 +3560,7 @@ mod tests {
         assert!(!summary.status.is_taken_over());
         assert!(
             !summary.status.is_notice_dismissed(),
-            "async takeover failure resurfaces the paused notice"
+            "async takeover failure pauses with its notice shown"
         );
         assert!(summary.status.needs_you());
         assert!(summary.controls.contains(&FlowControl::DismissNotice));
@@ -3548,8 +3607,13 @@ mod tests {
         assert!(matches!(h.phase(), FlowPhase::Paused(_)));
 
         let updated = h.actor.set_flow_limits(wt(1), update).unwrap();
-        assert_eq!(updated.step_timeout_secs, Some(7200));
-        assert_eq!(updated.step_idle_secs, Some(1800));
+        assert_eq!(
+            updated.step_limits,
+            Some(api::FlowStepLimits {
+                timeout_secs: 7200,
+                idle_secs: 1800,
+            })
+        );
         let reloaded = FlowStore::at(h.folder.path()).load().unwrap();
         let summary = reloaded.summary(wt(1)).unwrap();
         assert_eq!(

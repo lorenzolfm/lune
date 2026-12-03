@@ -291,13 +291,21 @@ fn taking_over_a_step_and_resuming_starts_the_next_stage_not_the_same_one() {
     let taken = said(&lune(&owned.host, &feat, &["flow", "takeover"]));
     assert!(taken.contains("stage: 2/4 tigerstyle"), "{taken}");
     assert!(
-        taken.contains("you took over at step 2/4 tigerstyle (skill tigerstyle)"),
+        taken.contains("stopping step 2/4 tigerstyle (skill tigerstyle) for takeover"),
         "{taken}"
     );
-    eventually("the stopped tigerstyle step ends", || {
-        let log = logged(&owned.host);
-        (log.matches(&flow_said("the step in view ")).count() >= 2).then_some(log)
-    });
+    eventually(
+        "the stopped tigerstyle step ends and takeover opens",
+        || {
+            let log = logged(&owned.host);
+            if log.matches(&flow_said("the step in view ")).count() < 2 {
+                return None;
+            }
+            let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+            out.contains("you took over at step 2/4 tigerstyle (skill tigerstyle)")
+                .then_some(out)
+        },
+    );
 
     said(&lune(&owned.host, &feat, &["flow", "resume"]));
     eventually(

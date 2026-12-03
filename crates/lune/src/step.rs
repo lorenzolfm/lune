@@ -425,13 +425,13 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         .as_deref()
         .map(|raw| SessionId::parse(raw).map_err(|why| format!("--resume: {why}")))
         .transpose()?;
-    if pi_session.is_some() {
-        assert!(
-            resume_session.is_none(),
-            "clap refuses both --pi-session and --resume"
-        );
-    }
-    let initial_session = pi_session.or(resume_session);
+    let initial_session = match (pi_session, resume_session) {
+        (Some(_), Some(_)) => {
+            return Err("--pi-session and --resume cannot be used together".to_owned());
+        }
+        (Some(session), None) | (None, Some(session)) => Some(session),
+        (None, None) => None,
+    };
     let signalled = Arc::new(AtomicBool::new(false));
     for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&signalled))
@@ -2577,5 +2577,28 @@ mod tests {
         let deadline = Instant::now() + CHILD_WAIT_MAX;
         let status = wait_child(&mut agent, deadline, &stopping).unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn started_rejects_both_pi_session_and_resume_without_panicking() {
+        let args = StepArgs {
+            harness: StepHarness::Pi,
+            stage: "review".to_owned(),
+            prompt: Some("check it".to_owned()),
+            prompt_file: None,
+            followup: None,
+            followup_file: None,
+            pi_session: Some(PathBuf::from("/tmp/pi.jsonl")),
+            resume_session: Some("existing-session".to_owned()),
+            session_out: None,
+            failure_out: None,
+            stop_file: None,
+            output_file: None,
+            timeout_secs: TIMEOUT_SECS_DEFAULT,
+            idle_secs: IDLE_SECS_DEFAULT,
+        };
+        let err = started(&args).err().unwrap();
+        assert!(err.contains("--pi-session"), "{err}");
+        assert!(err.contains("--resume"), "{err}");
     }
 }

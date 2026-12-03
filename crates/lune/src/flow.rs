@@ -50,12 +50,21 @@ pub struct Args {
     pub idle_secs: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+struct StartArgs<'a> {
+    dir: Option<&'a Path>,
+    mode: flows::FlowMode,
+    harness: Option<StepHarness>,
+    flow_name: Option<&'a str>,
+    prompt: Option<&'a str>,
+}
+
 enum ResolvedAction<'a> {
     List,
     Status {
         dir: Option<&'a Path>,
     },
-    Start,
+    Start(StartArgs<'a>),
     Control {
         dir: Option<&'a Path>,
         control: FlowControl,
@@ -85,7 +94,7 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
     let result = match resolved {
         ResolvedAction::List => list(&tasks, &daemon, folder),
         ResolvedAction::Status { dir } => status(&tasks, &daemon, folder, dir),
-        ResolvedAction::Start => start(&tasks, &daemon, folder, args),
+        ResolvedAction::Start(start_args) => start(&tasks, &daemon, folder, start_args),
         ResolvedAction::Control { dir, control: kind } => {
             control(&tasks, &daemon, folder, dir, kind)
         }
@@ -121,9 +130,24 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
     }
     let dir = args.dir.as_deref();
     let resolved = match action {
-        Action::List => ResolvedAction::List,
+        Action::List => {
+            if args.dir.is_some() {
+                return Err("--dir does not apply to `lune flow list`".to_owned());
+            }
+            ResolvedAction::List
+        }
         Action::Status => ResolvedAction::Status { dir },
-        Action::Start => ResolvedAction::Start,
+        Action::Start => ResolvedAction::Start(StartArgs {
+            dir,
+            mode: if args.interactive {
+                flows::FlowMode::Interactive
+            } else {
+                flows::FlowMode::Unattended
+            },
+            harness: args.harness,
+            flow_name: args.flow.as_deref(),
+            prompt: args.prompt.as_deref(),
+        }),
         Action::Advance => ResolvedAction::Control {
             dir,
             control: FlowControl::Advance,
@@ -173,16 +197,26 @@ fn parse_limit_args(args: &Args) -> Result<(Option<PathBuf>, flows::StepLimitsUp
         raw.parse::<u64>()
             .map_err(|_| format!("{raw:?} is not a number of seconds"))
     };
+    let has_flag_limit = args.timeout_secs.is_some() || args.idle_secs.is_some();
     let (dir, positional_timeout) = match args.limit.as_slice() {
         [] => (args.dir.clone(), None),
-        [secs] => (args.dir.clone(), Some(parse_secs(secs)?)),
+        [one] => match one.parse::<u64>() {
+            Ok(secs) => (args.dir.clone(), Some(secs)),
+            Err(_) if has_flag_limit => {
+                if args.dir.is_some() {
+                    return Err("give either <DIR> or --dir, not both".to_owned());
+                }
+                (Some(PathBuf::from(one)), None)
+            }
+            Err(_) => return Err(format!("{one:?} is not a number of seconds")),
+        },
         [dir, secs] => {
             if args.dir.is_some() {
                 return Err("give either <DIR> or --dir, not both".to_owned());
             }
             (Some(PathBuf::from(dir)), Some(parse_secs(secs)?))
         }
-        _ => unreachable!("clap bounds limit to at most 2"),
+        _ => return Err("`lune flow limit` takes at most `<DIR> <SECS>`".to_owned()),
     };
     if positional_timeout.is_some() && args.timeout_secs.is_some() {
         return Err("give either <SECS> or --timeout-secs, not both".to_owned());
@@ -235,7 +269,6 @@ struct ListedFlow {
     row: FlowRow,
     harness: Option<Harness>,
     past_steps: Vec<flows::PastStep>,
-    step_limits: Option<flows::StepLimits>,
 }
 
 impl ListedFlow {
@@ -245,20 +278,11 @@ impl ListedFlow {
         let row = FlowRow::of_api(said)?;
         let past_steps = flows::PastStep::list_of_api(&said.past_steps)?;
         let harness = Harness::said(Some(said.harness)).ok();
-        let step_limits = match (said.step_timeout_secs, said.step_idle_secs) {
-            (Some(timeout), Some(idle)) => Some(flows::StepLimits {
-                timeout: flows::StepTimeout::of(timeout)?,
-                idle: flows::StepIdle::of(idle)?,
-            }),
-            (None, None) => None,
-            _ => return Err("luned reported only one of the flow's step limits".to_owned()),
-        };
         Ok(ListedFlow {
             worktree,
             row,
             harness,
             past_steps,
-            step_limits,
         })
     }
 
@@ -334,26 +358,21 @@ fn start(
     tasks: &tokio::runtime::Handle,
     daemon: &luned::Shared,
     folder: &Path,
-    args: &Args,
+    start_args: StartArgs<'_>,
 ) -> Result<(), String> {
     let projects = worktrees::kept(folder)?;
-    let worktree = resolve_worktree(&projects, args.dir.as_deref())?;
+    let worktree = resolve_worktree(&projects, start_args.dir)?;
     let folders = Folders::of(&projects);
-    let harness = match args.harness {
+    let harness = match start_args.harness {
         Some(named) => named.flow(),
         None => picked()?,
     };
-    let mode = if args.interactive {
-        flows::FlowMode::Interactive
-    } else {
-        flows::FlowMode::Unattended
-    };
     let request = flows::start_request(
         worktree,
-        mode,
+        start_args.mode,
         harness,
-        args.flow.clone(),
-        args.prompt.clone(),
+        start_args.flow_name.map(str::to_owned),
+        start_args.prompt.map(str::to_owned),
     );
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
@@ -413,22 +432,25 @@ fn set_limits(
     let response = tasks
         .block_on(daemon.set_flow_limits(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
-    match response.flow.as_ref().map(ListedFlow::of).transpose()? {
-        Some(flow) => {
-            if let Some(limits) = flow.step_limits
-                && (update
-                    .step_timeout()
-                    .is_some_and(|want| limits.timeout != want)
-                    || update.step_idle().is_some_and(|want| limits.idle != want))
-            {
-                return Err(
-                    "luned reported step limits that disagree with the requested update".to_owned(),
-                );
-            }
-            print_summary_detail(&flow, &folders);
-        }
-        None => println!("flow limits updated on {}", folders.named(worktree)),
+    let summary = response
+        .flow
+        .as_ref()
+        .ok_or_else(|| "luned updated step limits without returning the flow".to_owned())?;
+    let flow = ListedFlow::of(summary)?;
+    let limits = flow
+        .row
+        .step_limits
+        .ok_or_else(|| "luned updated step limits without reporting them".to_owned())?;
+    if update
+        .step_timeout()
+        .is_some_and(|want| limits.timeout != want)
+        || update.step_idle().is_some_and(|want| limits.idle != want)
+    {
+        return Err(
+            "luned reported step limits that disagree with the requested update".to_owned(),
+        );
     }
+    print_summary_detail(&flow, &folders);
     Ok(())
 }
 
@@ -521,7 +543,7 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     if let Some(session) = &flow.resume_session {
         println!("session: {}", session.as_str());
     }
-    if let Some(limits) = listed.step_limits {
+    if let Some(limits) = flow.step_limits {
         println!(
             "limits: idle {}, timeout {}",
             limits.idle.spoken(),
@@ -632,10 +654,61 @@ mod tests {
         assert_eq!(update.step_timeout(), None);
         assert_eq!(update.step_idle().map(flows::StepIdle::secs), Some(240));
 
+        let (dir, update) = parse_limit_args(&limit_args(&["/wt"], None, None, Some(240))).unwrap();
+        assert_eq!(dir, Some(PathBuf::from("/wt")));
+        assert_eq!(update.step_timeout(), None);
+        assert_eq!(update.step_idle().map(flows::StepIdle::secs), Some(240));
+
+        let (dir, update) = parse_limit_args(&limit_args(&["/wt"], None, Some(300), None)).unwrap();
+        assert_eq!(dir, Some(PathBuf::from("/wt")));
+        assert_eq!(
+            update.step_timeout().map(flows::StepTimeout::secs),
+            Some(300)
+        );
+        assert_eq!(update.step_idle(), None);
+
         assert!(parse_limit_args(&limit_args(&[], None, None, None)).is_err());
         assert!(parse_limit_args(&limit_args(&["120"], None, Some(120), None)).is_err());
         assert!(parse_limit_args(&limit_args(&["/a", "120"], Some("/b"), None, None)).is_err());
+        assert!(parse_limit_args(&limit_args(&["/a"], Some("/b"), None, Some(240))).is_err());
+        assert!(parse_limit_args(&limit_args(&["/a", "120", "extra"], None, None, None)).is_err());
         assert!(parse_limit_args(&limit_args(&["nope"], None, None, None)).is_err());
         assert!(parse_limit_args(&limit_args(&["5"], None, None, None)).is_err());
+    }
+
+    #[test]
+    fn resolve_action_refuses_dir_for_list_and_carries_start_fields() {
+        let list_with_dir = Args {
+            action: Some(Action::List),
+            limit: Vec::new(),
+            dir: Some(PathBuf::from("/wt")),
+            prompt: None,
+            flow: None,
+            interactive: false,
+            harness: None,
+            timeout_secs: None,
+            idle_secs: None,
+        };
+        assert!(resolve_action(&list_with_dir).is_err());
+
+        let start_args = Args {
+            action: Some(Action::Start),
+            limit: Vec::new(),
+            dir: Some(PathBuf::from("/wt")),
+            prompt: Some("fix bug".to_owned()),
+            flow: Some("quick".to_owned()),
+            interactive: true,
+            harness: Some(StepHarness::Pi),
+            timeout_secs: None,
+            idle_secs: None,
+        };
+        let ResolvedAction::Start(resolved) = resolve_action(&start_args).unwrap() else {
+            panic!("expected ResolvedAction::Start");
+        };
+        assert_eq!(resolved.dir, Some(Path::new("/wt")));
+        assert_eq!(resolved.mode, flows::FlowMode::Interactive);
+        assert_eq!(resolved.harness, Some(StepHarness::Pi));
+        assert_eq!(resolved.flow_name, Some("quick"));
+        assert_eq!(resolved.prompt, Some("fix bug"));
     }
 }

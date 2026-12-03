@@ -58,9 +58,9 @@ use crate::api::{
     ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
     MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
     PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest, ShowRequest,
-    ShowResponse, StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
-    WaitingResponse,
+    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest,
+    TranscriptEndsResponse, WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -2027,7 +2027,7 @@ impl Daemon for Host {
     async fn set_flow_limits(
         &self,
         request: Request<SetFlowLimitsRequest>,
-    ) -> Result<Response<FlowStateResponse>, Status> {
+    ) -> Result<Response<SetFlowLimitsResponse>, Status> {
         let SetFlowLimitsRequest {
             on,
             worktree,
@@ -2062,7 +2062,7 @@ impl Daemon for Host {
             result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;
-        Ok(Response::new(FlowStateResponse {
+        Ok(Response::new(SetFlowLimitsResponse {
             flow: Some(updated),
         }))
     }

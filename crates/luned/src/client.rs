@@ -1003,7 +1003,7 @@ impl Shared {
         &self,
         answer: Answer,
         request: api::SetFlowLimitsRequest,
-    ) -> Result<api::FlowStateResponse, Unasked> {
+    ) -> Result<api::SetFlowLimitsResponse, Unasked> {
         self.ask_unary(answer, |mut daemon| async move {
             daemon.set_flow_limits(request).await
         })
@@ -2326,7 +2326,7 @@ mod tests {
         async fn set_flow_limits(
             &self,
             _: GrpcRequest<api::SetFlowLimitsRequest>,
-        ) -> Result<GrpcResponse<api::FlowStateResponse>, Status> {
+        ) -> Result<GrpcResponse<api::SetFlowLimitsResponse>, Status> {
             Err(unserved())
         }
 
