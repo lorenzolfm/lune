@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, OwnedFolder, WorktreeId};
+use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
     AskResponse, ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest,
-    IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest, ListRepositoriesRequest,
+    IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
+    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListRepositoriesRequest,
     ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest,
     TranscriptEndsResponse,
 };
@@ -25,7 +27,10 @@ use luned::printed::{self, Kept, Printed};
 use luned::program::Wanted;
 use luned::prunes::{self, Deleting, Plan, Pruned, Unpruned};
 use luned::rebases::{self, Rebased, Unrebased};
-use luned::repositories::{Found, REPOSITORIES_MAX, Repository};
+use luned::repositories::{
+    CloneFolder, Found, FoundGitHub, GITHUB_LIST_PATIENCE, GITHUB_REPOSITORIES_MAX,
+    GitHubRepository, REPOSITORIES_MAX, Repository,
+};
 use luned::skills::{Name, Runs, Skill, clean_description};
 use luned::transcripts::{
     Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
@@ -108,6 +113,17 @@ impl Luned {
             owned,
             unread,
         })
+    }
+
+    pub fn github_repositories(&mut self) -> Result<FoundGitHub, String> {
+        let request = ListGithubRepositoriesRequest {
+            on: self.asked_on(),
+        };
+        let listed = self.answer_of(GITHUB_LIST_PATIENCE, |daemon, patience| async move {
+            daemon.list_github_repositories(patience, request).await
+        })?;
+        let on = self.on.destination();
+        Ok(github_repositories_of(listed).map_unread(|note| told_by(on, &note)))
     }
 
     pub fn contents(&mut self, dir: &Directory) -> Result<String, String> {
@@ -704,6 +720,58 @@ fn skills_of(listed: ListSkillsResponse) -> (Vec<Skill>, Option<String>) {
     (skills, unread)
 }
 
+fn github_repositories_of(answer: ListGithubRepositoriesResponse) -> FoundGitHub {
+    let ListGithubRepositoriesResponse {
+        repositories: said,
+        unread: unread_there,
+    } = answer;
+    let sent = said.len();
+    let mut parsed = Vec::with_capacity(sent.min(GITHUB_REPOSITORIES_MAX));
+    let mut valid = 0_usize;
+    for entry in said {
+        let Ok(repository) = NameWithOwner::parse(&entry.owner, &entry.name) else {
+            continue;
+        };
+        let Ok(folder) = CloneFolder::parse(&entry.folder) else {
+            continue;
+        };
+        valid += 1;
+        parsed.push(GitHubRepository::new(
+            repository,
+            folder,
+            &entry.description,
+        ));
+    }
+    let (found, unique_total) = FoundGitHub::collect(parsed, Vec::new());
+    let mut unread = Vec::new();
+    let left_out = sent - valid;
+    if left_out > 0 {
+        unread.push(format!(
+            "left out {left_out} GitHub repositories lune can't read"
+        ));
+    }
+    if unique_total > GITHUB_REPOSITORIES_MAX {
+        unread.push(format!(
+            "listed the first {GITHUB_REPOSITORIES_MAX} of {unique_total} GitHub repositories"
+        ));
+    }
+    unread.extend(
+        unread_there
+            .into_iter()
+            .take(UNREAD_MAX)
+            .map(|why| one_line(&why, UNREAD_WHY_CHARS)),
+    );
+    assert!(
+        found.repositories().len() <= GITHUB_REPOSITORIES_MAX,
+        "another machine's GitHub repositories stop at the most"
+    );
+    assert!(
+        unread.len() <= UNREAD_MAX + 2,
+        "another machine's GitHub notes stop at the most"
+    );
+    found.with_unread(unread)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1123,6 +1191,73 @@ mod tests {
         assert_eq!(
             unread.as_deref(),
             Some("left out 2 invalid and 1 duplicate skills from its list")
+        );
+    }
+
+    #[test]
+    fn github_repositories_filter_invalid_entries_and_cap_counts() {
+        let repo = |owner: &str, name: &str, folder: &str, description: &str| {
+            luned::api::list_github_repositories_response::GithubRepository {
+                owner: owner.to_owned(),
+                name: name.to_owned(),
+                folder: folder.to_owned(),
+                description: description.to_owned(),
+            }
+        };
+        let answer = ListGithubRepositoriesResponse {
+            repositories: vec![
+                repo("cashubtc", "cdk", "cdk", "Cashu Development Kit"),
+                repo("CashuBTC", "CDK", "cdk", "duplicate case variant"),
+                repo("-flag", "bad", "bad", ""),
+                repo("bad/owner", "bad", "bad", ""),
+                repo("cashubtc", "cdk", "../escape", ""),
+                repo("alice", ".bare", ".bare", ""),
+                repo("alice", ".git", ".git", ""),
+                repo("lorenzolfm", "homelab", "homelab-lorenzolfm", "NixOS"),
+            ],
+            unread: vec![format!(
+                "gh repo list work:\n{}\tSAML required",
+                "x".repeat(UNREAD_WHY_CHARS * 2)
+            )],
+        };
+        let (repositories, unread) = github_repositories_of(answer).into_parts();
+        assert_eq!(
+            repositories,
+            [
+                GitHubRepository::new(
+                    NameWithOwner::parse("cashubtc", "cdk").unwrap(),
+                    CloneFolder::parse("cdk").unwrap(),
+                    "Cashu Development Kit",
+                ),
+                GitHubRepository::new(
+                    NameWithOwner::parse("lorenzolfm", "homelab").unwrap(),
+                    CloneFolder::parse("homelab-lorenzolfm").unwrap(),
+                    "NixOS",
+                ),
+            ]
+        );
+        assert_eq!(unread.len(), 2);
+        assert_eq!(unread[0], "left out 5 GitHub repositories lune can't read");
+        assert!(unread[1].chars().count() <= UNREAD_WHY_CHARS);
+        assert!(!unread[1].contains('\n'));
+
+        let many = (0..=GITHUB_REPOSITORIES_MAX)
+            .map(|i| repo("org", &format!("r{i}"), &format!("r{i}"), ""))
+            .collect();
+        let notes = (0..=UNREAD_MAX).map(|i| format!("note {i}")).collect();
+        let (repositories, unread) = github_repositories_of(ListGithubRepositoriesResponse {
+            repositories: many,
+            unread: notes,
+        })
+        .into_parts();
+        assert_eq!(repositories.len(), GITHUB_REPOSITORIES_MAX);
+        assert_eq!(unread.len(), 1 + UNREAD_MAX);
+        assert_eq!(
+            unread[0],
+            format!(
+                "listed the first {GITHUB_REPOSITORIES_MAX} of {} GitHub repositories",
+                GITHUB_REPOSITORIES_MAX + 1
+            )
         );
     }
 }

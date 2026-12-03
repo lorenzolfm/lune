@@ -961,6 +961,25 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in knows no repository"))
     }
 
+    type ListGithubRepositoriesStream =
+        tokio_stream::Empty<Result<api::ListGithubRepositoriesResponse, Status>>;
+
+    async fn list_github_repositories(
+        &self,
+        _: Request<api::ListGithubRepositoriesRequest>,
+    ) -> Result<Response<Self::ListGithubRepositoriesStream>, Status> {
+        Err(Status::unimplemented("a stand-in asks gh nothing"))
+    }
+
+    type CloneRepositoryStream = tokio_stream::Empty<Result<api::CloneRepositoryResponse, Status>>;
+
+    async fn clone_repository(
+        &self,
+        _: Request<api::CloneRepositoryRequest>,
+    ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
+        Err(Status::unimplemented("a stand-in clones nothing"))
+    }
+
     async fn keep_printed(
         &self,
         _: Request<KeepPrintedRequest>,

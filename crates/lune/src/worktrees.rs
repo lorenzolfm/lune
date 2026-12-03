@@ -10,6 +10,7 @@ use lune_domain::projects::ViewId;
 use lune_domain::projects::WorktreeId;
 use lune_domain::projects::{self, Argv, Holders, Name, Opens, OwnedFolder, ProjectId, Size};
 use lune_domain::rows::{self, Holds, Project};
+use lune_protocol::github::NameWithOwner;
 use lune_protocol::status::RefusalScope;
 use luned::api::ChangeProjectsResponse;
 use luned::api::change_projects_request::RenameProject;
@@ -20,15 +21,17 @@ use luned::api::change_projects_request::{
 };
 use luned::api::change_projects_request::{ReorderProjects, ReorderWorktrees};
 use luned::api::change_projects_response::Made;
+use luned::api::clone_repository_response::Landed as ClonedAnswered;
 use luned::api::make_worktree_response::Landed as Answered;
 use luned::api::projects::Held;
 use luned::api::{
-    self, ChangeProjectsRequest, ListWorkRequest, MakeWorktreeRequest, On, ReadDiffRequest, Version,
+    self, ChangeProjectsRequest, CloneRepositoryRequest, ListWorkRequest, MakeWorktreeRequest, On,
+    ReadDiffRequest, Version,
 };
 use luned::changes::{Unadded, Unchanged};
 use luned::links::{self, Branch, Unready};
 use luned::projects::Opened;
-use luned::repositories::OWNED_FOLDER;
+use luned::repositories::{CLONE_PATIENCE, OWNED_FOLDER};
 use luned::work::{self, Listed};
 use luned::{Answer, Beside, FocusAsked, Heard, Shared, Unasked};
 use tonic::{Code, Status};
@@ -379,6 +382,7 @@ fn unbranched(status: &Status) -> Unready {
     let why = status.message().to_owned();
     match status.code() {
         Code::NotFound => Unready::Nowhere(why),
+        Code::AlreadyExists => Unready::Failed(why),
         code if RefusalScope::Others.is_refusal_i32(code as i32) => Unready::Failed(why),
         _ => Unready::InDoubt(why),
     }
@@ -652,6 +656,56 @@ pub fn made_at(path: &Path, machine: &Machine, folder: &Folder) -> Result<Landin
         made => landed(made).map(Landing::Worktree),
     });
     made.map_err(|unchanged| said_unmade(unchanged, "worktree"))
+}
+
+pub fn cloned(
+    path: &Path,
+    machine: &Machine,
+    repository: &NameWithOwner,
+) -> Result<Landing, String> {
+    assert!(
+        !repository.owner().starts_with('-'),
+        "a repository owner never starts with a dash"
+    );
+    let request = CloneRepositoryRequest {
+        on: on(machine),
+        owner: repository.owner().to_owned(),
+        name: repository.name().to_owned(),
+    };
+    let late = |late: String| Unready::InDoubt(format!("{late}, so {repository} may be cloned"));
+    let asking = async |daemon: &Shared| {
+        let mut answer = daemon
+            .clone_repository(luned::ANSWER, request)
+            .await
+            .map_err(|unasked| unbranched_asked(&unasked))?;
+        let answered = answered_within(
+            CLONE_PATIENCE,
+            async { answer.message().await.map_err(|status| unbranched(&status)) },
+            late,
+        )
+        .await?;
+        let unsaid =
+            || Unready::InDoubt("luned ended its answer with no cloned project".to_owned());
+        match answered
+            .and_then(|answered| answered.landed)
+            .ok_or_else(unsaid)?
+        {
+            ClonedAnswered::Worktree(id) => WorktreeId::of(id)
+                .ok_or_else(|| Unready::InDoubt(zero("worktree")))
+                .map(Landed::Made)
+                .map(Landing::Worktree),
+            ClonedAnswered::Project(id) => ProjectId::of(id)
+                .ok_or_else(|| Unready::InDoubt(zero("project")))
+                .map(Landing::Unopened),
+        }
+    };
+    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
+    made.map_err(|unready| match unready {
+        Unready::Nowhere(why) | Unready::Failed(why) => {
+            format!("nothing cloned for {repository}: {why}")
+        }
+        Unready::InDoubt(why) => why,
+    })
 }
 
 pub fn pulled(

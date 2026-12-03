@@ -1372,6 +1372,26 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        type ListGithubRepositoriesStream =
+            tokio_stream::Empty<Result<api::ListGithubRepositoriesResponse, Status>>;
+
+        async fn list_github_repositories(
+            &self,
+            _: Request<api::ListGithubRepositoriesRequest>,
+        ) -> Result<Response<Self::ListGithubRepositoriesStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        type CloneRepositoryStream =
+            tokio_stream::Empty<Result<api::CloneRepositoryResponse, Status>>;
+
+        async fn clone_repository(
+            &self,
+            _: Request<api::CloneRepositoryRequest>,
+        ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn keep_printed(
             &self,
             _: Request<KeepPrintedRequest>,

@@ -5005,6 +5005,28 @@ impl App {
                 self.make_worktree(on, move |luned, on| worktrees::made_at(luned, on, &folder));
                 self.give(self.pane.side().session(), None, wall);
             }
+            Picked::Clone { on, repository } => {
+                let name_with_owner = repository.name_with_owner().clone();
+                let clone_on = on.clone();
+                if self.make_worktree(clone_on, move |luned, on| {
+                    worktrees::cloned(luned, on, &name_with_owner)
+                }) {
+                    let notice = match &on {
+                        Machine::Local => format!(
+                            "cloning {} into {}",
+                            repository.name_with_owner(),
+                            repository.target()
+                        ),
+                        Machine::Remote(destination) => format!(
+                            "cloning {} into {} on {destination}",
+                            repository.name_with_owner(),
+                            repository.target()
+                        ),
+                    };
+                    self.sidebar.notify(Level::Info, notice);
+                }
+                self.give(self.pane.side().session(), None, wall);
+            }
             Picked::Plan { on, session, scope } => {
                 let plan = self.sidebar.plan(&on, &session, scope);
                 if let Some(Over::Picker(picker)) = &mut self.over {
@@ -5720,16 +5742,16 @@ impl App {
         &mut self,
         on: Machine,
         made: impl FnOnce(&Path, &Machine) -> Result<Landing, String> + Send + 'static,
-    ) {
+    ) -> bool {
         if self.refuse_naming(None, |busy| format!("menu: {busy}")) {
-            return;
+            return false;
         }
         let luned = self.luned.clone();
         self.naming_on(None, move || {
             let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
             let made = unmade_caught(MAKE_PANICKED, said, || made(&luned, &on));
             Made::Worktree { on, made }
-        });
+        })
     }
 
     fn refuse_naming(&mut self, menu: Option<MenuId>, said: impl FnOnce(&str) -> String) -> bool {
@@ -5743,7 +5765,11 @@ impl App {
         true
     }
 
-    fn naming_on(&mut self, menu: Option<MenuId>, made: impl FnOnce() -> Made + Send + 'static) {
+    fn naming_on(
+        &mut self,
+        menu: Option<MenuId>,
+        made: impl FnOnce() -> Made + Send + 'static,
+    ) -> bool {
         assert_eq!(
             self.naming,
             Naming::Idle,
@@ -5756,7 +5782,7 @@ impl App {
                     Some(menu) => self.sidebar.unmade(menu, busy.to_string()),
                     None => self.sidebar.notify(Level::Error, busy.to_string()),
                 }
-                return;
+                return false;
             }
         };
         self.naming = Naming::Busy;
@@ -5764,6 +5790,7 @@ impl App {
         self.keep_change(slot.run(move || {
             drop(events.send(Event::Named(made())));
         }));
+        true
     }
 
     fn named(&mut self, made: Made, now: SystemTime) {

@@ -17,6 +17,8 @@ service Daemon {
   rpc KeepChecks(KeepChecksRequest) returns (stream KeepChecksResponse);
   rpc KeepPrinted(KeepPrintedRequest) returns (KeepPrintedResponse);
   rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
+  rpc ListGithubRepositories(ListGithubRepositoriesRequest) returns (stream ListGithubRepositoriesResponse);
+  rpc CloneRepository(CloneRepositoryRequest) returns (stream CloneRepositoryResponse);
   rpc ListContents(ListContentsRequest) returns (ListContentsResponse);
   rpc TranscriptEnds(TranscriptEndsRequest) returns (TranscriptEndsResponse);
   rpc Ask(AskRequest) returns (stream AskResponse);
@@ -123,6 +125,35 @@ message ListRepositoriesResponse {
 
   message Repository {
     string path = 1;
+  }
+}
+
+message ListGithubRepositoriesRequest {
+  On on = 1;
+}
+
+message ListGithubRepositoriesResponse {
+  repeated GithubRepository repositories = 1;
+  repeated string unread = 2;
+
+  message GithubRepository {
+    string owner = 1;
+    string name = 2;
+    string folder = 3;
+    string description = 4;
+  }
+}
+
+message CloneRepositoryRequest {
+  On on = 1;
+  string owner = 2;
+  string name = 3;
+}
+
+message CloneRepositoryResponse {
+  oneof landed {
+    uint64 worktree = 1;
+    uint64 project = 2;
   }
 }
 

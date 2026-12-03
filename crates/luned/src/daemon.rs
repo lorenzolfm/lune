@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write as _};
 use std::mem;
@@ -6,9 +6,9 @@ use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,6 +17,7 @@ use lune_domain::flows::FlowEntry;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Holders, Opens, OwnedFolder, folder_has_one_worktree};
 use lune_domain::projects::{ProjectId, WorktreeId};
+use lune_protocol::github::NameWithOwner;
 use lune_protocol::machine::MachineId;
 use lune_protocol::said::Said;
 use lune_protocol::socket::{self, Bound, Found};
@@ -35,26 +36,29 @@ use tower::layer::layer_fn;
 
 use crate::answers::{self, Answer, Runs};
 use crate::api::change_projects_request::{self, AddWorktree};
+use crate::api::clone_repository_response::Landed as ClonedLanded;
 use crate::api::daemon_server::{Daemon, DaemonServer};
 use crate::api::keep_checks_response::{self, Failed as FailedCheck};
 use crate::api::keep_image_request::{Image, Part};
+use crate::api::list_github_repositories_response::GithubRepository as ApiGitHubRepository;
 use crate::api::list_repositories_response::Repository;
 use crate::api::list_skills_response::Skill;
 use crate::api::make_worktree_response::Landed;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
-    ChangeProjectsResponse, ControlFlowRequest, FileIssueRequest, FileIssueResponse,
-    FlowStateResponse, FramesRequest, HardwareRequest, HardwareResponse, InfoResponse,
-    IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse,
-    KeepImageRequest, KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse,
-    ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
-    ListFlowsResponse, ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest,
-    ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest, ListWorkResponse,
-    MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest,
-    PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
-    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest,
-    ShowResponse, StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
-    WaitingResponse,
+    ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, ControlFlowRequest,
+    FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest, HardwareRequest,
+    HardwareResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
+    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
+    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
+    ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
+    ListGithubRepositoriesResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse,
+    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
+    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
+    ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse,
+    WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -90,9 +94,9 @@ mod watching;
 
 use over_tailnet::OverTailnet;
 use status::{
-    BridgeError, ChangeError, CoreError, DaemonError, HeldBridgeError, HoldersError, IdField,
-    InternalError, InvalidRequest, PreconditionFailed, RequestField, RootError, UnsentBridge,
-    UnservedCall, WorktreeUnopened,
+    BridgeError, ChangeError, CloneUnopened, CoreError, DaemonError, HeldBridgeError, HoldersError,
+    IdField, InternalError, InvalidRequest, PreconditionFailed, RequestField, RootError,
+    StartError, UnsentBridge, UnservedCall, WorktreeUnopened,
 };
 use watching::{Counted, Waits, Watching};
 
@@ -340,6 +344,7 @@ pub async fn serve(
         git_refresher,
         ask_sessions,
         hardware: Arc::default(),
+        cloning: Arc::default(),
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
@@ -709,6 +714,35 @@ struct Host {
     git_refresher: git::Refresher,
     ask_sessions: Arc<SessionModes>,
     hardware: Arc<hardware::Gauge>,
+    cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
+}
+
+struct CloningGuard {
+    cloning: Arc<Mutex<HashSet<NameWithOwner>>>,
+    repository: NameWithOwner,
+}
+
+impl CloningGuard {
+    fn try_acquire(
+        cloning: &Arc<Mutex<HashSet<NameWithOwner>>>,
+        repository: &NameWithOwner,
+    ) -> Option<CloningGuard> {
+        let mut active = cloning.lock().unwrap_or_else(PoisonError::into_inner);
+        if !active.insert(repository.clone()) {
+            return None;
+        }
+        Some(CloningGuard {
+            cloning: Arc::clone(cloning),
+            repository: repository.clone(),
+        })
+    }
+}
+
+impl Drop for CloningGuard {
+    fn drop(&mut self) {
+        let mut active = self.cloning.lock().unwrap_or_else(PoisonError::into_inner);
+        active.remove(&self.repository);
+    }
 }
 
 #[tonic::async_trait]
@@ -919,6 +953,87 @@ impl Daemon for Host {
             unread,
             owned,
         }))
+    }
+
+    type ListGithubRepositoriesStream = Counted<Result<ListGithubRepositoriesResponse, Status>>;
+
+    async fn list_github_repositories(
+        &self,
+        request: Request<ListGithubRepositoriesRequest>,
+    ) -> Result<Response<Self::ListGithubRepositoriesStream>, Status> {
+        let ListGithubRepositoriesRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            let answer = daemon
+                .list_github_repositories(ListGithubRepositoriesRequest { on: None })
+                .await?
+                .into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let kept_dirs = self.ask(Command::KeptProjectDirs).await?;
+        let answer = late(move || -> Result<_, PreconditionFailed> {
+            let kept = match &kept_dirs {
+                Ok(dirs) => Ok(dirs.as_slice()),
+                Err(why) => Err(why.as_str()),
+            };
+            let found = repositories::found_github(kept).map_err(PreconditionFailed::new)?;
+            let (repositories, unread) = found.into_parts();
+            let repository = |it: repositories::GitHubRepository| ApiGitHubRepository {
+                owner: it.name_with_owner().owner().to_owned(),
+                name: it.name_with_owner().name().to_owned(),
+                folder: it.folder().as_str().to_owned(),
+                description: it.description().to_owned(),
+            };
+            let repositories = repositories.into_iter().map(repository).collect();
+            Ok(ListGithubRepositoriesResponse {
+                repositories,
+                unread,
+            })
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type CloneRepositoryStream = Counted<Result<CloneRepositoryResponse, Status>>;
+
+    async fn clone_repository(
+        &self,
+        request: Request<CloneRepositoryRequest>,
+    ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
+        let CloneRepositoryRequest { on, owner, name } = request.into_inner();
+        let repository = NameWithOwner::parse(&owner, &name).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let asked = CloneRepositoryRequest {
+                on: None,
+                owner: repository.owner().to_owned(),
+                name: repository.name().to_owned(),
+            };
+            let answer = daemon.clone_repository(asked).await?.into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let Some(guard) = CloningGuard::try_acquire(&self.cloning, &repository) else {
+            return Err(repositories::CloneError::AlreadyCloned(format!(
+                "{repository} is already being cloned"
+            ))
+            .into());
+        };
+        let kept_dirs = self
+            .ask(Command::KeptProjectDirs)
+            .await?
+            .unwrap_or_default();
+        let layouts = self.layouts.clone();
+        let answer = late(move || -> Result<_, DaemonError> {
+            let _guard = guard;
+            let folder = repositories::clone_github(&repository, &kept_dirs)?;
+            let landed = match start_project(&layouts, &folder)
+                .map_err(|error| CloneUnopened { folder, error })?
+            {
+                StartedLanding::Worktree(worktree) => ClonedLanded::Worktree(worktree.get()),
+                StartedLanding::Project(project) => ClonedLanded::Project(project.get()),
+            };
+            Ok(CloneRepositoryResponse {
+                landed: Some(landed),
+            })
+        });
+        Ok(Response::new(self.counted(answer)))
     }
 
     async fn list_contents(
@@ -2114,6 +2229,34 @@ fn worktree_folder(
     Ok(dir?)
 }
 
+enum StartedLanding {
+    Worktree(WorktreeId),
+    Project(ProjectId),
+}
+
+fn start_project(
+    layouts: &SyncSender<layouts::Command>,
+    folder: &Directory,
+) -> Result<StartedLanding, StartError> {
+    let change = projects::start_ask(folder).map_err(InvalidRequest::new)?;
+    let changed = ask_layouts(layouts, |answer| layouts::Command::Change {
+        change,
+        answer,
+    })?;
+    let Changed { outcome, .. } = changed?;
+    match outcome {
+        Outcome::Worktree { worktree, .. } | Outcome::Found { worktree, .. } => {
+            Ok(StartedLanding::Worktree(worktree))
+        }
+        Outcome::Project(project) => Ok(StartedLanding::Project(project)),
+        Outcome::Done | Outcome::Taken { .. } | Outcome::Untaken { .. } => {
+            Err(StartError::UnexpectedOutcome(format!(
+                "starting {folder} returned unexpected layout outcome {outcome:?}"
+            )))
+        }
+    }
+}
+
 fn change_made(
     layouts: &SyncSender<layouts::Command>,
     change: change_projects_request::Change,
@@ -2625,6 +2768,7 @@ mod tests {
                 git_refresher,
                 ask_sessions: Arc::new(SessionModes::in_memory()),
                 hardware: Arc::default(),
+                cloning: Arc::default(),
             }
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2957,8 +3101,8 @@ mod tests {
 
         use crate::api::daemon_server::Daemon as _;
         use crate::api::{
-            self, AnswerRequest, ControlFlowRequest, ListFlowsRequest, MakeWorktreeRequest, On,
-            PruneRequest, RebaseRequest, StartFlowRequest, WaitingRequest,
+            self, AnswerRequest, CloneRepositoryRequest, ControlFlowRequest, ListFlowsRequest,
+            MakeWorktreeRequest, On, PruneRequest, RebaseRequest, StartFlowRequest, WaitingRequest,
         };
         use crate::asks::SessionModes;
 
@@ -2978,6 +3122,7 @@ mod tests {
             git_refresher: crate::git::Refresher::disconnected(),
             ask_sessions: Arc::new(SessionModes::in_memory()),
             hardware: Arc::default(),
+            cloning: Arc::default(),
         };
         let far = || {
             Some(On {
@@ -3044,11 +3189,21 @@ mod tests {
                 .await
                 .err()
                 .expect("disconnected bridge refuses rebase");
+            let clone_repository = host
+                .clone_repository(Request::new(CloneRepositoryRequest {
+                    on: far(),
+                    owner: "cashubtc".to_owned(),
+                    name: "cdk".to_owned(),
+                }))
+                .await
+                .err()
+                .expect("disconnected bridge refuses clone_repository");
             for status in [
                 answer,
                 start_flow,
                 control_flow,
                 make_worktree,
+                clone_repository,
                 prune,
                 rebase,
             ] {

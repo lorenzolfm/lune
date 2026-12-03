@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 
 use crate::v1;
@@ -9,7 +10,7 @@ pub const PULL_REQUESTS_MAX: usize = 2048;
 
 const HOST_BYTES_MAX: usize = 253;
 
-const OWNER_BYTES_MAX: usize = 39;
+pub const OWNER_BYTES_MAX: usize = 39;
 
 const REPOSITORY_BYTES_MAX: usize = 100;
 
@@ -206,30 +207,90 @@ pub struct PullPage {
 const HTTPS: &str = "https://";
 
 #[derive(Clone, Debug)]
+pub struct GitHubOwner(String);
+
+fn is_name_part(part: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    !part.is_empty() && part.chars().all(allowed) && part.chars().any(|c| c != '.')
+}
+
+fn hash_ascii_lowercase(text: &str, state: &mut impl Hasher) {
+    for byte in text.bytes() {
+        state.write_u8(byte.to_ascii_lowercase());
+    }
+    state.write_u8(0xff);
+}
+
+impl GitHubOwner {
+    pub fn parse(owner: &str) -> Result<GitHubOwner, String> {
+        let fits = owner.len() <= OWNER_BYTES_MAX && !owner.starts_with('-') && is_name_part(owner);
+        if !fits {
+            return Err(format!("{owner} names no GitHub owner"));
+        }
+        assert!(owner.is_ascii(), "a GitHub owner is ASCII");
+        assert!(
+            !owner.starts_with('-'),
+            "a GitHub owner never starts with a dash"
+        );
+        Ok(GitHubOwner(owner.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for GitHubOwner {
+    fn eq(&self, other: &GitHubOwner) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+}
+
+impl Eq for GitHubOwner {}
+
+impl Hash for GitHubOwner {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_ascii_lowercase(&self.0, state);
+    }
+}
+
+impl fmt::Display for GitHubOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct NameWithOwner {
-    owner: String,
+    owner: GitHubOwner,
     name: String,
 }
 
 impl NameWithOwner {
     pub fn parse(owner: &str, name: &str) -> Result<NameWithOwner, String> {
-        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-        let spelled = |part: &str| {
-            !part.is_empty() && part.chars().all(allowed) && part.chars().any(|c| c != '.')
+        let parsed_owner = GitHubOwner::parse(owner);
+        let name_fits = name.len() <= REPOSITORY_BYTES_MAX && is_name_part(name);
+        let Ok(parsed_owner) = parsed_owner else {
+            return Err(format!("{owner}/{name} names no repository"));
         };
-        let owner_fits = owner.len() <= OWNER_BYTES_MAX && spelled(owner);
-        let name_fits = name.len() <= REPOSITORY_BYTES_MAX && spelled(name);
-        if !(owner_fits && name_fits) {
+        if !name_fits {
             return Err(format!("{owner}/{name} names no repository"));
         }
+        assert!(name.is_ascii(), "a GitHub repository name is ASCII");
         Ok(NameWithOwner {
-            owner: owner.to_owned(),
+            owner: parsed_owner,
             name: name.to_owned(),
         })
     }
 
     #[must_use]
     pub fn owner(&self) -> &str {
+        self.owner.as_str()
+    }
+
+    #[must_use]
+    pub fn github_owner(&self) -> &GitHubOwner {
         &self.owner
     }
 
@@ -241,11 +302,18 @@ impl NameWithOwner {
 
 impl PartialEq for NameWithOwner {
     fn eq(&self, other: &NameWithOwner) -> bool {
-        self.owner.eq_ignore_ascii_case(&other.owner) && self.name.eq_ignore_ascii_case(&other.name)
+        self.owner == other.owner && self.name.eq_ignore_ascii_case(&other.name)
     }
 }
 
 impl Eq for NameWithOwner {}
+
+impl Hash for NameWithOwner {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.owner.hash(state);
+        hash_ascii_lowercase(&self.name, state);
+    }
+}
 
 impl fmt::Display for NameWithOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1298,7 +1366,18 @@ mod tests {
 
     #[test]
     fn an_issue_on_github_is_the_page_its_link_names() {
+        use std::collections::HashSet;
+
         let repository = NameWithOwner::parse("lorenzolfm", "lune").unwrap();
+        let owner = super::GitHubOwner::parse("lorenzolfm").unwrap();
+        let upper_owner = super::GitHubOwner::parse("LorenzoLFM").unwrap();
+        assert_eq!(owner, upper_owner);
+        assert_eq!(HashSet::from([owner, upper_owner]).len(), 1);
+        assert!(super::GitHubOwner::parse("-flag").is_err());
+        assert!(NameWithOwner::parse("-flag", "lune").is_err());
+        let upper_repo = NameWithOwner::parse("LorenzoLFM", "LUNE").unwrap();
+        assert_eq!(repository, upper_repo);
+        assert_eq!(HashSet::from([repository.clone(), upper_repo]).len(), 1);
         let number = IssueNumber::of(299).unwrap();
         let made = IssuePage::on_github(repository, number);
         let url = "https://github.com/lorenzolfm/lune/issues/299";
