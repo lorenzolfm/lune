@@ -7525,6 +7525,10 @@ mod tests {
         let _ = picker.asks();
         opened_skill_search(&mut picker);
         assert!(picker.asks().is_empty(), "unsaid cwd asks no skills");
+        assert_eq!(
+            picker.skills_asked, None,
+            "refused SearchSkills does not bump skills_asked"
+        );
         let shown = said(&picker);
         assert!(
             shown.contains("does not know yet where terminal 3 works"),

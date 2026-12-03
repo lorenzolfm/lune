@@ -868,9 +868,9 @@ impl Chain {
 
     fn skills(
         where_in: &SkillsIn<'_>,
-        ask: skills::AskId,
+        next_ask: impl FnOnce() -> skills::AskId,
         agent: Harness,
-    ) -> Result<(Chain, Directory), String> {
+    ) -> Result<(Chain, Directory, skills::AskId), String> {
         let (place, dir) = match *where_in {
             SkillsIn::View(row) => {
                 let beside = row.beside()?;
@@ -882,11 +882,12 @@ impl Chain {
                 worktree.folder.clone(),
             ),
         };
+        let ask = next_ask();
         let chain = Chain(ChainStep::Skills {
             place,
             search: Search::new(dir.clone(), ask, agent),
         });
-        Ok((chain, dir))
+        Ok((chain, dir, ask))
     }
 
     #[must_use]
@@ -966,17 +967,14 @@ impl Chain {
         next_ask: impl FnOnce() -> skills::AskId,
     ) -> ChainOffer {
         match offer {
-            Offer::SearchSkills(where_in) => {
-                let ask = next_ask();
-                match Chain::skills(where_in, ask, agent) {
-                    Ok((chain, dir)) => ChainOffer::Skills {
-                        chain: Box::new(chain),
-                        dir,
-                        ask,
-                    },
-                    Err(why) => ChainOffer::Refused(why),
-                }
-            }
+            Offer::SearchSkills(where_in) => match Chain::skills(where_in, next_ask, agent) {
+                Ok((chain, dir, ask)) => ChainOffer::Skills {
+                    chain: Box::new(chain),
+                    dir,
+                    ask,
+                },
+                Err(why) => ChainOffer::Refused(why),
+            },
             Offer::NewWorktree(project) => ChainOffer::Typing(Box::new((
                 Chain::branch(project.id()),
                 ChainTarget::Project((*project).clone()),
@@ -2509,11 +2507,13 @@ enum WaitingStage {
     Sweeping {
         keys: Keys,
         dir: Directory,
+        skills_asked: Option<skills::AskId>,
     },
     Pruning {
         keys: Keys,
         dir: Directory,
         count: usize,
+        skills_asked: Option<skills::AskId>,
     },
     Reading {
         keys: Keys,
@@ -2726,9 +2726,8 @@ impl InteractiveMenu {
         let did = match offer {
             Offer::SearchSkills(where_in) => {
                 let agent = keys.agent.harness();
-                let ask = next_skills_ask(&mut skills_asked);
-                match Chain::skills(&where_in, ask, agent) {
-                    Ok((chain, dir)) => {
+                match Chain::skills(&where_in, || next_skills_ask(&mut skills_asked), agent) {
+                    Ok((chain, dir, ask)) => {
                         let wants = Wants::Skills { dir, agent, ask };
                         stays(InteractiveStage::Chain { keys, chain }, wants, skills_asked)
                     }
@@ -2901,7 +2900,14 @@ impl InteractiveMenu {
             Offer::ForgetMachine(destination) => Did::Closed(Done::Forget(destination.clone())),
             Offer::DeleteMerged(dir) => {
                 let wants = Wants::Prunes { dir: dir.clone() };
-                pending(WaitingStage::Sweeping { keys, dir }, wants)
+                pending(
+                    WaitingStage::Sweeping {
+                        keys,
+                        dir,
+                        skills_asked,
+                    },
+                    wants,
+                )
             }
             Offer::Rebase(rebases) => {
                 let (resolves, dir, branch) = rebases.asked();
@@ -3070,6 +3076,7 @@ impl InteractiveMenu {
                                 keys,
                                 dir,
                                 count: plan.goes.len(),
+                                skills_asked,
                             },
                             wants,
                         )
@@ -3576,7 +3583,12 @@ impl WaitingMenu {
             context,
             stage,
         } = self;
-        let WaitingStage::Sweeping { keys, dir } = stage else {
+        let WaitingStage::Sweeping {
+            keys,
+            dir,
+            skills_asked,
+        } = stage
+        else {
             return Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
@@ -3595,7 +3607,7 @@ impl WaitingMenu {
                 number,
                 context,
                 stage: InteractiveStage::Swept { keys, dir, plan },
-                skills_asked: None,
+                skills_asked,
             }),
             Wants::Nothing,
         )
@@ -3607,7 +3619,13 @@ impl WaitingMenu {
             context,
             stage,
         } = self;
-        let WaitingStage::Pruning { keys, dir, .. } = stage else {
+        let WaitingStage::Pruning {
+            keys,
+            dir,
+            skills_asked,
+            ..
+        } = stage
+        else {
             return Did::Stays(
                 Menu::Waiting(WaitingMenu {
                     number,
@@ -3622,7 +3640,7 @@ impl WaitingMenu {
                 number,
                 context,
                 stage: InteractiveStage::Swept { keys, dir, plan },
-                skills_asked: None,
+                skills_asked,
             }),
             Wants::Nothing,
         )
@@ -6812,6 +6830,81 @@ mod tests {
             " finding skills…"
         );
         menu.found(CLAUDE, fifth, Ok(skills(&["tigerstyle"])));
+        assert_eq!(
+            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            " /tigerstyle  tigerstyle it"
+        );
+    }
+
+    #[test]
+    fn sweeping_and_pruning_preserve_skills_ask_id_monotonicity() {
+        let first = skills::AskId::first();
+        let second = first.next();
+        let third = second.next();
+        let (one, two) = (("one", 1, 5), ("two", 2, 5));
+
+        let (menu, _) = stays(opened(view_row(), Some('c')));
+        let (menu, wants) = stays(menu.key(&char('/')));
+        assert_eq!(
+            wants,
+            Wants::Skills {
+                dir: main_dir(),
+                agent: CLAUDE,
+                ask: first,
+            }
+        );
+
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Esc)));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(&char('w')));
+        let (waiting, _) = waits(menu.key(&char('m')));
+        let (menu, _) = stays(waiting.swept(Ok(merged_plan(&[one, two]))));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(&char('c')));
+        let (mut menu, wants) = stays(menu.key(&char('/')));
+        assert_eq!(
+            wants,
+            Wants::Skills {
+                dir: main_dir(),
+                agent: CLAUDE,
+                ask: second,
+            },
+            "swept roundtrip keeps skills_asked monotonic on the same MenuId"
+        );
+        menu.found(CLAUDE, first, Err("stale before sweep".to_owned()));
+        assert_eq!(
+            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            " finding skills…"
+        );
+
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Esc)));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(&char('w')));
+        let (waiting, _) = waits(menu.key(&char('m')));
+        let (menu, _) = stays(waiting.swept(Ok(merged_plan(&[one, two]))));
+        let (waiting, _) = waits(menu.key(&char('y')));
+        let (menu, _) = stays(waiting.changed(merged_plan(&[one])));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
+        let (menu, _) = stays(menu.key(&char('c')));
+        let (mut menu, wants) = stays(menu.key(&char('/')));
+        assert_eq!(
+            wants,
+            Wants::Skills {
+                dir: main_dir(),
+                agent: CLAUDE,
+                ask: third,
+            },
+            "pruning changed roundtrip keeps skills_asked monotonic on the same MenuId"
+        );
+        menu.found(CLAUDE, first, Err("stale before prune".to_owned()));
+        menu.found(CLAUDE, second, Err("stale from before prune".to_owned()));
+        assert_eq!(
+            text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
+            " finding skills…"
+        );
+        menu.found(CLAUDE, third, Ok(skills(&["tigerstyle"])));
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[2],
             " /tigerstyle  tigerstyle it"
