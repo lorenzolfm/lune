@@ -25,6 +25,7 @@ use libghostty_vt::terminal::ScrollViewport;
 use libghostty_vt::{Error, RenderState, Terminal};
 use lune_protocol::CLIPBOARD_BYTES_MAX;
 use lune_protocol::clipboard::ClipboardText;
+pub use lune_protocol::grapheme::Grapheme;
 
 pub use libghostty_vt::color::Rgb as RgbColor;
 pub use libghostty_vt::render::CursorVisualStyle as CursorShape;
@@ -65,8 +66,8 @@ pub const SCROLLBACK_BYTES_NONE: usize = 0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Glyph {
     Blank,
-    Narrow(String),
-    Wide(String),
+    Narrow(Grapheme),
+    Wide(Grapheme),
 }
 
 impl Glyph {
@@ -829,21 +830,15 @@ fn line(
         );
         spacer_owed = wide == CellWide::Wide;
         let glyph = match wide {
-            CellWide::Narrow => {
-                text.retain(|character| !character.is_control());
-                if text.is_empty() {
-                    CellGlyph::One(Glyph::Blank)
-                } else {
-                    CellGlyph::One(Glyph::Narrow(text))
-                }
-            }
+            CellWide::Narrow => match Grapheme::sanitized(text) {
+                None => CellGlyph::One(Glyph::Blank),
+                Some(grapheme) => CellGlyph::One(Glyph::Narrow(grapheme)),
+            },
             CellWide::Wide => {
                 assert!(!text.is_empty(), "a wide cell that shows nothing");
-                text.retain(|character| !character.is_control());
-                if text.is_empty() {
-                    CellGlyph::TwoBlanks
-                } else {
-                    CellGlyph::One(Glyph::Wide(text))
+                match Grapheme::sanitized(text) {
+                    None => CellGlyph::TwoBlanks,
+                    Some(grapheme) => CellGlyph::One(Glyph::Wide(grapheme)),
                 }
             }
             CellWide::SpacerTail => {
@@ -938,11 +933,11 @@ mod tests {
     }
 
     fn narrow(text: &str) -> Glyph {
-        Glyph::Narrow(text.to_owned())
+        Glyph::Narrow(Grapheme::new(text.to_owned()).unwrap())
     }
 
     fn wide(text: &str) -> Glyph {
-        Glyph::Wide(text.to_owned())
+        Glyph::Wide(Grapheme::new(text.to_owned()).unwrap())
     }
 
     #[test]
@@ -1798,7 +1793,7 @@ mod tests {
             match &cell.glyph {
                 Glyph::Blank => {}
                 Glyph::Narrow(text) | Glyph::Wide(text) => {
-                    assert_ne!(text, "");
+                    assert_ne!(text.as_str(), "");
                     assert!(
                         !text.chars().any(char::is_control),
                         "cell kept control character in {text:?}"
@@ -1811,17 +1806,9 @@ mod tests {
             cells[0].style.bg_color,
             StyleColor::Palette(index) if index.0 == 4
         ));
-        assert_eq!(cells[1].glyph, Glyph::Narrow("a".to_owned()));
-        assert!(
-            cells
-                .iter()
-                .any(|cell| cell.glyph == Glyph::Wide("中".to_owned()))
-        );
-        assert!(
-            cells
-                .iter()
-                .any(|cell| cell.glyph == Glyph::Wide("👍".to_owned()))
-        );
+        assert_eq!(cells[1].glyph, narrow("a"));
+        assert!(cells.iter().any(|cell| cell.glyph == wide("中")));
+        assert!(cells.iter().any(|cell| cell.glyph == wide("👍")));
         let wire = crate::frame::line_said(&drawn.view().lines()[0]);
         assert_eq!(wire.glyphs.len(), cells.len());
     }

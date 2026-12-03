@@ -1,6 +1,7 @@
 use lune_domain::mux::TerminalKey;
 pub use lune_domain::projects::layout::{SIDE_MAX, Side, Size};
 use lune_protocol::clipboard::ClipboardText;
+pub use lune_protocol::grapheme::{Grapheme, GraphemeError};
 
 use super::api;
 
@@ -25,26 +26,6 @@ pub(super) fn colours(foreground: Option<[u8; 3]>, background: Option<[u8; 3]>) 
     api::Colours {
         foreground: foreground.map(rgb),
         background: background.map(rgb),
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Grapheme(String);
-
-impl Grapheme {
-    pub fn new(grapheme: String) -> Result<Grapheme, String> {
-        if grapheme.is_empty() {
-            return Err("a glyph has no grapheme".to_owned());
-        }
-        if grapheme.chars().any(char::is_control) {
-            return Err(format!("the glyph {grapheme:?} has a control character"));
-        }
-        Ok(Grapheme(grapheme))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
     }
 }
 
@@ -197,9 +178,11 @@ fn glyph(glyph: api::Glyph) -> Result<Glyph, String> {
     let shows = match glyph.shows.ok_or("a glyph shows nothing")? {
         api::glyph::Shows::Blank(api::Blank {}) => Shows::Blank,
         api::glyph::Shows::Narrow(api::Narrow { grapheme }) => {
-            Shows::Narrow(Grapheme::new(grapheme)?)
+            Shows::Narrow(Grapheme::new(grapheme).map_err(|error| error.to_string())?)
         }
-        api::glyph::Shows::Wide(api::Wide { grapheme }) => Shows::Wide(Grapheme::new(grapheme)?),
+        api::glyph::Shows::Wide(api::Wide { grapheme }) => {
+            Shows::Wide(Grapheme::new(grapheme).map_err(|error| error.to_string())?)
+        }
     };
     Ok(Glyph {
         shows,
@@ -411,6 +394,12 @@ impl Frame {
     pub(super) fn heard(frame: api::Frame) -> Result<Frame, String> {
         let terminal = TerminalKey::read(frame.terminal)?;
         let size = size_heard("a frame", frame.size)?;
+        if frame.scrolled_back > frame.scrollback {
+            return Err(format!(
+                "a frame is {} lines back of the {} it keeps",
+                frame.scrolled_back, frame.scrollback
+            ));
+        }
         let rows = match frame.rows.ok_or("a frame has no rows")? {
             api::frame::Rows::Whole(api::Whole { lines }) => {
                 if lines.len() != usize::from(size.rows.get()) {
@@ -666,6 +655,21 @@ mod tests {
                 .unwrap_err()
                 .contains("control character")
         );
+        let past_scrollback = api::Frame {
+            scrolled_back: 4,
+            scrollback: 3,
+            ..frame(
+                1,
+                vec![api::Line {
+                    glyphs: vec![narrow("a")],
+                    ending: api::Ending::Here.into(),
+                }],
+            )
+        };
+        assert_eq!(
+            Frame::heard(past_scrollback).unwrap_err(),
+            "a frame is 4 lines back of the 3 it keeps"
+        );
     }
 
     #[test]
@@ -780,10 +784,11 @@ mod tests {
         assert!(
             Grapheme::new("\u{1b}[2J".to_owned())
                 .unwrap_err()
+                .to_string()
                 .contains("control character")
         );
         assert_eq!(
-            Grapheme::new(String::new()).unwrap_err(),
+            Grapheme::new(String::new()).unwrap_err().to_string(),
             "a glyph has no grapheme"
         );
     }

@@ -6,12 +6,13 @@ use std::num::NonZeroU16;
 use std::ops::RangeInclusive;
 use std::panic::{self, AssertUnwindSafe};
 
+use lune_protocol::grapheme::Grapheme;
 use lune_protocol::made::Made;
 
 use super::{Draw, Ending, Pushed, RgbColor, SCROLLBACK_BYTES_NONE, Screen, Since, Size, View};
 use crate::api;
 use crate::asked::{SIDE_MAX, TerminalKey};
-use crate::frame::{self, Flags};
+use crate::frame::{self, Flags, Scrollback};
 use crate::id::TerminalId;
 use crate::marks::RESUME_REPORTS_PER_TURN_MAX;
 
@@ -485,16 +486,68 @@ fn append_raw_bytes(rng: &mut Rng, out: &mut Vec<u8>) {
     assert_eq!(out.len() - start, count);
 }
 
+#[derive(Clone, Copy)]
+enum ChunkKind {
+    Dictionary,
+    DynamicCsi,
+    DynamicRegion,
+    RawBytes,
+}
+
+const CHUNK_WEIGHTS: &[ChunkKind] = &[
+    ChunkKind::Dictionary,
+    ChunkKind::Dictionary,
+    ChunkKind::Dictionary,
+    ChunkKind::Dictionary,
+    ChunkKind::Dictionary,
+    ChunkKind::Dictionary,
+    ChunkKind::Dictionary,
+    ChunkKind::DynamicCsi,
+    ChunkKind::DynamicRegion,
+    ChunkKind::RawBytes,
+];
+
+#[derive(Clone, Copy)]
+enum StepKind {
+    Write,
+    Draw,
+    Resize,
+    Scroll,
+    Auxiliary,
+}
+
+const STEP_WEIGHTS: &[StepKind] = &[
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Write,
+    StepKind::Draw,
+    StepKind::Draw,
+    StepKind::Draw,
+    StepKind::Draw,
+    StepKind::Draw,
+    StepKind::Resize,
+    StepKind::Resize,
+    StepKind::Scroll,
+    StepKind::Auxiliary,
+];
+
 fn build_write_payload(rng: &mut Rng, out: &mut Vec<u8>) {
     out.clear();
     let chunk_count = rng.range_usize(CHUNKS_PER_WRITE_MIN..=CHUNKS_PER_WRITE_MAX);
     for _ in 0..chunk_count {
-        match rng.below(10) {
-            0..=6 => out.extend_from_slice(rng.pick(DICTIONARY)),
-            7 => append_dynamic_csi(rng, out),
-            8 => append_dynamic_region(rng, out),
-            9 => append_raw_bytes(rng, out),
-            _ => unreachable!("rng.below(10) stays in 0..10"),
+        match *rng.pick(CHUNK_WEIGHTS) {
+            ChunkKind::Dictionary => out.extend_from_slice(rng.pick(DICTIONARY)),
+            ChunkKind::DynamicCsi => append_dynamic_csi(rng, out),
+            ChunkKind::DynamicRegion => append_dynamic_region(rng, out),
+            ChunkKind::RawBytes => append_raw_bytes(rng, out),
         }
         if out.len() >= WRITE_BYTES_MAX {
             out.truncate(WRITE_BYTES_MAX);
@@ -552,21 +605,11 @@ fn validate_wire_line(line: &api::Line, columns: u16) -> Result<(), String> {
         let width = match shows {
             api::glyph::Shows::Blank(api::Blank {}) => 1,
             api::glyph::Shows::Narrow(api::Narrow { grapheme }) => {
-                if grapheme.is_empty() {
-                    return Err("narrow glyph has empty grapheme".to_owned());
-                }
-                if grapheme.chars().any(char::is_control) {
-                    return Err(format!("narrow glyph {grapheme:?} has a control char"));
-                }
+                Grapheme::new(grapheme.clone()).map_err(|error| error.to_string())?;
                 1
             }
             api::glyph::Shows::Wide(api::Wide { grapheme }) => {
-                if grapheme.is_empty() {
-                    return Err("wide glyph has empty grapheme".to_owned());
-                }
-                if grapheme.chars().any(char::is_control) {
-                    return Err(format!("wide glyph {grapheme:?} has a control char"));
-                }
+                Grapheme::new(grapheme.clone()).map_err(|error| error.to_string())?;
                 2
             }
         };
@@ -591,46 +634,41 @@ fn validate_wire_line(line: &api::Line, columns: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_frame(previous: Option<&api::Frame>, frame: &api::Frame) -> Result<api::Frame, String> {
-    let terminal = frame.terminal.ok_or("frame has no terminal")?;
-    if terminal.id == 0 {
-        return Err("frame terminal id is zero".to_owned());
-    }
-    if terminal.made_at.is_none() {
-        return Err("frame terminal has no made_at timestamp".to_owned());
-    }
+#[derive(Clone, Debug, PartialEq)]
+struct AssembledFrame {
+    terminal: TerminalKey,
+    size: Size,
+    lines: Vec<api::Line>,
+    cursor: Option<api::Cursor>,
+    clusters: bool,
+    mouse_tracking: bool,
+    scrolled_back: u32,
+    scrollback: u32,
+}
+
+fn apply_frame(
+    previous: Option<&AssembledFrame>,
+    frame: &api::Frame,
+) -> Result<AssembledFrame, String> {
+    let terminal = TerminalKey::parse("frame.terminal", frame.terminal)
+        .map_err(|status| status.message().to_owned())?;
     if frame.scrolled_back > frame.scrollback {
         return Err(format!(
             "frame scrolled_back {} exceeds scrollback {}",
             frame.scrolled_back, frame.scrollback
         ));
     }
-    let size = frame.size.ok_or("frame has no size")?;
-    let columns = u16::try_from(size.columns).map_err(|_| "frame columns overflow u16")?;
-    let rows = u16::try_from(size.rows).map_err(|_| "frame rows overflow u16")?;
-    if columns < 1 {
-        return Err("frame columns is zero".to_owned());
-    }
-    if columns > SIDE_MAX {
-        return Err(format!("frame columns {columns} exceeds {SIDE_MAX}"));
-    }
-    if rows < 1 {
-        return Err("frame rows is zero".to_owned());
-    }
-    if rows > SIDE_MAX {
-        return Err(format!("frame rows {rows} exceeds {SIDE_MAX}"));
-    }
+    let size =
+        Size::parse("frame.size", frame.size).map_err(|status| status.message().to_owned())?;
+    let (columns, rows) = size.get();
     if let Some(cursor) = &frame.cursor {
-        if cursor.row >= size.rows {
-            return Err(format!(
-                "cursor row {} out of {} rows",
-                cursor.row, size.rows
-            ));
+        if cursor.row >= u32::from(rows) {
+            return Err(format!("cursor row {} out of {} rows", cursor.row, rows));
         }
-        if cursor.column >= size.columns {
+        if cursor.column >= u32::from(columns) {
             return Err(format!(
                 "cursor column {} out of {} columns",
-                cursor.column, size.columns
+                cursor.column, columns
             ));
         }
         let shape = api::CursorShape::try_from(cursor.shape)
@@ -655,19 +693,10 @@ fn apply_frame(previous: Option<&api::Frame>, frame: &api::Frame) -> Result<api:
         }
         api::frame::Rows::Changed(api::Changed { rows: changed }) => {
             let previous = previous.ok_or("changed frame arrived before any whole frame")?;
-            if previous.size != frame.size {
+            if previous.size != size {
                 return Err(format!(
-                    "changed frame size {:?} differs from previous {:?}",
-                    frame.size, previous.size
-                ));
-            }
-            let Some(api::frame::Rows::Whole(api::Whole { lines })) = previous.rows.as_ref() else {
-                return Err("previous assembled frame was not whole".to_owned());
-            };
-            if lines.len() != row_count {
-                return Err(format!(
-                    "previous frame has {} lines for {row_count} rows",
-                    lines.len()
+                    "changed frame size {size:?} differs from previous {:?}",
+                    previous.size
                 ));
             }
             if changed.len() > row_count {
@@ -676,7 +705,7 @@ fn apply_frame(previous: Option<&api::Frame>, frame: &api::Frame) -> Result<api:
                     changed.len()
                 ));
             }
-            let mut next = lines.clone();
+            let mut next = previous.lines.clone();
             let mut previous_index: Option<usize> = None;
             for row in changed {
                 let index = usize::try_from(row.index)
@@ -701,10 +730,10 @@ fn apply_frame(previous: Option<&api::Frame>, frame: &api::Frame) -> Result<api:
         }
     };
     assert_eq!(lines.len(), row_count);
-    Ok(api::Frame {
-        terminal: frame.terminal,
-        size: frame.size,
-        rows: Some(api::frame::Rows::Whole(api::Whole { lines })),
+    Ok(AssembledFrame {
+        terminal,
+        size,
+        lines,
         cursor: frame.cursor,
         clusters: frame.clusters,
         mouse_tracking: frame.mouse_tracking,
@@ -730,47 +759,38 @@ fn assert_view_lines_valid(view: &View, expected_size: Size) {
 
 struct Seen {
     view: View,
-    frame: api::Frame,
+    frame: AssembledFrame,
 }
 
-struct WatcherState {
-    draw: Option<Draw>,
-    seen: Option<Seen>,
+struct BottomSeen {
+    draw: Draw,
+    seen: Seen,
 }
 
-impl WatcherState {
-    fn empty() -> WatcherState {
-        WatcherState {
-            draw: None,
-            seen: None,
-        }
-    }
-}
-
-fn check_watcher_against_drawn(
+fn check_watcher_against_drawn<'w>(
     key: TerminalKey,
     drawn: &super::Drawn<'_>,
     whole_view: &View,
-    expected_whole: &api::Frame,
+    expected_whole: &AssembledFrame,
     flags: Flags,
-    watcher: &mut WatcherState,
-) {
-    assert_eq!(watcher.draw.is_some(), watcher.seen.is_some());
+    watcher: &'w mut Option<BottomSeen>,
+) -> &'w BottomSeen {
     let expected_size = whole_view.size();
-    let since = watcher
-        .draw
-        .map_or(Since::Whole, |before| drawn.since(before));
-    if let Some(seen) = &watcher.seen
-        && seen.view.size() != expected_size
-    {
-        assert_eq!(
-            since,
-            Since::Whole,
-            "a size change must produce Since::Whole"
-        );
-    }
+    let (since, previous_frame) = match watcher.as_ref() {
+        None => (Since::Whole, None),
+        Some(previous) => {
+            let since = drawn.since(previous.draw);
+            if previous.seen.view.size() != expected_size {
+                assert_eq!(
+                    since,
+                    Since::Whole,
+                    "a size change must produce Since::Whole"
+                );
+            }
+            (since, Some(&previous.seen.frame))
+        }
+    };
 
-    let previous_frame = watcher.seen.as_ref().map(|seen| &seen.frame);
     let incremental = frame::said(key, drawn.view(), &since, flags);
     let applied = apply_frame(previous_frame, &incremental)
         .expect("incremental bottom frame applies cleanly");
@@ -779,10 +799,10 @@ fn check_watcher_against_drawn(
         "changed-row frame applied over previous frame diverged from whole frame"
     );
 
-    if let Some(seen) = &watcher.seen {
-        let diff_since = drawn.view().since(&seen.view);
+    if let Some(previous) = watcher.as_ref() {
+        let diff_since = drawn.view().since(&previous.seen.view);
         let diff_frame = frame::said(key, drawn.view(), &diff_since, flags);
-        let applied_diff = apply_frame(Some(&seen.frame), &diff_frame)
+        let applied_diff = apply_frame(Some(&previous.seen.frame), &diff_frame)
             .expect("View::since bottom frame applies cleanly");
         assert_eq!(
             applied_diff, *expected_whole,
@@ -790,32 +810,34 @@ fn check_watcher_against_drawn(
         );
     }
 
-    watcher.draw = Some(drawn.draw());
-    watcher.seen = Some(Seen {
-        view: whole_view.clone(),
-        frame: applied,
-    });
+    watcher.insert(BottomSeen {
+        draw: drawn.draw(),
+        seen: Seen {
+            view: whole_view.clone(),
+            frame: applied,
+        },
+    })
 }
 
-fn check_bottom_frame(
+fn check_bottom_frame<'w>(
     key: TerminalKey,
     screen: &mut Screen,
     reference: &mut Screen,
-    watcher: &mut WatcherState,
-    lagging: Option<&mut WatcherState>,
-    scrolled: &WatcherState,
-) {
+    watcher: &'w mut Option<BottomSeen>,
+    lagging: Option<&mut Option<BottomSeen>>,
+    scrolled: Option<&Seen>,
+) -> &'w BottomSeen {
     assert_eq!(screen.size(), reference.size());
     let expected_size = screen.size();
+    let scrollback = screen.scrollback();
     let flags = Flags {
         clusters: screen.clusters(),
         tracks: screen.tracks_mouse(),
-        back: 0,
-        scrollback: screen.scrollback(),
+        scrollback: Scrollback::at_bottom(scrollback).expect("scrollback fits u32"),
     };
     assert_eq!(flags.clusters, reference.clusters());
     assert_eq!(flags.tracks, reference.tracks_mouse());
-    assert_eq!(flags.scrollback, reference.scrollback());
+    assert_eq!(scrollback, reference.scrollback());
 
     let drawn = screen.drawn().expect("screen draws cleanly");
     let whole_view = reference.whole().expect("reference reads whole view");
@@ -826,12 +848,15 @@ fn check_bottom_frame(
         "dirty-row view diverged from full-screen read"
     );
 
-    let expected_whole = frame::said(key, &whole_view, &Since::Whole, flags);
-    check_watcher_against_drawn(key, &drawn, &whole_view, &expected_whole, flags, watcher);
+    let expected_wire = frame::said(key, &whole_view, &Since::Whole, flags);
+    let expected_whole =
+        apply_frame(None, &expected_wire).expect("whole bottom frame applies cleanly");
+    let updated =
+        check_watcher_against_drawn(key, &drawn, &whole_view, &expected_whole, flags, watcher);
     if let Some(lagging) = lagging {
         check_watcher_against_drawn(key, &drawn, &whole_view, &expected_whole, flags, lagging);
     }
-    if let Some(seen) = &scrolled.seen {
+    if let Some(seen) = scrolled {
         let return_since = drawn.view().since(&seen.view);
         let return_frame = frame::said(key, drawn.view(), &return_since, flags);
         let applied_return = apply_frame(Some(&seen.frame), &return_frame)
@@ -841,15 +866,15 @@ fn check_bottom_frame(
             "returning from scrollback frame diverged from whole frame"
         );
     }
+    updated
 }
 
 fn check_scrolled_frame(
     key: TerminalKey,
     screen: &mut Screen,
     back: usize,
-    watcher: &mut WatcherState,
+    watcher: &mut Option<Seen>,
 ) -> View {
-    assert!(watcher.draw.is_none());
     let scrollback = screen.scrollback();
     assert!(back > 0);
     assert!(back <= scrollback);
@@ -858,23 +883,24 @@ fn check_scrolled_frame(
     let flags = Flags {
         clusters: screen.clusters(),
         tracks: screen.tracks_mouse(),
-        back,
-        scrollback,
+        scrollback: Scrollback::scrolled(back, scrollback)
+            .expect("scrolled offset is within scrollback"),
     };
-    let since = watcher
-        .seen
-        .as_ref()
-        .map_or(Since::Whole, |before| view.since(&before.view));
-    let previous_frame = watcher.seen.as_ref().map(|seen| &seen.frame);
+    let (since, previous_frame) = match watcher.as_ref() {
+        None => (Since::Whole, None),
+        Some(before) => (view.since(&before.view), Some(&before.frame)),
+    };
     let incremental = frame::said(key, &view, &since, flags);
-    let expected_whole = frame::said(key, &view, &Since::Whole, flags);
+    let expected_wire = frame::said(key, &view, &Since::Whole, flags);
+    let expected_whole =
+        apply_frame(None, &expected_wire).expect("whole scrolled frame applies cleanly");
     let applied = apply_frame(previous_frame, &incremental)
         .expect("incremental scrolled frame applies cleanly");
     assert_eq!(
         applied, expected_whole,
         "scrolled changed-row frame diverged from whole frame"
     );
-    watcher.seen = Some(Seen {
+    *watcher = Some(Seen {
         view: view.clone(),
         frame: applied,
     });
@@ -1001,7 +1027,7 @@ impl Drop for SeedGuard {
     }
 }
 
-fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
+fn run_seed(seed: u64, steps: usize) -> (View, AssembledFrame) {
     assert!(steps > 0);
     assert!(steps <= STEPS_MAX);
     let mut rng = Rng::new(seed);
@@ -1019,9 +1045,9 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
 
     let mut screen = Screen::new(initial_size, scrollback_bytes).expect("screen created");
     let mut reference = Screen::new(initial_size, scrollback_bytes).expect("reference created");
-    let mut bottom = WatcherState::empty();
-    let mut lagging = WatcherState::empty();
-    let mut scrolled = WatcherState::empty();
+    let mut bottom: Option<BottomSeen> = None;
+    let mut lagging: Option<BottomSeen> = None;
+    let mut scrolled: Option<Seen> = None;
     let mut payload = Vec::with_capacity(WRITE_BYTES_MAX);
 
     check_bottom_frame(
@@ -1030,14 +1056,14 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
         &mut reference,
         &mut bottom,
         Some(&mut lagging),
-        &scrolled,
+        scrolled.as_ref(),
     );
 
     for step in 0..steps {
         guard.step = step;
         guard.size = screen.size();
-        match rng.below(20) {
-            0..=10 => {
+        match *rng.pick(STEP_WEIGHTS) {
+            StepKind::Write => {
                 build_write_payload(&mut rng, &mut payload);
                 if payload.len() >= 2 && rng.chance(1, 3) {
                     let split = rng.range_usize(1..=(payload.len() - 1));
@@ -1047,7 +1073,7 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
                     write_both(&mut screen, &mut reference, &payload);
                 }
             }
-            11..=15 => {
+            StepKind::Draw => {
                 let catch_up = rng.chance(1, 3).then_some(&mut lagging);
                 check_bottom_frame(
                     key,
@@ -1055,10 +1081,10 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
                     &mut reference,
                     &mut bottom,
                     catch_up,
-                    &scrolled,
+                    scrolled.as_ref(),
                 );
             }
-            16..=17 => {
+            StepKind::Resize => {
                 let next_size = fuzz_size(&mut rng);
                 let answers = screen.resize(next_size).expect("screen resize succeeds");
                 let reference_answers = reference
@@ -1069,7 +1095,7 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
                 assert_eq!(reference.size(), next_size);
                 assert_eq!(screen.scrollback(), reference.scrollback());
             }
-            18 => {
+            StepKind::Scroll => {
                 let scrollback = screen.scrollback();
                 assert_eq!(scrollback, reference.scrollback());
                 if scrollback > 0 {
@@ -1088,29 +1114,30 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
                         &mut reference,
                         &mut bottom,
                         catch_up,
-                        &scrolled,
+                        scrolled.as_ref(),
                     );
                 }
             }
-            19 => {
+            StepKind::Auxiliary => {
                 check_auxiliary_reads(&mut screen, &mut reference, &mut rng);
             }
-            _ => unreachable!("rng.below(20) stays in 0..20"),
         }
     }
 
     guard.step = steps;
     guard.size = screen.size();
-    check_bottom_frame(
+    let final_bottom = check_bottom_frame(
         key,
         &mut screen,
         &mut reference,
         &mut bottom,
         Some(&mut lagging),
-        &scrolled,
+        scrolled.as_ref(),
     );
-    let final_seen = bottom.seen.expect("final bottom view and frame recorded");
-    (final_seen.view, final_seen.frame)
+    (
+        final_bottom.seen.view.clone(),
+        final_bottom.seen.frame.clone(),
+    )
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {

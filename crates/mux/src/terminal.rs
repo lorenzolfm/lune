@@ -21,7 +21,7 @@ use tonic::Status;
 
 use crate::api;
 use crate::asked::{Colours, Dumped, Input, Size, TerminalKey};
-use crate::frame::{self, Flags};
+use crate::frame::{self, Flags, Scrollback};
 use crate::front;
 use crate::id::{ClientId, TerminalId};
 use crate::leader::Leader;
@@ -1583,21 +1583,28 @@ impl Thread {
         };
         for &index in &ready {
             let watcher = &mut self.watchers[index];
-            let flags = Flags {
-                clusters,
-                tracks,
-                back: watcher.back,
-                scrollback,
-            };
             let shown = watcher.shown.as_ref();
-            let (view, change) = if watcher.back == 0 {
+            let (flags, view, change) = if watcher.back == 0 {
+                let flags = Flags {
+                    clusters,
+                    tracks,
+                    scrollback: Scrollback::at_bottom(scrollback)
+                        .expect("a terminal's scrollback is counted in a u32"),
+                };
                 let drawn = drawn
                     .as_ref()
                     .expect("a drawn screen for each client at the bottom, drawn above");
                 let change = bottom_since(shown, flags, drawn)
                     .map(|since| (since, At::Bottom(drawn.draw())));
-                (drawn.view(), change)
+                (flags, drawn.view(), change)
             } else {
+                let flags = Flags {
+                    clusters,
+                    tracks,
+                    scrollback: Scrollback::scrolled(watcher.back, scrollback).expect(
+                        "a watcher's scrollback offset fits within the terminal's scrollback",
+                    ),
+                };
                 let view = &views
                     .iter()
                     .find(|(back, _)| *back == watcher.back)
@@ -1605,7 +1612,7 @@ impl Thread {
                     .1;
                 let change =
                     back_since(shown, flags, view).map(|since| (since, At::Back(view.clone())));
-                (view, change)
+                (flags, view, change)
             };
             let Some((since, at)) = change else {
                 watcher.owed = false;
@@ -1627,7 +1634,7 @@ impl Thread {
 }
 
 fn bottom_since(shown: Option<&Shown>, flags: Flags, drawn: &Drawn<'_>) -> Option<Since> {
-    assert_eq!(flags.back, 0);
+    assert_eq!(flags.scrollback.back(), 0);
     let Some(shown) = shown else {
         return Some(Since::Whole);
     };
@@ -1643,7 +1650,7 @@ fn bottom_since(shown: Option<&Shown>, flags: Flags, drawn: &Drawn<'_>) -> Optio
 }
 
 fn back_since(shown: Option<&Shown>, flags: Flags, view: &View) -> Option<Since> {
-    assert!(flags.back > 0);
+    assert!(flags.scrollback.back() > 0);
     let Some(shown) = shown else {
         return Some(Since::Whole);
     };

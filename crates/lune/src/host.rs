@@ -6393,7 +6393,9 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use lune_mux::screen::{CursorShape, Ending, Glyph, SCROLLBACK_BYTES_NONE, Screen, Size};
+    use lune_mux::screen::{
+        CursorShape, Ending, Glyph, Grapheme, SCROLLBACK_BYTES_NONE, Screen, Size,
+    };
     use ratatui::{TerminalOptions, Viewport};
 
     use super::*;
@@ -6656,7 +6658,10 @@ mod tests {
             }
         }
         assert!(held, "a frame is held until it is whole");
-        assert_eq!(glyph(&mut screen, 1, 1), Glyph::Narrow("⠙".to_owned()));
+        assert_eq!(
+            glyph(&mut screen, 1, 1),
+            Glyph::Narrow(Grapheme::new("⠙".to_owned()).unwrap())
+        );
     }
 
     #[test]
@@ -6672,7 +6677,10 @@ mod tests {
         put_back(&mut put).unwrap();
         screen.write(&put).unwrap();
         assert!(!screen.syncs(), "the frame is shown");
-        assert_eq!(glyph(&mut screen, 0, 0), Glyph::Narrow("⠙".to_owned()));
+        assert_eq!(
+            glyph(&mut screen, 0, 0),
+            Glyph::Narrow(Grapheme::new("⠙".to_owned()).unwrap())
+        );
         let unset = cursor_style_shown(&mut emulated(20, 4));
         assert_eq!(cursor_style_shown(&mut screen), unset);
     }

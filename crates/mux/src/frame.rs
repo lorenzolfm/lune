@@ -5,11 +5,47 @@ use crate::screen::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scrollback {
+    back: u32,
+    total: u32,
+}
+
+impl Scrollback {
+    #[must_use]
+    pub fn new(back: usize, total: usize) -> Option<Self> {
+        let back = u32::try_from(back).ok()?;
+        let total = u32::try_from(total).ok()?;
+        (back <= total).then_some(Self { back, total })
+    }
+
+    #[must_use]
+    pub fn at_bottom(total: usize) -> Option<Self> {
+        let total = u32::try_from(total).ok()?;
+        Some(Self { back: 0, total })
+    }
+
+    #[must_use]
+    pub fn scrolled(back: usize, total: usize) -> Option<Self> {
+        let scrollback = Self::new(back, total)?;
+        (scrollback.back > 0).then_some(scrollback)
+    }
+
+    #[must_use]
+    pub fn back(self) -> u32 {
+        self.back
+    }
+
+    #[must_use]
+    pub fn total(self) -> u32 {
+        self.total
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Flags {
     pub clusters: bool,
     pub tracks: bool,
-    pub back: usize,
-    pub scrollback: usize,
+    pub scrollback: Scrollback,
 }
 
 #[must_use]
@@ -36,8 +72,6 @@ pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> 
             lines: view.lines().iter().map(line_said).collect(),
         }),
     };
-    let count =
-        |count: usize| u32::try_from(count).expect("a terminal's scrollback is counted in a u32");
     api::Frame {
         terminal: Some(terminal.said()),
         size: Some(size.said()),
@@ -45,8 +79,8 @@ pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> 
         cursor: view.cursor().map(cursor_said),
         clusters: flags.clusters,
         mouse_tracking: flags.tracks,
-        scrolled_back: count(flags.back),
-        scrollback: count(flags.scrollback),
+        scrolled_back: flags.scrollback.back(),
+        scrollback: flags.scrollback.total(),
     }
 }
 
@@ -66,20 +100,12 @@ pub fn line_said(line: &Line) -> api::Line {
 fn glyph_said(cell: &Cell) -> api::Glyph {
     let shows = match &cell.glyph {
         Glyph::Blank => api::glyph::Shows::Blank(api::Blank {}),
-        Glyph::Narrow(grapheme) => {
-            assert_ne!(grapheme, "");
-            assert!(!grapheme.chars().any(char::is_control));
-            api::glyph::Shows::Narrow(api::Narrow {
-                grapheme: grapheme.clone(),
-            })
-        }
-        Glyph::Wide(grapheme) => {
-            assert_ne!(grapheme, "");
-            assert!(!grapheme.chars().any(char::is_control));
-            api::glyph::Shows::Wide(api::Wide {
-                grapheme: grapheme.clone(),
-            })
-        }
+        Glyph::Narrow(grapheme) => api::glyph::Shows::Narrow(api::Narrow {
+            grapheme: grapheme.as_str().to_owned(),
+        }),
+        Glyph::Wide(grapheme) => api::glyph::Shows::Wide(api::Wide {
+            grapheme: grapheme.as_str().to_owned(),
+        }),
     };
     let style = (cell.style != Style::default()).then(|| style_said(&cell.style));
     api::Glyph {
@@ -138,5 +164,28 @@ fn cursor_said(cursor: Cursor) -> api::Cursor {
         column: cursor.column.into(),
         shape: shape.into(),
         blinking: cursor.blinking,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Scrollback;
+
+    #[test]
+    fn scrollback_rejects_back_beyond_total_and_overflow() {
+        assert_eq!(Scrollback::new(4, 3), None);
+        assert_eq!(Scrollback::scrolled(0, 3), None);
+        assert_eq!(Scrollback::scrolled(4, 3), None);
+        if usize::BITS > u32::BITS {
+            let over = usize::try_from(u32::MAX).unwrap() + 1;
+            assert_eq!(Scrollback::at_bottom(over), None);
+            assert_eq!(Scrollback::new(0, over), None);
+        }
+
+        let bottom = Scrollback::at_bottom(10).unwrap();
+        assert_eq!((bottom.back(), bottom.total()), (0, 10));
+
+        let scrolled = Scrollback::scrolled(5, 10).unwrap();
+        assert_eq!((scrolled.back(), scrolled.total()), (5, 10));
     }
 }

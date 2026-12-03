@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use lune_protocol::grapheme::Grapheme;
 use lune_protocol::moonlight;
 use lune_protocol::mux::v1 as mux;
 use tokio::runtime::Handle;
@@ -365,16 +366,6 @@ impl Open {
     }
 }
 
-fn grapheme(grapheme: String) -> Result<String, String> {
-    if grapheme.is_empty() {
-        return Err("a glyph has no grapheme".to_owned());
-    }
-    if grapheme.chars().any(char::is_control) {
-        return Err(format!("the glyph {grapheme:?} has a control character"));
-    }
-    Ok(grapheme)
-}
-
 fn row(line: mux::Line, width: u16) -> Result<Row, String> {
     let ending = mux::Ending::try_from(line.ending).unwrap_or(mux::Ending::Unspecified);
     let blank_end = match ending {
@@ -391,8 +382,18 @@ fn row(line: mux::Line, width: u16) -> Result<Row, String> {
         let look = Look::of(glyph.style.as_ref())?;
         let (text, glyph_width) = match glyph.shows.ok_or("a glyph shows nothing")? {
             mux::glyph::Shows::Blank(mux::Blank {}) => (" ".to_owned(), 1),
-            mux::glyph::Shows::Narrow(mux::Narrow { grapheme: given }) => (grapheme(given)?, 1),
-            mux::glyph::Shows::Wide(mux::Wide { grapheme: given }) => (grapheme(given)?, 2),
+            mux::glyph::Shows::Narrow(mux::Narrow { grapheme: given }) => (
+                Grapheme::new(given)
+                    .map_err(|error| error.to_string())?
+                    .into_string(),
+                1,
+            ),
+            mux::glyph::Shows::Wide(mux::Wide { grapheme: given }) => (
+                Grapheme::new(given)
+                    .map_err(|error| error.to_string())?
+                    .into_string(),
+                2,
+            ),
         };
         let past = column
             .checked_add(glyph_width)
