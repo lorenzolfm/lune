@@ -9,7 +9,7 @@ use lune::step::ACTING_DIVIDER;
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowRegistry, FlowSpec, PauseReason,
-    STEP_SAID_BYTES_MAX, StepFailure, TerminalExit,
+    STEP_SAID_BYTES_MAX, StepFailure, StepLimitsUpdate, TerminalExit,
 };
 use lune_domain::projects::{ViewId, WorktreeId};
 use rustix::fs::{Mode, OFlags};
@@ -387,12 +387,14 @@ fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap
 #[test]
 fn a_step_whose_agent_prints_nothing_ends_at_its_idle_limit_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
+    let failure_out = dir.path().join("failure.json");
     let body = "#!/bin/sh\n\
         printf '%s\\n' '{\"type\":\"system\",\"session_id\":\"s-1\"}'\n\
         exec sleep 300\n";
     write_script(dir.path(), "claude", body);
     let mut child = step_command(dir.path(), "claude")
-        .args(["--idle-secs", "1"])
+        .args(["--idle-secs", "1", "--failure-out"])
+        .arg(&failure_out)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -403,6 +405,12 @@ fn a_step_whose_agent_prints_nothing_ends_at_its_idle_limit_and_says_so() {
     assert!(
         stdout.contains("claude was idle: it printed nothing for 1s"),
         "{stdout}"
+    );
+    assert_eq!(
+        luned::flows::store::read_step_failure(&failure_out).unwrap(),
+        Some(StepFailure::Idle {
+            limit_secs: NonZeroU64::MIN
+        })
     );
 }
 
@@ -744,4 +752,204 @@ fn invalid_pi_session_flags_fail_cleanly_at_cli_boundary() {
         stderr.contains("--pi-session is only valid with --harness pi"),
         "{stderr}"
     );
+}
+
+#[test]
+fn a_step_runs_past_its_limit_and_resumes_the_same_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls_log = dir.path().join("calls.log");
+    let session_out = dir.path().join("session.id");
+    let failure_out = dir.path().join("failure.json");
+    let body = format!(
+        "#!/bin/sh\n\
+         echo \"$*\" >> \"{}\"\n\
+         case \"$*\" in\n\
+           *--resume*)\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-timeout\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Finished after resume.\"}}]}} }}'\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done\"}}'\n\
+             ;;\n\
+           *)\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-timeout\"}}'\n\
+             exec sleep 300\n\
+             ;;\n\
+         esac\n",
+        calls_log.display()
+    );
+    write_script(dir.path(), "claude", &body);
+
+    let mut first = step_command(dir.path(), "claude")
+        .args(["--timeout-secs", "1", "--session-out"])
+        .arg(&session_out)
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = lune_waits::ended("the step runs past its 1s limit", &mut first);
+    assert!(!status.success());
+    let session = luned::flows::store::read_session_out(&session_out)
+        .unwrap()
+        .expect("turn 1 wrote its session id before timing out");
+    assert_eq!(session.as_str(), "sess-timeout");
+    let failure = luned::flows::store::read_step_failure(&failure_out).unwrap();
+    assert_eq!(
+        failure,
+        Some(StepFailure::TimedOut {
+            limit_secs: NonZeroU64::MIN
+        })
+    );
+
+    let worktree = WorktreeId::of(1).unwrap();
+    let step_view = ViewId::of(7).unwrap();
+    let mut flows = FlowRegistry::default();
+    flows
+        .start(
+            worktree,
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view });
+    flows.handle(
+        worktree,
+        FlowEvent::SessionCaptured {
+            view: step_view,
+            session_id: session.as_str().to_owned(),
+        },
+    );
+    let alerts = flows.handle(
+        worktree,
+        FlowEvent::TerminalExited {
+            view: step_view,
+            exit: TerminalExit::Code(1),
+            failure,
+        },
+    );
+    let said = "tigerstyle ran past its 1s limit; resume to continue the same session, or retry to start over";
+    let [FlowEffect::Alert { detail, .. }] = alerts.as_slice() else {
+        panic!("the paused flow alerts once: {alerts:?}");
+    };
+    assert_eq!(detail, said);
+    let summary = flows.summary(worktree).unwrap();
+    assert_eq!(summary.detail.as_deref(), Some(said));
+    assert_eq!(summary.controls.first(), Some(&FlowControl::Resume));
+
+    let raised = flows
+        .set_step_limits(worktree, StepLimitsUpdate::of(Some(60), Some(60)).unwrap())
+        .unwrap();
+    let resumed_effects = flows.control(worktree, FlowControl::Resume, 10).unwrap();
+    let [
+        FlowEffect::OpenUnattendedStage {
+            resume_session: Some(resumed_session),
+            limits,
+            ..
+        },
+    ] = resumed_effects.as_slice()
+    else {
+        panic!("resuming opens the same session: {resumed_effects:?}");
+    };
+    assert_eq!(resumed_session.as_str(), "sess-timeout");
+    assert_eq!(*limits, raised);
+
+    let resumed = step_command(dir.path(), "claude")
+        .args([
+            "--resume",
+            resumed_session.as_str(),
+            "--timeout-secs",
+            &limits.timeout.secs().to_string(),
+            "--idle-secs",
+            &limits.idle.secs().to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&resumed.stderr),
+        String::from_utf8_lossy(&resumed.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(stdout.contains("Finished after resume."), "{stdout}");
+    let calls = fs::read_to_string(&calls_log).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 2, "{calls}");
+    assert!(!lines[0].contains("--resume"), "{calls}");
+    assert!(lines[1].contains("--resume sess-timeout"), "{calls}");
+}
+
+#[test]
+fn a_step_resumes_existing_sessions_for_agy_and_pi_and_refuses_bad_resume_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let agy_log = dir.path().join("agy.log");
+    write_script(
+        dir.path(),
+        "agy",
+        &format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> \"{}\"\n\
+             printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-99\"}}'\n\
+             printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-99\",\"status\":\"SUCCESS\",\"response\":\"ok\"}}}}'\n",
+            agy_log.display()
+        ),
+    );
+    let agy_out = step_command(dir.path(), "agy")
+        .args(["--resume", "conv-99"])
+        .output()
+        .unwrap();
+    assert!(agy_out.status.success());
+    assert!(
+        fs::read_to_string(&agy_log)
+            .unwrap()
+            .contains("--resume conv-99")
+    );
+
+    let pi_log = dir.path().join("pi.log");
+    let pi_session = dir.path().join("existing.jsonl");
+    let pi_session_out = dir.path().join("pi-session.out");
+    write_script(
+        dir.path(),
+        "pi",
+        &format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> \"{}\"\n\
+             printf '%s\\n' '{{\"type\":\"session\",\"version\":3,\"id\":\"pi-internal\",\"cwd\":\"/w\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"agent_settled\",\"aborted\":false}}'\n",
+            pi_log.display()
+        ),
+    );
+    let pi_out = step_command(dir.path(), "pi")
+        .arg("--resume")
+        .arg(&pi_session)
+        .arg("--session-out")
+        .arg(&pi_session_out)
+        .output()
+        .unwrap();
+    assert!(pi_out.status.success());
+    assert!(
+        fs::read_to_string(&pi_log)
+            .unwrap()
+            .contains(&format!("--session {}", pi_session.display()))
+    );
+    assert_eq!(
+        fs::read_to_string(&pi_session_out).unwrap().trim(),
+        pi_session.to_string_lossy()
+    );
+
+    for bad in ["   ", "-flag"] {
+        let output = step_command(dir.path(), "claude")
+            .arg(format!("--resume={bad}"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--resume"), "{stderr}");
+    }
+    let both = step_command(dir.path(), "pi")
+        .args(["--pi-session", "/tmp/a.jsonl", "--resume", "/tmp/b.jsonl"])
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
 }

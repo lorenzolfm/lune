@@ -17562,6 +17562,7 @@ mod tests {
             active_view: None,
             resume_session: None,
             controls,
+            step_limits: None,
         };
         let mut sidebar = own_two_sessions();
         sidebar.edit(|state| {
@@ -17688,6 +17689,7 @@ mod tests {
             active_view: None,
             resume_session: None,
             controls: vec![FlowControl::Resume, FlowControl::Abort],
+            step_limits: None,
         };
         assert_eq!(
             flow_line_text(&taken),

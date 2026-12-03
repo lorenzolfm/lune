@@ -222,3 +222,211 @@ fn taking_over_a_review_skill_step_reports_its_step_and_skill() {
 
     said(&lune(&owned.host, &feat, &["flow", "abort"]));
 }
+
+#[test]
+fn taking_over_a_step_and_resuming_starts_the_next_stage_not_the_same_one() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (main, feat) = (clone.join("main"), clone.join("feat"));
+    said(&lune(&owned.host, &main, &["start", "feat"]));
+
+    let calls = scratch.join("calls.log");
+    let body = format!(
+        "printf '%s\\n' \"$*\" | tr '\\n' ' ' >> '{calls}'\n\
+         printf '\\n' >> '{calls}'\n\
+         case \"$*\" in\n\
+           *tigerstyle*)\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-tiger\"}}'\n\
+             exec sleep 120\n\
+             ;;\n\
+           *)\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-other\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}'\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n\
+             ;;\n\
+         esac\n",
+        calls = calls.display()
+    );
+    script(&owned.host.bin().join("claude"), &body);
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[flows.two]\nstages = [\"implement\", \"/tigerstyle\", \"/make-illegal-states-unrepresentable\", \"land\"]\n",
+    )
+    .unwrap();
+    let dir = feat.display().to_string();
+    let flow_said = |what: &str| format!("flow {dir}: {what}");
+
+    said(&lune(
+        &owned.host,
+        &feat,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "two",
+            "--harness",
+            "claude",
+            "--prompt",
+            "fix it",
+        ],
+    ));
+    eventually("implement pauses without a pull request", || {
+        let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+        out.contains("status: no pull request").then_some(out)
+    });
+
+    said(&lune(&owned.host, &feat, &["flow", "skip"]));
+    eventually("tigerstyle starts and captures its session", || {
+        let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+        (out.contains("stage: 2/4 tigerstyle") && out.contains("session: sess-tiger"))
+            .then_some(out)
+    });
+
+    let taken = said(&lune(&owned.host, &feat, &["flow", "takeover"]));
+    assert!(taken.contains("stage: 2/4 tigerstyle"), "{taken}");
+    assert!(
+        taken.contains("stopping step 2/4 tigerstyle (skill tigerstyle) for takeover"),
+        "{taken}"
+    );
+    eventually(
+        "the stopped tigerstyle step ends and takeover opens",
+        || {
+            let log = logged(&owned.host);
+            if log.matches(&flow_said("the step in view ")).count() < 2 {
+                return None;
+            }
+            let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+            out.contains("you took over at step 2/4 tigerstyle (skill tigerstyle)")
+                .then_some(out)
+        },
+    );
+
+    said(&lune(&owned.host, &feat, &["flow", "resume"]));
+    eventually(
+        "resuming after takeover starts illegal-states, not tigerstyle",
+        || {
+            let log = logged(&owned.host);
+            log.contains(&flow_said(
+                "stage 3/4 illegal-states (skill make-illegal-states-unrepresentable)",
+            ))
+            .then_some(log)
+        },
+    );
+
+    let recorded = eventually("the next stage invokes claude", || {
+        let recorded = fs::read_to_string(&calls).ok()?;
+        recorded
+            .contains("make-illegal-states-unrepresentable")
+            .then_some(recorded)
+    });
+    let tiger_calls = recorded
+        .lines()
+        .filter(|line| line.contains("tigerstyle"))
+        .count();
+    assert_eq!(tiger_calls, 1, "tigerstyle did not rerun:\n{recorded}");
+
+    said(&lune(&owned.host, &feat, &["flow", "abort"]));
+}
+
+#[test]
+fn a_step_that_runs_past_its_limit_raises_its_limit_and_resumes_the_same_session() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (main, feat) = (clone.join("main"), clone.join("feat"));
+    said(&lune(&owned.host, &main, &["start", "feat"]));
+
+    let calls = scratch.join("calls.log");
+    let body = format!(
+        "printf '%s\\n' \"$*\" | tr '\\n' ' ' >> '{calls}'\n\
+         printf '\\n' >> '{calls}'\n\
+         case \"$*\" in\n\
+           *--resume*)\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-1006\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Finished same session.\"}}]}}}}'\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n\
+             ;;\n\
+           *)\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-1006\"}}'\n\
+             exec sleep 120\n\
+             ;;\n\
+         esac\n",
+        calls = calls.display()
+    );
+    script(&owned.host.bin().join("claude"), &body);
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[flows.short]\nstages = [\"implement\", \"/tigerstyle\", \"land\"]\nstep_timeout_secs = 30\nstep_idle_secs = 60\n",
+    )
+    .unwrap();
+    let dir = feat.display().to_string();
+    let flow_said = |what: &str| format!("flow {dir}: {what}");
+
+    said(&lune(
+        &owned.host,
+        &feat,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "short",
+            "--harness",
+            "claude",
+            "--prompt",
+            "fix it",
+        ],
+    ));
+    let refused_while_running = lune(&owned.host, &feat, &["flow", "limit", "120"]);
+    assert!(
+        !refused_while_running.status.success(),
+        "limit cannot change while running"
+    );
+
+    let paused = eventually("implement runs past its 30s limit", || {
+        let out = said(&lune(&owned.host, &feat, &["flow", "status"]));
+        out.contains("implement ran past its 30s limit")
+            .then_some(out)
+    });
+    assert!(
+        paused.contains("resume to continue the same session, or retry to start over"),
+        "{paused}"
+    );
+    assert!(paused.contains("session: sess-1006"), "{paused}");
+    assert!(paused.contains("limits: idle 1m, timeout 30s"), "{paused}");
+    assert!(paused.contains("next: lune flow resume"), "{paused}");
+
+    let raised = said(&lune(
+        &owned.host,
+        &main,
+        &["flow", "limit", &dir, "180", "--idle-secs", "120"],
+    ));
+    assert!(raised.contains("limits: idle 2m, timeout 3m"), "{raised}");
+
+    said(&lune(&owned.host, &feat, &["flow", "resume"]));
+    eventually("the resumed step finishes in the same session", || {
+        let log = logged(&owned.host);
+        (log.contains(&flow_said(
+            "step implement resumes session sess-1006: lune _step runs claude until it prints nothing for 120s, for at most 180s",
+        )) && log.contains(" ended with exit code 0; "))
+            .then_some(log)
+    });
+
+    let recorded = fs::read_to_string(&calls).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines.len(), 2, "{recorded}");
+    assert!(!lines[0].contains("--resume"), "{recorded}");
+    assert!(lines[1].contains("--resume sess-1006"), "{recorded}");
+
+    said(&lune(&owned.host, &feat, &["flow", "abort"]));
+}

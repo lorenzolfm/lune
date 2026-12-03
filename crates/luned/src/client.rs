@@ -999,6 +999,17 @@ impl Shared {
         .await
     }
 
+    pub async fn set_flow_limits(
+        &self,
+        answer: Answer,
+        request: api::SetFlowLimitsRequest,
+    ) -> Result<api::SetFlowLimitsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.set_flow_limits(request).await
+        })
+        .await
+    }
+
     pub async fn list_flows(
         &self,
         answer: Answer,
@@ -2309,6 +2320,13 @@ mod tests {
             &self,
             _: GrpcRequest<api::ControlFlowRequest>,
         ) -> Result<GrpcResponse<api::FlowStateResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn set_flow_limits(
+            &self,
+            _: GrpcRequest<api::SetFlowLimitsRequest>,
+        ) -> Result<GrpcResponse<api::SetFlowLimitsResponse>, Status> {
             Err(unserved())
         }
 

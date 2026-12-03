@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::FlowEntry;
+use lune_domain::flows::{FlowEntry, StepLimitsUpdate};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Holders, Opens, OwnedFolder, folder_has_one_worktree};
 use lune_domain::projects::{ProjectId, WorktreeId};
@@ -58,9 +58,9 @@ use crate::api::{
     ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
     MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
     PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest, ShowResponse,
-    StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
-    WaitingResponse,
+    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest,
+    TranscriptEndsResponse, WaitingRequest, WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -2022,6 +2022,49 @@ impl Daemon for Host {
         })
         .await??;
         Ok(Response::new(FlowStateResponse { flow: updated }))
+    }
+
+    async fn set_flow_limits(
+        &self,
+        request: Request<SetFlowLimitsRequest>,
+    ) -> Result<Response<SetFlowLimitsResponse>, Status> {
+        let SetFlowLimitsRequest {
+            on,
+            worktree,
+            step_timeout_secs,
+            step_idle_secs,
+        } = request.into_inner();
+        let worktree_id = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let update =
+            StepLimitsUpdate::of(step_timeout_secs, step_idle_secs).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .set_flow_limits(SetFlowLimitsRequest {
+                    on: None,
+                    worktree,
+                    step_timeout_secs,
+                    step_idle_secs,
+                })
+                .await;
+        }
+        let layouts = self.layouts.clone();
+        let flows = self.flows.clone();
+        let updated = blocking(move || -> Result<_, DaemonError> {
+            let folder = worktree_folder(&layouts, worktree_id)?;
+            let result = flows::ask(&flows, |answer| flows::Command::SetLimits {
+                worktree: worktree_id,
+                folder,
+                update,
+                answer,
+            })?;
+            result.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(SetFlowLimitsResponse {
+            flow: Some(updated),
+        }))
     }
 
     async fn list_flows(

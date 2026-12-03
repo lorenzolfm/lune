@@ -771,7 +771,8 @@ fn worktree_of(
 fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
     if let Some(status) = &said.status {
         return match status {
-            api::flow_summary::Status::Running(()) => Ok(FlowState::Running),
+            api::flow_summary::Status::Running(())
+            | api::flow_summary::Status::StoppingTakeOver(()) => Ok(FlowState::Running),
             api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowState::WaitingInteractive),
             api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowState::ConfirmMerge),
             api::flow_summary::Status::Paused(paused) => {
@@ -792,6 +793,9 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
     }
     if said.notice_dismissed && badge_kind != FlowBadgeKind::Paused {
         return Err("only a paused flow can have a dismissed notice".to_owned());
+    }
+    if said.stopping_for_take_over && (badge_kind != FlowBadgeKind::Running || said.taken_over) {
+        return Err("only a running flow can be stopping for take-over".to_owned());
     }
     if said.pause_reason.is_some() != (badge_kind == FlowBadgeKind::Paused)
         || said.pause_reason == Some(api::FlowPauseReason::Unspecified.into())
@@ -825,6 +829,9 @@ fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
         .is_some_and(|detail| detail.len() > lune_domain::flows::REASON_BYTES_MAX)
     {
         return Err("flow detail exceeds limit".to_owned());
+    }
+    if let Some(limits) = said.step_limits.as_ref() {
+        let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
     }
     let state = flow_state_of(said)?;
     if said.controls.len() > lune_domain::flows::FlowControl::ALL.len() {
@@ -1153,6 +1160,8 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             status: None,
+            step_limits: None,
+            stopping_for_take_over: false,
         }
     }
 
@@ -1964,6 +1973,8 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             status: None,
+            step_limits: None,
+            stopping_for_take_over: false,
         };
         let confirming = flow_of(&summary(api::FlowBadgeKind::ConfirmMerge)).unwrap();
         assert_eq!(confirming.state, FlowState::ConfirmMerge);
@@ -2053,9 +2064,28 @@ mod tests {
             }));
         assert!(flow_of(&structured_unspecified).is_err());
 
+        let mut stopping_take_over = summary(api::FlowBadgeKind::Running);
+        stopping_take_over.stopping_for_take_over = true;
+        assert_eq!(
+            flow_of(&stopping_take_over).unwrap().state,
+            FlowState::Running
+        );
+
+        let mut paused_stopping = summary(api::FlowBadgeKind::Paused);
+        paused_stopping.pause_reason = Some(api::FlowPauseReason::UserPaused.into());
+        paused_stopping.stopping_for_take_over = true;
+        assert!(flow_of(&paused_stopping).is_err());
+
         let mut control_label = summary(api::FlowBadgeKind::Running);
         control_label.stage_label = "\x07".to_owned();
         assert!(flow_of(&control_label).is_err());
+
+        let mut bad_limits = summary(api::FlowBadgeKind::Running);
+        bad_limits.step_limits = Some(api::FlowStepLimits {
+            timeout_secs: 0,
+            idle_secs: 60,
+        });
+        assert!(flow_of(&bad_limits).is_err());
 
         let mut future_pause = summary(api::FlowBadgeKind::Paused);
         future_pause.pause_reason = Some(999);
