@@ -16,7 +16,7 @@ use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::api::{self, mux_server};
-use crate::asked::{self, Dumped, Opens, Press, Size, Tag, TerminalKey, ViewerHeard};
+use crate::asked::{self, Dumped, Opens, Press, Size, TerminalKey, ViewerHeard};
 use crate::folder::Claim;
 use crate::id::ClientId;
 use crate::leader::GRACE;
@@ -41,7 +41,7 @@ const _: () = assert!(
 
 const HELLO_WAIT: Duration = Duration::from_secs(5);
 
-const MESSAGE_BYTES_MAX: usize = TYPED_BYTES_MAX;
+pub(crate) const MESSAGE_BYTES_MAX: usize = TYPED_BYTES_MAX;
 
 struct Service {
     mux: Arc<Mux>,
@@ -112,7 +112,7 @@ impl mux_server::Mux for Service {
     ) -> Answer<api::NewTerminalResponse> {
         let request = request.into_inner();
         let opens = Opens::parse("opens", request.opens)?;
-        let tag = Tag::parse("tag", request.tag)?;
+        let tag = asked::tag_heard("tag", request.tag)?;
         let size = Size::parse("size", request.size)?;
         let key = self.mux.new_terminal(opens, tag, size).await?;
         Ok(Response::new(api::NewTerminalResponse {
@@ -147,7 +147,7 @@ impl mux_server::Mux for Service {
         let request = request.into_inner();
         let key = TerminalKey::parse("terminal", request.terminal)?;
         self.mux
-            .tag_terminal(key, Tag::parse("tag", request.tag)?)?;
+            .tag_terminal(key, asked::tag_heard("tag", request.tag)?)?;
         Ok(Response::new(api::TagTerminalResponse {}))
     }
 

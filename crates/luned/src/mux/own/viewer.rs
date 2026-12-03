@@ -298,6 +298,40 @@ async fn hearing(
     }
 }
 
+pub(super) enum ViewerEvent {
+    Frame(Frame),
+    Copied(Copied),
+    Refused(String),
+    Closed(
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "validated at the wire boundary; viewer stream ignores closed events"
+            )
+        )]
+        TerminalKey,
+    ),
+}
+
+pub(super) fn to_viewer_heard(said: api::ToViewer) -> Result<ViewerEvent, String> {
+    match said.event {
+        Some(to_viewer::Event::Frame(frame)) => Frame::heard(frame)
+            .map(ViewerEvent::Frame)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        Some(to_viewer::Event::Copied(copied)) => Copied::heard(copied)
+            .map(ViewerEvent::Copied)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        Some(to_viewer::Event::Refused(api::Refused { reason })) => {
+            Ok(ViewerEvent::Refused(reason))
+        }
+        Some(to_viewer::Event::Closed(closed)) => TerminalKey::read(closed.terminal)
+            .map(ViewerEvent::Closed)
+            .map_err(|why| format!("lune-mux said what lune cannot read: {why}")),
+        None => Err("lune-mux said nothing to its viewer".to_owned()),
+    }
+}
+
 async fn stream(
     reach: &Reach,
     greeting: Greeting,
@@ -345,30 +379,24 @@ async fn stream(
                 continue;
             }
         };
-        match said.event {
-            Some(to_viewer::Event::Frame(frame)) => match Frame::heard(frame) {
-                Ok(frame) => match Arc::clone(frame_budget).acquire_owned().await {
-                    Ok(taken) => told(Seen::Frame(Framed { frame, taken })),
-                    Err(_closed) => return Err(Dropped),
-                },
-                Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
+        match to_viewer_heard(said) {
+            Ok(ViewerEvent::Frame(frame)) => match Arc::clone(frame_budget).acquire_owned().await {
+                Ok(taken) => told(Seen::Frame(Framed { frame, taken })),
+                Err(_closed) => return Err(Dropped),
             },
-            Some(to_viewer::Event::Copied(copied)) => match Copied::heard(copied) {
-                Ok(copied) => match Arc::clone(copy_budget).try_acquire_owned() {
-                    Ok(taken) => {
-                        pending_copy = None;
-                        told(Seen::Copied(HeldCopy { copied, taken }));
-                    }
-                    Err(TryAcquireError::NoPermits) => {
-                        pending_copy = Some(copied);
-                    }
-                    Err(TryAcquireError::Closed) => return Err(Dropped),
-                },
-                Err(why) => return Ok(format!("lune-mux said what lune cannot read: {why}")),
+            Ok(ViewerEvent::Copied(copied)) => match Arc::clone(copy_budget).try_acquire_owned() {
+                Ok(taken) => {
+                    pending_copy = None;
+                    told(Seen::Copied(HeldCopy { copied, taken }));
+                }
+                Err(TryAcquireError::NoPermits) => {
+                    pending_copy = Some(copied);
+                }
+                Err(TryAcquireError::Closed) => return Err(Dropped),
             },
-            Some(to_viewer::Event::Refused(api::Refused { reason })) => told(Seen::Refused(reason)),
-            Some(to_viewer::Event::Closed(_)) => {}
-            None => return Ok("lune-mux said nothing to its viewer".to_owned()),
+            Ok(ViewerEvent::Refused(reason)) => told(Seen::Refused(reason)),
+            Ok(ViewerEvent::Closed(_)) => {}
+            Err(why) => return Ok(why),
         }
     }
 }
@@ -455,6 +483,41 @@ mod tests {
             1,
             "the permit returns once take finishes"
         );
+    }
+
+    #[test]
+    fn a_closed_viewer_event_requires_a_valid_terminal_key() {
+        let key = TerminalKey {
+            id: NonZeroU32::MIN,
+            made: OwnMade::from_nanos(60),
+        };
+        let valid = super::api::ToViewer {
+            event: Some(super::to_viewer::Event::Closed(super::api::Closed {
+                terminal: Some(key.said()),
+            })),
+        };
+        assert!(matches!(
+            super::to_viewer_heard(valid),
+            Ok(super::ViewerEvent::Closed(heard)) if heard == key
+        ));
+        let missing = super::api::ToViewer {
+            event: Some(super::to_viewer::Event::Closed(super::api::Closed {
+                terminal: None,
+            })),
+        };
+        assert!(super::to_viewer_heard(missing).is_err());
+        let zero_id = super::api::ToViewer {
+            event: Some(super::to_viewer::Event::Closed(super::api::Closed {
+                terminal: Some(super::api::TerminalKey {
+                    id: 0,
+                    made_at: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }),
+            })),
+        };
+        assert!(super::to_viewer_heard(zero_id).is_err());
     }
 
     #[test]

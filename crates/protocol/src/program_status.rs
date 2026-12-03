@@ -417,7 +417,6 @@ impl ProgramStatuses {
     pub fn of_mux(
         raw: Option<mux::ProgramStatuses>,
         terminal_id: u32,
-        ended: bool,
     ) -> Result<(Self, Vec<String>), String> {
         let Some(raw) = raw else {
             return Ok((ProgramStatuses::default(), Vec::new()));
@@ -431,18 +430,6 @@ impl ProgramStatuses {
         let mut warnings = Vec::new();
         let root = match raw.root {
             Some(raw_root) => match ProgramStatus::of_mux(&raw_root) {
-                Ok(status)
-                    if ended
-                        && !matches!(
-                            status.phase,
-                            ProgramPhase::Done { .. } | ProgramPhase::Error { .. }
-                        ) =>
-                {
-                    warnings.push(format!(
-                        "terminal {terminal_id}'s ended root program status is non-terminal"
-                    ));
-                    None
-                }
                 Ok(status) => Some(status),
                 Err(why) => {
                     warnings.push(format!(
@@ -473,19 +460,6 @@ impl ProgramStatuses {
                 continue;
             };
             let status = match ProgramStatus::of_mux(&raw_status) {
-                Ok(status)
-                    if ended
-                        && !matches!(
-                            status.phase,
-                            ProgramPhase::Done { .. } | ProgramPhase::Error { .. }
-                        ) =>
-                {
-                    warnings.push(format!(
-                        "terminal {terminal_id}'s ended child program status {:?} is non-terminal",
-                        id.as_str()
-                    ));
-                    continue;
-                }
                 Ok(status) => status,
                 Err(why) => {
                     warnings.push(format!(
@@ -517,6 +491,17 @@ pub struct EndedProgramStatus {
 }
 
 impl EndedProgramStatus {
+    #[must_use]
+    pub fn from_status(status: ProgramStatus) -> Option<Self> {
+        let phase = status.phase.into_terminal()?;
+        Some(Self {
+            phase,
+            app: status.app,
+            title: status.title,
+            at: status.at,
+        })
+    }
+
     #[must_use]
     pub fn to_mux(&self) -> mux::ProgramStatus {
         let phase: ProgramPhase = self.phase.clone().into();
@@ -558,6 +543,41 @@ impl EndedProgramStatuses {
                 })
                 .collect(),
         })
+    }
+
+    pub fn of_mux(
+        raw: Option<mux::ProgramStatuses>,
+        terminal_id: u32,
+    ) -> Result<(Self, Vec<String>), String> {
+        let (parsed, mut warnings) = ProgramStatuses::of_mux(raw, terminal_id)?;
+        let root = match parsed.root {
+            Some(status) => {
+                if let Some(ended) = EndedProgramStatus::from_status(status) {
+                    Some(ended)
+                } else {
+                    warnings.push(format!(
+                        "terminal {terminal_id}'s ended root program status is non-terminal"
+                    ));
+                    None
+                }
+            }
+            None => None,
+        };
+        let mut children = Vec::with_capacity(parsed.children.len());
+        for child in parsed.children {
+            if let Some(status) = EndedProgramStatus::from_status(child.status) {
+                children.push(EndedChildProgramStatus {
+                    id: child.id,
+                    status,
+                });
+            } else {
+                warnings.push(format!(
+                    "terminal {terminal_id}'s ended child program status {:?} is non-terminal",
+                    child.id.as_str()
+                ));
+            }
+        }
+        Ok((EndedProgramStatuses { root, children }, warnings))
     }
 }
 

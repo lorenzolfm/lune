@@ -140,14 +140,23 @@ impl Line {
     }
 
     pub fn new(glyphs: Vec<Glyph>, ending: Ending, columns: Side) -> Result<Line, String> {
-        let taken: u32 = glyphs
+        let max = glyphs_max(columns, ending);
+        if glyphs.len() > max {
+            return Err(format!(
+                "a row of {columns} columns has {} glyphs",
+                glyphs.len()
+            ));
+        }
+        assert!(glyphs.len() <= max);
+        let taken = glyphs
             .iter()
-            .map(|glyph| u32::from(glyph.shows.columns()))
-            .sum();
-        let taken = taken + u32::from(ending == Ending::WrapsWide);
-        if taken != u32::from(columns.get()) {
+            .fold(usize::from(ending == Ending::WrapsWide), |total, glyph| {
+                total.saturating_add(usize::from(glyph.shows.columns()))
+            });
+        if taken != usize::from(columns.get()) {
             return Err(format!("a row of {columns} columns has glyphs of {taken}"));
         }
+        assert_eq!(taken, usize::from(columns.get()));
         Ok(Line {
             glyphs,
             ending,
@@ -165,13 +174,31 @@ impl Line {
                 return Err("a row of a frame does not say how it ends".into());
             }
         };
+        let max = glyphs_max(columns, ending);
+        if line.glyphs.len() > max {
+            return Err(format!(
+                "a row of {columns} columns has {} glyphs",
+                line.glyphs.len()
+            ));
+        }
+        assert!(line.glyphs.len() <= max);
         let glyphs = line
             .glyphs
             .into_iter()
             .map(glyph)
             .collect::<Result<Vec<_>, _>>()?;
-        Line::new(glyphs, ending, columns)
+        let parsed = Line::new(glyphs, ending, columns)?;
+        assert_eq!(parsed.columns(), columns);
+        Ok(parsed)
     }
+}
+
+fn glyphs_max(columns: Side, ending: Ending) -> usize {
+    let reserved = usize::from(ending == Ending::WrapsWide);
+    let max = usize::from(columns.get()) - reserved;
+    assert!(max <= usize::from(SIDE_MAX));
+    assert_eq!(max + reserved, usize::from(columns.get()));
+    max
 }
 
 fn glyph(glyph: api::Glyph) -> Result<Glyph, String> {
@@ -310,15 +337,23 @@ impl Frame {
         cursor: Option<Cursor>,
         tracks_mouse: bool,
     ) -> Result<Frame, String> {
+        let rows_max = usize::from(size.rows.get());
         let lines: Vec<&Line> = match &rows {
             Rows::Whole(lines) => {
-                if lines.len() != usize::from(size.rows.get()) {
+                if lines.len() != rows_max {
                     return Err(format!("a frame of {} rows has {}", size.rows, lines.len()));
                 }
                 lines.iter().collect()
             }
             Rows::Changed(rows) => {
-                let mut changed = vec![false; usize::from(size.rows.get())];
+                if rows.len() > rows_max {
+                    return Err(format!(
+                        "a frame of {} rows changes {}",
+                        size.rows,
+                        rows.len()
+                    ));
+                }
+                let mut changed = vec![false; rows_max];
                 for (index, _) in rows {
                     let Some(seen) = changed.get_mut(usize::from(*index)) else {
                         return Err(format!("a frame has no row {index}"));
@@ -340,12 +375,7 @@ impl Frame {
                 size.columns
             ));
         }
-        if let Some(cursor) = cursor
-            && (cursor.row >= size.rows.get() || cursor.column >= size.columns.get())
-        {
-            let at = format!("{}:{}", cursor.row, cursor.column);
-            return Err(format!("the cursor is off the frame, at {at}"));
-        }
+        let cursor = cursor_in_bounds(cursor, size)?;
         Ok(Frame {
             terminal,
             size,
@@ -411,22 +441,56 @@ impl Frame {
                 Rows::Whole(lines.collect::<Result<_, _>>()?)
             }
             api::frame::Rows::Changed(api::Changed { rows }) => {
-                let row = |row: api::Row| {
+                let rows_max = usize::from(size.rows.get());
+                if rows.len() > rows_max {
+                    return Err(format!(
+                        "a frame of {} rows changes {}",
+                        size.rows,
+                        rows.len()
+                    ));
+                }
+                let expected_count = rows.len();
+                assert!(expected_count <= rows_max);
+                let mut seen = vec![false; rows_max];
+                let mut changed = Vec::with_capacity(expected_count);
+                for row in rows {
                     let index = u16::try_from(row.index)
                         .ok()
-                        .filter(|it| *it < size.rows.get());
-                    let index = index.ok_or_else(|| format!("a frame has no row {}", row.index))?;
-                    Ok((index, Line::heard(row.line, size.columns)?))
-                };
-                Rows::Changed(rows.into_iter().map(row).collect::<Result<_, String>>()?)
+                        .filter(|it| *it < size.rows.get())
+                        .ok_or_else(|| format!("a frame has no row {}", row.index))?;
+                    if std::mem::replace(&mut seen[usize::from(index)], true) {
+                        return Err(format!("a frame changes row {index} twice"));
+                    }
+                    changed.push((index, Line::heard(row.line, size.columns)?));
+                }
+                assert_eq!(changed.len(), expected_count);
+                assert!(changed.len() <= rows_max);
+                Rows::Changed(changed)
             }
         };
         let cursor = frame
             .cursor
             .map(|cursor| cursor_heard(&cursor))
             .transpose()?;
-        Frame::new(terminal, size, rows, cursor, frame.mouse_tracking)
+        let cursor = cursor_in_bounds(cursor, size)?;
+        Ok(Frame {
+            terminal,
+            size,
+            rows,
+            cursor,
+            tracks_mouse: frame.mouse_tracking,
+        })
     }
+}
+
+fn cursor_in_bounds(cursor: Option<Cursor>, size: Size) -> Result<Option<Cursor>, String> {
+    if let Some(cursor) = cursor
+        && (cursor.row >= size.rows.get() || cursor.column >= size.columns.get())
+    {
+        let at = format!("{}:{}", cursor.row, cursor.column);
+        return Err(format!("the cursor is off the frame, at {at}"));
+    }
+    Ok(cursor)
 }
 
 fn cursor_heard(cursor: &api::Cursor) -> Result<Cursor, String> {
@@ -586,10 +650,24 @@ mod tests {
             index,
             line: Some(row.clone()),
         };
+        let too_many = api::Frame {
+            rows: Some(api::frame::Rows::Changed(api::Changed {
+                rows: vec![twice(0), twice(0)],
+            })),
+            ..frame(1, vec![row.clone()])
+        };
+        assert_eq!(
+            Frame::heard(too_many).unwrap_err(),
+            "a frame of 1 rows changes 2"
+        );
         let changed = api::Changed {
             rows: vec![twice(0), twice(0)],
         };
         let again = api::Frame {
+            size: Some(api::Size {
+                columns: 1,
+                rows: 2,
+            }),
             rows: Some(api::frame::Rows::Changed(changed)),
             ..frame(1, vec![row.clone()])
         };
@@ -772,9 +850,21 @@ mod tests {
         assert_eq!(none.unwrap_err(), "a frame of 1 rows has 0");
         let past = made(Rows::Changed(vec![(1, two.clone())]), None);
         assert_eq!(past.unwrap_err(), "a frame has no row 1");
-        let twice = made(
+        let too_many = made(
             Rows::Changed(vec![(0, two.clone()), (0, two.clone())]),
             None,
+        );
+        assert_eq!(too_many.unwrap_err(), "a frame of 1 rows changes 2");
+        let two_rows = Size {
+            columns: Side::new(2).unwrap(),
+            rows: Side::new(2).unwrap(),
+        };
+        let twice = Frame::new(
+            key(),
+            two_rows,
+            Rows::Changed(vec![(0, two.clone()), (0, two.clone())]),
+            None,
+            false,
         );
         assert_eq!(twice.unwrap_err(), "a frame changes row 0 twice");
         let off = made(Rows::Whole(vec![two]), cursor(2));

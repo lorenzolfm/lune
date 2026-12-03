@@ -1121,28 +1121,25 @@ fn spawned(
     let token =
         ResumeToken::generate().map_err(|error| failed("no resume token generated", error))?;
     let (spec, ends, extra_vars, resume_guard) = match &opens.launch {
-        Launch::Direct {
-            program,
-            args,
-            ends,
-        } => (
+        Launch::Direct { program, ends } => (
             SpawnSpec {
                 cwd: opens.cwd.clone(),
-                program: program.clone(),
-                args: args.clone(),
+                program: program.program().to_owned(),
+                args: program.args().to_vec(),
             },
             *ends,
             Vec::new(),
             None,
         ),
-        Launch::ResumeInShell {
-            shell,
-            kind,
-            resume,
-        } => {
-            let prep =
-                resume_exec::prepare(mux.runtime_dir.as_deref(), &opens.cwd, shell, *kind, resume)
-                    .map_err(Status::failed_precondition)?;
+        Launch::ResumeInShell { shell, resume } => {
+            let prep = resume_exec::prepare(
+                mux.runtime_dir.as_deref(),
+                &opens.cwd,
+                shell.path(),
+                shell.kind(),
+                resume,
+            )
+            .map_err(Status::failed_precondition)?;
             (prep.spec, Ends::Closes, prep.vars, Some(prep.guard))
         }
     };
@@ -1217,8 +1214,7 @@ pub(crate) mod tests {
     }
 
     fn script(script: &str, args: &[&str]) -> Opens {
-        let program = "/bin/sh".to_owned();
-        let args = ["-c", script]
+        let words: Vec<String> = ["/bin/sh", "-c", script]
             .iter()
             .chain(args)
             .map(|arg| (*arg).to_owned())
@@ -1226,20 +1222,18 @@ pub(crate) mod tests {
         Opens {
             cwd: cwd("/"),
             launch: Launch::Direct {
-                program,
-                args,
+                program: crate::asked::DirectProgram::parse("argv", words).unwrap(),
                 ends: Ends::Holds,
             },
         }
     }
 
     fn unstartable() -> Opens {
-        let program = "/nonexistent/program".to_owned();
+        let argv = vec!["/nonexistent/program".to_owned()];
         Opens {
             cwd: cwd("/"),
             launch: Launch::Direct {
-                program,
-                args: Vec::new(),
+                program: crate::asked::DirectProgram::parse("argv", argv).unwrap(),
                 ends: Ends::Holds,
             },
         }
@@ -1253,7 +1247,7 @@ pub(crate) mod tests {
     }
 
     fn tag() -> Tag {
-        Tag::parse("tag", b"t".to_vec()).unwrap()
+        Tag::parse(b"t".to_vec()).unwrap()
     }
 
     fn listed(mux: &Mux) -> Vec<u32> {
@@ -1616,8 +1610,11 @@ pub(crate) mod tests {
         let closing_opens = Opens {
             cwd: cwd("/"),
             launch: Launch::Direct {
-                program: "/bin/sh".to_owned(),
-                args: vec!["-c".to_owned(), "read x".to_owned()],
+                program: crate::asked::DirectProgram::parse(
+                    "argv",
+                    vec!["/bin/sh".to_owned(), "-c".to_owned(), "read x".to_owned()],
+                )
+                .unwrap(),
                 ends: Ends::Closes,
             },
         };

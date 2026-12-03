@@ -170,7 +170,7 @@ mod tests {
             made: OwnMade::from_nanos(5),
         };
         let terminal = server::Terminal {
-            tag: b"t".to_vec(),
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size,
             cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
             title: title.to_owned(),
@@ -183,8 +183,8 @@ mod tests {
                 }),
                 doing: None,
                 resumes: None,
+                statuses,
             },
-            statuses,
         };
         BTreeMap::from([(key, terminal)])
     }

@@ -1,4 +1,6 @@
 use std::io::ErrorKind;
+#[cfg(target_os = "macos")]
+use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -73,7 +75,7 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut opening = luned::program::alone(&mut opener)
+    let mut opening = detached(&mut opener)
         .spawn()
         .map_err(|error| match error.kind() {
             ErrorKind::NotFound => format!("{program} is not on the PATH"),
@@ -90,6 +92,16 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
         let _ = events.send(Event::Notice(Level::Error, why));
     });
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn detached(opener: &mut Command) -> &mut Command {
+    opener.process_group(0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detached(opener: &mut Command) -> &mut Command {
+    luned::program::alone(opener)
 }
 
 #[cfg(test)]
@@ -195,5 +207,21 @@ mod tests {
             !marker.exists(),
             "opener process must not spawn when no job slot is available"
         );
+    }
+
+    #[test]
+    fn detached_opener_runs_in_a_process_group_of_its_own() {
+        let mut sleeps = Command::new("sleep");
+        sleeps
+            .arg("10")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = detached(&mut sleeps).spawn().expect("sleep runs");
+        let pid = rustix::process::Pid::from_child(&child);
+        let group = rustix::process::getpgid(Some(pid));
+        child.kill().expect("sleep is killed");
+        child.wait().expect("sleep ends");
+        assert_eq!(group, Ok(pid));
     }
 }
