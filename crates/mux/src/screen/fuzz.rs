@@ -348,11 +348,10 @@ struct Rng {
 
 impl Rng {
     fn new(seed: u64) -> Rng {
-        let mut mixed = seed;
+        let mut counter = seed;
         let mut state = [0; 4];
         for slot in &mut state {
-            mixed = splitmix64(&mut mixed);
-            *slot = mixed;
+            *slot = splitmix64(&mut counter);
         }
         assert!(state != [0; 4], "splitmix64 produces non-zero state");
         Rng { state }
