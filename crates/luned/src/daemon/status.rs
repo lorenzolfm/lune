@@ -11,7 +11,7 @@ use crate::directory::Directory;
 use crate::flows;
 use crate::hardware;
 use crate::issues::Unfiled;
-use crate::layouts::{self, ShowEnded, ShowRefused, Unrooted};
+use crate::layouts::{self, HoldEnded, HoldRefused, ShowEnded, ShowRefused, Unrooted};
 use crate::links::{Branch, Unready};
 use crate::mux::Failure;
 use crate::mux::own::viewer::Unrelayed;
@@ -37,6 +37,8 @@ pub(crate) enum DaemonError {
     UnrootedWorktree(Unrooted<WorktreeId>),
     ShowRefused(ShowRefused),
     ShowEnded(ShowEnded),
+    HoldRefused(HoldRefused),
+    HoldEnded(HoldEnded),
     Projects(Failed),
     Unready(Unready),
     WorktreeUnopened(WorktreeUnopened),
@@ -54,7 +56,10 @@ impl DaemonError {
     #[must_use]
     pub(crate) fn code(&self) -> ErrorCode {
         match self {
+            DaemonError::HoldRefused(HoldRefused::HolderLeft) => ErrorCode::Cancelled,
+
             DaemonError::InvalidRequest(_)
+            | DaemonError::HoldEnded(HoldEnded::InvalidRequest(_))
             | DaemonError::Bridge(BridgeError::InvalidDestination(_))
             | DaemonError::UnsentBridge(UnsentBridge(BridgeError::InvalidDestination(_)))
             | DaemonError::Projects(Failed::Refused(_)) => ErrorCode::InvalidArgument,
@@ -66,6 +71,8 @@ impl DaemonError {
             | DaemonError::UnrootedWorktree(Unrooted::Unkept(_))
             | DaemonError::ShowRefused(ShowRefused::Unkept(_))
             | DaemonError::ShowEnded(ShowEnded::Unkept(_))
+            | DaemonError::HoldRefused(HoldRefused::Unkept(_) | HoldRefused::RunsInTerminal)
+            | DaemonError::HoldEnded(HoldEnded::Unkept(_))
             | DaemonError::Projects(Failed::NotKept(_) | Failed::Unwritten(_))
             | DaemonError::Unready(Unready::Failed(_))
             | DaemonError::Clone(CloneError::Failed(_))
@@ -79,6 +86,7 @@ impl DaemonError {
             DaemonError::UnrootedProject(Unrooted::Unknown(_))
             | DaemonError::UnrootedWorktree(Unrooted::Unknown(_))
             | DaemonError::ShowRefused(ShowRefused::UnknownWorktree(_))
+            | DaemonError::HoldRefused(HoldRefused::UnknownTerminal(_))
             | DaemonError::Projects(Failed::Gone(_))
             | DaemonError::Unready(Unready::Nowhere(_)) => ErrorCode::NotFound,
 
@@ -97,6 +105,7 @@ impl DaemonError {
             | DaemonError::TooManyBridgeStreams(_)
             | DaemonError::ShowRefused(ShowRefused::TooManyClients)
             | DaemonError::ShowEnded(ShowEnded::TooSlow)
+            | DaemonError::HoldRefused(HoldRefused::TooManyHolds)
             | DaemonError::Relay(Unrelayed::Full) => ErrorCode::ResourceExhausted,
 
             DaemonError::Core(CoreError::WatchTimedOut | CoreError::AnswerTimedOut) => {
@@ -156,6 +165,8 @@ impl fmt::Display for DaemonError {
             DaemonError::UnrootedWorktree(error) => write!(f, "{error}"),
             DaemonError::ShowRefused(error) => write!(f, "{error}"),
             DaemonError::ShowEnded(error) => write!(f, "{error}"),
+            DaemonError::HoldRefused(error) => write!(f, "{error}"),
+            DaemonError::HoldEnded(error) => write!(f, "{error}"),
             DaemonError::Projects(error) => write!(f, "{error}"),
             DaemonError::Unready(error) => write!(f, "{error}"),
             DaemonError::WorktreeUnopened(error) => write!(f, "{error}"),
@@ -675,6 +686,8 @@ daemon_error_from! {
     Unrooted<WorktreeId> => UnrootedWorktree,
     ShowRefused => ShowRefused,
     ShowEnded => ShowEnded,
+    HoldRefused => HoldRefused,
+    HoldEnded => HoldEnded,
     Failed => Projects,
     Unready => Unready,
     WorktreeUnopened => WorktreeUnopened,
@@ -932,6 +945,44 @@ mod tests {
                     "the client read too slowly, with {} answers unread",
                     layouts::ANSWERS_MAX
                 ),
+            ),
+            (
+                HoldRefused::HolderLeft.into(),
+                Code::Cancelled,
+                "the size holder left".to_owned(),
+            ),
+            (
+                HoldRefused::Unkept("locked".to_owned()).into(),
+                Code::FailedPrecondition,
+                "locked".to_owned(),
+            ),
+            (
+                HoldRefused::RunsInTerminal.into(),
+                Code::FailedPrecondition,
+                "lune runs in this terminal, so the phone cannot hold its size".to_owned(),
+            ),
+            (
+                HoldRefused::UnknownTerminal(std::num::NonZeroU32::new(7).unwrap()).into(),
+                Code::NotFound,
+                "no layout holds terminal 7".to_owned(),
+            ),
+            (
+                HoldRefused::TooManyHolds.into(),
+                Code::ResourceExhausted,
+                format!(
+                    "{} terminals are held at once, as many as may",
+                    layouts::SIZE_HOLDS_MAX
+                ),
+            ),
+            (
+                HoldEnded::Unkept("locked".to_owned()).into(),
+                Code::FailedPrecondition,
+                "locked".to_owned(),
+            ),
+            (
+                HoldEnded::InvalidRequest("a hello comes only first".to_owned()).into(),
+                Code::InvalidArgument,
+                "a hello comes only first".to_owned(),
             ),
             (
                 Failed::Refused("bad".to_owned()).into(),

@@ -53,13 +53,13 @@ use crate::api::{
     KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
     ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
     ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse,
-    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse,
-    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-    ShowRequest, ShowResponse, StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse,
-    WaitingRequest, WaitingResponse,
+    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
+    ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
+    MakeWorktreeResponse, PasteRequest, PasteResponse, PruneRequest, PruneResponse, PrunesRequest,
+    PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest, RebaseResponse,
+    ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest, ShowResponse,
+    StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
+    WaitingResponse,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -1509,7 +1509,7 @@ impl Daemon for Host {
             event: Some(Event::Hello(hello)),
         }) = heard.message().await?
         else {
-            return Err(Status::invalid_argument("the first word is no hello"));
+            return Err(InvalidRequest::new("the first word is no hello").into());
         };
         let Hello { on, terminal, size } = hello;
         if let Some((mut daemon, permit)) = self.bridged_held(on).await? {
@@ -1533,14 +1533,14 @@ impl Daemon for Host {
         }
         let terminal = terminal
             .as_ref()
-            .ok_or_else(|| Status::invalid_argument("it names no terminal"))?;
+            .ok_or_else(|| InvalidRequest::new("it names no terminal"))?;
         let terminal = TerminalKey::of(terminal)
-            .map_err(|why| Status::invalid_argument(format!("terminal: {why}")))?;
-        let size = layouts::size_of(size).map_err(Status::invalid_argument)?;
+            .map_err(|why| InvalidRequest::field(RequestField::Terminal, why))?;
+        let size = layouts::size_of(size).map_err(InvalidRequest::new)?;
         let (out, answers) = tokio::sync::mpsc::channel(layouts::HOLD_ANSWERS_MAX);
         let (answer_tx, answer_rx) = oneshot::channel();
         let layouts = self.layouts.clone();
-        let sent = task::spawn_blocking(move || {
+        let sent = blocking(move || {
             layouts
                 .send(layouts::Command::HoldSize {
                     terminal,
@@ -1549,14 +1549,12 @@ impl Daemon for Host {
                     answer: answer_tx,
                 })
                 .is_ok()
-        });
-        let sent = sent.await.map_err(|error| unfinished(&error))?;
+        })
+        .await?;
         if !sent {
-            return Err(Status::unavailable("the layouts have stopped"));
+            return Err(layouts::Stopped.into());
         }
-        let holder = answer_rx
-            .await
-            .map_err(|_| Status::unavailable("the layouts have stopped"))??;
+        let holder = answer_rx.await.map_err(|_| layouts::Stopped)??;
         let layouts = self.layouts.clone();
         let (stop, mut stopped) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -1573,18 +1571,22 @@ impl Daemon for Host {
                     })) => match layouts::size_of(Some(size)) {
                         Ok(size) => size,
                         Err(why) => {
-                            error = Some(Status::invalid_argument(why));
+                            error = Some(layouts::HoldEnded::InvalidRequest(why));
                             break;
                         }
                     },
                     Ok(Some(HoldSizeRequest {
                         event: Some(Event::Hello(_)),
                     })) => {
-                        error = Some(Status::invalid_argument("a hello comes only first"));
+                        error = Some(layouts::HoldEnded::InvalidRequest(
+                            "a hello comes only first".to_owned(),
+                        ));
                         break;
                     }
                     Ok(Some(HoldSizeRequest { event: None })) => {
-                        error = Some(Status::invalid_argument("a word says nothing"));
+                        error = Some(layouts::HoldEnded::InvalidRequest(
+                            "a word says nothing".to_owned(),
+                        ));
                         break;
                     }
                     Ok(None) | Err(_) => break,
@@ -1614,8 +1616,9 @@ impl Daemon for Host {
                 )),
             }
         });
+        let answers = ReceiverStream::new(answers).map(|word| word.map_err(Status::from));
         let stream = StopOnDrop {
-            stream: ReceiverStream::new(answers),
+            stream: answers,
             _stop: stop,
         };
         Ok(Response::new(self.counted(stream)))

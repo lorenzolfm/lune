@@ -113,7 +113,7 @@ const _: () = assert!(TYPING_WAIT.as_nanos() < TYPING_WAIT_MAX.as_nanos());
 
 pub type Out = answers::Sender<Result<api::ShowResponse, ShowEnded>>;
 
-pub type HoldOut = answers::Sender<Result<api::HoldSizeResponse, Status>>;
+pub type HoldOut = answers::Sender<Result<api::HoldSizeResponse, HoldEnded>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ClientId(u64);
@@ -145,7 +145,7 @@ pub enum Command {
         terminal: TerminalKey,
         size: Size,
         out: HoldOut,
-        answer: oneshot::Sender<Result<HoldId, Status>>,
+        answer: oneshot::Sender<Result<HoldId, HoldRefused>>,
     },
     ResizeHold {
         holder: HoldId,
@@ -153,7 +153,7 @@ pub enum Command {
     },
     ReleaseHold {
         holder: HoldId,
-        error: Option<Status>,
+        error: Option<HoldEnded>,
     },
     Answered,
     Listed(TerminalsListed),
@@ -314,6 +314,52 @@ impl fmt::Display for ShowEnded {
 }
 
 impl std::error::Error for ShowEnded {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldRefused {
+    HolderLeft,
+    Unkept(String),
+    RunsInTerminal,
+    UnknownTerminal(NonZeroU32),
+    TooManyHolds,
+}
+
+impl fmt::Display for HoldRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HoldRefused::HolderLeft => f.write_str("the size holder left"),
+            HoldRefused::Unkept(why) => f.write_str(why),
+            HoldRefused::RunsInTerminal => {
+                f.write_str("lune runs in this terminal, so the phone cannot hold its size")
+            }
+            HoldRefused::UnknownTerminal(id) => write!(f, "no layout holds terminal {id}"),
+            HoldRefused::TooManyHolds => {
+                write!(
+                    f,
+                    "{SIZE_HOLDS_MAX} terminals are held at once, as many as may"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for HoldRefused {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldEnded {
+    Unkept(String),
+    InvalidRequest(String),
+}
+
+impl fmt::Display for HoldEnded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HoldEnded::Unkept(why) | HoldEnded::InvalidRequest(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for HoldEnded {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asked {
@@ -1153,13 +1199,13 @@ impl SizeHold {
         );
     }
 
-    fn failed(self, status: Status) {
-        end_hold(&self.out, Err(status));
+    fn failed(self, error: HoldEnded) {
+        end_hold(&self.out, Err(error));
     }
 
-    fn released(self, error: Option<Status>) -> Option<Size> {
-        if let Some(status) = error {
-            end_hold(&self.out, Err(status));
+    fn released(self, error: Option<HoldEnded>) -> Option<Size> {
+        if let Some(error) = error {
+            end_hold(&self.out, Err(error));
         }
         self.previous
     }
@@ -2350,36 +2396,30 @@ impl Layouts {
         terminal: TerminalKey,
         size: Size,
         out: HoldOut,
-    ) -> Result<HoldId, Status> {
+    ) -> Result<HoldId, HoldRefused> {
         let active_holds = self.active_size_holds();
         assert!(
             active_holds <= SIZE_HOLDS_MAX,
             "no more than {SIZE_HOLDS_MAX} terminals are held at once"
         );
         if out.is_closed() {
-            return Err(Status::cancelled("the size holder left"));
+            return Err(HoldRefused::HolderLeft);
         }
-        let projects = self.kept().map_err(Status::failed_precondition)?;
+        let projects = self.kept().map_err(HoldRefused::Unkept)?;
         if self
             .clients
             .values()
             .any(|client| client.runs_in == Some(terminal))
         {
-            return Err(Status::failed_precondition(
-                "lune runs in this terminal, so the phone cannot hold its size",
-            ));
+            return Err(HoldRefused::RunsInTerminal);
         }
         let Some((&view, existing)) = self.known.iter().find(|&(id, known)| {
             known.key == terminal && projects.holding_terminal(id.view()).is_some()
         }) else {
-            return Err(Status::not_found(format!(
-                "no layout holds terminal {}",
-                terminal.id
-            )));
+            return Err(HoldRefused::UnknownTerminal(terminal.id));
         };
         if existing.phone_hold().is_none() && active_holds >= SIZE_HOLDS_MAX {
-            let many = format!("{SIZE_HOLDS_MAX} terminals are held at once, as many as may");
-            return Err(Status::resource_exhausted(many));
+            return Err(HoldRefused::TooManyHolds);
         }
         if !tell_hold(
             &out,
@@ -2387,7 +2427,7 @@ impl Layouts {
                 event: Some(api::hold_size_response::Event::Held(())),
             }),
         ) {
-            return Err(Status::cancelled("the size holder left"));
+            return Err(HoldRefused::HolderLeft);
         }
         let listed_size = self.listed.get(&terminal).and_then(|listed| listed.size);
         let known = self
@@ -2432,7 +2472,7 @@ impl Layouts {
         }
     }
 
-    fn release_hold(&mut self, holder: HoldId, error: Option<Status>) {
+    fn release_hold(&mut self, holder: HoldId, error: Option<HoldEnded>) {
         for known in self.known.values_mut() {
             let matches = known.phone_hold().is_some_and(|hold| hold.id == holder);
             if !matches {
@@ -5909,7 +5949,7 @@ impl Layouts {
             for known in known.values_mut() {
                 let sizing = std::mem::replace(&mut known.sizing, TerminalSizing::Desktop);
                 if let TerminalSizing::Phone(hold) = sizing {
-                    hold.failed(Status::failed_precondition(why.clone()));
+                    hold.failed(HoldEnded::Unkept(why.clone()));
                 }
             }
             return;
@@ -6710,7 +6750,7 @@ fn told(out: &Out, word: api::ShowResponse) -> bool {
     out.try_send(Ok(word)).is_ok()
 }
 
-fn tell_hold(out: &HoldOut, answer: Result<api::HoldSizeResponse, Status>) -> bool {
+fn tell_hold(out: &HoldOut, answer: Result<api::HoldSizeResponse, HoldEnded>) -> bool {
     match out.try_send(answer) {
         Ok(()) => true,
         Err(answers::error::TrySendError::Closed(_)) => false,
@@ -6720,7 +6760,7 @@ fn tell_hold(out: &HoldOut, answer: Result<api::HoldSizeResponse, Status>) -> bo
     }
 }
 
-fn end_hold(out: &HoldOut, answer: Result<api::HoldSizeResponse, Status>) {
+fn end_hold(out: &HoldOut, answer: Result<api::HoldSizeResponse, HoldEnded>) {
     match out.try_send(answer) {
         Ok(()) | Err(answers::error::TrySendError::Closed(_)) => {}
         Err(answers::error::TrySendError::Full(_)) => {
@@ -8095,7 +8135,7 @@ mod tests {
         let (closed_out, closed_rx) = answers::channel(HOLD_ANSWERS_MAX);
         drop(closed_rx);
         let cancelled = layouts.hold_size(key, phone_size, closed_out).unwrap_err();
-        assert_eq!(cancelled.code(), tonic::Code::Cancelled);
+        assert_eq!(cancelled, HoldRefused::HolderLeft);
         assert_eq!(layouts.active_size_holds(), 0);
 
         let (out1, mut rx1) = answers::channel(HOLD_ANSWERS_MAX);
@@ -8109,7 +8149,7 @@ mod tests {
         let (closed_out2, closed_rx2) = answers::channel(HOLD_ANSWERS_MAX);
         drop(closed_rx2);
         let cancelled2 = layouts.hold_size(key, phone_size, closed_out2).unwrap_err();
-        assert_eq!(cancelled2.code(), tonic::Code::Cancelled);
+        assert_eq!(cancelled2, HoldRefused::HolderLeft);
         assert_eq!(layouts.known[&terminal].phone_hold().unwrap().id, first_id);
 
         let (out3, _rx3) = answers::channel(HOLD_ANSWERS_MAX);
@@ -8193,6 +8233,6 @@ mod tests {
         );
         let (out6, _rx6) = answers::channel(HOLD_ANSWERS_MAX);
         let pinned = layouts.hold_size(key, phone_size, out6).unwrap_err();
-        assert_eq!(pinned.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(pinned, HoldRefused::RunsInTerminal);
     }
 }
