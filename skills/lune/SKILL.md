@@ -43,7 +43,7 @@ gh pr view          # the pull request of the branch you run on
 
 ```sh
 lune start [--ship] [--flow <name>] [--interactive] <folder|branch|'#issue'|issue or PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune browse [<url>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
@@ -68,7 +68,12 @@ lune info
   ending, so run them again once its view says it ended. `dismiss` clears a
   paused flow's sidebar notice without changing the flow's state; if the flow
   pauses again, the notice returns. A paused flow's `next:` line names the
-  control that fits why it paused. Each step runs in a
+  control that fits why it paused. `lune flow limit [<dir>] <secs>`
+  (or `--timeout-secs <secs>` / `--idle-secs <secs>`) changes a paused flow's
+  step limits without aborting it, and `resume` uses the new limits. After a
+  timeout with a captured session, `resume` continues the same session while
+  `retry` starts the stage over. After `takeover`, `resume` checks the stage and
+  moves on instead of rerunning it. Each step runs in a
   view of its own, which closes once the step passes, so a flow shows one view
   at a time; the step that paused the flow keeps its view until the flow moves
   on. `past steps:` lists how to resume each passed step's agent session from

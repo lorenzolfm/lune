@@ -10,6 +10,7 @@ use lune_domain::projects::WorktreeId;
 use lune_domain::rows::{FlowRow, Project};
 use luned::api::{
     ControlFlowRequest, FlowControl, FlowSummary, ListFlowsRequest, ListFlowsResponse,
+    SetFlowLimitsRequest,
 };
 
 use crate::agents::Kept;
@@ -33,16 +34,20 @@ pub enum Action {
     Skip,
     Takeover,
     Dismiss,
+    Limit,
     Abort,
 }
 
 pub struct Args {
     pub action: Option<Action>,
+    pub limit: Vec<String>,
     pub dir: Option<PathBuf>,
     pub prompt: Option<String>,
     pub flow: Option<String>,
     pub interactive: bool,
     pub harness: Option<StepHarness>,
+    pub timeout_secs: Option<u64>,
+    pub idle_secs: Option<u64>,
 }
 
 pub fn run(args: &Args, folder: &Path) -> ExitCode {
@@ -56,6 +61,23 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
         eprintln!("lune: --prompt, --flow, --interactive and --harness apply to `lune flow start`");
         return ExitCode::FAILURE;
     }
+    if !matches!(action, Action::Limit)
+        && (!args.limit.is_empty() || args.timeout_secs.is_some() || args.idle_secs.is_some())
+    {
+        eprintln!("lune: <SECS>, --timeout-secs and --idle-secs apply to `lune flow limit`");
+        return ExitCode::FAILURE;
+    }
+    let parsed_limit = if matches!(action, Action::Limit) {
+        match parse_limit_args(args) {
+            Ok(parsed) => Some(parsed),
+            Err(why) => {
+                eprintln!("lune: {why}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let tasks = luned::tasks::shared();
     let daemon = match tasks.block_on(daemon::running(folder)) {
         Ok(daemon) => daemon,
@@ -124,6 +146,10 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
             args.dir.as_deref(),
             FlowControl::DismissNotice,
         ),
+        Action::Limit => {
+            let (dir, update) = parsed_limit.expect("Action::Limit parses its arguments first");
+            set_limits(&tasks, &daemon, folder, dir.as_deref(), update)
+        }
         Action::Abort => control(
             &tasks,
             &daemon,
@@ -139,6 +165,30 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn parse_limit_args(args: &Args) -> Result<(Option<PathBuf>, flows::StepLimitsUpdate), String> {
+    let parse_secs = |raw: &str| {
+        raw.parse::<u64>()
+            .map_err(|_| format!("{raw:?} is not a number of seconds"))
+    };
+    let (dir, positional_timeout) = match args.limit.as_slice() {
+        [] => (args.dir.clone(), None),
+        [secs] => (args.dir.clone(), Some(parse_secs(secs)?)),
+        [dir, secs] => {
+            if args.dir.is_some() {
+                return Err("give either <DIR> or --dir, not both".to_owned());
+            }
+            (Some(PathBuf::from(dir)), Some(parse_secs(secs)?))
+        }
+        _ => unreachable!("clap bounds limit to at most 2"),
+    };
+    if positional_timeout.is_some() && args.timeout_secs.is_some() {
+        return Err("give either <SECS> or --timeout-secs, not both".to_owned());
+    }
+    let timeout_secs = positional_timeout.or(args.timeout_secs);
+    let update = flows::StepLimitsUpdate::of(timeout_secs, args.idle_secs)?;
+    Ok((dir, update))
 }
 
 pub fn start_on(
@@ -184,6 +234,7 @@ struct ListedFlow {
     row: FlowRow,
     harness: Option<Harness>,
     past_steps: Vec<flows::PastStep>,
+    step_limits: Option<flows::StepLimits>,
 }
 
 impl ListedFlow {
@@ -193,11 +244,20 @@ impl ListedFlow {
         let row = FlowRow::of_api(said)?;
         let past_steps = flows::PastStep::list_of_api(&said.past_steps)?;
         let harness = Harness::said(Some(said.harness)).ok();
+        let step_limits = match (said.step_timeout_secs, said.step_idle_secs) {
+            (Some(timeout), Some(idle)) => Some(flows::StepLimits {
+                timeout: flows::StepTimeout::of(timeout)?,
+                idle: flows::StepIdle::of(idle)?,
+            }),
+            (None, None) => None,
+            _ => return Err("luned reported only one of the flow's step limits".to_owned()),
+        };
         Ok(ListedFlow {
             worktree,
             row,
             harness,
             past_steps,
+            step_limits,
         })
     }
 
@@ -329,6 +389,32 @@ fn control(
     Ok(())
 }
 
+fn set_limits(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    folder: &Path,
+    dir: Option<&Path>,
+    update: flows::StepLimitsUpdate,
+) -> Result<(), String> {
+    let projects = worktrees::kept(folder)?;
+    let worktree = resolve_worktree(&projects, dir)?;
+    let folders = Folders::of(&projects);
+    let request = SetFlowLimitsRequest {
+        on: None,
+        worktree: worktree.get(),
+        step_timeout_secs: update.step_timeout().map(flows::StepTimeout::secs),
+        step_idle_secs: update.step_idle().map(flows::StepIdle::secs),
+    };
+    let response = tasks
+        .block_on(daemon.set_flow_limits(luned::ANSWER, request))
+        .map_err(|unasked| unasked.said(None))?;
+    match response.flow.as_ref().map(ListedFlow::of).transpose()? {
+        Some(flow) => print_summary_detail(&flow, &folders),
+        None => println!("flow limits updated on {}", folders.named(worktree)),
+    }
+    Ok(())
+}
+
 fn fetch_list(
     tasks: &tokio::runtime::Handle,
     daemon: &luned::Shared,
@@ -418,6 +504,13 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     if let Some(session) = &flow.resume_session {
         println!("session: {}", session.as_str());
     }
+    if let Some(limits) = listed.step_limits {
+        println!(
+            "limits: idle {}, timeout {}",
+            limits.idle.spoken(),
+            limits.timeout.spoken()
+        );
+    }
     let controls: Vec<&str> = flow
         .controls
         .iter()
@@ -471,5 +564,61 @@ fn control_name(control: flows::FlowControl) -> &'static str {
         flows::FlowControl::TakeOver => "takeover",
         flows::FlowControl::DismissNotice => "dismiss",
         flows::FlowControl::Abort => "abort",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limit_args(
+        limit: &[&str],
+        dir: Option<&str>,
+        timeout_secs: Option<u64>,
+        idle_secs: Option<u64>,
+    ) -> Args {
+        Args {
+            action: Some(Action::Limit),
+            limit: limit.iter().map(|s| (*s).to_owned()).collect(),
+            dir: dir.map(PathBuf::from),
+            prompt: None,
+            flow: None,
+            interactive: false,
+            harness: None,
+            timeout_secs,
+            idle_secs,
+        }
+    }
+
+    #[test]
+    fn parse_limit_args_accepts_positional_and_flag_forms_and_refuses_conflicts() {
+        let (dir, update) = parse_limit_args(&limit_args(&["120"], None, None, None)).unwrap();
+        assert_eq!(dir, None);
+        assert_eq!(
+            update.step_timeout().map(flows::StepTimeout::secs),
+            Some(120)
+        );
+        assert_eq!(update.step_idle(), None);
+
+        let (dir, update) =
+            parse_limit_args(&limit_args(&["/wt", "300"], None, None, Some(180))).unwrap();
+        assert_eq!(dir, Some(PathBuf::from("/wt")));
+        assert_eq!(
+            update.step_timeout().map(flows::StepTimeout::secs),
+            Some(300)
+        );
+        assert_eq!(update.step_idle().map(flows::StepIdle::secs), Some(180));
+
+        let (dir, update) =
+            parse_limit_args(&limit_args(&[], Some("/wt"), None, Some(240))).unwrap();
+        assert_eq!(dir, Some(PathBuf::from("/wt")));
+        assert_eq!(update.step_timeout(), None);
+        assert_eq!(update.step_idle().map(flows::StepIdle::secs), Some(240));
+
+        assert!(parse_limit_args(&limit_args(&[], None, None, None)).is_err());
+        assert!(parse_limit_args(&limit_args(&["120"], None, Some(120), None)).is_err());
+        assert!(parse_limit_args(&limit_args(&["/a", "120"], Some("/b"), None, None)).is_err());
+        assert!(parse_limit_args(&limit_args(&["nope"], None, None, None)).is_err());
+        assert!(parse_limit_args(&limit_args(&["5"], None, None, None)).is_err());
     }
 }

@@ -11359,6 +11359,8 @@ mod tests {
                 taken_over: true,
                 notice_dismissed: false,
                 status: None,
+                step_timeout_secs: None,
+                step_idle_secs: None,
             };
         assert_eq!(
             take_over_notice(&summary(

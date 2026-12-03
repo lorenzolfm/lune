@@ -138,9 +138,15 @@ pub enum Command {
         #[arg(
             value_enum,
             help = "Action: status, list, start, advance, auto, pause, resume, retry, skip, \
-                    takeover, dismiss, or abort"
+                    takeover, dismiss, limit, or abort"
         )]
         action: Option<flow::Action>,
+        #[arg(
+            value_name = "ARG",
+            num_args = 0..=2,
+            help = "For `lune flow limit`: `<SECS>` (in this worktree) or `<DIR> <SECS>`"
+        )]
+        limit: Vec<String>,
         #[arg(
             long,
             value_name = "DIR",
@@ -170,6 +176,18 @@ pub enum Command {
             help = "Agent harness for `lune flow start`: claude, pi, or agy"
         )]
         harness: Option<crate::step::StepHarness>,
+        #[arg(
+            long,
+            value_name = "SECS",
+            help = "Step wall-clock limit in seconds for `lune flow limit`"
+        )]
+        timeout_secs: Option<u64>,
+        #[arg(
+            long,
+            value_name = "SECS",
+            help = "Step idle limit in seconds for `lune flow limit`"
+        )]
+        idle_secs: Option<u64>,
     },
     #[command(
         about = "Open a browser view in the current worktree, or the start page when no URL is \
@@ -365,19 +383,25 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         }
         Command::Flow {
             action,
+            limit,
             dir,
             prompt,
             flow,
             interactive,
             harness,
+            timeout_secs,
+            idle_secs,
         } => flow::run(
             &flow::Args {
                 action: *action,
+                limit: limit.clone(),
                 dir: dir.clone(),
                 prompt: prompt.clone(),
                 flow: flow.clone(),
                 interactive: *interactive,
                 harness: *harness,
+                timeout_secs: *timeout_secs,
+                idle_secs: *idle_secs,
             },
             folder,
         ),

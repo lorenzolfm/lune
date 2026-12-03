@@ -1182,6 +1182,8 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             status: None,
+            step_timeout_secs: None,
+            step_idle_secs: None,
         };
         let row = FlowRow::of_api(&valid()).unwrap();
         assert_eq!(row.step, StepAt::of(2, 4).unwrap());

@@ -18,8 +18,9 @@ use crate::api::{
     ListGithubRepositoriesRequest, ListRepositoriesRequest, ListRepositoriesResponse,
     ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
     MakeWorktreeRequest, PasteRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
-    ReloadResumeRequest, ReloadResumeResponse, SayRequest, ShowRequest, StartFlowRequest,
-    TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+    ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest, ShowRequest,
+    StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
+    WaitingResponse,
 };
 use crate::mux::own::api::FromViewer;
 
@@ -354,6 +355,13 @@ impl Daemon for OverTailnet {
         request: Request<ControlFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
         Daemon::control_flow(&*self.0, request).await
+    }
+
+    async fn set_flow_limits(
+        &self,
+        request: Request<SetFlowLimitsRequest>,
+    ) -> Result<Response<FlowStateResponse>, Status> {
+        Daemon::set_flow_limits(&*self.0, request).await
     }
 
     async fn list_flows(
@@ -875,8 +883,8 @@ mod tests {
             ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse,
             ListWorkRequest, MakeWorktreeRequest, On, PasteRequest, PruneRequest, PrunesRequest,
             ReadDiffRequest, RebaseRequest, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-            StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
-            WaitingResponse,
+            SetFlowLimitsRequest, StartFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse,
+            WaitingRequest, WaitingResponse,
         };
         use crate::client::Within;
         use crate::mux::own::api::{self as mux, ToViewer, to_viewer};
@@ -1125,6 +1133,12 @@ mod tests {
             async fn control_flow(
                 &self,
                 _: Request<ControlFlowRequest>,
+            ) -> Result<Response<FlowStateResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn set_flow_limits(
+                &self,
+                _: Request<SetFlowLimitsRequest>,
             ) -> Result<Response<FlowStateResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }

@@ -1153,6 +1153,8 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             status: None,
+            step_timeout_secs: None,
+            step_idle_secs: None,
         }
     }
 
@@ -1964,6 +1966,8 @@ mod tests {
             taken_over: false,
             notice_dismissed: false,
             status: None,
+            step_timeout_secs: None,
+            step_idle_secs: None,
         };
         let confirming = flow_of(&summary(api::FlowBadgeKind::ConfirmMerge)).unwrap();
         assert_eq!(confirming.state, FlowState::ConfirmMerge);

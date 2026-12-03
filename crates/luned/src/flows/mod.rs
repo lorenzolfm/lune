@@ -20,7 +20,7 @@ use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
     FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, PR_INDEX_SECS_MAX,
     PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseTakeOverSnapshot, SessionId,
-    StepFailure, StepLimits, TakeOverOpens, TerminalExit, step_and_skill,
+    StepFailure, StepLimits, StepLimitsUpdate, TakeOverOpens, TerminalExit, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
 use lune_protocol::github::PullPage;
@@ -95,6 +95,12 @@ pub enum Command {
         folder: Option<Rooted>,
         control: FlowControl,
         answer: oneshot::Sender<Result<Option<api::FlowSummary>, String>>,
+    },
+    SetLimits {
+        worktree: WorktreeId,
+        folder: Option<Rooted>,
+        update: StepLimitsUpdate,
+        answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
     List {
         answer: oneshot::Sender<api::ListFlowsResponse>,
@@ -455,8 +461,11 @@ enum StepPrompt {
 }
 
 impl StepPrompt {
-    fn texts(self, harness: FlowHarness) -> (String, Option<String>) {
+    fn texts(self, harness: FlowHarness, continuing: bool) -> (String, Option<String>) {
         match self {
+            StepPrompt::Stage { stage, .. } if continuing => {
+                (ops::continue_stage_prompt(&stage), None)
+            }
             StepPrompt::Stage { dir, stage, pr_url } => {
                 ops::stage_prompts(&dir, harness, &stage, pr_url.as_ref())
             }
@@ -792,6 +801,34 @@ impl Actor {
         Ok(summary)
     }
 
+    fn set_flow_limits(
+        &mut self,
+        worktree: WorktreeId,
+        update: StepLimitsUpdate,
+    ) -> Result<api::FlowSummary, String> {
+        let limits = match self.registry.set_step_limits(worktree, update) {
+            Ok(limits) => limits,
+            Err(why) => {
+                self.say(worktree, &format!("step limits refused: {why}"));
+                return Err(why);
+            }
+        };
+        self.dirty = true;
+        self.say(
+            worktree,
+            &format!(
+                "step limits set to idle {}s, timeout {}s",
+                limits.idle.secs(),
+                limits.timeout.secs()
+            ),
+        );
+        self.flush_dirty();
+        self.registry
+            .summary(worktree)
+            .map(|summary| summary_to_api(&summary))
+            .ok_or_else(|| "worktree has no active flow".to_owned())
+    }
+
     fn applied_control(
         &mut self,
         worktree: WorktreeId,
@@ -975,6 +1012,22 @@ impl Actor {
                 };
                 let _ = answer.send(result);
             }
+            Command::SetLimits {
+                worktree,
+                folder,
+                update,
+                answer,
+            } => {
+                let result = match folder.map(|folder| self.saw(worktree, folder)) {
+                    Some(Seen::Gone) => {
+                        let why = unknown_worktree(worktree);
+                        self.say(worktree, &format!("step limits refused: {why}"));
+                        Err(why)
+                    }
+                    Some(Seen::Known) | None => self.set_flow_limits(worktree, update),
+                };
+                let _ = answer.send(result);
+            }
             Command::List { answer } => {
                 self.config = config::load();
                 let flows = self
@@ -1118,7 +1171,7 @@ impl Actor {
         }
         let event = match report {
             WorkerReport::StepEnded(terminal) => {
-                let prior = terminal.prior;
+                let prior = terminal.prior.clone();
                 if let Err(why) = self.take_over_terminal(worktree, terminal) {
                     self.say(worktree, &format!("the takeover failed: {why}"));
                     self.registry.revert_take_over(worktree, prior, Some(&why));
@@ -1410,6 +1463,7 @@ impl Actor {
                 harness,
                 stage,
                 limits,
+                resume_session,
                 replaces,
             } => {
                 let pr_url = self
@@ -1431,7 +1485,15 @@ impl Actor {
                     view_name,
                     replaces,
                 };
-                self.open_unattended_step(worktree, opening, harness, prompt, limits, worker_tx)
+                self.open_unattended_step(
+                    worktree,
+                    opening,
+                    harness,
+                    prompt,
+                    limits,
+                    resume_session,
+                    worker_tx,
+                )
             }
             FlowEffect::OpenUnattendedHelper {
                 worktree,
@@ -1439,6 +1501,7 @@ impl Actor {
                 harness,
                 prompt,
                 limits,
+                resume_session,
                 replaces,
             } => self.open_unattended_step(
                 worktree,
@@ -1449,6 +1512,7 @@ impl Actor {
                 harness,
                 StepPrompt::Helper(prompt),
                 limits,
+                resume_session,
                 worker_tx,
             ),
             FlowEffect::CloseStepView { view, .. } => {
@@ -1456,7 +1520,7 @@ impl Actor {
                 Vec::new()
             }
             FlowEffect::OpenTakeOver { worktree, opens } => {
-                let prior = self.take_over_prior;
+                let prior = self.take_over_prior.clone();
                 if self.control_failure.is_some() {
                     self.registry.revert_take_over(worktree, prior, None);
                     return Vec::new();
@@ -1704,6 +1768,10 @@ impl Actor {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "opening an unattended step takes its target, prompt, limits, optional session and worker sink"
+    )]
     fn open_unattended_step(
         &mut self,
         worktree: WorktreeId,
@@ -1711,14 +1779,17 @@ impl Actor {
         harness: FlowHarness,
         prompt: StepPrompt,
         limits: StepLimits,
+        resume_session: Option<SessionId>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
         self.cleanup_step_files(worktree);
         self.steps_opened_count = self.steps_opened_count.wrapping_add(1);
         let stamp = store::step_stamp(std::process::id(), worktree, self.steps_opened_count);
         let pi_session = match harness {
-            FlowHarness::Pi => self.store.pi_session_file(&stamp).map(Some),
-            FlowHarness::ClaudeCode | FlowHarness::Antigravity => Ok(None),
+            FlowHarness::Pi if resume_session.is_none() => {
+                self.store.pi_session_file(&stamp).map(Some)
+            }
+            FlowHarness::Pi | FlowHarness::ClaudeCode | FlowHarness::Antigravity => Ok(None),
         };
         let (run_dir, pi_session) =
             match self.store.run_dir().and_then(|dir| Ok((dir, pi_session?))) {
@@ -1740,9 +1811,18 @@ impl Actor {
             stop: run_dir.join(format!("stop-{stamp}")),
             output: run_dir.join(format!("output-{stamp}.txt")),
         };
-        self.say(
-            worktree,
-            &format!(
+        let opening_line = match &resume_session {
+            Some(session_id) => format!(
+                "step {} resumes session {}: lune _step runs {} until it prints nothing for {}s, \
+                 for at most {}s; {} keeps what it prints",
+                opening.view_name,
+                session_id.as_str(),
+                harness.program(),
+                limits.idle.secs(),
+                limits.timeout.secs(),
+                files.output.display()
+            ),
+            None => format!(
                 "step {} opens: lune _step runs {} until it prints nothing for {}s, for at \
                  most {}s; {} keeps what it prints",
                 opening.view_name,
@@ -1751,7 +1831,8 @@ impl Actor {
                 limits.timeout.secs(),
                 files.output.display()
             ),
-        );
+        };
+        self.say(worktree, &opening_line);
         let run_files = StepRunFiles {
             files: files.clone(),
             output_view: None,
@@ -1771,7 +1852,7 @@ impl Actor {
         let stage_label = opening.view_name.clone();
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
-            let (prompt, followup) = prompt.texts(harness);
+            let (prompt, followup) = prompt.texts(harness, resume_session.is_some());
             let written = |path: &PathBuf, text: &str| {
                 fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
             };
@@ -1787,7 +1868,14 @@ impl Actor {
                 followup: followup_file,
                 ..files
             };
-            ops::unattended_step_argv(&lune_bin, harness, &stage_label, &files, limits)
+            ops::unattended_step_argv(
+                &lune_bin,
+                harness,
+                &stage_label,
+                &files,
+                limits,
+                resume_session.as_ref(),
+            )
         };
         let view_name = opening.view_name.clone();
         let opens_step = Some(stop.clone());
@@ -1836,7 +1924,7 @@ impl Actor {
         after_stopping: Option<ViewId>,
         worker_tx: &SyncSender<WorkerDone>,
     ) {
-        let prior = terminal.prior;
+        let prior = terminal.prior.clone();
         let Some(view) = after_stopping else {
             if let Err(why) = self.take_over_terminal(worktree, terminal) {
                 self.registry.revert_take_over(worktree, prior, None);
@@ -1864,7 +1952,10 @@ impl Actor {
                     .unwrap_or(Err("the wait for the step to end panicked".to_owned()));
                 let report = match waited {
                     Ok(()) => WorkerReport::StepEnded(terminal),
-                    Err(why) => WorkerReport::TakeOverFailed { why, prior },
+                    Err(why) => WorkerReport::TakeOverFailed {
+                        why,
+                        prior: terminal.prior,
+                    },
                 };
                 let done = WorkerDone {
                     worktree,
@@ -2116,6 +2207,8 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         taken_over: summary.status.is_taken_over(),
         notice_dismissed: summary.status.is_notice_dismissed(),
         status: Some(summary.status.to_api_status()),
+        step_timeout_secs: Some(summary.step_limits.timeout.secs()),
+        step_idle_secs: Some(summary.step_limits.idle.secs()),
     }
 }
 
@@ -2138,6 +2231,7 @@ mod tests {
         refuse_opens: Arc<AtomicBool>,
         closed: Receiver<ViewId>,
         opened: Receiver<String>,
+        opened_argv: Receiver<Argv>,
         folder: tempfile::TempDir,
     }
 
@@ -2154,6 +2248,7 @@ mod tests {
         refuse_opens: Arc<AtomicBool>,
         closed: mpsc::Sender<ViewId>,
         opened: mpsc::Sender<String>,
+        opened_argv: mpsc::Sender<Argv>,
     ) -> SyncSender<layouts::Command> {
         let (send, commands) = mpsc::sync_channel::<layouts::Command>(16);
         thread::spawn(move || {
@@ -2165,6 +2260,7 @@ mod tests {
                     }
                     layouts::Command::OpenNamedTerminal {
                         name,
+                        opens,
                         answer,
                         replaces,
                         ..
@@ -2174,6 +2270,9 @@ mod tests {
                             continue;
                         }
                         let _ = opened.send(name);
+                        if let Opens::Command(argv) = opens {
+                            let _ = opened_argv.send(argv);
+                        }
                         next_view += 1;
                         let _ = answer.send(Ok(view(next_view)));
                         if let Some(replaced) = replaces {
@@ -2205,11 +2304,13 @@ mod tests {
         let refuse_opens = Arc::new(AtomicBool::new(false));
         let (tell_closed, closed) = mpsc::channel();
         let (tell_opened, opened) = mpsc::channel();
+        let (tell_argv, opened_argv) = mpsc::channel();
         let layouts = fake_layouts(
             Arc::clone(&step_running),
             Arc::clone(&refuse_opens),
             tell_closed,
             tell_opened,
+            tell_argv,
         );
         let actor = Actor::new(
             FlowRegistry::default(),
@@ -2228,6 +2329,7 @@ mod tests {
             refuse_opens,
             closed,
             opened,
+            opened_argv,
             folder,
         }
     }
@@ -2757,9 +2859,9 @@ mod tests {
             .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
             .unwrap();
         h.actor.handle_worker_done(waited, &h.worker_tx);
-        assert!(matches!(h.phase(), FlowPhase::RunningStage(_)));
-        let reopened = h.next_worker_event();
-        assert!(matches!(reopened, FlowEvent::ViewOpened { .. }));
+        assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
+        let checked = h.next_worker_event();
+        assert!(matches!(checked, FlowEvent::StagePostConditionsChecked(_)));
         assert_eq!(h.takeovers_opened(), 0);
     }
 
@@ -3398,5 +3500,73 @@ mod tests {
             "{:?}",
             summary.detail
         );
+    }
+
+    #[test]
+    fn raising_a_paused_flow_s_limits_persists_and_resumes_the_timed_out_session() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let step_view = h.open_the_step();
+        let first_argv = lune_waits::heard("the first step opens", &h.opened_argv);
+        assert!(!first_argv.words().contains(&"--resume".to_owned()));
+
+        let update = StepLimitsUpdate::of(Some(7200), Some(1800)).unwrap();
+        assert!(h.actor.set_flow_limits(wt(1), update).is_err());
+
+        h.capture_a_session(step_view);
+        let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+        fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        fs::write(
+            &failure,
+            StepFailure::TimedOut {
+                limit_secs: NonZeroU64::new(1800).unwrap(),
+            }
+            .encoded(),
+        )
+        .unwrap();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(1),
+            },
+            &h.worker_tx,
+        );
+        assert!(matches!(h.phase(), FlowPhase::Paused(_)));
+
+        let updated = h.actor.set_flow_limits(wt(1), update).unwrap();
+        assert_eq!(updated.step_timeout_secs, Some(7200));
+        assert_eq!(updated.step_idle_secs, Some(1800));
+        let reloaded = FlowStore::at(h.folder.path()).load().unwrap();
+        let summary = reloaded.summary(wt(1)).unwrap();
+        assert_eq!(
+            summary.step_limits,
+            StepLimits::of(
+                lune_domain::flows::StepTimeout::of(7200).unwrap(),
+                lune_domain::flows::StepIdle::of(1800).unwrap(),
+            )
+        );
+
+        h.actor
+            .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
+        let _resumed_view = h.open_the_step();
+        let resumed_argv = lune_waits::heard("the resumed step opens", &h.opened_argv);
+        let words = resumed_argv.words();
+        assert!(
+            words.windows(2).any(|pair| pair == ["--resume", "s1"]),
+            "{words:?}"
+        );
+        assert!(
+            words
+                .windows(2)
+                .any(|pair| pair == ["--timeout-secs", "7200"]),
+            "{words:?}"
+        );
+        assert!(
+            words.windows(2).any(|pair| pair == ["--idle-secs", "1800"]),
+            "{words:?}"
+        );
+        assert!(!words.contains(&"--followup-file".to_owned()), "{words:?}");
     }
 }

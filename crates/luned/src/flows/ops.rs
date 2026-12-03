@@ -58,6 +58,17 @@ const IMPLEMENT_SUFFIX: &str = "Implement this end-to-end in this worktree. Run 
     tests to verify everything passes, commit your changes cleanly, push the branch, and open a \
     pull request with `gh pr create`.";
 
+const CONTINUE_IMPLEMENT_PROMPT: &str = "Your previous run stopped because it hit a step time \
+    limit. Continue from where you left off in this worktree, finish implementing the task, run \
+    local checks and tests to verify everything passes, commit your changes cleanly, push the \
+    branch, and ensure the pull request is open with `gh pr create`.";
+
+const CONTINUE_REVIEW_PROMPT: &str = "Your previous run stopped because it hit a step time limit. \
+    Continue from where you left off: finish the review if you have not yet, act on the \
+    recommended findings cleanly, run local checks and tests to verify everything passes, commit \
+    all changes, and push to the branch. If there were no actionable findings, make no changes \
+    and report that the review is clean.";
+
 const MERGE_RACE_MARKERS: [&str; 6] = [
     "base branch was modified",
     "head branch is out of date",
@@ -524,6 +535,14 @@ pub fn stage_prompts(
     }
 }
 
+#[must_use]
+pub fn continue_stage_prompt(stage: &AgentStage) -> String {
+    match stage {
+        AgentStage::Implement { .. } => CONTINUE_IMPLEMENT_PROMPT.to_owned(),
+        AgentStage::ReviewSkill { .. } => CONTINUE_REVIEW_PROMPT.to_owned(),
+    }
+}
+
 pub fn interactive_stage_argv(
     dir: &str,
     harness: FlowHarness,
@@ -584,9 +603,14 @@ pub fn unattended_step_argv(
     stage_label: &str,
     files: &StepFiles,
     limits: StepLimits,
+    resume_session: Option<&SessionId>,
 ) -> Result<Argv, String> {
     assert!(!lune_bin.is_empty(), "lune binary path is non-empty");
     assert!(!stage_label.trim().is_empty(), "stage label is non-empty");
+    assert!(
+        !(resume_session.is_some() && files.pi_session.is_some()),
+        "a resumed step passes --resume, not a new --pi-session"
+    );
     let path = |path: &Path| -> Result<String, String> {
         path.to_str()
             .map(str::to_owned)
@@ -618,7 +642,10 @@ pub fn unattended_step_argv(
         words.push("--followup-file".to_owned());
         words.push(path(followup)?);
     }
-    if harness == FlowHarness::Pi
+    if let Some(session_id) = resume_session {
+        words.push("--resume".to_owned());
+        words.push(session_id.as_str().to_owned());
+    } else if harness == FlowHarness::Pi
         && let Some(pi_session) = &files.pi_session
     {
         words.push("--pi-session".to_owned());

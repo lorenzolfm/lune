@@ -1439,6 +1439,13 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn set_flow_limits(
+            &self,
+            _: Request<api::SetFlowLimitsRequest>,
+        ) -> Result<Response<api::FlowStateResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn list_flows(
             &self,
             _: Request<api::ListFlowsRequest>,
