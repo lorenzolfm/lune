@@ -607,10 +607,12 @@ pub fn unattended_step_argv(
 ) -> Result<Argv, String> {
     assert!(!lune_bin.is_empty(), "lune binary path is non-empty");
     assert!(!stage_label.trim().is_empty(), "stage label is non-empty");
-    assert!(
-        !(resume_session.is_some() && files.pi_session.is_some()),
-        "a resumed step passes --resume, not a new --pi-session"
-    );
+    if resume_session.is_some() {
+        assert!(
+            files.pi_session.is_none(),
+            "a resumed step passes --resume, not a new --pi-session"
+        );
+    }
     let path = |path: &Path| -> Result<String, String> {
         path.to_str()
             .map(str::to_owned)

@@ -50,33 +50,29 @@ pub struct Args {
     pub idle_secs: Option<u64>,
 }
 
+enum ResolvedAction<'a> {
+    List,
+    Status {
+        dir: Option<&'a Path>,
+    },
+    Start,
+    Control {
+        dir: Option<&'a Path>,
+        control: FlowControl,
+    },
+    Limit {
+        dir: Option<PathBuf>,
+        update: flows::StepLimitsUpdate,
+    },
+}
+
 pub fn run(args: &Args, folder: &Path) -> ExitCode {
-    let action = args.action.unwrap_or(Action::Status);
-    if !matches!(action, Action::Start)
-        && (args.prompt.is_some()
-            || args.flow.is_some()
-            || args.interactive
-            || args.harness.is_some())
-    {
-        eprintln!("lune: --prompt, --flow, --interactive and --harness apply to `lune flow start`");
-        return ExitCode::FAILURE;
-    }
-    if !matches!(action, Action::Limit)
-        && (!args.limit.is_empty() || args.timeout_secs.is_some() || args.idle_secs.is_some())
-    {
-        eprintln!("lune: <SECS>, --timeout-secs and --idle-secs apply to `lune flow limit`");
-        return ExitCode::FAILURE;
-    }
-    let parsed_limit = if matches!(action, Action::Limit) {
-        match parse_limit_args(args) {
-            Ok(parsed) => Some(parsed),
-            Err(why) => {
-                eprintln!("lune: {why}");
-                return ExitCode::FAILURE;
-            }
+    let resolved = match resolve_action(args) {
+        Ok(resolved) => resolved,
+        Err(why) => {
+            eprintln!("lune: {why}");
+            return ExitCode::FAILURE;
         }
-    } else {
-        None
     };
     let tasks = luned::tasks::shared();
     let daemon = match tasks.block_on(daemon::running(folder)) {
@@ -86,77 +82,16 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
             return unreached.exit_code();
         }
     };
-    let result = match action {
-        Action::List => list(&tasks, &daemon, folder),
-        Action::Status => status(&tasks, &daemon, folder, args.dir.as_deref()),
-        Action::Start => start(&tasks, &daemon, folder, args),
-        Action::Advance => control(
-            &tasks,
-            &daemon,
-            folder,
-            args.dir.as_deref(),
-            FlowControl::Advance,
-        ),
-        Action::Auto => control(
-            &tasks,
-            &daemon,
-            folder,
-            args.dir.as_deref(),
-            FlowControl::AutoRest,
-        ),
-        Action::Pause => control(
-            &tasks,
-            &daemon,
-            folder,
-            args.dir.as_deref(),
-            FlowControl::Pause,
-        ),
-        Action::Resume => control(
-            &tasks,
-            &daemon,
-            folder,
-            args.dir.as_deref(),
-            FlowControl::Resume,
-        ),
-        Action::Retry => control(
-            &tasks,
-            &daemon,
-            folder,
-            args.dir.as_deref(),
-            FlowControl::RetryStep,
-        ),
-        Action::Skip => control(
-            &tasks,
-            &daemon,
-            folder,
-            args.dir.as_deref(),
-            FlowControl::SkipStep,
-        ),
-        Action::Takeover => control(
-            &tasks,
-            &daemon,
-            folder,
-            args.dir.as_deref(),
-            FlowControl::TakeOver,
-        ),
-        Action::Dismiss => control(
-            &tasks,
-            &daemon,
-            folder,
-            args.dir.as_deref(),
-            FlowControl::DismissNotice,
-        ),
-        Action::Limit => {
-            let (dir, update) = parsed_limit.expect("Action::Limit parses its arguments first");
+    let result = match resolved {
+        ResolvedAction::List => list(&tasks, &daemon, folder),
+        ResolvedAction::Status { dir } => status(&tasks, &daemon, folder, dir),
+        ResolvedAction::Start => start(&tasks, &daemon, folder, args),
+        ResolvedAction::Control { dir, control: kind } => {
+            control(&tasks, &daemon, folder, dir, kind)
+        }
+        ResolvedAction::Limit { dir, update } => {
             set_limits(&tasks, &daemon, folder, dir.as_deref(), update)
         }
-        Action::Abort => control(
-            &tasks,
-            &daemon,
-            folder,
-            args.dir.as_deref(),
-            FlowControl::Abort,
-        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -165,6 +100,72 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
+    let action = args.action.unwrap_or(Action::Status);
+    if !matches!(action, Action::Start)
+        && (args.prompt.is_some()
+            || args.flow.is_some()
+            || args.interactive
+            || args.harness.is_some())
+    {
+        return Err(
+            "--prompt, --flow, --interactive and --harness apply to `lune flow start`".to_owned(),
+        );
+    }
+    if !matches!(action, Action::Limit)
+        && (!args.limit.is_empty() || args.timeout_secs.is_some() || args.idle_secs.is_some())
+    {
+        return Err("<SECS>, --timeout-secs and --idle-secs apply to `lune flow limit`".to_owned());
+    }
+    let dir = args.dir.as_deref();
+    let resolved = match action {
+        Action::List => ResolvedAction::List,
+        Action::Status => ResolvedAction::Status { dir },
+        Action::Start => ResolvedAction::Start,
+        Action::Advance => ResolvedAction::Control {
+            dir,
+            control: FlowControl::Advance,
+        },
+        Action::Auto => ResolvedAction::Control {
+            dir,
+            control: FlowControl::AutoRest,
+        },
+        Action::Pause => ResolvedAction::Control {
+            dir,
+            control: FlowControl::Pause,
+        },
+        Action::Resume => ResolvedAction::Control {
+            dir,
+            control: FlowControl::Resume,
+        },
+        Action::Retry => ResolvedAction::Control {
+            dir,
+            control: FlowControl::RetryStep,
+        },
+        Action::Skip => ResolvedAction::Control {
+            dir,
+            control: FlowControl::SkipStep,
+        },
+        Action::Takeover => ResolvedAction::Control {
+            dir,
+            control: FlowControl::TakeOver,
+        },
+        Action::Dismiss => ResolvedAction::Control {
+            dir,
+            control: FlowControl::DismissNotice,
+        },
+        Action::Limit => {
+            let (dir, update) = parse_limit_args(args)?;
+            ResolvedAction::Limit { dir, update }
+        }
+        Action::Abort => ResolvedAction::Control {
+            dir,
+            control: FlowControl::Abort,
+        },
+    };
+    Ok(resolved)
 }
 
 fn parse_limit_args(args: &Args) -> Result<(Option<PathBuf>, flows::StepLimitsUpdate), String> {
@@ -405,11 +406,27 @@ fn set_limits(
         step_timeout_secs: update.step_timeout().map(flows::StepTimeout::secs),
         step_idle_secs: update.step_idle().map(flows::StepIdle::secs),
     };
+    assert!(
+        request.step_timeout_secs.is_some() || request.step_idle_secs.is_some(),
+        "a limit update sets at least one limit"
+    );
     let response = tasks
         .block_on(daemon.set_flow_limits(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
     match response.flow.as_ref().map(ListedFlow::of).transpose()? {
-        Some(flow) => print_summary_detail(&flow, &folders),
+        Some(flow) => {
+            if let Some(limits) = flow.step_limits
+                && (update
+                    .step_timeout()
+                    .is_some_and(|want| limits.timeout != want)
+                    || update.step_idle().is_some_and(|want| limits.idle != want))
+            {
+                return Err(
+                    "luned reported step limits that disagree with the requested update".to_owned(),
+                );
+            }
+            print_summary_detail(&flow, &folders);
+        }
         None => println!("flow limits updated on {}", folders.named(worktree)),
     }
     Ok(())

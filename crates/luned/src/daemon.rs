@@ -2052,7 +2052,7 @@ impl Daemon for Host {
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
         let updated = blocking(move || -> Result<_, DaemonError> {
-            let folder = worktree_folder(&layouts, worktree_id).ok();
+            let folder = worktree_folder(&layouts, worktree_id)?;
             let result = flows::ask(&flows, |answer| flows::Command::SetLimits {
                 worktree: worktree_id,
                 folder,

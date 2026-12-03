@@ -412,7 +412,7 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
     if stage.is_empty() {
         return Err("stage name must not be empty".to_owned());
     }
-    let limit_secs = NonZeroU64::new(args.timeout_secs)
+    let timeout_secs = NonZeroU64::new(args.timeout_secs)
         .ok_or_else(|| "timeout_secs must be above zero".to_owned())?;
     let idle_secs =
         NonZeroU64::new(args.idle_secs).ok_or_else(|| "idle_secs must be above zero".to_owned())?;
@@ -425,10 +425,13 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         .as_deref()
         .map(|raw| SessionId::parse(raw).map_err(|why| format!("--resume: {why}")))
         .transpose()?;
-    assert!(
-        !(pi_session.is_some() && resume_session.is_some()),
-        "clap refuses both --pi-session and --resume"
-    );
+    if pi_session.is_some() {
+        assert!(
+            resume_session.is_none(),
+            "clap refuses both --pi-session and --resume"
+        );
+    }
+    let initial_session = pi_session.or(resume_session);
     let signalled = Arc::new(AtomicBool::new(false));
     for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&signalled))
@@ -443,11 +446,10 @@ fn started(args: &StepArgs) -> Result<(Stopping, StepPlan<'_>), String> {
         stage,
         prompt,
         followup,
-        pi_session,
-        resume_session,
+        initial_session,
         session_out: args.session_out.as_deref(),
-        limit_secs,
-        deadline: Instant::now() + Duration::from_secs(limit_secs.get()),
+        timeout_secs,
+        deadline: Instant::now() + Duration::from_secs(timeout_secs.get()),
         idle_secs,
     };
     Ok((stopping, step))
@@ -511,10 +513,9 @@ struct StepPlan<'a> {
     stage: &'a str,
     prompt: Prompt,
     followup: Option<Prompt>,
-    pi_session: Option<SessionId>,
-    resume_session: Option<SessionId>,
+    initial_session: Option<SessionId>,
     session_out: Option<&'a Path>,
-    limit_secs: NonZeroU64,
+    timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
 }
@@ -526,15 +527,15 @@ fn execute(
 ) -> Result<(), Unfinished> {
     let harness = step.harness.into_harness();
     assert!(!step.stage.is_empty(), "stage label is non-empty");
-    let initial_resume = step.pi_session.as_ref().or(step.resume_session.as_ref());
-    if let (Some(out_path), Some(session)) = (step.session_out, initial_resume) {
+    let initial_session = step.initial_session.as_ref();
+    if let (Some(out_path), Some(session)) = (step.session_out, initial_session) {
         write_session_id(out_path, session).map_err(Unfinished::Said)?;
     }
     let turns = TurnPlan {
         harness: step.harness,
         session_out: step.session_out,
-        record_stream_session: step.harness != StepHarness::Pi || initial_resume.is_none(),
-        limit_secs: step.limit_secs,
+        record_stream_session: step.harness != StepHarness::Pi || initial_session.is_none(),
+        timeout_secs: step.timeout_secs,
         deadline: step.deadline,
         idle_secs: step.idle_secs,
     };
@@ -542,14 +543,14 @@ fn execute(
     renderer.raw(&osc_7501_working(harness, step.stage));
     renderer.failure().map_err(Unfinished::Said)?;
 
-    let first = run_turn(&turns, &step.prompt, initial_resume, stopping, renderer)?;
+    let first = run_turn(&turns, &step.prompt, initial_session, stopping, renderer)?;
     let summary = match &step.followup {
         None => first.summary,
         Some(followup) => {
             let resume = if step.harness == StepHarness::Pi {
-                initial_resume.or(first.session_id.as_ref())
+                initial_session.or(first.session_id.as_ref())
             } else {
-                first.session_id.as_ref().or(initial_resume)
+                first.session_id.as_ref().or(initial_session)
             };
             let Some(handle) = resume else {
                 return Err(Unfinished::Said(format!(
@@ -623,7 +624,7 @@ struct TurnPlan<'a> {
     harness: StepHarness,
     session_out: Option<&'a Path>,
     record_stream_session: bool,
-    limit_secs: NonZeroU64,
+    timeout_secs: NonZeroU64,
     deadline: Instant,
     idle_secs: NonZeroU64,
 }
@@ -793,6 +794,7 @@ fn run_turn(
     let mut exited_at: Option<Instant> = None;
     let mut failure: Option<Unfinished> = None;
     let mut last_heard = Instant::now();
+    let idle_max = Duration::from_secs(plan.idle_secs.get());
     for _ in 0..LINES_PER_TURN_MAX + STOP_POLLS_PER_STEP_MAX {
         if let Some(stopped) = stopping.requested() {
             failure = Some(stopped);
@@ -800,10 +802,9 @@ fn run_turn(
         }
         let now = Instant::now();
         let Some(deadline_remaining) = plan.deadline.checked_duration_since(now) else {
-            failure = Some(Unfinished::TimedOut(plan.limit_secs));
+            failure = Some(Unfinished::TimedOut(plan.timeout_secs));
             break;
         };
-        let idle_max = Duration::from_secs(plan.idle_secs.get());
         let Some(idle_remaining) = (last_heard + idle_max).checked_duration_since(now) else {
             failure = Some(Unfinished::Idle {
                 harness,

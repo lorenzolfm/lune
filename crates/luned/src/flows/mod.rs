@@ -98,7 +98,7 @@ pub enum Command {
     },
     SetLimits {
         worktree: WorktreeId,
-        folder: Option<Rooted>,
+        folder: Rooted,
         update: StepLimitsUpdate,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
@@ -451,6 +451,14 @@ struct Opening {
     replaces: Option<ViewId>,
 }
 
+struct UnattendedStep {
+    opening: Opening,
+    harness: FlowHarness,
+    prompt: StepPrompt,
+    limits: StepLimits,
+    resume_session: Option<SessionId>,
+}
+
 enum StepPrompt {
     Stage {
         dir: String,
@@ -461,11 +469,8 @@ enum StepPrompt {
 }
 
 impl StepPrompt {
-    fn texts(self, harness: FlowHarness, continuing: bool) -> (String, Option<String>) {
+    fn texts(self, harness: FlowHarness) -> (String, Option<String>) {
         match self {
-            StepPrompt::Stage { stage, .. } if continuing => {
-                (ops::continue_stage_prompt(&stage), None)
-            }
             StepPrompt::Stage { dir, stage, pr_url } => {
                 ops::stage_prompts(&dir, harness, &stage, pr_url.as_ref())
             }
@@ -823,10 +828,15 @@ impl Actor {
             ),
         );
         self.flush_dirty();
-        self.registry
+        let summary = self
+            .registry
             .summary(worktree)
-            .map(|summary| summary_to_api(&summary))
-            .ok_or_else(|| "worktree has no active flow".to_owned())
+            .expect("a paused flow whose limits just changed is active");
+        assert_eq!(
+            summary.step_limits, limits,
+            "summary reports the applied step limits"
+        );
+        Ok(summary_to_api(&summary))
     }
 
     fn applied_control(
@@ -1018,15 +1028,15 @@ impl Actor {
                 update,
                 answer,
             } => {
-                let result = match folder.map(|folder| self.saw(worktree, folder)) {
-                    Some(Seen::Gone) => {
+                let result = match self.saw(worktree, folder) {
+                    Seen::Gone => {
                         let why = unknown_worktree(worktree);
                         self.say(worktree, &format!("step limits refused: {why}"));
                         Err(why)
                     }
-                    Some(Seen::Known) | None => self.set_flow_limits(worktree, update),
+                    Seen::Known => self.set_flow_limits(worktree, update),
                 };
-                let _ = answer.send(result);
+                let _caller_dropped = answer.send(result);
             }
             Command::List { answer } => {
                 self.config = config::load();
@@ -1466,34 +1476,36 @@ impl Actor {
                 resume_session,
                 replaces,
             } => {
-                let pr_url = self
-                    .registry
-                    .get(worktree)
-                    .and_then(|run| run.last_pr_url().cloned());
-                let dir = match self.worktree_dir(worktree) {
-                    Ok(dir) => dir,
-                    Err(why) => {
-                        self.close_step_view(replaces);
-                        self.dirty = true;
-                        return self
-                            .registry
-                            .handle(worktree, FlowEvent::ViewOpenFailed { why });
-                    }
+                let prompt = if resume_session.is_some() {
+                    StepPrompt::Helper(ops::continue_stage_prompt(&stage))
+                } else {
+                    let pr_url = self
+                        .registry
+                        .get(worktree)
+                        .and_then(|run| run.last_pr_url().cloned());
+                    let dir = match self.worktree_dir(worktree) {
+                        Ok(dir) => dir,
+                        Err(why) => {
+                            self.close_step_view(replaces);
+                            self.dirty = true;
+                            return self
+                                .registry
+                                .handle(worktree, FlowEvent::ViewOpenFailed { why });
+                        }
+                    };
+                    StepPrompt::Stage { dir, stage, pr_url }
                 };
-                let prompt = StepPrompt::Stage { dir, stage, pr_url };
-                let opening = Opening {
-                    view_name,
-                    replaces,
-                };
-                self.open_unattended_step(
-                    worktree,
-                    opening,
+                let step = UnattendedStep {
+                    opening: Opening {
+                        view_name,
+                        replaces,
+                    },
                     harness,
                     prompt,
                     limits,
                     resume_session,
-                    worker_tx,
-                )
+                };
+                self.open_unattended_step(worktree, step, worker_tx)
             }
             FlowEffect::OpenUnattendedHelper {
                 worktree,
@@ -1505,14 +1517,16 @@ impl Actor {
                 replaces,
             } => self.open_unattended_step(
                 worktree,
-                Opening {
-                    view_name,
-                    replaces,
+                UnattendedStep {
+                    opening: Opening {
+                        view_name,
+                        replaces,
+                    },
+                    harness,
+                    prompt: StepPrompt::Helper(prompt),
+                    limits,
+                    resume_session,
                 },
-                harness,
-                StepPrompt::Helper(prompt),
-                limits,
-                resume_session,
                 worker_tx,
             ),
             FlowEffect::CloseStepView { view, .. } => {
@@ -1768,20 +1782,19 @@ impl Actor {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "opening an unattended step takes its target, prompt, limits, optional session and worker sink"
-    )]
     fn open_unattended_step(
         &mut self,
         worktree: WorktreeId,
-        opening: Opening,
-        harness: FlowHarness,
-        prompt: StepPrompt,
-        limits: StepLimits,
-        resume_session: Option<SessionId>,
+        plan: UnattendedStep,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
+        let UnattendedStep {
+            opening,
+            harness,
+            prompt,
+            limits,
+            resume_session,
+        } = plan;
         self.cleanup_step_files(worktree);
         self.steps_opened_count = self.steps_opened_count.wrapping_add(1);
         let stamp = store::step_stamp(std::process::id(), worktree, self.steps_opened_count);
@@ -1852,7 +1865,7 @@ impl Actor {
         let stage_label = opening.view_name.clone();
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
-            let (prompt, followup) = prompt.texts(harness, resume_session.is_some());
+            let (prompt, followup) = prompt.texts(harness);
             let written = |path: &PathBuf, text: &str| {
                 fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
             };
