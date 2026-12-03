@@ -23,7 +23,8 @@ pub use crate::model::{
 };
 pub use crate::moonlight::{Moonlight, flow_hue, moonlight};
 pub use crate::terminal::{
-    Cursor, CursorShape, Framed, Grid, KeyName, Rgb, Row, Run, SAID_HELD, SIDE_MAX, TerminalView,
+    Cursor, CursorShape, Framed, Grid, KeyName, Rgb, Row, Run, SAID_HELD, SIDE_MAX, SIZE_SAID_HELD,
+    SizeEvent, SizeHold, TerminalView,
 };
 pub use crate::unanswered::{Refusals, Unanswered};
 pub use crate::verbs::{

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lune_protocol::grapheme::Grapheme;
 use lune_protocol::moonlight;
@@ -7,23 +7,28 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::Status;
+use tonic::{Code, Status};
 
-use crate::api::{self, frames_request};
+use crate::api::{self, frames_request, hold_size_request, hold_size_response, show_request};
 use crate::core::Rpc;
 use crate::model::TerminalKey;
 use crate::unanswered::{Refusals, Unanswered};
 
 pub const SAID_HELD: usize = 256;
 
+pub const SIZE_SAID_HELD: usize = 64;
+
 pub const SIDE_MAX: u16 = 1000;
 
 const FIRST_WORDS: usize = 2;
 
 const _: () = assert!(FIRST_WORDS <= SAID_HELD);
+const _: () = assert!(SIZE_SAID_HELD > 1);
 const _: () = assert!(SIDE_MAX < u16::MAX);
 
 const CLOSED: &str = "the phone closed this terminal";
+
+const SIZE_RELEASED: &str = "the phone released this terminal's size";
 
 const HELD: &str = "the view holds the sender of what it is shown";
 
@@ -852,6 +857,252 @@ impl Drop for TerminalView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SizeEvent {
+    Held,
+    TakenBack,
+    Closed,
+    Unsupported,
+    Lost { why: String },
+    Refused { why: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HoldEnd {
+    TakenBack,
+    Closed,
+    Unsupported,
+    Lost { why: String },
+    Refused { why: String },
+}
+
+impl HoldEnd {
+    fn unanswered(unanswered: Unanswered) -> HoldEnd {
+        match unanswered {
+            Unanswered::Refused { why } => HoldEnd::Refused { why },
+            Unanswered::InDoubt { why } => HoldEnd::Lost { why },
+        }
+    }
+
+    fn of(status: &Status) -> HoldEnd {
+        if status.code() == Code::Unimplemented {
+            return HoldEnd::Unsupported;
+        }
+        HoldEnd::unanswered(Unanswered::of(status, Refusals::Others))
+    }
+
+    fn unread(why: impl std::fmt::Display) -> HoldEnd {
+        HoldEnd::Lost {
+            why: Unanswered::unread(why).why().to_owned(),
+        }
+    }
+
+    fn event(&self) -> SizeEvent {
+        match self {
+            HoldEnd::TakenBack => SizeEvent::TakenBack,
+            HoldEnd::Closed => SizeEvent::Closed,
+            HoldEnd::Unsupported => SizeEvent::Unsupported,
+            HoldEnd::Lost { why } => SizeEvent::Lost { why: why.clone() },
+            HoldEnd::Refused { why } => SizeEvent::Refused { why: why.clone() },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HoldSeen {
+    Opening,
+    Held,
+    Ended(HoldEnd),
+}
+
+fn validated_size(columns: u16, rows: u16) -> Result<Size, Unanswered> {
+    let width = side("columns", u32::from(columns)).map_err(Unanswered::refused)?;
+    let height = side("rows", u32::from(rows)).map_err(Unanswered::refused)?;
+    Ok(Size { width, height })
+}
+
+fn api_size(size: Size) -> show_request::Size {
+    show_request::Size {
+        columns: size.width.into(),
+        rows: size.height.into(),
+    }
+}
+
+fn hold_ended(tell: &watch::Sender<HoldSeen>, end: HoldEnd) {
+    tell.send_if_modified(|seen| {
+        if let HoldSeen::Ended(_) = seen {
+            return false;
+        }
+        *seen = HoldSeen::Ended(end);
+        true
+    });
+}
+
+async fn read_hold(
+    rpc: Rpc,
+    words: mpsc::Receiver<api::HoldSizeRequest>,
+    tell: &watch::Sender<HoldSeen>,
+) -> HoldEnd {
+    let opened = rpc
+        .unary_or_unimplemented(Refusals::Others, |mut daemon| async move {
+            daemon.hold_size(ReceiverStream::new(words)).await
+        })
+        .await;
+    let mut responses = match opened {
+        Ok(Some(responses)) => responses,
+        Ok(None) => return HoldEnd::Unsupported,
+        Err(unanswered) => return HoldEnd::unanswered(unanswered),
+    };
+    loop {
+        let event = match responses.message().await {
+            Ok(Some(api::HoldSizeResponse { event: Some(event) })) => event,
+            Ok(Some(api::HoldSizeResponse { event: None })) => {
+                return HoldEnd::unread("a word of the size hold says nothing");
+            }
+            Ok(None) => {
+                return HoldEnd::Lost {
+                    why: "luned ended the terminal's size hold".to_owned(),
+                };
+            }
+            Err(status) => return HoldEnd::of(&status),
+        };
+        match event {
+            hold_size_response::Event::Held(()) => {
+                tell.send_if_modified(|seen| {
+                    if matches!(seen, HoldSeen::Opening) {
+                        *seen = HoldSeen::Held;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            hold_size_response::Event::TakenBack(()) => return HoldEnd::TakenBack,
+            hold_size_response::Event::Closed(()) => return HoldEnd::Closed,
+        }
+    }
+}
+
+struct ActiveHold {
+    says: mpsc::Sender<api::HoldSizeRequest>,
+    last: Size,
+}
+
+#[derive(uniffi::Object)]
+pub struct SizeHold {
+    active: Mutex<Option<ActiveHold>>,
+    tell: Arc<watch::Sender<HoldSeen>>,
+    seen: tokio::sync::Mutex<watch::Receiver<HoldSeen>>,
+    reading: JoinHandle<()>,
+}
+
+impl SizeHold {
+    pub(crate) fn open(
+        rpc: Rpc,
+        handle: &Handle,
+        on: Option<api::On>,
+        key: &TerminalKey,
+        columns: u16,
+        rows: u16,
+    ) -> Result<Arc<SizeHold>, Unanswered> {
+        let size = validated_size(columns, rows)?;
+        let (says, heard) = mpsc::channel(SIZE_SAID_HELD);
+        let hello = hold_size_request::Hello {
+            on,
+            terminal: Some(key.to_api()),
+            size: Some(api_size(size)),
+        };
+        let first = api::HoldSizeRequest {
+            event: Some(hold_size_request::Event::Hello(hello)),
+        };
+        says.try_send(first)
+            .expect("the first word fits before any other is said");
+        let (tell, seen) = watch::channel(HoldSeen::Opening);
+        let tell = Arc::new(tell);
+        let telling = Arc::clone(&tell);
+        let reading = handle.spawn(async move {
+            let end = read_hold(rpc, heard, &telling).await;
+            hold_ended(&telling, end);
+        });
+        Ok(Arc::new(SizeHold {
+            active: Mutex::new(Some(ActiveHold { says, last: size })),
+            tell,
+            seen: tokio::sync::Mutex::new(seen),
+            reading,
+        }))
+    }
+}
+
+#[uniffi::export]
+impl SizeHold {
+    pub async fn next(&self) -> SizeEvent {
+        let mut seen = self.seen.lock().await;
+        let mut woken = false;
+        loop {
+            {
+                let now = seen.borrow_and_update();
+                match &*now {
+                    HoldSeen::Ended(end) => return end.event(),
+                    HoldSeen::Held if woken || now.has_changed() => return SizeEvent::Held,
+                    HoldSeen::Opening | HoldSeen::Held => {}
+                }
+            }
+            seen.changed().await.expect(HELD);
+            woken = true;
+        }
+    }
+
+    pub fn resize(&self, columns: u16, rows: u16) -> Result<(), Unanswered> {
+        if let HoldSeen::Ended(_) = *self.tell.borrow() {
+            return Err(Unanswered::refused("the terminal's size is held no more"));
+        }
+        let size = validated_size(columns, rows)?;
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(active) = active.as_mut() else {
+            return Err(Unanswered::refused("the terminal's size is held no more"));
+        };
+        if active.last == size {
+            return Ok(());
+        }
+        let word = api::HoldSizeRequest {
+            event: Some(hold_size_request::Event::Size(api_size(size))),
+        };
+        match active.says.try_send(word) {
+            Ok(()) => {
+                active.last = size;
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => Err(Unanswered::refused(format!(
+                "{SIZE_SAID_HELD} sizes to luned wait already"
+            ))),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(Unanswered::refused("the terminal's size is held no more"))
+            }
+        }
+    }
+
+    pub fn release(&self) {
+        let _ = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.reading.abort();
+        hold_ended(
+            &self.tell,
+            HoldEnd::Lost {
+                why: SIZE_RELEASED.to_owned(),
+            },
+        );
+    }
+}
+
+impl Drop for SizeHold {
+    fn drop(&mut self) {
+        self.reading.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1384,5 +1635,69 @@ mod tests {
             "{typed:?}"
         );
         drop(heard);
+    }
+
+    #[test]
+    fn size_hold_validates_deduplicates_resizes_and_reports_held_then_end() {
+        assert!(validated_size(0, 24).is_err());
+        assert!(validated_size(80, 0).is_err());
+        assert!(validated_size(SIDE_MAX + 1, 24).is_err());
+        assert!(validated_size(80, SIDE_MAX + 1).is_err());
+        assert_eq!(
+            validated_size(42, 20).unwrap(),
+            Size {
+                width: 42,
+                height: 20,
+            }
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (says, mut heard) = mpsc::channel(SIZE_SAID_HELD);
+        let (tell, seen) = watch::channel(HoldSeen::Opening);
+        let tell = Arc::new(tell);
+        let reading = runtime.spawn(async {});
+        let hold = SizeHold {
+            active: Mutex::new(Some(ActiveHold {
+                says,
+                last: Size {
+                    width: 42,
+                    height: 20,
+                },
+            })),
+            tell: Arc::clone(&tell),
+            seen: tokio::sync::Mutex::new(seen),
+            reading,
+        };
+        hold.resize(42, 20).unwrap();
+        assert!(
+            heard.try_recv().is_err(),
+            "an unchanged size sends nothing over the wire"
+        );
+        hold.resize(50, 25).unwrap();
+        let sent = heard.try_recv().unwrap();
+        assert_eq!(
+            sent.event,
+            Some(hold_size_request::Event::Size(show_request::Size {
+                columns: 50,
+                rows: 25,
+            }))
+        );
+        assert!(matches!(
+            hold.resize(0, 25),
+            Err(Unanswered::Refused { .. })
+        ));
+
+        tell.send_replace(HoldSeen::Held);
+        assert_eq!(runtime.block_on(hold.next()), SizeEvent::Held);
+        hold_ended(&tell, HoldEnd::TakenBack);
+        assert_eq!(runtime.block_on(hold.next()), SizeEvent::TakenBack);
+        assert_eq!(runtime.block_on(hold.next()), SizeEvent::TakenBack);
+        assert!(matches!(
+            hold.resize(60, 30),
+            Err(Unanswered::Refused { .. })
+        ));
     }
 }

@@ -27,7 +27,7 @@ use crate::api::change_projects_request::{
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
 use crate::model::{FlowControl, Telling, TerminalKey};
-use crate::terminal::TerminalView;
+use crate::terminal::{SizeHold, TerminalView};
 use crate::unanswered::{Refusals, Unanswered};
 use crate::verbs::{
     Answer, Filed, Goes, Heard, IssueRepository, Landed, Listed, Marked, Order, Plan, Pruned,
@@ -136,6 +136,33 @@ impl Rpc {
             Ok(Ok(answer)) => {
                 self.wake.signal();
                 Ok(answer.into_inner())
+            }
+            Ok(Err(status)) => {
+                if reached(&status) {
+                    self.wake.signal();
+                }
+                Err(Unanswered::of(&status, refusals))
+            }
+            Err(_) => Err(Unanswered::late(self.patience.get())),
+        }
+    }
+
+    pub(crate) async fn unary_or_unimplemented<T, F>(
+        &self,
+        refusals: Refusals,
+        ask: impl FnOnce(Daemon) -> F,
+    ) -> Result<Option<T>, Unanswered>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        match timeout(self.patience.get(), ask(self.daemon.clone())).await {
+            Ok(Ok(answer)) => {
+                self.wake.signal();
+                Ok(Some(answer.into_inner()))
+            }
+            Ok(Err(status)) if status.code() == Code::Unimplemented => {
+                self.wake.signal();
+                Ok(None)
             }
             Ok(Err(status)) => {
                 if reached(&status) {
@@ -527,6 +554,17 @@ impl Core {
     pub fn terminal(&self, on: Option<String>, terminal: &TerminalKey) -> Arc<TerminalView> {
         let on = self::on(on);
         TerminalView::open(self.rpc.clone(), &self.handle, on, terminal)
+    }
+
+    pub fn hold_size(
+        &self,
+        on: Option<String>,
+        terminal: &TerminalKey,
+        columns: u16,
+        rows: u16,
+    ) -> Result<Arc<SizeHold>, Unanswered> {
+        let on = self::on(on);
+        SizeHold::open(self.rpc.clone(), &self.handle, on, terminal, columns, rows)
     }
 
     pub async fn waiting(

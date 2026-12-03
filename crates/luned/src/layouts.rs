@@ -65,6 +65,10 @@ pub const CLIENTS_MAX: usize = 64;
 
 pub const ANSWERS_MAX: usize = 64;
 
+pub const SIZE_HOLDS_MAX: usize = CLIENTS_MAX;
+
+pub const HOLD_ANSWERS_MAX: usize = 8;
+
 const COMMANDS_MAX: usize = 64;
 
 const CLOSED_VIEWS_MAX: usize = 64;
@@ -106,8 +110,13 @@ const _: () = assert!(TYPING_WAIT.as_nanos() < TYPING_WAIT_MAX.as_nanos());
 
 pub type Out = answers::Sender<Result<api::ShowResponse, ShowEnded>>;
 
+pub type HoldOut = answers::Sender<Result<api::HoldSizeResponse, Status>>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ClientId(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HoldId(u64);
 
 pub enum Command {
     Change {
@@ -129,6 +138,20 @@ pub enum Command {
         asked: Result<Asked, String>,
     },
     Left(ClientId),
+    HoldSize {
+        terminal: TerminalKey,
+        size: Size,
+        out: HoldOut,
+        answer: oneshot::Sender<Result<HoldId, Status>>,
+    },
+    ResizeHold {
+        holder: HoldId,
+        size: Size,
+    },
+    ReleaseHold {
+        holder: HoldId,
+        error: Option<Status>,
+    },
     Answered,
     Listed(TerminalsListed),
     Emptied {
@@ -317,6 +340,7 @@ pub enum Asked {
     Move(Step),
     Fullscreen,
     Arrange(Arranged),
+    TakeBack(ViewId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +475,7 @@ impl Asked {
             Event::Arrange(said) => {
                 Asked::Arrange(Arranged::said(said).map_err(|it| format!("arrange: {it}"))?)
             }
+            Event::TakeBack(view) => Asked::TakeBack(id("take_back", view).map(ViewId::new)?),
         })
     }
 }
@@ -571,6 +596,9 @@ pub fn start(
         homes,
         clients: BTreeMap::new(),
         arrivals: 0,
+        size_holds: BTreeMap::new(),
+        hold_arrivals: 0,
+        restore_sizes: BTreeMap::new(),
         known: BTreeMap::new(),
         listed: BTreeMap::new(),
         looked: false,
@@ -602,6 +630,9 @@ struct Layouts {
     homes: Homes,
     clients: BTreeMap<ClientId, Client>,
     arrivals: u64,
+    size_holds: BTreeMap<TerminalViewId, SizeHold>,
+    hold_arrivals: u64,
+    restore_sizes: BTreeMap<TerminalViewId, Size>,
     known: BTreeMap<TerminalViewId, Known>,
     listed: BTreeMap<TerminalKey, server::Terminal>,
     looked: bool,
@@ -1087,6 +1118,14 @@ struct Known {
     remade: Option<Remade>,
 }
 
+struct SizeHold {
+    id: HoldId,
+    key: TerminalKey,
+    size: Size,
+    previous: Option<Size>,
+    out: HoldOut,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Heard {
     Made(Instant),
@@ -1313,6 +1352,20 @@ impl Layouts {
             }
             Command::Left(client) => {
                 self.clients.remove(&client);
+            }
+            Command::HoldSize {
+                terminal,
+                size,
+                out,
+                answer,
+            } => {
+                let _ = answer.send(self.hold_size(terminal, size, out));
+            }
+            Command::ResizeHold { holder, size } => {
+                self.resize_hold(holder, size);
+            }
+            Command::ReleaseHold { holder, error } => {
+                self.release_hold(holder, error);
             }
             Command::Answered => {}
             Command::Listed(listed) => self.heard_listed(listed),
@@ -2208,6 +2261,82 @@ impl Layouts {
             self.went(worktree);
         }
         Ok(id)
+    }
+
+    fn hold_size(
+        &mut self,
+        terminal: TerminalKey,
+        size: Size,
+        out: HoldOut,
+    ) -> Result<HoldId, Status> {
+        let projects = self.kept().map_err(Status::failed_precondition)?;
+        let Some((&view, known)) = self.known.iter().find(|&(id, known)| {
+            known.key == terminal && projects.holding_terminal(id.view()).is_some()
+        }) else {
+            return Err(Status::not_found(format!(
+                "no layout holds terminal {}",
+                terminal.id
+            )));
+        };
+        if !self.size_holds.contains_key(&view) && self.size_holds.len() >= SIZE_HOLDS_MAX {
+            let many = format!("{SIZE_HOLDS_MAX} terminals are held at once, as many as may");
+            return Err(Status::resource_exhausted(many));
+        }
+        let previous = if let Some(replaced) = self.size_holds.remove(&view) {
+            let _ = replaced.out.try_send(Ok(api::HoldSizeResponse {
+                event: Some(api::hold_size_response::Event::TakenBack(())),
+            }));
+            replaced.previous
+        } else {
+            self.restore_sizes
+                .remove(&view)
+                .or(known.settled)
+                .or_else(|| self.listed.get(&terminal).and_then(|listed| listed.size))
+        };
+        self.hold_arrivals += 1;
+        let id = HoldId(self.hold_arrivals);
+        let _ = out.try_send(Ok(api::HoldSizeResponse {
+            event: Some(api::hold_size_response::Event::Held(())),
+        }));
+        let hold = SizeHold {
+            id,
+            key: terminal,
+            size,
+            previous,
+            out,
+        };
+        assert!(
+            self.size_holds.insert(view, hold).is_none(),
+            "a terminal has one size hold at a time"
+        );
+        Ok(id)
+    }
+
+    fn resize_hold(&mut self, holder: HoldId, size: Size) {
+        if let Some(hold) = self.size_holds.values_mut().find(|hold| hold.id == holder) {
+            hold.size = size;
+        }
+    }
+
+    fn release_hold(&mut self, holder: HoldId, error: Option<Status>) {
+        let found = self
+            .size_holds
+            .iter()
+            .find(|(_, hold)| hold.id == holder)
+            .map(|(view, _)| *view);
+        let Some(view) = found else {
+            return;
+        };
+        let hold = self
+            .size_holds
+            .remove(&view)
+            .expect("the found size hold is held");
+        if let Some(status) = error {
+            let _ = hold.out.try_send(Err(status));
+        }
+        if let Some(previous) = hold.previous {
+            self.restore_sizes.insert(view, previous);
+        }
     }
 
     fn asked_stranded(
@@ -3282,6 +3411,20 @@ impl Layouts {
                     return Ok(Done::Quiet);
                 }
                 self.changed(Change::Arrange { worktree, arranged })?;
+            }
+            Asked::TakeBack(view) => {
+                if !self.layout(worktree)?.holds(view) {
+                    return Ok(Done::Quiet);
+                }
+                if let Some((_, terminal)) = self.kept()?.holding_terminal(view) {
+                    let terminal = terminal.id();
+                    if let Some(hold) = self.size_holds.remove(&terminal) {
+                        let _ = hold.out.try_send(Ok(api::HoldSizeResponse {
+                            event: Some(api::hold_size_response::Event::TakenBack(())),
+                        }));
+                    }
+                    self.restore_sizes.remove(&terminal);
+                }
             }
         }
         Ok(Done::Quiet)
@@ -5628,6 +5771,8 @@ impl Layouts {
         let Layouts {
             store,
             clients,
+            size_holds,
+            restore_sizes,
             known,
             looked,
             errands,
@@ -5641,8 +5786,37 @@ impl Layouts {
             for client in std::mem::take(clients).into_values() {
                 let _ = client.out.try_send(Err(ShowEnded::Unkept(why.clone())));
             }
+            for hold in std::mem::take(size_holds).into_values() {
+                let _ = hold
+                    .out
+                    .try_send(Err(Status::failed_precondition(why.clone())));
+            }
+            restore_sizes.clear();
             return;
         };
+        let closed_holds: Vec<TerminalViewId> = size_holds
+            .iter()
+            .filter(|&(terminal, hold)| {
+                projects.holding_terminal(terminal.view()).is_none()
+                    || known
+                        .get(terminal)
+                        .is_none_or(|known| known.key != hold.key)
+            })
+            .map(|(terminal, _)| *terminal)
+            .collect();
+        for terminal in closed_holds {
+            if let Some(hold) = size_holds.remove(&terminal) {
+                let _ = hold.out.try_send(Ok(api::HoldSizeResponse {
+                    event: Some(api::hold_size_response::Event::Closed(())),
+                }));
+            }
+            restore_sizes.remove(&terminal);
+        }
+        restore_sizes.retain(|terminal, _| {
+            projects.holding_terminal(terminal.view()).is_some()
+                && known.contains_key(terminal)
+                && !size_holds.contains_key(terminal)
+        });
         let version = store.revision().to_api();
         let mut gone = Vec::new();
         for (id, client) in clients.iter_mut() {
@@ -5695,6 +5869,23 @@ impl Layouts {
             fits.insert(worktree, fitted);
         }
         let mut sizes_asked: usize = 0;
+        let mut sized_terminals: BTreeSet<TerminalViewId> = BTreeSet::new();
+        for (&terminal, hold) in size_holds.iter() {
+            let Some(known) = known.get_mut(&terminal) else {
+                continue;
+            };
+            sized_terminals.insert(terminal);
+            if known.settled == Some(hold.size) {
+                continue;
+            }
+            sizes_asked += 1;
+            if errands.size(known.key, hold.size) {
+                known.settled = Some(hold.size);
+            } else {
+                let id = known.key.id;
+                troubles.say(format!("terminal {id} is not sized: {}", errands::UNTAKEN));
+            }
+        }
         for (&worktree, &Fit { size, outside }) in &fits {
             let (_, found) = projects
                 .find(worktree)
@@ -5705,9 +5896,14 @@ impl Layouts {
                     continue;
                 };
                 let terminal = terminal.id();
+                if sized_terminals.contains(&terminal) {
+                    continue;
+                }
+                restore_sizes.remove(&terminal);
                 let Some(known) = known.get_mut(&terminal) else {
                     continue;
                 };
+                sized_terminals.insert(terminal);
                 let runs_in =
                     |it: &Client| it.showing_worktree(worktree) && it.runs_in == Some(known.key);
                 let pinned = !outside && clients.values().any(runs_in);
@@ -5722,6 +5918,33 @@ impl Layouts {
                     troubles.say(format!("terminal {id} is not sized: {}", errands::UNTAKEN));
                 }
             }
+        }
+        let mut restored = Vec::new();
+        for (&terminal, &wanted) in restore_sizes.iter() {
+            if sized_terminals.contains(&terminal) {
+                restored.push(terminal);
+                continue;
+            }
+            let Some(known) = known.get_mut(&terminal) else {
+                restored.push(terminal);
+                continue;
+            };
+            sized_terminals.insert(terminal);
+            if known.settled == Some(wanted) {
+                restored.push(terminal);
+                continue;
+            }
+            sizes_asked += 1;
+            if errands.size(known.key, wanted) {
+                known.settled = Some(wanted);
+                restored.push(terminal);
+            } else {
+                let id = known.key.id;
+                troubles.say(format!("terminal {id} is not sized: {}", errands::UNTAKEN));
+            }
+        }
+        for terminal in restored {
+            restore_sizes.remove(&terminal);
         }
         assert!(
             sizes_asked <= VIEWS_MAX,
@@ -5749,7 +5972,7 @@ impl Layouts {
             let found = projects.find(*worktree);
             let (_, found) = found.expect("a client's worktree is held");
             let size = fits[worktree].size;
-            let laid_body = laid(found, size, *focus, known, *looked, making);
+            let laid_body = laid(found, size, *focus, known, size_holds, *looked, making);
             let heard = client.heard.last();
             if laid_said.as_ref() == Some(&laid_body) && client.echoed >= heard {
                 continue;
@@ -5773,6 +5996,10 @@ impl Layouts {
         assert!(
             clients.len() <= CLIENTS_MAX,
             "no more than {CLIENTS_MAX} clients show layouts"
+        );
+        assert!(
+            size_holds.len() <= SIZE_HOLDS_MAX,
+            "no more than {SIZE_HOLDS_MAX} terminals are held at once"
         );
     }
 }
@@ -6458,6 +6685,7 @@ fn laid(
     size: Size,
     focus: Option<ViewId>,
     known: &BTreeMap<TerminalViewId, Known>,
+    size_holds: &BTreeMap<TerminalViewId, SizeHold>,
     looked: bool,
     making: impl Fn(TerminalViewId) -> bool,
 ) -> show_response::Laid {
@@ -6472,19 +6700,37 @@ fn laid(
     let views = laid_out.into_iter().map(|(view, rect)| {
         use show_response::view::Found;
         let id = layout::Leaf::id(view);
-        let found = match view {
-            View::Welcome(_) => Found::Welcome(()),
-            View::Browser(browser) => Found::Browser(show_response::view::Browser {
-                url: browser.url().map(|url| url.as_str().to_owned()),
-            }),
-            View::Review(_) => Found::Review(()),
-            View::Terminal(terminal) => match known.get(&terminal.id()) {
-                Some(known) => Found::Key(api::TerminalKey {
-                    id: known.key.id.get(),
-                    made_at: Some(known.key.made.into()),
+        let (found, phone_size) = match view {
+            View::Welcome(_) => (Found::Welcome(()), None),
+            View::Browser(browser) => (
+                Found::Browser(show_response::view::Browser {
+                    url: browser.url().map(|url| url.as_str().to_owned()),
                 }),
-                None if looked && !making(terminal.id()) => Found::Lost(()),
-                None => Found::Looking(()),
+                None,
+            ),
+            View::Review(_) => (Found::Review(()), None),
+            View::Terminal(terminal) => match known.get(&terminal.id()) {
+                Some(known) => {
+                    let phone_size = size_holds
+                        .get(&terminal.id())
+                        .filter(|hold| hold.key == known.key)
+                        .map(|hold| {
+                            let (columns, rows) = hold.size.get();
+                            show_request::Size {
+                                columns: columns.into(),
+                                rows: rows.into(),
+                            }
+                        });
+                    (
+                        Found::Key(api::TerminalKey {
+                            id: known.key.id.get(),
+                            made_at: Some(known.key.made.into()),
+                        }),
+                        phone_size,
+                    )
+                }
+                None if looked && !making(terminal.id()) => (Found::Lost(()), None),
+                None => (Found::Looking(()), None),
             },
         };
         show_response::View {
@@ -6496,6 +6742,7 @@ fn laid(
                 rows: rect.rows.into(),
             }),
             found: Some(found),
+            phone_size,
         }
     });
     let views: Vec<show_response::View> = views.collect();
@@ -7062,10 +7309,15 @@ mod tests {
                 worktree: 1,
                 ..Default::default()
             }),
+            Event::TakeBack(0),
         ];
         for event in refused {
             assert!(Asked::of_api(event.clone()).is_err(), "{event:?}");
         }
+        assert_eq!(
+            Asked::of_api(Event::TakeBack(7)),
+            Ok(Asked::TakeBack(ViewId::of(7).unwrap()))
+        );
     }
 
     #[test]
@@ -7491,6 +7743,9 @@ mod tests {
             homes: Homes::start(FOLDER_LOOK).unwrap(),
             clients: BTreeMap::new(),
             arrivals: 0,
+            size_holds: BTreeMap::new(),
+            hold_arrivals: 0,
+            restore_sizes: BTreeMap::new(),
             known: BTreeMap::new(),
             listed: BTreeMap::new(),
             looked: false,

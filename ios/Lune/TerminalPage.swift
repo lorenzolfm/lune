@@ -1,6 +1,5 @@
 import LunePhone
 import SwiftUI
-import UIKit
 
 struct TerminalPlace: Hashable {
     let terminal: TerminalKey
@@ -20,6 +19,13 @@ private struct Viewing: Equatable {
     let active: Bool
 }
 
+private struct SizeHolding: Equatable {
+    let opens: UInt64
+    let active: Bool
+    let wanted: Bool
+    let ready: Bool
+}
+
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
@@ -30,21 +36,63 @@ struct TerminalPage: View {
     @State private var ctrl = false
     @State private var keystrokes: UInt64 = 0
     @State private var size = TerminalFont.readable
+    @State private var viewport: CellSize?
+    @State private var wantPhoneSize = true
+    @State private var sizeUnsupported = false
+    @State private var sizeHold: SizeHold?
+    @State private var sizeNotice: String?
     @State private var failed: String?
+
+    private var isShown: Bool {
+        if case .shown = seeing {
+            return true
+        }
+        return false
+    }
 
     var body: some View {
         content
             .moonlit()
             .navigationTitle(place.title)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !sizeUnsupported, isShown {
+                    Button {
+                        sizeNotice = nil
+                        wantPhoneSize.toggle()
+                    } label: {
+                        Label(
+                            wantPhoneSize ? "Desktop size" : "Fit phone",
+                            systemImage: wantPhoneSize ? "desktopcomputer" : "iphone")
+                    }
+                }
+            }
             .safeAreaInset(edge: .top) {
-                if let failed {
-                    Label(failed, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(Palette.red)
+                VStack(spacing: 0) {
+                    if let failed {
+                        Label(failed, systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(Palette.red)
+                            .padding(.horizontal)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Palette.surface)
+                    }
+                    if let sizeNotice {
+                        HStack {
+                            Text(sizeNotice)
+                                .font(.caption)
+                                .foregroundStyle(Palette.mute)
+                            Spacer()
+                            Button("Fit phone") {
+                                sizeNotice = nil
+                                wantPhoneSize = true
+                            }
+                            .font(.caption.bold())
+                        }
                         .padding(.horizontal)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
                         .background(Palette.surface)
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -57,8 +105,21 @@ struct TerminalPage: View {
             }
             .onAppear { luned.saw(place.terminal) }
             .onDisappear { luned.saw(place.terminal) }
+            .onChange(of: viewport) { _, updated in
+                guard let updated, let hold = sizeHold else { return }
+                said { try hold.resize(columns: updated.columns, rows: updated.rows) }
+            }
             .task(id: Viewing(opens: opens, active: phase == .active)) {
                 await show()
+            }
+            .task(
+                id: SizeHolding(
+                    opens: opens,
+                    active: phase == .active,
+                    wanted: wantPhoneSize,
+                    ready: isShown && viewport != nil)
+            ) {
+                await holdSize()
             }
     }
 
@@ -68,9 +129,13 @@ struct TerminalPage: View {
         case .opening:
             ProgressView("Opening the terminal")
         case .shown(let grid, let view):
-            TerminalScreen(grid: grid, size: $size, typing: $typing, input: input(into: view))
+            TerminalScreen(
+                grid: grid, size: $size, typing: $typing, viewport: $viewport,
+                holdingSize: sizeHold != nil, input: input(into: view))
         case .paused(let grid):
-            TerminalScreen(grid: grid, size: $size, typing: $typing, input: nil)
+            TerminalScreen(
+                grid: grid, size: $size, typing: $typing, viewport: $viewport,
+                holdingSize: false, input: nil)
         case .closed:
             ContentUnavailableView(
                 "The terminal closed", systemImage: "terminal",
@@ -83,6 +148,60 @@ struct TerminalPage: View {
             } actions: {
                 Button("Retry") { opens += 1 }
             }
+        }
+    }
+
+    private func holdSize() async {
+        guard phase == .active, wantPhoneSize, !sizeUnsupported, isShown, let cells = viewport
+        else { return }
+        let hold: SizeHold
+        do {
+            hold = try luned.holdSize(
+                place.terminal, columns: cells.columns, rows: cells.rows)
+        } catch {
+            wantPhoneSize = false
+            failed = reason(error)
+            return
+        }
+        sizeHold = hold
+        sizeNotice = nil
+        defer {
+            hold.release()
+            if sizeHold === hold {
+                sizeHold = nil
+            }
+        }
+        while !Task.isCancelled {
+            let event = await withTaskCancellationHandler {
+                await hold.next()
+            } onCancel: {
+                hold.release()
+            }
+            guard !Task.isCancelled, applySizeEvent(event, hold: hold) else { return }
+        }
+    }
+
+    private func applySizeEvent(_ event: SizeEvent, hold: SizeHold) -> Bool {
+        switch event {
+        case .held:
+            if let latest = viewport {
+                said { try hold.resize(columns: latest.columns, rows: latest.rows) }
+            }
+            return true
+        case .takenBack:
+            wantPhoneSize = false
+            sizeNotice = "Desktop took back control"
+            return false
+        case .unsupported:
+            sizeUnsupported = true
+            wantPhoneSize = false
+            return false
+        case .closed:
+            return false
+        case .lost(let why), .refused(let why):
+            wantPhoneSize = false
+            failed = why
+            return false
         }
     }
 
@@ -232,59 +351,5 @@ private struct KeyBar: View {
             .fixedSize()
             .padding(.horizontal, KeyBar.keyPadding)
             .frame(minWidth: KeyBar.keyWidthMin, minHeight: KeyBar.keyHeight)
-    }
-}
-
-struct KeyInput: UIViewRepresentable {
-    @Binding var typing: Bool
-    let typed: (String) -> Void
-    let deleted: () -> Void
-
-    func makeUIView(context: Context) -> KeyField {
-        KeyField()
-    }
-
-    func updateUIView(_ field: KeyField, context: Context) {
-        field.typed = typed
-        field.deleted = deleted
-        field.left = { typing = false }
-        if typing && !field.isFirstResponder {
-            Task { field.becomeFirstResponder() }
-        } else if !typing && field.isFirstResponder {
-            Task { field.resignFirstResponder() }
-        }
-    }
-}
-
-final class KeyField: UIView, UIKeyInput {
-    var typed: (String) -> Void = { _ in }
-    var deleted: () -> Void = {}
-    var left: () -> Void = {}
-    var autocorrectionType = UITextAutocorrectionType.no
-    var autocapitalizationType = UITextAutocapitalizationType.none
-    var spellCheckingType = UITextSpellCheckingType.no
-    var smartQuotesType = UITextSmartQuotesType.no
-    var smartDashesType = UITextSmartDashesType.no
-    var smartInsertDeleteType = UITextSmartInsertDeleteType.no
-    var keyboardType = UIKeyboardType.asciiCapable
-
-    override var canBecomeFirstResponder: Bool { true }
-
-    var hasText: Bool { true }
-
-    func insertText(_ text: String) {
-        typed(text)
-    }
-
-    func deleteBackward() {
-        deleted()
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let resigned = super.resignFirstResponder()
-        if resigned {
-            left()
-        }
-        return resigned
     }
 }

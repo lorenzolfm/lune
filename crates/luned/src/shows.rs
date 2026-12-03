@@ -149,6 +149,7 @@ pub struct View {
     pub id: ViewId,
     pub rect: Rect,
     pub found: Found,
+    pub phone_size: Option<Size>,
 }
 
 impl View {
@@ -362,7 +363,19 @@ fn heard_view(view: show_response::View) -> Result<View, String> {
         }
         Said::Review(()) => Found::Review,
     };
-    Ok(View { id, rect, found })
+    let phone_size = view
+        .phone_size
+        .map(|size| Size::of(size.columns, size.rows).map_err(|why| format!("view {id}: {why}")))
+        .transpose()?;
+    if phone_size.is_some() && !matches!(found, Found::Key(_)) {
+        return Err(format!("view {id} has a phone size without a terminal"));
+    }
+    Ok(View {
+        id,
+        rect,
+        found,
+        phone_size,
+    })
 }
 
 fn tiles(views: &[View], size: Size, shows: Shows) -> Result<(), String> {
@@ -451,6 +464,7 @@ pub enum LayoutAsked {
     Resize(Growth),
     Fullscreen,
     Arrange(Arranged),
+    TakeBack(ViewId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -508,6 +522,7 @@ impl Outgoing {
                     }
                     LayoutAsked::Fullscreen => Event::Fullscreen(()),
                     LayoutAsked::Arrange(arranged) => Event::Arrange(arranged.to_api().into()),
+                    LayoutAsked::TakeBack(view) => Event::TakeBack(view.get()),
                 };
                 (None, event)
             }
@@ -806,6 +821,7 @@ mod tests {
                 rows,
             }),
             found: Some(found),
+            phone_size: None,
         }
     }
 
@@ -1044,5 +1060,37 @@ mod tests {
             Laid::heard(laid(one_id, Some(tiled(1)))).is_ok(),
             "frames name the whole key"
         );
+    }
+
+    #[test]
+    fn phone_size_reads_only_on_a_live_terminal_and_take_back_encodes() {
+        let mut held = placed(1, (0, 0, 80, 24), Some(3));
+        held.phone_size = Some(show_request::Size {
+            columns: 42,
+            rows: 20,
+        });
+        let read = Laid::heard(laid(vec![held], Some(tiled(1)))).unwrap();
+        assert_eq!(
+            read.focused().unwrap().phone_size,
+            Some(Size::of(42, 20).unwrap())
+        );
+
+        let mut on_lost = placed(1, (0, 0, 80, 24), None);
+        on_lost.phone_size = Some(show_request::Size {
+            columns: 42,
+            rows: 20,
+        });
+        assert!(Laid::heard(laid(vec![on_lost], Some(tiled(1)))).is_err());
+
+        let mut zero_phone = placed(1, (0, 0, 80, 24), Some(3));
+        zero_phone.phone_size = Some(show_request::Size {
+            columns: 0,
+            rows: 20,
+        });
+        assert!(Laid::heard(laid(vec![zero_phone], Some(tiled(1)))).is_err());
+
+        let word = Outgoing::Layout(LayoutAsked::TakeBack(ViewId::of(7).unwrap())).said();
+        assert_eq!(word.event, Some(show_request::Event::TakeBack(7)));
+        assert_eq!(word.asked, 0);
     }
 }

@@ -37,6 +37,7 @@ service Daemon {
   rpc ReadDiff(ReadDiffRequest) returns (stream ReadDiffResponse);
   rpc Show(stream ShowRequest) returns (stream ShowResponse);
   rpc Frames(stream FramesRequest) returns (stream lune.mux.v1.ToViewer);
+  rpc HoldSize(stream HoldSizeRequest) returns (stream HoldSizeResponse);
   rpc Waiting(WaitingRequest) returns (WaitingResponse);
   rpc Answer(AnswerRequest) returns (google.protobuf.Empty);
   rpc ListResume(ListResumeRequest) returns (ListResumeResponse);
@@ -1248,6 +1249,7 @@ message ShowRequest {
     Browser browser = 13;
     Navigate navigate = 14;
     BrowserTty browser_tty = 15;
+    fixed64 take_back = 17;
   }
   fixed64 asked = 16;
 
@@ -1351,6 +1353,27 @@ message FramesRequest {
   }
 }
 
+message HoldSizeRequest {
+  oneof event {
+    Hello hello = 1;
+    ShowRequest.Size size = 2;
+  }
+
+  message Hello {
+    On on = 1;
+    TerminalKey terminal = 2;
+    ShowRequest.Size size = 3;
+  }
+}
+
+message HoldSizeResponse {
+  oneof event {
+    google.protobuf.Empty held = 1;
+    google.protobuf.Empty taken_back = 2;
+    google.protobuf.Empty closed = 3;
+  }
+}
+
 message ShowResponse {
   oneof event {
     Laid laid = 1;
@@ -1390,6 +1413,7 @@ message ShowResponse {
       google.protobuf.Empty review = 7;
       Browser browser = 8;
     }
+    optional ShowRequest.Size phone_size = 9;
 
     message Browser {
       optional string url = 1;

@@ -48,11 +48,12 @@ use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, ChangeProjectsRequest,
     ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse, ControlFlowRequest,
     FileIssueRequest, FileIssueResponse, FlowStateResponse, FramesRequest, HardwareRequest,
-    HardwareResponse, InfoResponse, IssueRepositoriesRequest, IssueRepositoriesResponse,
-    KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse, KeepPrintedRequest,
-    KeepPrintedResponse, ListAgentsResponse, ListContentsRequest, ListContentsResponse,
-    ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
-    ListGithubRepositoriesResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse, IssueRepositoriesRequest,
+    IssueRepositoriesResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest,
+    KeepImageResponse, KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse,
+    ListContentsRequest, ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
+    ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ListRepositoriesRequest,
+    ListRepositoriesResponse,
     ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
     ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, PasteRequest, PasteResponse,
     PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
@@ -1494,6 +1495,101 @@ impl Daemon for Host {
             },
         )
         .await
+    }
+
+    type HoldSizeStream = Counted<Result<HoldSizeResponse, Status>>;
+
+    async fn hold_size(
+        &self,
+        request: Request<Streaming<HoldSizeRequest>>,
+    ) -> Result<Response<Self::HoldSizeStream>, Status> {
+        use crate::api::hold_size_request::{Event, Hello};
+        let mut heard = request.into_inner();
+        let Some(HoldSizeRequest {
+            event: Some(Event::Hello(hello)),
+        }) = heard.message().await?
+        else {
+            return Err(Status::invalid_argument("the first word is no hello"));
+        };
+        let Hello { on, terminal, size } = hello;
+        if let Some((mut daemon, permit)) = self.bridged_held(on).await? {
+            let hello = Hello {
+                on: None,
+                terminal,
+                size,
+            };
+            let first = HoldSizeRequest {
+                event: Some(Event::Hello(hello)),
+            };
+            let rest = heard.map_while(Result::ok);
+            let answer = daemon
+                .hold_size(tokio_stream::once(first).chain(rest))
+                .await?;
+            let held = Held {
+                stream: answer.into_inner(),
+                _permit: permit,
+            };
+            return Ok(Response::new(self.counted(held)));
+        }
+        let terminal = terminal
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("it names no terminal"))?;
+        let terminal = TerminalKey::of(terminal)
+            .map_err(|why| Status::invalid_argument(format!("terminal: {why}")))?;
+        let size = layouts::size_of(size).map_err(Status::invalid_argument)?;
+        let (out, answers) = tokio::sync::mpsc::channel(layouts::HOLD_ANSWERS_MAX);
+        let layouts = self.layouts.clone();
+        let held = task::spawn_blocking(move || {
+            let hold = |answer| layouts::Command::HoldSize {
+                terminal,
+                size,
+                out,
+                answer,
+            };
+            layouts::ask(&layouts, hold)
+        });
+        let held = held.await.map_err(|error| unfinished(&error))?;
+        let holder = held.ok_or_else(|| Status::unavailable("the layouts have stopped"))??;
+        let layouts = self.layouts.clone();
+        tokio::spawn(async move {
+            let mut error = None;
+            loop {
+                let size = match heard.message().await {
+                    Ok(Some(HoldSizeRequest {
+                        event: Some(Event::Size(size)),
+                    })) => match layouts::size_of(Some(size)) {
+                        Ok(size) => size,
+                        Err(why) => {
+                            error = Some(Status::invalid_argument(why));
+                            break;
+                        }
+                    },
+                    Ok(Some(HoldSizeRequest {
+                        event: Some(Event::Hello(_)),
+                    })) => {
+                        error = Some(Status::invalid_argument("a hello comes only first"));
+                        break;
+                    }
+                    Ok(Some(HoldSizeRequest { event: None })) => {
+                        error = Some(Status::invalid_argument("a word says nothing"));
+                        break;
+                    }
+                    Ok(None) | Err(_) => break,
+                };
+                let layouts = layouts.clone();
+                let told = task::spawn_blocking(move || {
+                    layouts
+                        .send(layouts::Command::ResizeHold { holder, size })
+                        .is_ok()
+                });
+                if !matches!(told.await, Ok(true)) {
+                    return;
+                }
+            }
+            let release = move || layouts.send(layouts::Command::ReleaseHold { holder, error });
+            let _ = task::spawn_blocking(release).await;
+        });
+        Ok(Response::new(self.counted(ReceiverStream::new(answers))))
     }
 
     async fn change_projects(

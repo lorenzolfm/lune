@@ -218,6 +218,11 @@ final class Luned {
         return core.terminal(on: far, terminal: terminal)
     }
 
+    func holdSize(_ terminal: TerminalKey, columns: UInt16, rows: UInt16) throws -> SizeHold {
+        let (core, far) = try route(to: terminal.machine())
+        return try core.holdSize(on: far, terminal: terminal, columns: columns, rows: rows)
+    }
+
     private func projects(on machine: String) -> [Project] {
         guard case .kept(let projects)? = model?.machines.first(where: { $0.name == machine })?.held
         else { return [] }
