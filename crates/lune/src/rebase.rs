@@ -70,21 +70,28 @@ pub fn start(
     on: Machine,
     dir: Directory,
     branch: Said,
+    luned: &Path,
     events: &Events,
 ) -> Result<Job, jobs::Busy> {
     let slot = jobs::try_slot()?;
+    let luned = luned.to_owned();
     Ok(slot.run_due(
         events,
         move |rebased: Result<Result<Rebased, Unrebased>, String>| {
             let rebased = rebased.unwrap_or_else(|why| Err(Unrebased::InDoubt(why)));
             Event::Rebased { menu, rebased }
         },
-        move |due| due.pay(Ok(rebased(&on, &dir, &branch))),
+        move |due| due.pay(Ok(rebased(&luned, &on, &dir, &branch))),
     ))
 }
 
-fn rebased(on: &Machine, dir: &Directory, branch: &Said) -> Result<Rebased, Unrebased> {
-    let mut luned = Luned::on(on, reach::ANSWER).map_err(Unrebased::Refused)?;
+fn rebased(
+    luned: &Path,
+    on: &Machine,
+    dir: &Directory,
+    branch: &Said,
+) -> Result<Rebased, Unrebased> {
+    let mut luned = Luned::at(luned, on, reach::ANSWER).map_err(Unrebased::Refused)?;
     luned.rebase(dir, Some(branch))
 }
 

@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,7 +32,7 @@ use crate::attached::{
 use crate::copied::Excerpt;
 use crate::desktop;
 use crate::embedded::{self, Browsers, Desired, Outcome, PointerShape, Shown};
-use crate::host::{Event, Events};
+use crate::host::{Event, Events, NO_LUNED, RuntimeFolder};
 use crate::machines::Machine;
 use crate::menu;
 use crate::moonlight;
@@ -1703,7 +1702,7 @@ impl ShowStream {
 
 pub struct Viewed {
     number: u64,
-    folder: PathBuf,
+    folder: Option<RuntimeFolder>,
     machine: Machine,
     show: ShowStream,
     shown_at: Instant,
@@ -1726,7 +1725,7 @@ pub struct Viewed {
 impl Viewed {
     pub fn start(
         number: u64,
-        folder: PathBuf,
+        folder: Option<RuntimeFolder>,
         machine: Machine,
         worktree: WorktreeId,
         size: Size,
@@ -1768,7 +1767,10 @@ impl Viewed {
 
     fn shown(&mut self) -> Result<(), String> {
         self.shown_at = Instant::now();
-        let opened = match folder::open(&self.folder) {
+        let Some(folder) = self.folder.as_ref() else {
+            return self.lost(NO_LUNED.to_owned());
+        };
+        let opened = match folder::open(folder.as_path()) {
             Ok(Some(opened)) => opened,
             Ok(None) => return self.lost("luned has made no folder yet".to_owned()),
             Err(refusal) => return self.lost(refusal.to_string()),
@@ -2144,7 +2146,10 @@ impl Viewed {
             }
             Where::On(destination) => destination,
         };
-        match folder::open(&self.folder) {
+        let Some(folder) = self.folder.as_ref() else {
+            return Err(NO_LUNED.to_owned());
+        };
+        match folder::open(folder.as_path()) {
             Ok(Some(luned)) => Ok(Reach::On { luned, destination }),
             Ok(None) => Err("luned has made no folder yet".to_owned()),
             Err(refusal) => Err(refusal.to_string()),
@@ -3390,7 +3395,7 @@ mod tests {
         };
         let (mut viewed, shown) = Viewed::start(
             1,
-            folder,
+            RuntimeFolder::new(folder),
             Machine::Local,
             worktree(1),
             size,
@@ -3448,7 +3453,7 @@ mod tests {
         };
         let (mut viewed, shown) = Viewed::start(
             1,
-            unserved.path().to_owned(),
+            RuntimeFolder::new(unserved.path().to_owned()),
             Machine::Local,
             worktree(1),
             size,
@@ -4306,7 +4311,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         let (mut viewed, shown) = Viewed::start(
             1,
-            served,
+            RuntimeFolder::new(served),
             Machine::Local,
             worktree(1),
             size,
@@ -4408,7 +4413,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         let (mut viewed, shown) = Viewed::start(
             1,
-            served,
+            RuntimeFolder::new(served),
             Machine::Local,
             worktree(1),
             size,
@@ -4513,7 +4518,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         let (mut viewed, shown) = Viewed::start(
             1,
-            folder,
+            RuntimeFolder::new(folder),
             Machine::Local,
             worktree(1),
             size,
@@ -4582,7 +4587,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         let (mut viewed, shown) = Viewed::start(
             1,
-            dir.path().to_owned(),
+            RuntimeFolder::new(dir.path().to_owned()),
             Machine::Local,
             worktree(1),
             size,
@@ -4652,7 +4657,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         let (mut viewed, _) = Viewed::start(
             1,
-            dir.path().to_owned(),
+            RuntimeFolder::new(dir.path().to_owned()),
             Machine::Local,
             worktree(1),
             size,

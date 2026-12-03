@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::io;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
@@ -67,7 +68,31 @@ impl Deref for Excerpt {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Osc52(String);
+
+impl Osc52 {
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
 impl Copies {
+    pub fn prepare(&mut self, clip: Clip) -> (Osc52, Option<Copied>) {
+        match clip {
+            Clip::Link(link) => (Osc52(osc52(&link.url())), Some(Copied::Link(link.label()))),
+            Clip::Filed(filed) => (Osc52(osc52(&filed.link().url())), None),
+            Clip::Excerpt(excerpt) => {
+                let bytes = Osc52(osc52(&excerpt));
+                let copied = Copied::text(&excerpt);
+                self.excerpt = Some(excerpt);
+                (bytes, Some(copied))
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn clip(&mut self, out: &mut impl io::Write, clip: Clip) -> io::Result<Option<Copied>> {
         match clip {
             Clip::Link(link) => {
@@ -92,6 +117,7 @@ impl Copies {
     }
 }
 
+#[cfg(test)]
 fn write(out: &mut impl io::Write, text: &str) -> io::Result<()> {
     out.write_all(osc52(text).as_bytes())?;
     out.flush()

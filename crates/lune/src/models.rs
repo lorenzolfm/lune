@@ -283,7 +283,7 @@ mod tests {
         let (events, heard) = crate::host::events();
         let no_use = || Err("this machine has no speakers".to_owned());
         let _asking = fetch(&[PIN], &events, Event::VoiceFetched, no_use);
-        let Event::VoiceFetched(fetched) = lune_waits::heard("how the fetch went", &heard) else {
+        let Event::VoiceFetched(fetched) = heard.wait("how the fetch went") else {
             panic!("it says how the fetch went");
         };
         let why = "this machine has no speakers".to_owned();

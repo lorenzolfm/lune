@@ -1,4 +1,5 @@
 use std::num::NonZeroU64;
+use std::path::Path;
 
 use luned::Directory;
 pub use luned::skills::{Name, NameRef, Runs, Skill};
@@ -43,21 +44,27 @@ impl std::fmt::Display for AskId {
     }
 }
 
-pub fn read(on: &Machine, dir: &Directory, harness: Harness) -> Result<Vec<Skill>, String> {
-    Luned::on(on, reach::ANSWER).and_then(|mut luned| luned.skills(dir, harness))
+pub fn read(
+    luned: &Path,
+    on: &Machine,
+    dir: &Directory,
+    harness: Harness,
+) -> Result<Vec<Skill>, String> {
+    Luned::at(luned, on, reach::ANSWER).and_then(|mut luned| luned.skills(dir, harness))
 }
 
 pub fn find(
     on: &Machine,
     dir: &Directory,
     harness: Harness,
+    luned: &Path,
     events: &Events,
     said: impl FnOnce(Result<Vec<Skill>, String>) -> Event + Send + 'static,
 ) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
-    let (on, dir) = (on.clone(), dir.clone());
+    let (on, dir, luned) = (on.clone(), dir.clone(), luned.to_owned());
     slot.run_due(events, said, move |due| {
-        due.pay(read(&on, &dir, harness));
+        due.pay(read(&luned, &on, &dir, harness));
     });
     Ok(())
 }

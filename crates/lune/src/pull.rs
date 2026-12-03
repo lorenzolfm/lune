@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use lune_protocol::github::IssueNumber;
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
@@ -38,8 +40,14 @@ pub struct Asking {
     pub others: Others,
 }
 
-pub fn prepare(menu: MenuId, asking: Asking, events: &Events) -> Result<(), jobs::Busy> {
+pub fn prepare(
+    menu: MenuId,
+    asking: Asking,
+    luned: &Path,
+    events: &Events,
+) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
+    let luned = luned.to_owned();
     let telling = events.to_loop();
     let asked = move |on: &Machine, pasted: &Pasted| {
         let told = |told: Progress| {
@@ -49,7 +57,7 @@ pub fn prepare(menu: MenuId, asking: Asking, events: &Events) -> Result<(), jobs
             };
             let _app_gone = telling.send(Event::Progress { menu, told });
         };
-        asked(on, pasted, told)
+        asked(&luned, on, pasted, told)
     };
     let Asking {
         on,
@@ -71,19 +79,26 @@ pub fn resolve_issue(
     on: Machine,
     dir: Directory,
     number: IssueNumber,
+    luned: &Path,
     events: &Events,
 ) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
+    let luned = luned.to_owned();
     slot.run_due(
         events,
         move |resolved| Event::IssueResolved { menu, resolved },
-        move |due| due.pay(issue_link(&on, &dir, number)),
+        move |due| due.pay(issue_link(&luned, &on, &dir, number)),
     );
     Ok(())
 }
 
-fn issue_link(on: &Machine, dir: &Directory, number: IssueNumber) -> Result<Link, String> {
-    let remotes = Luned::on(on, reach::ANSWER)?.issue_remotes(dir)?;
+fn issue_link(
+    luned: &Path,
+    on: &Machine,
+    dir: &Directory,
+    number: IssueNumber,
+) -> Result<Link, String> {
+    let remotes = Luned::at(luned, on, reach::ANSWER)?.issue_remotes(dir)?;
     let remote = remotes
         .into_iter()
         .next()
@@ -92,11 +107,12 @@ fn issue_link(on: &Machine, dir: &Directory, number: IssueNumber) -> Result<Link
 }
 
 fn asked(
+    luned: &Path,
     on: &Machine,
     pasted: &Pasted,
     told: impl FnMut(Progress),
 ) -> Result<links::Ready<usize>, Unready> {
-    Luned::on(on, reach::ANSWER)
+    Luned::at(luned, on, reach::ANSWER)
         .map_err(Unready::Failed)?
         .paste(pasted, told)
 }

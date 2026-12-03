@@ -1983,10 +1983,14 @@ mod tests {
             panic!("the opener tells the lune that listens");
         };
         let gone =
-            lune_waits::Patience::begun().heard_first("where to go", &heard, |event| match event {
-                crate::host::Event::Goes(going) => Some(going),
-                _ => None,
-            });
+            heard.wait_first(
+                lune_waits::Patience::begun(),
+                "where to go",
+                |event| match event {
+                    crate::host::Event::Goes(going) => Some(going),
+                    _ => None,
+                },
+            );
         assert_eq!(gone, goes(6), "the last click decides");
         assert!(
             matches!(opening.tell(folder.path(), goes(7)), Ok(Told::Went)),

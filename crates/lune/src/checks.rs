@@ -1,3 +1,5 @@
+use std::path::Path;
+
 pub use luned::checks::{Failed, Failing, Log, PullPage};
 use luned::printed::Kept;
 
@@ -60,15 +62,18 @@ pub fn fetch(
     menu: MenuId,
     on: &Machine,
     page: PullPage,
+    luned: &Path,
     events: &Events,
 ) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
-    let on = on.clone();
+    let (on, luned) = (on.clone(), luned.to_owned());
     slot.run_due(
         events,
         move |checks| Event::Checks { menu, checks },
         move |due| {
-            due.pay(Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.checks(&page)));
+            due.pay(
+                Luned::at(&luned, &on, reach::ANSWER).and_then(|mut luned| luned.checks(&page)),
+            );
         },
     );
     Ok(())

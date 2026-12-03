@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::io::{self, Write as _};
 use std::iter;
@@ -11,6 +11,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, TrySendError};
+#[cfg(test)]
+use std::sync::mpsc::{RecvError, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -26,15 +28,19 @@ use crossterm::{execute, queue};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{self, FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{self, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{
+    self, Argv, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId,
+};
 use lune_domain::rows;
 use lune_protocol::git::GitStatus;
+use lune_protocol::github::{IssueNumber, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentUsage;
 use luned::api::{Host, Version};
 use luned::asks::Marked;
 use luned::changes::Unchanged;
 use luned::issues::{Filed, OnGitHub, Remote, Unfiled};
+use luned::links::Branch;
 use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
 use luned::prunes::{self, Unpruned};
@@ -57,25 +63,25 @@ use crate::aloud::{self, Aloud};
 use crate::answers::{
     self, Answer, CellPixels, Colours, DisableThemeChange, EnableThemeChange, WindowPixels,
 };
-use crate::ask::{self, Ask, Keyed};
+use crate::ask::{self, Ask, AskId, Keyed};
 use crate::attached;
-use crate::brief::{self, Asking, Briefing, ReadAloud, Written};
+use crate::brief::{self, Asking, BriefId, Briefing, ReadAloud, Written};
 use crate::browser::Browser;
 use crate::cadence::Cadence;
 use crate::checks;
 use crate::clock::Moment;
 use crate::close::Act;
-use crate::copied::{Clip, Copies, Excerpt};
+use crate::copied::{self, Clip, Copies, Excerpt};
 use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
 use crate::embedded;
 use crate::folds::{self, Folds};
 use crate::hardware;
-use crate::home::{self, Home};
+use crate::home::{self, Home, HomeId};
 use crate::images::{self, Went};
 use crate::input;
-use crate::issue::{self, Issue};
+use crate::issue::{self, Issue, IssueId};
 use crate::jobs::{self, Job};
 use crate::log_window::{self, LogCommand, LogWindow};
 use crate::machines::{self, Added, Machine};
@@ -200,10 +206,26 @@ const _: () = assert!(RENAMERS_MAX > 0);
 const _: () = assert!(CHANGES_MAX >= jobs::JOBS_MAX);
 const _: () = assert!(SENT_CHANGES_MAX == CHANGES_MAX + MOVERS_MAX + RENAMERS_MAX);
 
+pub(crate) const NO_LUNED: &str = "luned has made no folder yet";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeFolder(PathBuf);
+
+impl RuntimeFolder {
+    #[must_use]
+    pub fn new(path: PathBuf) -> Option<Self> {
+        (!path.as_os_str().is_empty()).then_some(Self(path))
+    }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
 pub enum Event {
     Input(Input),
     Answered(Answer),
-    InputEnded(io::Error),
     Shown(u64, luned::Heard),
     Seen {
         number: u64,
@@ -285,19 +307,20 @@ pub enum Event {
         rebased: Result<Rebased, Unrebased>,
     },
     Briefed {
-        number: u64,
+        number: BriefId,
         written: Written,
     },
     Heard {
-        number: u64,
+        number: AskId,
+        turn: ask::TurnId,
         heard: ask::Heard,
     },
     Remotes {
-        number: u64,
+        number: IssueId,
         remotes: Result<Vec<Remote>, String>,
     },
     Filed {
-        number: u64,
+        number: IssueId,
         repository: issue::Repository,
         to: OnGitHub,
         words: String,
@@ -336,7 +359,7 @@ pub enum Event {
     News,
     Agent,
     Work {
-        number: u64,
+        number: HomeId,
         listed: Result<work::Listed, String>,
     },
     DiffLoaded {
@@ -401,8 +424,17 @@ impl Drop for Looping {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Incoming carries Event on the hot path; InputEnded is sent at most once at shutdown"
+)]
+enum Incoming {
+    Event(Event),
+    InputEnded(io::Error),
+}
+
 #[derive(Clone)]
-pub struct Events(SyncSender<Event>);
+pub struct Events(SyncSender<Incoming>);
 
 impl Events {
     #[must_use]
@@ -412,7 +444,7 @@ impl Events {
 }
 
 #[derive(Clone)]
-pub struct ToLoop(SyncSender<Event>);
+pub struct ToLoop(SyncSender<Incoming>);
 
 impl ToLoop {
     pub(crate) fn assert_off_loop() {
@@ -421,14 +453,122 @@ impl ToLoop {
 
     pub fn send(&self, event: Event) -> Result<(), SendError<Event>> {
         Self::assert_off_loop();
-        self.0.send(event)
+        self.0
+            .send(Incoming::Event(event))
+            .map_err(|err| match err.0 {
+                Incoming::Event(event) => SendError(event),
+                Incoming::InputEnded(_) => unreachable!("ToLoop::send only sends Incoming::Event"),
+            })
+    }
+
+    pub fn deliver(&self, event: Event) {
+        Self::assert_off_loop();
+        let (Ok(()) | Err(SendError(_))) = self.0.send(Incoming::Event(event));
+    }
+
+    pub(crate) fn input_ended(&self, error: io::Error) -> Result<(), SendError<io::Error>> {
+        Self::assert_off_loop();
+        self.0
+            .send(Incoming::InputEnded(error))
+            .map_err(|err| match err.0 {
+                Incoming::InputEnded(error) => SendError(error),
+                Incoming::Event(_) => {
+                    unreachable!("ToLoop::input_ended only sends Incoming::InputEnded")
+                }
+            })
+    }
+}
+
+pub(crate) struct Heard(Receiver<Incoming>);
+
+impl Heard {
+    pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<Event, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.0.recv_timeout(left)? {
+                Incoming::Event(event) => return Ok(event),
+                Incoming::InputEnded(_) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Heard {
+    pub(crate) fn recv(&self) -> Result<Event, RecvError> {
+        loop {
+            match self.0.recv()? {
+                Incoming::Event(event) => return Ok(event),
+                Incoming::InputEnded(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn try_recv(&self) -> Result<Event, TryRecvError> {
+        loop {
+            match self.0.try_recv()? {
+                Incoming::Event(event) => return Ok(event),
+                Incoming::InputEnded(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn try_iter(&self) -> impl Iterator<Item = Event> + '_ {
+        self.0.try_iter().filter_map(|incoming| match incoming {
+            Incoming::Event(event) => Some(event),
+            Incoming::InputEnded(_) => None,
+        })
+    }
+
+    pub(crate) fn wait(&self, what: &str) -> Event {
+        self.wait_first(lune_waits::Patience::begun(), what, Some)
+    }
+
+    pub(crate) fn wait_first<T>(
+        &self,
+        patience: lune_waits::Patience,
+        what: &str,
+        mut pick: impl FnMut(Event) -> Option<T>,
+    ) -> T {
+        patience.heard_first(what, &self.0, |incoming| match incoming {
+            Incoming::Event(event) => pick(event),
+            Incoming::InputEnded(_) => None,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct HeardIter(std::sync::mpsc::IntoIter<Incoming>);
+
+#[cfg(test)]
+impl Iterator for HeardIter {
+    type Item = Event;
+
+    fn next(&mut self) -> Option<Event> {
+        for incoming in self.0.by_ref() {
+            if let Incoming::Event(event) = incoming {
+                return Some(event);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+impl IntoIterator for Heard {
+    type Item = Event;
+    type IntoIter = HeardIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        HeardIter(self.0.into_iter())
     }
 }
 
 #[must_use]
-pub(crate) fn events() -> (Events, Receiver<Event>) {
+pub(crate) fn events() -> (Events, Heard) {
     let (events, heard) = mpsc::sync_channel(EVENTS_MAX);
-    (Events(events), heard)
+    (Events(events), Heard(heard))
 }
 
 const GROWS: [Chord; 4] = [
@@ -671,9 +811,30 @@ struct Fetch {
 }
 
 #[derive(Debug)]
+struct IdleAsk(Ask);
+
+impl IdleAsk {
+    fn new(ask: Ask) -> Result<IdleAsk, Ask> {
+        if ask.turning() {
+            Err(ask)
+        } else {
+            Ok(IdleAsk(ask))
+        }
+    }
+
+    fn into_inner(self) -> Ask {
+        self.0
+    }
+
+    fn as_mut(&mut self) -> &mut Ask {
+        &mut self.0
+    }
+}
+
+#[derive(Debug)]
 enum Where {
     Session(Option<HereAgent>),
-    Ask(Ask),
+    Ask(IdleAsk),
     Issue(Issue),
 }
 
@@ -693,14 +854,14 @@ enum Held {
 }
 
 pub struct Inbox {
-    events: Receiver<Event>,
-    aside: VecDeque<Event>,
+    events: Receiver<Incoming>,
+    aside: VecDeque<Incoming>,
 }
 
 impl Inbox {
-    pub(crate) fn new(events: Receiver<Event>) -> Self {
+    pub(crate) fn new(events: Heard) -> Self {
         Inbox {
-            events,
+            events: events.0,
             aside: VecDeque::new(),
         }
     }
@@ -714,12 +875,12 @@ impl Inbox {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left).ok()? {
-                Event::Answered(answer) => return Some(answer),
-                ended @ Event::InputEnded(_) => {
+                Incoming::Event(Event::Answered(answer)) => return Some(answer),
+                ended @ Incoming::InputEnded(_) => {
                     self.aside.push_back(ended);
                     return None;
                 }
-                event => self.aside.push_back(event),
+                incoming => self.aside.push_back(incoming),
             }
         }
     }
@@ -750,41 +911,52 @@ impl Inbox {
     fn drain_until(&mut self, done: &AtomicBool) {
         while !done.load(Ordering::Acquire) {
             match self.events.recv_timeout(DRAINING) {
-                Ok(event) => self.drain_until_kept(event),
+                Ok(incoming) => self.drain_until_kept(incoming),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
         for _ in 0..EVENTS_MAX {
-            let Ok(event) = self.events.try_recv() else {
+            let Ok(incoming) = self.events.try_recv() else {
                 return;
             };
-            self.drain_until_kept(event);
+            self.drain_until_kept(incoming);
         }
     }
 
-    fn drain_until_kept(&mut self, event: Event) {
-        match event {
-            filed @ Event::Filed { .. } if self.aside.len() < EVENTS_MAX => {
+    fn drain_until_kept(&mut self, incoming: Incoming) {
+        match incoming {
+            filed @ Incoming::Event(Event::Filed { .. }) if self.aside.len() < EVENTS_MAX => {
                 self.aside.push_back(filed);
                 assert!(self.aside.len() <= EVENTS_MAX);
             }
-            Event::Filed { .. } => log::say("an issue lune filed went unsaid at its end"),
+            Incoming::Event(Event::Filed { .. }) => {
+                log::say("an issue lune filed went unsaid at its end");
+            }
             _ => {}
         }
     }
 
-    fn next(&mut self, wait: Duration) -> Result<Event, RecvTimeoutError> {
+    fn next(&mut self, wait: Duration) -> Result<Incoming, RecvTimeoutError> {
         match self.aside.pop_front() {
-            Some(event) => Ok(event),
+            Some(incoming) => Ok(incoming),
             None => self.events.recv_timeout(wait),
         }
     }
 
-    pub fn try_next(&mut self) -> Option<Event> {
+    fn try_next_incoming(&mut self) -> Option<Incoming> {
         self.aside
             .pop_front()
             .or_else(|| self.events.try_recv().ok())
+    }
+
+    pub fn try_next(&mut self) -> Option<Event> {
+        loop {
+            match self.try_next_incoming()? {
+                Incoming::Event(event) => return Some(event),
+                Incoming::InputEnded(_) => {}
+            }
+        }
     }
 }
 
@@ -936,14 +1108,18 @@ enum PanelFlight {
     InFlight { revision: NonZeroU64, refetch: bool },
 }
 
-struct LocalWatch {
-    directory: projects::Dir,
-    _handle: WorktreeWatch,
+enum PanelSource {
+    Local { watched: Option<projects::Dir> },
+    Remote(Destination),
 }
 
-enum PanelSource {
-    Local { watch: Option<LocalWatch> },
-    Remote(Destination),
+#[derive(Debug)]
+enum PanelWatch {
+    Watch {
+        directory: projects::Dir,
+        worktree: WorktreeId,
+    },
+    Unwatch,
 }
 
 impl PanelSource {
@@ -1120,6 +1296,321 @@ struct SyncedTabs {
     titles_revision: u64,
 }
 
+const EFFECTS_PASSES_MAX: usize = 8;
+
+const EFFECTS_MAX: usize = EVENTS_MAX;
+
+const _: () = assert!(EFFECTS_PASSES_MAX > 0);
+const _: () = assert!(EFFECTS_MAX > 0);
+const _: () = assert!(EFFECTS_MAX <= EVENTS_MAX);
+
+#[derive(Debug)]
+enum MakeWorktree {
+    Branch {
+        on: Machine,
+        project: ProjectId,
+        branch: Branch,
+    },
+    Add {
+        on: Machine,
+        project: ProjectId,
+        folder: luned::Directory,
+    },
+    At {
+        on: Machine,
+        folder: worktrees::Folder,
+    },
+    BranchedAt {
+        on: Machine,
+        folder: worktrees::Folder,
+        branch: Branch,
+    },
+    Clone {
+        on: Machine,
+        repository: NameWithOwner,
+    },
+    Pulled {
+        menu: MenuId,
+        on: Machine,
+        cwd: luned::Directory,
+        name: String,
+        agent: Option<Argv>,
+    },
+    AndShip {
+        menu: MenuId,
+        on: Machine,
+        cwd: luned::Directory,
+        name: String,
+        harness: FlowHarness,
+        prompt: Option<String>,
+    },
+}
+
+impl MakeWorktree {
+    fn menu(&self) -> Option<MenuId> {
+        match self {
+            MakeWorktree::Branch { .. }
+            | MakeWorktree::Add { .. }
+            | MakeWorktree::At { .. }
+            | MakeWorktree::BranchedAt { .. }
+            | MakeWorktree::Clone { .. } => None,
+            MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndShip { menu, .. } => Some(*menu),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum TerminalWrite {
+    Osc52(copied::Osc52),
+    ThemeQuery,
+}
+
+impl TerminalWrite {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            TerminalWrite::Osc52(osc52) => osc52.as_bytes(),
+            TerminalWrite::ThemeQuery => answers::TURNED,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Effect {
+    WriteTerminal(TerminalWrite),
+    Pull {
+        menu: MenuId,
+        asking: pull::Asking,
+    },
+    ResolveIssue {
+        menu: MenuId,
+        on: Machine,
+        dir: luned::Directory,
+        number: IssueNumber,
+    },
+    Prunes {
+        menu: MenuId,
+        on: Machine,
+        dir: luned::Directory,
+    },
+    Prune {
+        menu: MenuId,
+        on: Machine,
+        dir: luned::Directory,
+        agreed: BTreeSet<prunes::Deleting>,
+    },
+    Rebase {
+        menu: MenuId,
+        on: Machine,
+        dir: luned::Directory,
+        branch: Said,
+    },
+    FindSkills {
+        menu: MenuId,
+        on: Machine,
+        dir: luned::Directory,
+        agent: agents::Harness,
+        ask: skills::AskId,
+    },
+    Printed {
+        menu: MenuId,
+        on: Machine,
+        terminal: Result<TerminalKey, String>,
+        ended: menu::Ended,
+    },
+    Checks {
+        menu: MenuId,
+        on: Machine,
+        page: PullPage,
+    },
+    Brief {
+        number: BriefId,
+        brief: brief::Brief,
+        harness: agents::Harness,
+    },
+    CancelBrief(BriefId),
+    Ask(ask::Pending),
+    CancelAsk(ask::TurnId),
+    IssueRemotes {
+        number: IssueId,
+        on: Machine,
+        dir: luned::Directory,
+    },
+    FileIssue(issue::Prepared),
+    Picker {
+        number: u64,
+        ask: picker::Ask,
+    },
+    Work {
+        number: HomeId,
+        on: Machine,
+        project: ProjectId,
+    },
+    Diff {
+        on: Machine,
+        worktree: WorktreeId,
+        revision: NonZeroU64,
+    },
+    DiffPanel {
+        on: Machine,
+        worktree: WorktreeId,
+        revision: NonZeroU64,
+    },
+    WatchDiffPanel(PanelWatch),
+    Hardware {
+        on: Machine,
+    },
+    Revive {
+        on: Machine,
+    },
+    Close {
+        on: Machine,
+        act: Act,
+        ticket: u64,
+    },
+    Make(MakeWorktree),
+    StartFlow {
+        on: Machine,
+        worktree: WorktreeId,
+        mode: FlowMode,
+        harness: FlowHarness,
+        prompt: Option<String>,
+    },
+    ControlFlow {
+        on: Machine,
+        worktree: WorktreeId,
+        control: FlowControl,
+    },
+    Move {
+        on: Machine,
+        ticket: u64,
+        order: Reorder,
+    },
+    Rename {
+        on: Machine,
+        rename: Rename,
+    },
+    RetireRemotes(HashSet<Destination>),
+    Ssh(Destination),
+    Forget(Destination),
+    BrowseLink(pull::Link),
+    BrowseUrl(BrowserUrl),
+    KeepWidth,
+    RaiseWindow(Option<String>),
+    ReadAlert(alerts::Due),
+}
+
+const EFFECTS_QUEUE_FULL: &str = "lune has too many pending effects already";
+
+#[derive(Debug, Default)]
+struct Effects {
+    cancel_briefs: Vec<BriefId>,
+    cancel_asks: Vec<ask::TurnId>,
+    retire_remotes: Option<HashSet<Destination>>,
+    keep_width: bool,
+    panel_watch: Option<PanelWatch>,
+    queued: VecDeque<Effect>,
+}
+
+impl Effects {
+    fn try_push(&mut self, effect: Effect) -> Result<(), Effect> {
+        match effect {
+            Effect::CancelBrief(number) => {
+                self.cancel_brief(number);
+                Ok(())
+            }
+            Effect::CancelAsk(turn) => {
+                self.cancel_ask(turn);
+                Ok(())
+            }
+            Effect::RetireRemotes(configured) => {
+                self.retire_remotes = Some(configured);
+                Ok(())
+            }
+            Effect::KeepWidth => {
+                self.keep_width = true;
+                Ok(())
+            }
+            Effect::WatchDiffPanel(watch) => {
+                self.panel_watch = Some(watch);
+                Ok(())
+            }
+            other => {
+                if self.queued.len() == EFFECTS_MAX {
+                    return Err(other);
+                }
+                assert!(self.queued.len() < EFFECTS_MAX);
+                self.queued.push_back(other);
+                assert!(self.queued.len() <= EFFECTS_MAX);
+                Ok(())
+            }
+        }
+    }
+
+    fn cancel_brief(&mut self, number: BriefId) {
+        if let Some(at) = self.queued.iter().position(
+            |effect| matches!(effect, Effect::Brief { number: queued, .. } if *queued == number),
+        ) {
+            let _ = self.queued.remove(at);
+            return;
+        }
+        if !self.cancel_briefs.contains(&number) {
+            self.cancel_briefs.push(number);
+        }
+    }
+
+    fn cancel_ask(&mut self, turn: ask::TurnId) {
+        if let Some(at) = self
+            .queued
+            .iter()
+            .position(|effect| matches!(effect, Effect::Ask(pending) if pending.turn() == turn))
+        {
+            let _ = self.queued.remove(at);
+            return;
+        }
+        if !self.cancel_asks.contains(&turn) {
+            self.cancel_asks.push(turn);
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.queued.len() < EFFECTS_MAX
+    }
+
+    fn take(&mut self) -> Vec<Effect> {
+        let mut taken = Vec::with_capacity(
+            self.cancel_briefs.len()
+                + self.cancel_asks.len()
+                + usize::from(self.retire_remotes.is_some())
+                + usize::from(self.keep_width)
+                + usize::from(self.panel_watch.is_some())
+                + self.queued.len(),
+        );
+        taken.extend(self.cancel_briefs.drain(..).map(Effect::CancelBrief));
+        taken.extend(self.cancel_asks.drain(..).map(Effect::CancelAsk));
+        if mem::take(&mut self.keep_width) {
+            taken.push(Effect::KeepWidth);
+        }
+        if let Some(watch) = self.panel_watch.take() {
+            taken.push(Effect::WatchDiffPanel(watch));
+        }
+        taken.extend(self.queued.drain(..));
+        if let Some(configured) = self.retire_remotes.take() {
+            taken.push(Effect::RetireRemotes(configured));
+        }
+        assert!(self.is_empty());
+        taken
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cancel_briefs.is_empty()
+            && self.cancel_asks.is_empty()
+            && self.retire_remotes.is_none()
+            && !self.keep_width
+            && self.panel_watch.is_none()
+            && self.queued.is_empty()
+    }
+}
+
 pub struct App {
     pane: Pane,
     homes: home::Homes,
@@ -1128,9 +1619,8 @@ pub struct App {
     projected: Projected,
     projected_revision: u64,
     tabs_synced: Option<SyncedTabs>,
-    luned: PathBuf,
-    movers: Movers,
-    renamers: Renamers,
+    luned: Option<RuntimeFolder>,
+    configured_remotes: HashSet<Destination>,
     sidebar: Sidebar,
     frame: Rect,
     width: Width,
@@ -1160,9 +1650,10 @@ pub struct App {
     title: Option<String>,
     pacing: Pacing,
     colours: Colours,
-    briefs: u64,
-    asks: u64,
-    issues: u64,
+    briefs: Option<BriefId>,
+    asks: Option<AskId>,
+    ask_turns: Option<ask::TurnId>,
+    issues: Option<IssueId>,
     unfiled: issue::Kept,
     pickers: u64,
     inputs: u64,
@@ -1172,25 +1663,14 @@ pub struct App {
     aloud_repeats: dictation::Repeats,
     aloud: Option<Aloud>,
     copies: Copies,
-    browser: Browser,
     speech: Option<Speech>,
     fetching: Option<Fetch>,
     releases: bool,
     diff: DiffFetch,
     ribbons: Ribbons,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "held to abort the daemon watch task when App drops"
-        )
-    )]
-    watch: Option<AbortOnDrop<()>>,
     events: Events,
-    _watching: Vec<notify::RecommendedWatcher>,
     dir: PathBuf,
     gave_up: Option<String>,
-    changes: Vec<Job>,
     naming: Naming,
     reviving: Reviving,
     alerts: Alerts,
@@ -1198,6 +1678,8 @@ pub struct App {
     flow_states: Option<FlowStates>,
     quit_asked: bool,
     unheard_goes: Option<peers::Goes>,
+    last_moment: Moment,
+    effects: Effects,
 }
 
 pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
@@ -1389,14 +1871,17 @@ fn run_in(
         columns,
         rows,
     };
-    let app = App::opened(launch, &state::Folder::of_user(), arriving, events);
-    let (app, ran) = inbox.looped(app, |app, inbox| run_loop(terminal, app, inbox));
-    inbox.drained_while(|| put_away(terminal, app, ran, sent))
+    let (app, runtime) = App::opened(launch, &state::Folder::of_user(), arriving, events);
+    let ((app, runtime), ran) = inbox.looped((app, runtime), |(app, runtime), inbox| {
+        run_loop(terminal, app, runtime, inbox)
+    });
+    inbox.drained_while(|| put_away(terminal, app, runtime, ran, sent))
 }
 
 fn put_away(
     terminal: &mut DefaultTerminal,
     mut app: App,
+    mut runtime: Runner,
     ran: io::Result<()>,
     sent: &mut Vec<Job>,
 ) -> io::Result<Option<String>> {
@@ -1415,7 +1900,7 @@ fn put_away(
     if let Err(error) = app.clear_graphics(terminal.backend_mut()) {
         log::say(&format!("graphics cleanup failed: {error}"));
     }
-    sent.extend(app.sent());
+    sent.extend(runtime.sent());
     ran?;
     flushed?;
     Ok(app.failure())
@@ -1441,31 +1926,1312 @@ struct Arriving {
     desktop: Desktop,
 }
 
+struct Parts {
+    width: Width,
+    folds: Folds,
+    news: News,
+    agent: Kept,
+    luned: Option<RuntimeFolder>,
+    dir: PathBuf,
+    columns: u16,
+    rows: u16,
+    runs_in: Option<TerminalKey>,
+    colours: Colours,
+    releases: bool,
+    graphics: Graphics,
+    cell: Option<CellPixels>,
+    window_pixels: Option<WindowPixels>,
+    desktop: Desktop,
+    events: Events,
+    now: Moment,
+}
+
+struct Runner {
+    luned: Option<RuntimeFolder>,
+    events: Events,
+    movers: Movers,
+    renamers: Renamers,
+    changes: Vec<Job>,
+    browser: Browser,
+    brief: Option<(BriefId, Asking)>,
+    asks: HashMap<ask::TurnId, Asking>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "held to abort the daemon watch task when Runner drops"
+        )
+    )]
+    watch: Option<AbortOnDrop<()>>,
+    _watching: Vec<notify::RecommendedWatcher>,
+    diff_panel_watch: Option<WorktreeWatch>,
+}
+
+impl Runner {
+    fn new(
+        luned: Option<RuntimeFolder>,
+        events: Events,
+        watch: Option<AbortOnDrop<()>>,
+        watching: Vec<notify::RecommendedWatcher>,
+    ) -> Runner {
+        Runner {
+            luned,
+            events,
+            movers: Movers::default(),
+            renamers: Renamers::default(),
+            changes: Vec::new(),
+            browser: Browser::default(),
+            brief: None,
+            asks: HashMap::new(),
+            watch,
+            _watching: watching,
+            diff_panel_watch: None,
+        }
+    }
+
+    fn luned(&self) -> Result<&Path, String> {
+        self.luned
+            .as_ref()
+            .map(RuntimeFolder::as_path)
+            .ok_or_else(|| NO_LUNED.to_owned())
+    }
+
+    fn on_event(&mut self, event: &Event) {
+        match event {
+            Event::Briefed { number, .. } => {
+                if self.brief.as_ref().is_some_and(|(held, _)| held == number) {
+                    self.brief = None;
+                }
+            }
+            Event::Heard {
+                turn,
+                heard: ask::Heard::Ended(_),
+                ..
+            } => {
+                self.asks.remove(turn);
+            }
+            _ => {}
+        }
+    }
+
+    fn keep_change(&mut self, change: Job) {
+        self.changes.retain(|change| !change.is_finished());
+        if self.changes.len() == CHANGES_MAX {
+            log::say("lune dropped an old change handle to keep its tracked changes bounded");
+            self.changes.remove(0);
+        }
+        assert!(self.changes.len() < CHANGES_MAX);
+        self.changes.push(change);
+        assert!(self.changes.len() <= CHANGES_MAX);
+    }
+
+    fn sent(&mut self) -> Vec<Job> {
+        assert!(self.movers.len() <= MOVERS_MAX);
+        assert!(self.renamers.len() <= RENAMERS_MAX);
+        assert!(self.changes.len() <= CHANGES_MAX);
+        let sent: Vec<Job> = self
+            .movers
+            .drain()
+            .chain(self.renamers.drain())
+            .chain(self.changes.drain(..))
+            .collect();
+        assert!(sent.len() <= SENT_CHANGES_MAX);
+        sent
+    }
+
+    fn perform<W: io::Write>(
+        &mut self,
+        app: &mut App,
+        terminal: &mut W,
+        now: Moment,
+    ) -> io::Result<()> {
+        for _ in 0..EFFECTS_PASSES_MAX {
+            let effects = app.take_effects();
+            if effects.is_empty() {
+                return Ok(());
+            }
+            for effect in effects {
+                self.perform_effect(app, effect, terminal, now)?;
+            }
+        }
+        assert!(
+            app.effects.is_empty(),
+            "running app effects settles within {EFFECTS_PASSES_MAX} passes"
+        );
+        Ok(())
+    }
+
+    fn perform_effect<W: io::Write>(
+        &mut self,
+        app: &mut App,
+        effect: Effect,
+        terminal: &mut W,
+        now: Moment,
+    ) -> io::Result<()> {
+        match effect {
+            Effect::WriteTerminal(write) => {
+                terminal.write_all(write.as_bytes())?;
+                terminal.flush()?;
+            }
+            Effect::Pull { menu, asking } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Pulled {
+                                menu,
+                                found: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = pull::prepare(menu, asking, luned, &self.events) {
+                    app.apply_at(
+                        Event::Pulled {
+                            menu,
+                            found: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::ResolveIssue {
+                menu,
+                on,
+                dir,
+                number,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::IssueResolved {
+                                menu,
+                                resolved: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = pull::resolve_issue(menu, on, dir, number, luned, &self.events) {
+                    app.apply_at(
+                        Event::IssueResolved {
+                            menu,
+                            resolved: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::Prunes { menu, on, dir } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Prunes {
+                                menu,
+                                plan: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = prune::plan(menu, on, dir, luned, &self.events) {
+                    app.apply_at(
+                        Event::Prunes {
+                            menu,
+                            plan: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::Prune {
+                menu,
+                on,
+                dir,
+                agreed,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Pruned {
+                                menu,
+                                pruned: Err(Unpruned::Refused(why)),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let here = on == Machine::Local;
+                match prune::delete(menu, on, dir, agreed, luned, &self.events) {
+                    Ok(deleting) if here => self.keep_change(deleting),
+                    Ok(_) => {}
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::Pruned {
+                                menu,
+                                pruned: Err(Unpruned::Refused(busy.to_string())),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            Effect::Rebase {
+                menu,
+                on,
+                dir,
+                branch,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Rebased {
+                                menu,
+                                rebased: Err(Unrebased::Refused(why)),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let here = on == Machine::Local;
+                match rebase::start(menu, on, dir, branch, luned, &self.events) {
+                    Ok(rebasing) if here => self.keep_change(rebasing),
+                    Ok(_) => {}
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::Rebased {
+                                menu,
+                                rebased: Err(Unrebased::Refused(busy.to_string())),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            Effect::FindSkills {
+                menu,
+                on,
+                dir,
+                agent,
+                ask,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Skills {
+                                menu,
+                                agent,
+                                ask,
+                                skills: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                let said = move |skills| Event::Skills {
+                    menu,
+                    agent,
+                    ask,
+                    skills,
+                };
+                if let Err(busy) = skills::find(&on, &dir, agent, luned, &self.events, said) {
+                    app.apply_at(
+                        Event::Skills {
+                            menu,
+                            agent,
+                            ask,
+                            skills: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::Printed {
+                menu,
+                on,
+                terminal: key,
+                ended,
+            } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Printed {
+                                menu,
+                                printed: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = printed::read(menu, on, key, ended, luned, &self.events) {
+                    app.apply_at(
+                        Event::Printed {
+                            menu,
+                            printed: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::Checks { menu, on, page } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Checks {
+                                menu,
+                                checks: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = checks::fetch(menu, &on, page, luned, &self.events) {
+                    app.apply_at(
+                        Event::Checks {
+                            menu,
+                            checks: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::Brief {
+                number,
+                brief,
+                harness,
+            } => {
+                if self
+                    .brief
+                    .as_ref()
+                    .is_some_and(|(_, asking)| asking.is_finished())
+                {
+                    self.brief = None;
+                }
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Briefed {
+                                number,
+                                written: Written::failed(format!("brief: {why}")),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                match brief::start(number, brief, harness, luned, &self.events) {
+                    Ok(asking) => self.brief = Some((number, asking)),
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::Briefed {
+                                number,
+                                written: Written::failed(format!("brief: {busy}")),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            Effect::CancelBrief(number) => {
+                if self.brief.as_ref().is_some_and(|(held, _)| *held == number) {
+                    self.brief = None;
+                }
+            }
+            Effect::Ask(pending) => {
+                let number = pending.number();
+                let turn = pending.turn();
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Heard {
+                                number,
+                                turn,
+                                heard: ask::Heard::Ended(Err(format!("ask: {why}"))),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                self.asks.retain(|_, asking| !asking.is_finished());
+                match ask::start(pending, &luned, &self.events) {
+                    Ok(asking) => {
+                        self.asks.retain(|_, asking| !asking.is_finished());
+                        let replaced = self.asks.insert(turn, asking);
+                        assert!(replaced.is_none(), "each ask turn has a unique id");
+                        assert!(
+                            self.asks.len() <= jobs::JOBS_MAX,
+                            "active asks never exceed job slots"
+                        );
+                    }
+                    Err(busy) => {
+                        app.apply_at(
+                            Event::Heard {
+                                number,
+                                turn,
+                                heard: ask::Heard::Ended(Err(format!("ask: {busy}"))),
+                            },
+                            now,
+                        );
+                    }
+                }
+            }
+            Effect::CancelAsk(turn) => {
+                self.asks.remove(&turn);
+            }
+            Effect::IssueRemotes { number, on, dir } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(
+                            Event::Remotes {
+                                number,
+                                remotes: Err(why),
+                            },
+                            now,
+                        );
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = issue::list_remotes(number, on, dir, luned, &self.events) {
+                    app.apply_at(
+                        Event::Remotes {
+                            number,
+                            remotes: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::FileIssue(prepared) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(prepared.into_refused(why), now);
+                        return Ok(());
+                    }
+                };
+                match issue::start(prepared, luned, &self.events) {
+                    Ok(filing) => self.keep_change(filing),
+                    Err((prepared, busy)) => {
+                        app.apply_at(prepared.into_refused(busy.to_string()), now);
+                    }
+                }
+            }
+            Effect::Picker { number, ask } => {
+                let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
+                if let Some(heard) = picker::ask(number, ask, &app.projected, luned, &self.events) {
+                    app.apply_at(Event::Picker { number, heard }, now);
+                }
+            }
+            Effect::Work {
+                number,
+                on,
+                project,
+            } => self.perform_work(app, number, on, project, now),
+            Effect::Diff {
+                on,
+                worktree,
+                revision,
+            } => self.perform_diff(app, on, worktree, revision, now),
+            Effect::DiffPanel {
+                on,
+                worktree,
+                revision,
+            } => self.perform_diff_panel(app, on, worktree, revision, now),
+            Effect::WatchDiffPanel(watch) => self.watch_diff_panel(app, watch),
+            Effect::Hardware { on } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned,
+                    Err(why) => {
+                        app.apply_at(Event::Hardware { on, used: Err(why) }, now);
+                        return Ok(());
+                    }
+                };
+                if let Err(busy) = hardware::fetch(luned, &on, &self.events) {
+                    app.apply_at(
+                        Event::Hardware {
+                            on,
+                            used: Err(busy.to_string()),
+                        },
+                        now,
+                    );
+                }
+            }
+            Effect::Revive { on } => self.perform_revive(app, on),
+            Effect::Close { on, act, ticket } => self.perform_close(app, on, act, ticket, now),
+            Effect::Make(asked) => self.perform_make(app, asked),
+            Effect::StartFlow {
+                on,
+                worktree,
+                mode,
+                harness,
+                prompt,
+            } => self.perform_start_flow(app, on, worktree, mode, harness, prompt, now),
+            Effect::ControlFlow {
+                on,
+                worktree,
+                control,
+            } => self.perform_control_flow(app, on, worktree, control, now),
+            Effect::Move { on, ticket, order } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.sidebar.unsent(ticket, &order, &why, now.system);
+                        app.pacing.mark_dirty();
+                        return Ok(());
+                    }
+                };
+                if let Err((Move { ticket, order }, refused)) =
+                    self.movers
+                        .send(&luned, &on, &self.events, Move { ticket, order })
+                {
+                    app.move_refused(ticket, &order, refused, now.system);
+                }
+            }
+            Effect::Rename { on, rename } => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        let notice = unrenamed(&rename, Unchanged::Refused(why));
+                        app.sidebar.notify(Level::Error, notice);
+                        app.pacing.mark_dirty();
+                        return Ok(());
+                    }
+                };
+                if let Err((rename, refused)) =
+                    self.renamers.send(&luned, &on, &self.events, rename)
+                {
+                    app.rename_refused(&rename, refused);
+                }
+            }
+            Effect::RetireRemotes(configured) => {
+                if self.movers.has_remote() || self.renamers.has_remote() {
+                    self.movers.retain_remotes(&configured);
+                    self.renamers.retain_remotes(&configured);
+                }
+            }
+            Effect::Ssh(destination) => match machines::add(&destination) {
+                Ok(Added::Named) => {}
+                Ok(Added::Already) => {
+                    let named = format!("ssh: lune's hosts file names {destination} already");
+                    app.notice_at(Level::Info, named, now);
+                }
+                Err(why) => {
+                    app.notice_at(Level::Error, format!("ssh: {why}"), now);
+                }
+            },
+            Effect::Forget(destination) => match machines::forget(&destination) {
+                Ok(_) => {
+                    let machine = Machine::Remote(destination);
+                    self.movers.retire(&machine);
+                    self.renamers.retire(&machine);
+                }
+                Err(why) => {
+                    app.notice_at(Level::Error, format!("forget {destination}: {why}"), now);
+                }
+            },
+            Effect::BrowseLink(link) => {
+                if let Err(why) = self.browser.open(&link, &self.events, now.steady) {
+                    app.notice_at(Level::Error, why, now);
+                }
+            }
+            Effect::BrowseUrl(url) => {
+                if let Err(why) = self.browser.open_url(&url, &self.events, now.steady) {
+                    app.notice_at(Level::Error, why, now);
+                }
+            }
+            Effect::KeepWidth => {
+                if let Err(why) = app.width.keep() {
+                    app.notice_at(
+                        Level::Warn,
+                        format!("the sidebar's width stays in this lune: {why}"),
+                        now,
+                    );
+                }
+            }
+            Effect::RaiseWindow(title) => {
+                desktop::raise(title.as_deref());
+            }
+            Effect::ReadAlert(due) => {
+                let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
+                if let Some(read) = alerts::read(due, luned, &self.events) {
+                    app.apply_at(Event::Alerted(read), now);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn perform_work(
+        &self,
+        app: &mut App,
+        number: HomeId,
+        on: Machine,
+        project: ProjectId,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::Work {
+                        number,
+                        listed: Err(why),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::Work {
+                        number,
+                        listed: Err(busy.to_string()),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let listed = caught(WORK_PANICKED, || worktrees::work(&luned, &on, project));
+            events.deliver(Event::Work { number, listed });
+        });
+    }
+
+    fn perform_diff(
+        &self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        revision: NonZeroU64,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.diff_refused(on, worktree, revision, why, now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.diff_refused(on, worktree, revision, busy.to_string(), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let loaded = caught(DIFF_PANICKED, || {
+                worktrees::read_diff(&luned, &on, worktree)
+            });
+            events.deliver(Event::DiffLoaded {
+                on,
+                worktree,
+                revision,
+                loaded,
+            });
+        });
+    }
+
+    fn perform_diff_panel(
+        &self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        revision: NonZeroU64,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.diff_panel_refused(on, worktree, revision, why, now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.diff_panel_refused(on, worktree, revision, busy.to_string(), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        slot.run(move || {
+            let loaded = caught(DIFF_PANICKED, || {
+                worktrees::read_diff(&luned, &on, worktree)
+            });
+            events.deliver(Event::DiffPanelLoaded {
+                on,
+                worktree,
+                revision,
+                loaded,
+            });
+        });
+    }
+
+    fn watch_diff_panel(&mut self, app: &mut App, watch: PanelWatch) {
+        self.diff_panel_watch = None;
+        let PanelWatch::Watch {
+            directory,
+            worktree,
+        } = watch
+        else {
+            return;
+        };
+        match WorktreeWatch::start(&directory, worktree, self.events.to_loop()) {
+            Ok(handle) => self.diff_panel_watch = Some(handle),
+            Err(error) => {
+                log::say(&error);
+                app.diff_panel_unwatched(&directory, worktree);
+            }
+        }
+    }
+
+    fn perform_revive(&mut self, app: &mut App, on: Machine) {
+        assert_eq!(
+            app.reviving,
+            Reviving::Busy,
+            "revive effect runs only while revive is in flight"
+        );
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.revive_refused(why);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.revive_refused(busy.to_string());
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let revived = doubted(REVIVE_PANICKED, || worktrees::revive_view(&luned, &on));
+            events.deliver(Event::Revived { on, revived });
+        }));
+    }
+
+    fn perform_close(&mut self, app: &mut App, on: Machine, act: Act, ticket: u64, now: Moment) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.apply_at(
+                    Event::Unclosed {
+                        on,
+                        act,
+                        ticket,
+                        unchanged: Unchanged::Refused(why),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.apply_at(
+                    Event::Unclosed {
+                        on,
+                        act,
+                        ticket,
+                        unchanged: Unchanged::Refused(busy.to_string()),
+                    },
+                    now,
+                );
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let asked = || match &act {
+                Act::View(ViewKey::Terminal(key)) => worktrees::closed_view(&luned, &on, *key),
+                Act::View(ViewKey::Browser(view)) => {
+                    worktrees::closed_browser_view(&luned, &on, *view)
+                }
+                Act::Worktree {
+                    worktree,
+                    seen,
+                    seen_browsers,
+                    ..
+                } => worktrees::closed(&luned, &on, *worktree, seen, seen_browsers),
+                Act::Project {
+                    project,
+                    worktrees,
+                    seen,
+                    seen_browsers,
+                    ..
+                } => {
+                    worktrees::closed_project(&luned, &on, *project, worktrees, seen, seen_browsers)
+                }
+            };
+            if let Err(unchanged) = doubted(CLOSE_PANICKED, asked) {
+                events.deliver(Event::Unclosed {
+                    on,
+                    act,
+                    ticket,
+                    unchanged,
+                });
+            }
+        }));
+    }
+
+    fn perform_make(&mut self, app: &mut App, asked: MakeWorktree) {
+        assert_eq!(
+            app.naming,
+            Naming::Busy,
+            "make effect runs only while naming is in flight"
+        );
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.make_refused(asked.menu(), why);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.make_refused(asked.menu(), busy.to_string());
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let made = match asked {
+                MakeWorktree::Branch {
+                    on,
+                    project,
+                    branch,
+                } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::branched(&luned, &on, project, &branch).map(Landing::Worktree)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::Add {
+                    on,
+                    project,
+                    folder,
+                } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::add_worktree(&luned, &on, (project, folder.as_str()))
+                            .map(Landing::Worktree)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::At { on, folder } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::made_at(&luned, &on, &folder)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::BranchedAt { on, folder, branch } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::branched_at(&luned, &on, &folder, &branch).map(Landing::Worktree)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::Clone { on, repository } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::cloned(&luned, &on, &repository)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::Pulled {
+                    menu,
+                    on,
+                    cwd,
+                    name,
+                    agent,
+                } => {
+                    let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
+                    let made = unmade_caught(PULL_PANICKED, said, || {
+                        let pulled = worktrees::pulled(&luned, &on, &cwd, &name, agent.as_ref())?;
+                        Ok(Pulled { on, pulled })
+                    });
+                    Made::Pulled { menu, made }
+                }
+                MakeWorktree::AndShip {
+                    menu,
+                    on,
+                    cwd,
+                    name,
+                    harness,
+                    prompt,
+                } => {
+                    let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
+                    let made = unmade_caught(PULL_PANICKED, said, || {
+                        let pulled = worktrees::pulled(&luned, &on, &cwd, &name, None)?;
+                        let worktree = match &pulled {
+                            worktrees::Pulled::Went(worktree)
+                            | worktrees::Pulled::Opened { worktree, .. }
+                            | worktrees::Pulled::Unopened { worktree, .. } => *worktree,
+                        };
+                        let request = flows::start_request(
+                            worktree,
+                            FlowMode::Unattended,
+                            harness,
+                            None,
+                            prompt,
+                        );
+                        let started = Luned::at(&luned, &on, reach::ANSWER)
+                            .and_then(|mut client| client.start_flow(request));
+                        if let Err(why) = started {
+                            let notice = Said::new(format!(
+                                "flow: {name} was made, but no flow started: {why}"
+                            ))
+                            .expect("a flow start failure says why");
+                            events.deliver(Event::Notice(Level::Error, notice));
+                        }
+                        Ok(Pulled { on, pulled })
+                    });
+                    Made::Pulled { menu, made }
+                }
+            };
+            events.deliver(Event::Named(made));
+        }));
+    }
+
+    fn perform_start_flow(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        mode: FlowMode,
+        harness: FlowHarness,
+        prompt: Option<String>,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, format!("flow: {why}"), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, format!("flow: {busy}"), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        let request = flows::start_request(worktree, mode, harness, None, prompt);
+        self.keep_change(slot.run(move || {
+            let result = caught(FLOW_PANICKED, || {
+                Luned::at(&luned, &on, reach::ANSWER)?.start_flow(request)
+            });
+            if let Err(why) = result {
+                let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                events.deliver(Event::Notice(Level::Error, note));
+            }
+        }));
+    }
+
+    fn perform_control_flow(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        worktree: WorktreeId,
+        control: FlowControl,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, format!("flow: {why}"), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, format!("flow: {busy}"), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        let api_control = control.to_api();
+        self.keep_change(slot.run(move || {
+            let result = caught(FLOW_PANICKED, || {
+                Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control)
+            });
+            match result {
+                Ok(Some(summary)) if control == FlowControl::TakeOver => {
+                    match take_over_notice(&summary) {
+                        Ok(note) => {
+                            let note = Said::new(note).expect("a take-over notice says what");
+                            events.deliver(Event::Notice(Level::Info, note));
+                        }
+                        Err(why) => {
+                            let note =
+                                Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                            events.deliver(Event::Notice(Level::Error, note));
+                        }
+                    }
+                }
+                Ok(None) if control == FlowControl::TakeOver => {
+                    let note = Said::new("flow: take over returned no flow".to_owned())
+                        .expect("a take-over failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+            }
+        }));
+    }
+}
+
 impl App {
     #[must_use]
-    pub fn open(launch: Launch, state_folder: &Path) -> (App, Inbox) {
-        let news = match &launch.folder {
-            Ok(runtime) => News::within(runtime),
-            Err(why) => News::unshared(why.clone()),
-        };
-        let (events, inbox) = events();
-        let arriving = Arriving {
-            start: None,
+    pub fn new(columns: u16, rows: u16) -> App {
+        let (events, _inbox) = events();
+        let desktop = Desktop::unserved(&events);
+        App::from_parts(Parts {
+            width: Width::default(),
+            folds: Folds::default(),
+            news: News::default(),
+            agent: Kept::default(),
+            luned: None,
+            dir: PathBuf::from("/"),
+            columns,
+            rows,
             runs_in: None,
-            news,
-            unkept: None,
             colours: Colours::default(),
             releases: false,
             graphics: Graphics::Plain,
             cell: None,
             window_pixels: None,
-            desktop: Desktop::unserved(&events),
+            desktop,
+            events,
+            now: Moment::now(),
+        })
+    }
+
+    #[must_use]
+    pub fn open(launch: Launch, state_folder: &Path) -> (App, Inbox) {
+        let Launch {
+            folder,
+            dir,
+            columns,
+            rows,
+        } = launch;
+        let news = match &folder {
+            Ok(runtime) => News::within(runtime),
+            Err(why) => News::unshared(why.clone()),
         };
+        let (events, inbox) = events();
+        let desktop = Desktop::unserved(&events);
         let state_folder = state::Folder::at(state_folder.to_owned());
-        (
-            App::opened(launch, &state_folder, arriving, events),
-            Inbox::new(inbox),
+        let (width, width_unread) = Width::kept(&state_folder);
+        let folds = Folds::shared(&state_folder);
+        let (agent, agent_unread) = Kept::shared(&state_folder);
+        let (luned, lost) = match folder {
+            Ok(folder) => match RuntimeFolder::new(folder) {
+                Some(folder) => (Some(folder), None),
+                None => (None, Some(NO_LUNED.to_owned())),
+            },
+            Err(why) => (None, Some(String::from(why))),
+        };
+        let mut app = App::from_parts(Parts {
+            width,
+            folds,
+            news,
+            agent,
+            luned,
+            dir,
+            columns,
+            rows,
+            runs_in: None,
+            colours: Colours::default(),
+            releases: false,
+            graphics: Graphics::Plain,
+            cell: None,
+            window_pixels: None,
+            desktop,
+            events,
+            now: Moment::now(),
+        });
+        app.notify_startup_issues(agent_unread, width_unread, lost);
+        (app, Inbox::new(inbox))
+    }
+
+    fn notify_startup_issues(
+        &mut self,
+        agent_unread: Option<String>,
+        width_unread: Option<String>,
+        lost: Option<String>,
+    ) {
+        if let Some(why) = agent_unread {
+            self.sidebar.notify(
+                Level::Warn,
+                format!("the menu starts agents in claude: {why}"),
+            );
+        }
+        if let Some(why) = width_unread {
+            self.sidebar.notify(
+                Level::Warn,
+                format!("the sidebar opens {} wide: {why}", sidebar::COLUMNS),
+            );
+        }
+        if let Some(why) = lost {
+            let _ = self.sidebar.lost(why);
+        }
+    }
+
+    fn from_parts(parts: Parts) -> App {
+        let Parts {
+            width,
+            folds,
+            news,
+            agent,
+            luned,
+            dir,
+            columns,
+            rows,
+            runs_in,
+            colours,
+            releases,
+            graphics,
+            cell,
+            window_pixels,
+            desktop,
+            events,
+            now,
+        } = parts;
+        let frame = Rect::new(0, 0, columns, rows);
+        let initial_areas = areas(frame, width.columns());
+        let mut sidebar = Sidebar::new(
+            folds,
+            news,
+            agent,
+            machines::local_name(),
+            initial_areas.0,
+            now,
+        );
+        let exact_cell = cell;
+        let cell = embedded::cell_pixels(exact_cell, window_pixels, columns, rows);
+        let pane = Pane::SidebarOnly;
+        let over: Option<Over> = None;
+        sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), now.system);
+        let reported = Holder::of(
+            pane.side(),
+            over.as_ref(),
+            PanelOverlay::None,
+            sidebar.holding(),
         )
+        .reported();
+        let focused = true;
+        App {
+            pane,
+            homes: home::Homes::default(),
+            shown_number_dropped: 0,
+            runs_in,
+            projected: Projected::default(),
+            projected_revision: 0,
+            tabs_synced: None,
+            luned,
+            configured_remotes: HashSet::new(),
+            sidebar,
+            frame,
+            width,
+            held: Held::Nothing,
+            last_press: LastPress::Elsewhere,
+            over,
+            log: None,
+            diff_panel: None,
+            diff_panel_revision: None,
+            reported,
+            focused,
+            burst: None,
+            settling: Settling::default(),
+            drawn: Drawn::Nothing,
+            drawn_aloud: Spots::default(),
+            drawn_bar_links: Spots::default(),
+            last_usage: None,
+            hardware: hardware::Poll::default(),
+            pointer: None,
+            pointer_shape: None,
+            pending_graphics: Vec::new(),
+            clip_pending: None,
+            graphics,
+            exact_cell,
+            cell,
+            cursor: None,
+            title: None,
+            pacing: Pacing::default(),
+            colours,
+            briefs: None,
+            asks: None,
+            ask_turns: None,
+            issues: None,
+            unfiled: issue::Kept::default(),
+            pickers: 0,
+            inputs: 0,
+            dictations: None,
+            image: images::Going::default(),
+            repeats: dictation::Repeats::of(dictation::KEY),
+            aloud_repeats: dictation::Repeats::of(aloud::KEY),
+            aloud: voiced::VOICE
+                .ok()
+                .map(|voiced| Aloud::new(voiced, events.clone())),
+            copies: Copies::default(),
+            speech: None,
+            fetching: None,
+            releases,
+            diff: DiffFetch::new(),
+            ribbons: Ribbons::new(graphics.supported()),
+            events,
+            dir,
+            gave_up: None,
+            naming: Naming::Idle,
+            reviving: Reviving::Idle,
+            alerts: Alerts::new(focused),
+            desktop,
+            flow_states: None,
+            quit_asked: false,
+            unheard_goes: None,
+            last_moment: now,
+            effects: Effects::default(),
+        }
     }
 
     fn opened(
@@ -1473,7 +3239,7 @@ impl App {
         state_folder: &state::Folder,
         arriving: Arriving,
         events: Events,
-    ) -> App {
+    ) -> (App, Runner) {
         let Launch {
             folder,
             dir,
@@ -1504,19 +3270,35 @@ impl App {
             .file()
             .map(|file| agents::watch(file, events.to_loop()))
             .transpose();
-        let wall = SystemTime::now();
-        let frame = Rect::new(0, 0, columns, rows);
-        let initial_areas = areas(frame, width.columns());
-        let mut sidebar = Sidebar::new(
+        let now = Moment::now();
+        let (luned, lost) = match folder {
+            Ok(folder) => match RuntimeFolder::new(folder) {
+                Some(folder) => (Some(folder), None),
+                None => (None, Some(NO_LUNED.to_owned())),
+            },
+            Err(why) => (None, Some(String::from(why))),
+        };
+        let mut app = App::from_parts(Parts {
+            width,
             folds,
             news,
             agent,
-            machines::local_name(),
-            initial_areas.0,
-            Moment::now(),
-        );
+            luned: luned.clone(),
+            dir,
+            columns,
+            rows,
+            runs_in,
+            colours,
+            releases,
+            graphics,
+            cell,
+            window_pixels,
+            desktop,
+            events: events.clone(),
+            now,
+        });
         if let Some(why) = unkept {
-            sidebar.notify(
+            app.sidebar.notify(
                 Level::Warn,
                 format!("what goes wrong is kept in no log: {why}"),
             );
@@ -1526,13 +3308,13 @@ impl App {
             Ok(watcher) => watching.extend(watcher),
             Err(error) => {
                 let why = format!("folds made elsewhere show from lune's next start: {error}");
-                sidebar.notify(Level::Warn, why);
+                app.sidebar.notify(Level::Warn, why);
             }
         }
         match news_watched {
             Ok(watcher) => watching.push(watcher),
             Err(error) => {
-                sidebar.notify(
+                app.sidebar.notify(
                     Level::Warn,
                     format!("dots of other lunes show from lune's next start: {error}"),
                 );
@@ -1543,166 +3325,289 @@ impl App {
             Err(error) => {
                 let why =
                     format!("a harness picked elsewhere holds from lune's next start: {error}");
-                sidebar.notify(Level::Warn, why);
+                app.sidebar.notify(Level::Warn, why);
             }
         }
-        if let Some(why) = agent_unread {
-            sidebar.notify(
-                Level::Warn,
-                format!("the menu starts agents in claude: {why}"),
-            );
-        }
-        if let Some(why) = width_unread {
-            sidebar.notify(
-                Level::Warn,
-                format!("the sidebar opens {} wide: {why}", sidebar::COLUMNS),
-            );
-        }
-        let daemon = match folder {
-            Ok(folder) => Some(folder),
-            Err(why) => {
-                let _ = sidebar.lost(String::from(why));
-                None
+        app.notify_startup_issues(agent_unread, width_unread, lost);
+        match start {
+            Some(Arrival::Worktree(start)) => {
+                app.go_worktree(&Machine::Local, start, None, now.system);
+                app.give(SplitSide::Session, None, now.system);
             }
-        };
-        let luned = daemon.clone().unwrap_or_default();
-        let exact_cell = cell;
-        let cell = embedded::cell_pixels(exact_cell, window_pixels, columns, rows);
-        let browser_config = embedded::Config {
-            mode: browser_mode(graphics, &luned),
-            cell,
-            colours,
-        };
-        let (size, greeting, here) = (
-            layout_size(initial_areas.1),
-            greeting(colours),
-            Machine::Local,
+            Some(Arrival::Home(root)) => {
+                app.go_home(&Machine::Local, root, now.system);
+                app.give(SplitSide::Session, None, now.system);
+            }
+            None => {}
+        }
+        let watch = luned.as_ref().map(|folder| {
+            crate::watch::start(
+                folder.as_path().to_owned(),
+                events.to_loop(),
+                luned::LocalWatch::Window,
+            )
+        });
+        let runtime = Runner::new(luned, events, watch, watching);
+        (app, runtime)
+    }
+
+    fn next_brief(&mut self) -> BriefId {
+        let id = BriefId::next(self.briefs);
+        self.briefs = Some(id);
+        id
+    }
+
+    fn next_ask(&mut self) -> AskId {
+        let id = AskId::next(self.asks);
+        self.asks = Some(id);
+        id
+    }
+
+    fn next_issue(&mut self) -> IssueId {
+        let id = IssueId::next(self.issues);
+        self.issues = Some(id);
+        id
+    }
+
+    fn queue_effect(&mut self, effect: Effect) {
+        if let Err(refused) = self.effects.try_push(effect) {
+            log::say("lune refused an effect because pending effects are at EFFECTS_MAX");
+            self.refuse_effect(refused, EFFECTS_QUEUE_FULL.to_owned(), self.last_moment);
+        }
+    }
+
+    fn diff_refused(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        revision: NonZeroU64,
+        why: String,
+        now: Moment,
+    ) {
+        if let FetchFlight::InFlight {
+            revision: inflight_rev,
+            refetch,
+            ..
+        } = &mut self.diff.flight
+            && *inflight_rev == revision
+        {
+            *refetch = false;
+        }
+        self.apply_at(
+            Event::DiffLoaded {
+                on,
+                worktree,
+                revision,
+                loaded: Err(why),
+            },
+            now,
         );
-        let (start, root) = match start {
-            Some(Arrival::Worktree(start)) => (Some(start), None),
-            Some(Arrival::Home(root)) => (None, Some(root)),
-            None => (None, None),
-        };
-        let pane = match start {
-            Some(start) => {
-                let (viewed, shown) = Viewed::start(
-                    1,
-                    luned.clone(),
-                    here,
-                    start,
-                    size,
-                    greeting,
-                    runs_in,
-                    browser_config,
-                    &events,
-                );
-                if let Err(why) = shown {
-                    sidebar.notify(Level::Error, lost_layout(&why));
-                }
-                Pane::Split {
-                    right: Right::Worktree(viewed),
-                    side: SplitSide::Session,
-                }
-            }
-            None => Pane::SidebarOnly,
-        };
-        let over: Option<Over> = None;
-        sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), wall);
-        let reported = Holder::of(
-            pane.side(),
-            over.as_ref(),
-            PanelOverlay::None,
-            sidebar.holding(),
-        )
-        .reported();
-        let focused = true;
-        let watch = daemon
-            .map(|folder| crate::watch::start(folder, events.to_loop(), luned::LocalWatch::Window));
-        let mut app = App {
-            pane,
-            homes: home::Homes::default(),
-            shown_number_dropped: 0,
-            runs_in,
-            projected: Projected::default(),
-            projected_revision: 0,
-            tabs_synced: None,
-            luned,
-            movers: Movers::default(),
-            renamers: Renamers::default(),
-            sidebar,
-            frame,
-            width,
-            held: Held::Nothing,
-            last_press: LastPress::Elsewhere,
-            over,
-            log: None,
-            diff_panel: None,
-            diff_panel_revision: None,
-            reported,
-            focused,
-            burst: None,
-            settling: Settling::default(),
-            drawn: Drawn::Nothing,
-            drawn_aloud: Spots::default(),
-            drawn_bar_links: Spots::default(),
-            last_usage: None,
-            hardware: hardware::Poll::default(),
-            pointer: None,
-            pointer_shape: None,
-            pending_graphics: Vec::new(),
-            clip_pending: None,
-            graphics,
-            exact_cell,
-            cell,
-            cursor: None,
-            title: None,
-            pacing: Pacing::default(),
-            colours,
-            briefs: 0,
-            asks: 0,
-            issues: 0,
-            unfiled: issue::Kept::default(),
-            pickers: 0,
-            inputs: 0,
-            dictations: None,
-            image: images::Going::default(),
-            repeats: dictation::Repeats::of(dictation::KEY),
-            aloud_repeats: dictation::Repeats::of(aloud::KEY),
-            aloud: voiced::VOICE
-                .ok()
-                .map(|voiced| Aloud::new(voiced, events.clone())),
-            copies: Copies::default(),
-            browser: Browser::default(),
-            speech: None,
-            fetching: None,
-            releases,
-            diff: DiffFetch::new(),
-            ribbons: Ribbons::new(graphics.supported()),
-            watch,
-            events,
-            _watching: watching,
-            dir,
-            gave_up: None,
-            changes: Vec::new(),
-            naming: Naming::Idle,
-            reviving: Reviving::Idle,
-            alerts: Alerts::new(focused),
-            desktop,
-            flow_states: None,
-            quit_asked: false,
-            unheard_goes: None,
-        };
-        if let Some(root) = root {
-            app.go_home(&Machine::Local, root, wall);
-            app.give(SplitSide::Session, None, wall);
+    }
+
+    fn diff_panel_refused(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        revision: NonZeroU64,
+        why: String,
+        now: Moment,
+    ) {
+        if let Some(open) = &mut self.diff_panel
+            && let PanelFlight::InFlight {
+                revision: inflight_revision,
+                refetch,
+            } = &mut open.flight
+            && *inflight_revision == revision
+        {
+            *refetch = false;
         }
-        app
+        self.apply_at(
+            Event::DiffPanelLoaded {
+                on,
+                worktree,
+                revision,
+                loaded: Err(why),
+            },
+            now,
+        );
+    }
+
+    fn diff_panel_unwatched(&mut self, directory: &projects::Dir, worktree: WorktreeId) {
+        if let Some(open) = &mut self.diff_panel
+            && open.worktree == worktree
+            && let PanelSource::Local { watched } = &mut open.source
+            && watched.as_ref() == Some(directory)
+        {
+            *watched = None;
+        }
+    }
+
+    fn retire_unconfigured_remote(&mut self, on: &Machine) {
+        if let Machine::Remote(destination) = on
+            && !self.configured_remotes.contains(destination)
+        {
+            self.effects.retire_remotes = Some(self.configured_remotes.clone());
+        }
+    }
+
+    fn refuse_effect(&mut self, effect: Effect, why: String, now: Moment) {
+        match effect {
+            Effect::WriteTerminal(_) | Effect::RaiseWindow(_) => {
+                log::say(&format!("lune dropped a queued effect: {why}"));
+            }
+            Effect::ReadAlert(due) => {
+                self.apply_at(Event::Alerted(alerts::unread(&due, &why)), now);
+            }
+            Effect::Pull { menu, .. } => self.apply_at(
+                Event::Pulled {
+                    menu,
+                    found: Err(why),
+                },
+                now,
+            ),
+            Effect::ResolveIssue { menu, .. } => self.apply_at(
+                Event::IssueResolved {
+                    menu,
+                    resolved: Err(why),
+                },
+                now,
+            ),
+            Effect::Prunes { menu, .. } => self.apply_at(
+                Event::Prunes {
+                    menu,
+                    plan: Err(why),
+                },
+                now,
+            ),
+            Effect::Prune { menu, .. } => self.apply_at(
+                Event::Pruned {
+                    menu,
+                    pruned: Err(Unpruned::Refused(why)),
+                },
+                now,
+            ),
+            Effect::Rebase { menu, .. } => self.apply_at(
+                Event::Rebased {
+                    menu,
+                    rebased: Err(Unrebased::Refused(why)),
+                },
+                now,
+            ),
+            Effect::FindSkills {
+                menu, agent, ask, ..
+            } => self.apply_at(
+                Event::Skills {
+                    menu,
+                    agent,
+                    ask,
+                    skills: Err(why),
+                },
+                now,
+            ),
+            Effect::Printed { menu, .. } => self.apply_at(
+                Event::Printed {
+                    menu,
+                    printed: Err(why),
+                },
+                now,
+            ),
+            Effect::Checks { menu, .. } => self.apply_at(
+                Event::Checks {
+                    menu,
+                    checks: Err(why),
+                },
+                now,
+            ),
+            Effect::Brief { number, .. } => self.apply_at(
+                Event::Briefed {
+                    number,
+                    written: Written::failed(format!("brief: {why}")),
+                },
+                now,
+            ),
+            Effect::Ask(pending) => self.apply_at(
+                Event::Heard {
+                    number: pending.number(),
+                    turn: pending.turn(),
+                    heard: ask::Heard::Ended(Err(format!("ask: {why}"))),
+                },
+                now,
+            ),
+            Effect::IssueRemotes { number, .. } => self.apply_at(
+                Event::Remotes {
+                    number,
+                    remotes: Err(why),
+                },
+                now,
+            ),
+            Effect::FileIssue(prepared) => self.apply_at(prepared.into_refused(why), now),
+            Effect::Picker { number, ask } => {
+                let heard = picker::refused_heard(ask, why);
+                self.apply_at(Event::Picker { number, heard }, now);
+            }
+            Effect::Work { number, .. } => self.apply_at(
+                Event::Work {
+                    number,
+                    listed: Err(why),
+                },
+                now,
+            ),
+            Effect::Diff {
+                on,
+                worktree,
+                revision,
+            } => self.diff_refused(on, worktree, revision, why, now),
+            Effect::DiffPanel {
+                on,
+                worktree,
+                revision,
+            } => self.diff_panel_refused(on, worktree, revision, why, now),
+            Effect::WatchDiffPanel(watch) => self.effects.panel_watch = Some(watch),
+            Effect::Hardware { on } => self.apply_at(Event::Hardware { on, used: Err(why) }, now),
+            Effect::Revive { .. } => self.revive_refused(why),
+            Effect::Close { on, act, ticket } => self.apply_at(
+                Event::Unclosed {
+                    on,
+                    act,
+                    ticket,
+                    unchanged: Unchanged::Refused(why),
+                },
+                now,
+            ),
+            Effect::Make(asked) => self.make_refused(asked.menu(), why),
+            Effect::StartFlow { .. } | Effect::ControlFlow { .. } => {
+                self.notice_at(Level::Error, format!("flow: {why}"), now);
+            }
+            Effect::Move { ticket, order, .. } => {
+                self.sidebar.unsent(ticket, &order, &why, now.system);
+                self.pacing.mark_dirty();
+            }
+            Effect::Rename { rename, .. } => {
+                let notice = unrenamed(&rename, Unchanged::Refused(why));
+                self.sidebar.notify(Level::Error, notice);
+                self.pacing.mark_dirty();
+            }
+            Effect::Ssh(_) | Effect::Forget(_) | Effect::BrowseLink(_) | Effect::BrowseUrl(_) => {
+                self.notice_at(Level::Error, why, now);
+            }
+            Effect::CancelBrief(number) => self.effects.cancel_brief(number),
+            Effect::CancelAsk(turn) => self.effects.cancel_ask(turn),
+            Effect::RetireRemotes(configured) => {
+                self.effects.retire_remotes = Some(configured);
+            }
+            Effect::KeepWidth => self.effects.keep_width = true,
+        }
+    }
+
+    fn take_effects(&mut self) -> Vec<Effect> {
+        self.effects.take()
     }
 }
 
-fn browser_mode(graphics: Graphics, luned: &Path) -> embedded::Mode {
+fn browser_mode(graphics: Graphics, luned: Option<&RuntimeFolder>) -> embedded::Mode {
     if graphics.supported() && !desktop::elsewhere() {
-        embedded::Folder::new(luned.to_path_buf())
+        luned
+            .and_then(|folder| embedded::Folder::new(folder.as_path().to_path_buf()))
             .map_or(embedded::Mode::Unsupported, embedded::Mode::Supported)
     } else {
         embedded::Mode::Unsupported
@@ -1756,28 +3661,6 @@ fn gone(projected: &Projected, home: &Home) -> bool {
     home.known() && projected.lacks(home.machine(), home.project())
 }
 
-#[must_use]
-fn fetch_work(luned: &Path, events: &Events, home: &mut Home, now: Instant) -> bool {
-    assert!(
-        home.fetching(),
-        "a home is fetched for only once it asks, and so once at a time"
-    );
-    let slot = match jobs::try_slot() {
-        Ok(slot) => slot,
-        Err(busy) => {
-            home.listed(Err(busy.to_string()), now);
-            return true;
-        }
-    };
-    let (number, on, project) = (home.number(), home.machine().clone(), home.project());
-    let (luned, events) = (luned.to_owned(), events.to_loop());
-    slot.run(move || {
-        let listed = caught(WORK_PANICKED, || worktrees::work(&luned, &on, project));
-        let _ = events.send(Event::Work { number, listed });
-    });
-    false
-}
-
 const RENAMES_MAX: usize = 16;
 
 struct Renamer {
@@ -1823,6 +3706,7 @@ enum RenamerSlot {
     Draining(Job),
 }
 
+#[derive(Clone, Copy)]
 enum RenameRefused {
     Full,
     Disconnected,
@@ -1987,6 +3871,7 @@ enum MoverSlot {
     Draining(Job),
 }
 
+#[derive(Clone, Copy)]
 enum MoveRefused {
     Full,
     Disconnected,
@@ -2120,6 +4005,7 @@ impl Stopped {
 fn run_loop<W: io::Write>(
     terminal: &mut Terminal<CrosstermBackend<W>>,
     app: &mut App,
+    runtime: &mut Runner,
     inbox: &mut Inbox,
 ) -> io::Result<()> {
     assert!(
@@ -2129,6 +4015,7 @@ fn run_loop<W: io::Write>(
     let _looping = Looping::begun();
     let now = Moment::now();
     app.tick(now);
+    runtime.perform(app, terminal.backend_mut(), now)?;
     app.draw_due(terminal, now)?;
     loop {
         assert!(
@@ -2137,7 +4024,13 @@ fn run_loop<W: io::Write>(
         );
         let wait = app.wait(Moment::now());
         match inbox.next(wait) {
-            Ok(event) => app.handle(event, terminal)?,
+            Ok(Incoming::InputEnded(error)) => return Err(error),
+            Ok(Incoming::Event(event)) => {
+                let now = Moment::now();
+                runtime.on_event(&event);
+                app.handle_with_copies(event, now);
+                runtime.perform(app, terminal.backend_mut(), now)?;
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 unreachable!("the app holds a sender, for what it starts")
@@ -2147,10 +4040,17 @@ fn run_loop<W: io::Write>(
             if app.quit_asked {
                 break;
             }
-            let Some(event) = inbox.try_next() else {
+            let Some(incoming) = inbox.try_next_incoming() else {
                 break;
             };
-            app.handle(event, terminal)?;
+            let event = match incoming {
+                Incoming::InputEnded(error) => return Err(error),
+                Incoming::Event(event) => event,
+            };
+            let now = Moment::now();
+            runtime.on_event(&event);
+            app.handle_with_copies(event, now);
+            runtime.perform(app, terminal.backend_mut(), now)?;
         }
         if app.quit_asked {
             say_ends(ASKED_TO_QUIT);
@@ -2158,6 +4058,7 @@ fn run_loop<W: io::Write>(
         }
         let now = Moment::now();
         app.tick(now);
+        runtime.perform(app, terminal.backend_mut(), now)?;
         app.draw_due(terminal, now)?;
     }
 }
@@ -2198,17 +4099,16 @@ fn window(area: Rect) -> Size {
 }
 
 impl App {
-    fn handle<W: io::Write>(
-        &mut self,
-        event: Event,
-        terminal: &mut Terminal<CrosstermBackend<W>>,
-    ) -> io::Result<()> {
-        self.handle_at(event, terminal, Moment::now())?;
+    pub fn handle(&mut self, event: Event) {
+        self.handle_with_copies(event, Moment::now());
+    }
+
+    fn handle_with_copies(&mut self, event: Event, now: Moment) {
+        self.apply_at(event, now);
         if let Some(clip) = self.clip_pending.take() {
-            self.handle_at(Event::Copy(clip), terminal, Moment::now())?;
+            self.apply_at(Event::Copy(clip), now);
             assert!(self.clip_pending.is_none(), "copying copies nothing more");
         }
-        Ok(())
     }
 
     fn clip_after(&mut self, clip: Clip) {
@@ -2227,12 +4127,13 @@ impl App {
         }
     }
 
-    fn handle_at<W: io::Write>(
-        &mut self,
-        event: Event,
-        terminal: &mut Terminal<CrosstermBackend<W>>,
-        now: Moment,
-    ) -> io::Result<()> {
+    #[cfg(test)]
+    fn handle_at(&mut self, event: Event, now: Moment) {
+        self.apply_at(event, now);
+    }
+
+    fn apply_at(&mut self, event: Event, now: Moment) {
+        self.last_moment = now;
         self.sidebar.clock(now);
         let relists = matches!(
             event,
@@ -2240,8 +4141,7 @@ impl App {
         );
         let mut dirty = match event {
             Event::Input(input) => self.input(input, now),
-            Event::Answered(answer) => self.answered(answer, terminal)?,
-            Event::InputEnded(error) => return Err(error),
+            Event::Answered(answer) => self.answered(answer),
             Event::Shown(number, heard) => {
                 let mut dirty =
                     if let Some(right) = self.viewed_mut().filter(|it| it.number() == number) {
@@ -2370,15 +4270,25 @@ impl App {
                     Some(Homed::Unknown) | None => {}
                 }
                 let projected = &self.projected;
-                self.homes.forget(|home| gone(projected, home));
-                if self.movers.has_remote() || self.renamers.has_remote() {
-                    let configured: HashSet<Destination> = machines::named_once(&host.remotes)
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                    self.movers.retain_remotes(&configured);
-                    self.renamers.retain_remotes(&configured);
+                let forgotten = self.homes.forget(|home| gone(projected, home));
+                assert!(forgotten.len() <= home::KEPT_MAX);
+                for home in forgotten {
+                    if let Some(turn) = home.turning_ask_turn() {
+                        self.effects.cancel_ask(turn);
+                    }
                 }
+                let configured: HashSet<Destination> = machines::named_once(&host.remotes)
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let removed = self
+                    .configured_remotes
+                    .iter()
+                    .any(|destination| !configured.contains(destination));
+                if removed || self.effects.retire_remotes.is_some() {
+                    self.effects.retire_remotes = Some(configured.clone());
+                }
+                self.configured_remotes = configured;
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
                 self.check_flow_transitions();
@@ -2444,7 +4354,7 @@ impl App {
                 self.sidebar.unmoved(&on, ticket, &order, note, now.system);
                 self.sidebar_changed()
             }
-            Event::Copy(clip) => self.clip(terminal, clip, now.steady)?,
+            Event::Copy(clip) => self.clip(clip, now.steady),
             Event::Image(went) => self.image_went(went, now.system),
             Event::ImageSlow(on) => self.sidebar.image_going(Some(on)),
             Event::Folds => self.sidebar.refold(now.system) && self.sidebar_changed(),
@@ -2460,7 +4370,7 @@ impl App {
             Event::IssueClicked(desktop::Came::Filed(link)) => self.browse_link(&link, now),
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Unfiled) => {
-                desktop::raise(self.title.as_deref());
+                self.queue_effect(Effect::RaiseWindow(self.title.clone()));
                 false
             }
             Event::Peers(heard) => {
@@ -2563,23 +4473,27 @@ impl App {
                     false
                 }
             }
-            Event::Heard { number, heard } => {
+            Event::Heard {
+                number,
+                turn,
+                heard,
+            } => {
                 if let Some(Over::Ask(ask)) = &mut self.over
                     && ask.number() == number
                 {
-                    ask.heard(heard);
+                    ask.heard(turn, heard);
                     true
                 } else if let Some(Right::Home(shown)) = self.pane.right()
                     && let Some(ask) = self.homes.shown_mut(shown).ask_numbered(number)
                 {
-                    ask.heard(heard);
+                    ask.heard(turn, heard);
                     true
                 } else if let Some(ask) = self
                     .homes
                     .iter_mut()
                     .find_map(|home| home.ask_numbered(number))
                 {
-                    ask.heard(heard);
+                    ask.heard(turn, heard);
                     false
                 } else {
                     false
@@ -2603,11 +4517,11 @@ impl App {
                 words,
                 filed,
             } => {
-                self.sidebar.filed(number, &to.to_string(), &filed);
+                self.sidebar.filed(number.get(), &to.to_string(), &filed);
                 self.desktop.tell(Told::issue(&to.to_string(), &filed));
                 match filed {
                     Ok(filed) => {
-                        let _ = self.clip(terminal, Clip::Filed(filed), now.steady)?;
+                        let _ = self.clip(Clip::Filed(filed), now.steady);
                     }
                     Err(_) => self.unfiled.keep(number, repository, to, words),
                 }
@@ -2710,7 +4624,6 @@ impl App {
         if dirty {
             self.pacing.mark_dirty();
         }
-        Ok(())
     }
 
     fn right_target(&self) -> RightTarget {
@@ -2832,6 +4745,7 @@ impl App {
     }
 
     fn tick(&mut self, now: Moment) {
+        self.last_moment = now;
         self.sidebar.clock(now);
         let mut dirty = self.ticked(now.steady);
         self.alerting(now.steady);
@@ -2945,13 +4859,7 @@ impl App {
     fn alert(&mut self, acts: Vec<alerts::Act>) {
         for act in acts {
             match act {
-                alerts::Act::Read(due) => {
-                    if let Some(read) = alerts::read(due, &self.events)
-                        && self.alerts.read(&read)
-                    {
-                        self.desktop.post(read.alert);
-                    }
-                }
+                alerts::Act::Read(due) => self.queue_effect(Effect::ReadAlert(due)),
                 alerts::Act::Close(key) => self.desktop.close(key),
             }
         }
@@ -2966,7 +4874,7 @@ impl App {
         if self.desktop.hand(key) {
             return false;
         }
-        desktop::raise(self.title.as_deref());
+        self.queue_effect(Effect::RaiseWindow(self.title.clone()));
         self.go(&key.on, &Place::View(place), now);
         self.leave(now);
         true
@@ -2987,7 +4895,7 @@ impl App {
             );
             return true;
         };
-        desktop::raise(self.title.as_deref());
+        self.queue_effect(Effect::RaiseWindow(self.title.clone()));
         self.go(&going.on, &place, now);
         self.leave(now);
         true
@@ -2998,7 +4906,8 @@ impl App {
         if let Some(Over::Picker(picker)) = &mut self.over {
             picker.ticked(now);
         }
-        let mut dirty = self.ask_picker();
+        self.ask_picker();
+        let mut dirty = false;
         match self.pane.right_mut() {
             Some(Right::Worktree(right)) => {
                 if let Err(why) = right.ticked() {
@@ -3006,45 +4915,41 @@ impl App {
                     dirty = true;
                 }
             }
-            Some(Right::Home(_)) => dirty |= self.ask_work(now),
+            Some(Right::Home(_)) => self.ask_work(now),
             Some(Right::Making(_)) | None => {}
         }
-        dirty |= self.ask_hardware(now);
+        self.ask_hardware(now);
         dirty
     }
 
-    #[must_use]
-    fn ask_hardware(&mut self, now: Instant) -> bool {
+    fn ask_hardware(&mut self, now: Instant) {
         let target = self.right_target();
         let on = target.machine();
-        if self.hardware.ask(on, now)
-            && let Err(busy) = hardware::fetch(&self.luned, on, &self.events)
-        {
-            return self.hardware.heard(on, Err(busy.to_string()), now);
+        if self.hardware.ask(on, now) {
+            self.queue_effect(Effect::Hardware { on: on.clone() });
         }
-        false
     }
 
-    #[must_use]
-    fn ask_picker(&mut self) -> bool {
-        let mut dirty = false;
-        if let Some(Over::Picker(picker)) = &mut self.over {
+    fn ask_picker(&mut self) {
+        let asks = if let Some(Over::Picker(picker)) = &mut self.over {
             let number = picker.number();
-            for ask in picker.asks() {
-                if let Some(heard) = picker::ask(number, ask, &self.projected, &self.events) {
-                    let did = picker.heard(heard);
-                    assert_eq!(did, Picked::Nothing, "refused picker ask picks nothing");
-                    dirty = true;
-                }
-            }
+            picker
+                .asks()
+                .into_iter()
+                .map(|ask| Effect::Picker { number, ask })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for effect in asks {
+            self.queue_effect(effect);
         }
-        dirty
     }
 
     #[must_use]
     fn settle(&mut self) -> bool {
-        let mut dirty = self.ask_picker();
-        dirty |= self.sync_aloud() | self.sync_tabs();
+        self.ask_picker();
+        let dirty = self.sync_aloud() | self.sync_tabs();
         self.tell();
         dirty
     }
@@ -3416,9 +5321,17 @@ impl App {
             }
             Some(Right::Home(shown)) => {
                 let picked = self.sidebar.kept_harness();
-                self.homes
-                    .shown_mut(shown)
-                    .key(key, &mut self.asks, picked, &self.events);
+                let keyed = self.homes.shown_mut(shown).key(
+                    key,
+                    &mut self.asks,
+                    &mut self.ask_turns,
+                    picked,
+                );
+                match keyed {
+                    home::Keyed::Nothing => {}
+                    home::Keyed::Send(pending) => self.queue_effect(Effect::Ask(pending)),
+                    home::Keyed::Cancel(turn) => self.effects.cancel_ask(turn),
+                }
                 (Heeded::Quiet, ReviewAction::None, true)
             }
             Some(Right::Making(shown)) => {
@@ -3502,16 +5415,23 @@ impl App {
         }
     }
 
-    #[must_use]
-    fn ask_work(&mut self, now: Instant) -> bool {
+    fn ask_work(&mut self, now: Instant) {
         let Some(Right::Home(shown)) = self.pane.right() else {
-            return false;
+            return;
         };
         let home = self.homes.shown_mut(shown);
         if home.relist(now) {
-            return fetch_work(&self.luned, &self.events, home, now);
+            assert!(
+                home.fetching(),
+                "a home is fetched for only once it asks, and so once at a time"
+            );
+            let (number, on, project) = (home.number(), home.machine().clone(), home.project());
+            self.queue_effect(Effect::Work {
+                number,
+                on,
+                project,
+            });
         }
-        false
     }
 
     fn go_home(&mut self, on: &Machine, project: ProjectId, now: SystemTime) {
@@ -3523,13 +5443,26 @@ impl App {
             return;
         }
         self.unshow_right();
-        let (luned, events, asks) = (&self.luned, &self.events, &mut self.asks);
+        let mut work = None;
+        let asks = &mut self.asks;
         let dropped = self.homes.show(&key, |number| {
-            *asks += 1;
-            let mut home = Home::new(number, *asks, key.on.clone(), key.project);
-            let _ = fetch_work(luned, events, &mut home, Instant::now());
+            let ask_id = AskId::next(*asks);
+            *asks = Some(ask_id);
+            let home = Home::new(number, ask_id, key.on.clone(), key.project);
+            assert!(
+                home.fetching(),
+                "a home is fetched for only once it asks, and so once at a time"
+            );
+            work = Some(Effect::Work {
+                number: home.number(),
+                on: home.machine().clone(),
+                project: home.project(),
+            });
             home
         });
+        if let Some(effect) = work {
+            self.queue_effect(effect);
+        }
         if let Some(dropped) = dropped {
             self.dropped_home(&dropped);
         }
@@ -3703,7 +5636,8 @@ impl App {
     }
 
     fn dropped_home(&mut self, dropped: &Home) {
-        if dropped.turning() {
+        if let Some(turn) = dropped.turning_ask_turn() {
+            self.effects.cancel_ask(turn);
             let project = self.projected.project(dropped.machine(), dropped.project());
             let name = project.map_or("a project", |project| project.name.as_str());
             let most = home::KEPT_MAX;
@@ -3730,17 +5664,24 @@ impl App {
         ImageKey::Handled
     }
 
-    fn clip<W: io::Write>(
-        &mut self,
-        terminal: &mut Terminal<CrosstermBackend<W>>,
-        clip: Clip,
-        steady: Instant,
-    ) -> io::Result<bool> {
-        if let Some(copied) = self.copies.clip(terminal.backend_mut(), clip)? {
-            self.sidebar.copied(copied, steady);
-            return Ok(true);
+    fn clip(&mut self, clip: Clip, steady: Instant) -> bool {
+        if !self.effects.has_room() {
+            log::say("lune refused an effect because pending effects are at EFFECTS_MAX");
+            return false;
         }
-        Ok(false)
+        let (bytes, copied) = self.copies.prepare(clip);
+        let pushed = self
+            .effects
+            .try_push(Effect::WriteTerminal(TerminalWrite::Osc52(bytes)));
+        assert!(
+            pushed.is_ok(),
+            "checked effects room accepts the clip write"
+        );
+        if let Some(copied) = copied {
+            self.sidebar.copied(copied, steady);
+            return true;
+        }
+        false
     }
 
     #[must_use]
@@ -3835,20 +5776,27 @@ impl App {
             Reviving::Idle,
             "lune revives one view at a time"
         );
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                self.sidebar.notify(Level::Error, busy.to_string());
-                return;
-            }
-        };
         self.reviving = Reviving::Busy;
         let on = self.revive_machine();
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
-        self.keep_change(slot.run(move || {
-            let revived = doubted(REVIVE_PANICKED, || worktrees::revive_view(&luned, &on));
-            let _ = events.send(Event::Revived { on, revived });
-        }));
+        self.queue_effect(Effect::Revive { on });
+    }
+
+    fn notice_at(&mut self, level: Level, notice: String, now: Moment) {
+        if let Some(notice) = Said::new(notice) {
+            self.apply_at(Event::Notice(level, notice), now);
+        }
+    }
+
+    fn revive_refused(&mut self, why: String) {
+        assert_eq!(
+            self.reviving,
+            Reviving::Busy,
+            "a revive refusal only follows an in-flight revive"
+        );
+        self.reviving = Reviving::Idle;
+        let _ = self.sidebar.unsay(Standing::Reviving);
+        self.sidebar.notify(Level::Error, why);
+        self.pacing.mark_dirty();
     }
 
     fn revived(
@@ -4252,30 +6200,12 @@ impl App {
             return;
         };
         self.held = Held::Nothing;
-        if dragged && let Err(why) = self.width.keep() {
-            self.sidebar.notify(
-                Level::Warn,
-                format!("the sidebar's width stays in this lune: {why}"),
-            );
+        if dragged {
+            self.effects.keep_width = true;
         }
     }
 
     fn follow(&mut self, asked: Asked, now: Moment) {
-        const FOLLOW_STEPS_MAX: usize = 8;
-        let mut next = Some(asked);
-        for _ in 0..FOLLOW_STEPS_MAX {
-            let Some(asked) = next.take() else {
-                break;
-            };
-            next = self.follow_once(asked, now);
-        }
-        assert!(
-            next.is_none(),
-            "following sidebar asks settles within {FOLLOW_STEPS_MAX} steps"
-        );
-    }
-
-    fn follow_once(&mut self, asked: Asked, now: Moment) -> Option<Asked> {
         let wall = now.system;
         match asked {
             Asked::Nothing => {}
@@ -4358,15 +6288,15 @@ impl App {
                 project,
                 branch,
             } => {
-                self.make_worktree(on, move |luned, on| {
-                    worktrees::branched(luned, on, project, &branch).map(Landing::Worktree)
+                self.make_worktree(MakeWorktree::Branch {
+                    on,
+                    project,
+                    branch,
                 });
                 self.leave(wall);
             }
             Asked::NewWorktreeAt { on, folder, branch } => {
-                self.make_worktree(on, move |luned, on| {
-                    worktrees::branched_at(luned, on, &folder, &branch).map(Landing::Worktree)
-                });
+                self.make_worktree(MakeWorktree::BranchedAt { on, folder, branch });
                 self.leave(wall);
             }
             Asked::Rename { on, rename } => {
@@ -4381,16 +6311,14 @@ impl App {
             } => {
                 let busy = |busy: &str| format!("menu: {}", worktrees::unopened(&cwd, &name, busy));
                 if self.refuse_naming(Some(menu), busy) {
-                    return None;
+                    return;
                 }
-                let luned = self.luned.clone();
-                self.naming_on(Some(menu), move || {
-                    let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
-                    let made = unmade_caught(PULL_PANICKED, said, || {
-                        let pulled = worktrees::pulled(&luned, &on, &cwd, &name, agent.as_ref())?;
-                        Ok(Pulled { on, pulled })
-                    });
-                    Made::Pulled { menu, made }
+                self.naming_on(MakeWorktree::Pulled {
+                    menu,
+                    on,
+                    cwd,
+                    name,
+                    agent,
                 });
             }
             Asked::MakeAndShip {
@@ -4403,37 +6331,15 @@ impl App {
             } => {
                 let busy = |busy: &str| format!("menu: {}", worktrees::unopened(&cwd, &name, busy));
                 if self.refuse_naming(Some(menu), busy) {
-                    return None;
+                    return;
                 }
-                let (luned, events) = (self.luned.clone(), self.events.to_loop());
-                self.naming_on(Some(menu), move || {
-                    let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
-                    let made = unmade_caught(PULL_PANICKED, said, || {
-                        let pulled = worktrees::pulled(&luned, &on, &cwd, &name, None)?;
-                        let worktree = match &pulled {
-                            worktrees::Pulled::Went(worktree)
-                            | worktrees::Pulled::Opened { worktree, .. }
-                            | worktrees::Pulled::Unopened { worktree, .. } => *worktree,
-                        };
-                        let request = flows::start_request(
-                            worktree,
-                            FlowMode::Unattended,
-                            harness,
-                            None,
-                            prompt,
-                        );
-                        let started = Luned::at(&luned, &on, reach::ANSWER)
-                            .and_then(|mut client| client.start_flow(request));
-                        if let Err(why) = started {
-                            let notice = Said::new(format!(
-                                "flow: {name} was made, but no flow started: {why}"
-                            ))
-                            .expect("a flow start failure says why");
-                            let _app_gone = events.send(Event::Notice(Level::Error, notice));
-                        }
-                        Ok(Pulled { on, pulled })
-                    });
-                    Made::Pulled { menu, made }
+                self.naming_on(MakeWorktree::AndShip {
+                    menu,
+                    on,
+                    cwd,
+                    name,
+                    harness,
+                    prompt,
                 });
             }
             Asked::StartFlow {
@@ -4472,30 +6378,19 @@ impl App {
                     worked,
                     others,
                 };
-                if let Err(busy) = pull::prepare(menu, asking, &self.events) {
-                    return Some(
-                        self.sidebar
-                            .pulled(menu, Err(busy.to_string()), self.room()),
-                    );
-                }
+                self.queue_effect(Effect::Pull { menu, asking });
             }
             Asked::Making { menu, then } => {
                 self.show_making(menu, wall);
                 match then {
-                    MakingFirst::Pull(asking) => {
-                        if let Err(busy) = pull::prepare(menu, asking, &self.events) {
-                            return Some(self.sidebar.pulled(
-                                menu,
-                                Err(busy.to_string()),
-                                self.room(),
-                            ));
-                        }
-                    }
+                    MakingFirst::Pull(asking) => self.queue_effect(Effect::Pull { menu, asking }),
                     MakingFirst::ResolveIssue { on, dir, number } => {
-                        if let Err(busy) = pull::resolve_issue(menu, on, dir, number, &self.events)
-                        {
-                            return Some(self.sidebar.issue_resolved(menu, Err(busy.to_string())));
-                        }
+                        self.queue_effect(Effect::ResolveIssue {
+                            menu,
+                            on,
+                            dir,
+                            number,
+                        });
                     }
                 }
             }
@@ -4505,14 +6400,15 @@ impl App {
                 dir,
                 number,
             } => {
-                if let Err(busy) = pull::resolve_issue(menu, on, dir, number, &self.events) {
-                    return Some(self.sidebar.issue_resolved(menu, Err(busy.to_string())));
-                }
+                self.queue_effect(Effect::ResolveIssue {
+                    menu,
+                    on,
+                    dir,
+                    number,
+                });
             }
             Asked::Prunes { menu, on, dir } => {
-                if let Err(busy) = prune::plan(menu, on, dir, &self.events) {
-                    return Some(self.sidebar.prunes(menu, Err(busy.to_string())));
-                }
+                self.queue_effect(Effect::Prunes { menu, on, dir });
             }
             Asked::Rebase {
                 menu,
@@ -4520,17 +6416,12 @@ impl App {
                 dir,
                 branch,
             } => {
-                let here = on == Machine::Local;
-                match rebase::start(menu, on, dir, branch, &self.events) {
-                    Ok(rebasing) if here => self.keep_change(rebasing),
-                    Ok(_) => {}
-                    Err(busy) => {
-                        return Some(
-                            self.sidebar
-                                .rebased(menu, Err(Unrebased::Refused(busy.to_string()))),
-                        );
-                    }
-                }
+                self.queue_effect(Effect::Rebase {
+                    menu,
+                    on,
+                    dir,
+                    branch,
+                });
             }
             Asked::Prune {
                 menu,
@@ -4538,17 +6429,12 @@ impl App {
                 dir,
                 agreed,
             } => {
-                let here = on == Machine::Local;
-                match prune::delete(menu, on, dir, agreed, &self.events) {
-                    Ok(deleting) if here => self.keep_change(deleting),
-                    Ok(_) => {}
-                    Err(busy) => {
-                        return Some(
-                            self.sidebar
-                                .pruned(menu, Err(Unpruned::Refused(busy.to_string()))),
-                        );
-                    }
-                }
+                self.queue_effect(Effect::Prune {
+                    menu,
+                    on,
+                    dir,
+                    agreed,
+                });
             }
             Asked::Find {
                 menu,
@@ -4557,17 +6443,13 @@ impl App {
                 agent,
                 ask,
             } => {
-                let said = move |skills| Event::Skills {
+                self.queue_effect(Effect::FindSkills {
                     menu,
+                    on,
+                    dir,
                     agent,
                     ask,
-                    skills,
-                };
-                if let Err(busy) = skills::find(&on, &dir, agent, &self.events, said)
-                    && self.sidebar.found(menu, agent, ask, Err(busy.to_string()))
-                {
-                    self.pacing.mark_dirty();
-                }
+                });
             }
             Asked::Printed {
                 menu,
@@ -4577,79 +6459,50 @@ impl App {
                 ..
             } => {
                 let terminal = projected::route_terminal(&on, terminal);
-                if let Err(busy) = printed::read(menu, on, terminal, ended, &self.events) {
-                    return Some(self.sidebar.printed(menu, Err(busy.to_string())));
-                }
+                self.queue_effect(Effect::Printed {
+                    menu,
+                    on,
+                    terminal,
+                    ended,
+                });
             }
             Asked::Checks { menu, on, page } => {
-                if let Err(busy) = checks::fetch(menu, &on, page, &self.events) {
-                    return Some(self.sidebar.checks(menu, Err(busy.to_string())));
-                }
+                self.queue_effect(Effect::Checks { menu, on, page });
             }
             Asked::ShowMaking(menu) => self.show_making(menu, wall),
             Asked::Shortcut(shortcut) => self.run_shortcut(shortcut, wall),
             Asked::Brief(brief) => {
-                self.briefs += 1;
-                let briefing = brief::ask(
-                    self.briefs,
-                    brief,
-                    self.sidebar.kept_harness(),
-                    &self.events,
-                );
+                let number = self.next_brief();
+                let harness = self.sidebar.kept_harness();
+                let briefing = Briefing::pending(number, brief.title().to_owned(), harness);
                 self.give(self.pane.side(), Some(Over::Brief(briefing)), wall);
+                self.queue_effect(Effect::Brief {
+                    number,
+                    brief,
+                    harness,
+                });
             }
             Asked::Ask(context) => {
-                self.asks += 1;
-                let ask = Ask::new(self.asks, &context, &self.dir);
+                let number = self.next_ask();
+                let ask = Ask::new(number, &context, &self.dir);
                 self.give(self.pane.side(), Some(Over::Ask(ask)), wall);
             }
             Asked::Issue(repository) => {
-                self.issues += 1;
+                let number = self.next_issue();
                 let picked = self.sidebar.kept_harness();
-                let issue =
-                    Issue::open(self.issues, repository, picked, &self.unfiled, &self.events);
+                let (on, dir) = (repository.on.clone(), repository.dir.clone());
+                let issue = Issue::new(number, repository, picked, &self.unfiled);
                 self.give(self.pane.side(), Some(Over::Issue(issue)), wall);
+                self.queue_effect(Effect::IssueRemotes { number, on, dir });
             }
-            Asked::Ssh(destination) => match machines::add(&destination) {
-                Ok(Added::Named) => {}
-                Ok(Added::Already) => {
-                    let named = format!("ssh: lune's hosts file names {destination} already");
-                    self.sidebar.notify(Level::Info, named);
-                }
-                Err(why) => self.sidebar.notify(Level::Error, format!("ssh: {why}")),
-            },
-            Asked::Forget(destination) => match machines::forget(&destination) {
-                Ok(_) => {
-                    let machine = Machine::Remote(destination);
-                    self.movers.retire(&machine);
-                    self.renamers.retire(&machine);
-                }
-                Err(why) => self
-                    .sidebar
-                    .notify(Level::Error, format!("forget {destination}: {why}")),
-            },
+            Asked::Ssh(destination) => self.queue_effect(Effect::Ssh(destination)),
+            Asked::Forget(destination) => self.queue_effect(Effect::Forget(destination)),
             Asked::Move { on, order, ticket } => {
-                let sent = self
-                    .movers
-                    .send(&self.luned, &on, &self.events, Move { ticket, order });
-                match sent {
-                    Ok(()) => {}
-                    Err((Move { ticket, order }, MoveRefused::Full)) => {
-                        let why = format!("{} moves are on their way already", sidebar::MOVES_MAX);
-                        self.sidebar.unsent(ticket, &order, &why, wall);
-                    }
-                    Err((Move { ticket, order }, MoveRefused::Disconnected)) => {
-                        let why = "the moves have stopped: move it again";
-                        self.sidebar.unsent(ticket, &order, why, wall);
-                    }
-                    Err((Move { ticket, order }, MoveRefused::Draining)) => {
-                        let why = "previous moves for this machine are still finishing";
-                        self.sidebar.unsent(ticket, &order, why, wall);
-                    }
-                    Err((Move { ticket, order }, MoveRefused::AtCapacity)) => {
-                        let why = format!("lune moves on at most {MOVERS_MAX} machines at once");
-                        self.sidebar.unsent(ticket, &order, &why, wall);
-                    }
+                let queued = self.effects.has_room();
+                let target = on.clone();
+                self.queue_effect(Effect::Move { on, ticket, order });
+                if queued {
+                    self.retire_unconfigured_remote(&target);
                 }
             }
             Asked::Quit => {
@@ -4657,34 +6510,61 @@ impl App {
                 self.quit_asked = true;
             }
         }
-        None
+    }
+
+    fn move_refused(
+        &mut self,
+        ticket: u64,
+        order: &Reorder,
+        refused: MoveRefused,
+        wall: SystemTime,
+    ) {
+        match refused {
+            MoveRefused::Full => {
+                let why = format!("{} moves are on their way already", sidebar::MOVES_MAX);
+                self.sidebar.unsent(ticket, order, &why, wall);
+            }
+            MoveRefused::Disconnected => {
+                let why = "the moves have stopped: move it again";
+                self.sidebar.unsent(ticket, order, why, wall);
+            }
+            MoveRefused::Draining => {
+                let why = "previous moves for this machine are still finishing";
+                self.sidebar.unsent(ticket, order, why, wall);
+            }
+            MoveRefused::AtCapacity => {
+                let why = format!("lune moves on at most {MOVERS_MAX} machines at once");
+                self.sidebar.unsent(ticket, order, &why, wall);
+            }
+        }
+        self.pacing.mark_dirty();
     }
 
     fn rename(&mut self, on: &Machine, rename: Rename) {
-        let sent = self.renamers.send(&self.luned, on, &self.events, rename);
-        match sent {
-            Ok(()) => {}
-            Err((rename, RenameRefused::Full)) => {
-                let why = format!("{RENAMES_MAX} renames are on their way already");
-                let notice = unrenamed(&rename, Unchanged::Refused(why));
-                self.sidebar.notify(Level::Error, notice);
-            }
-            Err((rename, RenameRefused::Disconnected)) => {
-                let why = "the renames have stopped: rename it again".to_owned();
-                let notice = unrenamed(&rename, Unchanged::Refused(why));
-                self.sidebar.notify(Level::Error, notice);
-            }
-            Err((rename, RenameRefused::Draining)) => {
-                let why = "previous renames for this machine are still finishing".to_owned();
-                let notice = unrenamed(&rename, Unchanged::Refused(why));
-                self.sidebar.notify(Level::Error, notice);
-            }
-            Err((rename, RenameRefused::AtCapacity)) => {
-                let why = format!("lune renames on at most {RENAMERS_MAX} machines at once");
-                let notice = unrenamed(&rename, Unchanged::Refused(why));
-                self.sidebar.notify(Level::Error, notice);
-            }
+        let queued = self.effects.has_room();
+        self.queue_effect(Effect::Rename {
+            on: on.clone(),
+            rename,
+        });
+        if queued {
+            self.retire_unconfigured_remote(on);
         }
+    }
+
+    fn rename_refused(&mut self, rename: &Rename, refused: RenameRefused) {
+        let why = match refused {
+            RenameRefused::Full => format!("{RENAMES_MAX} renames are on their way already"),
+            RenameRefused::Disconnected => "the renames have stopped: rename it again".to_owned(),
+            RenameRefused::Draining => {
+                "previous renames for this machine are still finishing".to_owned()
+            }
+            RenameRefused::AtCapacity => {
+                format!("lune renames on at most {RENAMERS_MAX} machines at once")
+            }
+        };
+        let notice = unrenamed(rename, Unchanged::Refused(why));
+        self.sidebar.notify(Level::Error, notice);
+        self.pacing.mark_dirty();
     }
 
     fn start_flow(
@@ -4695,66 +6575,21 @@ impl App {
         harness: FlowHarness,
         prompt: Option<String>,
     ) {
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                self.sidebar.notify(Level::Error, format!("flow: {busy}"));
-                return;
-            }
-        };
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
-        let request = flows::start_request(worktree, mode, harness, None, prompt);
-        self.keep_change(slot.run(move || {
-            let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.start_flow(request)
-            });
-            if let Err(why) = result {
-                let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
-                let _ = events.send(Event::Notice(Level::Error, note));
-            }
-        }));
+        self.queue_effect(Effect::StartFlow {
+            on,
+            worktree,
+            mode,
+            harness,
+            prompt,
+        });
     }
 
     fn control_flow(&mut self, on: Machine, worktree: WorktreeId, control: FlowControl) {
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                self.sidebar.notify(Level::Error, format!("flow: {busy}"));
-                return;
-            }
-        };
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
-        let api_control = control.to_api();
-        self.keep_change(slot.run(move || {
-            let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control)
-            });
-            match result {
-                Ok(Some(summary)) if control == FlowControl::TakeOver => {
-                    match take_over_notice(&summary) {
-                        Ok(note) => {
-                            let note = Said::new(note).expect("a take-over notice says what");
-                            let _ = events.send(Event::Notice(Level::Info, note));
-                        }
-                        Err(why) => {
-                            let note =
-                                Said::new(format!("flow: {why}")).expect("a flow failure says why");
-                            let _ = events.send(Event::Notice(Level::Error, note));
-                        }
-                    }
-                }
-                Ok(None) if control == FlowControl::TakeOver => {
-                    let note = Said::new("flow: take over returned no flow".to_owned())
-                        .expect("a take-over failure says why");
-                    let _ = events.send(Event::Notice(Level::Error, note));
-                }
-                Ok(_) => {}
-                Err(why) => {
-                    let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
-                    let _ = events.send(Event::Notice(Level::Error, note));
-                }
-            }
-        }));
+        self.queue_effect(Effect::ControlFlow {
+            on,
+            worktree,
+            control,
+        });
     }
 
     fn check_flow_transitions(&mut self) {
@@ -4801,72 +6636,8 @@ impl App {
         }
     }
 
-    fn keep_change(&mut self, change: Job) {
-        self.changes.retain(|change| !change.is_finished());
-        if self.changes.len() == CHANGES_MAX {
-            log::say("lune dropped an old change handle to keep its tracked changes bounded");
-            self.changes.remove(0);
-        }
-        assert!(self.changes.len() < CHANGES_MAX);
-        self.changes.push(change);
-        assert!(self.changes.len() <= CHANGES_MAX);
-    }
-
-    fn sent(&mut self) -> Vec<Job> {
-        assert!(self.movers.len() <= MOVERS_MAX);
-        assert!(self.renamers.len() <= RENAMERS_MAX);
-        assert!(self.changes.len() <= CHANGES_MAX);
-        let sent: Vec<Job> = self
-            .movers
-            .drain()
-            .chain(self.renamers.drain())
-            .chain(self.changes.drain(..))
-            .collect();
-        assert!(sent.len() <= SENT_CHANGES_MAX);
-        sent
-    }
-
     fn project_act(&mut self, on: Machine, act: Act, ticket: u64) {
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                self.sidebar
-                    .unclosed(&on, &act, ticket, Unchanged::Refused(busy.to_string()));
-                return;
-            }
-        };
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
-        self.keep_change(slot.run(move || {
-            let asked = || match &act {
-                Act::View(ViewKey::Terminal(key)) => worktrees::closed_view(&luned, &on, *key),
-                Act::View(ViewKey::Browser(view)) => {
-                    worktrees::closed_browser_view(&luned, &on, *view)
-                }
-                Act::Worktree {
-                    worktree,
-                    seen,
-                    seen_browsers,
-                    ..
-                } => worktrees::closed(&luned, &on, *worktree, seen, seen_browsers),
-                Act::Project {
-                    project,
-                    worktrees,
-                    seen,
-                    seen_browsers,
-                    ..
-                } => {
-                    worktrees::closed_project(&luned, &on, *project, worktrees, seen, seen_browsers)
-                }
-            };
-            if let Err(unchanged) = doubted(CLOSE_PANICKED, asked) {
-                let _ = events.send(Event::Unclosed {
-                    on,
-                    act,
-                    ticket,
-                    unchanged,
-                });
-            }
-        }));
+        self.queue_effect(Effect::Close { on, act, ticket });
     }
 
     fn locate_worktree_view(
@@ -4931,14 +6702,14 @@ impl App {
 
     fn can_embed_browser(&self) -> bool {
         matches!(
-            browser_mode(self.graphics, &self.luned),
+            browser_mode(self.graphics, self.luned.as_ref()),
             embedded::Mode::Supported(_)
         )
     }
 
     fn browser_config(&self) -> embedded::Config {
         embedded::Config {
-            mode: browser_mode(self.graphics, &self.luned),
+            mode: browser_mode(self.graphics, self.luned.as_ref()),
             cell: self.cell,
             colours: self.colours,
         }
@@ -4958,13 +6729,8 @@ impl App {
                 }
             }
         }
-        match self.browser.open(link, &self.events, now.steady) {
-            Ok(()) => false,
-            Err(why) => {
-                self.sidebar.notify(Level::Error, why);
-                true
-            }
-        }
+        self.queue_effect(Effect::BrowseLink(link.clone()));
+        false
     }
 
     fn review(
@@ -5066,23 +6832,24 @@ impl App {
                 None,
             ),
         };
-        let source = match on {
-            Machine::Local => {
-                let watch = folder.and_then(|directory| {
-                    match WorktreeWatch::start(&directory, worktree, self.events.to_loop()) {
-                        Ok(handle) => Some(LocalWatch {
-                            directory,
-                            _handle: handle,
-                        }),
-                        Err(error) => {
-                            log::say(&error);
-                            None
-                        }
-                    }
-                });
-                PanelSource::Local { watch }
+        let source = match (on, folder) {
+            (Machine::Local, Some(directory)) => {
+                self.queue_effect(Effect::WatchDiffPanel(PanelWatch::Watch {
+                    directory: directory.clone(),
+                    worktree,
+                }));
+                PanelSource::Local {
+                    watched: Some(directory),
+                }
             }
-            Machine::Remote(destination) => PanelSource::Remote(destination),
+            (Machine::Local, None) => {
+                self.queue_effect(Effect::WatchDiffPanel(PanelWatch::Unwatch));
+                PanelSource::Local { watched: None }
+            }
+            (Machine::Remote(destination), _) => {
+                self.queue_effect(Effect::WatchDiffPanel(PanelWatch::Unwatch));
+                PanelSource::Remote(destination)
+            }
         };
         let panel = DiffPanel::loading(label);
         self.diff_panel = Some(OpenDiffPanel {
@@ -5114,6 +6881,7 @@ impl App {
 
     fn close_diff_panel(&mut self, wall: SystemTime) {
         if self.diff_panel.take().is_some() {
+            self.queue_effect(Effect::WatchDiffPanel(PanelWatch::Unwatch));
             let overlay = self.overlay();
             self.sidebar
                 .focus(self.pane.keys(self.over.as_ref(), overlay), wall);
@@ -5150,21 +6918,15 @@ impl App {
             .as_mut()
             .expect("diff panel stays open while its worktree exists");
         let mut dirty = open.panel.set_label(name);
-        if let PanelSource::Local { watch } = &mut open.source
-            && watch
-                .as_ref()
-                .is_none_or(|active| active.directory != folder)
+        let mut rewatch = None;
+        if let PanelSource::Local { watched } = &mut open.source
+            && watched.as_ref() != Some(&folder)
         {
-            *watch = None;
-            match WorktreeWatch::start(&folder, worktree, self.events.to_loop()) {
-                Ok(handle) => {
-                    *watch = Some(LocalWatch {
-                        directory: folder,
-                        _handle: handle,
-                    });
-                }
-                Err(error) => log::say(&error),
-            }
+            *watched = Some(folder.clone());
+            rewatch = Some(PanelWatch::Watch {
+                directory: folder,
+                worktree,
+            });
         }
         let status_changed = match &mut open.git_status {
             ObservedGitStatus::Unseen => {
@@ -5180,6 +6942,9 @@ impl App {
                 }
             }
         };
+        if let Some(watch) = rewatch {
+            self.queue_effect(Effect::WatchDiffPanel(watch));
+        }
         if status_changed {
             dirty |= self.fetch_diff_panel();
         }
@@ -5205,28 +6970,14 @@ impl App {
             .diff_panel
             .as_mut()
             .expect("diff panel stays open while scheduling fetch");
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                let loaded = Err(busy.to_string());
-                return open.panel.loaded(loaded, revision);
-            }
-        };
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         open.flight = PanelFlight::InFlight {
             revision,
             refetch: false,
         };
-        slot.run(move || {
-            let loaded = caught(DIFF_PANICKED, || {
-                worktrees::read_diff(&luned, &on, worktree)
-            });
-            let _ = events.send(Event::DiffPanelLoaded {
-                on,
-                worktree,
-                revision,
-                loaded,
-            });
+        self.queue_effect(Effect::DiffPanel {
+            on,
+            worktree,
+            revision,
         });
         false
     }
@@ -5277,37 +7028,16 @@ impl App {
             ),
             "a duplicate diff fetch for the same worktree returns early above"
         );
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                let loaded = Err(busy.to_string());
-                return if let Some(right) = self.viewed_mut()
-                    && *right.machine() == on
-                    && right.worktree() == worktree
-                {
-                    right.diff_loaded(worktree, &loaded, revision)
-                } else {
-                    false
-                };
-            }
-        };
-        let (luned, events) = (self.luned.clone(), self.events.to_loop());
         self.diff.flight = FetchFlight::InFlight {
             on: on.clone(),
             worktree,
             revision,
             refetch: false,
         };
-        slot.run(move || {
-            let loaded = caught(DIFF_PANICKED, || {
-                worktrees::read_diff(&luned, &on, worktree)
-            });
-            let _ = events.send(Event::DiffLoaded {
-                on,
-                worktree,
-                revision,
-                loaded,
-            });
+        self.queue_effect(Effect::Diff {
+            on,
+            worktree,
+            revision,
         });
         false
     }
@@ -5330,14 +7060,17 @@ impl App {
             return;
         };
         let dir = worktree.folder.clone();
-        self.asks += 1;
+        let number = self.next_ask();
         let initial = send_now.then_some(EXPLAIN_PROMPT);
-        let mut ask = Ask::reviewed(self.asks, &on, &dir, excerpt, initial);
+        let mut ask = Ask::reviewed(number, &on, &dir, excerpt, initial);
         let picked = self.sidebar.kept_harness();
-        if send_now {
-            ask.send(Marked::default(), picked, &self.events);
-        }
+        let pending = send_now
+            .then(|| ask.prepare_turn(&mut self.ask_turns, Marked::default(), picked))
+            .flatten();
         self.give(self.pane.side(), Some(Over::Ask(ask)), now);
+        if let Some(pending) = pending {
+            self.queue_effect(Effect::Ask(pending));
+        }
     }
 
     fn arrange(
@@ -5415,21 +7148,21 @@ impl App {
                 folder,
             } => {
                 let project = project.id();
-                self.make_worktree(on, move |luned, on| {
-                    let added = worktrees::add_worktree(luned, on, (project, folder.as_str()));
-                    added.map(Landing::Worktree)
+                self.make_worktree(MakeWorktree::Add {
+                    on,
+                    project,
+                    folder,
                 });
                 self.give(self.pane.side().session(), None, wall);
             }
             Picked::Make { on, folder } => {
-                self.make_worktree(on, move |luned, on| worktrees::made_at(luned, on, &folder));
+                self.make_worktree(MakeWorktree::At { on, folder });
                 self.give(self.pane.side().session(), None, wall);
             }
             Picked::Clone { on, repository } => {
-                let name_with_owner = repository.name_with_owner().clone();
-                let clone_on = on.clone();
-                if self.make_worktree(clone_on, move |luned, on| {
-                    worktrees::cloned(luned, on, &name_with_owner)
+                if self.make_worktree(MakeWorktree::Clone {
+                    on: on.clone(),
+                    repository: repository.name_with_owner().clone(),
                 }) {
                     let notice = match &on {
                         Machine::Local => format!(
@@ -5491,8 +7224,13 @@ impl App {
 
     fn converse(&mut self) {
         let picked = self.sidebar.kept_harness();
-        if let Some(Over::Ask(ask)) = &mut self.over {
-            ask.send(Marked::default(), picked, &self.events);
+        let pending = if let Some(Over::Ask(ask)) = &mut self.over {
+            ask.prepare_turn(&mut self.ask_turns, Marked::default(), picked)
+        } else {
+            None
+        };
+        if let Some(pending) = pending {
+            self.queue_effect(Effect::Ask(pending));
         }
     }
 
@@ -5501,17 +7239,10 @@ impl App {
         let Some(Over::Issue(issue)) = open else {
             return;
         };
-        match issue.send(&self.events, &mut self.unfiled) {
-            issue::Sent::Started { number, to, filing } => {
-                self.sidebar.filing(number, &to.to_string());
-                self.keep_change(filing);
-            }
-            issue::Sent::Refused { number, to, why } => {
-                let refused = Err(Unfiled::Refused(why));
-                self.sidebar.filed(number, &to.to_string(), &refused);
-                self.desktop.tell(Told::issue(&to.to_string(), &refused));
-            }
-            issue::Sent::Unready => {}
+        if let Some(prepared) = issue.prepare(&mut self.unfiled) {
+            self.sidebar
+                .filing(prepared.number().get(), &prepared.to().to_string());
+            self.queue_effect(Effect::FileIssue(prepared));
         }
         self.give(self.pane.side(), None, now);
     }
@@ -5548,10 +7279,16 @@ impl App {
                 self.unsweep_ask();
                 Some(Where::Session(self.sidebar.here_agent()))
             }
-            Some(Over::Ask(mut ask)) if !ask.turning() => {
-                ask.clear_selection();
-                Some(Where::Ask(ask))
-            }
+            Some(Over::Ask(ask)) => match IdleAsk::new(ask) {
+                Ok(mut idle) => {
+                    idle.as_mut().clear_selection();
+                    Some(Where::Ask(idle))
+                }
+                Err(turning) => {
+                    self.over = Some(Over::Ask(turning));
+                    None
+                }
+            },
             Some(Over::Issue(issue)) => Some(Where::Issue(issue)),
             other => {
                 self.over = other;
@@ -5632,8 +7369,18 @@ impl App {
         let Where::Session(Some(agent)) = under else {
             return Skills::Found(Vec::new());
         };
+        let Some(luned) = self.luned.as_ref() else {
+            return Skills::Failed(NO_LUNED.to_owned());
+        };
         let said = move |skills| Event::Nameable { number, skills };
-        match skills::find(&agent.on, &agent.dir, agent.harness, &self.events, said) {
+        match skills::find(
+            &agent.on,
+            &agent.dir,
+            agent.harness,
+            luned.as_path(),
+            &self.events,
+            said,
+        ) {
             Ok(()) => Skills::Finding,
             Err(busy) => Skills::Failed(busy.to_string()),
         }
@@ -5790,7 +7537,8 @@ impl App {
                         .key_to_session(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now);
                 }
             }
-            Where::Ask(mut ask) => {
+            Where::Ask(ask) => {
+                let mut ask = ask.into_inner();
                 if let Some(dictated) = &dictated {
                     ask.dictated(&dictated.written.to_string());
                 }
@@ -6136,13 +7884,8 @@ impl App {
                 false
             }
             Heeded::OpenOsBrowser(url) => {
-                match self.browser.open_url(&url, &self.events, Instant::now()) {
-                    Ok(()) => false,
-                    Err(why) => {
-                        self.sidebar.notify(Level::Error, why);
-                        true
-                    }
-                }
+                self.queue_effect(Effect::BrowseUrl(url));
+                false
             }
             Heeded::Emptied => {
                 self.leave_view(now);
@@ -6164,20 +7907,12 @@ impl App {
         dirty | self.sync_tabs()
     }
 
-    fn make_worktree(
-        &mut self,
-        on: Machine,
-        made: impl FnOnce(&Path, &Machine) -> Result<Landing, String> + Send + 'static,
-    ) -> bool {
+    fn make_worktree(&mut self, make: MakeWorktree) -> bool {
         if self.refuse_naming(None, |busy| format!("menu: {busy}")) {
             return false;
         }
-        let luned = self.luned.clone();
-        self.naming_on(None, move || {
-            let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
-            let made = unmade_caught(MAKE_PANICKED, said, || made(&luned, &on));
-            Made::Worktree { on, made }
-        })
+        self.naming_on(make);
+        true
     }
 
     fn refuse_naming(&mut self, menu: Option<MenuId>, said: impl FnOnce(&str) -> String) -> bool {
@@ -6191,32 +7926,28 @@ impl App {
         true
     }
 
-    fn naming_on(
-        &mut self,
-        menu: Option<MenuId>,
-        made: impl FnOnce() -> Made + Send + 'static,
-    ) -> bool {
+    fn naming_on(&mut self, make: MakeWorktree) {
         assert_eq!(
             self.naming,
             Naming::Idle,
             "lune names one session at a time"
         );
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                match menu {
-                    Some(menu) => self.sidebar.unmade(menu, busy.to_string()),
-                    None => self.sidebar.notify(Level::Error, busy.to_string()),
-                }
-                return false;
-            }
-        };
         self.naming = Naming::Busy;
-        let events = self.events.to_loop();
-        self.keep_change(slot.run(move || {
-            drop(events.send(Event::Named(made())));
-        }));
-        true
+        self.queue_effect(Effect::Make(make));
+    }
+
+    fn make_refused(&mut self, menu: Option<MenuId>, why: String) {
+        assert_eq!(
+            self.naming,
+            Naming::Busy,
+            "a make refusal only follows an in-flight make"
+        );
+        self.naming = Naming::Idle;
+        match menu {
+            Some(menu) => self.sidebar.unmade(menu, why),
+            None => self.sidebar.notify(Level::Error, why),
+        }
+        self.pacing.mark_dirty();
     }
 
     fn named(&mut self, made: Made, now: SystemTime) {
@@ -6421,9 +8152,25 @@ impl App {
         self.sync_areas(wall);
     }
 
+    fn cancel_over(&mut self, previous: Option<Over>) {
+        match previous {
+            Some(Over::Brief(briefing)) if briefing.turning() => {
+                self.effects.cancel_brief(briefing.number());
+            }
+            Some(Over::Ask(ask)) => {
+                if let Some(turn) = ask.turning_turn() {
+                    self.effects.cancel_ask(turn);
+                }
+            }
+            Some(Over::Brief(_) | Over::Issue(_) | Over::Picker(_) | Over::Dictation(..))
+            | None => {}
+        }
+    }
+
     fn give(&mut self, side: SplitSide, over: Option<Over>, wall: SystemTime) {
         self.pane.set_side(side);
-        self.over = over;
+        let previous = mem::replace(&mut self.over, over);
+        self.cancel_over(previous);
         let collapsed = self.pane.collapsed();
         if collapsed || self.over.is_some() {
             self.let_go_chrome();
@@ -6492,11 +8239,7 @@ impl App {
         dirty
     }
 
-    fn answered<W: io::Write>(
-        &mut self,
-        answer: Answer,
-        terminal: &mut Terminal<CrosstermBackend<W>>,
-    ) -> io::Result<bool> {
+    fn answered(&mut self, answer: Answer) -> bool {
         let mut dirty = false;
         match answer {
             Answer::Foreground(_) | Answer::Background(_) => {
@@ -6507,9 +8250,7 @@ impl App {
                 }
             }
             Answer::Turned(_) => {
-                let backend = terminal.backend_mut();
-                backend.write_all(answers::TURNED)?;
-                backend.flush()?;
+                self.queue_effect(Effect::WriteTerminal(TerminalWrite::ThemeQuery));
             }
             Answer::CellSize(cell) => {
                 self.exact_cell = Some(cell);
@@ -6536,7 +8277,7 @@ impl App {
             }
             Answer::Device | Answer::Kitty => {}
         }
-        Ok(dirty)
+        dirty
     }
 
     fn failure(&self) -> Option<String> {
@@ -6824,7 +8565,7 @@ impl App {
             }
             Some(Over::Dictation(dictation, under)) => {
                 match under {
-                    Where::Ask(ask) => cadence.merge(ask.draw(buffer, right, now.system)),
+                    Where::Ask(ask) => cadence.merge(ask.as_mut().draw(buffer, right, now.system)),
                     Where::Issue(issue) => cadence.merge(issue.draw(buffer, right, now.system)),
                     Where::Session(_) => {}
                 }
@@ -7052,7 +8793,7 @@ mod tests {
         let projected = Projected::adapted(&host(none)).unwrap();
         let project = ProjectId::of(3).unwrap();
         let named = |on: Machine| {
-            let mut home = Home::new(1, 1, on, project);
+            let mut home = Home::new(HomeId::of(1), AskId::of(1), on, project);
             let _ = home.named(
                 "lune",
                 &lune_domain::projects::Dir::parse("/w/lune").unwrap(),
@@ -7065,7 +8806,7 @@ mod tests {
             !gone(&projected, &named(far)),
             "a machine not reached just now keeps its home"
         );
-        let unnamed = Home::new(1, 1, Machine::Local, project);
+        let unnamed = Home::new(HomeId::of(1), AskId::of(1), Machine::Local, project);
         assert!(
             !gone(&projected, &unnamed),
             "a home never named has not gone"
@@ -7347,16 +9088,30 @@ mod tests {
             columns: 120,
             rows: 40,
         };
-        let (mut app, _inbox) = App::open(launch, state.path());
+        let (events, _inbox) = events();
+        let arriving = Arriving {
+            start: None,
+            runs_in: None,
+            news: News::within(dir.path()),
+            unkept: None,
+            colours: Colours::default(),
+            releases: false,
+            graphics: Graphics::Plain,
+            cell: None,
+            window_pixels: None,
+            desktop: Desktop::unserved(&events),
+        };
+        let state_folder = state::Folder::at(state.path().to_owned());
+        let (mut app, runtime) = App::opened(launch, &state_folder, arriving, events);
         app.graphics = Graphics::Kitty;
         assert!(
-            app.watch.is_some(),
+            runtime.watch.is_some(),
             "App::opened holds an AbortOnDrop watch task"
         );
         assert_eq!(app.can_embed_browser(), !desktop::elsewhere());
         assert_eq!(
             app.browser_config().mode,
-            browser_mode(Graphics::Kitty, &app.luned)
+            browser_mode(Graphics::Kitty, app.luned.as_ref())
         );
         if !desktop::elsewhere() {
             assert!(matches!(
@@ -7370,24 +9125,12 @@ mod tests {
             width: nz(11),
             height: nz(23),
         };
-        let viewport = Viewport::Fixed(Rect::new(0, 0, 120, 40));
-        let backend = CrosstermBackend::new(Writes::default());
-        let mut terminal = Terminal::with_options(backend, TerminalOptions { viewport }).unwrap();
-        assert!(
-            !app.answered(Answer::CellSize(exact), &mut terminal)
-                .unwrap()
-        );
+        assert!(!app.answered(Answer::CellSize(exact)));
         assert_eq!(app.cell, exact);
-        assert!(
-            !app.answered(
-                Answer::WindowPixels(WindowPixels {
-                    width: nz(1200),
-                    height: nz(800)
-                }),
-                &mut terminal,
-            )
-            .unwrap()
-        );
+        assert!(!app.answered(Answer::WindowPixels(WindowPixels {
+            width: nz(1200),
+            height: nz(800),
+        })));
         assert_eq!(
             app.cell, exact,
             "late WindowPixels must not clobber exact CellSize"
@@ -7520,10 +9263,8 @@ mod tests {
 
         app.handle_at(
             Event::Daemon(Ok(busy_host(8, "step 1"))),
-            &mut terminal,
             at(Duration::ZERO),
-        )
-        .unwrap();
+        );
         app.tick(at(Duration::ZERO));
         assert!(drew(&mut app, &mut terminal, &written, at(Duration::ZERO)));
         written.borrow_mut().clear();
@@ -7542,12 +9283,7 @@ mod tests {
         assert!(written.borrow().is_empty(), "idle ticks drew no frames");
 
         let later = Duration::from_secs(3);
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(8, "step 2"))),
-            &mut terminal,
-            at(later),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(8, "step 2"))), at(later));
         app.tick(at(later));
         assert!(!drew(&mut app, &mut terminal, &written, at(later)));
         assert!(
@@ -7574,12 +9310,7 @@ mod tests {
         );
         for step in 1..=10 {
             let offset = collapsed_at + Duration::from_millis(step * 100);
-            app.handle_at(
-                Event::Daemon(Ok(busy_host(8, "step 2"))),
-                &mut terminal,
-                at(offset),
-            )
-            .unwrap();
+            app.handle_at(Event::Daemon(Ok(busy_host(8, "step 2"))), at(offset));
             app.tick(at(offset));
             assert!(!drew(&mut app, &mut terminal, &written, at(offset)));
         }
@@ -7591,10 +9322,8 @@ mod tests {
         let renamed_at = collapsed_at + Duration::from_secs(2);
         app.handle_at(
             Event::Daemon(Ok(busy_host(8, "live topic"))),
-            &mut terminal,
             at(renamed_at),
-        )
-        .unwrap();
+        );
         app.tick(at(renamed_at));
         assert!(
             drew(&mut app, &mut terminal, &written, at(renamed_at)),
@@ -7661,10 +9390,8 @@ mod tests {
             let now = at(offset);
             app.handle_at(
                 Event::Notice(Level::Info, Said::new(format!("line {step}")).unwrap()),
-                &mut terminal,
                 now,
-            )
-            .unwrap();
+            );
             app.tick(now);
             if drew(&mut app, &mut terminal, &written, now) {
                 draws += 1;
@@ -7677,10 +9404,8 @@ mod tests {
         let trailing = Duration::from_millis(84);
         app.handle_at(
             Event::Notice(Level::Info, Said::new("final".to_owned()).unwrap()),
-            &mut terminal,
             at(trailing),
-        )
-        .unwrap();
+        );
         app.tick(at(trailing));
         assert!(!drew(&mut app, &mut terminal, &written, at(trailing)));
         assert_eq!(app.wait(at(trailing)), Duration::from_millis(12));
@@ -7715,7 +9440,7 @@ mod tests {
             let offset = Duration::from_secs(*step);
             *step += 1;
             let now = at(offset);
-            app.handle_at(event, terminal, now).unwrap();
+            app.handle_at(event, now);
             app.tick(now);
             drew(app, terminal, written, now)
         };
@@ -7872,12 +9597,7 @@ mod tests {
             system,
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(1, "work"))),
-            &mut terminal,
-            first,
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), first);
         app.tick(first);
         assert!(drew(&mut app, &mut terminal, &written, first));
         assert_eq!(app.wait(first), sidebar::SPIN);
@@ -7896,8 +9616,7 @@ mod tests {
         let (mut terminal, _written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
         terminal.draw(|frame| app.paint(frame)).unwrap();
 
         let later = Moment::now();
@@ -7941,12 +9660,7 @@ mod tests {
             system,
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(1, "work"))),
-            &mut terminal,
-            first,
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), first);
         app.tick(first);
         assert!(app.draw_due(&mut terminal, first).is_err());
 
@@ -7992,14 +9706,13 @@ mod tests {
 
     fn press_key(
         app: &mut App,
-        terminal: &mut TestTerminal,
+        _terminal: &mut TestTerminal,
         code: KeyCode,
         modifiers: KeyModifiers,
         now: Moment,
     ) {
         let key = KeyEvent::new(code, modifiers);
-        app.handle_at(Event::Input(Input::Key(key)), terminal, now)
-            .unwrap();
+        app.handle_at(Event::Input(Input::Key(key)), now);
     }
 
     fn home_prompt_text(app: &mut App, system: SystemTime) -> String {
@@ -8070,7 +9783,7 @@ mod tests {
         app.sidebar.pulled(menu, found, Room::Free)
     }
 
-    fn made(app: &mut App, terminal: &mut TestTerminal, menu: MenuId, now: Moment) {
+    fn made(app: &mut App, _terminal: &mut TestTerminal, menu: MenuId, now: Moment) {
         app.naming = Naming::Busy;
         let pulled = worktrees::Pulled::Opened {
             worktree: WorktreeId::of(100).unwrap(),
@@ -8080,8 +9793,7 @@ mod tests {
             on: Machine::Local,
             pulled,
         });
-        app.handle_at(Event::Named(Made::Pulled { menu, made }), terminal, now)
-            .unwrap();
+        app.handle_at(Event::Named(Made::Pulled { menu, made }), now);
     }
 
     #[test]
@@ -8103,8 +9815,7 @@ mod tests {
         };
 
         let now = next();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
 
@@ -8136,10 +9847,8 @@ mod tests {
                 menu,
                 told: pull::Progress::doing(fetching),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         let shown = right_text(&mut app, now);
         assert!(shown.contains("✓ asking luned"), "{shown}");
         assert!(shown.contains("fetching origin/main"), "{shown}");
@@ -8179,7 +9888,6 @@ mod tests {
      {
         use crate::menu::Pull;
 
-        let (mut terminal, _written) = test_terminal(80, 24);
         let (mut app, _inbox, _state) = test_app(80, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
@@ -8194,8 +9902,7 @@ mod tests {
         };
 
         let now = next();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
 
@@ -8204,14 +9911,13 @@ mod tests {
         assert!(matches!(app.holder(), Holder::Terminal));
 
         let paste = |text: &str| Event::Input(Input::Paste(text.to_owned()));
-        app.handle_at(paste("plain text"), &mut terminal, next())
-            .unwrap();
+        app.handle_at(paste("plain text"), next());
         assert!(
             matches!(app.holder(), Holder::Terminal),
             "text that names no work leaves the keys on the view"
         );
         let other = "https://github.com/lorenzolfm/lune/issues/922";
-        app.handle_at(paste(other), &mut terminal, next()).unwrap();
+        app.handle_at(paste(other), next());
         assert!(
             matches!(app.holder(), Holder::Sidebar(Holding::Menu)),
             "the sidebar asks what the pasted link is for"
@@ -8234,7 +9940,6 @@ mod tests {
     fn a_link_whose_worktree_is_open_already_takes_its_making_view_there() {
         use crate::menu::Pull;
 
-        let (mut terminal, _written) = test_terminal(80, 24);
         let (mut app, _inbox, _state) = test_app(80, 24);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
@@ -8242,8 +9947,7 @@ mod tests {
             steady: start,
             system,
         };
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
 
@@ -8260,8 +9964,7 @@ mod tests {
             on: Machine::Local,
             ready,
         });
-        app.handle_at(Event::Pulled { menu, found }, &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Pulled { menu, found }, now);
         let Some(Right::Worktree(viewed)) = app.pane.right() else {
             panic!("the worktree that has it is shown");
         };
@@ -8283,8 +9986,7 @@ mod tests {
             steady: Instant::now(),
             system: SystemTime::UNIX_EPOCH + Duration::from_secs(160),
         };
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
 
@@ -8342,8 +10044,7 @@ mod tests {
         };
 
         let now = next();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
 
@@ -8365,8 +10066,7 @@ mod tests {
             ready,
         });
         let now = next();
-        app.handle_at(Event::Pulled { menu, found }, &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Pulled { menu, found }, now);
         assert!(matches!(app.over, Some(Over::Picker(_))), "the box stays");
         assert!(
             app.sidebar.floating().is_none(),
@@ -8415,8 +10115,7 @@ mod tests {
         };
 
         let now = next();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
 
@@ -8429,10 +10128,8 @@ mod tests {
                 menu,
                 found: failed,
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         assert_eq!(making_shown(&app), Some(menu), "the view stays to say why");
         let shown = right_text(&mut app, now);
         assert!(shown.contains("No worktree of #7 was made"), "{shown}");
@@ -8489,10 +10186,8 @@ mod tests {
                 menu,
                 found: failed,
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         assert!(
             app.sidebar.making(menu).is_none(),
             "a failure not watched is said"
@@ -8527,8 +10222,7 @@ mod tests {
         };
 
         let now = next();
-        app.handle_at(Event::Daemon(Ok(swept_host())), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(swept_host())), now);
         let worktree = WorktreeId::of(100).unwrap();
         app.go_worktree(&Machine::Local, worktree, None, now.system);
         app.give(SplitSide::Session, None, now.system);
@@ -8551,8 +10245,7 @@ mod tests {
         let now = next();
         let repeat_enter =
             KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
-        app.handle_at(Event::Input(Input::Key(repeat_enter)), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Input(Input::Key(repeat_enter)), now);
         assert!(
             app.sidebar.floating_waits(),
             "a repeated key leaves a floating waiting menu open"
@@ -8638,10 +10331,8 @@ mod tests {
                 menu: MenuId::of(999),
                 pruned: Err(Unpruned::InDoubt("boom".to_owned())),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         let before_step = app.sidebar.row_context();
         let now = next();
         press_key(
@@ -8722,12 +10413,7 @@ mod tests {
         assert!(app.sidebar.floating().is_some());
 
         let now = next();
-        app.handle_at(
-            Event::Input(Input::Paste("plain text".to_owned())),
-            &mut terminal,
-            now,
-        )
-        .unwrap();
+        app.handle_at(Event::Input(Input::Paste("plain text".to_owned())), now);
         assert!(
             app.sidebar.floating().is_some(),
             "pasting while an interactive floating menu is open stays in the menu"
@@ -8738,15 +10424,15 @@ mod tests {
         for number in 0..EVENTS_MAX {
             events
                 .0
-                .try_send(Event::Notice(
+                .try_send(Incoming::Event(Event::Notice(
                     Level::Info,
                     Said::new(number.to_string()).unwrap(),
-                ))
+                )))
                 .unwrap();
         }
         assert!(matches!(
-            events.0.try_send(Event::Folds),
-            Err(TrySendError::Full(Event::Folds))
+            events.0.try_send(Incoming::Event(Event::Folds)),
+            Err(TrySendError::Full(Incoming::Event(Event::Folds)))
         ));
     }
 
@@ -8794,11 +10480,11 @@ mod tests {
 
         let excerpt = Excerpt::of("copied while full".to_owned()).unwrap();
         app.follow(Asked::CopyText(excerpt), Moment::now());
-        app.handle(
-            Event::Notice(Level::Info, Said::new("handled".to_owned()).unwrap()),
-            &mut terminal,
-        )
-        .unwrap();
+        app.handle(Event::Notice(
+            Level::Info,
+            Said::new("handled".to_owned()).unwrap(),
+        ));
+        flush_terminal_effects(&mut app, &mut terminal);
 
         assert_eq!(osc52_texts(&written), ["copied while full"]);
         assert!(app.clip_pending.is_none());
@@ -8815,18 +10501,18 @@ mod tests {
     fn filled_beside_watchers(events: &Events) -> Vec<String> {
         let mut sent = Vec::new();
         for number in 0..EVENTS_MAX {
-            match events.0.try_send(Event::Notice(
+            match events.0.try_send(Incoming::Event(Event::Notice(
                 Level::Info,
                 Said::new(number.to_string()).unwrap(),
-            )) {
+            ))) {
                 Ok(()) => sent.push(number.to_string()),
                 Err(TrySendError::Full(_)) => return sent,
                 Err(TrySendError::Disconnected(_)) => panic!("the app holds its inbox"),
             }
         }
         assert!(matches!(
-            events.0.try_send(Event::Folds),
-            Err(TrySendError::Full(Event::Folds))
+            events.0.try_send(Incoming::Event(Event::Folds)),
+            Err(TrySendError::Full(Incoming::Event(Event::Folds)))
         ));
         sent
     }
@@ -8837,7 +10523,7 @@ mod tests {
         let mut inbox = Inbox::new(heard);
         filled(&events);
         let filed = Event::Filed {
-            number: 1,
+            number: IssueId::of(1),
             repository: issue::Repository {
                 on: Machine::Local,
                 dir: luned::Directory::parse("/w/lune/main".to_owned()).unwrap(),
@@ -8885,16 +10571,18 @@ mod tests {
         let _looping = Looping::begun();
 
         let dir = luned::Directory::parse("/tmp".to_owned()).expect("a directory");
+        let luned = Path::new("/tmp");
         let menu = MenuId::of(1);
         jobs::with_full_pool(|| {
-            assert!(hardware::fetch(Path::new("/tmp"), &Machine::Local, &events).is_err());
-            assert!(prune::plan(menu, Machine::Local, dir.clone(), &events).is_err());
+            assert!(hardware::fetch(luned, &Machine::Local, &events).is_err());
+            assert!(prune::plan(menu, Machine::Local, dir.clone(), luned, &events).is_err());
             assert!(
                 prune::delete(
                     menu,
                     Machine::Local,
                     dir.clone(),
                     std::collections::BTreeSet::new(),
+                    luned,
                     &events,
                 )
                 .is_err()
@@ -8905,6 +10593,7 @@ mod tests {
                     Machine::Local,
                     dir.clone(),
                     lune_protocol::said::Said::new("main".to_owned()).expect("a branch"),
+                    luned,
                     &events,
                 )
                 .is_err()
@@ -8914,6 +10603,7 @@ mod tests {
                     &Machine::Local,
                     &dir,
                     agents::Harness::ClaudeCode,
+                    luned,
                     &events,
                     move |skills| Event::Skills {
                         menu,
@@ -8930,6 +10620,7 @@ mod tests {
                     Machine::Local,
                     dir.clone(),
                     lune_protocol::github::IssueNumber::new(std::num::NonZeroU32::MIN),
+                    luned,
                     &events,
                 )
                 .is_err()
@@ -8941,6 +10632,7 @@ mod tests {
                     path: dir.clone(),
                 },
                 &Projected::default(),
+                Some(luned),
                 &events,
             );
             assert!(matches!(
@@ -8957,6 +10649,7 @@ mod tests {
                     ask: first_ask,
                 },
                 &Projected::default(),
+                Some(luned),
                 &events,
             );
             assert!(matches!(
@@ -8967,21 +10660,16 @@ mod tests {
                     skills: Err(_),
                 }) if ask == first_ask
             ));
-            let issue = Issue::open(
-                1,
-                issue::Repository {
-                    on: Machine::Local,
-                    name: "lune".to_owned(),
-                    home: "/tmp".to_owned(),
-                    dir: dir.clone(),
-                },
-                agents::Harness::ClaudeCode,
-                &issue::Kept::default(),
-                &events,
-            );
             assert!(
-                !issue.turning(),
-                "refused Issue::open does not stay listing"
+                issue::list_remotes(
+                    IssueId::of(1),
+                    Machine::Local,
+                    dir.clone(),
+                    Path::new("/tmp"),
+                    &events,
+                )
+                .is_err(),
+                "refused issue::list_remotes reports Busy"
             );
 
             let mut image = images::Going::default();
@@ -9172,21 +10860,34 @@ mod tests {
         assert_eq!((app, ran), (8, "ended"));
     }
 
-    fn drain_copies(app: &mut App, terminal: &mut TestTerminal, now: Moment) {
-        if let Some(clip) = app.clip_pending.take() {
-            app.handle_at(Event::Copy(clip), terminal, now).unwrap();
+    fn flush_terminal_effects(app: &mut App, terminal: &mut TestTerminal) {
+        for effect in app.take_effects() {
+            if let Effect::WriteTerminal(write) = effect {
+                terminal.backend_mut().write_all(write.as_bytes()).unwrap();
+                terminal.backend_mut().flush().unwrap();
+            }
         }
     }
 
-    fn home_ask_in_a_turn(app: &mut App) {
+    fn drain_copies(app: &mut App, terminal: &mut TestTerminal, now: Moment) {
+        if let Some(clip) = app.clip_pending.take() {
+            app.handle_at(Event::Copy(clip), now);
+        }
+        flush_terminal_effects(app, terminal);
+    }
+
+    fn home_ask_in_a_turn(app: &mut App) -> (AskId, ask::TurnId) {
         let Some(Right::Home(shown)) = app.pane.right() else {
             panic!("a home is shown");
         };
-        app.homes
+        let number = app.asks.expect("the shown home allocated an ask id");
+        let turn = app
+            .homes
             .shown_mut(shown)
-            .ask_numbered(app.asks)
+            .ask_numbered(number)
             .expect("the shown home holds the newest ask")
             .in_a_turn(agents::Harness::ClaudeCode, None);
+        (number, turn)
     }
 
     fn painted_buffer(app: &mut App, columns: u16, rows: u16, now: Moment) -> Buffer {
@@ -9249,15 +10950,16 @@ mod tests {
         };
 
         let mut ask = Ask::new(
-            1,
+            AskId::of(1),
             &menu::Context::of_machine(Machine::Local, Origin::Views),
             Path::new("/w"),
         );
-        ask.in_a_turn(agents::Harness::ClaudeCode, None);
-        ask.heard(ask::Heard::Step(luned::asks::Step::Said(
-            "copy this answer".to_owned(),
-        )));
-        ask.heard(ask::Heard::Ended(Ok(())));
+        let turn = ask.in_a_turn(agents::Harness::ClaudeCode, None);
+        ask.heard(
+            turn,
+            ask::Heard::Step(luned::asks::Step::Said("copy this answer".to_owned())),
+        );
+        ask.heard(turn, ask::Heard::Ended(Ok(())));
         app.give(SplitSide::Sidebar, Some(Over::Ask(ask)), system);
         app.draw_due(&mut terminal, at(0)).unwrap();
         let initial = painted_buffer(&mut app, 100, 24, at(0));
@@ -9265,24 +10967,9 @@ mod tests {
 
         let (x, y) = find_text(&initial, "copy this answer");
         let left = MouseButton::Left;
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(20),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), x + 8, y),
-            &mut terminal,
-            at(40),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), x + 8, y),
-            &mut terminal,
-            at(60),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(20));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 8, y), at(40));
+        app.handle_at(mouse_input(MouseEventKind::Up(left), x + 8, y), at(60));
         drain_copies(&mut app, &mut terminal, at(60));
         app.draw_due(&mut terminal, at(80)).unwrap();
         let after_copy = painted_buffer(&mut app, 100, 24, at(80));
@@ -9292,12 +10979,7 @@ mod tests {
         assert!(after_copy[(x, y)].modifier.contains(Modifier::REVERSED));
         let _ = find_text(&after_copy, "copied \"copy this\"");
 
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), 1, 1),
-            &mut terminal,
-            at(100),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), 1, 1), at(100));
         app.draw_due(&mut terminal, at(120)).unwrap();
         let after_click = painted_buffer(&mut app, 100, 24, at(120));
         assert!(
@@ -9305,29 +10987,13 @@ mod tests {
             "clicking outside clears the ask highlight"
         );
 
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(140),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), x + 4, y),
-            &mut terminal,
-            at(160),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(140));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 4, y), at(160));
         assert!(app.ask_pressed());
-        app.handle_at(Event::Input(Input::FocusLost), &mut terminal, at(180))
-            .unwrap();
+        app.handle_at(Event::Input(Input::FocusLost), at(180));
         assert!(!app.ask_pressed());
         written.borrow_mut().clear();
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), x + 4, y),
-            &mut terminal,
-            at(200),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Up(left), x + 4, y), at(200));
         drain_copies(&mut app, &mut terminal, at(200));
         assert!(
             osc52_texts(&written).is_empty(),
@@ -9346,63 +11012,41 @@ mod tests {
             system: system + Duration::from_millis(ms),
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(1, "work"))),
-            &mut terminal,
-            at(0),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), at(0));
         let project = ProjectId::of(1).unwrap();
         app.go_home(&Machine::Local, project, system);
         app.give(SplitSide::Sidebar, None, system);
-        home_ask_in_a_turn(&mut app);
+        let (number, turn) = home_ask_in_a_turn(&mut app);
         app.handle_at(
             Event::Heard {
-                number: app.asks,
+                number,
+                turn,
                 heard: ask::Heard::Step(luned::asks::Step::Said("home box text".to_owned())),
             },
-            &mut terminal,
             at(20),
-        )
-        .unwrap();
+        );
         app.handle_at(
             Event::Heard {
-                number: app.asks,
+                number,
+                turn,
                 heard: ask::Heard::Ended(Ok(())),
             },
-            &mut terminal,
             at(30),
-        )
-        .unwrap();
+        );
         app.draw_due(&mut terminal, at(40)).unwrap();
         let initial = painted_buffer(&mut app, 100, 24, at(40));
         written.borrow_mut().clear();
 
         let (x, y) = find_text(&initial, "home box text");
         let left = MouseButton::Left;
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x + 7, y),
-            &mut terminal,
-            at(60),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x + 7, y), at(60));
         assert_eq!(
             app.pane.side(),
             SplitSide::Session,
             "pressing in the home ask box focuses it"
         );
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), 1, y),
-            &mut terminal,
-            at(80),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), 1, y),
-            &mut terminal,
-            at(100),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), 1, y), at(80));
+        app.handle_at(mouse_input(MouseEventKind::Up(left), 1, y), at(100));
         drain_copies(&mut app, &mut terminal, at(100));
         app.draw_due(&mut terminal, at(120)).unwrap();
         let after_copy = painted_buffer(&mut app, 100, 24, at(120));
@@ -9413,18 +11057,8 @@ mod tests {
         let _ = find_text(&after_copy, "copied \"home box\"");
         assert_eq!(app.held, Held::Nothing);
 
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, 0),
-            &mut terminal,
-            at(140),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), x, 0),
-            &mut terminal,
-            at(160),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, 0), at(140));
+        app.handle_at(mouse_input(MouseEventKind::Up(left), x, 0), at(160));
         app.draw_due(&mut terminal, at(180)).unwrap();
         let after_click = painted_buffer(&mut app, 100, 24, at(180));
         assert!(
@@ -9432,18 +11066,8 @@ mod tests {
             "clicking in the home lists clears the ask highlight"
         );
 
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(200),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), x + 4, y),
-            &mut terminal,
-            at(220),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(200));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 4, y), at(220));
         assert!(app.ask_pressed());
         assert_eq!(app.held, Held::Nothing);
         app.go_worktree(&Machine::Local, WorktreeId::of(100).unwrap(), None, system);
@@ -9465,129 +11089,72 @@ mod tests {
             system: system + Duration::from_millis(ms),
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(1, "work"))),
-            &mut terminal,
-            at(0),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), at(0));
         let project = ProjectId::of(1).unwrap();
         app.go_home(&Machine::Local, project, system);
-        home_ask_in_a_turn(&mut app);
+        let (number, turn) = home_ask_in_a_turn(&mut app);
         app.handle_at(
             Event::Heard {
-                number: app.asks,
+                number,
+                turn,
                 heard: ask::Heard::Step(luned::asks::Step::Said("sync drag text".to_owned())),
             },
-            &mut terminal,
             at(20),
-        )
-        .unwrap();
+        );
         app.handle_at(
             Event::Heard {
-                number: app.asks,
+                number,
+                turn,
                 heard: ask::Heard::Ended(Ok(())),
             },
-            &mut terminal,
             at(30),
-        )
-        .unwrap();
+        );
         app.draw_due(&mut terminal, at(40)).unwrap();
         let initial = painted_buffer(&mut app, 100, 24, at(40));
         let (x, y) = find_text(&initial, "sync drag text");
         let left = MouseButton::Left;
 
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(60),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), x + 4, y),
-            &mut terminal,
-            at(80),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(60));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 4, y), at(80));
         assert!(app.ask_pressed());
-        app.handle_at(Event::Input(Input::Resize(100, 30)), &mut terminal, at(90))
-            .unwrap();
+        app.handle_at(Event::Input(Input::Resize(100, 30)), at(90));
         let _ = painted_buffer(&mut app, 100, 30, at(100));
         assert!(!app.ask_pressed(), "resize clears active ask drag");
-        app.handle_at(Event::Input(Input::FocusLost), &mut terminal, at(120))
-            .unwrap();
+        app.handle_at(Event::Input(Input::FocusLost), at(120));
         assert_eq!(app.held, Held::Nothing);
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), 2, 1),
-            &mut terminal,
-            at(140),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), 2, 1),
-            &mut terminal,
-            at(160),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), 2, 1), at(140));
+        app.handle_at(mouse_input(MouseEventKind::Up(left), 2, 1), at(160));
         assert_eq!(
             app.pane.side(),
             SplitSide::Sidebar,
             "sidebar click after cancelled home drag is not swallowed"
         );
 
-        app.handle_at(Event::Input(Input::Resize(100, 24)), &mut terminal, at(170))
-            .unwrap();
+        app.handle_at(Event::Input(Input::Resize(100, 24)), at(170));
         let redrawn = painted_buffer(&mut app, 100, 24, at(180));
         let (x, y) = find_text(&redrawn, "sync drag text");
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(200),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), x + 4, y),
-            &mut terminal,
-            at(220),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(200));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 4, y), at(220));
         assert!(app.ask_pressed());
         app.handle_at(
             mouse_input(MouseEventKind::Down(MouseButton::Right), x + 2, y),
-            &mut terminal,
             at(240),
-        )
-        .unwrap();
+        );
         assert!(
             !app.ask_pressed(),
             "right-click during left-drag clears the drag instead of stranding it"
         );
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), x + 4, y),
-            &mut terminal,
-            at(260),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Up(left), x + 4, y), at(260));
         let after_right = painted_buffer(&mut app, 100, 24, at(280));
         assert!(!after_right[(x, y)].modifier.contains(Modifier::REVERSED));
 
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(300),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), x + 4, y),
-            &mut terminal,
-            at(320),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(300));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 4, y), at(320));
         assert!(app.ask_pressed());
         app.give(
             SplitSide::Sidebar,
             Some(Over::Ask(Ask::new(
-                99,
+                AskId::of(99),
                 &menu::Context::of_machine(Machine::Local, Origin::Views),
                 Path::new("/w"),
             ))),
@@ -9601,24 +11168,9 @@ mod tests {
 
         let restored = painted_buffer(&mut app, 100, 24, at(340));
         let (x, y) = find_text(&restored, "sync drag text");
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(360),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), x + 4, y),
-            &mut terminal,
-            at(380),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), x + 4, y),
-            &mut terminal,
-            at(400),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(360));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 4, y), at(380));
+        app.handle_at(mouse_input(MouseEventKind::Up(left), x + 4, y), at(400));
         drain_copies(&mut app, &mut terminal, at(400));
         let swept = painted_buffer(&mut app, 100, 24, at(420));
         assert!(swept[(x, y)].modifier.contains(Modifier::REVERSED));
@@ -9643,33 +11195,26 @@ mod tests {
             system: system + Duration::from_millis(ms),
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(1, "work"))),
-            &mut terminal,
-            at(0),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), at(0));
         let project = ProjectId::of(1).unwrap();
         app.go_home(&Machine::Local, project, system);
-        home_ask_in_a_turn(&mut app);
+        let (number, turn) = home_ask_in_a_turn(&mut app);
         app.handle_at(
             Event::Heard {
-                number: app.asks,
+                number,
+                turn,
                 heard: ask::Heard::Step(luned::asks::Step::Said("capture sync text".to_owned())),
             },
-            &mut terminal,
             at(20),
-        )
-        .unwrap();
+        );
         app.handle_at(
             Event::Heard {
-                number: app.asks,
+                number,
+                turn,
                 heard: ask::Heard::Ended(Ok(())),
             },
-            &mut terminal,
             at(30),
-        )
-        .unwrap();
+        );
         app.draw_due(&mut terminal, at(40)).unwrap();
         let initial = painted_buffer(&mut app, 100, 24, at(40));
         let (x, y) = find_text(&initial, "capture sync text");
@@ -9677,31 +11222,14 @@ mod tests {
 
         app.handle_at(
             mouse_input(MouseEventKind::Down(MouseButton::Right), x, y),
-            &mut terminal,
             at(60),
-        )
-        .unwrap();
+        );
         assert_eq!(app.held, Held::Nothing);
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, 0),
-            &mut terminal,
-            at(80),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, 0), at(80));
         assert_eq!(app.held, Held::Nothing);
 
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(100),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), x + 6, y),
-            &mut terminal,
-            at(120),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(100));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 6, y), at(120));
         assert!(app.ask_pressed());
         assert!(app.chord(MENU, system));
         assert!(
@@ -9709,48 +11237,18 @@ mod tests {
             "floating home menu note cancels an active home drag"
         );
         assert_eq!(app.held, Held::Nothing);
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(140),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(140));
         assert_eq!(app.held, Held::Taken);
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), x, y),
-            &mut terminal,
-            at(160),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Up(left), x, y), at(160));
         assert_eq!(app.held, Held::Nothing);
 
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), x, y),
-            &mut terminal,
-            at(180),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), x + 6, y),
-            &mut terminal,
-            at(200),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), x, y), at(180));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), x + 6, y), at(200));
         assert!(app.ask_pressed());
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), 2, 1),
-            &mut terminal,
-            at(220),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), 2, 1), at(220));
         assert!(!app.ask_pressed());
         assert_eq!(app.held, Held::Nothing);
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), 2, 1),
-            &mut terminal,
-            at(240),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Up(left), 2, 1), at(240));
         assert_eq!(
             app.pane.side(),
             SplitSide::Sidebar,
@@ -9759,51 +11257,32 @@ mod tests {
         assert_eq!(app.held, Held::Nothing);
 
         let mut ask = Ask::new(
-            99,
+            AskId::of(99),
             &menu::Context::of_machine(Machine::Local, Origin::Views),
             Path::new("/w"),
         );
-        ask.in_a_turn(agents::Harness::ClaudeCode, None);
-        ask.heard(ask::Heard::Step(luned::asks::Step::Said(
-            "overlay burst text".to_owned(),
-        )));
-        ask.heard(ask::Heard::Ended(Ok(())));
+        let turn = ask.in_a_turn(agents::Harness::ClaudeCode, None);
+        ask.heard(
+            turn,
+            ask::Heard::Step(luned::asks::Step::Said("overlay burst text".to_owned())),
+        );
+        ask.heard(turn, ask::Heard::Ended(Ok(())));
         app.give(SplitSide::Sidebar, Some(Over::Ask(ask)), system);
         let overlay = painted_buffer(&mut app, 100, 24, at(260));
         let (ox, oy) = find_text(&overlay, "overlay burst text");
         written.borrow_mut().clear();
 
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), ox, oy),
-            &mut terminal,
-            at(280),
-        )
-        .unwrap();
-        app.handle_at(
-            mouse_input(MouseEventKind::Drag(left), ox + 7, oy),
-            &mut terminal,
-            at(300),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), ox, oy), at(280));
+        app.handle_at(mouse_input(MouseEventKind::Drag(left), ox + 7, oy), at(300));
         assert!(app.ask_pressed());
         app.burst = Some(Burst::new(Position::new(ox + 7, oy), at(300).steady));
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), ox + 7, oy),
-            &mut terminal,
-            at(320),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), ox + 7, oy), at(320));
         assert!(
             !app.ask_pressed(),
             "burst capture cancels active overlay ask drag"
         );
         assert_eq!(app.held, Held::Taken);
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), ox + 7, oy),
-            &mut terminal,
-            at(340),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Up(left), ox + 7, oy), at(340));
         assert_eq!(
             app.held,
             Held::Nothing,
@@ -9824,12 +11303,7 @@ mod tests {
             system: system + Duration::from_millis(ms),
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(1, "work"))),
-            &mut terminal,
-            at(0),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), at(0));
         app.go_worktree(&Machine::Local, WorktreeId::of(100).unwrap(), None, system);
         app.draw_due(&mut terminal, at(20)).unwrap();
         let (_, right, _) = app.areas();
@@ -9837,15 +11311,13 @@ mod tests {
 
         app.handle_at(
             mouse_input(MouseEventKind::Down(left), right.x + 2, right.y + 2),
-            &mut terminal,
             at(40),
-        )
-        .unwrap();
+        );
         assert_eq!(app.held, Held::Session);
         app.give(
             SplitSide::Sidebar,
             Some(Over::Ask(Ask::new(
-                1,
+                AskId::of(1),
                 &menu::Context::of_machine(Machine::Local, Origin::Views),
                 Path::new("/w"),
             ))),
@@ -9858,10 +11330,8 @@ mod tests {
         );
         app.handle_at(
             mouse_input(MouseEventKind::Up(left), right.x + 2, right.y + 2),
-            &mut terminal,
             at(60),
-        )
-        .unwrap();
+        );
         assert_eq!(
             app.held,
             Held::Nothing,
@@ -9871,10 +11341,8 @@ mod tests {
 
         app.handle_at(
             mouse_input(MouseEventKind::Down(left), right.x + 2, right.y + 2),
-            &mut terminal,
             at(80),
-        )
-        .unwrap();
+        );
         assert_eq!(app.held, Held::Session);
         assert!(app.chord(MENU, system));
         assert_eq!(
@@ -9884,10 +11352,8 @@ mod tests {
         );
         app.handle_at(
             mouse_input(MouseEventKind::Up(left), right.x + 2, right.y + 2),
-            &mut terminal,
             at(100),
-        )
-        .unwrap();
+        );
         assert_eq!(
             app.held,
             Held::Nothing,
@@ -9897,10 +11363,8 @@ mod tests {
 
         app.handle_at(
             mouse_input(MouseEventKind::Down(left), right.x + 2, right.y + 2),
-            &mut terminal,
             at(110),
-        )
-        .unwrap();
+        );
         assert_eq!(app.held, Held::Session);
         app.give(SplitSide::Collapsed, None, system);
         assert_eq!(
@@ -9910,10 +11374,8 @@ mod tests {
         );
         app.handle_at(
             mouse_input(MouseEventKind::Up(left), 0, right.y + 2),
-            &mut terminal,
             at(115),
-        )
-        .unwrap();
+        );
         assert_eq!(
             app.held,
             Held::Nothing,
@@ -9923,13 +11385,10 @@ mod tests {
 
         app.handle_at(
             mouse_input(MouseEventKind::Down(left), right.x + 2, right.y + 2),
-            &mut terminal,
             at(120),
-        )
-        .unwrap();
+        );
         assert_eq!(app.held, Held::Session);
-        app.handle_at(Event::Input(Input::FocusLost), &mut terminal, at(140))
-            .unwrap();
+        app.handle_at(Event::Input(Input::FocusLost), at(140));
         assert_eq!(
             app.held,
             Held::Nothing,
@@ -9938,28 +11397,16 @@ mod tests {
 
         app.handle_at(
             mouse_input(MouseEventKind::Down(left), right.x + 2, right.y + 2),
-            &mut terminal,
             at(160),
-        )
-        .unwrap();
+        );
         assert_eq!(app.held, Held::Session);
-        app.handle_at(
-            mouse_input(MouseEventKind::Down(left), 2, 1),
-            &mut terminal,
-            at(180),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Down(left), 2, 1), at(180));
         assert_eq!(
             app.held,
             Held::Nothing,
             "a new Down in the sidebar clears a stranded worktree capture"
         );
-        app.handle_at(
-            mouse_input(MouseEventKind::Up(left), 2, 1),
-            &mut terminal,
-            at(200),
-        )
-        .unwrap();
+        app.handle_at(mouse_input(MouseEventKind::Up(left), 2, 1), at(200));
         assert_eq!(
             app.pane.side(),
             SplitSide::Sidebar,
@@ -9978,20 +11425,13 @@ mod tests {
             system: system + offset,
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(8, "work"))),
-            &mut terminal,
-            at(Duration::ZERO),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(8, "work"))), at(Duration::ZERO));
         let initial_view = app.sidebar.view();
 
         app.handle_at(
             Event::Input(Input::Resize(100, 8)),
-            &mut terminal,
             at(Duration::from_millis(10)),
-        )
-        .unwrap();
+        );
         let expected = areas(Rect::new(0, 0, 100, 8), app.width.columns());
         assert_eq!(app.frame, Rect::new(0, 0, 100, 8));
         assert_eq!(app.areas(), expected);
@@ -10017,10 +11457,8 @@ mod tests {
 
         app.handle_at(
             Event::Input(Input::Resize(80, 20)),
-            &mut terminal,
             at(Duration::from_millis(30)),
-        )
-        .unwrap();
+        );
         terminal.draw(|frame| app.paint(frame)).unwrap();
     }
 
@@ -10030,12 +11468,7 @@ mod tests {
         let (mut app, _inbox, _state) = test_app(80, 20);
         let first = Moment::now();
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(1, "work"))),
-            &mut terminal,
-            first,
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), first);
         terminal.draw(|frame| app.paint(frame)).unwrap();
         assert_eq!(app.frame, Rect::new(0, 0, 100, 12));
         assert_eq!(
@@ -10063,8 +11496,7 @@ mod tests {
         let (mut app, _inbox, _state) = test_app(80, 20);
         let now = Moment::now();
 
-        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
         app.go_worktree(
             &Machine::Local,
             WorktreeId::of(100).unwrap(),
@@ -10108,31 +11540,19 @@ mod tests {
 
     #[test]
     fn resize_preserves_cell_pixels_derived_from_window_pixels() {
-        let (mut terminal, _written) = test_terminal(120, 40);
         let (mut app, _inbox, _state) = test_app(120, 40);
         let nz = |value| NonZeroU16::new(value).unwrap();
         let expected = CellPixels {
             width: nz(10),
             height: nz(20),
         };
-        assert!(
-            !app.answered(
-                Answer::WindowPixels(WindowPixels {
-                    width: nz(1200),
-                    height: nz(800),
-                }),
-                &mut terminal,
-            )
-            .unwrap()
-        );
+        assert!(!app.answered(Answer::WindowPixels(WindowPixels {
+            width: nz(1200),
+            height: nz(800),
+        })));
         assert_eq!(app.cell, expected);
 
-        app.handle_at(
-            Event::Input(Input::Resize(60, 20)),
-            &mut terminal,
-            Moment::now(),
-        )
-        .unwrap();
+        app.handle_at(Event::Input(Input::Resize(60, 20)), Moment::now());
         assert_eq!(
             app.cell, expected,
             "resizing the window must not recompute cell size from startup window_pixels"
@@ -10165,12 +11585,7 @@ mod tests {
         let down = |pos| mouse(MouseEventKind::Down(MouseButton::Left), pos);
         let up = |pos| mouse(MouseEventKind::Up(MouseButton::Left), pos);
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(1, "work"))),
-            &mut terminal,
-            at(0),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), at(0));
         app.tick(at(0));
         app.draw_due(&mut terminal, at(0)).unwrap();
 
@@ -10250,7 +11665,6 @@ mod tests {
 
     #[test]
     fn revive_view_event_navigates_focuses_or_notifies_and_ignores_key_repeat() {
-        let (mut terminal, _written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
         let now = Moment::now();
 
@@ -10283,12 +11697,11 @@ mod tests {
             KeyModifiers::SUPER | KeyModifiers::SHIFT,
             KeyEventKind::Press,
         );
-        let before_threads = app.changes.len();
+        let _ = app.take_effects();
         assert!(app.key(&press, now));
-        assert_eq!(
-            app.changes.len(),
-            before_threads,
-            "pressing Super+Shift+T while reviving spawns no second thread"
+        assert!(
+            app.take_effects().is_empty(),
+            "pressing Super+Shift+T while reviving requests no second revive"
         );
         assert_eq!(app.reviving, Reviving::Busy);
 
@@ -10297,10 +11710,8 @@ mod tests {
                 on: Machine::Local,
                 revived: Err(Unchanged::Refused("nothing closed to revive".to_owned())),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         assert_eq!(app.reviving, Reviving::Idle);
         assert!(app.pane.right().is_none());
         assert!(
@@ -10320,10 +11731,8 @@ mod tests {
                 on: Machine::Local,
                 revived: Ok(worktrees::Revived { worktree, view }),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         assert_eq!(app.reviving, Reviving::Idle);
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
         assert_eq!(app.pane.side(), SplitSide::Session);
@@ -10356,10 +11765,8 @@ mod tests {
                 on: Machine::Local,
                 revived: Err(Unchanged::Refused("nothing closed to revive".to_owned())),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         assert_eq!(app.reviving, Reviving::Idle);
         let refused = "no view revived: nothing closed to revive";
         assert_eq!(
@@ -10390,10 +11797,8 @@ mod tests {
                 on: Machine::Local,
                 revived: Ok(worktrees::Revived { worktree, view }),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         assert_eq!(app.reviving, Reviving::Idle);
         assert_eq!(
             toast(&app),
@@ -10469,10 +11874,8 @@ mod tests {
         );
         assert_eq!(no_view(ViewKey::terminal(4)), "menu: luned lists no view 4");
 
-        let (mut terminal, _written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
-        app.handle_at(Event::Daemon(Ok(host)), &mut terminal, Moment::now())
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(host)), Moment::now());
         app.go_other_than(&Machine::Local, None, Moment::now().system);
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree_id));
     }
@@ -10549,12 +11952,7 @@ mod tests {
             }
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(host_with(None))),
-            &mut terminal,
-            at(Duration::ZERO),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(host_with(None))), at(Duration::ZERO));
         app.go_worktree(
             &Machine::Local,
             worktree_id,
@@ -10576,10 +11974,8 @@ mod tests {
         let first = Duration::from_secs(1);
         app.handle_at(
             Event::Daemon(Ok(host_with(Some("Session folds")))),
-            &mut terminal,
             at(first),
-        )
-        .unwrap();
+        );
         assert_eq!(
             app.sidebar
                 .view_titles(&Machine::Local, worktree_id)
@@ -10594,10 +11990,8 @@ mod tests {
         let second = Duration::from_secs(2);
         app.handle_at(
             Event::Daemon(Ok(host_with(Some("View tab titles")))),
-            &mut terminal,
             at(second),
-        )
-        .unwrap();
+        );
         assert_eq!(
             app.sidebar
                 .view_titles(&Machine::Local, worktree_id)
@@ -10642,12 +12036,7 @@ mod tests {
             host
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(make_host(350))),
-            &mut terminal,
-            at(Duration::ZERO),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(make_host(350))), at(Duration::ZERO));
         app.go_worktree(
             &Machine::Local,
             WorktreeId::of(100).unwrap(),
@@ -10670,8 +12059,7 @@ mod tests {
         assert!(initial_bar.contains("5h 35%"), "{initial_bar}");
 
         let later = Duration::from_secs(1);
-        app.handle_at(Event::Daemon(Ok(make_host(420))), &mut terminal, at(later))
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(make_host(420))), at(later));
         app.tick(at(later));
         assert!(
             drew(&mut app, &mut terminal, &written, at(later)),
@@ -10690,10 +12078,8 @@ mod tests {
                 row: bar.y,
                 modifiers: KeyModifiers::NONE,
             })),
-            &mut terminal,
             at(click_at),
-        )
-        .unwrap();
+        );
         assert_eq!(
             app.held,
             Held::Taken,
@@ -10713,12 +12099,7 @@ mod tests {
             system: system + Duration::from_millis(ms),
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(busy_host(2, "work"))),
-            &mut terminal,
-            at(0),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), at(0));
 
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), system);
         app.give(SplitSide::Session, None, system);
@@ -10767,7 +12148,6 @@ mod tests {
     fn status_bar_shows_an_agent_only_the_limits_of_its_own_harness() {
         use luned::api::{self, Harness};
 
-        let (mut terminal, _written) = test_terminal(160, 12);
         let (mut app, _inbox, _state) = test_app(160, 12);
         let start = Instant::now();
         let system = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007);
@@ -10828,12 +12208,7 @@ mod tests {
             Some((*harness, labels))
         };
 
-        app.handle_at(
-            Event::Daemon(Ok(make_host(true))),
-            &mut terminal,
-            at(Duration::ZERO),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(make_host(true))), at(Duration::ZERO));
         let wall = at(Duration::ZERO).system;
         let bar = app
             .sidebar
@@ -10848,12 +12223,7 @@ mod tests {
         );
 
         let later = Duration::from_secs(1);
-        app.handle_at(
-            Event::Daemon(Ok(make_host(false))),
-            &mut terminal,
-            at(later),
-        )
-        .unwrap();
+        app.handle_at(Event::Daemon(Ok(make_host(false))), at(later));
         let wall = at(later).system;
         let bar = app
             .sidebar
@@ -10878,7 +12248,6 @@ mod tests {
     fn status_bar_falls_back_past_a_harness_whose_windows_have_all_reset() {
         use luned::api::{self, Harness};
 
-        let (mut terminal, _written) = test_terminal(160, 12);
         let (mut app, _inbox, _state) = test_app(160, 12);
         let now = Moment {
             steady: Instant::now(),
@@ -10905,8 +12274,7 @@ mod tests {
         other.telemetry = Some(windowed("5h", wall + Duration::from_mins(90)));
         host.agents[0].telemetry = Some(windowed("7d", wall));
         host.agents.push(other);
-        app.handle_at(Event::Daemon(Ok(host)), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(host)), now);
 
         let on_welcome = RightTarget::Worktree {
             on: Machine::Local,
@@ -10943,7 +12311,6 @@ mod tests {
 
     #[test]
     fn the_tray_s_click_before_luned_answers_goes_once_it_does() {
-        let (mut terminal, _written) = test_terminal(80, 8);
         let (mut app, _inbox, _state) = test_app(80, 8);
         let worktree = WorktreeId::of(100).unwrap();
         let going = peers::Goes {
@@ -10953,12 +12320,10 @@ mod tests {
             view: None,
         };
         let now = Moment::now();
-        app.handle_at(Event::Goes(going.clone()), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Goes(going.clone()), now);
         assert!(app.viewed().is_none(), "nothing is listed to go to yet");
         assert_eq!(app.unheard_goes, Some(going));
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "fix"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "fix"))), now);
         assert_eq!(app.unheard_goes, None);
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
     }
@@ -10966,19 +12331,15 @@ mod tests {
     #[cfg(feature = "voice")]
     #[test]
     fn hearing_a_voice_peer_clears_no_reader_and_leaves_other_toasts() {
-        let (mut terminal, _written) = test_terminal(80, 20);
         let (mut app, _inbox, state) = test_app(80, 20);
         let now = Moment::now();
         let voiced = voiced::VOICE.expect("voice feature is enabled");
 
         app.handle_at(
             Event::Notice(Level::Error, Said::new("kept".to_owned()).unwrap()),
-            &mut terminal,
             now,
-        )
-        .unwrap();
-        app.handle_at(Event::Standing(Standing::NoReader), &mut terminal, now)
-            .unwrap();
+        );
+        app.handle_at(Event::Standing(Standing::NoReader), now);
         assert_eq!(
             app.sidebar
                 .notices()
@@ -10991,10 +12352,8 @@ mod tests {
         let socket = state.path().join(peers::VOICE_SOCKET);
         app.handle_at(
             Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         assert_eq!(app.sidebar.notices().newest(), Some("kept"));
         assert!(!app.sidebar.unsay(Standing::NoReader));
     }
@@ -11002,7 +12361,6 @@ mod tests {
     #[cfg(feature = "voice")]
     #[test]
     fn only_hearing_dictation_holds_aloud_and_releases_when_it_ends_wrong() {
-        let (mut terminal, _written) = test_terminal(80, 20);
         let (mut app, _inbox, state) = test_app(80, 20);
         let now = Moment::now();
         let voiced = voiced::VOICE.expect("voice feature is enabled");
@@ -11014,10 +12372,8 @@ mod tests {
 
         app.handle_at(
             Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
 
         let drain_peer = |peers: &mut peers::VoicePeers| {
             while let Ok(event) = holder_heard.try_recv() {
@@ -11081,10 +12437,8 @@ mod tests {
                 number: NonZeroU64::MIN,
                 spoken: Spoken::Ended(Err("no microphone".to_owned())),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         let Some(Over::Dictation(dictation, _)) = &app.over else {
             panic!("wrong dictation box should remain open");
         };
@@ -11098,7 +12452,6 @@ mod tests {
     #[cfg(not(feature = "voice"))]
     #[test]
     fn a_voiceless_lune_opens_dictation_wrong_and_leaves_voice_unclaimed() {
-        let (mut terminal, _written) = test_terminal(80, 20);
         let (mut app, _inbox, state) = test_app(80, 20);
         let now = Moment::now();
 
@@ -11108,10 +12461,8 @@ mod tests {
             worktree: WorktreeId::of(100).unwrap(),
             view: None,
         };
-        app.handle_at(Event::Goes(going), &mut terminal, now)
-            .unwrap();
-        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Goes(going), now);
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
         app.give(SplitSide::Session, None, now.system);
         assert!(app.dictate(now));
         let Some(Over::Dictation(dictation, _)) = &app.over else {
@@ -11128,10 +12479,8 @@ mod tests {
         let lock = std::fs::File::create(folder.path().join("alerts.lock")).unwrap();
         app.handle_at(
             Event::Peers(peers::Heard::Holding(peers::Held::Folder(lock, folder))),
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         assert!(app.desktop.holds_lock());
         assert!(!app.desktop.reads_aloud());
         assert!(!app.desktop.reads());
@@ -11153,17 +12502,15 @@ mod tests {
 
     fn noticed_at(
         app: &mut App,
-        terminal: &mut TestTerminal,
+        _terminal: &mut TestTerminal,
         level: Level,
         said: &str,
         now: Moment,
     ) {
         app.handle_at(
             Event::Notice(level, Said::new(said.to_owned()).unwrap()),
-            terminal,
             now,
-        )
-        .unwrap();
+        );
     }
 
     #[test]
@@ -11287,7 +12634,6 @@ mod tests {
 
     #[test]
     fn the_log_opens_only_where_it_fits_and_closes_when_the_views_shrink_past_it() {
-        let (mut terminal, _written) = test_terminal(100, 24);
         let (mut app, _inbox, _state) = test_app(100, 24);
         let now = Moment::now();
         let newest = |app: &App| {
@@ -11298,7 +12644,7 @@ mod tests {
         app.follow(Asked::Log(LogCommand::Open), now);
         assert!(app.log.is_some());
         let resize = Event::Input(Input::Resize(40, 24));
-        app.handle_at(resize, &mut terminal, now).unwrap();
+        app.handle_at(resize, now);
         assert!(app.log.is_none(), "a log with no room closes");
         assert!(!matches!(app.holder(), Holder::Log(_)));
         assert_eq!(newest(&app), Some((Level::Info, LOG_NO_ROOM.to_owned())));
@@ -11316,14 +12662,13 @@ mod tests {
         let (mut terminal, _written) = test_terminal(80, 24);
         let (mut app, _inbox, _state) = test_app(80, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
         assert!(matches!(app.holder(), Holder::Terminal));
-        let paste = |app: &mut App, terminal: &mut TestTerminal, said: &str| {
+        let paste = |app: &mut App, _terminal: &mut TestTerminal, said: &str| {
             let input = Event::Input(Input::Paste(said.to_owned()));
-            app.handle_at(input, terminal, now).unwrap();
+            app.handle_at(input, now);
         };
 
         app.follow(Asked::Log(LogCommand::Open), now);
@@ -11499,11 +12844,9 @@ mod tests {
 
     #[test]
     fn unfocused_app_or_non_terminal_holder_drops_pane_copies() {
-        let (mut terminal, _written) = test_terminal(80, 24);
         let (mut app, _inbox, _state) = test_app(80, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
         assert!(matches!(app.holder(), Holder::Terminal));
@@ -11548,6 +12891,1175 @@ mod tests {
         ));
     }
 
+    fn test_brief(session: &str) -> brief::Brief {
+        let session = lune_domain::names::SessionName::parse(session).unwrap();
+        let note = brief::Note {
+            on: Machine::Local,
+            session: session.clone(),
+            view: ViewKey::terminal(1).terminal_key().unwrap(),
+            name: "claude".to_owned(),
+            status: "idle".to_owned(),
+            since: None,
+            branch: None,
+            cwd: "/w/lune".to_owned(),
+            transcript: brief::Transcript::Unnamed,
+        };
+        brief::Brief::new(brief::Over::Session(Machine::Local, session), vec![note]).unwrap()
+    }
+
+    fn test_issue_repository() -> issue::Repository {
+        issue::Repository {
+            on: Machine::Local,
+            dir: luned::Directory::parse("/w/lune".to_owned()).unwrap(),
+            home: "/w/lune".to_owned(),
+            name: "lune".to_owned(),
+        }
+    }
+
+    fn test_remote(name: &str, repo: &str) -> Remote {
+        Remote {
+            name: Said::new(name.to_owned()).unwrap(),
+            on: OnGitHub::parse(repo).unwrap(),
+        }
+    }
+
+    fn two_project_host() -> Host {
+        use luned::api::{self, projects};
+        let project = |id: u64, name: &str, dir: &str, worktree_id: u64| api::Project {
+            id,
+            name: name.to_owned(),
+            dir: dir.to_owned(),
+            missing: false,
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![api::Worktree {
+                    id: worktree_id,
+                    name: "main".to_owned(),
+                    folder: dir.to_owned(),
+                    seen: Some(api::worktree::Seen::Unread(())),
+                    terminals: Vec::new(),
+                    arranged: Some(api::Arrangement::Tabs.into()),
+                    ..api::Worktree::default()
+                }],
+                listing: None,
+            })),
+        };
+        Host {
+            projects: Some(api::Projects {
+                held: Some(projects::Held::Kept(projects::Kept {
+                    projects: vec![
+                        project(1, "lune", "/w/lune", 100),
+                        project(2, "mux", "/w/mux", 200),
+                    ],
+                    version: None,
+                })),
+            }),
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    fn headless_app_handles_events_and_records_effects_without_terminal_watcher_or_thread() {
+        let mut app = App::new(80, 24);
+        assert!(app.take_effects().is_empty());
+
+        app.handle(Event::Daemon(Ok(busy_host(2, "work"))));
+        assert!(
+            app.take_effects().is_empty(),
+            "receiving a local daemon host with no review pane emits no IO effects"
+        );
+
+        app.handle(Event::Answered(Answer::Turned(answers::Theme::Dark)));
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::WriteTerminal(write)] if write.as_bytes() == answers::TURNED
+            ),
+            "theme turn emits terminal query bytes through the effects sink: {effects:?}"
+        );
+
+        let excerpt = Excerpt::of("headless copy".to_owned()).unwrap();
+        app.follow(Asked::CopyText(excerpt), Moment::now());
+        app.handle(Event::Notice(
+            Level::Info,
+            Said::new("flush".to_owned()).unwrap(),
+        ));
+        let effects = app.take_effects();
+        let written: Vec<&[u8]> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::WriteTerminal(write) => Some(write.as_bytes()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written.len(), 1, "copy emits one OSC 52 write: {effects:?}");
+        assert!(
+            written[0].starts_with(b"\x1b]52;c;"),
+            "copy emits OSC 52 bytes"
+        );
+        assert_eq!(app.copies.excerpt(), Some("headless copy"));
+
+        let menu = MenuId::of(7);
+        let dir = luned::Directory::parse("/w/lune".to_owned()).unwrap();
+        app.follow(
+            Asked::Prunes {
+                menu,
+                on: Machine::Local,
+                dir: dir.clone(),
+            },
+            Moment::now(),
+        );
+        app.follow(
+            Asked::Close {
+                on: Machine::Local,
+                act: Act::View(ViewKey::terminal(1)),
+                ticket: 42,
+            },
+            Moment::now(),
+        );
+        let effects = app.take_effects();
+        assert_eq!(effects.len(), 2, "{effects:?}");
+        assert!(
+            matches!(
+                &effects[0],
+                Effect::Prunes { menu: id, on: Machine::Local, dir: d } if *id == menu && *d == dir
+            ),
+            "{effects:?}"
+        );
+        assert!(
+            matches!(
+                &effects[1],
+                Effect::Close {
+                    on: Machine::Local,
+                    ticket: 42,
+                    ..
+                }
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn numbered_overlay_replies_route_to_their_request_and_drop_stale_numbers() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Brief(test_brief("lune")), now);
+        let first_brief = match app.take_effects().as_slice() {
+            [Effect::Brief { number, .. }] => *number,
+            other => panic!("expected Effect::Brief, got {other:?}"),
+        };
+        app.handle_at(
+            Event::Briefed {
+                number: BriefId::of(99),
+                written: brief::Written::ok(None, "stale brief".to_owned()),
+            },
+            now,
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Brief(briefing)) if briefing.turning()),
+            "stale Briefed reply is dropped"
+        );
+
+        app.follow(Asked::Brief(test_brief("mux")), now);
+        let effects = app.take_effects();
+        let second_brief = match effects.as_slice() {
+            [Effect::CancelBrief(canceled), Effect::Brief { number, .. }]
+                if *canceled == first_brief =>
+            {
+                *number
+            }
+            other => panic!("expected CancelBrief({first_brief:?}) then new Brief, got {other:?}"),
+        };
+        assert_ne!(first_brief, second_brief);
+
+        app.handle_at(
+            Event::Briefed {
+                number: first_brief,
+                written: brief::Written::ok(None, "from superseded brief".to_owned()),
+            },
+            now,
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Brief(briefing)) if briefing.turning()),
+            "reply for superseded brief number is dropped"
+        );
+
+        app.handle_at(
+            Event::Briefed {
+                number: second_brief,
+                written: brief::Written::ok(None, "current brief text".to_owned()),
+            },
+            now,
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Brief(briefing)) if !briefing.turning()),
+            "matching Briefed reply completes the active brief"
+        );
+        let screen = painted_text(&painted_buffer(&mut app, 100, 24, now)).join("\n");
+        assert!(screen.contains("current brief text"), "{screen}");
+        assert!(!screen.contains("superseded"), "{screen}");
+
+        app.follow(Asked::Issue(test_issue_repository()), now);
+        let issue_number = match app.take_effects().as_slice() {
+            [Effect::IssueRemotes { number, .. }] => *number,
+            other => panic!("expected Effect::IssueRemotes, got {other:?}"),
+        };
+        app.handle_at(
+            Event::Remotes {
+                number: IssueId::of(99),
+                remotes: Ok(vec![test_remote("origin", "me/stale")]),
+            },
+            now,
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Issue(issue)) if issue.turning()),
+            "stale Remotes reply is dropped"
+        );
+
+        app.handle_at(
+            Event::Remotes {
+                number: issue_number,
+                remotes: Ok(vec![test_remote("origin", "lorenzolfm/lune")]),
+            },
+            now,
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Issue(issue)) if !issue.turning()),
+            "matching Remotes reply populates the active Issue overlay"
+        );
+
+        app.handle_at(Event::Input(Input::Paste("broken routing".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            now,
+        );
+        assert!(app.over.is_none(), "filing closes the Issue overlay");
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::FileIssue(prepared)]
+                    if prepared.number() == issue_number
+                        && prepared.words() == "broken routing"
+                        && *prepared.to() == OnGitHub::parse("lorenzolfm/lune").unwrap()
+            ),
+            "Enter emits FileIssue through the effects sink: {effects:?}"
+        );
+
+        let open_projects = || {
+            let (code, modifiers) = crate::actions::PROJECTS;
+            Event::Input(Input::Key(KeyEvent::new(code, modifiers)))
+        };
+        app.handle_at(open_projects(), now);
+        let first_picker = match &app.over {
+            Some(Over::Picker(picker)) => picker.number(),
+            other => panic!("expected Picker overlay, got {other:?}"),
+        };
+        let _ = app.take_effects();
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
+            now,
+        );
+        assert!(app.over.is_none());
+        app.handle_at(open_projects(), now);
+        let second_picker = match &app.over {
+            Some(Over::Picker(picker)) => picker.number(),
+            other => panic!("expected second Picker overlay, got {other:?}"),
+        };
+        assert_ne!(first_picker, second_picker);
+        let picker_asks: Vec<(u64, u64)> = app
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Picker {
+                    number,
+                    ask: picker::Ask::Repositories { ask, .. },
+                } => Some((number, ask)),
+                _ => None,
+            })
+            .collect();
+        let &(asked_picker, repo_ask) = picker_asks
+            .first()
+            .expect("Projects picker emits a Repositories ask");
+        assert_eq!(asked_picker, second_picker);
+
+        let _ = painted_buffer(&mut app, 100, 24, now);
+        app.pacing = Pacing::Drawn {
+            dirty: false,
+            painted: Box::new(Painted {
+                at: now,
+                cadence: Cadence::default(),
+                sidebar_view: app.sidebar.view(),
+                status_bar: app.status_bar_snapshot(now.system),
+            }),
+        };
+
+        let stale_found = picker::Heard::Repositories {
+            on: Machine::Local,
+            ask: repo_ask,
+            found: Err("stale repositories error".to_owned()),
+        };
+        app.handle_at(
+            Event::Picker {
+                number: first_picker,
+                heard: stale_found,
+            },
+            now,
+        );
+        assert!(
+            app.pacing.clean().is_some(),
+            "stale Picker reply is dropped without dirtying"
+        );
+
+        let current_found = picker::Heard::Repositories {
+            on: Machine::Local,
+            ask: repo_ask,
+            found: Err("fresh repositories error".to_owned()),
+        };
+        app.handle_at(
+            Event::Picker {
+                number: second_picker,
+                heard: current_found,
+            },
+            now,
+        );
+        assert!(
+            app.pacing.clean().is_none(),
+            "matching Picker reply reaches the active picker and marks dirty"
+        );
+    }
+
+    #[test]
+    fn ask_and_work_replies_route_between_overlay_and_homes_and_drop_stale_numbers() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+        let work_1 = match app.take_effects().as_slice() {
+            [
+                Effect::Work {
+                    number, project, ..
+                },
+            ] if *project == ProjectId::of(1).unwrap() => *number,
+            other => panic!("expected Work effect for project 1, got {other:?}"),
+        };
+        app.handle_at(Event::Input(Input::Paste("question one".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            now,
+        );
+        let (ask_1, turn_1) = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => (pending.number(), pending.turn()),
+            other => panic!("expected Ask effect for home 1, got {other:?}"),
+        };
+        assert!(app.home().unwrap().turning());
+
+        app.go_home(&Machine::Local, ProjectId::of(2).unwrap(), now.system);
+        let work_2 = match app.take_effects().as_slice() {
+            [
+                Effect::Work {
+                    number, project, ..
+                },
+            ] if *project == ProjectId::of(2).unwrap() => *number,
+            other => panic!("expected Work effect for project 2, got {other:?}"),
+        };
+        assert_ne!(work_1, work_2);
+        app.handle_at(Event::Input(Input::Paste("question two".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            now,
+        );
+        let (ask_2, turn_2) = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => (pending.number(), pending.turn()),
+            other => panic!("expected Ask effect for home 2, got {other:?}"),
+        };
+        assert_ne!(ask_1, ask_2);
+        assert_ne!(turn_1, turn_2);
+
+        let context = menu::Context::of_machine(Machine::Local, Origin::Views);
+        app.follow(Asked::Ask(Box::new(context)), now);
+        app.handle_at(
+            Event::Input(Input::Paste("overlay question".to_owned())),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            now,
+        );
+        let (ask_over, turn_over) = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => (pending.number(), pending.turn()),
+            other => panic!("expected Ask effect for overlay, got {other:?}"),
+        };
+        assert!(ask_over != ask_1 && ask_over != ask_2);
+
+        app.handle_at(
+            Event::Heard {
+                number: AskId::of(99),
+                turn: turn_over,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::Heard {
+                number: ask_over,
+                turn: turn_1,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        assert!(matches!(&app.over, Some(Over::Ask(ask)) if ask.turning()));
+        assert!(app.home().unwrap().turning());
+
+        app.handle_at(
+            Event::Heard {
+                number: ask_1,
+                turn: turn_1,
+                heard: ask::Heard::Step(luned::asks::Step::Said("home 1 reply".to_owned())),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::Heard {
+                number: ask_1,
+                turn: turn_1,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Ask(ask)) if ask.turning()),
+            "background home reply does not touch the overlay Ask"
+        );
+        assert!(
+            app.home().unwrap().turning(),
+            "background home 1 reply does not touch shown home 2"
+        );
+
+        app.handle_at(
+            Event::Heard {
+                number: ask_over,
+                turn: turn_over,
+                heard: ask::Heard::Step(luned::asks::Step::Said("overlay reply".to_owned())),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::Heard {
+                number: ask_over,
+                turn: turn_over,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Ask(ask)) if !ask.turning()),
+            "overlay Ask received its matching reply"
+        );
+        assert!(
+            app.home().unwrap().turning(),
+            "overlay Ask reply does not touch shown home 2"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
+            now,
+        );
+        assert!(app.over.is_none());
+        app.handle_at(
+            Event::Heard {
+                number: ask_2,
+                turn: turn_2,
+                heard: ask::Heard::Step(luned::asks::Step::Said("home 2 reply".to_owned())),
+            },
+            now,
+        );
+        app.handle_at(
+            Event::Heard {
+                number: ask_2,
+                turn: turn_2,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        assert!(!app.home().unwrap().turning());
+        assert!(home_prompt_text(&mut app, now.system).contains("home 2 reply"));
+
+        assert!(app.home().unwrap().fetching());
+        app.handle_at(
+            Event::Work {
+                number: HomeId::of(99),
+                listed: Err("stale work error".to_owned()),
+            },
+            now,
+        );
+        assert!(
+            app.home().unwrap().fetching(),
+            "stale Work reply does not complete home 2's fetch"
+        );
+        app.handle_at(
+            Event::Work {
+                number: work_2,
+                listed: Err("no gh".to_owned()),
+            },
+            now,
+        );
+        assert!(
+            !app.home().unwrap().fetching(),
+            "matching Work reply completes home 2's fetch"
+        );
+
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        assert!(!app.home().unwrap().turning());
+        assert!(home_prompt_text(&mut app, now.system).contains("home 1 reply"));
+    }
+
+    #[test]
+    fn overlay_focus_captures_input_reports_unfocused_and_restores_on_close() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+        let _ = app.take_effects();
+
+        assert!(matches!(app.holder(), Holder::Terminal));
+        assert_eq!(app.reported, Reported::Focused);
+
+        app.handle_at(Event::Input(Input::Key(KeyEvent::new(MENU.0, MENU.1))), now);
+        assert!(matches!(app.holder(), Holder::Sidebar(Holding::Afloat)));
+        assert_eq!(app.reported, Reported::Unfocused);
+
+        let context = menu::Context::of_machine(Machine::Local, Origin::Views);
+        app.follow(Asked::Ask(Box::new(context)), now);
+        assert!(
+            app.sidebar.floating().is_none(),
+            "opening an overlay closes any floating menu"
+        );
+        assert!(matches!(app.holder(), Holder::Box(Over::Ask(_))));
+        assert_eq!(app.reported, Reported::Unfocused);
+
+        app.handle_at(Event::Input(Input::Paste("inside ask".to_owned())), now);
+        app.handle_at(Event::Input(Input::Key(KeyEvent::new(SWAP.0, SWAP.1))), now);
+        assert_eq!(app.pane.side(), SplitSide::Session);
+        assert!(matches!(app.holder(), Holder::Box(Over::Ask(_))));
+        assert!(
+            !home_prompt_text(&mut app, now.system).contains("inside ask"),
+            "paste into Ask overlay never leaks to the home beneath"
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            now,
+        );
+        let ask_turn = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => pending.turn(),
+            other => panic!("expected Effect::Ask, got {other:?}"),
+        };
+
+        app.follow(Asked::Brief(test_brief("lune")), now);
+        let effects = app.take_effects();
+        let brief_number = match effects.as_slice() {
+            [Effect::CancelAsk(canceled), Effect::Brief { number, .. }]
+                if *canceled == ask_turn =>
+            {
+                *number
+            }
+            other => panic!("expected CancelAsk({ask_turn:?}) then Brief, got {other:?}"),
+        };
+        assert!(matches!(app.holder(), Holder::Box(Over::Brief(_))));
+        assert_eq!(app.reported, Reported::Unfocused);
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
+            now,
+        );
+        assert!(app.over.is_none());
+        assert!(matches!(app.holder(), Holder::Terminal));
+        assert_eq!(app.reported, Reported::Focused);
+        assert!(
+            matches!(
+                app.take_effects().as_slice(),
+                [Effect::CancelBrief(canceled)] if *canceled == brief_number
+            ),
+            "closing a turning Brief cancels it"
+        );
+
+        app.handle_at(Event::Input(Input::Paste("after close".to_owned())), now);
+        assert!(home_prompt_text(&mut app, now.system).contains("after close"));
+
+        app.give(SplitSide::Sidebar, None, now.system);
+        assert_eq!(
+            app.pane.keys(app.over.as_ref(), app.overlay()),
+            Keys::Sidebar
+        );
+        app.open_picker(List::Worktrees, now.system);
+        assert!(matches!(app.holder(), Holder::Box(Over::Picker(_))));
+        assert_eq!(app.pane.keys(app.over.as_ref(), app.overlay()), Keys::Lent);
+        assert_eq!(app.reported, Reported::Unfocused);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
+            now,
+        );
+        assert!(matches!(app.holder(), Holder::Sidebar(Holding::Nothing)));
+        assert_eq!(
+            app.pane.keys(app.over.as_ref(), app.overlay()),
+            Keys::Sidebar
+        );
+
+        app.give(SplitSide::Session, None, now.system);
+        app.give(
+            SplitSide::Session,
+            Some(Over::Dictation(
+                Dictation::wrong(NonZeroU64::MIN, "no mic"),
+                Where::Session(None),
+            )),
+            now.system,
+        );
+        assert!(matches!(app.holder(), Holder::Box(Over::Dictation(..))));
+        assert_eq!(
+            app.reported,
+            Reported::Focused,
+            "session dictation keeps the underlying terminal reported as focused"
+        );
+
+        let wrapped = Issue::new(
+            IssueId::of(7),
+            test_issue_repository(),
+            agents::Harness::ClaudeCode,
+            &app.unfiled,
+        );
+        app.give(
+            SplitSide::Session,
+            Some(Over::Dictation(
+                Dictation::wrong(NonZeroU64::MIN, "no mic"),
+                Where::Issue(wrapped),
+            )),
+            now.system,
+        );
+        assert_eq!(app.reported, Reported::Unfocused);
+
+        app.handle_at(
+            Event::Remotes {
+                number: IssueId::of(8),
+                remotes: Ok(vec![test_remote("origin", "me/wrong")]),
+            },
+            now,
+        );
+        assert!(
+            matches!(
+                &app.over,
+                Some(Over::Dictation(_, Where::Issue(issue))) if issue.turning()
+            ),
+            "stale Remotes reply is dropped when Issue is wrapped by Dictation"
+        );
+
+        app.handle_at(
+            Event::Remotes {
+                number: IssueId::of(7),
+                remotes: Ok(vec![test_remote("origin", "lorenzolfm/lune")]),
+            },
+            now,
+        );
+        assert!(
+            matches!(
+                &app.over,
+                Some(Over::Dictation(_, Where::Issue(issue))) if !issue.turning()
+            ),
+            "matching Remotes reply reaches Issue wrapped by Dictation"
+        );
+    }
+
+    #[test]
+    fn shown_and_diff_replies_route_to_current_view_and_drop_stale_numbers() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let worktree = WorktreeId::of(100).unwrap();
+
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let first_viewed = app.viewed().unwrap().number();
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let second_viewed = app.viewed().unwrap().number();
+        assert!(second_viewed > first_viewed);
+        app.sidebar.dismiss_every_notice();
+
+        app.handle_at(
+            Event::Shown(first_viewed, luned::Heard::Lost("stale layout".to_owned())),
+            now,
+        );
+        assert!(
+            app.sidebar.notices().toasts().next().is_none(),
+            "stale Shown number is dropped"
+        );
+
+        app.handle_at(
+            Event::Shown(
+                second_viewed,
+                luned::Heard::Lost("current layout".to_owned()),
+            ),
+            now,
+        );
+        assert_eq!(
+            app.sidebar.notices().newest(),
+            Some(lost_layout("current layout").as_str()),
+            "matching Shown number routes to the current Viewed"
+        );
+        app.sidebar.dismiss_notice();
+
+        let _ = app.take_effects();
+        let laid = {
+            use luned::api::{show_request, show_response};
+            luned::Laid::heard(show_response::Laid {
+                worktree: worktree.get(),
+                size: Some(show_request::Size {
+                    columns: 60,
+                    rows: 20,
+                }),
+                views: vec![show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 60,
+                        rows: 20,
+                    }),
+                    found: Some(show_response::view::Found::Review(())),
+                    phone_size: None,
+                }],
+                shown: Some(show_response::laid::Shown::Tiled(10)),
+                version: None,
+            })
+            .unwrap()
+        };
+        app.handle_at(
+            Event::Shown(
+                second_viewed,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        let rev1 = match app.take_effects().as_slice() {
+            [
+                Effect::Diff {
+                    worktree: wt,
+                    revision,
+                    ..
+                },
+            ] if *wt == worktree => *revision,
+            other => panic!("expected first Diff effect from review layout, got {other:?}"),
+        };
+        assert!(!app.fetch_diff());
+        assert!(
+            app.take_effects().is_empty(),
+            "in-flight diff fetch coalesces a second request into refetch"
+        );
+
+        let stale_rev = rev1.checked_add(1).unwrap();
+        app.handle_at(
+            Event::DiffLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: stale_rev,
+                loaded: Err("stale diff".to_owned()),
+            },
+            now,
+        );
+        assert!(
+            matches!(
+                app.diff.flight,
+                FetchFlight::InFlight { revision, refetch: true, .. } if revision == rev1
+            ),
+            "stale DiffLoaded revision does not clear the in-flight fetch"
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.handle_at(
+            Event::DiffLoaded {
+                on: Machine::Local,
+                worktree,
+                revision: rev1,
+                loaded: Err("first diff".to_owned()),
+            },
+            now,
+        );
+        assert!(
+            matches!(
+                app.take_effects().as_slice(),
+                [Effect::Diff { worktree: wt, revision, .. }]
+                    if *wt == worktree && *revision == stale_rev
+            ),
+            "matching DiffLoaded clears flight and dispatches the coalesced refetch"
+        );
+    }
+
+    #[test]
+    fn forgetting_a_home_with_a_turning_ask_cancels_its_background_ask() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        app.go_home(&Machine::Local, ProjectId::of(2).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+        let _ = app.take_effects();
+        app.handle_at(Event::Input(Input::Paste("background ask".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            now,
+        );
+        let ask_turn = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => pending.turn(),
+            other => panic!("expected Effect::Ask, got {other:?}"),
+        };
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        let _ = app.take_effects();
+
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let effects = app.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::CancelAsk(turn) if *turn == ask_turn)),
+            "forgetting a turning home must emit Effect::CancelAsk({ask_turn:?}): {effects:?}"
+        );
+    }
+
+    #[test]
+    fn effects_queue_caps_at_effects_max_and_retire_remotes_fires_once() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        for _ in 0..EFFECTS_MAX {
+            app.queue_effect(Effect::RaiseWindow(None));
+        }
+        app.make_worktree(MakeWorktree::Add {
+            on: Machine::Local,
+            project: ProjectId::of(1).unwrap(),
+            folder: luned::Directory::parse("/w/lune-2".to_owned()).unwrap(),
+        });
+        assert_eq!(
+            app.naming,
+            Naming::Idle,
+            "refused Make at EFFECTS_MAX rolls back Naming::Busy"
+        );
+
+        let mut issue = Issue::new(
+            IssueId::of(11),
+            test_issue_repository(),
+            agents::Harness::ClaudeCode,
+            &app.unfiled,
+        );
+        issue.listed(Ok(vec![test_remote("origin", "lorenzolfm/lune")]));
+        issue.paste("preserve me on overflow");
+        app.give(SplitSide::Session, Some(Over::Issue(issue)), now.system);
+        app.file_issue(now.system);
+        let mut restored = Issue::new(
+            IssueId::of(12),
+            test_issue_repository(),
+            agents::Harness::ClaudeCode,
+            &app.unfiled,
+        );
+        restored.listed(Ok(vec![test_remote("origin", "lorenzolfm/lune")]));
+        let prepared = restored
+            .prepare(&mut app.unfiled)
+            .expect("refused FileIssue at EFFECTS_MAX re-keeps the draft words");
+        assert_eq!(prepared.words(), "preserve me on overflow");
+
+        let cancelled = ask::TurnId::of(42);
+        app.effects.cancel_ask(cancelled);
+        let taken = app.take_effects();
+        assert_eq!(taken.len(), EFFECTS_MAX + 1);
+        assert!(
+            matches!(taken.first(), Some(Effect::CancelAsk(turn)) if *turn == cancelled),
+            "coalesced cancellations drain first and are never evicted: {:?}",
+            taken.first()
+        );
+        assert!(app.effects.is_empty());
+
+        app.follow(Asked::Brief(test_brief("lune")), now);
+        app.give(SplitSide::Session, None, now.system);
+        assert!(
+            app.take_effects().is_empty(),
+            "cancelling an unstarted queued Brief drops it instead of emitting CancelBrief"
+        );
+
+        let mut with_remote = two_project_host();
+        with_remote.remotes.push(luned::api::Remote {
+            destination: "box.example".to_owned(),
+            reached: None,
+        });
+        app.handle_at(Event::Daemon(Ok(with_remote)), now);
+        assert!(app.take_effects().is_empty());
+
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let first = app.take_effects();
+        assert!(
+            matches!(first.as_slice(), [Effect::RetireRemotes(configured)] if configured.is_empty()),
+            "removed configured remote triggers one RetireRemotes: {first:?}"
+        );
+
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        assert!(
+            app.take_effects().is_empty(),
+            "subsequent Daemon ticks emit no redundant RetireRemotes"
+        );
+    }
+
+    #[test]
+    fn runtime_perform_rolls_back_state_on_busy_refusals_and_propagates_terminal_errors() {
+        struct BrokenWriter;
+        impl io::Write for BrokenWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut app = App::new(100, 24);
+        let (events, _inbox) = events();
+        let mut runtime = Runner::new(
+            RuntimeFolder::new(PathBuf::from("/tmp/luned-test")),
+            events,
+            None,
+            Vec::new(),
+        );
+        let mut out = Vec::new();
+        let now = Moment::now();
+
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        jobs::with_full_pool(|| {
+            app.revive_view();
+            assert_eq!(app.reviving, Reviving::Busy);
+            runtime.perform(&mut app, &mut out, now).unwrap();
+            assert_eq!(app.reviving, Reviving::Idle);
+
+            app.make_worktree(MakeWorktree::Add {
+                on: Machine::Local,
+                project: ProjectId::of(1).unwrap(),
+                folder: luned::Directory::parse("/w/lune-2".to_owned()).unwrap(),
+            });
+            assert_eq!(app.naming, Naming::Busy);
+            runtime.perform(&mut app, &mut out, now).unwrap();
+            assert_eq!(app.naming, Naming::Idle);
+
+            app.follow(Asked::Brief(test_brief("lune")), now);
+            assert!(matches!(&app.over, Some(Over::Brief(b)) if b.turning()));
+            runtime.perform(&mut app, &mut out, now).unwrap();
+            assert!(matches!(&app.over, Some(Over::Brief(b)) if !b.turning()));
+
+            let context = menu::Context::of_machine(Machine::Local, Origin::Views);
+            app.follow(Asked::Ask(Box::new(context)), now);
+            app.handle_at(Event::Input(Input::Paste("busy ask".to_owned())), now);
+            app.handle_at(
+                Event::Input(Input::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                ))),
+                now,
+            );
+            assert!(matches!(&app.over, Some(Over::Ask(ask)) if ask.turning()));
+            runtime.perform(&mut app, &mut out, now).unwrap();
+            assert!(matches!(&app.over, Some(Over::Ask(ask)) if !ask.turning()));
+
+            app.follow(Asked::Issue(test_issue_repository()), now);
+            runtime.perform(&mut app, &mut out, now).unwrap();
+            assert!(matches!(&app.over, Some(Over::Issue(issue)) if !issue.turning()));
+
+            let mut issue = Issue::new(
+                IssueId::of(9),
+                test_issue_repository(),
+                agents::Harness::ClaudeCode,
+                &app.unfiled,
+            );
+            issue.listed(Ok(vec![test_remote("origin", "lorenzolfm/lune")]));
+            issue.paste("keep me on refusal");
+            app.give(SplitSide::Session, Some(Over::Issue(issue)), now.system);
+            app.file_issue(now.system);
+            runtime.perform(&mut app, &mut out, now).unwrap();
+            let mut restored = Issue::new(
+                IssueId::of(10),
+                test_issue_repository(),
+                agents::Harness::ClaudeCode,
+                &app.unfiled,
+            );
+            restored.listed(Ok(vec![test_remote("origin", "lorenzolfm/lune")]));
+            let prepared = restored
+                .prepare(&mut app.unfiled)
+                .expect("refused FileIssue re-keeps the draft words");
+            assert_eq!(prepared.words(), "keep me on refusal");
+
+            app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+            assert!(app.home().unwrap().fetching());
+            runtime.perform(&mut app, &mut out, now).unwrap();
+            assert!(!app.home().unwrap().fetching());
+
+            let worktree = WorktreeId::of(100).unwrap();
+            let revision = NonZeroU64::MIN;
+            app.diff.flight = FetchFlight::InFlight {
+                on: Machine::Local,
+                worktree,
+                revision,
+                refetch: false,
+            };
+            app.queue_effect(Effect::Diff {
+                on: Machine::Local,
+                worktree,
+                revision,
+            });
+            runtime.perform(&mut app, &mut out, now).unwrap();
+            assert!(matches!(app.diff.flight, FetchFlight::Idle));
+
+            app.queue_effect(Effect::Close {
+                on: Machine::Local,
+                act: Act::View(ViewKey::terminal(1)),
+                ticket: 1,
+            });
+            app.start_flow(
+                Machine::Local,
+                worktree,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                None,
+            );
+            app.control_flow(Machine::Local, worktree, FlowControl::Pause);
+            runtime.perform(&mut app, &mut out, now).unwrap();
+            assert!(app.effects.is_empty());
+        });
+
+        let (unconnected_events, _inbox) = self::events();
+        let mut unconnected = Runner::new(None, unconnected_events, None, Vec::new());
+        app.revive_view();
+        assert_eq!(app.reviving, Reviving::Busy);
+        unconnected.perform(&mut app, &mut out, now).unwrap();
+        assert_eq!(app.reviving, Reviving::Idle);
+        app.make_worktree(MakeWorktree::Add {
+            on: Machine::Local,
+            project: ProjectId::of(1).unwrap(),
+            folder: luned::Directory::parse("/w/lune-3".to_owned()).unwrap(),
+        });
+        assert_eq!(app.naming, Naming::Busy);
+        unconnected.perform(&mut app, &mut out, now).unwrap();
+        assert_eq!(app.naming, Naming::Idle);
+
+        app.queue_effect(Effect::WriteTerminal(TerminalWrite::ThemeQuery));
+        let mut broken = BrokenWriter;
+        let err = runtime
+            .perform(&mut app, &mut broken, now)
+            .expect_err("terminal write error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn multi_turn_ask_assigns_distinct_turns_and_ignores_stale_events() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        let context = menu::Context::of_machine(Machine::Local, Origin::Views);
+        app.follow(Asked::Ask(Box::new(context)), now);
+        let _ = app.take_effects();
+
+        app.handle_at(Event::Input(Input::Paste("first question".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            now,
+        );
+        let (ask_id, turn1) = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => (pending.number(), pending.turn()),
+            other => panic!("expected Turn 1 Effect::Ask, got {other:?}"),
+        };
+        app.handle_at(
+            Event::Heard {
+                number: ask_id,
+                turn: turn1,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        assert!(matches!(&app.over, Some(Over::Ask(ask)) if !ask.turning()));
+
+        app.handle_at(
+            Event::Input(Input::Paste("second question".to_owned())),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+            now,
+        );
+        let (ask_id_2, turn2) = match app.take_effects().as_slice() {
+            [Effect::Ask(pending)] => (pending.number(), pending.turn()),
+            other => panic!("expected Turn 2 Effect::Ask, got {other:?}"),
+        };
+        assert_eq!(ask_id_2, ask_id);
+        assert_ne!(turn2, turn1);
+
+        app.handle_at(
+            Event::Heard {
+                number: ask_id,
+                turn: turn1,
+                heard: ask::Heard::Ended(Err("late from turn 1".to_owned())),
+            },
+            now,
+        );
+        assert!(
+            matches!(&app.over, Some(Over::Ask(ask)) if ask.turning_turn() == Some(turn2)),
+            "late Event::Heard from Turn 1 must not terminate Turn 2"
+        );
+
+        app.handle_at(
+            Event::Heard {
+                number: ask_id,
+                turn: turn2,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            now,
+        );
+        assert!(matches!(&app.over, Some(Over::Ask(ask)) if !ask.turning()));
+    }
+
     #[test]
     fn palette_from_a_view_runs_unread_and_pr_actions_without_moving_focus_to_the_sidebar() {
         use lune_domain::projects::Arranged;
@@ -11572,8 +14084,7 @@ mod tests {
             stale: false,
         };
         host.pull_requests.push(pull_request.to_api("/w/lune"));
-        app.handle_at(Event::Daemon(Ok(host)), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(host)), now);
         let worktree = WorktreeId::of(100).unwrap();
         app.go_worktree(&Machine::Local, worktree, None, now.system);
         app.sidebar.sit(
@@ -11702,12 +14213,227 @@ mod tests {
     }
 
     #[test]
+    fn retire_remotes_handles_unconfigured_renames_batched_readds_and_drain_order() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        let dest: Destination = "box.example".parse().unwrap();
+        let remote = Machine::Remote(dest.clone());
+
+        let mut with_remote = two_project_host();
+        with_remote.remotes.push(luned::api::Remote {
+            destination: dest.to_string(),
+            reached: None,
+        });
+        app.handle_at(Event::Daemon(Ok(with_remote.clone())), now);
+        assert!(app.take_effects().is_empty());
+
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.handle_at(Event::Daemon(Ok(with_remote.clone())), now);
+        let readded = app.take_effects();
+        assert!(
+            matches!(readded.as_slice(), [Effect::RetireRemotes(configured)] if configured.contains(&dest)),
+            "a batched re-add refreshes pending RetireRemotes instead of keeping a stale set: {readded:?}"
+        );
+
+        let rename = Rename::Project(
+            ProjectId::of(1).unwrap(),
+            lune_domain::projects::ProjectName::parse("renamed").unwrap(),
+        );
+        app.rename(&remote, rename.clone());
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let ordered = app.take_effects();
+        assert!(
+            matches!(
+                ordered.as_slice(),
+                [Effect::Rename { on, .. }, Effect::RetireRemotes(configured)]
+                    if *on == remote && !configured.contains(&dest)
+            ),
+            "queued Rename drains before RetireRemotes: {ordered:?}"
+        );
+
+        app.rename(&remote, rename);
+        let stale = app.take_effects();
+        assert!(
+            matches!(
+                stale.as_slice(),
+                [Effect::Rename { on, .. }, Effect::RetireRemotes(configured)]
+                    if *on == remote && !configured.contains(&dest)
+            ),
+            "sending a rename to an already-removed remote schedules RetireRemotes after it: {stale:?}"
+        );
+    }
+
+    #[test]
+    fn runner_without_luned_refuses_daemon_effects_and_clears_diff_refetch() {
+        let mut app = App::new(100, 24);
+        let (events, _inbox) = events();
+        let mut runtime = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        let now = Moment::now();
+
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        app.follow(Asked::Brief(test_brief("lune")), now);
+        assert!(matches!(&app.over, Some(Over::Brief(b)) if b.turning()));
+        runtime.perform(&mut app, &mut out, now).unwrap();
+        assert!(matches!(&app.over, Some(Over::Brief(b)) if !b.turning()));
+
+        app.open_picker(List::Projects, now.system);
+        app.ask_picker();
+        runtime.perform(&mut app, &mut out, now).unwrap();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 100, 24));
+        let Some(Over::Picker(picker)) = &app.over else {
+            panic!("projects picker stays open after NO_LUNED refusal");
+        };
+        let (_, cadence) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
+        assert!(
+            !cadence.spinning(),
+            "projects picker stops spinning when luned is absent"
+        );
+        app.give(SplitSide::Sidebar, None, now.system);
+
+        let rev = app.diff.next_revision();
+        let worktree = WorktreeId::of(100).unwrap();
+        app.diff.flight = FetchFlight::InFlight {
+            on: Machine::Local,
+            worktree,
+            revision: rev,
+            refetch: true,
+        };
+        app.queue_effect(Effect::Diff {
+            on: Machine::Local,
+            worktree,
+            revision: rev,
+        });
+        runtime.perform(&mut app, &mut out, now).unwrap();
+        assert!(matches!(app.diff.flight, FetchFlight::Idle));
+        assert_eq!(
+            app.diff.last_revision,
+            Some(rev),
+            "perform_diff refusal clears refetch and does not queue a redundant retry pass"
+        );
+
+        let due = alerts::Due {
+            number: 1,
+            key: alerts::Key {
+                on: Machine::Local,
+                pid: 42,
+            },
+            want: alerts::Want::Done,
+            message: None,
+            label: "lune".to_owned(),
+            transcript: Some(
+                luned::transcripts::SessionId::parse("00000000-0000-0000-0000-000000000001")
+                    .unwrap(),
+            ),
+            again: false,
+        };
+        let fallback = alerts::read(due, None, &runtime.events);
+        assert!(
+            matches!(fallback, Some(read) if read.number == 1),
+            "alerts::read falls back to an unread alert when luned is absent"
+        );
+    }
+
+    #[test]
+    fn effects_max_overflow_rolls_back_picker_alert_and_clip() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+
+        app.open_picker(List::Projects, now.system);
+        for _ in 0..EFFECTS_MAX {
+            app.queue_effect(Effect::RaiseWindow(None));
+        }
+        assert!(!app.effects.has_room());
+
+        app.ask_picker();
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 100, 24));
+        let Some(Over::Picker(picker)) = &app.over else {
+            panic!("projects picker stays open after overflow refusal");
+        };
+        let (_, cadence) = picker.draw(&mut buffer, Rect::new(0, 0, 100, 24), now.system);
+        assert!(
+            !cadence.spinning(),
+            "picker stops spinning when EFFECTS_MAX refuses its ask"
+        );
+
+        let excerpt = Excerpt::of("not copied".to_owned()).unwrap();
+        assert!(
+            !app.clip(Clip::Excerpt(excerpt), now.steady),
+            "clip refuses without marking dirty when effects queue is full"
+        );
+        assert!(
+            app.copies.excerpt().is_none(),
+            "refused clip does not mutate Copies::excerpt"
+        );
+
+        let place = crate::sidebar::TerminalPlace::new_in("lune", 1, 100, 1);
+        let mut seated = crate::picker::Seated {
+            place,
+            label: "claude".to_owned(),
+            mark: crate::sidebar::Mark::Busy,
+            status: "busy".to_owned(),
+            since: None,
+            dir: "/w/lune".to_owned(),
+            pid: 77,
+            transcript: Some(
+                luned::transcripts::SessionId::parse("00000000-0000-0000-0000-000000000002")
+                    .unwrap(),
+            ),
+            doing: alerts::Doing::Busy,
+        };
+        let mut alerts = Alerts::new(false);
+        let _ = alerts.heard(
+            vec![(
+                Machine::Local,
+                alerts::Reach::Heard {
+                    agents: vec![seated.clone()],
+                    listed: vec![ProjectId::of(1).unwrap()],
+                    unlisted: Vec::new(),
+                },
+            )],
+            now.steady,
+        );
+        seated.mark = crate::sidebar::Mark::Waiting;
+        seated.status = "waiting".to_owned();
+        seated.doing = alerts::Doing::Waiting {
+            wait: alerts::Wait::Input,
+            message: None,
+            since: None,
+        };
+        let acts = alerts.heard(
+            vec![(
+                Machine::Local,
+                alerts::Reach::Heard {
+                    agents: vec![seated],
+                    listed: vec![ProjectId::of(1).unwrap()],
+                    unlisted: Vec::new(),
+                },
+            )],
+            now.steady,
+        );
+        assert_eq!(acts, Vec::new());
+        let acts = alerts.ticked(now.steady + alerts::HELD);
+        assert_eq!(acts.len(), 1);
+        app.alerts = alerts;
+        app.alert(acts);
+        let again = app.alerts.again();
+        assert_eq!(
+            again.len(),
+            1,
+            "refused ReadAlert falls back to Event::Alerted so Alerts transitions from Reading to Shown"
+        );
+    }
+
+    #[test]
     fn diff_panel_opens_from_worktree_row_narrows_views_owns_keys_and_closes_on_key_or_esc() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.give(SplitSide::Sidebar, None, now.system);
         assert!(matches!(app.holder(), Holder::Sidebar(_)));
 
@@ -11768,10 +14494,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 revision,
                 loaded: Ok(loaded),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
 
         let painted = painted_text(&painted_buffer(&mut app, 120, 24, now)).join("\n");
         assert!(painted.contains("src/one.rs"), "{painted}");
@@ -11827,12 +14551,77 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
+    fn diff_panel_reads_and_watches_its_worktree_through_effects() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let on = Machine::Local;
+        let worktree = WorktreeId::of(100).unwrap();
+        let folder = app
+            .projected
+            .holding(&on, worktree)
+            .unwrap()
+            .1
+            .folder
+            .clone();
+        let _ = app.take_effects();
+
+        app.toggle_diff_panel(on.clone(), worktree, now.system);
+        let effects = app.take_effects();
+        let revision = app.diff_panel_revision.expect("opening fetches a revision");
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [
+                    Effect::WatchDiffPanel(PanelWatch::Watch { directory, worktree: watched }),
+                    Effect::DiffPanel { worktree: read, revision: asked, .. },
+                ] if *directory == folder && *watched == worktree && *read == worktree && *asked == revision
+            ),
+            "opening the panel watches and reads its worktree through effects: {effects:?}"
+        );
+        assert!(
+            !app.fetch_diff_panel(),
+            "a change while the read is in flight waits for it"
+        );
+        assert!(app.take_effects().is_empty());
+
+        app.diff_panel_refused(on.clone(), worktree, revision, "busy".to_owned(), now);
+        assert!(
+            matches!(
+                app.diff_panel.as_ref().map(|open| &open.flight),
+                Some(PanelFlight::Idle)
+            ),
+            "a refused read settles the flight"
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "a refused read drops its queued refetch"
+        );
+
+        app.diff_panel_unwatched(&folder, worktree);
+        assert!(matches!(
+            app.diff_panel.as_ref().map(|open| &open.source),
+            Some(PanelSource::Local { watched: None })
+        ));
+
+        app.toggle_diff_panel(on, worktree, now.system);
+        assert!(app.diff_panel.is_none());
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::WatchDiffPanel(PanelWatch::Unwatch)]
+            ),
+            "closing the panel stops its watch: {effects:?}"
+        );
+    }
+
+    #[test]
     fn diff_panel_opens_and_toggles_from_command_palette() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.give(SplitSide::Sidebar, None, now.system);
         press_key(
             &mut app,
@@ -11871,11 +14660,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
     #[test]
     fn diff_panel_closes_when_its_worktree_disappears_from_daemon() {
-        let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         let views_before = app.layout().views.width;
         app.follow(
             Asked::DiffPanel {
@@ -11887,19 +14674,16 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.diff_panel.is_some());
         assert!(app.layout().views.width < views_before);
 
-        app.handle_at(Event::Daemon(Ok(Host::default())), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(Host::default())), now);
         assert!(app.diff_panel.is_none());
         assert_eq!(app.layout().views.width, views_before);
     }
 
     #[test]
     fn reopening_diff_panel_advances_revision_and_ignores_stale_previous_fetch() {
-        let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         let worktree = WorktreeId::of(1).unwrap();
         app.follow(
             Asked::DiffPanel {
@@ -11948,10 +14732,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 revision: first_revision,
                 loaded: Ok(make_loaded("src/stale.rs")),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         let still_loading = painted_text(&painted_buffer(&mut app, 120, 24, now)).join("\n");
         assert!(!still_loading.contains("src/stale.rs"), "{still_loading}");
 
@@ -11962,10 +14744,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 revision: second_revision,
                 loaded: Ok(make_loaded("src/fresh.rs")),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         let loaded = painted_text(&painted_buffer(&mut app, 120, 24, now)).join("\n");
         assert!(loaded.contains("src/fresh.rs"), "{loaded}");
 
@@ -11976,10 +14756,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 revision: first_revision,
                 loaded: Ok(make_loaded("src/stale.rs")),
             },
-            &mut terminal,
             now,
-        )
-        .unwrap();
+        );
         let after_late_stale = painted_text(&painted_buffer(&mut app, 120, 24, now)).join("\n");
         assert!(
             after_late_stale.contains("src/fresh.rs"),
@@ -11996,8 +14774,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.give(SplitSide::Sidebar, None, now.system);
         press_key(
             &mut app,
@@ -12030,13 +14807,11 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
     #[test]
     fn diff_panel_baselines_git_status_without_spurious_refetch_and_refreshes_label() {
-        let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
         let mut host = busy_host(2, "work");
         host.git_statuses.push(GitStatus::Outside.to_api("/w/lune"));
-        app.handle_at(Event::Daemon(Ok(host.clone())), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(host.clone())), now);
 
         let worktree = WorktreeId::of(100).unwrap();
         app.follow(
@@ -12054,8 +14829,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             PanelFlight::InFlight { refetch: false, .. }
         ));
 
-        app.handle_at(Event::Daemon(Ok(host.clone())), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(host.clone())), now);
         let open = app.diff_panel.as_ref().unwrap();
         assert_eq!(
             open.git_status,
@@ -12082,8 +14856,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             }
             .to_api("/w/lune"),
         ];
-        app.handle_at(Event::Daemon(Ok(updated)), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(updated)), now);
         let open = app.diff_panel.as_ref().unwrap();
         assert_eq!(open.panel.label(), "renamed");
         assert!(
@@ -12094,11 +14867,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
     #[test]
     fn step_left_from_home_and_leave_with_diff_panel_open_keep_holder_consistent() {
-        let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         app.give(SplitSide::Session, None, now.system);
         assert!(app.home().is_some());
@@ -12115,11 +14886,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
     #[test]
     fn dictation_over_waiting_floating_menu_with_diff_panel_open_does_not_panic() {
-        let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(swept_host())), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(swept_host())), now);
         let worktree = WorktreeId::of(100).unwrap();
         app.go_worktree(&Machine::Local, worktree, None, now.system);
         app.give(SplitSide::Session, None, now.system);
@@ -12145,8 +14914,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
         let now = Moment::now();
-        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
         app.give(SplitSide::Sidebar, None, now.system);
         let sidebar_focused = app.sidebar.view();
 
@@ -12184,11 +14952,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         app.follow(Asked::Log(LogCommand::Open), now);
         assert_ne!(app.sidebar.view(), sidebar_focused);
-        app.handle_at(Event::Input(Input::Resize(40, 24)), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Input(Input::Resize(40, 24)), now);
         assert!(app.log.is_none());
-        app.handle_at(Event::Input(Input::Resize(120, 24)), &mut terminal, now)
-            .unwrap();
+        app.handle_at(Event::Input(Input::Resize(120, 24)), now);
         app.sidebar.dismiss_every_notice();
         assert_eq!(
             app.sidebar.view(),

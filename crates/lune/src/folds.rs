@@ -403,14 +403,14 @@ mod tests {
 
         within(scratch.path()).set(project(1), true);
         assert!(matches!(
-            lune_waits::heard("a fold made elsewhere", &heard),
+            eventually("a fold made elsewhere", || heard.try_recv().ok()),
             Event::Folds
         ));
         assert!(here.reload() && here.contains(project(1)));
         settles();
         let vps = Machine::Remote("vps".parse().unwrap());
         within(scratch.path()).set(Fold::Worktree(&vps, WorktreeId::of(2).unwrap()), true);
-        let far = lune_waits::heard("a fold made on another machine", &heard);
+        let far = eventually("a fold made on another machine", || heard.try_recv().ok());
         assert!(matches!(far, Event::Folds));
         let two = WorktreeId::of(2).unwrap();
         assert!(here.reload() && here.contains(Fold::Worktree(&vps, two)));
@@ -433,7 +433,9 @@ mod tests {
             assert!(matches!(heard.try_recv(), Ok(Event::News)));
         }
         assert!(matches!(
-            lune_waits::heard("a fold made while the queue was full", &heard),
+            eventually("a fold made while the queue was full", || heard
+                .try_recv()
+                .ok()),
             Event::Folds
         ));
     }

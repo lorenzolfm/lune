@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use lune_domain::mux::TerminalKey;
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
@@ -76,15 +78,17 @@ pub fn read(
     on: Machine,
     terminal: Result<TerminalKey, String>,
     ended: Ended,
+    luned: &Path,
     events: &Events,
 ) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
+    let luned = luned.to_owned();
     slot.run_due(
         events,
         move |printed| Event::Printed { menu, printed },
         move |due| {
             let typed = typed(&ended);
-            let kept = |terminal| Luned::on(&on, reach::ANSWER)?.printed(terminal, &typed);
+            let kept = |terminal| Luned::at(&luned, &on, reach::ANSWER)?.printed(terminal, &typed);
             due.pay(terminal.and_then(kept));
         },
     );
