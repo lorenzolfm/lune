@@ -31,7 +31,7 @@ notify = "8.2.0"
 prost = "0.14.4"
 prost-types = "0.14.4"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-rustix = { version = "1.1.4", features = ["process", "system", "termios"] }
+rustix = { version = "1.1.4", features = ["fs", "process", "system", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3.18"
@@ -52,7 +52,7 @@ zbus ={ version = "6.2.1", default-features = false, features = ["proxy", "tokio
 
 [dev-dependencies]
 lune-waits = { path = "../waits" }
-rustix = { version = "1.1.4", features = ["fs", "pty"] }
+rustix = { version = "1.1.4", features = ["pty"] }
 tempfile = "3.27.0"
 
 [lints]

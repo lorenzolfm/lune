@@ -93,6 +93,8 @@ mod tests {
     use std::sync::LazyLock;
     use std::time::{Duration, Instant, SystemTime};
 
+    use lune_protocol::said::Said;
+
     use super::*;
     use crate::clock::Moment;
     use crate::notices::Notices;
@@ -105,7 +107,7 @@ mod tests {
             steady: *START,
         });
         for (level, text) in said {
-            notices.push(*level, (*text).to_owned());
+            notices.push(*level, Said::new((*text).to_owned()).unwrap());
         }
         notices
     }

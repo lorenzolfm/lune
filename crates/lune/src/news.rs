@@ -1,17 +1,173 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
+use lune_protocol::said::Said;
 use luned::folder;
 use notify::RecommendedWatcher;
 
 use crate::host::{Event, ToLoop};
-use crate::ledger::{Key, Ledger, Session};
+use crate::ledger::{self, Key, Ledger, Marks, Session};
 use crate::live::{Lists, Missing};
 use crate::machines::Machine;
 use crate::state;
 
 const DWELL: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+pub enum Lost<'a> {
+    Folder(&'a folder::Refusal),
+    Unshared(&'a Said),
+    Ledger(&'a ledger::Lost),
+}
+
+impl fmt::Display for Lost<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Lost::Folder(refusal) => refusal.fmt(f),
+            Lost::Unshared(why) => why.fmt(f),
+            Lost::Ledger(lost) => lost.fmt(f),
+        }
+    }
+}
+
+enum Unshared {
+    Folder(folder::Refusal),
+    Why(Said),
+}
+
+#[derive(Default)]
+struct Local {
+    seen: Marks<Key>,
+    stayed: Marks<Session>,
+    unread: Marks<Key>,
+}
+
+struct Shared {
+    seen: Ledger<Key>,
+    stayed: Ledger<Session>,
+    unread: Ledger<Key>,
+}
+
+enum Ledgers {
+    Shared(Shared),
+    Unshared { local: Local, why: Option<Unshared> },
+}
+
+impl Default for Ledgers {
+    fn default() -> Self {
+        Ledgers::Unshared {
+            local: Local::default(),
+            why: None,
+        }
+    }
+}
+
+impl Ledgers {
+    fn seen_get(&self, key: Key) -> Option<SystemTime> {
+        match self {
+            Ledgers::Shared(shared) => shared.seen.get(key),
+            Ledgers::Unshared { local, .. } => local.seen.get(key),
+        }
+    }
+
+    fn seen_set(&mut self, key: Key, moment: Option<SystemTime>) -> bool {
+        match self {
+            Ledgers::Shared(shared) => shared.seen.set(key, moment),
+            Ledgers::Unshared { local, .. } => {
+                local.seen.set(key, moment);
+                false
+            }
+        }
+    }
+
+    fn stayed_get(&self, session: Session) -> Option<SystemTime> {
+        match self {
+            Ledgers::Shared(shared) => shared.stayed.get(session),
+            Ledgers::Unshared { local, .. } => local.stayed.get(session),
+        }
+    }
+
+    fn stayed_set(&mut self, session: Session, moment: Option<SystemTime>) -> bool {
+        match self {
+            Ledgers::Shared(shared) => shared.stayed.set(session, moment),
+            Ledgers::Unshared { local, .. } => {
+                local.stayed.set(session, moment);
+                false
+            }
+        }
+    }
+
+    fn unread_get(&self, key: Key) -> Option<SystemTime> {
+        match self {
+            Ledgers::Shared(shared) => shared.unread.get(key),
+            Ledgers::Unshared { local, .. } => local.unread.get(key),
+        }
+    }
+
+    fn unread_set(&mut self, key: Key, moment: Option<SystemTime>) -> bool {
+        match self {
+            Ledgers::Shared(shared) => shared.unread.set(key, moment),
+            Ledgers::Unshared { local, .. } => {
+                local.unread.set(key, moment);
+                false
+            }
+        }
+    }
+
+    fn kept_sessions(&self) -> BTreeSet<Session> {
+        match self {
+            Ledgers::Shared(shared) => shared.stayed.kept().collect(),
+            Ledgers::Unshared { local, .. } => local.stayed.kept().collect(),
+        }
+    }
+
+    fn kept_views(&self) -> BTreeSet<Key> {
+        match self {
+            Ledgers::Shared(shared) => shared.seen.kept().chain(shared.unread.kept()).collect(),
+            Ledgers::Unshared { local, .. } => {
+                local.seen.kept().chain(local.unread.kept()).collect()
+            }
+        }
+    }
+
+    fn forget_sessions(&mut self, gone: &BTreeSet<Session>) -> bool {
+        match self {
+            Ledgers::Shared(shared) => shared.stayed.forget(gone),
+            Ledgers::Unshared { local, .. } => {
+                local.stayed.forget(gone);
+                false
+            }
+        }
+    }
+
+    fn forget_views(&mut self, gone: &BTreeSet<Key>) -> bool {
+        match self {
+            Ledgers::Shared(shared) => shared.seen.forget(gone) | shared.unread.forget(gone),
+            Ledgers::Unshared { local, .. } => {
+                local.seen.forget(gone);
+                local.unread.forget(gone);
+                false
+            }
+        }
+    }
+
+    fn revisions(&self) -> [u64; 3] {
+        match self {
+            Ledgers::Shared(shared) => [
+                shared.seen.kept_revision(),
+                shared.stayed.kept_revision(),
+                shared.unread.kept_revision(),
+            ],
+            Ledgers::Unshared { local, .. } => [
+                local.seen.kept_revision(),
+                local.stayed.kept_revision(),
+                local.unread.kept_revision(),
+            ],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dwell {
@@ -27,9 +183,7 @@ pub struct Forgot {
 
 #[derive(Default)]
 pub struct News {
-    seen: Ledger<Key>,
-    stayed: Ledger<Session>,
-    unread: Ledger<Key>,
+    ledgers: Ledgers,
     dwelling: Option<(Machine, Key, SystemTime, Instant)>,
     projects_missing: Missing<Session>,
     views_missing: Missing<Key>,
@@ -38,59 +192,86 @@ pub struct News {
 
 impl News {
     pub fn within(runtime: &Path) -> Self {
-        match folder::make(runtime) {
-            Ok(folder) => News {
+        let ledgers = match folder::make(runtime) {
+            Ok(folder) => Ledgers::Shared(Shared {
                 seen: Ledger::within(folder.path().join("seen")),
                 stayed: Ledger::within(folder.path().join("stayed")),
                 unread: Ledger::within(folder.path().join("unread")),
-                ..News::default()
+            }),
+            Err(refusal) => Ledgers::Unshared {
+                local: Local::default(),
+                why: Some(Unshared::Folder(refusal)),
             },
-            Err(refusal) => News::unshared(&refusal.to_string()),
-        }
-    }
-
-    pub fn unshared(why: &str) -> Self {
+        };
         News {
-            seen: Ledger::unshared(why.to_owned()),
-            stayed: Ledger::unshared(why.to_owned()),
-            unread: Ledger::unshared(why.to_owned()),
+            ledgers,
             ..News::default()
         }
     }
 
-    pub fn lost(&self) -> Option<&str> {
-        self.seen
-            .lost()
-            .or(self.stayed.lost())
-            .or(self.unread.lost())
+    pub fn unshared(why: Said) -> Self {
+        News {
+            ledgers: Ledgers::Unshared {
+                local: Local::default(),
+                why: Some(Unshared::Why(why)),
+            },
+            ..News::default()
+        }
+    }
+
+    pub fn lost(&self) -> Option<Lost<'_>> {
+        match &self.ledgers {
+            Ledgers::Unshared { why: None, .. } => None,
+            Ledgers::Unshared {
+                why: Some(Unshared::Folder(refusal)),
+                ..
+            } => Some(Lost::Folder(refusal)),
+            Ledgers::Unshared {
+                why: Some(Unshared::Why(why)),
+                ..
+            } => Some(Lost::Unshared(why)),
+            Ledgers::Shared(shared) => shared
+                .seen
+                .lost()
+                .or(shared.stayed.lost())
+                .or(shared.unread.lost())
+                .map(Lost::Ledger),
+        }
     }
 
     pub fn reload(&mut self) -> bool {
-        self.stayed.reload();
-        let seen = self.seen.reload();
-        self.unread.reload() || seen
+        let Ledgers::Shared(shared) = &mut self.ledgers else {
+            return false;
+        };
+        shared.stayed.reload();
+        let seen = shared.seen.reload();
+        shared.unread.reload() || seen
     }
 
     pub fn is_new(&self, key: Key, finished: Option<SystemTime>) -> bool {
-        finished.is_some_and(|finished| self.seen.get(key).is_none_or(|seen| seen < finished))
+        finished.is_some_and(|finished| {
+            self.ledgers
+                .seen_get(key)
+                .is_none_or(|seen| seen < finished)
+        })
     }
 
     pub fn is_unread(&self, key: Key) -> bool {
-        self.unread.get(key).is_some()
+        self.ledgers.unread_get(key).is_some()
     }
 
     pub fn last_seen(&self, session: Session) -> Option<SystemTime> {
-        self.stayed.get(session)
+        self.ledgers.stayed_get(session)
     }
 
     pub fn mark_unread(&mut self, key: Key, now: SystemTime) {
-        let _ = self.unread.set(key, Some(now));
+        let _ = self.ledgers.unread_set(key, Some(now));
     }
 
     pub fn read(&mut self, key: Key, finished: Option<SystemTime>, now: SystemTime) {
         let _ = self.saw(key, finished, now);
         if self.is_unread(key) {
-            let _ = self.unread.set(key, None);
+            let _ = self.ledgers.unread_set(key, None);
         }
     }
 
@@ -131,16 +312,20 @@ impl News {
     ) -> Dwell {
         let mut lost = false;
         if self
-            .stayed
-            .get(key.session)
+            .ledgers
+            .stayed_get(key.session)
             .is_none_or(|stayed| stayed < since)
         {
-            lost |= self.stayed.set(key.session, Some(now));
+            lost |= self.ledgers.stayed_set(key.session, Some(now));
         }
         let mut dwell = self.saw(key, finished, now);
         dwell.lost |= lost;
-        if self.unread.get(key).is_some_and(|marked| marked < since) {
-            dwell.lost |= self.unread.set(key, None);
+        if self
+            .ledgers
+            .unread_get(key)
+            .is_some_and(|marked| marked < since)
+        {
+            dwell.lost |= self.ledgers.unread_set(key, None);
             dwell.rows = true;
         }
         dwell
@@ -151,8 +336,8 @@ impl News {
             return Dwell::default();
         }
         let lost = self
-            .seen
-            .set(key, finished.map(|finished| finished.max(now)));
+            .ledgers
+            .seen_set(key, finished.map(|finished| finished.max(now)));
         Dwell { rows: true, lost }
     }
 
@@ -171,34 +356,34 @@ impl News {
 
     fn listed(&mut self, live: Option<&Lists>, at: Instant) -> Forgot {
         let mut lost = false;
-        let kept: BTreeSet<Session> = self.stayed.kept().collect();
+        let kept = self.ledgers.kept_sessions();
         let gone = self.projects_missing.gone(&kept, live, at);
-        lost |= self.stayed.forget(&gone);
-        let kept: BTreeSet<Key> = self.seen.kept().chain(self.unread.kept()).collect();
+        lost |= self.ledgers.forget_sessions(&gone);
+        let kept = self.ledgers.kept_views();
         let gone = self.views_missing.gone(&kept, live, at);
-        let rows = gone
-            .iter()
-            .any(|key| self.seen.get(*key).is_some() || self.unread.get(*key).is_some());
-        lost |= self.seen.forget(&gone);
-        lost |= self.unread.forget(&gone);
+        let rows = gone.iter().any(|key| {
+            self.ledgers.seen_get(*key).is_some() || self.ledgers.unread_get(*key).is_some()
+        });
+        lost |= self.ledgers.forget_views(&gone);
         self.listed_revisions = Some(self.revisions());
         assert!(!self.relists(at), "the news lists nothing again at once");
         Forgot { rows, lost }
     }
 
     fn revisions(&self) -> [u64; 3] {
-        [
-            self.seen.kept_revision(),
-            self.stayed.kept_revision(),
-            self.unread.kept_revision(),
-        ]
+        self.ledgers.revisions()
     }
 
     fn dirs(&self) -> Vec<&Path> {
-        [self.seen.dir(), self.stayed.dir(), self.unread.dir()]
-            .into_iter()
-            .flatten()
-            .collect()
+        match &self.ledgers {
+            Ledgers::Shared(shared) => {
+                [shared.seen.dir(), shared.stayed.dir(), shared.unread.dir()]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            }
+            Ledgers::Unshared { .. } => Vec::new(),
+        }
     }
 }
 
@@ -498,14 +683,16 @@ mod tests {
         let runtime = scratch.path().join("lune");
         let news = News::within(&runtime);
         assert!(matches!(folder::open(&runtime), Ok(Some(_))));
-        assert_eq!((news.lost(), news.dirs().len()), (None, 3));
+        assert!(news.lost().is_none());
+        assert_eq!(news.dirs().len(), 3);
 
         fs::set_permissions(&runtime, Permissions::from_mode(0o755)).unwrap();
         let news = News::within(&runtime);
-        let open = news
-            .lost()
-            .is_some_and(|lost| lost.contains("is open to other users"));
-        assert!(open, "{:?}", news.lost());
+        assert!(
+            matches!(news.lost(), Some(Lost::Folder(folder::Refusal::Open(path))) if path == &runtime),
+            "{:?}",
+            news.lost()
+        );
     }
 
     #[test]

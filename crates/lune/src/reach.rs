@@ -68,8 +68,7 @@ pub struct Luned {
 
 impl Luned {
     pub fn on(on: &Machine, patience: Answer) -> Result<Luned, String> {
-        let unfound = |unfound| format!("{unfound}, to find luned in");
-        let folder = luned::folder::find().map_err(unfound)?;
+        let folder = daemon::folder().map_err(String::from)?;
         Luned::at(&folder, on, patience)
     }
 

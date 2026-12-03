@@ -1,3 +1,5 @@
+use std::fmt;
+
 #[cfg(feature = "voice")]
 pub use lune_voice::{Ears, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles};
 
@@ -5,20 +7,33 @@ pub use lune_voice::{Ears, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles};
 mod voiceless;
 #[cfg(not(feature = "voice"))]
 pub use voiceless::{
-    Ears, Hearing, Mouth, NO_VOICE, Quiet, SpeechFile, VoiceFiles, Voiced, ears, mouth,
-    speakers_there,
+    Ears, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles, Voiced, ears, mouth, speakers_there,
 };
 
 use crate::speech::Spoken;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoVoice;
+
+impl NoVoice {
+    pub const TEXT: &'static str =
+        "this lune was built without a voice: it neither hears nor reads aloud";
+}
+
+impl fmt::Display for NoVoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(Self::TEXT)
+    }
+}
 
 #[cfg(feature = "voice")]
 #[derive(Clone, Copy, Debug)]
 pub struct Voiced(());
 
 #[cfg(feature = "voice")]
-pub const VOICE: Result<Voiced, &str> = Ok(Voiced(()));
+pub const VOICE: Result<Voiced, NoVoice> = Ok(Voiced(()));
 #[cfg(not(feature = "voice"))]
-pub const VOICE: Result<Voiced, &str> = Err(NO_VOICE);
+pub const VOICE: Result<Voiced, NoVoice> = Err(NoVoice);
 
 #[cfg(feature = "voice")]
 pub fn ears(_: Voiced, model: SpeechFile) -> Ears {

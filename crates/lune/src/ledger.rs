@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Debug;
+use std::fmt::{self, Debug};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -109,76 +109,66 @@ pub fn moment(nanos: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos)
 }
 
-enum Shared {
-    Through(PathBuf),
-    Lost(String),
-    Alone,
+#[derive(Debug)]
+pub enum Lost {
+    Io(PathBuf, io::Error),
+    Moment(PathBuf),
 }
 
-pub struct Ledger<M> {
+impl fmt::Display for Lost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Lost::Io(path, error) => write!(f, "{}: {error}", path.display()),
+            Lost::Moment(dir) => {
+                write!(
+                    f,
+                    "{}: a moment from before 1970 or after 2554",
+                    dir.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Lost {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Lost::Io(_, error) => Some(error),
+            Lost::Moment(_) => None,
+        }
+    }
+}
+
+enum Backing<M> {
+    Through {
+        dir: PathBuf,
+        unfinished: String,
+        leftovers: BTreeSet<M>,
+    },
+    Lost(Lost),
+}
+
+pub struct Marks<M> {
     moments: BTreeMap<M, SystemTime>,
-    leftovers: BTreeSet<M>,
-    shared: Shared,
-    unfinished: String,
     kept_revision: u64,
 }
 
-impl<M> Default for Ledger<M> {
+impl<M> Default for Marks<M> {
     fn default() -> Self {
-        Ledger {
+        Marks {
             moments: BTreeMap::new(),
-            leftovers: BTreeSet::new(),
-            shared: Shared::Alone,
-            unfinished: state::unfinished(),
             kept_revision: 0,
         }
     }
 }
 
-impl<M: Mark> Ledger<M> {
-    pub fn within(dir: PathBuf) -> Self {
-        let shared = match fs::create_dir_all(&dir) {
-            Ok(()) => {
-                swept_of_old_names::<M>(&dir);
-                Shared::Through(dir)
-            }
-            Err(error) => Shared::Lost(format!("{}: {error}", dir.display())),
-        };
-        let mut ledger = Ledger {
-            shared,
-            ..Ledger::default()
-        };
-        ledger.reload();
-        ledger
-    }
-
-    pub fn unshared(why: String) -> Self {
-        Ledger {
-            shared: Shared::Lost(why),
-            ..Ledger::default()
-        }
-    }
-
-    pub fn dir(&self) -> Option<&Path> {
-        match &self.shared {
-            Shared::Through(dir) => Some(dir),
-            Shared::Lost(_) | Shared::Alone => None,
-        }
-    }
-
-    pub fn lost(&self) -> Option<&str> {
-        match &self.shared {
-            Shared::Lost(why) => Some(why),
-            Shared::Through(_) | Shared::Alone => None,
-        }
-    }
-
+impl<M: Mark> Marks<M> {
     pub fn get(&self, mark: M) -> Option<SystemTime> {
         self.moments.get(&mark).copied()
     }
 
     pub fn kept(&self) -> impl Iterator<Item = M> + '_ {
-        self.moments.keys().chain(&self.leftovers).copied()
+        self.moments.keys().copied()
     }
 
     pub fn kept_revision(&self) -> u64 {
@@ -192,14 +182,7 @@ impl<M: Mark> Ledger<M> {
             .expect("a ledger's kept revision does not run out");
     }
 
-    pub fn set(&mut self, mark: M, moment: Option<SystemTime>) -> bool {
-        let mut lost = false;
-        if let Shared::Through(dir) = &self.shared
-            && let Err(why) = write(dir, &self.unfinished, mark, moment)
-        {
-            self.shared = Shared::Lost(why);
-            lost = true;
-        }
+    pub fn set(&mut self, mark: M, moment: Option<SystemTime>) {
         let kept_changed = match moment {
             Some(moment) => self.moments.insert(mark, moment).is_none(),
             None => self.moments.remove(&mark).is_some(),
@@ -207,18 +190,106 @@ impl<M: Mark> Ledger<M> {
         if kept_changed {
             self.kept_changed();
         }
+    }
+
+    pub fn forget(&mut self, gone: &BTreeSet<M>) {
+        for mark in gone {
+            if self.moments.contains_key(mark) {
+                self.set(*mark, None);
+            }
+        }
+        assert!(
+            self.kept().all(|mark| !gone.contains(&mark)),
+            "a ledger keeps no mark it forgot"
+        );
+    }
+}
+
+pub struct Ledger<M> {
+    marks: Marks<M>,
+    backing: Backing<M>,
+}
+
+impl<M: Mark> Ledger<M> {
+    pub fn within(dir: PathBuf) -> Self {
+        let backing = match fs::create_dir_all(&dir) {
+            Ok(()) => {
+                swept_of_old_names::<M>(&dir);
+                Backing::Through {
+                    dir,
+                    unfinished: state::unfinished(),
+                    leftovers: BTreeSet::new(),
+                }
+            }
+            Err(error) => Backing::Lost(Lost::Io(dir, error)),
+        };
+        let mut ledger = Ledger {
+            marks: Marks::default(),
+            backing,
+        };
+        ledger.reload();
+        ledger
+    }
+
+    pub fn dir(&self) -> Option<&Path> {
+        match &self.backing {
+            Backing::Through { dir, .. } => Some(dir),
+            Backing::Lost(_) => None,
+        }
+    }
+
+    pub fn lost(&self) -> Option<&Lost> {
+        match &self.backing {
+            Backing::Lost(why) => Some(why),
+            Backing::Through { .. } => None,
+        }
+    }
+
+    pub fn get(&self, mark: M) -> Option<SystemTime> {
+        self.marks.get(mark)
+    }
+
+    pub fn kept(&self) -> impl Iterator<Item = M> + '_ {
+        let leftovers = match &self.backing {
+            Backing::Through { leftovers, .. } => Some(leftovers.iter().copied()),
+            Backing::Lost(_) => None,
+        };
+        self.marks.kept().chain(leftovers.into_iter().flatten())
+    }
+
+    pub fn kept_revision(&self) -> u64 {
+        self.marks.kept_revision()
+    }
+
+    pub fn set(&mut self, mark: M, moment: Option<SystemTime>) -> bool {
+        let mut lost = false;
+        if let Backing::Through {
+            dir,
+            unfinished,
+            leftovers,
+        } = &self.backing
+            && let Err(why) = write(dir, unfinished, mark, moment)
+        {
+            let had_leftovers = !leftovers.is_empty();
+            self.backing = Backing::Lost(why);
+            if had_leftovers {
+                self.marks.kept_changed();
+            }
+            lost = true;
+        }
+        self.marks.set(mark, moment);
         lost
     }
 
     pub fn reload(&mut self) -> bool {
-        let Shared::Through(dir) = &self.shared else {
+        let Backing::Through { dir, leftovers, .. } = &mut self.backing else {
             return false;
         };
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = fs::read_dir(&*dir) else {
             return false;
         };
         let mut moments = BTreeMap::new();
-        let mut leftovers = BTreeSet::new();
+        let mut next_leftovers = BTreeSet::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
@@ -236,18 +307,24 @@ impl<M: Mark> Ledger<M> {
                 Some((mark, moment)) => {
                     moments.insert(mark, moment);
                 }
-                None => leftovers.extend(of_file::<M>(name)),
+                None => next_leftovers.extend(of_file::<M>(name)),
             }
         }
-        let kept_same = self.kept().eq(moments.keys().chain(&leftovers).copied());
+        let kept_same = self
+            .marks
+            .moments
+            .keys()
+            .chain(leftovers.iter())
+            .copied()
+            .eq(moments.keys().chain(&next_leftovers).copied());
         if !kept_same {
-            self.kept_changed();
+            self.marks.kept_changed();
         }
-        self.leftovers = leftovers;
-        if moments == self.moments {
+        *leftovers = next_leftovers;
+        if moments == self.marks.moments {
             return false;
         }
-        self.moments = moments;
+        self.marks.moments = moments;
         true
     }
 
@@ -257,20 +334,22 @@ impl<M: Mark> Ledger<M> {
         }
         let mut lost = false;
         for mark in gone {
-            if self.moments.contains_key(mark) {
+            if self.marks.moments.contains_key(mark) {
                 lost |= self.set(*mark, None);
             }
         }
-        let leftovers = self.leftovers.len();
-        self.leftovers.retain(|mark| !gone.contains(mark));
-        if self.leftovers.len() < leftovers {
-            self.kept_changed();
+        if let Backing::Through { leftovers, .. } = &mut self.backing {
+            let before = leftovers.len();
+            leftovers.retain(|mark| !gone.contains(mark));
+            if leftovers.len() < before {
+                self.marks.kept_changed();
+            }
         }
         assert!(
             self.kept().all(|mark| !gone.contains(&mark)),
             "a ledger keeps no mark it forgot"
         );
-        let Shared::Through(dir) = &self.shared else {
+        let Backing::Through { dir, .. } = &self.backing else {
             return lost;
         };
         let Ok(entries) = fs::read_dir(dir) else {
@@ -294,7 +373,7 @@ fn write<M: Mark>(
     unfinished: &str,
     mark: M,
     moment: Option<SystemTime>,
-) -> Result<(), String> {
+) -> Result<(), Lost> {
     let name = mark.name();
     assert_eq!(
         of_file(&name),
@@ -304,8 +383,7 @@ fn write<M: Mark>(
     let file = dir.join(&name);
     let kept = match moment {
         Some(moment) => {
-            let unnamed = || format!("{}: a moment from before 1970 or after 2554", dir.display());
-            let nanos = nanos(moment).ok_or_else(unnamed)?;
+            let nanos = nanos(moment).ok_or_else(|| Lost::Moment(dir.to_owned()))?;
             let unfinished = format!("{name}.{unfinished}");
             let swept = of_file(&unfinished);
             assert_eq!(
@@ -322,7 +400,7 @@ fn write<M: Mark>(
             _ => Err(error),
         }),
     };
-    kept.map_err(|error| format!("{}: {error}", file.display()))
+    kept.map_err(|error| Lost::Io(file, error))
 }
 
 #[cfg(test)]
@@ -345,7 +423,7 @@ mod tests {
     }
 
     fn keys(ledger: &Ledger<Key>) -> Vec<Key> {
-        ledger.moments.keys().copied().collect()
+        ledger.marks.moments.keys().copied().collect()
     }
 
     #[test]
@@ -370,7 +448,8 @@ mod tests {
             (here.get(key(10, 3)), here.get(key(20, u64::MAX))),
             (None, Some(at(7)))
         );
-        assert_eq!((here.lost(), there.lost()), (None, None));
+        assert!(here.lost().is_none(), "{:?}", here.lost());
+        assert!(there.lost().is_none(), "{:?}", there.lost());
     }
 
     #[test]
@@ -455,7 +534,7 @@ mod tests {
             .collect();
         for writer in writers {
             let mut ledger = writer.join().unwrap();
-            assert_eq!(ledger.lost(), None);
+            assert!(ledger.lost().is_none());
             ledger.set(key(10, 4), Some(at(1)));
             assert_eq!(
                 Ledger::within(scratch.path().to_owned()).get(key(10, 4)),
@@ -528,12 +607,14 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let file = scratch.path().join("not a folder");
         fs::write(&file, "").unwrap();
-        let mut ledger = Ledger::within(file.join("seen"));
+        let dir = file.join("seen");
+        let mut ledger = Ledger::within(dir.clone());
         assert!(
-            ledger
-                .lost()
-                .is_some_and(|lost| lost.contains("not a folder"))
+            matches!(ledger.lost(), Some(Lost::Io(path, _)) if path == &dir),
+            "{:?}",
+            ledger.lost()
         );
+        assert!(ledger.lost().and_then(std::error::Error::source).is_some());
         ledger.set(key(10, 1), Some(at(5)));
         assert_eq!(ledger.get(key(10, 1)), Some(at(5)));
     }
@@ -546,14 +627,43 @@ mod tests {
         let before = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
         ledger.set(key(10, 1), Some(before));
         assert!(
-            ledger
-                .lost()
-                .is_some_and(|lost| lost.contains("before 1970"))
+            matches!(ledger.lost(), Some(Lost::Moment(path)) if path == scratch.path()),
+            "{:?}",
+            ledger.lost()
         );
+        assert!(ledger.lost().and_then(std::error::Error::source).is_none());
         assert_eq!(ledger.get(key(10, 1)), Some(before));
         assert_eq!(
             Ledger::within(scratch.path().to_owned()).get(key(10, 1)),
             Some(at(5))
+        );
+    }
+
+    #[test]
+    fn losing_a_ledger_with_leftovers_advances_its_kept_revision() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::within(scratch.path().to_owned());
+        ledger.set(key(10, 1), Some(at(5)));
+        let half = scratch
+            .path()
+            .join(format!("{}.{}", key(30, 1).name(), state::unfinished()));
+        fs::write(&half, "5").unwrap();
+        ledger.reload();
+        assert_eq!(
+            ledger.kept().collect::<BTreeSet<_>>(),
+            BTreeSet::from([key(10, 1), key(30, 1)])
+        );
+        let revision = ledger.kept_revision();
+
+        let before = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        assert!(ledger.set(key(10, 1), Some(before)));
+        assert_eq!(
+            ledger.kept().collect::<BTreeSet<_>>(),
+            BTreeSet::from([key(10, 1)])
+        );
+        assert!(
+            ledger.kept_revision() > revision,
+            "dropping leftovers when a ledger is lost advances kept_revision"
         );
     }
 }

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::Shutdown;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,12 +13,15 @@ use std::thread;
 use std::time::Duration;
 
 use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use lune_protocol::said::Said;
+use luned::{FolderNames, folder};
+use rustix::fs::{Mode, OFlags};
 
 use crate::alerts::Key;
 use crate::aloud::NothingToRead;
 use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
-use crate::notices::Level;
+use crate::notices::{Level, Standing};
 use crate::voiced::Voiced;
 
 const LOCK: &str = "alerts.lock";
@@ -27,6 +31,12 @@ pub const SOCKET: &str = "alerts.sock";
 const VOICE_LOCK: &str = "voice.lock";
 
 pub const VOICE_SOCKET: &str = "voice.sock";
+
+const ALERTS: FolderNames =
+    FolderNames::try_new(SOCKET, LOCK).expect("alerts socket and lock names are valid");
+
+const VOICE: FolderNames =
+    FolderNames::try_new(VOICE_SOCKET, VOICE_LOCK).expect("voice socket and lock names are valid");
 
 const GROUPS: &str = "lune-";
 
@@ -43,10 +53,17 @@ const _: () =
 const _: () =
     assert!("brief ".len() + SELECTED_BYTES.div_ceil(3) * 4 + "\n".len() <= LINE_BYTES as usize);
 
-pub const NO_READER: &str = "this lune reads nothing aloud, and reaches no other that does";
+#[derive(Debug)]
+pub enum Held {
+    Folder(File, folder::Folder),
+    Refused {
+        lock: Option<File>,
+        refusal: folder::Refusal,
+    },
+}
 
 pub enum Heard {
-    Holding(File, Result<PathBuf, String>),
+    Holding(Held),
     Peering(PathBuf),
     Peer(u64, Peered),
 }
@@ -61,7 +78,7 @@ pub enum Peered {
 }
 
 pub enum VoiceHeard {
-    Holding(Voiced, File, Result<PathBuf, String>),
+    Holding(Voiced, Held),
     Peering(Voiced, PathBuf),
     Peer(Voiced, u64, VoicePeered),
 }
@@ -268,84 +285,149 @@ fn key_of(group: &str) -> Option<Key> {
     })
 }
 
-fn checked(path: &Path) -> Result<PathBuf, String> {
-    let folder = luned::folder::make(path).map_err(|refusal| refusal.to_string())?;
-    Ok(folder.path().to_owned())
-}
-
-pub fn wait(events: ToLoop, luned: Result<PathBuf, String>) {
+pub fn wait(events: ToLoop, luned: PathBuf) {
     thread::spawn(move || {
-        if let Err(why) = luned.and_then(|folder| take(&folder, &events)) {
-            let why = format!("no notifications: {why}");
+        if let Err(why) = take(&luned, &events) {
+            let why = Said::new(format!("no notifications: {why}"))
+                .expect("a notification wait error says why");
             let _ = events.send(Event::Notice(Level::Warn, why));
         }
     });
 }
 
-pub fn wait_voice(voiced: Voiced, events: ToLoop, luned: Result<PathBuf, String>) {
+pub fn wait_voice(voiced: Voiced, events: ToLoop, luned: PathBuf) {
     thread::spawn(move || {
-        if let Err(why) = luned.and_then(|folder| take_voice(voiced, &folder, &events)) {
-            let why = format!("nothing read aloud: {why}");
+        if let Err(why) = take_voice(voiced, &luned, &events) {
+            let why = Said::new(format!("nothing read aloud: {why}"))
+                .expect("a voice wait error says why");
             let _ = events.send(Event::Notice(Level::Warn, why));
         }
     });
 }
 
-fn take_lock(
+const LOCK_ATTEMPTS_MAX: usize = 16;
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    let flags = OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    rustix::fs::open(path, flags, mode)
+        .map(File::from)
+        .map_err(io::Error::from)
+}
+
+fn same_file(path: &Path, held: &File) -> bool {
+    let Ok(live) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(held) = held.metadata() else {
+        return false;
+    };
+    live.dev() == held.dev() && live.ino() == held.ino()
+}
+
+fn take_lock<P, H>(
     path: &Path,
-    lock_name: &str,
-    socket_name: &str,
+    names: FolderNames,
     events: &ToLoop,
-    peering: impl FnOnce(PathBuf) -> Event,
-    holding: impl FnOnce(File, Result<PathBuf, String>) -> Event,
-) -> Result<(), String> {
-    let folder = checked(path)?;
-    let at = folder.join(lock_name);
-    let lock = File::create(&at).map_err(|error| format!("{}: {error}", at.display()))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            if events.send(peering(folder.join(socket_name))).is_err() {
+    peering: P,
+    holding: H,
+) -> Result<(), String>
+where
+    P: FnOnce(PathBuf) -> Event,
+    H: FnOnce(Held) -> Event,
+{
+    let mut peering = Some(peering);
+    let fail = |peering: Option<P>, holding: H, refusal: folder::Refusal| {
+        if peering.is_some() {
+            return Err(refusal.to_string());
+        }
+        let _ = events.send(holding(Held::Refused {
+            lock: None,
+            refusal,
+        }));
+        Ok(())
+    };
+    for _ in 0..LOCK_ATTEMPTS_MAX {
+        let folder = match folder::make(path) {
+            Ok(folder) => folder,
+            Err(refusal) => return fail(peering, holding, refusal),
+        };
+        let at = folder.path().join(names.lock());
+        let lock = match open_lock(&at) {
+            Ok(lock) => lock,
+            Err(error) => return fail(peering, holding, folder::Refusal::Io(at, error)),
+        };
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                if let Some(peering) = peering.take()
+                    && events
+                        .send(peering(folder.path().join(names.socket())))
+                        .is_err()
+                {
+                    return Ok(());
+                }
+                if let Err(error) = lock.lock() {
+                    return fail(peering, holding, folder::Refusal::Io(at, error));
+                }
+            }
+            Err(TryLockError::Error(error)) => {
+                return fail(peering, holding, folder::Refusal::Io(at, error));
+            }
+        }
+        match folder::make(path) {
+            Ok(now) => {
+                if !same_file(&now.path().join(names.lock()), &lock) {
+                    continue;
+                }
+                let _ = events.send(holding(Held::Folder(lock, now)));
                 return Ok(());
             }
-            lock.lock().map_err(|error| error.to_string())?;
+            Err(refusal) => {
+                let _ = events.send(holding(Held::Refused {
+                    lock: Some(lock),
+                    refusal,
+                }));
+                return Ok(());
+            }
         }
-        Err(TryLockError::Error(error)) => return Err(error.to_string()),
     }
-    let socket = checked(path).map(|folder| folder.join(socket_name));
-    let _ = events.send(holding(lock, socket));
-    Ok(())
+    fail(
+        peering,
+        holding,
+        folder::Refusal::Io(
+            path.join(names.lock()),
+            io::Error::other("lock file kept changing"),
+        ),
+    )
 }
 
 fn take(path: &Path, events: &ToLoop) -> Result<(), String> {
     take_lock(
         path,
-        LOCK,
-        SOCKET,
+        ALERTS,
         events,
         |socket| Event::Peers(Heard::Peering(socket)),
-        |lock, socket| Event::Peers(Heard::Holding(lock, socket)),
+        |held| Event::Peers(Heard::Holding(held)),
     )
 }
 
 fn take_voice(voiced: Voiced, path: &Path, events: &ToLoop) -> Result<(), String> {
     take_lock(
         path,
-        VOICE_LOCK,
-        VOICE_SOCKET,
+        VOICE,
         events,
         |socket| Event::VoicePeers(VoiceHeard::Peering(voiced, socket)),
-        |lock, socket| Event::VoicePeers(VoiceHeard::Holding(voiced, lock, socket)),
+        |held| Event::VoicePeers(VoiceHeard::Holding(voiced, held)),
     )
 }
 
-pub fn listening(socket: &Path, events: &Events) -> Result<(), String> {
-    listen(socket, events.to_loop()).map_err(|error| format!("{}: {error}", socket.display()))
+pub fn listening(socket: &Path, events: &Events) -> io::Result<()> {
+    listen(socket, events.to_loop())
 }
 
-pub fn listening_voice(voiced: Voiced, socket: &Path, events: &Events) -> Result<(), String> {
+pub fn listening_voice(voiced: Voiced, socket: &Path, events: &Events) -> io::Result<()> {
     listen_voice(voiced, socket, events.to_loop())
-        .map_err(|error| format!("{}: {error}", socket.display()))
 }
 
 fn listen(socket: &Path, events: ToLoop) -> io::Result<()> {
@@ -717,8 +799,17 @@ impl VoiceReaching {
     }
 }
 
-fn unreached(events: &ToLoop) {
-    let _ = events.send(Event::Notice(Level::Info, NO_READER.to_owned()));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Talk {
+    Reconnect,
+    Stop,
+}
+
+fn unreached(events: &ToLoop) -> Talk {
+    match events.send(Event::Standing(Standing::NoReader)) {
+        Ok(()) => Talk::Reconnect,
+        Err(_) => Talk::Stop,
+    }
 }
 
 fn reach(socket: &Path, telling: &Receiver<Tell>, mut focused: bool, events: &ToLoop) {
@@ -795,14 +886,16 @@ fn reach_voice(socket: &Path, telling: &Receiver<VoiceTell>, events: &ToLoop) {
     let mut dictating = false;
     loop {
         if let Ok(stream) = UnixStream::connect(socket)
-            && !talk_voice(&stream, telling, &mut dictating, events)
+            && talk_voice(&stream, telling, &mut dictating, events) == Talk::Stop
         {
             return;
         }
         match telling.recv_timeout(AGAIN) {
             Ok(VoiceTell::Dictating(now)) => dictating = now,
             Ok(VoiceTell::Selected(_) | VoiceTell::Brief(_) | VoiceTell::Stopped) => {
-                unreached(events);
+                if unreached(events) == Talk::Stop {
+                    return;
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -815,7 +908,7 @@ fn talk_voice(
     telling: &Receiver<VoiceTell>,
     dictating: &mut bool,
     events: &ToLoop,
-) -> bool {
+) -> Talk {
     let _ = stream.set_write_timeout(Some(WRITES));
     let gone = Arc::new(AtomicBool::new(false));
     if let Ok(reads) = stream.try_clone() {
@@ -823,9 +916,11 @@ fn talk_voice(
         thread::spawn(move || {
             for line in lines(reads, FromVoiceHolder::parse) {
                 let event = match line {
-                    FromVoiceHolder::NothingToRead => {
-                        Event::Notice(Level::Info, NothingToRead.to_string())
-                    }
+                    FromVoiceHolder::NothingToRead => Event::Notice(
+                        Level::Info,
+                        Said::new(NothingToRead.to_string())
+                            .expect("nothing-to-read message is non-empty"),
+                    ),
                 };
                 if events.send(event).is_err() {
                     break;
@@ -835,32 +930,43 @@ fn talk_voice(
         });
     }
     let tell = |line: ToVoiceHolder| (&*stream).write_all(line.said().as_bytes()).is_ok();
-    let key = |line: ToVoiceHolder| {
-        let told = tell(line);
-        if !told {
-            unreached(events);
+    let outcome = if *dictating && !tell(ToVoiceHolder::Dictating(true)) {
+        Talk::Reconnect
+    } else {
+        loop {
+            match telling.recv_timeout(AGAIN) {
+                Ok(VoiceTell::Selected(selected)) => {
+                    if !tell(ToVoiceHolder::Selected(selected)) {
+                        break unreached(events);
+                    }
+                }
+                Ok(VoiceTell::Brief(brief)) => {
+                    if !tell(ToVoiceHolder::Brief(brief)) {
+                        break unreached(events);
+                    }
+                }
+                Ok(VoiceTell::Stopped) => {
+                    if !tell(ToVoiceHolder::Stopped) {
+                        break unreached(events);
+                    }
+                }
+                Ok(VoiceTell::Dictating(now)) => {
+                    *dictating = now;
+                    if !tell(ToVoiceHolder::Dictating(now)) {
+                        break Talk::Reconnect;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if gone.load(Ordering::Relaxed) {
+                        break Talk::Reconnect;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break Talk::Stop,
+            }
         }
-        told
     };
-    let mut talking = !*dictating || tell(ToVoiceHolder::Dictating(true));
-    while talking {
-        match telling.recv_timeout(AGAIN) {
-            Ok(VoiceTell::Selected(selected)) => talking = key(ToVoiceHolder::Selected(selected)),
-            Ok(VoiceTell::Brief(brief)) => talking = key(ToVoiceHolder::Brief(brief)),
-            Ok(VoiceTell::Stopped) => talking = key(ToVoiceHolder::Stopped),
-            Ok(VoiceTell::Dictating(now)) => {
-                *dictating = now;
-                talking = tell(ToVoiceHolder::Dictating(now));
-            }
-            Err(RecvTimeoutError::Timeout) => talking = !gone.load(Ordering::Relaxed),
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = stream.shutdown(Shutdown::Both);
-                return false;
-            }
-        }
-    }
     let _ = stream.shutdown(Shutdown::Both);
-    true
+    outcome
 }
 
 #[cfg(test)]
@@ -1222,7 +1328,15 @@ mod tests {
     #[cfg(feature = "voice")]
     fn note(heard: &Receiver<Event>) -> String {
         Patience::begun().heard_first("it says why", heard, |event| match event {
-            Event::Notice(_, note) => Some(note),
+            Event::Notice(_, note) => Some(note.into()),
+            _ => None,
+        })
+    }
+
+    #[cfg(feature = "voice")]
+    fn standing(heard: &Receiver<Event>) -> Standing {
+        Patience::begun().heard_first("it says why", heard, |event| match event {
+            Event::Standing(standing) => Some(standing),
             _ => None,
         })
     }
@@ -1235,17 +1349,17 @@ mod tests {
         let (events, heard) = crate::host::events();
         let reaching = VoiceReaching::to(voiced(), socket.clone(), events.to_loop());
         reaching.stopped();
-        assert_eq!(note(&heard), NO_READER);
+        assert_eq!(standing(&heard), Standing::NoReader);
         reaching.selected("words");
-        assert_eq!(note(&heard), NO_READER);
+        assert_eq!(standing(&heard), Standing::NoReader);
         reaching.brief("- lune: done");
-        assert_eq!(note(&heard), NO_READER);
+        assert_eq!(standing(&heard), Standing::NoReader);
 
         let listener = UnixListener::bind(&socket).expect("it listens");
         let (stream, _) = listener.accept().expect("the other comes");
         drop((stream, listener));
         reaching.stopped();
-        assert_eq!(note(&heard), NO_READER);
+        assert_eq!(standing(&heard), Standing::NoReader);
     }
 
     #[cfg(feature = "voice")]
@@ -1338,8 +1452,9 @@ mod tests {
         });
     }
 
-    fn socket_after_waiting(path: &Path, change: impl FnOnce()) -> Result<PathBuf, String> {
-        let another = File::create(checked(path).expect("a folder").join(LOCK)).expect("a lock");
+    fn held_after_waiting(path: &Path, change: impl FnOnce()) -> Held {
+        let another =
+            File::create(folder::make(path).expect("a folder").path().join(LOCK)).expect("a lock");
         another.try_lock().expect("another holds it");
         let (events, heard) = crate::host::events();
         let taking = path.to_owned();
@@ -1349,7 +1464,7 @@ mod tests {
         change();
         drop(another);
         match lune_waits::heard("it comes to hold the lock", &heard) {
-            Event::Peers(Heard::Holding(_, socket)) => socket,
+            Event::Peers(Heard::Holding(held)) => held,
             _ => panic!("it holds the lock"),
         }
     }
@@ -1363,14 +1478,84 @@ mod tests {
             .join("lune");
 
         let gone = || fs::remove_dir_all(&folder).expect("it goes");
-        assert_eq!(socket_after_waiting(&folder, gone), Ok(real.join(SOCKET)));
+        let Held::Folder(held, remade) = held_after_waiting(&folder, gone) else {
+            panic!("remaking the folder holds its lock");
+        };
+        assert_eq!(remade.path(), real);
         assert!(folder.is_dir(), "it makes the folder again");
+
+        let (events, second_heard) = crate::host::events();
+        let taking = folder.clone();
+        thread::spawn(move || take(&taking, &events.to_loop()));
+        assert!(
+            matches!(
+                lune_waits::heard("a second lune waits behind the remade lock", &second_heard),
+                Event::Peers(Heard::Peering(_))
+            ),
+            "remaking the folder keeps single-holder exclusion"
+        );
+        drop(held);
+        assert!(matches!(
+            lune_waits::heard(
+                "the second lune takes the lock once released",
+                &second_heard
+            ),
+            Event::Peers(Heard::Holding(Held::Folder(_, _)))
+        ));
 
         let open = || {
             fs::set_permissions(&folder, Permissions::from_mode(0o755)).expect("it opens");
         };
-        let refused = format!("{} is open to other users", folder.display());
-        assert_eq!(socket_after_waiting(&folder, open), Err(refused));
+        let refused = held_after_waiting(&folder, open);
+        assert!(
+            matches!(
+                &refused,
+                Held::Refused {
+                    lock: Some(_),
+                    refusal: folder::Refusal::Open(path),
+                } if path == &folder
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_symlink_lock_is_refused_without_following_or_spinning() {
+        let root = tempfile::tempdir().expect("a folder");
+        let folder = root.path().join("lune");
+        let made = folder::make(&folder).expect("a folder");
+        let target = root.path().join("outside");
+        std::os::unix::fs::symlink(&target, made.path().join(LOCK)).expect("a symlink");
+
+        let (events, _heard) = crate::host::events();
+        let result = take(&folder, &events.to_loop());
+        assert!(result.is_err(), "a symlink lock is refused");
+        assert!(
+            !target.exists(),
+            "refusing a symlink lock does not create its target"
+        );
+    }
+
+    #[test]
+    fn a_retry_failure_after_peering_still_delivers_holding_refusal() {
+        let root = tempfile::tempdir().expect("a folder");
+        let folder = root.path().join("lune");
+        let replaced_with_dir = || {
+            let lock = folder.join(LOCK);
+            fs::remove_file(&lock).expect("lock removed");
+            fs::create_dir(&lock).expect("directory replaces lock");
+        };
+        let refused = held_after_waiting(&folder, replaced_with_dir);
+        assert!(
+            matches!(
+                &refused,
+                Held::Refused {
+                    lock: None,
+                    refusal: folder::Refusal::Io(path, _),
+                } if path.ends_with(LOCK)
+            ),
+            "{refused:?}"
+        );
     }
 
     #[cfg(feature = "voice")]
@@ -1422,15 +1607,18 @@ mod tests {
     fn holding_the_alerts_lock_does_not_block_the_voice_lock() {
         let root = tempfile::tempdir().expect("a folder");
         let folder = root.path().join("lune");
-        let alerts =
-            File::create(checked(&folder).expect("a folder").join(LOCK)).expect("an alerts lock");
+        let alerts = File::create(folder::make(&folder).expect("a folder").path().join(LOCK))
+            .expect("an alerts lock");
         alerts.try_lock().expect("alerts lock is held");
 
         let (events, heard) = crate::host::events();
         take_voice(voiced(), &folder, &events.to_loop()).expect("voice lock succeeds");
         let event = lune_waits::heard("it holds the voice lock", &heard);
         assert!(
-            matches!(event, Event::VoicePeers(VoiceHeard::Holding(_, _, Ok(_)))),
+            matches!(
+                event,
+                Event::VoicePeers(VoiceHeard::Holding(_, Held::Folder(_, _)))
+            ),
             "holding alerts.lock must not block acquiring voice.lock"
         );
     }

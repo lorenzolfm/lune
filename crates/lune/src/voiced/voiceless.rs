@@ -3,8 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
-pub const NO_VOICE: &str = "this lune was built without a voice: it neither hears nor reads aloud";
-
 #[derive(Clone, Copy, Debug)]
 enum Never {}
 

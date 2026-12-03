@@ -80,7 +80,7 @@ use crate::menu::{
 };
 use crate::moonlight;
 use crate::news::{Dwell, Forgot, News};
-use crate::notices::{Level, NOTHING_TO_DISMISS, Notices};
+use crate::notices::{Level, NOTHING_TO_DISMISS, Notices, Standing};
 use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
@@ -3388,12 +3388,22 @@ impl Sidebar {
     }
 
     pub fn notify(&mut self, level: Level, notice: String) {
-        self.edit_without_layout(|state| state.notify(level, notice));
+        if let Some(notice) = Said::new(notice) {
+            self.notify_said(level, notice);
+        }
+    }
+
+    pub fn notify_said(&mut self, level: Level, notice: Said) {
+        self.edit_without_layout(|state| state.notify_said(level, notice));
+    }
+
+    pub fn say(&mut self, standing: Standing) {
+        self.edit_without_layout(|state| state.say(standing));
     }
 
     #[must_use]
-    pub fn unsay(&mut self, notice: &str) -> bool {
-        self.edit_without_layout(|state| state.unsay(notice))
+    pub fn unsay(&mut self, standing: Standing) -> bool {
+        self.edit_without_layout(|state| state.unsay(standing))
     }
 
     pub fn clock(&mut self, now: Moment) {
@@ -4883,7 +4893,18 @@ impl SidebarState {
     }
 
     fn notify(&mut self, level: Level, notice: String) {
+        if let Some(notice) = Said::new(notice) {
+            self.notify_said(level, notice);
+        }
+    }
+
+    fn notify_said(&mut self, level: Level, notice: Said) {
         let notice = self.notices.push(level, notice);
+        log::say_at(notice.text(), notice.at().system);
+    }
+
+    fn say(&mut self, standing: Standing) {
+        let notice = self.notices.say(standing);
         log::say_at(notice.text(), notice.at().system);
     }
 
@@ -4893,8 +4914,8 @@ impl SidebarState {
         }
     }
 
-    fn unsay(&mut self, notice: &str) -> bool {
-        self.notices.forget(notice)
+    fn unsay(&mut self, standing: Standing) -> bool {
+        self.notices.forget(standing)
     }
 
     fn filing(&mut self, number: u64, repository: &str) {
@@ -16041,13 +16062,13 @@ mod tests {
     fn a_note_no_longer_so_goes_and_leaves_any_other() {
         let mut sidebar = fresh();
         sidebar.notify(Level::Error, "what goes wrong is kept in no log".to_owned());
-        let _ = sidebar.unsay("no one reads");
+        assert!(!sidebar.unsay(Standing::NoReader));
         assert_eq!(
             sidebar.notices.newest(),
             Some("what goes wrong is kept in no log")
         );
-        sidebar.notify(Level::Error, "no one reads".to_owned());
-        let _ = sidebar.unsay("no one reads");
+        sidebar.say(Standing::NoReader);
+        assert!(sidebar.unsay(Standing::NoReader));
         assert_eq!(
             sidebar.notices.newest(),
             Some("what goes wrong is kept in no log")
@@ -22412,9 +22433,10 @@ mod tests {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         let note = "a long error note ".repeat(8);
-        sidebar.notify(Level::Error, note.clone());
+        sidebar.notify(Level::Error, note);
         assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
-        assert!(sidebar.unsay(&note));
+        sidebar.dismiss_notice();
+        assert_eq!(sidebar.notices().toasts().len(), 0);
         assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         assert_eq!(sidebar.key(&char('k'), now), Asked::Nothing);
 
@@ -22532,7 +22554,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join("lune");
         let news = News::within(&runtime);
-        assert_eq!(news.lost(), None);
+        assert!(news.lost().is_none());
         let framed = Rect::new(0, 0, 32, 16);
         let start = moment(160_000);
         let mut sidebar = Sidebar::new(
