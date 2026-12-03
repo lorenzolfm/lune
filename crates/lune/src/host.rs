@@ -2519,7 +2519,7 @@ impl App {
                 told && self.pane.right().and_then(Right::making) == Some(menu)
             }
             Event::IssueResolved { menu, resolved } => {
-                let asked = self.sidebar.issue_resolved(menu, resolved, self.room());
+                let asked = self.sidebar.issue_resolved(menu, resolved);
                 self.follow(asked, now);
                 true
             }
@@ -4485,11 +4485,7 @@ impl App {
                     MakingFirst::ResolveIssue { on, dir, number } => {
                         if let Err(busy) = pull::resolve_issue(menu, on, dir, number, &self.events)
                         {
-                            return Some(self.sidebar.issue_resolved(
-                                menu,
-                                Err(busy.to_string()),
-                                self.room(),
-                            ));
+                            return Some(self.sidebar.issue_resolved(menu, Err(busy.to_string())));
                         }
                     }
                 }
@@ -4501,11 +4497,7 @@ impl App {
                 number,
             } => {
                 if let Err(busy) = pull::resolve_issue(menu, on, dir, number, &self.events) {
-                    return Some(self.sidebar.issue_resolved(
-                        menu,
-                        Err(busy.to_string()),
-                        self.room(),
-                    ));
+                    return Some(self.sidebar.issue_resolved(menu, Err(busy.to_string())));
                 }
             }
             Asked::Prunes { menu, on, dir } => {

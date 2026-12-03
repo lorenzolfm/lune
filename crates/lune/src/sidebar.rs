@@ -4033,13 +4033,8 @@ impl Sidebar {
         self.edit(|state| state.pulled(menu, found, room))
     }
 
-    pub fn issue_resolved(
-        &mut self,
-        menu: MenuId,
-        resolved: Result<Link, String>,
-        room: Room,
-    ) -> Asked {
-        self.edit(|state| state.issue_resolved(menu, resolved, room))
+    pub fn issue_resolved(&mut self, menu: MenuId, resolved: Result<Link, String>) -> Asked {
+        self.edit(|state| state.issue_resolved(menu, resolved))
     }
 
     pub fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
@@ -7183,7 +7178,6 @@ impl SidebarState {
         if self.making_here() == Some(menu) {
             self.fail_in_view_of(menu, making, why);
         } else {
-            self.clear_making_here(menu);
             self.notify(Level::Error, why);
         }
     }
@@ -7769,12 +7763,7 @@ impl SidebarState {
         self.making_pulled(menu, active.making, did, room)
     }
 
-    fn issue_resolved(
-        &mut self,
-        menu: MenuId,
-        resolved: Result<Link, String>,
-        _room: Room,
-    ) -> Asked {
+    fn issue_resolved(&mut self, menu: MenuId, resolved: Result<Link, String>) -> Asked {
         let Some(active) = self.making.remove(&menu) else {
             return Asked::Nothing;
         };
@@ -17450,7 +17439,7 @@ mod tests {
         assert!(matches!(then, MakingFirst::ResolveIssue { .. }), "{then:?}");
         assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
         assert_eq!(
-            sidebar.issue_resolved(menu, Ok(link), Room::Free),
+            sidebar.issue_resolved(menu, Ok(link)),
             Asked::ShowMaking(first),
             "the second goes to the first's view"
         );
@@ -17486,10 +17475,7 @@ mod tests {
         );
         assert_eq!(sidebar.making_here(), None, "lune shows another view");
 
-        assert_eq!(
-            sidebar.issue_resolved(menu, Ok(link), Room::Free),
-            Asked::Nothing
-        );
+        assert_eq!(sidebar.issue_resolved(menu, Ok(link)), Asked::Nothing);
         assert!(
             sidebar
                 .notices
