@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -28,12 +29,12 @@ use crate::alerts::Doing;
 use crate::attached;
 use crate::cadence::Cadence;
 use crate::close::{self, Act, Plan};
-use crate::fuzzy::{Fuzzy, Score, Typos};
+use crate::fuzzy::{Fuzzy, Score, SingleLine, Typos};
 use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::{
     self, Chain, ChainBody, ChainOffer, ChainTarget, Chained, Context, Done, Focus, Hint, Origin,
-    Pull, Pulls,
+    Pull, Pulls, TYPED_BYTES_MAX,
 };
 use crate::moonlight;
 use crate::projected::{self, Projected};
@@ -401,7 +402,7 @@ pub enum Heard {
     },
     Skills {
         agent: agents::Harness,
-        ask: u64,
+        ask: skills::AskId,
         skills: Result<Vec<skills::Skill>, String>,
     },
 }
@@ -425,7 +426,7 @@ pub enum Ask {
         on: Machine,
         dir: Directory,
         agent: agents::Harness,
-        ask: u64,
+        ask: skills::AskId,
     },
 }
 
@@ -990,12 +991,12 @@ enum Lookup {
 pub struct Picker {
     number: u64,
     mode: Mode,
-    term: String,
+    term: SingleLine<TYPED_BYTES_MAX>,
     stage: Stage,
     listing: Listing,
     lookups: HashMap<Machine, Lookup>,
     lookups_sent: u64,
-    skills_asked: u64,
+    skills_asked: Option<skills::AskId>,
     worktrees: Rows,
     agents: Rows,
     projects: Rows,
@@ -1052,12 +1053,12 @@ impl Picker {
         let mut picker = Picker {
             number,
             mode: Mode::of(list),
-            term: String::new(),
+            term: SingleLine::new(),
             stage: Stage::Search,
             listing,
             lookups: HashMap::new(),
             lookups_sent: 0,
-            skills_asked: 0,
+            skills_asked: None,
             worktrees: Rows::default(),
             agents: Rows::default(),
             projects: Rows::default(),
@@ -1233,20 +1234,16 @@ impl Picker {
                 self.contents.insert((on, path), contents);
             }
             Heard::Skills { agent, ask, skills } => {
-                assert!(ask > 0, "a skills reply answers a positive ask");
                 assert!(
-                    ask <= self.skills_asked,
-                    "a skills reply ({ask}) arrived ahead of skills_asked ({})",
+                    self.skills_asked.is_some_and(|last| ask <= last),
+                    "a skills reply ({ask}) arrived ahead of skills_asked ({:?})",
                     self.skills_asked
                 );
-                if ask != self.skills_asked {
-                    return Picked::Nothing;
-                }
-                if self.palette.agent.harness() != agent {
+                if self.skills_asked != Some(ask) {
                     return Picked::Nothing;
                 }
                 if let Stage::Chain { chain, .. } = &mut self.stage {
-                    chain.found(skills);
+                    chain.found(ask, agent, skills);
                 }
             }
         }
@@ -1256,6 +1253,7 @@ impl Picker {
     pub fn key(&mut self, key: &KeyEvent) -> Picked {
         let control = key.modifiers == KeyModifiers::CONTROL;
         if control && key.code == KeyCode::Char('c') {
+            self.cancel_skills_ask();
             return Picked::Close;
         }
         self.error = None;
@@ -1292,7 +1290,10 @@ impl Picker {
                     Picked::Nothing
                 }
             }
-            Stage::Chain { .. } if (key.code, key.modifiers) == actions::PALETTE => Picked::Close,
+            Stage::Chain { .. } if (key.code, key.modifiers) == actions::PALETTE => {
+                self.cancel_skills_ask();
+                Picked::Close
+            }
             Stage::Chain {
                 mut chain,
                 on,
@@ -1300,8 +1301,9 @@ impl Picker {
             } if key.code == KeyCode::Tab && plain(key) && chain.launches_agent() => {
                 self.palette.agent = self.palette.agent.next();
                 let harness = self.palette.agent.harness();
-                if let Some(dir) = chain.refind() {
-                    self.ask_skills(on.clone(), dir.clone(), harness);
+                if let Some((dir, ask)) = chain.refind(|| self.next_skills_ask(), harness) {
+                    let dir = dir.clone();
+                    self.enqueue_skills(on.clone(), dir, harness, ask);
                 }
                 self.stage = Stage::Chain { chain, on, aimed };
                 Picked::KeepAgent(harness)
@@ -1313,12 +1315,21 @@ impl Picker {
                         self.stage = Stage::Chain { chain, on, aimed };
                         Picked::Nothing
                     }
-                    Chained::Back => Picked::Nothing,
-                    Chained::Close => Picked::Close,
-                    Chained::Done(done) => Picked::Done {
-                        done,
-                        origin: self.palette.context.origin(),
-                    },
+                    Chained::Back => {
+                        self.cancel_skills_ask();
+                        Picked::Nothing
+                    }
+                    Chained::Close => {
+                        self.cancel_skills_ask();
+                        Picked::Close
+                    }
+                    Chained::Done(done) => {
+                        self.cancel_skills_ask();
+                        Picked::Done {
+                            done,
+                            origin: self.palette.context.origin(),
+                        }
+                    }
                 }
             }
         };
@@ -1330,11 +1341,7 @@ impl Picker {
         self.aiming = false;
         match &mut self.stage {
             Stage::Search => {
-                let text: String = text.chars().filter(|c| !c.is_control()).collect();
-                self.edit_term(|term| {
-                    term.push_str(&text);
-                    true
-                });
+                self.edit_term(|term| term.push_str(text));
             }
             Stage::Chain { chain, .. } => chain.paste(text),
             Stage::Planning { .. } | Stage::Asking { .. } => {}
@@ -1380,6 +1387,7 @@ impl Picker {
         let Some(done) = chain.pick(name, on, harness) else {
             return Picked::Nothing;
         };
+        self.cancel_skills_ask();
         self.stage = Stage::Search;
         self.follow();
         Picked::Done {
@@ -1388,18 +1396,28 @@ impl Picker {
         }
     }
 
-    fn ask_skills(&mut self, on: Machine, dir: Directory, agent: agents::Harness) {
-        self.skills_asked = self
+    fn next_skills_ask(&mut self) -> skills::AskId {
+        let next = self
             .skills_asked
-            .checked_add(1)
-            .expect("skills ask counter fits u64");
-        assert!(self.skills_asked > 0);
-        self.asking.retain(|ask| !matches!(ask, Ask::Skills { .. }));
+            .map_or_else(skills::AskId::first, skills::AskId::next);
+        self.skills_asked = Some(next);
+        next
+    }
+
+    fn enqueue_skills(
+        &mut self,
+        on: Machine,
+        dir: Directory,
+        agent: agents::Harness,
+        ask: skills::AskId,
+    ) {
+        assert_eq!(self.skills_asked, Some(ask));
+        self.cancel_skills_ask();
         self.asking.push(Ask::Skills {
             on,
             dir,
             agent,
-            ask: self.skills_asked,
+            ask,
         });
         let queued = self
             .asking
@@ -1407,6 +1425,10 @@ impl Picker {
             .filter(|ask| matches!(ask, Ask::Skills { .. }))
             .count();
         assert_eq!(queued, 1);
+    }
+
+    fn cancel_skills_ask(&mut self) {
+        self.asking.retain(|ask| !matches!(ask, Ask::Skills { .. }));
     }
 
     pub fn planned(&mut self, plan: Result<Plan, String>) -> Picked {
@@ -1663,7 +1685,7 @@ impl Picker {
         aimed: &str,
     ) -> Spots<Pick> {
         let mut spots = Spots::default();
-        let enter = match chain.body() {
+        let right_hint = match chain.body() {
             ChainBody::Typing(says) => {
                 if let Some(full) = layout.full {
                     let inner = usize::from(full.width.saturating_sub(2));
@@ -1675,7 +1697,7 @@ impl Picker {
                         menu::says_lines(says, inner),
                     );
                 }
-                chain.enter()
+                PromptRight::Enter(Cow::Borrowed(chain.enter()))
             }
             ChainBody::Skills(search) => {
                 if let Some(full) = layout.full {
@@ -1695,15 +1717,17 @@ impl Picker {
                             .placed(full.inner(Margin::new(1, 1))),
                     );
                 }
-                if search.chosen().is_some() {
-                    chain.enter()
-                } else {
-                    ""
+                match search.listing() {
+                    skills::Listing::Matched(_) => PromptRight::Enter(Cow::Borrowed(chain.enter())),
+                    skills::Listing::Finding
+                    | skills::Listing::Failed(_)
+                    | skills::Listing::Empty
+                    | skills::Listing::NoMatch => PromptRight::None,
                 }
             }
         };
         let width = usize::from(layout.input.width.saturating_sub(2));
-        let prompt = typed(chain.typed(), Ok(enter.to_owned()), width);
+        let prompt = typed(chain.typed(), right_hint, width);
         let right = if chain.launches_agent() {
             agents::name(self.palette.agent.harness())
         } else {
@@ -1812,14 +1836,11 @@ impl Picker {
                         .light(|key| matches!(key, Key::Domain(at) if *at == domain));
                     return Picked::Nothing;
                 }
-                self.edit_term(|term| term.pop().is_some());
+                self.edit_term(SingleLine::pop);
                 Picked::Nothing
             }
             KeyCode::Char(c) if plain(key) => {
-                self.edit_term(|term| {
-                    term.push(c);
-                    true
-                });
+                self.edit_term(|term| term.push(c));
                 Picked::Nothing
             }
             _ => Picked::Nothing,
@@ -1961,7 +1982,7 @@ impl Picker {
             }
             Key::Action(action) => self.act(*action),
             Key::Pasted { work, pull } => {
-                let parsed = Work::parse(&self.term, self.palette.context.cwd().cloned());
+                let parsed = Work::parse(self.term.as_str(), self.palette.context.cwd().cloned());
                 assert_eq!(
                     parsed.as_ref(),
                     Some(work),
@@ -2000,14 +2021,25 @@ impl Picker {
             self.error = Some(why);
             return Picked::Nothing;
         }
-        match Chain::of(&self.palette.context, action) {
-            ChainOffer::Chain(boxed) => {
+        let harness = self.palette.agent.harness();
+        let offer = Chain::of(&self.palette.context, action, harness, || {
+            skills::AskId::bump(&mut self.skills_asked)
+        });
+        match offer {
+            ChainOffer::Typing(boxed) => {
                 let (chain, aimed) = *boxed;
                 let on = self.palette.context.machine().clone();
-                if let Some(dir) = chain.skills_dir() {
-                    self.ask_skills(on.clone(), dir.clone(), self.palette.agent.harness());
-                }
                 self.stage = Stage::Chain { chain, on, aimed };
+                return Picked::Nothing;
+            }
+            ChainOffer::Skills { chain, dir, ask } => {
+                let on = self.palette.context.machine().clone();
+                self.enqueue_skills(on.clone(), dir, harness, ask);
+                self.stage = Stage::Chain {
+                    chain: *chain,
+                    on,
+                    aimed: ChainTarget::Palette,
+                };
                 return Picked::Nothing;
             }
             ChainOffer::Refused(why) => {
@@ -2098,7 +2130,7 @@ impl Picker {
     }
 
     fn pasted_rows(&self) -> Option<Vec<Row>> {
-        let work = Work::parse(&self.term, self.palette.context.cwd().cloned())?;
+        let work = Work::parse(self.term.as_str(), self.palette.context.cwd().cloned())?;
         let row = |(pull, pasted): (Pull, Pasted)| {
             let name = format!("{} {}", titled(pasted.action()), work.tab());
             Row::plain(
@@ -2145,7 +2177,7 @@ impl Picker {
             return named;
         }
         match self.new_key() {
-            Some(Ok(key)) => vec![Row::plain(key, self.term.clone())],
+            Some(Ok(key)) => vec![Row::plain(key, self.term.as_str().to_owned())],
             Some(Err(_)) | None => Vec::new(),
         }
     }
@@ -2157,7 +2189,7 @@ impl Picker {
         let named = housed
             .unopened_folders()
             .iter()
-            .filter(|folder| folder.last() == self.term);
+            .filter(|folder| folder.last() == self.term.as_str());
         let found: Vec<Found> = named
             .map(|folder| unopened_found(on, housed, folder))
             .collect();
@@ -2170,7 +2202,7 @@ impl Picker {
             return Some(Err(why));
         }
         let (on, project) = (on.clone(), housed.project.clone());
-        Some(Branch::parse(&self.term).map(|branch| Key::New {
+        Some(Branch::parse(self.term.as_str()).map(|branch| Key::New {
             on,
             project,
             branch,
@@ -2292,7 +2324,7 @@ impl Picker {
         self.here_session(on).into_iter().chain(projects).collect()
     }
 
-    fn edit_term(&mut self, edit: impl FnOnce(&mut String) -> bool) {
+    fn edit_term(&mut self, edit: impl FnOnce(&mut SingleLine<TYPED_BYTES_MAX>) -> bool) {
         if edit(&mut self.term) {
             self.rebuild(true);
         }
@@ -2300,8 +2332,9 @@ impl Picker {
 
     fn rebuild(&mut self, snap: bool) {
         let ruled = !self.listing.remotes.is_empty();
+        let term = self.term.as_str();
         let agents = Typos::found(|typos| {
-            let finder = Finder::of(&self.term, typos);
+            let finder = Finder::of(term, typos);
             let mut agents = Vec::new();
             for (on, runs) in self.each() {
                 let rule = ruled.then(|| self.machine_name(&on));
@@ -2311,15 +2344,14 @@ impl Picker {
             agents
         });
         let mut worktrees = Typos::found(|typos| {
-            let finder = Finder::of(&self.term, typos);
+            let finder = Finder::of(term, typos);
             self.worktree_rows(finder.as_ref())
         });
         if worktrees.is_empty() && self.worktree_scope().is_none() {
             worktrees = self.typed_rows();
         }
         let (projects, aimed) = self.project_rows();
-        let actions =
-            Typos::found(|typos| self.action_rows(Finder::of(&self.term, typos).as_ref()));
+        let actions = Typos::found(|typos| self.action_rows(Finder::of(term, typos).as_ref()));
         let worktree_start = match worktrees.first().map(|row| &row.key) {
             Some(Key::Worktree { on, place }) if self.is_shown(on, place) => {
                 usize::from(self.term.is_empty())
@@ -2448,9 +2480,10 @@ impl Picker {
     fn project_rows(&self) -> (Vec<Row>, Option<usize>) {
         let machines = self.machines();
         let ruled = machines.len() > 1;
-        let typed = Folder::typed(&self.term);
+        let term = self.term.as_str();
+        let typed = Folder::typed(term);
         let per_machine = Typos::found(|typos| {
-            let fuzzy = Fuzzy::new(&self.term, typos);
+            let fuzzy = Fuzzy::new(term, typos);
             let per_machine = machines.iter().filter_map(|on| {
                 let taken = self.taken(on);
                 let projects = self.projects_on(on);
@@ -2494,7 +2527,7 @@ impl Picker {
                         path,
                     )
                 });
-                let mut rows = place_rows(&fuzzy, &self.term, kept.chain(unkept));
+                let mut rows = place_rows(&fuzzy, term, kept.chain(unkept));
                 let owned = self.owned_on(on);
                 if let Some(folder) = typed.as_ref().filter(|it| !it.is_in(owned)) {
                     let key = Key::Folder {
@@ -3149,57 +3182,66 @@ impl Picker {
                     on,
                     goes: Goes::Last(place),
                     ..
-                } if self.is_shown(on, place) => Ok("you are in it".to_owned()),
-                Key::Worktree { on, .. } | Key::Housed { on, .. } => Ok(there("Go", on)),
+                } if self.is_shown(on, place) => PromptRight::Enter(Cow::Borrowed("you are in it")),
+                Key::Worktree { on, .. } | Key::Housed { on, .. } => {
+                    PromptRight::Enter(Cow::Owned(there("Go", on)))
+                }
                 Key::Project {
                     on,
                     lone: Lone::Clone,
                     ..
-                } => Ok(there("New worktree", on)),
+                } => PromptRight::Enter(Cow::Owned(there("New worktree", on))),
                 Key::Project {
                     on,
                     lone: Lone::NoneOpen,
                     ..
-                } => Ok(there("Open a worktree", on)),
+                } => PromptRight::Enter(Cow::Owned(there("Open a worktree", on))),
                 Key::Project {
                     project,
                     lone: Lone::Unlisted(why),
                     ..
-                } => Err(unlisted(project.listed().name(), why)),
-                Key::Unopened { on, .. } => Ok(there("Open", on)),
-                Key::Machine { on } => Err(self
-                    .out_of_reach(on)
-                    .unwrap_or_else(|| format!("{} keeps no project", self.machine_name(on)))),
-                Key::Agent { on, .. } => Ok(there("Go to agent", on)),
-                Key::Repository { on, name, .. } => Ok(there(&format!("Make \"{name}\""), on)),
-                Key::Folder { on, .. } => Ok(there("Make the project", on)),
+                } => PromptRight::Error(Cow::Owned(unlisted(project.listed().name(), why))),
+                Key::Unopened { on, .. } => PromptRight::Enter(Cow::Owned(there("Open", on))),
+                Key::Machine { on } => PromptRight::Error(Cow::Owned(
+                    self.out_of_reach(on)
+                        .unwrap_or_else(|| format!("{} keeps no project", self.machine_name(on))),
+                )),
+                Key::Agent { on, .. } => PromptRight::Enter(Cow::Owned(there("Go to agent", on))),
+                Key::Repository { on, name, .. } => {
+                    PromptRight::Enter(Cow::Owned(there(&format!("Make \"{name}\""), on)))
+                }
+                Key::Folder { on, .. } => {
+                    PromptRight::Enter(Cow::Owned(there("Make the project", on)))
+                }
                 Key::New {
                     project, branch, ..
                 } => {
                     let project = project.listed().name();
-                    Ok(format!("New worktree \"{branch}\" in {project}"))
+                    PromptRight::Enter(Cow::Owned(format!(
+                        "New worktree \"{branch}\" in {project}"
+                    )))
                 }
                 Key::Domain(domain) => {
                     let fitting = self.palette.context.fitting_in(*domain);
                     if domain.direct_leaf(&fitting).is_some() {
-                        Ok("Run".to_owned())
+                        PromptRight::Enter(Cow::Borrowed("Run"))
                     } else {
-                        Ok("Open".to_owned())
+                        PromptRight::Enter(Cow::Borrowed("Open"))
                     }
                 }
-                Key::Action(_) | Key::Pasted { .. } => Ok("Run".to_owned()),
+                Key::Action(_) | Key::Pasted { .. } => PromptRight::Enter(Cow::Borrowed("Run")),
             },
             None if matches!(self.mode, Mode::Browse(Browse::Worktrees { scope: None }))
                 && !self.term.is_empty() =>
             {
                 match self.new_key() {
-                    Some(Err(why)) => Err(why),
-                    Some(Ok(_)) | None => Ok(String::new()),
+                    Some(Err(why)) => PromptRight::Error(Cow::Owned(why)),
+                    Some(Ok(_)) | None => PromptRight::None,
                 }
             }
-            None => Ok(String::new()),
+            None => PromptRight::None,
         };
-        typed(&self.term, action, width)
+        typed(self.term.as_str(), action, width)
     }
 
     fn draw_help(&self, buffer: &mut Buffer, help: Option<Rect>) -> Spots<Pick> {
@@ -3709,16 +3751,24 @@ fn count(at: Option<usize>, total: usize) -> String {
     }
 }
 
-fn typed(input: &str, action: Result<String, String>, width: usize) -> Line<'static> {
+enum PromptRight<'a> {
+    None,
+    Enter(Cow<'a, str>),
+    Error(Cow<'a, str>),
+}
+
+fn typed(input: &str, action: PromptRight<'_>, width: usize) -> Line<'static> {
     let mut spans = sidebar::query(input, width).spans;
     let used: usize = spans.iter().map(|span| span.content.width()).sum();
-    let (action, style) = match action {
-        Ok(action) if !action.is_empty() => (format!("<ENTER> {action}"), Style::new().fg(NAME)),
-        Ok(_) => (String::new(), Style::new()),
-        Err(why) => (why, Style::new().fg(ERROR)),
+    let shown = match action {
+        PromptRight::Enter(action) => Some((format!("<ENTER> {action}"), Style::new().fg(NAME))),
+        PromptRight::Error(why) => Some((why.into_owned(), Style::new().fg(ERROR))),
+        PromptRight::None => None,
     };
     let room = width.saturating_sub(used + 2);
-    if !action.is_empty() && room >= MIN_ACTION {
+    if let Some((action, style)) = shown
+        && room >= MIN_ACTION
+    {
         let action = sidebar::cut(&action, room);
         spans.push(Span::raw(
             " ".repeat(width.saturating_sub(used + action.width() + 1)),
@@ -5494,7 +5544,7 @@ mod tests {
         assert_eq!(picker.mode.list(), List::Projects);
         control(&mut picker, 'b');
         assert_eq!(picker.mode.list(), List::Agents);
-        assert_eq!(picker.term, "", "no key typed into the search");
+        assert_eq!(picker.term.as_str(), "", "no key typed into the search");
     }
 
     #[test]
@@ -7175,6 +7225,10 @@ mod tests {
         assert_eq!(press(picker, KeyCode::Enter), Picked::Nothing);
     }
 
+    fn ask_id(n: u64) -> skills::AskId {
+        skills::AskId::of(n).expect("test ask id is non-zero")
+    }
+
     #[test]
     fn search_skills_from_the_palette_chains_in_the_box_and_keeps_query_on_back() {
         let mut picker = palette(Origin::Views);
@@ -7187,7 +7241,7 @@ mod tests {
                 on: Machine::Local,
                 dir: directory("/home/you/fix"),
                 agent: agents::Harness::ClaudeCode,
-                ask: 1,
+                ask: ask_id(1),
             }]
         );
         let finding = said(&picker);
@@ -7220,7 +7274,7 @@ mod tests {
         assert_eq!(
             picker.heard(Heard::Skills {
                 agent: agents::Harness::ClaudeCode,
-                ask: 1,
+                ask: ask_id(1),
                 skills: Ok(found.clone()),
             }),
             Picked::Nothing
@@ -7258,14 +7312,14 @@ mod tests {
                 on: Machine::Local,
                 dir: directory("/home/you/fix"),
                 agent: agents::Harness::ClaudeCode,
-                ask: 2,
+                ask: ask_id(2),
             }]
         );
         picker.paste("rev\n");
         assert_eq!(
             picker.heard(Heard::Skills {
                 agent: agents::Harness::ClaudeCode,
-                ask: 1,
+                ask: ask_id(1),
                 skills: Ok(found.clone()),
             }),
             Picked::Nothing
@@ -7297,13 +7351,13 @@ mod tests {
                 on: Machine::Local,
                 dir: directory("/home/you/fix"),
                 agent: agents::Harness::Pi,
-                ask: 4,
+                ask: ask_id(4),
             }]
         );
         assert_eq!(
             picker.heard(Heard::Skills {
                 agent: agents::Harness::ClaudeCode,
-                ask: 3,
+                ask: ask_id(3),
                 skills: Ok(found),
             }),
             Picked::Nothing
@@ -7312,7 +7366,7 @@ mod tests {
         assert_eq!(
             picker.heard(Heard::Skills {
                 agent: agents::Harness::Pi,
-                ask: 4,
+                ask: ask_id(4),
                 skills: Ok(vec![
                     skill("code-review", "Review changes."),
                     skill("tdd", "Test-driven development."),
@@ -7327,7 +7381,12 @@ mod tests {
             session: fix().project.listed().clone(),
             view: ViewKey::terminal(3),
             opens: projects::Opens::Command(
-                agents::on_skill(agents::Harness::Pi, "tdd", None).unwrap(),
+                agents::on_skill(
+                    agents::Harness::Pi,
+                    skills::NameRef::from_static("tdd"),
+                    None,
+                )
+                .unwrap(),
             ),
         };
         assert_eq!(
@@ -7355,7 +7414,7 @@ mod tests {
         let _ = picker.asks();
         picker.heard(Heard::Skills {
             agent: agents::Harness::ClaudeCode,
-            ask: 1,
+            ask: ask_id(1),
             skills: Ok(vec![
                 skill("code-review", "Review changes."),
                 skill("tigerstyle", "TigerStyle review."),
@@ -7381,7 +7440,12 @@ mod tests {
             session: fix().project.listed().clone(),
             view: ViewKey::terminal(3),
             opens: projects::Opens::Command(
-                agents::on_skill(agents::Harness::ClaudeCode, "tigerstyle", None).unwrap(),
+                agents::on_skill(
+                    agents::Harness::ClaudeCode,
+                    skills::NameRef::from_static("tigerstyle"),
+                    None,
+                )
+                .unwrap(),
             ),
         };
         assert_eq!(
@@ -7415,12 +7479,12 @@ mod tests {
                 on: Machine::Local,
                 dir: directory("/home/you/fix"),
                 agent: agents::Harness::ClaudeCode,
-                ask: 1,
+                ask: ask_id(1),
             }]
         );
         picker.heard(Heard::Skills {
             agent: agents::Harness::ClaudeCode,
-            ask: 1,
+            ask: ask_id(1),
             skills: Ok(vec![skill("code-review", "Review changes.")]),
         });
         assert_eq!(
@@ -7430,7 +7494,12 @@ mod tests {
                     on: Machine::Local,
                     worktree: fix().worktree,
                     opens: projects::Opens::Command(
-                        agents::on_skill(agents::Harness::ClaudeCode, "code-review", None).unwrap(),
+                        agents::on_skill(
+                            agents::Harness::ClaudeCode,
+                            skills::NameRef::from_static("code-review"),
+                            None,
+                        )
+                        .unwrap(),
                     ),
                 },
                 origin: Origin::Sidebar,
@@ -7471,7 +7540,7 @@ mod tests {
         let _ = picker.asks();
         picker.heard(Heard::Skills {
             agent: agents::Harness::ClaudeCode,
-            ask: 1,
+            ask: ask_id(1),
             skills: Err("daemon unreachable".to_owned()),
         });
         assert!(said(&picker).contains("daemon unreachable"));
@@ -7482,7 +7551,7 @@ mod tests {
         let _ = picker.asks();
         picker.heard(Heard::Skills {
             agent: agents::Harness::ClaudeCode,
-            ask: 2,
+            ask: ask_id(2),
             skills: Ok(Vec::new()),
         });
         assert!(said(&picker).contains("no skills here"));
@@ -7492,7 +7561,7 @@ mod tests {
         let _ = picker.asks();
         picker.heard(Heard::Skills {
             agent: agents::Harness::ClaudeCode,
-            ask: 3,
+            ask: ask_id(3),
             skills: Ok(vec![skill("code-review", "Review changes.")]),
         });
         typed(&mut picker, "zzz");
@@ -7501,7 +7570,7 @@ mod tests {
     }
 
     #[test]
-    fn rapid_tab_switches_coalesce_pending_skills_asks() {
+    fn rapid_tab_switches_coalesce_pending_skills_asks_and_leaving_cancels_them() {
         let mut picker = palette(Origin::Views);
         let _ = picker.asks();
         opened_skill_search(&mut picker);
@@ -7519,9 +7588,25 @@ mod tests {
                 on: Machine::Local,
                 dir: directory("/home/you/fix"),
                 agent: agents::Harness::Antigravity,
-                ask: 3,
+                ask: ask_id(3),
             }],
             "queued obsolete skills asks are replaced by the latest ask"
         );
+
+        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(press(&mut picker, KeyCode::Esc), Picked::Nothing);
+        assert!(
+            picker.asks().is_empty(),
+            "leaving skills chain before asks are drained cancels queued Ask::Skills"
+        );
+    }
+
+    #[test]
+    fn search_paste_bounds_picker_term_to_typed_bytes_max() {
+        let mut picker = palette(Origin::Views);
+        let oversized = format!("\n{}\t", "a".repeat(TYPED_BYTES_MAX + 64));
+        picker.paste(&oversized);
+        assert_eq!(picker.term.as_str().len(), TYPED_BYTES_MAX);
     }
 }

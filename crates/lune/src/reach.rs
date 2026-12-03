@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::{Pin, pin};
@@ -12,7 +12,8 @@ use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
     AskResponse, ControlFlowRequest, FlowControl, FlowSummary, HardwareRequest,
     IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListSkillsRequest, On, StartFlowRequest, TranscriptEndsResponse,
+    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest,
+    TranscriptEndsResponse,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -25,7 +26,7 @@ use luned::program::Wanted;
 use luned::prunes::{self, Deleting, Plan, Pruned, Unpruned};
 use luned::rebases::{self, Rebased, Unrebased};
 use luned::repositories::{Found, REPOSITORIES_MAX, Repository};
-use luned::skills::{Name, Runs, Skill};
+use luned::skills::{Name, Runs, Skill, clean_description};
 use luned::transcripts::{
     Ends, IDS_MAX, Reading, SessionId, TAILS_BYTES, TailLines, TranscriptEnd, one_line,
 };
@@ -138,19 +139,11 @@ impl Luned {
         };
         let listed = self
             .ask(|daemon, patience| async move { daemon.list_skills(patience, request).await })?;
-        let skill = |skill: luned::api::list_skills_response::Skill| {
-            let runs = if skill.only_you {
-                Runs::OnlyForYou
-            } else {
-                Runs::ForAnyone
-            };
-            Some(Skill {
-                name: Name::new(skill.name)?,
-                description: skill.description,
-                runs,
-            })
-        };
-        Ok(listed.skills.into_iter().filter_map(skill).collect())
+        let (skills, unread) = skills_of(listed);
+        if let Some(why) = unread {
+            log::say(&told_by(self.on.destination(), &why));
+        }
+        Ok(skills)
     }
 
     pub fn checks(&mut self, page: &PullPage) -> Result<Failing, String> {
@@ -675,6 +668,42 @@ fn repositories_of(answer: ListRepositoriesResponse) -> Found {
     }
 }
 
+fn skills_of(listed: ListSkillsResponse) -> (Vec<Skill>, Option<String>) {
+    let mut seen = HashSet::with_capacity(listed.skills.len());
+    let mut skills = Vec::with_capacity(listed.skills.len());
+    let mut invalid = 0usize;
+    let mut duplicates = 0usize;
+    for skill in listed.skills {
+        let Some(name) = Name::new(skill.name) else {
+            invalid += 1;
+            continue;
+        };
+        if !seen.insert(name.clone()) {
+            duplicates += 1;
+            continue;
+        }
+        let runs = if skill.only_you {
+            Runs::OnlyForYou
+        } else {
+            Runs::ForAnyone
+        };
+        skills.push(Skill {
+            name,
+            description: clean_description(&skill.description),
+            runs,
+        });
+    }
+    let unread = match (invalid, duplicates) {
+        (0, 0) => None,
+        (n, 0) => Some(format!("left out {n} invalid skills from its list")),
+        (0, n) => Some(format!("left out {n} duplicate skills from its list")),
+        (inv, dup) => Some(format!(
+            "left out {inv} invalid and {dup} duplicate skills from its list"
+        )),
+    };
+    (skills, unread)
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1055,5 +1084,45 @@ mod tests {
             REPOSITORIES_MAX + 1
         );
         assert_eq!(unread[0], cut);
+    }
+
+    #[test]
+    fn skills_from_luned_report_invalid_and_duplicate_names_and_clean_descriptions() {
+        let raw = |name: &str, description: &str, only_you: bool| {
+            luned::api::list_skills_response::Skill {
+                name: name.to_owned(),
+                description: description.to_owned(),
+                only_you,
+            }
+        };
+        let long_desc = format!(
+            "a\nb\t{}",
+            "x".repeat(luned::skills::DESCRIPTION_CHARS + 20)
+        );
+        let answer = ListSkillsResponse {
+            skills: vec![
+                raw("tigerstyle", &long_desc, true),
+                raw("", "empty name", false),
+                raw("bad name", "whitespace", false),
+                raw("tigerstyle", "duplicate", false),
+                raw("code-review", "clean", false),
+            ],
+        };
+        let (skills, unread) = skills_of(answer);
+        assert_eq!(skills.len(), 2);
+        assert_eq!(skills[0].name.as_str(), "tigerstyle");
+        assert_eq!(skills[0].runs, Runs::OnlyForYou);
+        assert_eq!(
+            skills[0].description.chars().count(),
+            luned::skills::DESCRIPTION_CHARS
+        );
+        assert!(skills[0].description.starts_with("a b "));
+        assert!(!skills[0].description.chars().any(char::is_control));
+        assert_eq!(skills[1].name.as_str(), "code-review");
+        assert_eq!(skills[1].description, "clean");
+        assert_eq!(
+            unread.as_deref(),
+            Some("left out 2 invalid and 1 duplicate skills from its list")
+        );
     }
 }

@@ -10,6 +10,68 @@ pub const TERM_BYTES_MAX: usize = 256;
 
 const _: () = assert!(TERM_BYTES_MAX > 0);
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SingleLine<const BYTES_MAX: usize>(String);
+
+impl<const BYTES_MAX: usize> SingleLine<BYTES_MAX> {
+    const CHECK: () = assert!(BYTES_MAX > 0);
+    pub const PASTE_CHARS_MAX: usize = BYTES_MAX.saturating_mul(4);
+
+    #[must_use]
+    pub fn new() -> Self {
+        let () = Self::CHECK;
+        Self(String::new())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn push(&mut self, c: char) -> bool {
+        let () = Self::CHECK;
+        if c.is_control() || self.0.len().saturating_add(c.len_utf8()) > BYTES_MAX {
+            return false;
+        }
+        self.0.push(c);
+        true
+    }
+
+    pub fn push_str(&mut self, text: &str) -> bool {
+        let () = Self::CHECK;
+        let before = self.0.len();
+        for c in text.chars().take(Self::PASTE_CHARS_MAX) {
+            if c.is_control() {
+                continue;
+            }
+            if self.0.len().saturating_add(c.len_utf8()) > BYTES_MAX {
+                break;
+            }
+            self.0.push(c);
+        }
+        self.0.len() != before
+    }
+
+    pub fn pop(&mut self) -> bool {
+        self.0.pop().is_some()
+    }
+}
+
+impl<const BYTES_MAX: usize> std::fmt::Display for SingleLine<BYTES_MAX> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typos {
     None,

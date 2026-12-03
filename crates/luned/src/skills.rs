@@ -59,7 +59,17 @@ const LIMIT: Duration = Duration::from_secs(15);
 
 const MANIFEST: &str = ".claude-plugin/plugin.json";
 
-const DESCRIPTION_CHARS: usize = 500;
+pub const DESCRIPTION_CHARS: usize = 500;
+
+#[must_use]
+pub fn clean_description(description: &str) -> String {
+    let shown = |c: char| if c.is_control() { ' ' } else { c };
+    description
+        .chars()
+        .map(shown)
+        .take(DESCRIPTION_CHARS)
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skill {
@@ -88,11 +98,54 @@ impl Name {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    #[must_use]
+    pub fn as_name(&self) -> NameRef<'_> {
+        NameRef(&self.0)
+    }
 }
 
 impl std::fmt::Display for Name {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NameRef<'a>(&'a str);
+
+impl<'a> NameRef<'a> {
+    #[must_use]
+    pub fn new(name: &'a str) -> Option<Self> {
+        let spaced = |c: char| c.is_whitespace() || c.is_control();
+        (!name.is_empty() && !name.contains(spaced)).then_some(NameRef(name))
+    }
+
+    #[must_use]
+    pub const fn from_static(name: &'static str) -> NameRef<'static> {
+        let bytes = name.as_bytes();
+        assert!(!bytes.is_empty(), "a static skill name is non-empty");
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            assert!(
+                byte >= b'!' && byte <= b'~',
+                "a static skill name is printable ASCII without whitespace"
+            );
+            at += 1;
+        }
+        NameRef(name)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+impl std::fmt::Display for NameRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
 }
 
@@ -173,11 +226,9 @@ fn listed(found: impl Iterator<Item = (String, Front)>) -> Vec<Skill> {
             continue;
         };
         if seen.insert(name.clone()) {
-            let shown = |c: char| if c.is_control() { ' ' } else { c };
-            let description = front.description.chars().map(shown).take(DESCRIPTION_CHARS);
             skills.push(Skill {
                 name,
-                description: description.collect(),
+                description: clean_description(&front.description),
                 runs: front.runs,
             });
         }
