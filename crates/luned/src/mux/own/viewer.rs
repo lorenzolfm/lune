@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
@@ -187,26 +188,40 @@ pub fn start<Told: FnMut(Seen) + Send + 'static>(
     }
 }
 
-pub async fn relayed(
-    said: impl Stream<Item = api::FromViewer> + Send + 'static,
-) -> Result<impl Stream<Item = Result<api::ToViewer, Status>> + Send + 'static, Status> {
-    let room = Room::relayed()?;
-    let socket = socket().map_err(|failure| Status::failed_precondition(failure.to_string()))?;
-    let unreached = |error: io::Error| Status::unavailable(unreached_at(&socket, &error));
-    let streams = match reached_at(&socket).await.map_err(unreached)? {
-        Reached::Matched(matched) => matched.streams(room),
-        Reached::Unreached => return Err(Status::unavailable("lune-mux does not run")),
-        Reached::Unmatched(unmatched) => return Err(Status::unavailable(unmatched.to_string())),
-    };
-    let heard = streams
-        .show(said)
-        .await
-        .map_err(|status| relayed_from_mux(&status))?;
-    Ok(heard.map(|heard| heard.map_err(|status| relayed_from_mux(&status))))
+#[derive(Debug)]
+pub(crate) enum Unrelayed {
+    Full(String),
+    Socket(String),
+    Unreached(String),
+    Mux(Status),
 }
 
-fn relayed_from_mux(status: &Status) -> Status {
-    Status::new(status.code(), refused(status).to_string())
+impl fmt::Display for Unrelayed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unrelayed::Full(why) | Unrelayed::Socket(why) | Unrelayed::Unreached(why) => {
+                f.write_str(why)
+            }
+            Unrelayed::Mux(status) => write!(f, "{}", refused(status)),
+        }
+    }
+}
+
+impl std::error::Error for Unrelayed {}
+
+pub(crate) async fn relayed(
+    said: impl Stream<Item = api::FromViewer> + Send + 'static,
+) -> Result<impl Stream<Item = Result<api::ToViewer, Status>> + Send + 'static, Unrelayed> {
+    let room = Room::relayed().map_err(|status| Unrelayed::Full(status.message().to_owned()))?;
+    let socket = socket().map_err(|failure| Unrelayed::Socket(failure.to_string()))?;
+    let unreached = |error: io::Error| Unrelayed::Unreached(unreached_at(&socket, &error));
+    let streams = match reached_at(&socket).await.map_err(unreached)? {
+        Reached::Matched(matched) => matched.streams(room),
+        Reached::Unreached => return Err(Unrelayed::Unreached("lune-mux does not run".to_owned())),
+        Reached::Unmatched(unmatched) => return Err(Unrelayed::Unreached(unmatched.to_string())),
+    };
+    let heard = streams.show(said).await.map_err(Unrelayed::Mux)?;
+    Ok(heard.map(|heard| heard.map_err(|status| Status::from(Unrelayed::Mux(status)))))
 }
 
 fn said_by_luned(status: &Status) -> String {
@@ -408,7 +423,7 @@ mod tests {
 
     use lune_domain::mux::TerminalKey;
     use tokio::sync::Semaphore;
-    use tonic::Code;
+    use tonic::{Code, Status};
 
     use super::{Framed, HeldCopy, relayed};
     use crate::mux::own::OwnMade;
@@ -528,6 +543,7 @@ mod tests {
         let Err(refused) = tasks.block_on(relayed(tokio_stream::empty())) else {
             panic!("a viewer past the most is relayed");
         };
+        let refused = Status::from(refused);
         assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
         let said = format!("at most {RELAYED_MAX} viewers");
         assert!(refused.message().contains(&said), "{}", refused.message());

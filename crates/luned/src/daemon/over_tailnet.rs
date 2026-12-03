@@ -4,6 +4,7 @@ use lune_domain::projects::Opens;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::Host;
+use super::status::{InvalidRequest, TailnetError};
 use crate::api::change_projects_request::Change;
 use crate::api::daemon_server::Daemon;
 use crate::api::{
@@ -22,13 +23,11 @@ use crate::mux::own::api::FromViewer;
 
 pub(super) struct OverTailnet(pub(super) Arc<Host>);
 
-fn unserved(call: &str) -> Status {
-    Status::permission_denied(format!(
-        "{call} is not served over the tailnet, only on this machine"
-    ))
+fn unserved(call: &str) -> TailnetError {
+    TailnetError::Unserved(call.to_owned())
 }
 
-fn served_change(change: Option<&Change>) -> Result<(), Status> {
+fn served_change(change: Option<&Change>) -> Result<(), TailnetError> {
     let unserved_change = |change: &str| Err(unserved(&format!("ChangeProjects {change}")));
     match change {
         Some(
@@ -55,11 +54,11 @@ fn served_change(change: Option<&Change>) -> Result<(), Status> {
     }
 }
 
-fn served_opens(opens: Option<&api::Opens>) -> Result<(), Status> {
+fn served_opens(opens: Option<&api::Opens>) -> Result<(), TailnetError> {
     let Some(opens) = opens else {
         return Err(unserved("MakeWorktree that opens nothing, and so a shell"));
     };
-    let unopenable = |why: String| Status::invalid_argument(format!("opens: {why}"));
+    let unopenable = |why: String| TailnetError::Invalid(InvalidRequest::field("opens", why));
     match Opens::of_api(Some(opens.clone())).map_err(unopenable)? {
         Opens::Agent(_) => Ok(()),
         Opens::Shell => Err(unserved("MakeWorktree that opens a shell")),
@@ -67,7 +66,7 @@ fn served_opens(opens: Option<&api::Opens>) -> Result<(), Status> {
     }
 }
 
-fn served_said(said: &FromViewer) -> Result<(), Status> {
+fn served_said(said: &FromViewer) -> Result<(), TailnetError> {
     use crate::mux::own::api::Typed as Said;
     use crate::mux::own::api::from_viewer::Event;
     use crate::mux::own::api::typed::Event as Typed;
@@ -106,7 +105,7 @@ impl Daemon for OverTailnet {
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
         if request.get_ref().review_only {
-            return Err(unserved("Ask review_only"));
+            return Err(unserved("Ask review_only").into());
         }
         Daemon::ask(&*self.0, request).await
     }
@@ -115,7 +114,7 @@ impl Daemon for OverTailnet {
         &self,
         _: Request<AskReviewRequest>,
     ) -> Result<Response<Self::AskReviewStream>, Status> {
-        Err(unserved("AskReview"))
+        Err(unserved("AskReview").into())
     }
 
     async fn change_projects(
@@ -151,7 +150,7 @@ impl Daemon for OverTailnet {
         &self,
         _: Request<ReadDiffRequest>,
     ) -> Result<Response<Self::ReadDiffStream>, Status> {
-        Err(unserved("ReadDiff"))
+        Err(unserved("ReadDiff").into())
     }
 
     async fn make_worktree(
@@ -195,7 +194,7 @@ impl Daemon for OverTailnet {
         request: Request<api::WatchRequest>,
     ) -> Result<Response<api::Host>, Status> {
         if request.get_ref().kept.is_some() {
-            return Err(unserved("Watch as a daemon"));
+            return Err(unserved("Watch as a daemon").into());
         }
         Daemon::watch(&*self.0, request).await
     }
@@ -211,79 +210,79 @@ impl Daemon for OverTailnet {
         &self,
         _: Request<api::WatchLocalChangesRequest>,
     ) -> Result<Response<api::WatchLocalResponse>, Status> {
-        Err(unserved("WatchLocalChanges"))
+        Err(unserved("WatchLocalChanges").into())
     }
 
     async fn info(&self, _: Request<()>) -> Result<Response<InfoResponse>, Status> {
-        Err(unserved("Info"))
+        Err(unserved("Info").into())
     }
 
     async fn list_agents(&self, _: Request<()>) -> Result<Response<ListAgentsResponse>, Status> {
-        Err(unserved("ListAgents"))
+        Err(unserved("ListAgents").into())
     }
 
     async fn list_skills(
         &self,
         _: Request<ListSkillsRequest>,
     ) -> Result<Response<ListSkillsResponse>, Status> {
-        Err(unserved("ListSkills"))
+        Err(unserved("ListSkills").into())
     }
 
     async fn keep_checks(
         &self,
         _: Request<KeepChecksRequest>,
     ) -> Result<Response<Self::KeepChecksStream>, Status> {
-        Err(unserved("KeepChecks"))
+        Err(unserved("KeepChecks").into())
     }
 
     async fn keep_printed(
         &self,
         _: Request<KeepPrintedRequest>,
     ) -> Result<Response<KeepPrintedResponse>, Status> {
-        Err(unserved("KeepPrinted"))
+        Err(unserved("KeepPrinted").into())
     }
 
     async fn list_repositories(
         &self,
         _: Request<ListRepositoriesRequest>,
     ) -> Result<Response<ListRepositoriesResponse>, Status> {
-        Err(unserved("ListRepositories"))
+        Err(unserved("ListRepositories").into())
     }
 
     async fn list_contents(
         &self,
         _: Request<ListContentsRequest>,
     ) -> Result<Response<ListContentsResponse>, Status> {
-        Err(unserved("ListContents"))
+        Err(unserved("ListContents").into())
     }
 
     async fn transcript_ends(
         &self,
         _: Request<TranscriptEndsRequest>,
     ) -> Result<Response<TranscriptEndsResponse>, Status> {
-        Err(unserved("TranscriptEnds"))
+        Err(unserved("TranscriptEnds").into())
     }
 
     async fn paste(&self, _: Request<PasteRequest>) -> Result<Response<Self::PasteStream>, Status> {
-        Err(unserved("Paste"))
+        Err(unserved("Paste").into())
     }
 
     async fn keep_image(
         &self,
         _: Request<Streaming<KeepImageRequest>>,
     ) -> Result<Response<Self::KeepImageStream>, Status> {
-        Err(unserved("KeepImage"))
+        Err(unserved("KeepImage").into())
     }
 
     async fn say(&self, _: Request<SayRequest>) -> Result<Response<()>, Status> {
-        Err(unserved("Say"))
+        Err(unserved("Say").into())
     }
 
     async fn show(
         &self,
         _: Request<Streaming<ShowRequest>>,
     ) -> Result<Response<Self::ShowStream>, Status> {
-        Err(unserved("Show"))
+        Err(unserved("Show").into())
     }
 
     async fn frames(
@@ -305,14 +304,14 @@ impl Daemon for OverTailnet {
         &self,
         _: Request<ListResumeRequest>,
     ) -> Result<Response<ListResumeResponse>, Status> {
-        Err(unserved("ListResume"))
+        Err(unserved("ListResume").into())
     }
 
     async fn reload_resume(
         &self,
         _: Request<ReloadResumeRequest>,
     ) -> Result<Response<ReloadResumeResponse>, Status> {
-        Err(unserved("ReloadResume"))
+        Err(unserved("ReloadResume").into())
     }
 
     async fn start_flow(
@@ -340,7 +339,7 @@ impl Daemon for OverTailnet {
         &self,
         _: Request<HardwareRequest>,
     ) -> Result<Response<HardwareResponse>, Status> {
-        Err(unserved("Hardware"))
+        Err(unserved("Hardware").into())
     }
 }
 
@@ -353,8 +352,8 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use tokio::net::{UnixListener, UnixStream};
     use tokio_stream::wrappers::UnixListenerStream;
-    use tonic::Code;
     use tonic::transport::{Endpoint, Server, Uri};
+    use tonic::{Code, Status};
     use tower::service_fn;
 
     use super::{Host, OverTailnet, served_change, served_opens, served_said};
@@ -414,7 +413,7 @@ mod tests {
             ("with no change", None),
         ];
         for (named, change) in unserved {
-            let refused = served_change(change.as_ref()).unwrap_err();
+            let refused = Status::from(served_change(change.as_ref()).unwrap_err());
             assert_eq!(refused.code(), Code::PermissionDenied, "{named}");
             let message = format!(
                 "ChangeProjects {named} is not served over the tailnet, only on this machine"
@@ -444,7 +443,7 @@ mod tests {
             ("that opens nothing, and so a shell", None),
         ];
         for (named, opens) in unserved {
-            let refused = served_opens(opens.as_ref()).unwrap_err();
+            let refused = Status::from(served_opens(opens.as_ref()).unwrap_err());
             assert_eq!(refused.code(), Code::PermissionDenied, "{named}");
             let message = format!(
                 "MakeWorktree {named} is not served over the tailnet, only on this machine"
@@ -459,7 +458,7 @@ mod tests {
             ),
         ];
         for (opens, message) in unread {
-            let refused = served_opens(Some(&opens)).unwrap_err();
+            let refused = Status::from(served_opens(Some(&opens)).unwrap_err());
             assert_eq!(
                 (refused.code(), refused.message()),
                 (Code::InvalidArgument, message)
@@ -499,7 +498,7 @@ mod tests {
             ),
         ];
         for (named, said) in unserved {
-            let refused = served_said(&said).unwrap_err();
+            let refused = Status::from(served_said(&said).unwrap_err());
             assert_eq!(refused.code(), Code::PermissionDenied, "{named}");
             let message = format!(
                 "Frames typing {named} is not served over the tailnet, only on this machine"

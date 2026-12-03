@@ -290,6 +290,24 @@ impl Failed {
     }
 }
 
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Failed::NotKept(why)
+            | Failed::Nests(why)
+            | Failed::Stale(why)
+            | Failed::Refused(why)
+            | Failed::Unwritten(why)
+            | Failed::Unclosed(why)
+            | Failed::Unopened(why)
+            | Failed::Gone(why) => f.write_str(why),
+            Failed::KeptUntold => f.write_str("it is kept, but the daemon's core has stopped"),
+        }
+    }
+}
+
+impl std::error::Error for Failed {}
+
 impl Store {
     pub fn open(kept: Result<Lock, String>, core: SyncSender<Command>) -> io::Result<Store> {
         let (keeping, held) = match kept {

@@ -30,10 +30,10 @@ use tokio::time::{timeout, timeout_at};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::transport::Server;
-use tonic::{Code, Request, Response, Status, Streaming};
+use tonic::{Request, Response, Status, Streaming};
 use tower::layer::layer_fn;
 
-use crate::answers::{self, Answer, Runs, Unanswered};
+use crate::answers::{self, Answer, Runs};
 use crate::api::change_projects_request::{self, AddWorktree};
 use crate::api::daemon_server::{Daemon, DaemonServer};
 use crate::api::keep_checks_response::{self, Failed as FailedCheck};
@@ -64,9 +64,8 @@ use crate::folder::{self, Folder, LOCK, Refusal};
 use crate::hardware;
 use crate::images::{self, Keeping, Size};
 use crate::issues::{self, Filing, Remote, Unfiled};
-use crate::layouts::{self, Root, Rooted, Unrooted};
+use crate::layouts::{self, Root, Rooted};
 use crate::links::{self, Branch, Doings, Of, Pasted, Telling, Unready};
-use crate::mux::Failure;
 use crate::mux::own::api::{FromViewer, ToViewer};
 use crate::mux::own::viewer;
 use crate::panics::Hooked;
@@ -80,15 +79,20 @@ use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agent, agy, changes, checks, claude, claude_status, client, codex, devices, eza, fetches,
-    flows, git, github, keeps, log, machine, owns, pi, printed, program, projects, release, remote,
+    agent, agy, checks, claude, claude_status, client, codex, devices, eza, fetches, flows, git,
+    github, keeps, log, machine, owns, pi, printed, program, projects, release, remote,
     repositories, skills, state, tailnet, topics, watch, work,
 };
 
 mod over_tailnet;
+pub(crate) mod status;
 mod watching;
 
 use over_tailnet::OverTailnet;
+use status::{
+    BridgeError, ChangeError, CoreError, DaemonError, HoldersError, InternalError, InvalidRequest,
+    Refused, RootError, TailnetError, UnsentBridge, WorktreeUnopened,
+};
 use watching::{Counted, Waits, Watching};
 
 pub const LISTENING: lune_protocol::ReadyPrefix =
@@ -134,7 +138,8 @@ const RUNS_IN_ON: &str = "runs_in names a terminal of this machine, and on names
 
 const STEPS_WAITING: usize = 64;
 
-const UNTALKED: &str = "the turn ended with no answer, as the daemon's runner of it failed";
+pub(super) const UNTALKED: &str =
+    "the turn ended with no answer, as the daemon's runner of it failed";
 
 const IN_FLIGHT: u32 = 128 * 1024;
 
@@ -654,13 +659,13 @@ enum ClientWaiter {
 }
 
 impl ClientWaiter {
-    fn parse(said: i32) -> Result<Self, Status> {
+    fn parse(said: i32) -> Result<Self, InvalidRequest> {
         match api::ClientWaiter::try_from(said) {
             Ok(api::ClientWaiter::Client) => Ok(ClientWaiter::Client),
             Ok(api::ClientWaiter::Window) => Ok(ClientWaiter::Window),
             Ok(api::ClientWaiter::Stays) => Ok(ClientWaiter::Stays),
             Ok(api::ClientWaiter::Unspecified) | Err(_) => {
-                Err(Status::invalid_argument("waiter: unknown watch waiter"))
+                Err(InvalidRequest::new("waiter: unknown watch waiter"))
             }
         }
     }
@@ -673,12 +678,12 @@ enum Waiter {
 }
 
 impl Waiter {
-    fn parse_legacy(request: &api::WatchRequest) -> Result<Self, Status> {
+    fn parse_legacy(request: &api::WatchRequest) -> Result<Self, InvalidRequest> {
         match (request.kept, request.shown) {
             (None, false) => Ok(Waiter::Client(ClientWaiter::Client)),
             (None, true) => Ok(Waiter::Client(ClientWaiter::Window)),
             (Some(false), false) => Ok(Waiter::Daemon(Standing::Idle)),
-            (Some(false), true) => Err(Status::invalid_argument(
+            (Some(false), true) => Err(InvalidRequest::new(
                 "a daemon cannot be both idle and showing a window",
             )),
             (Some(true), false) => Ok(Waiter::Daemon(Standing::Kept)),
@@ -724,7 +729,7 @@ impl Daemon for Host {
     }
 
     async fn list_agents(&self, _: Request<()>) -> Result<Response<ListAgentsResponse>, Status> {
-        self.ask(Command::List).await.map(Response::new)
+        Ok(Response::new(self.ask(Command::List).await?))
     }
 
     async fn watch(
@@ -739,7 +744,7 @@ impl Daemon for Host {
                     .after
                     .map(HostVersion::of_api)
                     .transpose()
-                    .map_err(|why| Status::invalid_argument(format!("after: {why}")))?;
+                    .map_err(|why| InvalidRequest::field("after", why))?;
                 self.watch_all(waiter, after)
                     .await?
                     .into_snapshot()
@@ -750,7 +755,7 @@ impl Daemon for Host {
                     .after
                     .map(LocalVersion::of_legacy_api)
                     .transpose()
-                    .map_err(|why| Status::invalid_argument(format!("after: {why}")))?;
+                    .map_err(|why| InvalidRequest::field("after", why))?;
                 self.watch_local(standing, after)
                     .await?
                     .into_snapshot()
@@ -770,7 +775,7 @@ impl Daemon for Host {
             .after
             .map(HostVersion::of_api)
             .transpose()
-            .map_err(|why| Status::invalid_argument(format!("after: {why}")))?;
+            .map_err(|why| InvalidRequest::field("after", why))?;
         let response = match self.watch_all(waiter, after).await? {
             WatchAnswer::Changed(snapshot) => {
                 api::WatchResponse::host(snapshot.version(), snapshot.to_api(self.machine))
@@ -786,12 +791,12 @@ impl Daemon for Host {
     ) -> Result<Response<api::WatchLocalResponse>, Status> {
         let request = request.into_inner();
         let standing = Standing::parse_api(request.standing)
-            .map_err(|why| Status::invalid_argument(format!("standing: {why}")))?;
+            .map_err(|why| InvalidRequest::field("standing", why))?;
         let after = request
             .after
             .map(LocalVersion::of_api)
             .transpose()
-            .map_err(|why| Status::invalid_argument(format!("after: {why}")))?;
+            .map_err(|why| InvalidRequest::field("after", why))?;
         let response = match self.watch_local(standing, after).await? {
             WatchAnswer::Changed(snapshot) => api::WatchLocalResponse::host(
                 snapshot.version(),
@@ -818,11 +823,11 @@ impl Daemon for Host {
             };
             return daemon.list_skills(asked).await;
         }
-        let harness = Harness::said(harness)
-            .map_err(|why| Status::invalid_argument(format!("harness: {why}")))?;
-        let found = task::spawn_blocking(move || skills::found_in(&dir, harness)).await;
-        let found = found.map_err(|error| unfinished(&error))?;
-        let skills = found.map_err(Status::failed_precondition)?;
+        let harness =
+            Harness::said(harness).map_err(|why| InvalidRequest::field("harness", why))?;
+        let skills = blocking(move || skills::found_in(&dir, harness))
+            .await?
+            .map_err(Refused::new)?;
         let skill = |skills::Skill {
                          name,
                          description,
@@ -844,8 +849,8 @@ impl Daemon for Host {
         request: Request<KeepChecksRequest>,
     ) -> Result<Response<Self::KeepChecksStream>, Status> {
         let KeepChecksRequest { on, url } = request.into_inner();
-        let page = checks::PullPage::parse(&url)
-            .map_err(|why| Status::invalid_argument(format!("url: {why}")))?;
+        let page =
+            checks::PullPage::parse(&url).map_err(|why| InvalidRequest::field("url", why))?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let answer = daemon
                 .keep_checks(KeepChecksRequest { on: None, url })
@@ -853,8 +858,8 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer.into_inner())));
         }
         let answer = late(move || {
-            let kept = checks::kept_failing(&page).map_err(Status::failed_precondition)?;
-            Ok(kept_checks(kept))
+            let kept = checks::kept_failing(&page).map_err(Refused::new)?;
+            Ok::<_, Refused>(kept_checks(kept))
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -869,17 +874,16 @@ impl Daemon for Host {
             typed,
         } = request.into_inner();
         let (terminal, _) = terminal_named(terminal)?;
-        let typed = Said::new(typed).ok_or_else(|| Status::invalid_argument("typed: nothing"))?;
+        let typed = Said::new(typed).ok_or_else(|| InvalidRequest::new("typed: nothing"))?;
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .keep_printed(printed::asked(None, terminal, &typed))
                 .await;
         }
-        let kept = task::spawn_blocking(move || printed::kept_in(terminal, &typed)).await;
-        let kept = kept.map_err(|error| unfinished(&error))?;
-        Ok(Response::new(
-            kept.map_err(Status::failed_precondition)?.to_api(),
-        ))
+        let kept = blocking(move || printed::kept_in(terminal, &typed))
+            .await?
+            .map_err(Refused::new)?;
+        Ok(Response::new(kept.to_api()))
     }
 
     async fn list_repositories(
@@ -892,12 +896,11 @@ impl Daemon for Host {
                 .list_repositories(ListRepositoriesRequest { on: None })
                 .await;
         }
-        let found = task::spawn_blocking(repositories::found).await;
         let repositories::Found {
             repositories,
             owned,
             unread,
-        } = found.map_err(|error| unfinished(&error))?;
+        } = blocking(repositories::found).await?;
         let repository = |it: repositories::Repository| Repository {
             path: it.path().as_str().to_owned(),
         };
@@ -928,9 +931,9 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let listed = task::spawn_blocking(move || eza::listed(&dir)).await;
-        let listed = listed.map_err(|error| unfinished(&error))?;
-        let listed = listed.map_err(Status::failed_precondition)?;
+        let listed = blocking(move || eza::listed(&dir))
+            .await?
+            .map_err(Refused::new)?;
         Ok(Response::new(ListContentsResponse { listed }))
     }
 
@@ -944,11 +947,8 @@ impl Daemon for Host {
         }
         let (key, asked) = terminal_named(terminal)?;
         let runs = self.runs_in(&asked).await;
-        let waiting = task::spawn_blocking(move || answers::waiting(key, &runs));
-        let waiting = waiting.await.map_err(|error| unfinished(&error))?;
-        waiting
-            .map(Response::new)
-            .map_err(|failure| unanswered(&Unanswered::Unreached(failure)))
+        let waiting = blocking(move || answers::waiting(key, &runs)).await??;
+        Ok(Response::new(waiting))
     }
 
     async fn answer(&self, request: Request<AnswerRequest>) -> Result<Response<()>, Status> {
@@ -969,13 +969,10 @@ impl Daemon for Host {
                 .await;
         }
         let (key, asked) = terminal_named(terminal)?;
-        let answer = Answer::of(shown, answer).map_err(Status::invalid_argument)?;
+        let answer = Answer::of(shown, answer).map_err(InvalidRequest::new)?;
         let runs = self.runs_in(&asked).await;
-        let answered = task::spawn_blocking(move || answers::answer(key, &runs, answer));
-        let answered = answered.await.map_err(|error| unfinished(&error))?;
-        answered
-            .map(Response::new)
-            .map_err(|refused| unanswered(&refused))
+        blocking(move || answers::answer(key, &runs, answer)).await??;
+        Ok(Response::new(()))
     }
 
     async fn transcript_ends(
@@ -983,15 +980,14 @@ impl Daemon for Host {
         request: Request<TranscriptEndsRequest>,
     ) -> Result<Response<TranscriptEndsResponse>, Status> {
         let TranscriptEndsRequest { on, ids, share } = request.into_inner();
-        let reading = Reading::of(&ids, share).map_err(Status::invalid_argument)?;
+        let reading = Reading::of(&ids, share).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon.transcript_ends(reading.asked(None)).await;
         }
         let folders = self.folders.clone();
         let agents = self.ask(Command::AllAgents).await?;
         let runs_in = transcripts::RunsIn::of(&agents);
-        let read = task::spawn_blocking(move || reading.ends(&folders, &runs_in)).await;
-        let read = read.map_err(|error| unfinished(&error))?;
+        let read = blocking(move || reading.ends(&folders, &runs_in)).await?;
         let mut ends = HashMap::with_capacity(read.len());
         let mut typed_ends = HashMap::with_capacity(read.len());
         let mut unread = HashMap::new();
@@ -1019,7 +1015,7 @@ impl Daemon for Host {
     type AskStream = Counted<Result<AskResponse, Status>>;
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
-        let (on, asked) = Asked::of(request.into_inner()).map_err(Status::invalid_argument)?;
+        let (on, asked) = Asked::of(request.into_inner()).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let steps = daemon.ask(asked.asked(None)).await?.into_inner();
             return Ok(Response::new(self.counted(steps)));
@@ -1028,7 +1024,7 @@ impl Daemon for Host {
         if let Some(session) = asked.resumed() {
             self.ask_sessions
                 .check_resume(session, mode)
-                .map_err(Status::failed_precondition)?;
+                .map_err(Refused::new)?;
         }
         let sessions = Arc::clone(&self.ask_sessions);
         let steps = talked(sessions, mode, move |wanted, hear| asked.talk(wanted, hear));
@@ -1041,8 +1037,7 @@ impl Daemon for Host {
         &self,
         request: Request<AskReviewRequest>,
     ) -> Result<Response<Self::AskReviewStream>, Status> {
-        let (on, asked) =
-            ReviewAsk::of_api(request.into_inner()).map_err(Status::invalid_argument)?;
+        let (on, asked) = ReviewAsk::of_api(request.into_inner()).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let steps = daemon.ask_review(asked.to_api(None)).await?.into_inner();
             return Ok(Response::new(self.counted(steps)));
@@ -1050,7 +1045,7 @@ impl Daemon for Host {
         if let Some(session) = asked.resumed() {
             self.ask_sessions
                 .check_resume(session, AskMode::Review)
-                .map_err(Status::failed_precondition)?;
+                .map_err(Refused::new)?;
         }
         let sessions = Arc::clone(&self.ask_sessions);
         let asked = Asked::from(asked);
@@ -1064,8 +1059,8 @@ impl Daemon for Host {
 
     async fn say(&self, request: Request<SayRequest>) -> Result<Response<()>, Status> {
         let say = request.into_inner().say.and_then(|say| say.does);
-        let say = say.ok_or_else(|| Status::invalid_argument("it says nothing to do"))?;
-        let said = ToSay::parse(say).map_err(Status::invalid_argument)?;
+        let say = say.ok_or_else(|| InvalidRequest::new("it says nothing to do"))?;
+        let said = ToSay::parse(say).map_err(InvalidRequest::new)?;
         let at = SystemTime::now();
         self.ask(|answer| Command::Say { said, at, answer }).await?;
         Ok(Response::new(()))
@@ -1076,9 +1071,8 @@ impl Daemon for Host {
         request: Request<PasteRequest>,
     ) -> Result<Response<Self::PasteStream>, Status> {
         let (on, telling, pasted) =
-            Pasted::of(request.into_inner()).map_err(Status::invalid_argument)?;
-        let unasked = |why: Status| Status::failed_precondition(why.message());
-        if let Some(mut daemon) = self.bridged(on).await.map_err(unasked)? {
+            Pasted::of(request.into_inner()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let answer = daemon
                 .paste(pasted.asked(None, telling))
                 .await?
@@ -1087,9 +1081,7 @@ impl Daemon for Host {
         }
         let holders = holders(&self.host_local().await?.into_local().projects)?;
         let answer = match telling {
-            Telling::Quiet => {
-                late(move || pasted.answer(&holders, &Doings::quiet()).map_err(unready))
-            }
+            Telling::Quiet => late(move || pasted.answer(&holders, &Doings::quiet())),
             Telling::Doing => late_telling(move |tell| {
                 let doings = Doings::telling(move |doing| {
                     tell(PasteResponse {
@@ -1097,7 +1089,7 @@ impl Daemon for Host {
                         ..PasteResponse::default()
                     });
                 });
-                pasted.answer(&holders, &doings).map_err(unready)
+                pasted.answer(&holders, &doings)
             }),
         };
         Ok(Response::new(self.counted(answer)))
@@ -1118,8 +1110,8 @@ impl Daemon for Host {
         let local = self.host_local().await?.into_local();
         let answer = late(move || {
             let occupied = || Occupied::of(&local, Lunes::running()?);
-            let planned = prunes::plan(&dir, occupied).map_err(Status::failed_precondition)?;
-            Ok(PrunesResponse::from(planned.plan()))
+            let planned = prunes::plan(&dir, occupied).map_err(Refused::new)?;
+            Ok::<_, Refused>(PrunesResponse::from(planned.plan()))
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1145,7 +1137,7 @@ impl Daemon for Host {
             .into_iter()
             .map(prunes::Deleting::try_from)
             .collect::<Result<_, _>>()
-            .map_err(Status::invalid_argument)?;
+            .map_err(InvalidRequest::new)?;
         let core = self.core.clone();
         let answer = late(move || {
             let occupied = || {
@@ -1154,9 +1146,9 @@ impl Daemon for Host {
                     .into_local();
                 Occupied::of(&local, Lunes::running()?)
             };
-            let pruned = prunes::deleted_as_agreed(&dir, &agreed, occupied)
-                .map_err(Status::failed_precondition)?;
-            Ok(PruneResponse::from(&pruned))
+            let pruned =
+                prunes::deleted_as_agreed(&dir, &agreed, occupied).map_err(Refused::new)?;
+            Ok::<_, Refused>(PruneResponse::from(&pruned))
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1169,7 +1161,7 @@ impl Daemon for Host {
     ) -> Result<Response<Self::RebaseStream>, Status> {
         let RebaseRequest { on, dir, branch } = request.into_inner();
         let dir = directory("dir", dir)?;
-        let unnamed = || Status::invalid_argument("branch: it names no branch");
+        let unnamed = || InvalidRequest::new("branch: it names no branch");
         let branch = branch
             .map(|branch| Said::new(branch).ok_or_else(unnamed))
             .transpose()?;
@@ -1221,8 +1213,8 @@ impl Daemon for Host {
                     rebases::StatusRefresh::Stale
                 }
             };
-            let rebased = attempt.outcome.map_err(rebases::Unrebased::status)?;
-            Ok(rebased.to_api_with(refresh))
+            let rebased = attempt.outcome?;
+            Ok::<_, rebases::Unrebased>(rebased.to_api_with(refresh))
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1233,13 +1225,12 @@ impl Daemon for Host {
         &self,
         request: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
-        let (on, filing) = Filing::of(request.into_inner()).map_err(Status::invalid_argument)?;
-        let unreached = |status: Status| Unfiled::Refused(status.message().to_owned()).status();
-        if let Some(mut daemon) = self.bridged(on).await.map_err(unreached)? {
+        let (on, filing) = Filing::of(request.into_inner()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let answer = daemon.file_issue(filing.asked(None)).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let answer = late(move || Ok(filing.file().map_err(Unfiled::status)?.answer()));
+        let answer = late(move || Ok::<_, Unfiled>(filing.file()?.answer()));
         Ok(Response::new(self.counted(answer)))
     }
 
@@ -1256,9 +1247,9 @@ impl Daemon for Host {
             };
             return daemon.issue_repositories(request).await;
         }
-        let listed = task::spawn_blocking(move || issues::remotes(&dir)).await;
-        let listed = listed.map_err(|error| unfinished(&error))?;
-        let remotes = listed.map_err(Status::failed_precondition)?;
+        let remotes = blocking(move || issues::remotes(&dir))
+            .await?
+            .map_err(Refused::new)?;
         let repositories = remotes.into_iter().map(Remote::answer).collect();
         Ok(Response::new(IssueRepositoriesResponse { repositories }))
     }
@@ -1278,7 +1269,7 @@ impl Daemon for Host {
             asked,
         }) = heard.message().await?
         else {
-            return Err(Status::invalid_argument("the first word is no hello"));
+            return Err(InvalidRequest::new("the first word is no hello").into());
         };
         let Hello {
             worktree,
@@ -1288,7 +1279,7 @@ impl Daemon for Host {
             on,
         } = hello;
         if on.is_some() && runs_in.is_some() {
-            return Err(Status::invalid_argument(RUNS_IN_ON));
+            return Err(InvalidRequest::new(RUNS_IN_ON).into());
         }
         if let Some((mut daemon, permit)) = self.bridged_held(on).await? {
             let hello = Hello {
@@ -1311,15 +1302,19 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(held)));
         }
         let asked_number = crate::AskNumber::of(asked);
-        let worktree = layouts::id("worktree", worktree).map(WorktreeId::new);
-        let worktree = worktree.map_err(Status::invalid_argument)?;
-        let size = layouts::size_of(size).map_err(Status::invalid_argument)?;
-        let runs_in = runs_in.as_ref().map(TerminalKey::of).transpose();
-        let runs_in = runs_in.map_err(|why| Status::invalid_argument(format!("runs_in: {why}")))?;
+        let worktree = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let size = layouts::size_of(size).map_err(InvalidRequest::new)?;
+        let runs_in = runs_in
+            .as_ref()
+            .map(TerminalKey::of)
+            .transpose()
+            .map_err(|why| InvalidRequest::field("runs_in", why))?;
         let (out, answers) = tokio::sync::mpsc::channel(layouts::ANSWERS_MAX);
         let layouts = self.layouts.clone();
-        let came = task::spawn_blocking(move || {
-            let came = |answer| layouts::Command::Came {
+        let client = blocking(move || {
+            ask_layouts(&layouts, |answer| layouts::Command::Came {
                 worktree,
                 size,
                 runs_in,
@@ -1327,11 +1322,9 @@ impl Daemon for Host {
                 asked_number,
                 out,
                 answer,
-            };
-            layouts::ask(&layouts, came)
-        });
-        let came = came.await.map_err(|error| unfinished(&error))?;
-        let client = came.ok_or_else(|| Status::unavailable("the layouts have stopped"))??;
+            })
+        })
+        .await???;
         let layouts = self.layouts.clone();
         tokio::spawn(async move {
             loop {
@@ -1387,18 +1380,15 @@ impl Daemon for Host {
         request: Request<ChangeProjectsRequest>,
     ) -> Result<Response<ChangeProjectsResponse>, Status> {
         let ChangeProjectsRequest { on, change } = request.into_inner();
-        let unsent = |unreached: Status| changes::unsent(&unreached);
-        if let Some(mut daemon) = self.bridged(on).await.map_err(unsent)? {
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .change_projects(ChangeProjectsRequest { on: None, change })
                 .await;
         }
-        let change = change.ok_or_else(|| Status::invalid_argument("it says nothing to change"))?;
+        let change = change.ok_or_else(|| InvalidRequest::new("it says nothing to change"))?;
         let layouts = self.layouts.clone();
-        let changed = task::spawn_blocking(move || change_answered(&layouts, change));
-        Ok(Response::new(
-            changed.await.map_err(|error| unfinished(&error))??,
-        ))
+        let changed = blocking(move || change_answered(&layouts, change)).await??;
+        Ok(Response::new(changed))
     }
 
     type MakeWorktreeStream = Counted<Result<MakeWorktreeResponse, Status>>;
@@ -1413,8 +1403,7 @@ impl Daemon for Host {
             branch,
             opens,
         } = request.into_inner();
-        let unnamed = || Status::invalid_argument("project: no id is 0");
-        let project = ProjectId::of(project).ok_or_else(unnamed)?;
+        let project = ProjectId::of(project).ok_or_else(|| InvalidRequest::zero_id("project"))?;
         let branch = asked_branch(&branch)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let (project, branch) = (project.get(), branch.as_str().to_owned());
@@ -1427,29 +1416,23 @@ impl Daemon for Host {
             let answer = daemon.make_worktree(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let unopenable = |why: String| Status::invalid_argument(format!("opens: {why}"));
+        let unopenable = |why: String| InvalidRequest::field("opens", why);
         let opens = match opens {
             None => Opens::Shell,
             opens @ Some(_) => Opens::of_api(opens).map_err(unopenable)?,
         };
         let agent_asked = matches!(opens, Opens::Agent(_));
         let layouts = self.layouts.clone();
-        let answer = late(move || {
+        let answer = late(move || -> Result<_, DaemonError> {
             let root = match rooted(&layouts, project)? {
                 Root::Clone(root) => root,
                 Root::Folder { name, .. } => {
                     let one = folder_has_one_worktree(name.as_str());
-                    return Err(Status::failed_precondition(one));
+                    return Err(Refused::new(one).into());
                 }
             };
             let of = Of::Branch(branch);
-            let folder = links::worktree(root.as_str(), &of).map_err(branch_unready)?;
-            let unopened = |status: Status| {
-                let why = status.message();
-                Status::aborted(format!(
-                    "{folder} is {of}'s worktree, and it is not opened: {why}"
-                ))
-            };
+            let folder = links::worktree(root.as_str(), &of).map_err(Unready::for_branch)?;
             let (project, opens) = (project.get(), Some(opens.to_api()));
             let add = AddWorktree {
                 project,
@@ -1458,7 +1441,12 @@ impl Daemon for Host {
                 opens,
             };
             let add = change_projects_request::Change::AddWorktree(add);
-            let Changed { outcome, .. } = change_made(&layouts, add).map_err(unopened)?;
+            let Changed { outcome, .. } =
+                change_made(&layouts, add).map_err(|error| WorktreeUnopened {
+                    folder: folder.to_string(),
+                    of,
+                    why: error.to_string(),
+                })?;
             let landed = match outcome {
                 Outcome::Worktree { worktree, .. } if agent_asked => {
                     Landed::Started(worktree.get())
@@ -1481,8 +1469,7 @@ impl Daemon for Host {
         request: Request<ListWorkRequest>,
     ) -> Result<Response<Self::ListWorkStream>, Status> {
         let ListWorkRequest { on, project } = request.into_inner();
-        let unnamed = || Status::invalid_argument("project: no id is 0");
-        let project = ProjectId::of(project).ok_or_else(unnamed)?;
+        let project = ProjectId::of(project).ok_or_else(|| InvalidRequest::zero_id("project"))?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let asked = ListWorkRequest {
                 on: None,
@@ -1492,11 +1479,9 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer)));
         }
         let (layouts, listings) = (self.layouts.clone(), Arc::clone(&self.listings));
-        let answer = late(move || {
+        let answer = late(move || -> Result<_, DaemonError> {
             let root = rooted(&layouts, project)?;
-            let listed = listings
-                .list(root.dir())
-                .map_err(Status::failed_precondition)?;
+            let listed = listings.list(root.dir()).map_err(Refused::new)?;
             Ok(listed.answer())
         });
         Ok(Response::new(self.counted(answer)))
@@ -1509,8 +1494,8 @@ impl Daemon for Host {
         request: Request<ReadDiffRequest>,
     ) -> Result<Response<Self::ReadDiffStream>, Status> {
         let ReadDiffRequest { on, worktree } = request.into_inner();
-        let unnamed = || Status::invalid_argument("worktree: no id is 0");
-        let worktree = WorktreeId::of(worktree).ok_or_else(unnamed)?;
+        let worktree =
+            WorktreeId::of(worktree).ok_or_else(|| InvalidRequest::zero_id("worktree"))?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let asked = ReadDiffRequest {
                 on: None,
@@ -1520,9 +1505,9 @@ impl Daemon for Host {
             return Ok(Response::new(self.counted(answer)));
         }
         let layouts = self.layouts.clone();
-        let answer = late(move || {
+        let answer = late(move || -> Result<_, DaemonError> {
             let Rooted { dir, .. } = worktree_folder(&layouts, worktree)?;
-            let out = git::patch(&dir).map_err(Status::failed_precondition)?;
+            let out = git::patch(&dir).map_err(Refused::new)?;
             Ok(out.into_api())
         });
         Ok(Response::new(self.counted(answer)))
@@ -1537,11 +1522,11 @@ impl Daemon for Host {
             part: Some(Part::Image(Image { on, size })),
         }) = parts.message().await?
         else {
-            return Err(Status::invalid_argument(
-                "the first part does not say what the image is",
-            ));
+            return Err(
+                InvalidRequest::new("the first part does not say what the image is").into(),
+            );
         };
-        let size = Size::new(size).map_err(Status::invalid_argument)?;
+        let size = Size::new(size).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let image = Image {
                 on: None,
@@ -1560,7 +1545,7 @@ impl Daemon for Host {
         let answer = late(move || {
             let kept = kept_image(&handle, parts, size);
             kept.map(|path| KeepImageResponse { path })
-                .map_err(Status::failed_precondition)
+                .map_err(Refused::new)
         });
         Ok(Response::new(self.counted(answer)))
     }
@@ -1571,10 +1556,7 @@ impl Daemon for Host {
     ) -> Result<Response<ListResumeResponse>, Status> {
         let ListResumeRequest { on, terminal_id } = request.into_inner();
         let terminal_id = terminal_id
-            .map(|id| {
-                NonZeroU32::new(id)
-                    .ok_or_else(|| Status::invalid_argument("terminal_id: no id is 0"))
-            })
+            .map(|id| NonZeroU32::new(id).ok_or_else(|| InvalidRequest::zero_id("terminal_id")))
             .transpose()?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let terminal_id = terminal_id.map(NonZeroU32::get);
@@ -1586,15 +1568,13 @@ impl Daemon for Host {
                 .await;
         }
         let layouts = self.layouts.clone();
-        let listed = task::spawn_blocking(move || {
-            layouts::ask(&layouts, |answer| layouts::Command::ListResume {
+        let response = blocking(move || {
+            ask_layouts(&layouts, |answer| layouts::Command::ListResume {
                 terminal_id,
                 answer,
             })
         })
-        .await
-        .map_err(|error| unfinished(&error))?;
-        let response = listed.ok_or_else(|| Status::unavailable("the layouts have stopped"))?;
+        .await??;
         Ok(Response::new(response))
     }
 
@@ -1607,12 +1587,10 @@ impl Daemon for Host {
             return daemon.reload_resume(ReloadResumeRequest { on: None }).await;
         }
         let layouts = self.layouts.clone();
-        let reloaded = task::spawn_blocking(move || {
-            layouts::ask(&layouts, |answer| layouts::Command::ReloadResume { answer })
+        let response = blocking(move || {
+            ask_layouts(&layouts, |answer| layouts::Command::ReloadResume { answer })
         })
-        .await
-        .map_err(|error| unfinished(&error))?;
-        let response = reloaded.ok_or_else(|| Status::unavailable("the layouts have stopped"))?;
+        .await??;
         Ok(Response::new(response))
     }
 
@@ -1630,15 +1608,15 @@ impl Daemon for Host {
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
-            .map_err(Status::invalid_argument)?;
+            .map_err(InvalidRequest::new)?;
         let parsed_mode =
-            lune_domain::flows::FlowMode::of_api(mode).map_err(Status::invalid_argument)?;
+            lune_domain::flows::FlowMode::of_api(mode).map_err(InvalidRequest::new)?;
         let parsed_harness = match api::Harness::try_from(harness) {
             Ok(api::Harness::ClaudeCode | api::Harness::Unspecified) => Harness::ClaudeCode,
             Ok(api::Harness::Pi) => Harness::Pi,
             Ok(api::Harness::Antigravity) => Harness::Antigravity,
             Ok(api::Harness::Codex) => Harness::Codex,
-            Err(_) => return Err(Status::invalid_argument("harness: unknown harness")),
+            Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
         };
         let parsed_entry = match &entry {
             Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => FlowEntry::Implement {
@@ -1646,9 +1624,10 @@ impl Daemon for Host {
             },
             Some(api::start_flow_request::Entry::PullRequest(())) => FlowEntry::PullRequest,
             None => {
-                return Err(Status::invalid_argument(
+                return Err(InvalidRequest::new(
                     "entry: say whether the flow implements a prompt or starts from the pull request",
-                ));
+                )
+                .into());
             }
         };
         if let Some(mut daemon) = self.bridged(on).await? {
@@ -1663,13 +1642,12 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let flow_harness = FlowHarness::of(parsed_harness).map_err(Status::failed_precondition)?;
+        let flow_harness = FlowHarness::of(parsed_harness).map_err(Refused::new)?;
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
-        let started = task::spawn_blocking(move || {
+        let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            flows::ops::check_start(folder.dir.as_str(), &parsed_entry)
-                .map_err(Status::failed_precondition)?;
+            flows::ops::check_start(folder.dir.as_str(), &parsed_entry).map_err(Refused::new)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
@@ -1678,12 +1656,10 @@ impl Daemon for Host {
                 harness: flow_harness,
                 entry: parsed_entry,
                 answer,
-            })
-            .map_err(Status::unavailable)?;
-            result.map_err(Status::failed_precondition)
+            })?;
+            result.map_err(|why| Refused::new(why).into())
         })
-        .await
-        .map_err(|error| unfinished(&error))??;
+        .await??;
         Ok(Response::new(FlowStateResponse {
             flow: Some(started),
         }))
@@ -1700,9 +1676,9 @@ impl Daemon for Host {
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
-            .map_err(Status::invalid_argument)?;
+            .map_err(InvalidRequest::new)?;
         let parsed_control =
-            lune_domain::flows::FlowControl::of_api(control).map_err(Status::invalid_argument)?;
+            lune_domain::flows::FlowControl::of_api(control).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .control_flow(ControlFlowRequest {
@@ -1714,19 +1690,17 @@ impl Daemon for Host {
         }
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
-        let updated = task::spawn_blocking(move || {
+        let updated = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id).ok();
             let result = flows::ask(&flows, |answer| flows::Command::Control {
                 worktree: worktree_id,
                 folder,
                 control: parsed_control,
                 answer,
-            })
-            .map_err(Status::unavailable)?;
-            result.map_err(Status::failed_precondition)
+            })?;
+            result.map_err(|why| Refused::new(why).into())
         })
-        .await
-        .map_err(|error| unfinished(&error))??;
+        .await??;
         Ok(Response::new(FlowStateResponse { flow: updated }))
     }
 
@@ -1739,12 +1713,9 @@ impl Daemon for Host {
             return daemon.list_flows(ListFlowsRequest { on: None }).await;
         }
         let flows = self.flows.clone();
-        let listed = task::spawn_blocking(move || {
-            flows::ask(&flows, |answer| flows::Command::List { answer })
-        })
-        .await
-        .map_err(|error| unfinished(&error))?;
-        let response = listed.map_err(Status::unavailable)?;
+        let response =
+            blocking(move || flows::ask(&flows, |answer| flows::Command::List { answer }))
+                .await??;
         Ok(Response::new(response))
     }
 
@@ -1757,9 +1728,7 @@ impl Daemon for Host {
             return daemon.hardware(HardwareRequest { on: None }).await;
         }
         let gauge = Arc::clone(&self.hardware);
-        let read = task::spawn_blocking(move || gauge.read()).await;
-        let used = read.map_err(|error| unfinished(&error))?;
-        let used = used.map_err(Status::unavailable)?;
+        let used = blocking(move || gauge.read()).await??;
         Ok(Response::new(used.to_api()))
     }
 }
@@ -1843,13 +1812,13 @@ pub(super) enum Copies {
 
 #[derive(Clone, Copy)]
 pub(super) struct FramesPolicy {
-    pub(super) said: fn(&FromViewer) -> Result<(), Status>,
+    pub(super) said: fn(&FromViewer) -> Result<(), TailnetError>,
     pub(super) copies: Copies,
 }
 
 fn ended_by(
     answer: impl Stream<Item = Result<ToViewer, Status>> + Send + 'static,
-    mut refused: oneshot::Receiver<Status>,
+    mut refused: oneshot::Receiver<DaemonError>,
     copies: Copies,
 ) -> Pin<Box<dyn Stream<Item = Result<ToViewer, Status>> + Send>> {
     let answer = answer.filter(move |word| match copies {
@@ -1861,7 +1830,12 @@ fn ended_by(
             })
         ),
     });
-    let refusal = tokio_stream::once(()).filter_map(move |()| refused.try_recv().ok().map(Err));
+    let refusal = tokio_stream::once(()).filter_map(move |()| {
+        refused
+            .try_recv()
+            .ok()
+            .map(|error| Err(Status::from(error)))
+    });
     Box::pin(answer.chain(refusal))
 }
 
@@ -1931,9 +1905,9 @@ where
                     }
                     Err(why) => {
                         self.answer = None;
-                        Poll::Ready(Some(Err(Status::internal(format!(
-                            "invalid rebase refresh version: {why}"
-                        )))))
+                        Poll::Ready(Some(Err(Status::from(
+                            InternalError::InvalidRebaseRefreshVersion(why.to_owned()),
+                        ))))
                     }
                 }
             }
@@ -1981,18 +1955,20 @@ where
     }
 }
 
-fn late<T, J>(job: J) -> ReceiverStream<Result<T, Status>>
+fn late<T, E, J>(job: J) -> ReceiverStream<Result<T, Status>>
 where
     T: Clone + Send + Sync + 'static,
-    J: FnOnce() -> Result<T, Status> + Send + 'static,
+    E: Into<Status> + Send + 'static,
+    J: FnOnce() -> Result<T, E> + Send + 'static,
 {
     late_telling(|_untold| job())
 }
 
-fn late_telling<T, J>(job: J) -> ReceiverStream<Result<T, Status>>
+fn late_telling<T, E, J>(job: J) -> ReceiverStream<Result<T, Status>>
 where
     T: Clone + Send + Sync + 'static,
-    J: FnOnce(Box<dyn Fn(T) + Send + Sync>) -> Result<T, Status> + Send + 'static,
+    E: Into<Status> + Send + 'static,
+    J: FnOnce(Box<dyn Fn(T) + Send + Sync>) -> Result<T, E> + Send + 'static,
 {
     let (answer, answered) = tokio::sync::mpsc::channel(1);
     let (telling, mut told) = tokio::sync::watch::channel(None);
@@ -2013,31 +1989,21 @@ where
         }
         drop(told);
         let done = match job.await {
-            Ok(done) => done,
-            Err(error) => Err(unfinished(&error)),
+            Ok(Ok(done)) => Ok(done),
+            Ok(Err(error)) => Err(error.into()),
+            Err(error) => Err(Status::from(InternalError::TaskLost(error))),
         };
         let _ = answer.send(done).await;
     });
     ReceiverStream::new(answered)
 }
 
-fn holders(projects: &api::projects::Held) -> Result<Holders, Status> {
+fn holders(projects: &api::projects::Held) -> Result<Holders, HoldersError> {
     match projects {
         api::projects::Held::Kept(kept) => {
-            Holders::of_api(&kept.projects).map_err(Status::internal)
+            Holders::of_api(&kept.projects).map_err(HoldersError::Corrupt)
         }
-        api::projects::Held::Unkept(why) => {
-            let unkept = format!("nothing made: luned keeps no projects: {why}");
-            Err(Status::failed_precondition(unkept))
-        }
-    }
-}
-
-fn unready(why: Unready) -> Status {
-    match why {
-        Unready::Nowhere(why) => Status::not_found(why),
-        Unready::Failed(why) => Status::failed_precondition(why),
-        Unready::InDoubt(why) => Status::aborted(why),
+        api::projects::Held::Unkept(why) => Err(HoldersError::Unkept(why.clone())),
     }
 }
 
@@ -2076,79 +2042,80 @@ where
             let _ = heard.blocking_send(Ok(step.answer()));
         };
         if let Some(Err(why)) = talk(&wanted, &hear) {
-            let _ = heard.blocking_send(Err(Status::failed_precondition(why)));
+            let _ = heard.blocking_send(Err(Status::from(Refused::new(why))));
         }
         let _ = done.send(());
     });
     task::spawn(async move {
         if talking.await.is_err() {
-            let _ = failed.send(Err(Status::internal(UNTALKED))).await;
+            let _ = failed
+                .send(Err(Status::from(InternalError::TurnRunnerFailed)))
+                .await;
         }
     });
     ReceiverStream::new(steps)
 }
 
-fn directory(field: &str, dir: String) -> Result<Directory, Status> {
-    Directory::parse(dir).map_err(|why| Status::invalid_argument(format!("{field}: {why}")))
+async fn blocking<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, InternalError> {
+    task::spawn_blocking(job)
+        .await
+        .map_err(InternalError::TaskLost)
 }
 
-fn asked_branch(branch: &str) -> Result<Branch, Status> {
-    match Of::parse(branch).map_err(Status::invalid_argument)? {
+fn ask_layouts<T>(
+    layouts: &SyncSender<layouts::Command>,
+    question: impl FnOnce(oneshot::Sender<T>) -> layouts::Command,
+) -> Result<T, layouts::Stopped> {
+    layouts::ask(layouts, question).ok_or(layouts::Stopped)
+}
+
+fn directory(field: &str, dir: String) -> Result<Directory, InvalidRequest> {
+    Directory::parse(dir).map_err(|why| InvalidRequest::field(field, why))
+}
+
+fn asked_branch(branch: &str) -> Result<Branch, InvalidRequest> {
+    match Of::parse(branch).map_err(InvalidRequest::new)? {
         Of::Branch(branch) => Ok(branch),
-        Of::Pull(link) => Err(Status::invalid_argument(format!(
+        Of::Pull(link) => Err(InvalidRequest::new(format!(
             "{link} is a pull request: paste its link to make its worktree"
         ))),
     }
 }
 
-fn rooted(layouts: &SyncSender<layouts::Command>, project: ProjectId) -> Result<Root, Status> {
-    let asked = layouts::ask(layouts, |answer| layouts::Command::Root { project, answer });
-    let root = asked.ok_or_else(|| Status::unavailable("the layouts have stopped"))?;
-    root.map_err(|not| match not {
-        Unrooted::Unkept(why) => Status::failed_precondition(why),
-        Unrooted::Unknown => Status::not_found(format!("no project has the id {project}")),
-    })
+fn rooted(layouts: &SyncSender<layouts::Command>, project: ProjectId) -> Result<Root, RootError> {
+    let root = ask_layouts(layouts, |answer| layouts::Command::Root { project, answer })?;
+    Ok(root?)
 }
 
 fn worktree_folder(
     layouts: &SyncSender<layouts::Command>,
     worktree: WorktreeId,
-) -> Result<Rooted, Status> {
-    let asked = layouts::ask(layouts, |answer| layouts::Command::WorktreeFolder {
+) -> Result<Rooted, RootError> {
+    let dir = ask_layouts(layouts, |answer| layouts::Command::WorktreeFolder {
         worktree,
         answer,
-    });
-    let dir = asked.ok_or_else(|| Status::unavailable("the layouts have stopped"))?;
-    dir.map_err(|not| match not {
-        Unrooted::Unkept(why) => Status::failed_precondition(why),
-        Unrooted::Unknown => Status::not_found(format!("no worktree has the id {worktree}")),
-    })
-}
-
-fn branch_unready(why: Unready) -> Status {
-    match why {
-        Unready::InDoubt(why) => Status::aborted(format!("{why}, so the worktree may be made")),
-        why @ (Unready::Nowhere(_) | Unready::Failed(_)) => unready(why),
-    }
+    })?;
+    Ok(dir?)
 }
 
 fn change_made(
     layouts: &SyncSender<layouts::Command>,
     change: change_projects_request::Change,
-) -> Result<Changed, Status> {
-    let change = projects::asked(change).map_err(Status::invalid_argument)?;
-    let asked = layouts::ask(layouts, |answer| layouts::Command::Change {
+) -> Result<Changed, ChangeError> {
+    let change = projects::asked(change).map_err(InvalidRequest::new)?;
+    let changed = ask_layouts(layouts, |answer| layouts::Command::Change {
         change,
         answer,
-    });
-    let changed = asked.ok_or_else(|| Status::unavailable("the layouts have stopped"))?;
-    changed.map_err(changes::status)
+    })?;
+    Ok(changed?)
 }
 
 fn change_answered(
     layouts: &SyncSender<layouts::Command>,
     change: change_projects_request::Change,
-) -> Result<ChangeProjectsResponse, Status> {
+) -> Result<ChangeProjectsResponse, ChangeError> {
     let Changed { outcome, kept } = change_made(layouts, change)?;
     let (made, opened) = outcome.to_api();
     Ok(ChangeProjectsResponse {
@@ -2158,30 +2125,12 @@ fn change_answered(
     })
 }
 
-fn unfinished(error: &task::JoinError) -> Status {
-    Status::internal(format!("luned lost its answer: {error}"))
-}
-
 fn terminal_named(
     terminal: Option<api::TerminalKey>,
-) -> Result<(TerminalKey, api::TerminalKey), Status> {
-    let asked = terminal.ok_or_else(|| Status::invalid_argument("it names no terminal"))?;
-    let key = TerminalKey::of(&asked);
-    let key = key.map_err(|why| Status::invalid_argument(format!("terminal: {why}")))?;
+) -> Result<(TerminalKey, api::TerminalKey), InvalidRequest> {
+    let asked = terminal.ok_or_else(|| InvalidRequest::new("it names no terminal"))?;
+    let key = TerminalKey::of(&asked).map_err(|why| InvalidRequest::field("terminal", why))?;
     Ok((key, asked))
-}
-
-fn unanswered(unanswered: &Unanswered) -> Status {
-    let said = unanswered.to_string();
-    match unanswered {
-        Unanswered::Changed => Status::aborted(said),
-        Unanswered::Refused(_) => Status::failed_precondition(said),
-        Unanswered::Unreached(Failure::Called(reply)) if reply.code() == Code::NotFound => {
-            Status::not_found(said)
-        }
-        Unanswered::Unreached(Failure::Called(_) | Failure::Own(_)) => Status::unavailable(said),
-        Unanswered::Unreached(Failure::Unread(_)) => Status::internal(said),
-    }
 }
 
 impl Host {
@@ -2208,28 +2157,28 @@ impl Host {
             event: Some(Event::Hello(Hello { on, greeting })),
         }) = heard.message().await?
         else {
-            return Err(Status::invalid_argument("the first word is no hello"));
+            return Err(InvalidRequest::new("the first word is no hello").into());
         };
-        let greeting =
-            greeting.ok_or_else(|| Status::invalid_argument("the hello greets nobody"))?;
+        let greeting = greeting.ok_or_else(|| InvalidRequest::new("the hello greets nobody"))?;
         if on.is_some() && greeting.runs_in.is_some() {
-            return Err(Status::invalid_argument(RUNS_IN_ON));
+            return Err(InvalidRequest::new(RUNS_IN_ON).into());
         }
-        let (refuse, refused) = oneshot::channel();
+        let (refuse, refused) = oneshot::channel::<DaemonError>();
         let mut refuse = Some(refuse);
         let said = heard.map_while(move |word| {
-            let unread = |why: &str| Status::invalid_argument(why);
-            let refusal = match word {
+            let refusal: DaemonError = match word {
                 Ok(FramesRequest {
                     event: Some(Event::Said(said)),
                 }) => match served(&said) {
                     Ok(()) => return Some(said),
-                    Err(unserved) => unserved,
+                    Err(unserved) => unserved.into(),
                 },
                 Ok(FramesRequest {
                     event: Some(Event::Hello(_)),
-                }) => unread("a hello comes only first"),
-                Ok(FramesRequest { event: None }) => unread("a word of the frames says nothing"),
+                }) => InvalidRequest::new("a hello comes only first").into(),
+                Ok(FramesRequest { event: None }) => {
+                    InvalidRequest::new("a word of the frames says nothing").into()
+                }
                 Err(_) => return None,
             };
             let refuse = refuse
@@ -2269,9 +2218,10 @@ impl Host {
         let id = terminal.id;
         let ListAgentsResponse { agents, .. } = match self.ask(Command::List).await {
             Ok(listed) => listed,
-            Err(status) => {
-                let why = status.message();
-                return Runs::Unread(format!("luned could not list terminal {id}'s agent: {why}"));
+            Err(error) => {
+                return Runs::Unread(format!(
+                    "luned could not list terminal {id}'s agent: {error}"
+                ));
             }
         };
         let agent = agents
@@ -2318,38 +2268,42 @@ impl Host {
         Runs::Claude { transcript }
     }
 
-    async fn bridged(&self, on: Option<api::On>) -> Result<Option<client::Daemon>, Status> {
+    async fn bridged(&self, on: Option<api::On>) -> Result<Option<client::Daemon>, BridgeError> {
         Ok(self.bridge(on).await?.map(|(_, bridging)| bridging.daemon))
+    }
+
+    async fn bridged_unsent(
+        &self,
+        on: Option<api::On>,
+    ) -> Result<Option<client::Daemon>, UnsentBridge> {
+        self.bridged(on).await.map_err(UnsentBridge)
     }
 
     async fn bridged_held(
         &self,
         on: Option<api::On>,
-    ) -> Result<Option<(client::Daemon, OwnedSemaphorePermit)>, Status> {
+    ) -> Result<Option<(client::Daemon, OwnedSemaphorePermit)>, BridgeError> {
         let Some((destination, Bridging { daemon, held })) = self.bridge(on).await? else {
             return Ok(None);
         };
-        let full = |_| {
-            let held = format!(
-                "{} shows and frames open to {destination}",
-                remote::HELD_MAX
-            );
-            Status::resource_exhausted(format!("luned's bridge holds {held}, its most"))
-        };
-        Ok(Some((daemon, held.try_acquire_owned().map_err(full)?)))
+        let permit = held
+            .try_acquire_owned()
+            .map_err(|_| BridgeError::TooManyStreams(destination))?;
+        Ok(Some((daemon, permit)))
     }
 
-    async fn bridge(&self, on: Option<api::On>) -> Result<Option<(Destination, Bridging)>, Status> {
+    async fn bridge(
+        &self,
+        on: Option<api::On>,
+    ) -> Result<Option<(Destination, Bridging)>, BridgeError> {
         let Some(api::On { destination }) = on else {
             return Ok(None);
         };
         let destination: Destination = destination
             .parse()
-            .map_err(|why: String| Status::invalid_argument(why))?;
+            .map_err(BridgeError::InvalidDestination)?;
         let Some(bridging) = self.bridges.to(&destination).await else {
-            return Err(Status::unavailable(format!(
-                "luned does not reach {destination} now"
-            )));
+            return Err(BridgeError::Unreached(destination));
         };
         Ok(Some((destination, bridging)))
     }
@@ -2357,30 +2311,28 @@ impl Host {
     fn send_question<T>(
         &self,
         question: impl FnOnce(oneshot::Sender<T>) -> Command,
-    ) -> Result<oneshot::Receiver<T>, Status> {
+    ) -> Result<oneshot::Receiver<T>, CoreError> {
         let (answer, answered) = oneshot::channel();
         match self.core.try_send(question(answer)) {
             Ok(()) => Ok(answered),
-            Err(TrySendError::Full(_)) => Err(Status::resource_exhausted(
-                "the daemon has too many questions open",
-            )),
-            Err(TrySendError::Disconnected(_)) => Err(stopped()),
+            Err(TrySendError::Full(_)) => Err(CoreError::TooManyQuestions),
+            Err(TrySendError::Disconnected(_)) => Err(CoreError::Stopped),
         }
     }
 
     async fn ask<T>(
         &self,
         question: impl FnOnce(oneshot::Sender<T>) -> Command,
-    ) -> Result<T, Status> {
+    ) -> Result<T, CoreError> {
         let answered = self.send_question(question)?;
-        answered.await.map_err(|_| stopped())
+        answered.await.map_err(|_| CoreError::Stopped)
     }
 
-    async fn host_all(&self) -> Result<AllSnapshot, Status> {
+    async fn host_all(&self) -> Result<AllSnapshot, CoreError> {
         self.ask(Command::HostAll).await
     }
 
-    async fn host_local(&self) -> Result<LocalSnapshot, Status> {
+    async fn host_local(&self) -> Result<LocalSnapshot, CoreError> {
         self.ask(Command::HostLocal).await
     }
 
@@ -2388,7 +2340,7 @@ impl Host {
         &self,
         waiter: ClientWaiter,
         after: Option<HostVersion>,
-    ) -> Result<WatchAnswer<AllSnapshot>, Status> {
+    ) -> Result<WatchAnswer<AllSnapshot>, CoreError> {
         let _waits = self.watchers.waits(Waiter::Client(waiter));
         let Some(version) = after else {
             return Ok(WatchAnswer::Changed(self.host_all().await?));
@@ -2409,7 +2361,7 @@ impl Host {
         &self,
         standing: Standing,
         after: Option<LocalVersion>,
-    ) -> Result<WatchAnswer<LocalSnapshot>, Status> {
+    ) -> Result<WatchAnswer<LocalSnapshot>, CoreError> {
         let _waits = self.watchers.waits(Waiter::Daemon(standing));
         let Some(version) = after else {
             return Ok(WatchAnswer::Changed(self.host_local().await?));
@@ -2425,23 +2377,21 @@ impl Host {
 async fn await_decision<S>(
     decided: oneshot::Receiver<WatchDecision<S>>,
     on_parked: impl FnOnce(),
-) -> Result<WatchAnswer<S>, Status> {
+) -> Result<WatchAnswer<S>, CoreError> {
     let deadline = tokio::time::Instant::now() + WATCH;
     match timeout_at(deadline, decided).await {
         Ok(Ok(WatchDecision::Now(snapshot))) => Ok(WatchAnswer::Changed(snapshot)),
-        Ok(Ok(WatchDecision::Full)) => Err(Status::resource_exhausted(
-            "too many clients wait for the host",
-        )),
+        Ok(Ok(WatchDecision::Full)) => Err(CoreError::TooManyWatchers),
         Ok(Ok(WatchDecision::Parked { at, woken })) => {
             on_parked();
             match timeout_at(deadline, woken).await {
                 Ok(Ok(snapshot)) => Ok(WatchAnswer::Changed(snapshot)),
-                Ok(Err(_)) => Err(stopped()),
+                Ok(Err(_)) => Err(CoreError::Stopped),
                 Err(_) => Ok(WatchAnswer::Unchanged(at)),
             }
         }
-        Ok(Err(_)) => Err(stopped()),
-        Err(_) => Err(Status::deadline_exceeded(client::unanswered(WATCH))),
+        Ok(Err(_)) => Err(CoreError::Stopped),
+        Err(_) => Err(CoreError::TimedOut(WATCH)),
     }
 }
 
@@ -2458,10 +2408,6 @@ impl<S> WatchAnswer<S> {
     }
 }
 
-fn stopped() -> Status {
-    Status::unavailable("the daemon's core has stopped")
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2469,7 +2415,7 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     use tokio_stream::StreamExt as _;
-    use tonic::{Code, Request};
+    use tonic::{Code, Request, Status};
 
     use super::{
         Alone, ClientWaiter, Counted, Host, UNTALKED, Waiter, Watchers, sync_bridged_rebase, talked,
@@ -2506,7 +2452,7 @@ mod tests {
             Waiter::Daemon(Standing::Idle)
         );
         assert_eq!(
-            asked(Some(false), true).unwrap_err().code(),
+            Status::from(asked(Some(false), true).unwrap_err()).code(),
             Code::InvalidArgument
         );
         assert_eq!(
@@ -2530,8 +2476,7 @@ mod tests {
             ClientWaiter::Stays
         );
         assert_eq!(
-            ClientWaiter::parse(api::ClientWaiter::Unspecified.into())
-                .unwrap_err()
+            Status::from(ClientWaiter::parse(api::ClientWaiter::Unspecified.into()).unwrap_err())
                 .code(),
             Code::InvalidArgument
         );

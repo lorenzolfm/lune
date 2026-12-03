@@ -79,20 +79,12 @@ impl From<Unchanged> for Unadded {
 
 #[must_use]
 pub fn status(failed: Failed) -> Status {
-    let code = match &failed {
-        Failed::Refused(_) => Code::InvalidArgument,
-        Failed::NotKept(_) | Failed::Unwritten(_) => Code::FailedPrecondition,
-        Failed::Stale(_) => Code::Aborted,
-        Failed::Gone(_) => Code::NotFound,
-        Failed::Nests(_) => Code::AlreadyExists,
-        Failed::Unclosed(_) | Failed::Unopened(_) | Failed::KeptUntold => Code::Unavailable,
-    };
-    Status::new(code, failed.said())
+    Status::from(failed)
 }
 
 #[must_use]
 pub fn unsent(status: &Status) -> Status {
-    Status::failed_precondition(status.message())
+    Status::from(crate::daemon::status::Refused::new(status.message()))
 }
 
 #[cfg(test)]

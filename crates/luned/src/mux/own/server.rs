@@ -670,7 +670,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn of(status: &Status) -> Reply {
+    pub(crate) fn of(status: &Status) -> Reply {
         let said = match status.message() {
             "" => status.code().description().to_owned(),
             said => said.to_owned(),

@@ -532,10 +532,7 @@ impl Unrebased {
 
     #[must_use]
     pub fn status(self) -> Status {
-        match self {
-            Unrebased::Refused(why) => Status::failed_precondition(why),
-            Unrebased::InDoubt(why) => Status::aborted(why),
-        }
+        Status::from(self)
     }
 }
 
@@ -546,6 +543,8 @@ impl fmt::Display for Unrebased {
         }
     }
 }
+
+impl std::error::Error for Unrebased {}
 
 impl Onto {
     fn to_fetch(&self) -> Option<(&str, &str)> {

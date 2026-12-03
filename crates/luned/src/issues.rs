@@ -587,10 +587,7 @@ impl Unfiled {
 
     #[must_use]
     pub fn status(self) -> Status {
-        match self {
-            Unfiled::Refused(why) => Status::failed_precondition(why),
-            Unfiled::InDoubt(why) => Status::aborted(why),
-        }
+        Status::from(self)
     }
 
     #[must_use]
@@ -600,6 +597,14 @@ impl Unfiled {
         }
     }
 }
+
+impl fmt::Display for Unfiled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.why())
+    }
+}
+
+impl std::error::Error for Unfiled {}
 
 struct Ended {
     status: ExitStatus,
