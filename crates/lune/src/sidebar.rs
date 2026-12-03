@@ -4215,9 +4215,21 @@ impl SidebarState {
     }
 
     fn drop_menu_saying(&mut self, menu: MenuId, why: String) {
+        assert!(
+            self.menus.is_some_and(|last| menu <= last),
+            "dropped menu {menu} was issued by this sidebar"
+        );
         if self.open().is_some_and(|open| open.number() == menu) {
             self.mode = Mode::Idle;
         }
+        assert!(
+            self.open().is_none_or(|open| open.number() != menu),
+            "dropping a menu leaves it no longer open"
+        );
+        assert!(
+            !self.working.contains_key(&menu),
+            "dropping a menu leaves it absent from working"
+        );
         self.notify(Level::Error, why);
     }
 
@@ -4235,19 +4247,8 @@ impl SidebarState {
         }
     }
 
-    fn keep_open_waiting(&mut self) {
-        if let Mode::Menu(Menu::Waiting(waiting))
-        | Mode::Afloat {
-            menu: Menu::Waiting(waiting),
-        } = &self.mode
-        {
-            self.working.insert(waiting.number(), waiting.clone());
-        }
-    }
-
     fn end_mode(&mut self) {
-        self.keep_open_waiting();
-        self.mode = Mode::Idle;
+        self.enter(Mode::Idle);
     }
 
     fn unpend(&mut self) {
@@ -4261,8 +4262,15 @@ impl SidebarState {
     }
 
     fn enter(&mut self, mode: Mode) {
-        self.keep_open_waiting();
-        self.mode = mode;
+        let previous = std::mem::replace(&mut self.mode, mode);
+        if let Mode::Menu(Menu::Waiting(waiting))
+        | Mode::Afloat {
+            menu: Menu::Waiting(waiting),
+        } = previous
+        {
+            let replaced = self.working.insert(waiting.number(), waiting);
+            assert!(replaced.is_none(), "a menu waits once");
+        }
     }
 
     #[cfg(test)]
@@ -4287,20 +4295,43 @@ impl SidebarState {
         menu: MenuId,
         keep: impl Fn(&WaitingMenu) -> bool,
     ) -> Option<(&WaitingMenu, Placed)> {
-        match &self.mode {
-            Mode::Menu(Menu::Waiting(waiting)) if waiting.number() == menu && keep(waiting) => {
-                Some((waiting, Placed::Sidebar))
-            }
+        let (waiting, placed) = match &self.mode {
+            Mode::Menu(Menu::Waiting(waiting)) => (waiting, Placed::Sidebar),
             Mode::Afloat {
                 menu: Menu::Waiting(waiting),
-            } if waiting.number() == menu && keep(waiting) => Some((waiting, Placed::Afloat)),
+            } => (waiting, Placed::Afloat),
             Mode::Idle
             | Mode::Pending(_)
             | Mode::Search(_)
             | Mode::Reorder(_)
-            | Mode::Menu(_)
-            | Mode::Afloat { .. } => None,
+            | Mode::Menu(Menu::Interactive(_))
+            | Mode::Afloat {
+                menu: Menu::Interactive(_),
+            } => return None,
+        };
+        if waiting.number() != menu {
+            return None;
         }
+        if keep(waiting) {
+            Some((waiting, placed))
+        } else {
+            None
+        }
+    }
+
+    fn waiting_in(
+        &self,
+        menu: MenuId,
+        keep: impl Fn(&WaitingMenu) -> bool,
+    ) -> Option<&WaitingMenu> {
+        if let Some((waiting, _)) = self.open_waiting(menu, &keep) {
+            assert!(
+                !self.working.contains_key(&menu),
+                "an open waiting menu is not also tracked in working"
+            );
+            return Some(waiting);
+        }
+        self.working.get(&menu).filter(|waiting| keep(waiting))
     }
 
     fn take_working(
@@ -4315,34 +4346,55 @@ impl SidebarState {
         }
     }
 
-    fn drive_open_interactive(&mut self, drive: impl FnOnce(InteractiveMenu) -> Did) -> Asked {
-        let (placed, did) = match &self.mode {
-            Mode::Menu(Menu::Interactive(menu)) => (Placed::Sidebar, drive(menu.clone())),
-            Mode::Afloat {
-                menu: Menu::Interactive(menu),
-            } => (Placed::Afloat, drive(menu.clone())),
-            Mode::Idle
-            | Mode::Pending(_)
-            | Mode::Search(_)
-            | Mode::Reorder(_)
-            | Mode::Menu(Menu::Waiting(_))
-            | Mode::Afloat {
-                menu: Menu::Waiting(_),
-            } => return Asked::Nothing,
-        };
-        self.apply_open_menu(placed, did)
+    fn take_waiting(
+        &mut self,
+        menu: MenuId,
+        keep: impl Fn(&WaitingMenu) -> bool,
+    ) -> Option<(WaitingMenu, Taken)> {
+        if let Some((_, placed)) = self.open_waiting(menu, &keep) {
+            assert!(
+                !self.working.contains_key(&menu),
+                "an open waiting menu is not also tracked in working"
+            );
+            let waiting = match std::mem::replace(&mut self.mode, Mode::Idle) {
+                Mode::Menu(Menu::Waiting(waiting))
+                | Mode::Afloat {
+                    menu: Menu::Waiting(waiting),
+                } => waiting,
+                Mode::Idle
+                | Mode::Pending(_)
+                | Mode::Search(_)
+                | Mode::Reorder(_)
+                | Mode::Menu(Menu::Interactive(_))
+                | Mode::Afloat {
+                    menu: Menu::Interactive(_),
+                } => unreachable!("open_waiting matched an open waiting menu"),
+            };
+            assert_eq!(
+                waiting.number(),
+                menu,
+                "taken open waiting menu matches requested id"
+            );
+            return Some((waiting, Taken::Open(placed)));
+        }
+        let waiting = self.take_working(menu, keep)?;
+        assert!(
+            self.open().is_none_or(|open| open.number() != menu),
+            "a kept waiting menu is not also open"
+        );
+        Some((waiting, Taken::Kept))
     }
 
-    fn drive_open_menu_did(
+    fn drive_open_interactive(
         &mut self,
         wall: SystemTime,
         drive: impl FnOnce(InteractiveMenu) -> MenuDid,
     ) -> Asked {
-        let (placed, did) = match &self.mode {
-            Mode::Menu(Menu::Interactive(menu)) => (Placed::Sidebar, drive(menu.clone())),
+        let placed = match &self.mode {
+            Mode::Menu(Menu::Interactive(_)) => Placed::Sidebar,
             Mode::Afloat {
-                menu: Menu::Interactive(menu),
-            } => (Placed::Afloat, drive(menu.clone())),
+                menu: Menu::Interactive(_),
+            } => Placed::Afloat,
             Mode::Idle
             | Mode::Pending(_)
             | Mode::Search(_)
@@ -4352,6 +4404,21 @@ impl SidebarState {
                 menu: Menu::Waiting(_),
             } => return Asked::Nothing,
         };
+        let menu = match std::mem::replace(&mut self.mode, Mode::Idle) {
+            Mode::Menu(Menu::Interactive(menu))
+            | Mode::Afloat {
+                menu: Menu::Interactive(menu),
+            } => menu,
+            Mode::Idle
+            | Mode::Pending(_)
+            | Mode::Search(_)
+            | Mode::Reorder(_)
+            | Mode::Menu(Menu::Waiting(_))
+            | Mode::Afloat {
+                menu: Menu::Waiting(_),
+            } => unreachable!("the open interactive menu matched"),
+        };
+        let did = drive(menu);
         self.apply_open_menu_did(placed, did, wall)
     }
 
@@ -4359,17 +4426,13 @@ impl SidebarState {
         &mut self,
         menu: MenuId,
         keep: impl Fn(&WaitingMenu) -> bool,
-        drive: impl FnOnce(&Self, WaitingMenu) -> Did,
+        drive: impl FnOnce(WaitingMenu) -> Did,
     ) -> Asked {
-        if let Some((waiting, placed)) = self.open_waiting(menu, &keep) {
-            let did = drive(self, waiting.clone());
-            return self.apply_open_menu(placed, did);
-        }
-        let Some(waiting) = self.take_working(menu, &keep) else {
+        let Some((waiting, taken)) = self.take_waiting(menu, keep) else {
             return Asked::Nothing;
         };
-        let did = drive(self, waiting);
-        self.apply_kept_menu(did)
+        let did = drive(waiting);
+        self.apply_menu_did(taken, did)
     }
 
     fn sit(&mut self, seat: Seat, now: SystemTime) -> bool {
@@ -5995,62 +6058,56 @@ impl SidebarState {
             Came::Read => ChordWait::Shown,
             Came::Typed => ChordWait::Until(now.steady + PAUSE),
         };
+        if matches!(self.mode, Mode::Menu(Menu::Waiting(_))) {
+            return self.waiting_sidebar_menu_key(key, now.system, wait);
+        }
+        self.copied = None;
+        self.filed = None;
         match &self.mode {
-            Mode::Menu(Menu::Waiting(_)) => self.waiting_sidebar_menu_key(key, now.system, wait),
+            Mode::Menu(Menu::Waiting(_)) => {
+                unreachable!("an open waiting sidebar menu returned above")
+            }
             Mode::Afloat {
                 menu: Menu::Waiting(_),
             } => {
-                self.copied = None;
-                self.filed = None;
-                if key.kind != KeyEventKind::Repeat && menu::closes(key) {
-                    let _ = self.close_menu();
+                if key.kind == KeyEventKind::Repeat {
+                    return Asked::Nothing;
+                }
+                if menu::closes(key) {
+                    self.end_mode();
                 }
                 Asked::Nothing
             }
             Mode::Menu(Menu::Interactive(_))
             | Mode::Afloat {
                 menu: Menu::Interactive(_),
-            } => {
-                self.copied = None;
-                self.filed = None;
-                self.interactive_menu_key(key, now.system)
-            }
+            } => self.interactive_menu_key(key, now.system),
             Mode::Search(_) => {
-                self.copied = None;
-                self.filed = None;
-                if !menu::bare(key) {
-                    return Asked::Nothing;
+                if menu::bare(key) {
+                    self.search_key(key, now.system)
+                } else {
+                    Asked::Nothing
                 }
-                self.search_key(key, now.system)
             }
-            Mode::Pending(Pending::AllKeys(_)) => {
-                self.copied = None;
-                self.filed = None;
-                self.all_keys_key(key, now.system, wait)
-            }
-            Mode::Pending(Pending::Chord(..)) => {
-                self.copied = None;
-                self.filed = None;
-                self.chord_key(key, now.system, wait)
-            }
+            Mode::Pending(Pending::AllKeys(_)) => self.all_keys_key(key, now.system, wait),
+            Mode::Pending(Pending::Chord(..)) => self.chord_key(key, now.system, wait),
             Mode::Reorder(_) => {
-                self.copied = None;
-                self.filed = None;
-                if !menu::bare(key) {
-                    return Asked::Nothing;
+                if menu::bare(key) {
+                    if let Some(asked) = self.selected_key(key, now.system) {
+                        asked
+                    } else {
+                        self.top_key(key, now.system, wait)
+                    }
+                } else {
+                    Asked::Nothing
                 }
-                if let Some(asked) = self.selected_key(key, now.system) {
-                    return asked;
-                }
-                self.top_key(key, now.system, wait)
             }
             Mode::Idle => {
-                self.copied = None;
-                self.filed = None;
-                if !menu::bare(key) {
-                    return Asked::Nothing;
+                if menu::bare(key) {
+                    self.top_key(key, now.system, wait)
+                } else {
+                    Asked::Nothing
                 }
-                self.top_key(key, now.system, wait)
             }
         }
     }
@@ -6074,18 +6131,25 @@ impl SidebarState {
             self.tuck_waiting_sidebar_menu(number);
             return Asked::Nothing;
         }
-        let leaves = menu::bare(key) && !matches!(key.code, KeyCode::Modifier(_));
-        if leaves {
-            self.tuck_waiting_sidebar_menu(number);
-            self.copied = None;
-            self.filed = None;
-            self.top_key(key, wall, wait)
+        if menu::bare(key) {
+            if matches!(key.code, KeyCode::Modifier(_)) {
+                Asked::Nothing
+            } else {
+                self.tuck_waiting_sidebar_menu(number);
+                self.copied = None;
+                self.filed = None;
+                self.top_key(key, wall, wait)
+            }
         } else {
             Asked::Nothing
         }
     }
 
     fn interactive_menu_key(&mut self, key: &KeyEvent, wall: SystemTime) -> Asked {
+        assert!(
+            matches!(self.open(), Some(Menu::Interactive(_))),
+            "interactive_menu_key runs only for an open interactive menu"
+        );
         if key.code == KeyCode::Char(menu::ALL_KEYS)
             && let Mode::Menu(Menu::Interactive(menu)) = &self.mode
             && menu.lists()
@@ -6093,10 +6157,14 @@ impl SidebarState {
             self.mode = Mode::Pending(Pending::AllKeys(AllKeys::default()));
             return Asked::Nothing;
         }
-        self.drive_open_menu_did(wall, |menu| menu.key(key))
+        self.drive_open_interactive(wall, |menu| menu.key(key))
     }
 
     fn chord_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
+        assert!(
+            matches!(self.mode, Mode::Pending(Pending::Chord(..))),
+            "chord_key runs only for a pending chord"
+        );
         if !menu::bare(key) {
             self.mode = Mode::Idle;
             return Asked::Nothing;
@@ -6123,37 +6191,28 @@ impl SidebarState {
                     return Asked::Nothing;
                 }
                 Some(Top::Close) => {
-                    let armed = match &self.mode {
-                        Mode::Pending(Pending::Chord(Lead::Close(armed), _)) => Some(armed.clone()),
-                        Mode::Pending(Pending::Chord(Lead::Go, _) | Pending::AllKeys(_))
-                        | Mode::Idle
+                    let Some((lit, context)) = self.lit_closable() else {
+                        self.mode = Mode::Idle;
+                        return Asked::Nothing;
+                    };
+                    let same = match &self.mode {
+                        Mode::Pending(Pending::Chord(Lead::Close(armed), _)) => armed.same(&lit),
+                        Mode::Pending(Pending::Chord(Lead::Go, _)) => false,
+                        Mode::Idle
+                        | Mode::Pending(Pending::AllKeys(_))
                         | Mode::Search(_)
                         | Mode::Reorder(_)
                         | Mode::Menu(_)
-                        | Mode::Afloat { .. } => None,
+                        | Mode::Afloat { .. } => {
+                            unreachable!("chord_key runs only for a pending chord")
+                        }
                     };
-                    match self.lit_closable() {
-                        Some((lit, context))
-                            if armed.as_ref().is_some_and(|armed| armed.same(&lit)) =>
-                        {
-                            let agent = self.agent_for(&context);
-                            return self.act_in_menu(
-                                &context,
-                                lit.action(),
-                                agent,
-                                Begun::Chord,
-                                wall,
-                            );
-                        }
-                        Some((lit, _)) => {
-                            self.mode = Mode::Pending(Pending::Chord(Lead::Close(lit), wait));
-                            return Asked::Nothing;
-                        }
-                        None => {
-                            self.mode = Mode::Idle;
-                            return Asked::Nothing;
-                        }
+                    if same {
+                        let agent = self.agent_for(&context);
+                        return self.act_in_menu(&context, lit.action(), agent, Begun::Chord, wall);
                     }
+                    self.mode = Mode::Pending(Pending::Chord(Lead::Close(lit), wait));
+                    return Asked::Nothing;
                 }
                 _ => {}
             },
@@ -6164,6 +6223,10 @@ impl SidebarState {
     }
 
     fn top_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
+        assert!(
+            matches!(self.mode, Mode::Idle),
+            "top_key runs only when the sidebar mode is idle"
+        );
         match key.code {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),
@@ -6233,6 +6296,10 @@ impl SidebarState {
     }
 
     fn all_keys_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
+        assert!(
+            matches!(self.mode, Mode::Pending(Pending::AllKeys(_))),
+            "all_keys_key runs only in AllKeys mode"
+        );
         if !menu::bare(key) {
             self.mode = Mode::Idle;
             return Asked::Nothing;
@@ -7025,18 +7092,29 @@ impl SidebarState {
             self.making.contains_key(&menu),
             "a pull's menu is a making that goes on"
         );
+        if matches!(taken, Taken::Open(_)) {
+            assert!(
+                matches!(self.mode, Mode::Idle),
+                "a taken open menu leaves the sidebar mode idle"
+            );
+        } else {
+            assert!(
+                self.open().is_none_or(|open| open.number() != menu),
+                "a kept menu is not also open"
+            );
+        }
+        assert!(
+            !self.working.contains_key(&menu),
+            "a taken menu is not also tracked in working"
+        );
         let shown = self.making_here() == Some(menu);
         match did {
             Did::Closed(Done::Wrong(why)) => {
-                if matches!(taken, Taken::Open(_)) {
-                    self.mode = Mode::Idle;
-                }
                 self.fail_making(menu, why);
                 Asked::Nothing
             }
             Did::Stays(Menu::Interactive(asks), wants) => {
-                let free = matches!(taken, Taken::Open(_)) || matches!(self.mode, Mode::Idle);
-                let floats = shown && free && room == Room::Free;
+                let floats = shown && matches!(self.mode, Mode::Idle) && room == Room::Free;
                 match asks.wrong().map(str::to_owned) {
                     Some(wrong) if floats => {
                         self.unmake_here(menu, wrong);
@@ -7047,9 +7125,6 @@ impl SidebarState {
                         self.menu_wants(menu, on, wants)
                     }
                     Some(_) | None => {
-                        if matches!(taken, Taken::Open(_)) {
-                            self.mode = Mode::Idle;
-                        }
                         let why = asks.left().unwrap_or_else(|| MAKING_ASKS.to_owned());
                         self.fail_making(menu, why);
                         Asked::Nothing
@@ -7091,13 +7166,13 @@ impl SidebarState {
                         self.keep_waiting(taken, waiting);
                         then.asked(menu)
                     }
-                    Err(why) => self.making_did(menu, taken, Did::Closed(Done::Wrong(why)), room),
+                    Err(why) => {
+                        self.fail_making(menu, why);
+                        Asked::Nothing
+                    }
                 }
             }
             Did::Closed(Done::Go(on, place)) if shown => {
-                if matches!(taken, Taken::Open(_)) {
-                    self.mode = Mode::Idle;
-                }
                 self.forget_making(menu);
                 Asked::Go { on, place }
             }
@@ -7109,11 +7184,24 @@ impl SidebarState {
     }
 
     fn keep_waiting(&mut self, taken: Taken, waiting: WaitingMenu) {
+        assert!(
+            !self.working.contains_key(&waiting.number()),
+            "a menu waits once"
+        );
         match taken {
             Taken::Open(placed) => {
+                assert!(
+                    matches!(self.mode, Mode::Idle),
+                    "returning an open waiting menu expects the sidebar mode to be idle"
+                );
                 self.mode = placed.mode(Menu::Waiting(waiting));
             }
             Taken::Kept => {
+                assert!(
+                    self.open()
+                        .is_none_or(|open| open.number() != waiting.number()),
+                    "a kept waiting menu is not also open"
+                );
                 let kept = self.working.insert(waiting.number(), waiting);
                 assert!(kept.is_none(), "a menu waits once");
             }
@@ -7340,7 +7428,7 @@ impl SidebarState {
 
     fn pick(&mut self, name: &Name, wall: SystemTime) -> Asked {
         self.unpend();
-        self.drive_open_menu_did(wall, |menu| menu.pick(name))
+        self.drive_open_interactive(wall, |menu| menu.pick(name))
     }
 
     fn scroll_menu(&mut self, menu: MenuId, by: isize) -> bool {
@@ -7383,9 +7471,12 @@ impl SidebarState {
     }
 
     fn apply_open_menu_did(&mut self, placed: Placed, did: MenuDid, wall: SystemTime) -> Asked {
+        assert!(
+            matches!(self.mode, Mode::Idle),
+            "an open menu applies only when the sidebar mode is idle"
+        );
         match did {
             MenuDid::Unread(on, project, view) => {
-                self.mode = Mode::Idle;
                 if has_view(&self.shelves, &on, project, view) {
                     self.toggle_unread_view(&on, project, view, wall);
                 } else {
@@ -7405,20 +7496,34 @@ impl SidebarState {
     }
 
     fn apply_open_menu(&mut self, placed: Placed, did: Did) -> Asked {
+        assert!(
+            matches!(self.mode, Mode::Idle),
+            "an open menu applies only when the sidebar mode is idle"
+        );
+        let did = match did {
+            Did::Stays(Menu::Interactive(menu), Wants::Plan { session, scope }) => {
+                let on = menu.context().machine().clone();
+                let plan = self.plan(&on, &session, scope);
+                menu.planned(plan)
+            }
+            did => did,
+        };
         match did {
             Did::Stays(menu, wants) => {
+                assert!(
+                    !matches!(wants, Wants::Plan { .. }),
+                    "planning a close does not request another plan"
+                );
                 let (number, on) = (menu.number(), menu.context().machine().clone());
+                assert!(
+                    !self.working.contains_key(&number),
+                    "an open menu is not also tracked in working"
+                );
                 self.mode = placed.mode(menu);
                 self.menu_wants(number, on, wants)
             }
-            Did::Pulls(pulling) => {
-                self.mode = Mode::Idle;
-                self.begin_making(pulling)
-            }
-            Did::Closed(done) => {
-                self.mode = Mode::Idle;
-                self.menu_closed(Taken::Open(placed), done)
-            }
+            Did::Pulls(pulling) => self.begin_making(pulling),
+            Did::Closed(done) => self.menu_closed(Taken::Open(placed), done),
         }
     }
 
@@ -7426,7 +7531,12 @@ impl SidebarState {
         match did {
             Did::Stays(Menu::Waiting(menu), wants) => {
                 let (number, on) = (menu.number(), menu.context().machine().clone());
-                self.working.insert(number, menu);
+                assert!(
+                    self.open().is_none_or(|open| open.number() != number),
+                    "a kept waiting menu is not also open"
+                );
+                let replaced = self.working.insert(number, menu);
+                assert!(replaced.is_none(), "a menu waits once");
                 let asked = self.menu_wants(number, on, wants);
                 assert_eq!(
                     asked.menu(),
@@ -7653,19 +7763,14 @@ impl SidebarState {
                 dir,
                 agreed,
             },
-            Wants::Plan { session, scope } => {
-                let plan = self.plan(&on, &session, scope);
-                self.planned(plan)
+            Wants::Plan { .. } => {
+                unreachable!("close plans are resolved in apply_open_menu before menu_wants")
             }
         }
     }
 
-    fn planned(&mut self, plan: Result<Plan, String>) -> Asked {
-        self.drive_open_interactive(|menu| menu.planned(plan))
-    }
-
     fn prunes(&mut self, menu: MenuId, plan: Result<prunes::Plan, String>) -> Asked {
-        self.drive_waiting(menu, WaitingMenu::sweeping, |_, waiting| {
+        self.drive_waiting(menu, WaitingMenu::sweeping, |waiting| {
             if let Ok(plan) = &plan {
                 log_unasked(plan);
             }
@@ -7674,16 +7779,11 @@ impl SidebarState {
     }
 
     fn pruned(&mut self, menu: MenuId, pruned: Result<prunes::Pruned, prunes::Unpruned>) -> Asked {
-        let open = self
-            .open_waiting(menu, WaitingMenu::pruning)
-            .map(|(waiting, placed)| (waiting.clone(), placed));
-        if open.is_none() {
-            let _ = self.take_working(menu, WaitingMenu::pruning);
-        }
+        let waiting = self.take_waiting(menu, WaitingMenu::pruning);
         match pruned {
             Ok(prunes::Pruned::Changed(plan)) => {
                 log_unasked(&plan);
-                if let Some((waiting, placed)) = open {
+                if let Some((waiting, Taken::Open(placed))) = waiting {
                     self.apply_open_menu(placed, waiting.changed(plan))
                 } else {
                     self.notify(
@@ -7694,25 +7794,16 @@ impl SidebarState {
                 }
             }
             Ok(prunes::Pruned::Went(outcomes)) => {
-                if open.is_some() {
-                    self.mode = Mode::Idle;
-                }
                 if let Some(note) = prune::note(&outcomes) {
                     self.notify(Level::Warn, note);
                 }
                 Asked::Nothing
             }
             Err(prunes::Unpruned::Refused(why)) => {
-                if open.is_some() {
-                    self.mode = Mode::Idle;
-                }
                 self.notify(Level::Error, format!("menu: nothing deleted: {why}"));
                 Asked::Nothing
             }
             Err(prunes::Unpruned::InDoubt(why)) => {
-                if open.is_some() {
-                    self.mode = Mode::Idle;
-                }
                 self.notify(
                     Level::Error,
                     format!("menu: it may have deleted some worktrees: {why}"),
@@ -7723,21 +7814,22 @@ impl SidebarState {
     }
 
     fn pulled(&mut self, menu: MenuId, found: Result<Found, String>, room: Room) -> Asked {
-        let (waiting, taken) =
-            if let Some((waiting, placed)) = self.open_waiting(menu, WaitingMenu::pulling) {
-                (waiting.clone(), Taken::Open(placed))
-            } else if let Some(waiting) = self.take_working(menu, WaitingMenu::pulling) {
-                (waiting, Taken::Kept)
-            } else {
-                return Asked::Nothing;
-            };
-        if let Some(off_branch) = waiting.off_branch(&found) {
+        let Some(off_branch) = self
+            .waiting_in(menu, WaitingMenu::pulling)
+            .map(|waiting| waiting.off_branch(&found))
+        else {
+            return Asked::Nothing;
+        };
+        if let Some(off_branch) = off_branch {
             self.notify(Level::Warn, off_branch);
         }
         let watched = if self.making_here() == Some(menu) {
             Watched::Shown
         } else {
             Watched::Behind
+        };
+        let Some((waiting, taken)) = self.take_waiting(menu, WaitingMenu::pulling) else {
+            unreachable!("waiting_in matched the pulling menu");
         };
         let did = waiting.pulled(found, watched);
         self.making_did(menu, taken, did, room)
@@ -7749,15 +7841,11 @@ impl SidebarState {
         resolved: Result<Link, String>,
         room: Room,
     ) -> Asked {
-        let is_resolving = |waiting: &WaitingMenu| waiting.resolving().is_some();
-        let (waiting, taken) =
-            if let Some((waiting, placed)) = self.open_waiting(menu, is_resolving) {
-                (waiting.clone(), Taken::Open(placed))
-            } else if let Some(waiting) = self.take_working(menu, is_resolving) {
-                (waiting, Taken::Kept)
-            } else {
-                return Asked::Nothing;
-            };
+        let Some((waiting, taken)) =
+            self.take_waiting(menu, |waiting| waiting.resolving().is_some())
+        else {
+            return Asked::Nothing;
+        };
         let Ok((number, context, issue, pulls)) = waiting.into_resolved_issue() else {
             unreachable!("the matched waiting menu is resolving an issue");
         };
@@ -7774,9 +7862,6 @@ impl SidebarState {
         };
         let work = Work::Link(link);
         if let Some(notice) = self.on_its_way(&work) {
-            if matches!(taken, Taken::Open(_)) {
-                self.mode = Mode::Idle;
-            }
             let here = self.making_here() == Some(number);
             self.forget_making(number);
             self.notify(Level::Info, notice);
@@ -7790,25 +7875,29 @@ impl SidebarState {
     }
 
     fn printed(&mut self, menu: MenuId, printed: Result<Printed, String>) -> Asked {
-        self.drive_waiting(menu, WaitingMenu::reading, |this, waiting| {
-            let current = waiting
+        let Some(current) = self.waiting_in(menu, WaitingMenu::reading).map(|waiting| {
+            waiting
                 .reading_view()
                 .and_then(|(machine, session, view)| Some((machine, session, view.terminal_key()?)))
                 .map_or(Ran::Unhooked, |(machine, session, key)| {
-                    this.ran_in(machine, session, key)
-                });
+                    self.ran_in(machine, session, key)
+                })
+        }) else {
+            return Asked::Nothing;
+        };
+        self.drive_waiting(menu, WaitingMenu::reading, |waiting| {
             waiting.printed(printed, &current)
         })
     }
 
     fn checks(&mut self, menu: MenuId, checks: Result<checks::Failing, String>) -> Asked {
-        self.drive_waiting(menu, WaitingMenu::fetching, |_, waiting| {
+        self.drive_waiting(menu, WaitingMenu::fetching, |waiting| {
             waiting.checked(checks)
         })
     }
 
     fn rebased(&mut self, menu: MenuId, rebased: Result<Rebased, Unrebased>) -> Asked {
-        self.drive_waiting(menu, WaitingMenu::rebasing, |_, waiting| {
+        self.drive_waiting(menu, WaitingMenu::rebasing, |waiting| {
             waiting.rebased(rebased)
         })
     }
@@ -8068,12 +8157,8 @@ impl SidebarState {
     }
 
     fn made_for(&mut self, menu: MenuId) -> Option<Held> {
-        if self.open_waiting(menu, WaitingMenu::opens_pulled).is_some() {
-            self.mode = Mode::Idle;
-            return Some(Held::Open);
-        }
-        self.take_working(menu, WaitingMenu::opens_pulled)
-            .map(|_| Held::Kept)
+        self.take_waiting(menu, WaitingMenu::opens_pulled)
+            .map(|(_, taken)| taken.held())
     }
 
     fn found(
@@ -8165,6 +8250,10 @@ impl SidebarState {
     }
 
     fn search_key(&mut self, key: &KeyEvent, wall: SystemTime) -> Asked {
+        assert!(
+            matches!(self.mode, Mode::Search(_)),
+            "search_key runs only in Search mode"
+        );
         match key.code {
             KeyCode::Down => self.step(1),
             KeyCode::Up => self.step(-1),

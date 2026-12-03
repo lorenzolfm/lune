@@ -196,7 +196,7 @@ impl Act {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
     Browser(ViewId),
     Terminals {
