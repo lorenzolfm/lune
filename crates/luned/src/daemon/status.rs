@@ -171,7 +171,8 @@ impl From<DaemonError> for Status {
     }
 }
 
-pub(crate) fn answer_timed_out(_: std::time::Duration) -> Status {
+pub(crate) fn answer_timed_out(within: std::time::Duration) -> Status {
+    assert_eq!(within, daemon::ANSWERING_MAX);
     Status::from(CoreError::AnswerTimedOut)
 }
 
@@ -1040,6 +1041,11 @@ mod tests {
                 Code::Internal,
                 "lune-mux: bogus ok".to_owned(),
             ),
+            (
+                Unrelayed::Mux(Reply::of(&Status::ok(""))).into(),
+                Code::Internal,
+                format!("lune-mux: {}", Code::Internal.description()),
+            ),
         ];
         for (error, expected_code, expected_message) in cases {
             let display = error.to_string();
@@ -1048,6 +1054,12 @@ mod tests {
             assert_eq!(status.message(), expected_message);
             assert_eq!(display, expected_message);
         }
+        let timed_out = answer_timed_out(daemon::ANSWERING_MAX);
+        assert_eq!(timed_out.code(), Code::DeadlineExceeded);
+        assert_eq!(
+            timed_out.message(),
+            client::unanswered(daemon::ANSWERING_MAX)
+        );
     }
 
     #[test]

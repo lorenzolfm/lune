@@ -962,7 +962,7 @@ impl Daemon for Host {
             shown,
             answer,
         } = request.into_inner();
-        if let Some(mut daemon) = self.bridged(on).await? {
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .answer(AnswerRequest {
                     on: None,
@@ -1640,7 +1640,7 @@ impl Daemon for Host {
                 .into());
             }
         };
-        if let Some(mut daemon) = self.bridged(on).await? {
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .start_flow(StartFlowRequest {
                     on: None,
@@ -1690,7 +1690,7 @@ impl Daemon for Host {
             .map_err(InvalidRequest::new)?;
         let parsed_control =
             lune_domain::flows::FlowControl::of_api(control).map_err(InvalidRequest::new)?;
-        if let Some(mut daemon) = self.bridged(on).await? {
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .control_flow(ControlFlowRequest {
                     on: None,
@@ -2948,6 +2948,129 @@ mod tests {
                 dropped[0].as_ref().unwrap().event,
                 Some(Event::Closed(_))
             ));
+        });
+    }
+
+    #[test]
+    fn unsent_disconnected_bridge_mutations_report_failed_precondition() {
+        use std::sync::mpsc;
+
+        use crate::api::daemon_server::Daemon as _;
+        use crate::api::{
+            self, AnswerRequest, ControlFlowRequest, ListFlowsRequest, MakeWorktreeRequest, On,
+            PruneRequest, RebaseRequest, StartFlowRequest, WaitingRequest,
+        };
+        use crate::asks::SessionModes;
+
+        let (core, _core_rx) = mpsc::sync_channel(1);
+        let (layouts, _layouts_rx) = mpsc::sync_channel(1);
+        let (flows, _flows_rx) = mpsc::sync_channel(1);
+        let host = Host {
+            started: SystemTime::now(),
+            machine: None,
+            folders: crate::transcripts::Folders::default(),
+            core,
+            watchers: Arc::default(),
+            bridges: Arc::default(),
+            layouts,
+            flows,
+            listings: Arc::default(),
+            git_refresher: crate::git::Refresher::disconnected(),
+            ask_sessions: Arc::new(SessionModes::in_memory()),
+            hardware: Arc::default(),
+        };
+        let far = || {
+            Some(On {
+                destination: "far".to_owned(),
+            })
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let answer = host
+                .answer(Request::new(AnswerRequest {
+                    on: far(),
+                    terminal: None,
+                    shown: None,
+                    answer: None,
+                }))
+                .await
+                .unwrap_err();
+            let start_flow = host
+                .start_flow(Request::new(StartFlowRequest {
+                    on: far(),
+                    worktree: 1,
+                    flow_name: None,
+                    mode: api::FlowMode::Interactive.into(),
+                    harness: api::Harness::ClaudeCode.into(),
+                    entry: Some(api::start_flow_request::Entry::PullRequest(())),
+                }))
+                .await
+                .unwrap_err();
+            let control_flow = host
+                .control_flow(Request::new(ControlFlowRequest {
+                    on: far(),
+                    worktree: 1,
+                    control: api::FlowControl::Pause.into(),
+                }))
+                .await
+                .unwrap_err();
+            let make_worktree = host
+                .make_worktree(Request::new(MakeWorktreeRequest {
+                    on: far(),
+                    project: 1,
+                    branch: "feat".to_owned(),
+                    opens: None,
+                }))
+                .await
+                .err()
+                .expect("disconnected bridge refuses make_worktree");
+            let prune = host
+                .prune(Request::new(PruneRequest {
+                    on: far(),
+                    dir: "/tmp/repo".to_owned(),
+                    agreed: Vec::new(),
+                }))
+                .await
+                .err()
+                .expect("disconnected bridge refuses prune");
+            let rebase = host
+                .rebase(Request::new(RebaseRequest {
+                    on: far(),
+                    dir: "/tmp/repo".to_owned(),
+                    branch: None,
+                }))
+                .await
+                .err()
+                .expect("disconnected bridge refuses rebase");
+            for status in [
+                answer,
+                start_flow,
+                control_flow,
+                make_worktree,
+                prune,
+                rebase,
+            ] {
+                assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+                assert_eq!(status.message(), "luned does not reach far now");
+            }
+
+            let waiting = host
+                .waiting(Request::new(WaitingRequest {
+                    on: far(),
+                    terminal: None,
+                }))
+                .await
+                .unwrap_err();
+            let list_flows = host
+                .list_flows(Request::new(ListFlowsRequest { on: far() }))
+                .await
+                .unwrap_err();
+            for status in [waiting, list_flows] {
+                assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+                assert_eq!(status.message(), "luned does not reach far now");
+            }
         });
     }
 }

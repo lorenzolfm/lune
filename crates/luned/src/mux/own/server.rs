@@ -675,14 +675,12 @@ pub struct Reply {
 impl Reply {
     #[must_use]
     pub(crate) fn of(status: &Status) -> Reply {
+        let code = ErrorCode::from_peer_i32(status.code() as i32);
         let said = match status.message() {
-            "" => status.code().description().to_owned(),
+            "" => Code::from_i32(code.as_i32()).description().to_owned(),
             said => said.to_owned(),
         };
-        Reply {
-            code: ErrorCode::from_peer_i32(status.code() as i32),
-            said,
-        }
+        Reply { code, said }
     }
 
     #[must_use]
