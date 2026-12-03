@@ -15,6 +15,13 @@ pub const PATIENCE: Duration = Duration::from_mins(10);
 
 const PART_BYTES: usize = 64 * 1024;
 
+pub const PARTS_MAX: usize = 16_384;
+
+const _: () = assert!(
+    PARTS_MAX as u64 >= BYTES_MAX.div_ceil(PART_BYTES as u64),
+    "a full-size image fits within the part bound"
+);
+
 pub(crate) const FOLDER: &str = "images";
 
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";

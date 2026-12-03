@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write as _};
 use std::mem;
@@ -122,6 +123,9 @@ const PULL_REQUEST_RESTS: github::Rests =
         .expect("pending rest cannot exceed settled rest, nor settled the streamed one");
 
 const KEEPS_SWEEP: Duration = Duration::from_hours(1);
+
+const _: () = assert!(!SWEEP.is_zero(), "daemon sweep interval is positive");
+const _: () = assert!(!KEEPS_SWEEP.is_zero(), "keeps sweep interval is positive");
 
 pub const WATCH: Duration = Duration::from_secs(4);
 
@@ -364,8 +368,9 @@ pub async fn serve(
         if let Err(error) = bound.unbind() {
             log::say(&format!("{}: {error}", bound.socket().display()));
         }
-        let _ = closing.send(true);
-        let _ = begun.send(());
+        let was_closed = closing.send_replace(true);
+        assert!(!was_closed, "luned closes only once");
+        let _serve_cancelled = begun.send(());
     };
     let router = |server: Server| {
         server
@@ -378,7 +383,9 @@ pub async fn serve(
     let mut tailnet_served = if let Some(devices_file) = devices_file {
         let mut closed = closed;
         let closed = async move {
-            let _ = closed.wait_for(|closed| *closed).await;
+            if let Ok(closed) = closed.wait_for(|closed| *closed).await {
+                assert!(*closed);
+            }
         };
         let incoming = tailnet::incoming(SWEEP, devices_file);
         let served = router(tailnet::server())
@@ -400,7 +407,7 @@ pub async fn serve(
     if detached {
         announce_ready(claim);
     }
-    let _ = beginning.await;
+    let _ended_or_exited_early = beginning.await;
     let drained = async move {
         let tailnet_ended = match tailnet_served.as_mut() {
             Some(tailnet_served) => tailnet_served.await,
@@ -448,7 +455,7 @@ fn announce_ready(claim: &Claim) {
     }
 }
 
-async fn sweep_keeps(folder: PathBuf) {
+async fn sweep_keeps(folder: PathBuf) -> Infallible {
     let mut sweeps = tokio::time::interval(KEEPS_SWEEP);
     loop {
         sweeps.tick().await;
@@ -459,7 +466,11 @@ async fn sweep_keeps(folder: PathBuf) {
             keeps::sweep_kind(&folder, printed::FOLDER, now);
             keeps::sweep_kind(&folder, checks::FOLDER, now);
         });
-        let _ = swept.await;
+        if let Err(error) = swept.await
+            && !error.is_cancelled()
+        {
+            log::say(&format!("sweeping kept files failed: {error}"));
+        }
     }
 }
 
@@ -570,6 +581,10 @@ fn follow(
     codex::follow(core.clone(), codex_folder.into_path_buf(), SWEEP)
 }
 
+fn signal_end(end: oneshot::Sender<()>) {
+    let _already_ending = end.send(());
+}
+
 async fn stand(
     watchers: Arc<Watchers>,
     owns: Arc<AtomicBool>,
@@ -579,13 +594,13 @@ async fn stand(
     let mut sweeps = tokio::time::interval(SWEEP);
     let mut alone = Alone::default();
     let mut unlooked_said = false;
-    loop {
+    let _endless: Infallible = loop {
         sweeps.tick().await;
         match bound.found() {
             Ok(Found::Ours) => unlooked_said = false,
             Ok(Found::Lost(unreached)) => {
                 log::say(&format!("{unreached}: luned ends"));
-                let _ = end.send(());
+                signal_end(end);
                 return;
             }
             Err(error) => {
@@ -603,6 +618,9 @@ async fn stand(
         let (window, far_window) = (watchers.windows.looked(), watchers.far_windows.looked());
         let terminals = owns.load(Ordering::Relaxed);
         let standing = Standing::of(terminals || clients || window, window);
+        if window {
+            assert_eq!(standing, Standing::Window);
+        }
         watchers
             .standing
             .send_if_modified(|was| mem::replace(was, standing) != standing);
@@ -611,16 +629,20 @@ async fn stand(
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
         let kept = standing != Standing::Idle || daemons || streams;
-        if alone.saw(!kept, Instant::now()) >= ALONE {
+        let alone_for = alone.saw(!kept, Instant::now());
+        if kept {
+            assert!(alone.since.is_none());
+        }
+        if alone_for >= ALONE {
             let secs = ALONE.as_secs();
             let none = format!(
                 "lune-mux has had no terminal for {secs}s, nor luned a watcher or an open stream"
             );
             log::say(&format!("{none}, and so luned ends"));
-            let _ = end.send(());
+            signal_end(end);
             return;
         }
-    }
+    };
 }
 
 #[derive(Default)]
@@ -1108,6 +1130,7 @@ impl Daemon for Host {
         let agents = self.ask(Command::AllAgents).await?;
         let runs_in = transcripts::RunsIn::of(&agents);
         let read = blocking(move || reading.ends(&folders, &runs_in)).await?;
+        assert!(read.len() <= transcripts::IDS_MAX);
         let mut ends = HashMap::with_capacity(read.len());
         let mut typed_ends = HashMap::with_capacity(read.len());
         let mut unread = HashMap::new();
@@ -1448,7 +1471,7 @@ impl Daemon for Host {
         .await??;
         let layouts = self.layouts.clone();
         tokio::spawn(async move {
-            loop {
+            let _endless: Infallible = loop {
                 let (asked_number, asked) = match heard.message().await {
                     Ok(Some(ShowRequest {
                         event: Some(event),
@@ -1458,7 +1481,18 @@ impl Daemon for Host {
                         crate::AskNumber::of(asked),
                         Err("a word says nothing".to_owned()),
                     ),
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        let left = move || layouts.send(layouts::Command::Left(client));
+                        match task::spawn_blocking(left).await {
+                            Ok(Ok(()) | Err(_)) => {}
+                            Err(error) => {
+                                if !error.is_cancelled() {
+                                    log::say(&format!("show leave notification failed: {error}"));
+                                }
+                            }
+                        }
+                        return;
+                    }
                 };
                 let layouts = layouts.clone();
                 let told = task::spawn_blocking(move || {
@@ -1470,12 +1504,17 @@ impl Daemon for Host {
                         })
                         .is_ok()
                 });
-                if !matches!(told.await, Ok(true)) {
-                    return;
+                match told.await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        if !error.is_cancelled() {
+                            log::say(&format!("show command forwarding failed: {error}"));
+                        }
+                        return;
+                    }
                 }
-            }
-            let left = move || layouts.send(layouts::Command::Left(client));
-            let _ = task::spawn_blocking(left).await;
+            };
         });
         let answers = ReceiverStream::new(answers).map(|word| word.map_err(Status::from));
         Ok(Response::new(self.counted(answers)))
@@ -1996,7 +2035,7 @@ fn kept_image(
     let mut keeping = Keeping::new(&runtime, size, SystemTime::now())?;
     let deadline = tokio::time::Instant::now() + images::PATIENCE;
     let minutes = images::PATIENCE.as_secs() / 60;
-    loop {
+    for _ in 0..=images::PARTS_MAX {
         let next =
             handle.block_on(async { tokio::time::timeout_at(deadline, parts.message()).await });
         let next =
@@ -2013,6 +2052,10 @@ fn kept_image(
             Some(_) => return Err("a part after the first is not the image's bytes".to_owned()),
         }
     }
+    Err(format!(
+        "the image came in more than {} parts",
+        images::PARTS_MAX
+    ))
 }
 
 fn kept_checks(
@@ -2244,6 +2287,7 @@ where
     });
     task::spawn(async move {
         let job = task::spawn_blocking(move || job(tell));
+        const { assert!(links::TELLS_MAX > 0) };
         for _ in 0..links::TELLS_MAX {
             if told.changed().await.is_err() {
                 break;
@@ -2260,7 +2304,7 @@ where
             Ok(Err(error)) => Err(Status::from(error.into())),
             Err(error) => Err(Status::from(InternalError::TaskLost(error))),
         };
-        let _ = answer.send(done).await;
+        let _client_closed = answer.send(done).await;
     });
     ReceiverStream::new(answered)
 }
@@ -2306,16 +2350,17 @@ where
             if let Step::Session { id, .. } = &step {
                 sessions.record(id.clone(), mode);
             }
-            let _ = heard.blocking_send(Ok(step.answer()));
+            let _client_closed = heard.blocking_send(Ok(step.answer()));
         };
         if let Some(Err(why)) = talk(&wanted, &hear) {
-            let _ = heard.blocking_send(Err(Status::from(PreconditionFailed::new(why))));
+            let _client_closed =
+                heard.blocking_send(Err(Status::from(PreconditionFailed::new(why))));
         }
-        let _ = done.send(());
+        let _watcher_exited = done.send(());
     });
     task::spawn(async move {
         if talking.await.is_err() {
-            let _ = failed
+            let _client_closed = failed
                 .send(Err(Status::from(InternalError::TurnRunnerFailed)))
                 .await;
         }
@@ -2483,7 +2528,7 @@ impl Host {
             let refuse = refuse
                 .take()
                 .expect("the words for frames end at the first refused");
-            drop(refuse.send(refusal));
+            let _stream_closed = refuse.send(refusal);
             None
         });
         if let Some((mut daemon, permit)) = self.bridged_held(on).await? {

@@ -2239,6 +2239,17 @@ fn an_image_is_kept_on_another_machine_through_the_bridge() {
         let gif = vec![image_of(on("far"), 16), bytes_of(b"GIF89a, no PNG!!")];
         let why = refused(kept_image(&mut daemon, gif).await, Code::FailedPrecondition);
         assert_eq!(why, "the image is no PNG");
+        let mut too_many = Vec::with_capacity(images::PARTS_MAX + 2);
+        too_many.push(image_of(None, 16));
+        too_many.extend((0..=images::PARTS_MAX).map(|_| bytes_of(&[])));
+        let why = refused(
+            kept_image(&mut daemon, too_many).await,
+            Code::FailedPrecondition,
+        );
+        assert_eq!(
+            why,
+            format!("the image came in more than {} parts", images::PARTS_MAX)
+        );
         assert_eq!(images_in(&far), 1);
 
         let unsized_ = vec![image_of(on("far"), 0)];

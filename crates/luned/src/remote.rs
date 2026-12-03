@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -50,10 +51,18 @@ const _: () = assert!(WATCH_PACE.as_millis() < crate::daemon::WATCH.as_millis())
 
 const SAID_MAX: u64 = 4096;
 
+const SAID_LINES_MAX: usize = 1024;
+
 const HEARD_BEFORE: Duration = Duration::from_secs(1);
 
 const HEARD_LAST: Duration = Duration::from_secs(2);
 
+const _: () = assert!(HOSTS_MAX > 0);
+const _: () = assert!(HELD_MAX > 0);
+const _: () = assert!(!AGAIN_MAX.is_zero());
+const _: () = assert!(!WATCH_PACE.is_zero());
+const _: () = assert!(SAID_MAX > 0);
+const _: () = assert!(SAID_LINES_MAX > 0);
 const _: () = assert!(HEARD_LAST.as_millis() > HEARD_BEFORE.as_millis());
 
 const SSH_SAID_CHARS_MAX: usize = 240;
@@ -246,13 +255,20 @@ pub struct Bridging {
     pub held: Arc<Semaphore>,
 }
 
+fn wake_bridge(wake: &wakes::Sender<()>) {
+    match wake.try_send(()) {
+        Ok(())
+        | Err(wakes::error::TrySendError::Full(()) | wakes::error::TrySendError::Closed(())) => {}
+    }
+}
+
 impl Bridges {
     pub async fn to(&self, destination: &Destination) -> Option<Bridging> {
         let (mut kept, held) = {
             let bridges = locked(&self.0);
             let bridge = bridges.get(destination)?;
             if matches!(*bridge.daemon.borrow(), Kept::None) {
-                let _ = bridge.wake.try_send(());
+                wake_bridge(&bridge.wake);
             }
             (bridge.daemon.subscribe(), Arc::clone(&bridge.held))
         };
@@ -289,7 +305,7 @@ impl Bridges {
                 return true;
             }
             if matches!(*bridge.daemon.borrow(), Kept::None) {
-                let _ = bridge.wake.try_send(());
+                wake_bridge(&bridge.wake);
             }
             synced
         };
@@ -389,7 +405,11 @@ impl Bridged {
     }
 
     fn awake(&mut self) {
-        let _ = self.woken.try_recv();
+        match self.woken.try_recv() {
+            Ok(())
+            | Err(wakes::error::TryRecvError::Empty | wakes::error::TryRecvError::Disconnected) => {
+            }
+        }
     }
 }
 
@@ -415,6 +435,7 @@ pub fn sharing(folder: &Path, destination: &Destination) -> Vec<OsString> {
     if too_long || folder.iter().copied().any(misread) {
         return Vec::new();
     }
+    assert!(folder.len() <= SOCKET_PATH_MAX);
     let mut path = Vec::new();
     for &byte in folder {
         path.extend_from_slice(if byte == b'%' {
@@ -638,7 +659,8 @@ pub fn follow(
         Ok(file) => file,
         Err(unset) => {
             log::say(&format!("no other machine is watched: {unset}"));
-            let _ = core.send(Command::Hosts(Named::unread(1)));
+            core.send(Command::Hosts(Named::unread(1)))
+                .map_err(|_| io::Error::other("core stopped before hearing hosts"))?;
             return Ok(());
         }
     };
@@ -667,6 +689,7 @@ pub fn follow(
             watched.retain(|(destination, _)| named.far().any(|far| far == destination));
             told = named;
         }
+        assert!(told.lines.len() <= HOSTS_MAX);
         for destination in told.far() {
             if watched.iter().any(|(watched, _)| watched == destination) {
                 continue;
@@ -677,6 +700,7 @@ pub fn follow(
             let ends = watch(daemon, core.clone(), standing.clone(), folder.clone());
             watched.push((destination.clone(), ends));
         }
+        assert!(watched.len() <= HOSTS_MAX);
         true
     };
     let wanted = |path: &Path| path.file_name() == Some(OsStr::new(FILE));
@@ -751,6 +775,7 @@ pub fn named_by(text: &str, mut trouble: impl FnMut(String)) -> Named {
             "{past} are left out, as the daemon watches {HOSTS_MAX} at the most"
         ));
     }
+    assert!(named.lines.len() <= HOSTS_MAX);
     for line in &named.lines {
         if let Line::Here(destination) = line {
             trouble(format!(
@@ -771,7 +796,7 @@ fn watch(
     let (ends, ending) = oneshot::channel::<()>();
     let watching = tasks.spawn(watched(bridged, core, standing, folder));
     tasks.spawn(async move {
-        let _ = ending.await;
+        let _host_dropped = ending.await;
         watching.abort();
     });
     ends
@@ -790,7 +815,14 @@ async fn watched(
     });
     let mut anomalies = Troubles::default();
     let said = Arc::default();
-    loop {
+    let _endless: Infallible = loop {
+        assert_ne!(destination.0, "");
+        if connected.is_some() {
+            assert!(
+                matches!(seen, Seen::Following(FollowingSeen::Answered { .. })),
+                "a kept remote channel belongs to an answered watch"
+            );
+        }
         let current = {
             let Ok(standing) = standing
                 .wait_for(|standing| *standing != Standing::Idle)
@@ -800,6 +832,7 @@ async fn watched(
             };
             *standing
         };
+        assert_ne!(current, Standing::Idle);
         bridged.awake();
         let asked_at = tokio::time::Instant::now();
         let mut daemon = match connect(&bridged, &seen, connected.take(), &said, &folder).await {
@@ -894,7 +927,7 @@ async fn watched(
             return;
         }
         bridged.synced(Some(version));
-    }
+    };
 }
 
 fn sanitize_remote_host(
@@ -988,7 +1021,9 @@ async fn handle_failure(
     {
         return false;
     }
-    bridged.waits(again(seen.failures())).await;
+    let wait = again(seen.failures());
+    assert!(wait <= AGAIN_MAX);
+    bridged.waits(wait).await;
     true
 }
 
@@ -1224,8 +1259,14 @@ fn ssh(
     ssh.args(["-T", "-o", "BatchMode=yes"])
         .args(sharing(folder, destination));
     ssh.args([&destination.0, "lune", "bridge"]);
-    let Ok((saying, last)) = heard(&destination.0, said) else {
-        return (ssh, None);
+    let (saying, last) = match heard(&destination.0, said) {
+        Ok(heard) => heard,
+        Err(error) => {
+            log::say(&format!(
+                "{destination}: ssh stderr is not watched: {error}"
+            ));
+            return (ssh, None);
+        }
     };
     ssh.stderr(saying);
     (ssh, Some(last))
@@ -1250,17 +1291,34 @@ fn heard(
         .name(format!("ssh {destination}"))
         .spawn(move || {
             if let Some(before) = before {
-                let _ = before.recv_timeout(HEARD_BEFORE);
+                match before.recv_timeout(HEARD_BEFORE) {
+                    Ok(()) => unreachable!("previous ssh stderr reader only drops its end"),
+                    Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => {
+                    }
+                }
             }
             let mut heard = BufReader::new(heard);
             let mut line = Vec::new();
             let mut lines = HashSet::new();
             let mut last = None;
-            loop {
+            let mut hit_bound = true;
+            for count in 0..=SAID_LINES_MAX {
                 line.clear();
-                match (&mut heard).take(SAID_MAX).read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                let read = match (&mut heard).take(SAID_MAX).read_until(b'\n', &mut line) {
+                    Ok(0) => {
+                        hit_bound = false;
+                        break;
+                    }
+                    Ok(read) => read,
+                    Err(error) => {
+                        log::say(&format!("{destination}: ssh stderr read failed: {error}"));
+                        hit_bound = false;
+                        break;
+                    }
+                };
+                assert!(u64::try_from(read).is_ok_and(|bytes| bytes <= SAID_MAX));
+                if count == SAID_LINES_MAX {
+                    break;
                 }
                 let line = String::from_utf8_lossy(&line).trim_end().to_owned();
                 if line.is_empty() {
@@ -1276,9 +1334,16 @@ fn heard(
                     log::say(&format!("{destination}: {line}"));
                 }
             }
+            if hit_bound {
+                log::say(&format!(
+                    "{destination}: ssh wrote more than {SAID_LINES_MAX} lines to stderr, \
+                     leaving the rest unread"
+                ));
+            }
+            assert!(lines.len() <= SAID_LINES_MAX);
             locked(&said).lines = lines;
             if let Some(last) = last {
-                let _ = says_last.send(last);
+                let _caller_moved_on = says_last.send(last);
             }
             drop(ends);
         })?;
@@ -1492,6 +1557,23 @@ mod tests {
             last.blocking_recv().is_err(),
             "a line of controls alone is no line"
         );
+    }
+
+    #[test]
+    fn ssh_stderr_is_bounded_by_said_lines_max() {
+        let said = Arc::new(Mutex::new(Said::default()));
+        let (mut saying, last) = heard("nixos", &said).unwrap();
+        let writer = thread::spawn(move || {
+            for index in 0..(SAID_LINES_MAX + 50) {
+                if writeln!(saying, "line {index}").is_err() {
+                    break;
+                }
+            }
+        });
+        let received = last.blocking_recv().unwrap().0;
+        writer.join().unwrap();
+        assert_eq!(received, format!("line {}", SAID_LINES_MAX - 1));
+        assert_eq!(locked(&said).lines.len(), SAID_LINES_MAX);
     }
 
     #[test]
