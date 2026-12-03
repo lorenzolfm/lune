@@ -1,10 +1,10 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::flows::{FlowBadgeKind, FlowLabel, StepAt};
 use lune_protocol::git::Changed;
-use lune_protocol::github::{IssueNumber, Others, PullNumber, Verdict};
+use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber, Verdict};
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
 };
@@ -21,7 +21,7 @@ use crate::cadence::Cadence;
 use crate::icons;
 use crate::moonlight;
 use crate::pull::Link;
-use crate::sidebar::{self, ACCENT, ERROR, Mark, Marked, SpinnerFrame};
+use crate::sidebar::{self, ACCENT, ERROR, LiveMark, SpinnerFrame};
 use crate::spots::Spots;
 
 pub const ROWS: u16 = 1;
@@ -37,7 +37,6 @@ const HIGH_PERMILLE: u16 = 800;
 
 const MIN_RULE_GAP: usize = 3;
 const VIEW_LABEL_SOFT_MIN: usize = 12;
-const WORKTREE_SPOTS_MAX: usize = 2;
 
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3600;
@@ -77,9 +76,23 @@ pub struct PullRequestInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssueInfo {
     pub number: IssueNumber,
-    pub link: Option<Link>,
-    pub colour: Color,
+    pub repository: Option<NameWithOwner>,
+    pub state: IssueState,
     pub others: Others,
+}
+
+impl IssueInfo {
+    #[must_use]
+    pub fn link(&self) -> Option<Link> {
+        self.repository
+            .as_ref()
+            .map(|repository| Link::issue(repository.clone(), self.number))
+    }
+
+    #[must_use]
+    pub const fn colour(&self) -> Color {
+        sidebar::issue_colour(self.state)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,9 +106,15 @@ pub struct WorktreeInfo {
     pub missing: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewMarked {
+    pub mark: LiveMark,
+    pub since: Option<SystemTime>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewInfo {
-    pub marked: Option<Marked>,
+    pub marked: Option<ViewMarked>,
     pub icon: Option<&'static str>,
     pub label: String,
     pub harness: Option<agents::Harness>,
@@ -298,65 +317,60 @@ const _: () = {
     assert!(!FitTier::Minimal.show_view());
 };
 
-struct LinkSpots {
-    entries: [Option<(Range<usize>, Link)>; WORKTREE_SPOTS_MAX],
-    len: usize,
+struct LinkSpot {
+    start: usize,
+    width: NonZeroUsize,
+    link: Link,
 }
 
-impl LinkSpots {
-    const fn empty() -> Self {
+impl LinkSpot {
+    fn new(start: usize, width: NonZeroUsize, link: Link) -> Self {
+        Self { start, width, link }
+    }
+
+    fn shift(self, offset: usize) -> Self {
         Self {
-            entries: [None, None],
-            len: 0,
+            start: self.start + offset,
+            ..self
         }
     }
 
-    fn len(&self) -> usize {
-        assert!(self.len <= WORKTREE_SPOTS_MAX);
-        self.len
+    fn end(&self) -> usize {
+        self.start + self.width.get()
     }
 
-    fn push(&mut self, columns: Range<usize>, link: Link) {
-        assert!(
-            columns.start < columns.end,
-            "a link spot has positive width"
-        );
-        assert!(
-            self.len < WORKTREE_SPOTS_MAX,
-            "a status bar has at most PR and issue link spots"
-        );
-        if self.len > 0 {
-            let previous = self.entries[self.len - 1]
-                .as_ref()
-                .expect("populated link spot slot is present");
-            assert!(
-                previous.0.end < columns.start,
-                "link spots are strictly ordered and separated"
-            );
-        }
-        self.entries[self.len] = Some((columns, link));
-        self.len += 1;
+    fn columns(&self) -> Range<usize> {
+        self.start..self.end()
     }
 }
 
-impl IntoIterator for LinkSpots {
-    type Item = (Range<usize>, Link);
-    type IntoIter =
-        std::iter::Flatten<std::array::IntoIter<Option<(Range<usize>, Link)>, WORKTREE_SPOTS_MAX>>;
+#[derive(Default)]
+struct WorktreeLinks {
+    pull_request: Option<LinkSpot>,
+    issue: Option<LinkSpot>,
+}
+
+impl WorktreeLinks {
+    fn shift(self, offset: usize) -> Self {
+        Self {
+            pull_request: self.pull_request.map(|spot| spot.shift(offset)),
+            issue: self.issue.map(|spot| spot.shift(offset)),
+        }
+    }
+}
+
+impl IntoIterator for WorktreeLinks {
+    type Item = LinkSpot;
+    type IntoIter = std::iter::Flatten<std::array::IntoIter<Option<LinkSpot>, 2>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        assert!(self.len <= WORKTREE_SPOTS_MAX);
-        assert_eq!(
-            self.entries.iter().filter(|entry| entry.is_some()).count(),
-            self.len
-        );
-        self.entries.into_iter().flatten()
+        [self.pull_request, self.issue].into_iter().flatten()
     }
 }
 
 struct WorktreeRendered {
     spans: Vec<Span<'static>>,
-    link_spots: LinkSpots,
+    link_spots: WorktreeLinks,
 }
 
 struct ViewRendered {
@@ -369,7 +383,7 @@ struct Built {
     left_width: usize,
     right: Vec<Span<'static>>,
     right_width: usize,
-    link_spots: LinkSpots,
+    link_spots: WorktreeLinks,
     cadence: Cadence,
 }
 
@@ -455,14 +469,13 @@ pub fn draw(
     buffer.set_line(area.x, area.y, &line, area.width);
 
     let mut spots = Spots::default();
-    assert!(built.link_spots.len() <= WORKTREE_SPOTS_MAX);
-    for (columns, link) in built.link_spots {
-        assert!(columns.start < columns.end);
+    for spot in built.link_spots {
+        let columns = spot.columns();
         assert!(
             columns.end + pad <= width,
             "status bar link spot stays within the painted row"
         );
-        spots.add(0, (columns.start + pad)..(columns.end + pad), link);
+        spots.add(0, (columns.start + pad)..(columns.end + pad), spot.link);
     }
     (spots.placed(area), built.cadence)
 }
@@ -510,7 +523,7 @@ fn build(
     wall: SystemTime,
 ) -> Built {
     let mut left: Vec<Span<'static>> = Vec::new();
-    let mut link_spots = LinkSpots::empty();
+    let mut link_spots = WorktreeLinks::default();
     let mut cadence = Cadence::default();
 
     push_segment(&mut left, build_luneta(snapshot, policy));
@@ -530,12 +543,12 @@ fn build(
             left_after,
             "worktree link base column matches pushed segment offset"
         );
-        assert!(worktree.link_spots.len() <= WORKTREE_SPOTS_MAX);
-        for (columns, link) in worktree.link_spots {
-            assert!(columns.end <= worktree_width);
-            let shifted = (base_col + columns.start)..(base_col + columns.end);
-            assert!(shifted.end <= left_after);
-            link_spots.push(shifted, link);
+        link_spots = worktree.link_spots.shift(base_col);
+        for spot in [&link_spots.pull_request, &link_spots.issue]
+            .into_iter()
+            .flatten()
+        {
+            assert!(spot.end() <= left_after);
         }
     }
     if let Some(view) = build_view(snapshot, policy, spinner_frame, wall) {
@@ -606,7 +619,7 @@ fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
         busy,
     } = snapshot.tallies;
     if waiting > 0 {
-        let (glyph, style) = Mark::Waiting.glyph(SpinnerFrame::REST);
+        let (glyph, style) = LiveMark::Waiting.glyph(SpinnerFrame::REST);
         spans.push(Span::raw(" "));
         spans.push(Span::styled(format!("{glyph}{waiting}"), style));
     }
@@ -616,7 +629,7 @@ fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
         spans.push(Span::styled(format!("{NEW_DOT}{unread}"), style));
     }
     if busy > 0 {
-        let (glyph, style) = Mark::Busy.glyph(SpinnerFrame::REST);
+        let (glyph, style) = LiveMark::Busy.glyph(SpinnerFrame::REST);
         spans.push(Span::raw(" "));
         spans.push(Span::styled(format!("{glyph}{busy}"), style));
     }
@@ -727,7 +740,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
     {
         push_changed(&mut spans, changed);
     }
-    let mut link_spots = LinkSpots::empty();
+    let mut link_spots = WorktreeLinks::default();
     if policy.tier().show_pr()
         && let Some(pr) = &worktree.pull_request
     {
@@ -738,9 +751,10 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
             Style::new().fg(pr.colour),
         ));
         let end = spans_width(&spans);
-        assert!(end > start, "a pull request number has positive width");
+        let width =
+            NonZeroUsize::new(end - start).expect("a pull request number has positive width");
         if let Some(link) = &pr.link {
-            link_spots.push(start..end, link.clone());
+            link_spots.pull_request = Some(LinkSpot::new(start, width, link.clone()));
         }
         if policy.tier().show_pr_marks() {
             if let Some(verdict) = pr.verdict {
@@ -758,12 +772,12 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         let start = spans_width(&spans);
         spans.push(Span::styled(
             issue.number.to_string(),
-            Style::new().fg(issue.colour),
+            Style::new().fg(issue.colour()),
         ));
         let end = spans_width(&spans);
-        assert!(end > start, "an issue number has positive width");
-        if let Some(link) = &issue.link {
-            link_spots.push(start..end, link.clone());
+        let width = NonZeroUsize::new(end - start).expect("an issue number has positive width");
+        if let Some(link) = issue.link() {
+            link_spots.issue = Some(LinkSpot::new(start, width, link));
         }
         let others = issue.others.get();
         if others > 0 {
@@ -773,10 +787,12 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
             ));
         }
     }
-    assert!(
-        link_spots.len() <= WORKTREE_SPOTS_MAX,
-        "a worktree has at most PR and issue spots"
-    );
+    if let (Some(pr), Some(issue)) = (&link_spots.pull_request, &link_spots.issue) {
+        assert!(
+            pr.end() < issue.start,
+            "worktree link spots are strictly ordered and separated"
+        );
+    }
     Some(WorktreeRendered { spans, link_spots })
 }
 
@@ -849,10 +865,17 @@ fn build_view(
         return None;
     }
     let view = snapshot.view.as_ref()?;
-    let mark = view.marked.as_ref().map(|marked| &marked.mark);
+    let mark = view.marked.map(|marked| marked.mark);
     let label_style = match mark {
-        Some(Mark::Waiting) => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-        Some(_) => Style::new().fg(moonlight::TEXT),
+        Some(LiveMark::Waiting) => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Some(
+            LiveMark::Idle
+            | LiveMark::Busy
+            | LiveMark::Error
+            | LiveMark::Shell
+            | LiveMark::Other(_)
+            | LiveMark::Unreported,
+        ) => Style::new().fg(moonlight::TEXT),
         None => Style::new().fg(moonlight::MUTE),
     };
     let mut spans = Vec::new();
@@ -1239,15 +1262,15 @@ mod tests {
                 }),
                 issue: Some(IssueInfo {
                     number: IssueNumber::of(1018).unwrap(),
-                    link: Link::parse("https://github.com/lorenzolfm/lune/issues/1018"),
-                    colour: moonlight::GREEN,
+                    repository: Some(NameWithOwner::parse("lorenzolfm", "lune").unwrap()),
+                    state: IssueState::Open,
                     others: Others::NONE,
                 }),
                 missing: false,
             }),
             view: Some(ViewInfo {
-                marked: Some(Marked {
-                    mark: Mark::Busy,
+                marked: Some(ViewMarked {
+                    mark: LiveMark::Busy,
                     since: Some(wall - Duration::from_mins(3)),
                 }),
                 icon: icons::of("claude"),
@@ -1470,8 +1493,8 @@ mod tests {
         assert!(!row.contains("5h"), "{row}");
 
         snapshot.view.as_mut().unwrap().telemetry = told(vec![reset]);
-        snapshot.view.as_mut().unwrap().marked = Some(Marked {
-            mark: Mark::Busy,
+        snapshot.view.as_mut().unwrap().marked = Some(ViewMarked {
+            mark: LiveMark::Busy,
             since: None,
         });
         let (row, cadence) = drawn(&snapshot, 160);
@@ -1567,8 +1590,8 @@ mod tests {
         .unwrap();
         let snapshot = Snapshot {
             view: Some(ViewInfo {
-                marked: Some(Marked {
-                    mark: Mark::Idle,
+                marked: Some(ViewMarked {
+                    mark: LiveMark::Idle,
                     since: None,
                 }),
                 icon: icons::of("pi"),
@@ -1683,8 +1706,8 @@ mod tests {
         let issue_link = Link::parse("https://github.com/lorenzolfm/lune/issues/42").unwrap();
         snapshot.worktree.as_mut().unwrap().issue = Some(IssueInfo {
             number: IssueNumber::of(42).unwrap(),
-            link: Some(issue_link.clone()),
-            colour: moonlight::MAUVE,
+            repository: Some(NameWithOwner::parse("lorenzolfm", "lune").unwrap()),
+            state: IssueState::Closed,
             others: Others::new(2).unwrap(),
         });
         let area = Rect::new(0, 0, 160, 1);
@@ -1751,28 +1774,28 @@ mod tests {
         };
         let cases = [
             (
-                Mark::Busy,
+                LiveMark::Busy,
                 Duration::from_secs(45),
                 "⠹",
                 "45s",
                 Duration::from_secs(1),
             ),
             (
-                Mark::Waiting,
+                LiveMark::Waiting,
                 Duration::from_mins(3),
                 "●",
                 "3m",
                 Duration::from_mins(1),
             ),
             (
-                Mark::Idle,
+                LiveMark::Idle,
                 Duration::from_hours(2),
                 "✓",
                 "2h",
                 Duration::from_hours(1),
             ),
         ];
-        for (mark, elapsed, expected_glyph, expected_age, expected_wait) in cases {
+        for (mark, ago, expected_glyph, expected_age, expected_wait) in cases {
             let snapshot = Snapshot {
                 project: Some(ProjectInfo {
                     name: "lune".to_owned(),
@@ -1788,9 +1811,9 @@ mod tests {
                     missing: false,
                 }),
                 view: Some(ViewInfo {
-                    marked: Some(Marked {
-                        mark: mark.clone(),
-                        since: Some(wall - elapsed),
+                    marked: Some(ViewMarked {
+                        mark,
+                        since: Some(wall - ago),
                     }),
                     icon: icons::of("claude"),
                     label: "Status bar work".to_owned(),
@@ -1841,8 +1864,8 @@ mod tests {
 
         let with_age = Snapshot {
             view: Some(ViewInfo {
-                marked: Some(Marked {
-                    mark: Mark::Busy,
+                marked: Some(ViewMarked {
+                    mark: LiveMark::Busy,
                     since: Some(wall - Duration::from_mins(3)),
                 }),
                 icon: None,
@@ -1864,8 +1887,8 @@ mod tests {
 
         let without_age = Snapshot {
             view: Some(ViewInfo {
-                marked: Some(Marked {
-                    mark: Mark::Busy,
+                marked: Some(ViewMarked {
+                    mark: LiveMark::Busy,
                     since: None,
                 }),
                 icon: None,
