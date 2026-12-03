@@ -789,6 +789,25 @@ fn lines(
     Ok(lines)
 }
 
+enum CellGlyph {
+    None,
+    One(Glyph),
+    TwoBlanks,
+}
+
+fn cell_style(cell: &CellIteration<'static, '_>) -> Result<Style, Error> {
+    let raw = cell.raw_cell()?;
+    let mut style = cell.style()?;
+    match raw.content_tag()? {
+        CellContentTag::BgColorPalette => {
+            style.bg_color = StyleColor::Palette(raw.bg_color_palette()?);
+        }
+        CellContentTag::BgColorRgb => style.bg_color = StyleColor::Rgb(raw.bg_color_rgb()?),
+        CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {}
+    }
+    Ok(style)
+}
+
 fn line(
     cells: &mut CellIteration<'static, '_>,
     column_count: usize,
@@ -811,40 +830,50 @@ fn line(
         spacer_owed = wide == CellWide::Wide;
         let glyph = match wide {
             CellWide::Narrow => {
-                text.retain(|ch| !ch.is_control());
+                text.retain(|character| !character.is_control());
                 if text.is_empty() {
-                    Some(Glyph::Blank)
+                    CellGlyph::One(Glyph::Blank)
                 } else {
-                    Some(Glyph::Narrow(text))
+                    CellGlyph::One(Glyph::Narrow(text))
                 }
             }
             CellWide::Wide => {
-                text.retain(|ch| !ch.is_control());
                 assert!(!text.is_empty(), "a wide cell that shows nothing");
-                Some(Glyph::Wide(text))
+                text.retain(|character| !character.is_control());
+                if text.is_empty() {
+                    CellGlyph::TwoBlanks
+                } else {
+                    CellGlyph::One(Glyph::Wide(text))
+                }
             }
             CellWide::SpacerTail => {
                 assert!(text.is_empty(), "a spacer that shows {text:?}");
-                None
+                CellGlyph::None
             }
             CellWide::SpacerHead => {
                 assert_eq!(column + 1, column_count, "padding in column {column}");
                 assert!(text.is_empty(), "padding that shows {text:?}");
                 padded = true;
-                None
+                CellGlyph::None
             }
         };
-        if let Some(glyph) = glyph {
-            let raw = cell.raw_cell()?;
-            let mut style = cell.style()?;
-            match raw.content_tag()? {
-                CellContentTag::BgColorPalette => {
-                    style.bg_color = StyleColor::Palette(raw.bg_color_palette()?);
-                }
-                CellContentTag::BgColorRgb => style.bg_color = StyleColor::Rgb(raw.bg_color_rgb()?),
-                CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {}
+        match glyph {
+            CellGlyph::None => {}
+            CellGlyph::One(glyph) => {
+                let style = cell_style(cell)?;
+                kept.push(Cell { glyph, style });
             }
-            kept.push(Cell { glyph, style });
+            CellGlyph::TwoBlanks => {
+                let style = cell_style(cell)?;
+                kept.push(Cell {
+                    glyph: Glyph::Blank,
+                    style,
+                });
+                kept.push(Cell {
+                    glyph: Glyph::Blank,
+                    style,
+                });
+            }
         }
         column += 1;
     }
@@ -1760,8 +1789,8 @@ mod tests {
 
     #[test]
     fn control_characters_in_cells_never_reach_a_glyph_or_frame() {
-        let mut screen = screen(8, 1);
-        let bytes = "\x1b[44m\x7fa\u{0080}\u{009b}b";
+        let mut screen = screen(12, 1);
+        let bytes = "\x1b[44m\x7fa\u{0080}\u{009b}b中\x7f👍\u{0080}";
         assert_eq!(answered(&mut screen, bytes.as_bytes()), b"");
         let drawn = screen.drawn().unwrap();
         let cells = drawn.view().lines()[0].cells();
@@ -1782,6 +1811,17 @@ mod tests {
             cells[0].style.bg_color,
             StyleColor::Palette(index) if index.0 == 4
         ));
+        assert_eq!(cells[1].glyph, Glyph::Narrow("a".to_owned()));
+        assert!(
+            cells
+                .iter()
+                .any(|cell| cell.glyph == Glyph::Wide("中".to_owned()))
+        );
+        assert!(
+            cells
+                .iter()
+                .any(|cell| cell.glyph == Glyph::Wide("👍".to_owned()))
+        );
         let wire = crate::frame::line_said(&drawn.view().lines()[0]);
         assert_eq!(wire.glyphs.len(), cells.len());
     }

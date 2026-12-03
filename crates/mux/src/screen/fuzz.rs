@@ -1,8 +1,9 @@
 use std::collections::hash_map::RandomState;
 use std::env;
-use std::fmt::Write as _;
 use std::hash::{BuildHasher as _, Hasher as _};
+use std::io::Write as _;
 use std::num::NonZeroU16;
+use std::ops::RangeInclusive;
 use std::panic::{self, AssertUnwindSafe};
 
 use lune_protocol::made::Made;
@@ -19,19 +20,19 @@ const COLUMNS_MAX: u16 = 12;
 const ROWS_MIN: u16 = 1;
 const ROWS_MAX: u16 = 6;
 
-const SCROLLBACK_CHOICES: [usize; 4] = [SCROLLBACK_BYTES_NONE, 2_048, 4_096, 12_288];
+const SCROLLBACK_BYTES_CHOICES: [usize; 4] = [SCROLLBACK_BYTES_NONE, 2_048, 4_096, 12_288];
 
 const CHUNKS_PER_WRITE_MIN: usize = 1;
 const CHUNKS_PER_WRITE_MAX: usize = 6;
 const WRITE_BYTES_MAX: usize = 4_096;
 const RAW_BYTES_MAX: usize = 8;
-const CSI_PARAMS_MAX: usize = 3;
-const CSI_PARAM_MAX: u16 = 15;
+const CSI_PARAMETERS_COUNT_MAX: usize = 3;
+const CSI_PARAMETER_VALUE_MAX: u16 = 15;
 
-const SHORT_STEPS: usize = 100;
-const DEFAULT_LONG_RUNS: usize = 5_000;
-const DEFAULT_LONG_STEPS: usize = 120;
+const LONG_RUNS_DEFAULT: usize = 5_000;
 const LONG_RUNS_MAX: usize = 10_000_000;
+const STEPS_SHORT: usize = 100;
+const STEPS_LONG_DEFAULT: usize = 120;
 const STEPS_MAX: usize = 10_000;
 
 const SEED_ENV: &str = "LUNE_MUX_FUZZ_SEED";
@@ -332,9 +333,9 @@ const _: () = assert!(ROWS_MIN <= ROWS_MAX);
 const _: () = assert!(ROWS_MAX <= SIDE_MAX);
 const _: () = assert!(CHUNKS_PER_WRITE_MIN >= 1);
 const _: () = assert!(CHUNKS_PER_WRITE_MIN <= CHUNKS_PER_WRITE_MAX);
-const _: () = assert!(SHORT_STEPS <= STEPS_MAX);
-const _: () = assert!(DEFAULT_LONG_STEPS <= STEPS_MAX);
-const _: () = assert!(DEFAULT_LONG_RUNS <= LONG_RUNS_MAX);
+const _: () = assert!(STEPS_SHORT <= STEPS_MAX);
+const _: () = assert!(STEPS_LONG_DEFAULT <= STEPS_MAX);
+const _: () = assert!(LONG_RUNS_DEFAULT <= LONG_RUNS_MAX);
 const _: () = assert!(SHORT_SEEDS.len() >= 16);
 const _: () = assert!(DICTIONARY.len() >= 32);
 const _: () = assert!(CSI_FINALS.len() >= 16);
@@ -357,6 +358,7 @@ impl Rng {
     }
 
     fn next_u64(&mut self) -> u64 {
+        assert_ne!(self.state, [0; 4]);
         let result = self.state[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
         let shifted = self.state[1] << 17;
         self.state[2] ^= self.state[0];
@@ -376,7 +378,9 @@ impl Rng {
         chosen
     }
 
-    fn range_u16(&mut self, min: u16, max: u16) -> u16 {
+    fn range_u16(&mut self, range: RangeInclusive<u16>) -> u16 {
+        let min = *range.start();
+        let max = *range.end();
         assert!(min <= max);
         let span = usize::from(max - min) + 1;
         let offset = u16::try_from(self.below(span)).expect("offset fits u16");
@@ -386,9 +390,11 @@ impl Rng {
         value
     }
 
-    fn range_usize(&mut self, min: usize, max: usize) -> usize {
+    fn range_usize(&mut self, range: RangeInclusive<usize>) -> usize {
+        let min = *range.start();
+        let max = *range.end();
         assert!(min <= max);
-        let span = (max - min) + 1;
+        let span = (max - min).checked_add(1).expect("range span fits usize");
         let value = min + self.below(span);
         assert!(value >= min);
         assert!(value <= max);
@@ -417,8 +423,8 @@ fn splitmix64(state: &mut u64) -> u64 {
 }
 
 fn fuzz_size(rng: &mut Rng) -> Size {
-    let columns = rng.range_u16(COLUMNS_MIN, COLUMNS_MAX);
-    let rows = rng.range_u16(ROWS_MIN, ROWS_MAX);
+    let columns = rng.range_u16(COLUMNS_MIN..=COLUMNS_MAX);
+    let rows = rng.range_u16(ROWS_MIN..=ROWS_MAX);
     Size {
         columns: NonZeroU16::new(columns).expect("columns are non-zero"),
         rows: NonZeroU16::new(rows).expect("rows are non-zero"),
@@ -445,36 +451,33 @@ fn append_dynamic_csi(rng: &mut Rng, out: &mut Vec<u8>) {
         1 => out.push(b'>'),
         _ => {}
     }
-    let param_count = rng.below(CSI_PARAMS_MAX + 1);
-    for index in 0..param_count {
+    let parameter_count = rng.below(CSI_PARAMETERS_COUNT_MAX + 1);
+    for index in 0..parameter_count {
         if index > 0 {
             out.push(b';');
         }
-        let value = rng.range_u16(0, CSI_PARAM_MAX);
-        let mut text = String::new();
-        write!(text, "{value}").expect("writing a u16 to String never fails");
-        out.extend_from_slice(text.as_bytes());
+        let value = rng.range_u16(0..=CSI_PARAMETER_VALUE_MAX);
+        write!(out, "{value}").expect("writing a u16 to Vec<u8> never fails");
     }
     out.push(*rng.pick(CSI_FINALS));
-    assert!(out.len() > start + 2);
+    assert!(out.len() >= start + 3);
 }
 
 fn append_dynamic_region(rng: &mut Rng, out: &mut Vec<u8>) {
     let start = out.len();
-    let first = rng.range_u16(0, ROWS_MAX + 2);
-    let second = rng.range_u16(0, COLUMNS_MAX + 2);
-    let mut text = String::new();
+    let first = rng.range_u16(0..=ROWS_MAX + 2);
+    let second = rng.range_u16(0..=COLUMNS_MAX + 2);
     if rng.chance(1, 2) {
-        write!(text, "\x1b[{first};{second}r").expect("writing region succeeds");
+        write!(out, "\x1b[{first};{second}r").expect("writing region to Vec<u8> never fails");
     } else {
-        write!(text, "\x1b[?69h\x1b[{first};{second}s").expect("writing margins succeeds");
+        write!(out, "\x1b[?69h\x1b[{first};{second}s")
+            .expect("writing margins to Vec<u8> never fails");
     }
-    out.extend_from_slice(text.as_bytes());
     assert!(out.len() > start);
 }
 
 fn append_raw_bytes(rng: &mut Rng, out: &mut Vec<u8>) {
-    let count = rng.range_usize(1, RAW_BYTES_MAX);
+    let count = rng.range_usize(1..=RAW_BYTES_MAX);
     let start = out.len();
     for _ in 0..count {
         out.push(*rng.pick(RAW_ALPHABET));
@@ -484,8 +487,8 @@ fn append_raw_bytes(rng: &mut Rng, out: &mut Vec<u8>) {
 
 fn build_write_payload(rng: &mut Rng, out: &mut Vec<u8>) {
     out.clear();
-    let chunks = rng.range_usize(CHUNKS_PER_WRITE_MIN, CHUNKS_PER_WRITE_MAX);
-    for _ in 0..chunks {
+    let chunk_count = rng.range_usize(CHUNKS_PER_WRITE_MIN..=CHUNKS_PER_WRITE_MAX);
+    for _ in 0..chunk_count {
         match rng.below(10) {
             0..=6 => out.extend_from_slice(rng.pick(DICTIONARY)),
             7 => append_dynamic_csi(rng, out),
@@ -514,11 +517,14 @@ fn validate_wire_colour(colour: Option<&api::Colour>) -> Result<(), String> {
             }
         }
         api::colour::Is::Rgb(rgb) => {
-            if u8::try_from(rgb.red).is_err()
-                || u8::try_from(rgb.green).is_err()
-                || u8::try_from(rgb.blue).is_err()
-            {
-                return Err(format!("rgb {rgb:?} exceeds u8"));
+            if u8::try_from(rgb.red).is_err() {
+                return Err(format!("rgb red {} exceeds u8", rgb.red));
+            }
+            if u8::try_from(rgb.green).is_err() {
+                return Err(format!("rgb green {} exceeds u8", rgb.green));
+            }
+            if u8::try_from(rgb.blue).is_err() {
+                return Err(format!("rgb blue {} exceeds u8", rgb.blue));
             }
         }
     }
@@ -526,10 +532,19 @@ fn validate_wire_colour(colour: Option<&api::Colour>) -> Result<(), String> {
 }
 
 fn validate_wire_line(line: &api::Line, columns: u16) -> Result<(), String> {
+    assert!(columns >= 1);
+    assert!(columns <= SIDE_MAX);
     let ending = api::Ending::try_from(line.ending)
         .map_err(|_| format!("invalid ending {}", line.ending))?;
     if ending == api::Ending::Unspecified {
         return Err("line ending is unspecified".to_owned());
+    }
+    let column_count = usize::from(columns);
+    if line.glyphs.len() > column_count {
+        return Err(format!(
+            "wire line has {} glyphs for {columns} columns",
+            line.glyphs.len()
+        ));
     }
     let mut taken: usize = 0;
     for glyph in &line.glyphs {
@@ -568,7 +583,7 @@ fn validate_wire_line(line: &api::Line, columns: u16) -> Result<(), String> {
         taken += width;
     }
     let total = taken + usize::from(ending == api::Ending::WrapsWide);
-    if total != usize::from(columns) {
+    if total != column_count {
         return Err(format!(
             "wire line width {total} does not match {columns} columns"
         ));
@@ -577,18 +592,46 @@ fn validate_wire_line(line: &api::Line, columns: u16) -> Result<(), String> {
 }
 
 fn apply_frame(previous: Option<&api::Frame>, frame: &api::Frame) -> Result<api::Frame, String> {
+    let terminal = frame.terminal.ok_or("frame has no terminal")?;
+    if terminal.id == 0 {
+        return Err("frame terminal id is zero".to_owned());
+    }
+    if terminal.made_at.is_none() {
+        return Err("frame terminal has no made_at timestamp".to_owned());
+    }
+    if frame.scrolled_back > frame.scrollback {
+        return Err(format!(
+            "frame scrolled_back {} exceeds scrollback {}",
+            frame.scrolled_back, frame.scrollback
+        ));
+    }
     let size = frame.size.ok_or("frame has no size")?;
     let columns = u16::try_from(size.columns).map_err(|_| "frame columns overflow u16")?;
     let rows = u16::try_from(size.rows).map_err(|_| "frame rows overflow u16")?;
-    if columns == 0 || columns > SIDE_MAX {
-        return Err(format!("frame columns {columns} out of range"));
+    if columns < 1 {
+        return Err("frame columns is zero".to_owned());
     }
-    if rows == 0 || rows > SIDE_MAX {
-        return Err(format!("frame rows {rows} out of range"));
+    if columns > SIDE_MAX {
+        return Err(format!("frame columns {columns} exceeds {SIDE_MAX}"));
+    }
+    if rows < 1 {
+        return Err("frame rows is zero".to_owned());
+    }
+    if rows > SIDE_MAX {
+        return Err(format!("frame rows {rows} exceeds {SIDE_MAX}"));
     }
     if let Some(cursor) = &frame.cursor {
-        if cursor.row >= size.rows || cursor.column >= size.columns {
-            return Err(format!("cursor {cursor:?} is out of bounds {size:?}"));
+        if cursor.row >= size.rows {
+            return Err(format!(
+                "cursor row {} out of {} rows",
+                cursor.row, size.rows
+            ));
+        }
+        if cursor.column >= size.columns {
+            return Err(format!(
+                "cursor column {} out of {} columns",
+                cursor.column, size.columns
+            ));
         }
         let shape = api::CursorShape::try_from(cursor.shape)
             .map_err(|_| format!("invalid cursor shape {}", cursor.shape))?;
@@ -625,6 +668,12 @@ fn apply_frame(previous: Option<&api::Frame>, frame: &api::Frame) -> Result<api:
                 return Err(format!(
                     "previous frame has {} lines for {row_count} rows",
                     lines.len()
+                ));
+            }
+            if changed.len() > row_count {
+                return Err(format!(
+                    "changed frame has {} rows for {row_count} rows",
+                    changed.len()
                 ));
             }
             let mut next = lines.clone();
@@ -679,18 +728,21 @@ fn assert_view_lines_valid(view: &View, expected_size: Size) {
     }
 }
 
+struct Seen {
+    view: View,
+    frame: api::Frame,
+}
+
 struct WatcherState {
     draw: Option<Draw>,
-    view: Option<View>,
-    frame: Option<api::Frame>,
+    seen: Option<Seen>,
 }
 
 impl WatcherState {
     fn empty() -> WatcherState {
         WatcherState {
             draw: None,
-            view: None,
-            frame: None,
+            seen: None,
         }
     }
 }
@@ -703,12 +755,13 @@ fn check_watcher_against_drawn(
     flags: Flags,
     watcher: &mut WatcherState,
 ) {
+    assert_eq!(watcher.draw.is_some(), watcher.seen.is_some());
     let expected_size = whole_view.size();
     let since = watcher
         .draw
         .map_or(Since::Whole, |before| drawn.since(before));
-    if let Some(previous_view) = &watcher.view
-        && previous_view.size() != expected_size
+    if let Some(seen) = &watcher.seen
+        && seen.view.size() != expected_size
     {
         assert_eq!(
             since,
@@ -717,18 +770,19 @@ fn check_watcher_against_drawn(
         );
     }
 
+    let previous_frame = watcher.seen.as_ref().map(|seen| &seen.frame);
     let incremental = frame::said(key, drawn.view(), &since, flags);
-    let applied = apply_frame(watcher.frame.as_ref(), &incremental)
+    let applied = apply_frame(previous_frame, &incremental)
         .expect("incremental bottom frame applies cleanly");
     assert_eq!(
         applied, *expected_whole,
         "changed-row frame applied over previous frame diverged from whole frame"
     );
 
-    if let Some(previous_view) = &watcher.view {
-        let diff_since = drawn.view().since(previous_view);
+    if let Some(seen) = &watcher.seen {
+        let diff_since = drawn.view().since(&seen.view);
         let diff_frame = frame::said(key, drawn.view(), &diff_since, flags);
-        let applied_diff = apply_frame(watcher.frame.as_ref(), &diff_frame)
+        let applied_diff = apply_frame(Some(&seen.frame), &diff_frame)
             .expect("View::since bottom frame applies cleanly");
         assert_eq!(
             applied_diff, *expected_whole,
@@ -737,8 +791,10 @@ fn check_watcher_against_drawn(
     }
 
     watcher.draw = Some(drawn.draw());
-    watcher.view = Some(whole_view.clone());
-    watcher.frame = Some(applied);
+    watcher.seen = Some(Seen {
+        view: whole_view.clone(),
+        frame: applied,
+    });
 }
 
 fn check_bottom_frame(
@@ -775,10 +831,10 @@ fn check_bottom_frame(
     if let Some(lagging) = lagging {
         check_watcher_against_drawn(key, &drawn, &whole_view, &expected_whole, flags, lagging);
     }
-    if let Some(back_view) = &scrolled.view {
-        let return_since = drawn.view().since(back_view);
+    if let Some(seen) = &scrolled.seen {
+        let return_since = drawn.view().since(&seen.view);
         let return_frame = frame::said(key, drawn.view(), &return_since, flags);
-        let applied_return = apply_frame(scrolled.frame.as_ref(), &return_frame)
+        let applied_return = apply_frame(Some(&seen.frame), &return_frame)
             .expect("returning from scrollback to bottom frame applies cleanly");
         assert_eq!(
             applied_return, expected_whole,
@@ -793,6 +849,7 @@ fn check_scrolled_frame(
     back: usize,
     watcher: &mut WatcherState,
 ) -> View {
+    assert!(watcher.draw.is_none());
     let scrollback = screen.scrollback();
     assert!(back > 0);
     assert!(back <= scrollback);
@@ -805,19 +862,22 @@ fn check_scrolled_frame(
         scrollback,
     };
     let since = watcher
-        .view
+        .seen
         .as_ref()
-        .map_or(Since::Whole, |before| view.since(before));
+        .map_or(Since::Whole, |before| view.since(&before.view));
+    let previous_frame = watcher.seen.as_ref().map(|seen| &seen.frame);
     let incremental = frame::said(key, &view, &since, flags);
     let expected_whole = frame::said(key, &view, &Since::Whole, flags);
-    let applied = apply_frame(watcher.frame.as_ref(), &incremental)
+    let applied = apply_frame(previous_frame, &incremental)
         .expect("incremental scrolled frame applies cleanly");
     assert_eq!(
         applied, expected_whole,
         "scrolled changed-row frame diverged from whole frame"
     );
-    watcher.view = Some(view.clone());
-    watcher.frame = Some(applied);
+    watcher.seen = Some(Seen {
+        view: view.clone(),
+        frame: applied,
+    });
     view
 }
 
@@ -834,29 +894,30 @@ fn write_both(screen: &mut Screen, reference: &mut Screen, bytes: &[u8]) {
     assert!(wrote_screen.resume_reports.len() <= RESUME_REPORTS_PER_TURN_MAX);
     assert_eq!(screen.size(), reference.size());
     assert_eq!(screen.scrollback(), reference.scrollback());
-    if scrollback_before == 0
-        && let Pushed::Rows(rows) = wrote_screen.pushed
-    {
-        assert_eq!(rows, screen.scrollback());
+    if let Pushed::Rows(rows) = wrote_screen.pushed {
+        assert!(rows <= screen.scrollback());
+        if scrollback_before == 0 {
+            assert_eq!(rows, screen.scrollback());
+        }
     }
 }
 
 fn check_auxiliary_reads(screen: &mut Screen, reference: &mut Screen, rng: &mut Rng) {
     let looked = screen.looked().expect("screen.looked succeeds");
-    let ref_looked = reference.looked().expect("reference.looked succeeds");
-    assert_eq!(looked, ref_looked);
+    let reference_looked = reference.looked().expect("reference.looked succeeds");
+    assert_eq!(looked, reference_looked);
 
     let dumped = screen.dumped_screen().expect("dumped_screen succeeds");
-    let ref_dumped = reference
+    let reference_dumped = reference
         .dumped_screen()
         .expect("reference dumped_screen succeeds");
-    assert_eq!(dumped, ref_dumped);
+    assert_eq!(dumped, reference_dumped);
 
     let dumped_text = screen.dumped_text().expect("dumped_text succeeds");
-    let ref_dumped_text = reference
+    let reference_dumped_text = reference
         .dumped_text()
         .expect("reference dumped_text succeeds");
-    assert_eq!(dumped_text, ref_dumped_text);
+    assert_eq!(dumped_text, reference_dumped_text);
 
     assert_eq!(screen.title(), reference.title());
     assert_eq!(screen.pwd(), reference.pwd());
@@ -866,39 +927,43 @@ fn check_auxiliary_reads(screen: &mut Screen, reference: &mut Screen, rng: &mut 
     );
 
     let pasted = screen.paste("line1\nline2").expect("paste encodes cleanly");
-    let ref_pasted = reference
+    let reference_pasted = reference
         .paste("line1\nline2")
         .expect("reference paste encodes cleanly");
-    assert_eq!(pasted, ref_pasted);
+    assert_eq!(pasted, reference_pasted);
     assert_ne!(pasted.as_slice(), b"");
 
     let focused = rng.chance(1, 2);
     let focus = screen.focus(focused).expect("focus encodes cleanly");
-    let ref_focus = reference
+    let reference_focus = reference
         .focus(focused)
         .expect("reference focus encodes cleanly");
-    assert_eq!(focus, ref_focus);
+    assert_eq!(focus, reference_focus);
 
     if rng.chance(1, 4) {
-        let fg = rng.chance(1, 2).then(|| RgbColor {
+        let foreground = rng.chance(1, 2).then(|| RgbColor {
             r: u8::try_from(rng.below(256)).expect("channel fits u8"),
             g: u8::try_from(rng.below(256)).expect("channel fits u8"),
             b: u8::try_from(rng.below(256)).expect("channel fits u8"),
         });
-        let bg = rng.chance(1, 2).then(|| RgbColor {
+        let background = rng.chance(1, 2).then(|| RgbColor {
             r: u8::try_from(rng.below(256)).expect("channel fits u8"),
             g: u8::try_from(rng.below(256)).expect("channel fits u8"),
             b: u8::try_from(rng.below(256)).expect("channel fits u8"),
         });
-        screen.colour(fg, bg).expect("screen.colour succeeds");
-        reference.colour(fg, bg).expect("reference.colour succeeds");
+        screen
+            .colour(foreground, background)
+            .expect("screen.colour succeeds");
+        reference
+            .colour(foreground, background)
+            .expect("reference.colour succeeds");
     }
 
     if rng.chance(1, 6) {
         let exited = screen.program_exited();
-        let ref_exited = reference.program_exited();
-        assert_eq!(exited.root.is_some(), ref_exited.root.is_some());
-        assert_eq!(exited.children.len(), ref_exited.children.len());
+        let reference_exited = reference.program_exited();
+        assert_eq!(exited.root.is_some(), reference_exited.root.is_some());
+        assert_eq!(exited.children.len(), reference_exited.children.len());
     }
 
     if screen.syncs() && rng.chance(1, 2) {
@@ -941,7 +1006,7 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
     assert!(steps <= STEPS_MAX);
     let mut rng = Rng::new(seed);
     let initial_size = fuzz_size(&mut rng);
-    let scrollback_bytes = *rng.pick(&SCROLLBACK_CHOICES);
+    let scrollback_bytes = *rng.pick(&SCROLLBACK_BYTES_CHOICES);
     let key = fuzz_key_fixed();
 
     let mut guard = SeedGuard {
@@ -975,7 +1040,7 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
             0..=10 => {
                 build_write_payload(&mut rng, &mut payload);
                 if payload.len() >= 2 && rng.chance(1, 3) {
-                    let split = rng.range_usize(1, payload.len() - 1);
+                    let split = rng.range_usize(1..=(payload.len() - 1));
                     write_both(&mut screen, &mut reference, &payload[..split]);
                     write_both(&mut screen, &mut reference, &payload[split..]);
                 } else {
@@ -996,10 +1061,10 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
             16..=17 => {
                 let next_size = fuzz_size(&mut rng);
                 let answers = screen.resize(next_size).expect("screen resize succeeds");
-                let ref_answers = reference
+                let reference_answers = reference
                     .resize(next_size)
                     .expect("reference resize succeeds");
-                assert_eq!(answers, ref_answers);
+                assert_eq!(answers, reference_answers);
                 assert_eq!(screen.size(), next_size);
                 assert_eq!(reference.size(), next_size);
                 assert_eq!(screen.scrollback(), reference.scrollback());
@@ -1008,12 +1073,12 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
                 let scrollback = screen.scrollback();
                 assert_eq!(scrollback, reference.scrollback());
                 if scrollback > 0 {
-                    let back = rng.range_usize(1, scrollback);
-                    let ref_scrolled = reference
+                    let back = rng.range_usize(1..=scrollback);
+                    let reference_scrolled = reference
                         .scrolled(back)
                         .expect("reference scrolls back cleanly");
                     let got_scrolled = check_scrolled_frame(key, &mut screen, back, &mut scrolled);
-                    assert_eq!(got_scrolled, ref_scrolled);
+                    assert_eq!(got_scrolled, reference_scrolled);
                     assert_eq!(screen.scrollback(), reference.scrollback());
                 } else {
                     let catch_up = rng.chance(1, 3).then_some(&mut lagging);
@@ -1044,9 +1109,8 @@ fn run_seed(seed: u64, steps: usize) -> (View, api::Frame) {
         Some(&mut lagging),
         &scrolled,
     );
-    let final_view = bottom.view.expect("final bottom view recorded");
-    let final_frame = bottom.frame.expect("final bottom frame recorded");
-    (final_view, final_frame)
+    let final_seen = bottom.seen.expect("final bottom view and frame recorded");
+    (final_seen.view, final_seen.frame)
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1125,14 +1189,14 @@ fn env_usize(name: &str, default: usize, max: usize) -> usize {
 #[test]
 fn screen_and_frames_hold_invariants_on_fixed_seeds() {
     for &seed in SHORT_SEEDS {
-        check_seed(seed, SHORT_STEPS);
+        check_seed(seed, STEPS_SHORT);
     }
 }
 
 #[test]
 fn a_seed_replays_the_same_screen_and_frame() {
-    let first = run_seed(1014, SHORT_STEPS);
-    let second = run_seed(1014, SHORT_STEPS);
+    let first = run_seed(1014, STEPS_SHORT);
+    let second = run_seed(1014, STEPS_SHORT);
     assert_eq!(first, second);
 }
 
@@ -1140,12 +1204,12 @@ fn a_seed_replays_the_same_screen_and_frame() {
 fn a_failing_fuzz_run_reports_the_seed_that_reproduces_it() {
     let seed = 0x1014_u64;
     let outcome = panic::catch_unwind(|| {
-        run_with_seed_report(seed, SHORT_STEPS, || {
+        run_with_seed_report(seed, STEPS_SHORT, || {
             panic!("synthetic invariant break");
         });
     });
-    let err = outcome.expect_err("a failing run must panic");
-    let message = panic_message(err.as_ref());
+    let error = outcome.expect_err("a failing run must panic");
+    let message = panic_message(error.as_ref());
     assert!(
         message.contains(&format!("{SEED_ENV}={seed}")),
         "panic message omitted reproducing seed: {message}"
@@ -1160,8 +1224,8 @@ fn a_failing_fuzz_run_reports_the_seed_that_reproduces_it() {
 #[ignore = "long fuzz sweep; set LUNE_MUX_FUZZ_SEED, LUNE_MUX_FUZZ_RUNS, LUNE_MUX_FUZZ_STEPS"]
 fn screen_and_frames_hold_invariants_across_many_seeds() {
     let start_seed = env_seed();
-    let runs = env_usize(RUNS_ENV, DEFAULT_LONG_RUNS, LONG_RUNS_MAX);
-    let steps = env_usize(STEPS_ENV, DEFAULT_LONG_STEPS, STEPS_MAX);
+    let runs = env_usize(RUNS_ENV, LONG_RUNS_DEFAULT, LONG_RUNS_MAX);
+    let steps = env_usize(STEPS_ENV, STEPS_LONG_DEFAULT, STEPS_MAX);
     eprintln!("running screen fuzz: {SEED_ENV}={start_seed} {RUNS_ENV}={runs} {STEPS_ENV}={steps}");
     for offset in 0..runs {
         let seed = start_seed.wrapping_add(u64::try_from(offset).expect("offset fits u64"));
