@@ -1375,7 +1375,19 @@ fn an_open_the_layout_refuses_makes_no_terminal_in_the_mux() {
     let owned = Owned::new();
     let worktree = worktree_in_home(&owned);
     let mut shown = Shown::new(&owned, worktree, 1000, 1000);
-    let opened: Vec<u64> = (0..64).map(|_| shown.open()).collect();
+    let first = shown.open();
+    let mut opened = vec![first];
+    for count in 2..=64 {
+        shown.ask(Event::Welcome(()));
+        let laid = shown.until("a view more", |laid| laid.views.len() == count);
+        let id = laid
+            .views
+            .iter()
+            .find(|view| !opened.contains(&view.id))
+            .expect("the new view")
+            .id;
+        opened.push(id);
+    }
     let largest = open::Beside::Largest(());
     let opens = Some(running(&WAITS));
     shown.ask(Event::Open(show_request::Open {
@@ -1386,18 +1398,12 @@ fn an_open_the_layout_refuses_makes_no_terminal_in_the_mux() {
     let listing = owned.listing();
     assert_eq!(
         listing.terminals.len(),
-        opened.len(),
-        "the mux holds only the layouts' terminals"
+        1,
+        "the mux holds only the layout's terminal"
     );
-    assert!(
-        opened
-            .iter()
-            .all(|terminal| tagged(&listing, *terminal).is_some())
-    );
+    assert!(tagged(&listing, first).is_some());
     shown.ask(Event::Close(opened[opened.len() - 1]));
-    shown.until("a terminal fewer", |laid| {
-        laid.views.len() == opened.len() - 1
-    });
+    shown.until("a view fewer", |laid| laid.views.len() == opened.len() - 1);
 }
 
 #[test]

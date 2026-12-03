@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::num::NonZeroU8;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
@@ -63,6 +64,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 const LOOK_WHILE_GOING: Duration = Duration::from_secs(1);
 
+const INITIAL_LOOK_RETRIES_MAX: u8 = 10;
+
 const WHEEL_ROWS: isize = 3;
 
 pub const CLIENT_MESSAGES: usize = 64;
@@ -71,6 +74,7 @@ pub const CLIENT_COPIES_MAX: usize = 4;
 
 const FOR_WORDS: usize = 8;
 
+const _: () = assert!(INITIAL_LOOK_RETRIES_MAX > 0);
 const _: () = assert!(FOR_WORDS > 0);
 const _: () = assert!(FOR_WORDS < CLIENT_MESSAGES);
 const _: () = assert!(CLIENT_COPIES_MAX > 0);
@@ -393,6 +397,7 @@ pub fn start(
                         pty,
                         unread: Unread::default(),
                         looks: Looks::first(looker),
+                        initial_foreground: InitialForeground::pending(),
                         pid,
                         shell: Shell::default(),
                         told: Told::default(),
@@ -458,6 +463,7 @@ struct Running {
     pty: Pty,
     unread: Unread,
     looks: Looks,
+    initial_foreground: InitialForeground,
     pid: ProcessId,
     shell: Shell,
     told: Told,
@@ -803,6 +809,39 @@ impl Schedule {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialForeground {
+    Pending { retries_left: NonZeroU8 },
+    Settled,
+}
+
+impl InitialForeground {
+    const fn pending() -> InitialForeground {
+        InitialForeground::Pending {
+            retries_left: NonZeroU8::new(INITIAL_LOOK_RETRIES_MAX)
+                .expect("INITIAL_LOOK_RETRIES_MAX is non-zero"),
+        }
+    }
+
+    fn observe(&mut self, found: bool) -> bool {
+        match *self {
+            InitialForeground::Settled => false,
+            InitialForeground::Pending { .. } if found => {
+                *self = InitialForeground::Settled;
+                false
+            }
+            InitialForeground::Pending { retries_left } => {
+                assert!(retries_left.get() <= INITIAL_LOOK_RETRIES_MAX);
+                *self = match NonZeroU8::new(retries_left.get() - 1) {
+                    Some(left) => InitialForeground::Pending { retries_left: left },
+                    None => InitialForeground::Settled,
+                };
+                true
+            }
+        }
+    }
+}
+
 enum Looks {
     Idle {
         looker: Looker,
@@ -870,13 +909,23 @@ impl Running {
                     seen,
                 } => {
                     let going = self.shell.going();
+                    let now = Instant::now();
+                    let stale = shell_version != self.shell.version();
+                    let saw_foreground = match &seen {
+                        Seen::Foreground(foreground) | Seen::WithFront { foreground, .. } => {
+                            foreground.is_some()
+                        }
+                    };
                     let look = Look {
                         last,
                         heard,
-                        now: Instant::now(),
+                        now,
                         going,
                     };
-                    let schedule = resumes.looked(terminal, mux, look);
+                    let mut schedule = resumes.looked(terminal, mux, look);
+                    if !stale && self.initial_foreground.observe(saw_foreground) {
+                        schedule = schedule.by(now + LOOK_AGAIN);
+                    }
                     self.looks = Looks::Idle { looker, schedule };
                     (shell_version, seen)
                 }
@@ -920,7 +969,7 @@ impl Running {
         };
         let going = self.shell.going();
         let Some(group) = self.pty.front_group() else {
-            let schedule = resumes.looked(
+            let mut schedule = resumes.looked(
                 terminal,
                 mux,
                 Look {
@@ -930,6 +979,9 @@ impl Running {
                     going,
                 },
             );
+            if self.initial_foreground.observe(false) {
+                schedule = schedule.by(now + LOOK_AGAIN);
+            }
             self.looks = Looks::Idle { looker, schedule };
             self.tell(terminal, mux, None);
             return Ok(self);
@@ -1876,6 +1928,32 @@ mod tests {
         let schedule = Schedule::next(last, heard, at(350), false);
         assert_eq!(schedule, Schedule::Quiet { last: at(350) });
         assert_eq!(schedule.due(), None);
+    }
+
+    #[test]
+    fn a_missed_initial_foreground_retries_within_bounds_and_settles_once_seen() {
+        let start = Instant::now();
+        let mut initial = InitialForeground::pending();
+        assert!(!initial.observe(true));
+        assert_eq!(initial, InitialForeground::Settled);
+        assert!(!initial.observe(false));
+
+        let mut bounded = InitialForeground::pending();
+        for attempt in 0..u32::from(INITIAL_LOOK_RETRIES_MAX) {
+            let at = start + LOOK_AGAIN * attempt;
+            let schedule = Schedule::next(None, false, at, false);
+            assert_eq!(schedule, Schedule::Quiet { last: at });
+            assert!(bounded.observe(false));
+            assert_eq!(schedule.by(at + LOOK_AGAIN).due(), Some(at + LOOK_AGAIN));
+        }
+        assert_eq!(bounded, InitialForeground::Settled);
+        assert!(!bounded.observe(false));
+
+        let mut recovered = InitialForeground::pending();
+        assert!(recovered.observe(false));
+        assert!(!recovered.observe(true));
+        assert_eq!(recovered, InitialForeground::Settled);
+        assert!(!recovered.observe(false));
     }
 
     #[test]
