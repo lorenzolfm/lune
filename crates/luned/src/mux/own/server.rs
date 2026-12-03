@@ -19,6 +19,7 @@ use lune_domain::projects::{Line, Size, VIEWS_MAX};
 use lune_protocol::program_resume::TerminalResumes;
 use lune_protocol::program_status::{EndedProgramStatuses, ProgramStatuses};
 use lune_protocol::shell::Doing;
+use lune_protocol::status::ErrorCode;
 use lune_protocol::tag::Tag;
 use rustix::process::{Pid, Signal};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -271,9 +272,9 @@ impl Room {
         Room::taken(&ASKED, most)
     }
 
-    pub(super) fn relayed() -> Result<Room, Status> {
-        let most = || format!("luned relays at most {RELAYED_MAX} viewers of lune-mux at once");
-        Room::taken(&RELAYED, most)
+    pub(super) fn relayed() -> Option<Room> {
+        let held = RELAYED.try_acquire().ok()?;
+        Some(Room { _held: held })
     }
 
     fn taken(budget: &'static Semaphore, most: impl FnOnce() -> String) -> Result<Room, Status> {
@@ -422,8 +423,10 @@ impl Server {
     fn matched(matched: Matched) -> Server {
         let Matched { channel, gone, pid } = matched;
         Server {
-            client: MuxClient::new(Within::new(channel, ANSWER, unanswered))
-                .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX),
+            client: MuxClient::new(Within::new(channel, ANSWER, |within| {
+                Status::deadline_exceeded(unanswered(within))
+            }))
+            .max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX),
             gone,
             pid,
         }
@@ -663,26 +666,25 @@ pub(super) fn unreached_at(socket: &Path, error: &io::Error) -> String {
     format!("lune-mux at {}: {error}", socket.display())
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reply {
-    code: Code,
+    code: ErrorCode,
     said: String,
 }
 
 impl Reply {
-    fn of(status: &Status) -> Reply {
+    #[must_use]
+    pub(crate) fn of(status: &Status) -> Reply {
+        let code = ErrorCode::from_peer_i32(status.code() as i32);
         let said = match status.message() {
-            "" => status.code().description().to_owned(),
+            "" => Code::from_i32(code.as_i32()).description().to_owned(),
             said => said.to_owned(),
         };
-        Reply {
-            code: status.code(),
-            said,
-        }
+        Reply { code, said }
     }
 
     #[must_use]
-    pub fn code(&self) -> Code {
+    pub fn code(&self) -> ErrorCode {
         self.code
     }
 }
@@ -1202,7 +1204,7 @@ impl Terminals {
             Ok(())
         } else {
             Err(Failure::Called(Reply {
-                code: Code::Unknown,
+                code: ErrorCode::Unknown,
                 said: reasons.join("; "),
             }))
         }
@@ -1261,7 +1263,7 @@ impl Terminals {
         match refused_reason {
             None => Ok(()),
             Some(said) => Err(Failure::Called(Reply {
-                code: Code::Unknown,
+                code: ErrorCode::Unknown,
                 said,
             })),
         }

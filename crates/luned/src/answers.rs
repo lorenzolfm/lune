@@ -65,6 +65,8 @@ impl fmt::Display for Unanswered {
     }
 }
 
+impl std::error::Error for Unanswered {}
+
 impl Answer {
     pub fn of(
         shown: Option<u64>,

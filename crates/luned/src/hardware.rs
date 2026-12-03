@@ -1,3 +1,4 @@
+use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -11,6 +12,23 @@ use crate::api;
 const SPAN_MAX: Duration = Duration::from_secs(10);
 
 const _: () = assert!(MINIMUM_CPU_UPDATE_INTERVAL.as_millis() < SPAN_MAX.as_millis());
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unread {
+    CpuNotANumber(String),
+    NoMemory,
+}
+
+impl fmt::Display for Unread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unread::CpuNotANumber(busy) => write!(f, "the cpu use read, {busy}, is no number"),
+            Unread::NoMemory => f.write_str("the machine has no memory to read"),
+        }
+    }
+}
+
+impl std::error::Error for Unread {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Use {
@@ -48,7 +66,7 @@ struct Measured {
 
 struct Refreshed {
     at: Instant,
-    read: Result<Use, String>,
+    read: Result<Use, Unread>,
 }
 
 impl Default for Gauge {
@@ -61,7 +79,7 @@ impl Default for Gauge {
 }
 
 impl Gauge {
-    pub fn read(&self) -> Result<Use, String> {
+    pub fn read(&self) -> Result<Use, Unread> {
         let mut measured = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Measured { system, refreshed } = &mut *measured;
         let last = refreshed
@@ -89,15 +107,15 @@ impl Gauge {
     }
 }
 
-fn measure(system: &mut System) -> Result<Use, String> {
+fn measure(system: &mut System) -> Result<Use, Unread> {
     system.refresh_cpu_usage();
     system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
     let busy = system.global_cpu_usage();
     let cpu = UsedPermille::of_percent(f64::from(busy))
-        .ok_or_else(|| format!("the cpu use read, {busy}, is no number"))?;
+        .ok_or_else(|| Unread::CpuNotANumber(busy.to_string()))?;
     let memory = NonZeroU64::new(system.total_memory())
         .map(|total| UsedPermille::of_ratio(system.used_memory(), total))
-        .ok_or("the machine has no memory to read")?;
+        .ok_or(Unread::NoMemory)?;
     Ok(Use { cpu, memory })
 }
 
@@ -150,9 +168,9 @@ mod tests {
     fn a_reading_waits_only_when_no_sample_is_recent_and_a_recent_failure_is_repeated() {
         let minimum = MINIMUM_CPU_UPDATE_INTERVAL;
         let nanosecond = Duration::from_nanos(1);
-        let failed = Err::<Use, _>("the cpu use read, NaN, is no number".to_owned());
+        let failed = Err::<Use, _>(Unread::CpuNotANumber("NaN".to_owned()));
         let after = |since: Duration| Some((since, &failed));
-        assert_eq!(plan::<&Result<Use, String>>(None), Plan::StartOver);
+        assert_eq!(plan::<&Result<Use, Unread>>(None), Plan::StartOver);
         assert_eq!(plan(after(Duration::ZERO)), Plan::RepeatLast(&failed));
         assert_eq!(
             plan(after(minimum.checked_sub(nanosecond).unwrap())),

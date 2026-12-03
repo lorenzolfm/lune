@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use lune_protocol::github::{IssueNumber, NameWithOwner, WorkNumber};
 use lune_protocol::said::Said;
+use lune_protocol::status::RefusalScope;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
-use tonic::{Code, Status};
+use tonic::Code;
 
 use crate::api::{FileIssueRequest, FileIssueResponse, IssueRepository, On};
 use crate::directory::Directory;
@@ -578,18 +579,10 @@ impl Unfiled {
     #[must_use]
     pub fn of(why: String, code: Option<Code>) -> Unfiled {
         match code {
-            Some(Code::FailedPrecondition | Code::InvalidArgument | Code::Unimplemented) => {
+            Some(code) if RefusalScope::Filings.is_refusal_i32(code as i32) => {
                 Unfiled::Refused(why)
             }
             _ => Unfiled::InDoubt(why),
-        }
-    }
-
-    #[must_use]
-    pub fn status(self) -> Status {
-        match self {
-            Unfiled::Refused(why) => Status::failed_precondition(why),
-            Unfiled::InDoubt(why) => Status::aborted(why),
         }
     }
 
@@ -600,6 +593,14 @@ impl Unfiled {
         }
     }
 }
+
+impl fmt::Display for Unfiled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.why())
+    }
+}
+
+impl std::error::Error for Unfiled {}
 
 struct Ended {
     status: ExitStatus,
@@ -1482,7 +1483,7 @@ mod tests {
         let refused = Unfiled::Refused("gh: no login".to_owned());
         let in_doubt = Unfiled::InDoubt("gh: it did not answer in time".to_owned());
         for unfiled in [refused, in_doubt] {
-            let status = unfiled.clone().status();
+            let status = tonic::Status::from(unfiled.clone());
             let read = Unfiled::of(status.message().to_owned(), Some(status.code()));
             assert_eq!(read, unfiled);
         }
@@ -1490,6 +1491,7 @@ mod tests {
         for code in [
             Code::FailedPrecondition,
             Code::InvalidArgument,
+            Code::PermissionDenied,
             Code::Unimplemented,
         ] {
             assert_eq!(

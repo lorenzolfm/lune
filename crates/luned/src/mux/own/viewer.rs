@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
@@ -15,7 +16,9 @@ use tonic::{Status, Streaming};
 
 use super::api::{self, from_viewer, to_viewer, typed};
 use super::frames::{Copied, Frame, colours};
-use super::server::{Reached, Room, Roomed, reached_at, refused, socket, unreached_at};
+use super::server::{
+    RELAYED_MAX, Reached, Reply, Room, Roomed, reached_at, refused, socket, unreached_at,
+};
 use crate::api::{FramesRequest, On, frames_request};
 use crate::folder::Folder;
 use crate::remote::Destination;
@@ -187,26 +190,45 @@ pub fn start<Told: FnMut(Seen) + Send + 'static>(
     }
 }
 
-pub async fn relayed(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Unrelayed {
+    Full,
+    Socket(String),
+    Unreached(String),
+    Mux(Reply),
+}
+
+impl fmt::Display for Unrelayed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unrelayed::Full => write!(
+                f,
+                "luned relays at most {RELAYED_MAX} viewers of lune-mux at once"
+            ),
+            Unrelayed::Socket(why) | Unrelayed::Unreached(why) => f.write_str(why),
+            Unrelayed::Mux(reply) => write!(f, "lune-mux: {reply}"),
+        }
+    }
+}
+
+impl std::error::Error for Unrelayed {}
+
+pub(crate) async fn relayed(
     said: impl Stream<Item = api::FromViewer> + Send + 'static,
-) -> Result<impl Stream<Item = Result<api::ToViewer, Status>> + Send + 'static, Status> {
-    let room = Room::relayed()?;
-    let socket = socket().map_err(|failure| Status::failed_precondition(failure.to_string()))?;
-    let unreached = |error: io::Error| Status::unavailable(unreached_at(&socket, &error));
+) -> Result<impl Stream<Item = Result<api::ToViewer, Reply>> + Send + 'static, Unrelayed> {
+    let room = Room::relayed().ok_or(Unrelayed::Full)?;
+    let socket = socket().map_err(|failure| Unrelayed::Socket(failure.to_string()))?;
+    let unreached = |error: io::Error| Unrelayed::Unreached(unreached_at(&socket, &error));
     let streams = match reached_at(&socket).await.map_err(unreached)? {
         Reached::Matched(matched) => matched.streams(room),
-        Reached::Unreached => return Err(Status::unavailable("lune-mux does not run")),
-        Reached::Unmatched(unmatched) => return Err(Status::unavailable(unmatched.to_string())),
+        Reached::Unreached => return Err(Unrelayed::Unreached("lune-mux does not run".to_owned())),
+        Reached::Unmatched(unmatched) => return Err(Unrelayed::Unreached(unmatched.to_string())),
     };
     let heard = streams
         .show(said)
         .await
-        .map_err(|status| relayed_from_mux(&status))?;
-    Ok(heard.map(|heard| heard.map_err(|status| relayed_from_mux(&status))))
-}
-
-fn relayed_from_mux(status: &Status) -> Status {
-    Status::new(status.code(), refused(status).to_string())
+        .map_err(|status| Unrelayed::Mux(Reply::of(&status)))?;
+    Ok(heard.map(|heard| heard.map_err(|status| Reply::of(&status))))
 }
 
 fn said_by_luned(status: &Status) -> String {
@@ -251,7 +273,7 @@ async fn hearing(
     let sent = ReceiverStream::new(sent);
     match reach {
         Reach::Mux { socket, runs_in } => {
-            let room = Room::relayed().map_err(|status| refused(&status).to_string())?;
+            let room = Room::relayed().ok_or_else(|| format!("lune-mux: {}", Unrelayed::Full))?;
             let streams = match reached_at(socket).await {
                 Ok(Reached::Matched(matched)) => matched.streams(room),
                 Ok(Reached::Unreached) => return Err("lune-mux does not run".to_owned()),
@@ -408,7 +430,7 @@ mod tests {
 
     use lune_domain::mux::TerminalKey;
     use tokio::sync::Semaphore;
-    use tonic::Code;
+    use tonic::{Code, Status};
 
     use super::{Framed, HeldCopy, relayed};
     use crate::mux::own::OwnMade;
@@ -528,6 +550,7 @@ mod tests {
         let Err(refused) = tasks.block_on(relayed(tokio_stream::empty())) else {
             panic!("a viewer past the most is relayed");
         };
+        let refused = Status::from(refused);
         assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
         let said = format!("at most {RELAYED_MAX} viewers");
         assert!(refused.message().contains(&said), "{}", refused.message());

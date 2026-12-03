@@ -18,6 +18,7 @@ use lune_protocol::github::{
     WorkNumber,
 };
 use lune_protocol::said::Said;
+use lune_protocol::status::RefusalScope;
 use tokio::time::timeout_at;
 use tonic::{Code, Status};
 use wt::cmd::add::{self, Fetch, Plan};
@@ -753,13 +754,11 @@ pub enum Unready {
 }
 
 impl Unready {
-    fn of(on: Option<&Destination>, status: &Status) -> Unready {
+    pub(crate) fn of(on: Option<&Destination>, status: &Status) -> Unready {
         let why = remote::said_by(on, status);
         match status.code() {
             Code::NotFound => Unready::Nowhere(why),
-            Code::FailedPrecondition | Code::InvalidArgument | Code::Unimplemented => {
-                Unready::Failed(why)
-            }
+            code if RefusalScope::Others.is_refusal_i32(code as i32) => Unready::Failed(why),
             _ => Unready::InDoubt(why),
         }
     }
@@ -770,7 +769,29 @@ impl Unready {
             crate::Unasked::Asked(status) => Unready::of(on, status),
         }
     }
+
+    #[must_use]
+    pub(crate) fn for_branch(self) -> Unready {
+        match self {
+            Unready::InDoubt(why) => {
+                Unready::InDoubt(format!("{why}, so the worktree may be made"))
+            }
+            why @ (Unready::Nowhere(_) | Unready::Failed(_)) => why,
+        }
+    }
 }
+
+impl fmt::Display for Unready {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unready::Nowhere(why) | Unready::Failed(why) | Unready::InDoubt(why) => {
+                f.write_str(why)
+            }
+        }
+    }
+}
+
+impl std::error::Error for Unready {}
 
 impl From<String> for Unready {
     fn from(why: String) -> Self {

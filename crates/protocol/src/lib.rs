@@ -17,6 +17,7 @@ pub mod release;
 pub mod said;
 pub mod shell;
 pub mod socket;
+pub mod status;
 pub mod tag;
 pub mod telemetry;
 pub mod turn;

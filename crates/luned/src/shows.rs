@@ -767,7 +767,7 @@ async fn stream(
     }
 }
 
-fn ended(status: &Status) -> Heard {
+pub(crate) fn ended(status: &Status) -> Heard {
     match status.code() {
         Code::NotFound => Heard::Forgotten(refusal(status)),
         _ => Heard::Lost(refusal(status)),

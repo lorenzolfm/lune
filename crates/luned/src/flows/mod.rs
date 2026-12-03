@@ -4,6 +4,7 @@ pub mod store;
 mod worktrees;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::num::NonZeroU64;
@@ -51,7 +52,7 @@ const FLOW_SWEEP: Duration = Duration::from_secs(2);
 
 const LAND_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-const ASK_PATIENCE: Duration = Duration::from_secs(10);
+pub(crate) const ASK_PATIENCE: Duration = Duration::from_secs(10);
 
 const UNCLAIMED_EXITS_MAX: usize = 64;
 
@@ -168,21 +169,40 @@ fn try_acquire_worker(active: &Arc<AtomicUsize>) -> Option<WorkerSlot> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unreached {
+    Stopped,
+    TimedOut,
+}
+
+impl fmt::Display for Unreached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Unreached::Stopped => f.write_str("the flows actor has stopped"),
+            Unreached::TimedOut => write!(
+                f,
+                "the flows actor did not answer within {}s",
+                ASK_PATIENCE.as_secs()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Unreached {}
+
 pub fn ask<T>(
     flows: &SyncSender<Command>,
     question: impl FnOnce(oneshot::Sender<T>) -> Command,
-) -> Result<T, String> {
+) -> Result<T, Unreached> {
     let (answer, answered) = oneshot::channel();
-    let stopped = || "the flows actor has stopped".to_owned();
-    flows.send(question(answer)).map_err(|_| stopped())?;
+    flows
+        .send(question(answer))
+        .map_err(|_| Unreached::Stopped)?;
     let waited = Handle::current().block_on(tokio::time::timeout(ASK_PATIENCE, answered));
     match waited {
         Ok(Ok(answered)) => Ok(answered),
-        Ok(Err(_)) => Err(stopped()),
-        Err(_) => Err(format!(
-            "the flows actor did not answer within {}s",
-            ASK_PATIENCE.as_secs()
-        )),
+        Ok(Err(_)) => Err(Unreached::Stopped),
+        Err(_) => Err(Unreached::TimedOut),
     }
 }
 

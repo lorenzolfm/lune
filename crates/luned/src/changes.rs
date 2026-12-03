@@ -1,15 +1,5 @@
+use lune_protocol::status::RefusalScope;
 use tonic::{Code, Status};
-
-use crate::projects::Failed;
-
-const REFUSALS: [Code; 6] = [
-    Code::InvalidArgument,
-    Code::FailedPrecondition,
-    Code::Aborted,
-    Code::NotFound,
-    Code::AlreadyExists,
-    Code::Unimplemented,
-];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unchanged {
@@ -21,7 +11,7 @@ impl Unchanged {
     #[must_use]
     pub fn of(status: &Status) -> Unchanged {
         let why = status.message().to_owned();
-        if REFUSALS.contains(&status.code()) {
+        if RefusalScope::Changes.is_refusal_i32(status.code() as i32) {
             Unchanged::Refused(why)
         } else {
             Unchanged::InDoubt(why)
@@ -77,27 +67,11 @@ impl From<Unchanged> for Unadded {
     }
 }
 
-#[must_use]
-pub fn status(failed: Failed) -> Status {
-    let code = match &failed {
-        Failed::Refused(_) => Code::InvalidArgument,
-        Failed::NotKept(_) | Failed::Unwritten(_) => Code::FailedPrecondition,
-        Failed::Stale(_) => Code::Aborted,
-        Failed::Gone(_) => Code::NotFound,
-        Failed::Nests(_) => Code::AlreadyExists,
-        Failed::Unclosed(_) | Failed::Unopened(_) | Failed::KeptUntold => Code::Unavailable,
-    };
-    Status::new(code, failed.said())
-}
-
-#[must_use]
-pub fn unsent(status: &Status) -> Status {
-    Status::failed_precondition(status.message())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::status::{BridgeError, UnsentBridge};
+    use crate::projects::Failed;
 
     fn left(failed: &Failed) -> fn(String) -> Unadded {
         match failed {
@@ -129,7 +103,7 @@ mod tests {
         ];
         for failed in every {
             let left = left(&failed);
-            let sent = status(failed);
+            let sent = Status::from(failed);
             let read = left(sent.message().to_owned());
             assert_eq!(Unadded::of(&sent), read, "{sent:?}");
             let unchanged = match read {
@@ -172,8 +146,8 @@ mod tests {
 
     #[test]
     fn a_change_the_bridge_never_sent_reads_as_a_refusal() {
-        let unreached = Status::unavailable("luned does not reach far now");
-        let unsent = unsent(&unreached);
+        let far = "far".parse().unwrap();
+        let unsent = Status::from(UnsentBridge(BridgeError::Unreached(far)));
         let refused = Unchanged::Refused("luned does not reach far now".to_owned());
         assert_eq!(Unchanged::of(&unsent), refused);
     }

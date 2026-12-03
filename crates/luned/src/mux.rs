@@ -27,6 +27,8 @@ impl fmt::Display for Failure {
     }
 }
 
+impl std::error::Error for Failure {}
+
 impl From<Failure> for String {
     fn from(failure: Failure) -> Self {
         failure.to_string()

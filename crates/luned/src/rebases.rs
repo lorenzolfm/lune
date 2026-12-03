@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use lune_protocol::CONFLICTED_NAMED_MAX;
 use lune_protocol::said::Said;
+use lune_protocol::status::RefusalScope;
 use lune_protocol::watch::LocalVersion;
-use tonic::{Code, Status};
+use tonic::Code;
 
 use crate::api::rebase_response::{self, Came as Told, StatusRefresh as RefreshTold};
 use crate::api::{On, RebaseRequest, RebaseResponse};
@@ -520,21 +521,10 @@ impl Unrebased {
     #[must_use]
     pub fn of(why: String, code: Option<Code>) -> Unrebased {
         match code {
-            Some(
-                Code::FailedPrecondition
-                | Code::InvalidArgument
-                | Code::NotFound
-                | Code::Unimplemented,
-            ) => Unrebased::Refused(why),
+            Some(code) if RefusalScope::Others.is_refusal_i32(code as i32) => {
+                Unrebased::Refused(why)
+            }
             _ => Unrebased::InDoubt(why),
-        }
-    }
-
-    #[must_use]
-    pub fn status(self) -> Status {
-        match self {
-            Unrebased::Refused(why) => Status::failed_precondition(why),
-            Unrebased::InDoubt(why) => Status::aborted(why),
         }
     }
 }
@@ -546,6 +536,8 @@ impl fmt::Display for Unrebased {
         }
     }
 }
+
+impl std::error::Error for Unrebased {}
 
 impl Onto {
     fn to_fetch(&self) -> Option<(&str, &str)> {
@@ -972,6 +964,7 @@ mod tests {
         for code in [
             Code::FailedPrecondition,
             Code::InvalidArgument,
+            Code::PermissionDenied,
             Code::NotFound,
         ] {
             assert_eq!(
@@ -993,7 +986,7 @@ mod tests {
             );
         }
         for unrebased in [Unrebased::Refused(why()), Unrebased::InDoubt(why())] {
-            let status = unrebased.clone().status();
+            let status = tonic::Status::from(unrebased.clone());
             assert_eq!(Unrebased::of(why(), Some(status.code())), unrebased);
         }
     }

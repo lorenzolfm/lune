@@ -273,6 +273,8 @@ pub enum Failed {
     KeptUntold,
 }
 
+const KEPT_UNTOLD: &str = "it is kept, but the daemon's core has stopped";
+
 impl Failed {
     #[must_use]
     pub fn said(self) -> String {
@@ -285,10 +287,32 @@ impl Failed {
             | Failed::Unclosed(why)
             | Failed::Unopened(why)
             | Failed::Gone(why) => why,
-            Failed::KeptUntold => "it is kept, but the daemon's core has stopped".to_owned(),
+            Failed::KeptUntold => KEPT_UNTOLD.to_owned(),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Failed::NotKept(why)
+            | Failed::Nests(why)
+            | Failed::Stale(why)
+            | Failed::Refused(why)
+            | Failed::Unwritten(why)
+            | Failed::Unclosed(why)
+            | Failed::Unopened(why)
+            | Failed::Gone(why) => why,
+            Failed::KeptUntold => KEPT_UNTOLD,
         }
     }
 }
+
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for Failed {}
 
 impl Store {
     pub fn open(kept: Result<Lock, String>, core: SyncSender<Command>) -> io::Result<Store> {
