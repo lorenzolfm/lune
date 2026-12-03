@@ -161,11 +161,11 @@ fn listed(plan: &Plan) -> Vec<String> {
     let width = plan
         .goes
         .iter()
-        .map(|goes| name_of(&goes.folder).len())
+        .map(|goes| name_of(goes.folder.as_str()).len())
         .max()
         .unwrap_or(0);
     let goes = plan.goes.iter().map(|goes| {
-        let (name, pull) = (name_of(&goes.folder), goes.number);
+        let (name, pull) = (name_of(goes.folder.as_str()), goes.number);
         let bytes = goes.bytes.map_or("?".to_owned(), size);
         format!("delete {name:<width$}  {pull}  {bytes}  {}", with_it(goes))
     });
@@ -289,11 +289,15 @@ mod tests {
 
     #[test]
     fn the_list_says_what_goes_and_why_the_rest_stay() {
+        use lune_domain::flows::GitOid;
+        use luned::prunes::{RemoteName, ShortBranch};
+
         let pull = |number| lune_protocol::github::PullNumber::of(number).unwrap();
+        let head = GitOid::parse("abcabcabcabcabcabcabcabcabcabcabcabcabca").unwrap();
         let goes = |name: &str, pushed, bytes| Goes {
-            folder: format!("/w/{name}"),
-            branch: name.to_owned(),
-            head: "abc".to_owned(),
+            folder: Directory::parse(format!("/w/{name}")).unwrap(),
+            branch: ShortBranch::parse(name).unwrap(),
+            head: head.clone(),
             number: pull(7),
             pushed,
             bytes,
@@ -304,8 +308,8 @@ mod tests {
                 goes(
                     "one",
                     Pushed::Goes(RemoteBranch {
-                        remote: "origin".to_owned(),
-                        branch: "one".to_owned(),
+                        remote: RemoteName::parse("origin").unwrap(),
+                        branch: ShortBranch::parse("one").unwrap(),
                     }),
                     Some(4096),
                 ),

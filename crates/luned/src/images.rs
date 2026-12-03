@@ -88,6 +88,7 @@ impl Size {
 pub(crate) struct Keeping {
     draft: Draft,
     left: u64,
+    parts_left: usize,
     unseen: &'static [u8],
 }
 
@@ -98,11 +99,15 @@ impl Keeping {
         Ok(Keeping {
             draft,
             left: size.get(),
+            parts_left: PARTS_MAX,
             unseen: SIGNATURE,
         })
     }
 
     pub(crate) fn write(mut self, bytes: &[u8]) -> Result<Keeping, String> {
+        let Some(parts_left) = self.parts_left.checked_sub(1) else {
+            return Err(format!("the image came in more than {PARTS_MAX} parts"));
+        };
         let Some(left) = self.left.checked_sub(bytes.len() as u64) else {
             return Err("the image is larger than it said".to_owned());
         };
@@ -110,6 +115,7 @@ impl Keeping {
         if !bytes.starts_with(start) {
             return Err("the image is no PNG".to_owned());
         }
+        self.parts_left = parts_left;
         self.left = left;
         self.unseen = rest;
         self.draft.write(bytes)?;
@@ -243,6 +249,16 @@ mod tests {
         drop(hung_up);
         assert_eq!(folder(), 1);
         assert!(Path::new(&kept).exists());
+
+        let mut many = Keeping::new(&runtime, size(16), now).unwrap();
+        for _ in 0..PARTS_MAX {
+            many = many.write(&[]).unwrap();
+        }
+        assert_eq!(
+            many.write(b"not-a-png").err().as_deref(),
+            Some(format!("the image came in more than {PARTS_MAX} parts").as_str())
+        );
+        assert_eq!(folder(), 1);
     }
 
     #[test]

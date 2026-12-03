@@ -4423,7 +4423,7 @@ fn goes_lines(goes: &[prunes::Goes], width: usize, room: usize) -> Vec<Line<'sta
     let (numbers_wide, sizes_wide) = (widest(&numbers), widest(&sizes));
     let names: Vec<&str> = goes
         .iter()
-        .map(|goes| prunes::name_of(&goes.folder))
+        .map(|goes| prunes::name_of(goes.folder.as_str()))
         .collect();
     let names_room = width.saturating_sub(numbers_wide + sizes_wide + 6);
     let longest = names
@@ -6380,10 +6380,12 @@ mod tests {
     }
 
     fn merged_plan(names: &[(&str, u32, u64)]) -> prunes::Plan {
+        let head =
+            lune_domain::flows::GitOid::parse("abcabcabcabcabcabcabcabcabcabcabcabcabca").unwrap();
         let goes = names.iter().map(|(name, number, megabytes)| prunes::Goes {
-            folder: format!("/w/lune/{name}"),
-            branch: (*name).to_owned(),
-            head: "abc".to_owned(),
+            folder: directory(&format!("/w/lune/{name}")),
+            branch: prunes::ShortBranch::parse(name).unwrap(),
+            head: head.clone(),
             number: github::PullNumber::of(*number).unwrap(),
             pushed: prunes::Pushed::Nowhere,
             bytes: Some(megabytes * 1024 * 1024),
@@ -6559,8 +6561,8 @@ mod tests {
         };
         let on_origin = |branch: &str| {
             prunes::Pushed::Goes(prunes::RemoteBranch {
-                remote: "origin".to_owned(),
-                branch: branch.to_owned(),
+                remote: prunes::RemoteName::parse("origin").unwrap(),
+                branch: prunes::ShortBranch::parse(branch).unwrap(),
             })
         };
         let mut plan = merged_plan(&[("one", 1, 5), ("two", 2, 5), ("tre", 3, 5)]);

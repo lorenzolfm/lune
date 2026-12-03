@@ -522,9 +522,17 @@ pub fn default_branch(dir: &str) -> Result<String, String> {
     let said = ran
         .answer()
         .map_err(|why| format!("gh repo view in {dir}: {why}"))?;
-    let repository: Repository = serde_json::from_slice(&said)
+    parse_default_branch(dir, &said)
+}
+
+fn parse_default_branch(dir: &str, said: &[u8]) -> Result<String, String> {
+    let repository: Repository = serde_json::from_slice(said)
         .map_err(|why| format!("gh repo view in {dir} said what does not read: {why}"))?;
-    Ok(repository.default_branch_ref.name)
+    let name = repository.default_branch_ref.name;
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(format!("gh repo view in {dir} named no default branch"));
+    }
+    Ok(name)
 }
 
 #[derive(Deserialize)]
@@ -1910,6 +1918,29 @@ mod tests {
         ];
         for unread in unread {
             assert!(read(&unread).is_err(), "{unread:?}");
+        }
+    }
+
+    #[test]
+    fn default_branch_rejects_empty_and_control_names() {
+        let json = |name: &str| {
+            format!(
+                r#"{{"defaultBranchRef":{{"name":{name:?}}},"parent":null,"url":"https://github.com/o/r"}}"#
+            )
+        };
+        assert_eq!(
+            super::parse_default_branch("/repo", json("main").as_bytes()),
+            Ok("main".to_owned())
+        );
+        assert_eq!(
+            super::parse_default_branch("/repo", json("refs/main").as_bytes()),
+            Ok("refs/main".to_owned())
+        );
+        for bad in ["", "main\n", "main\0"] {
+            assert!(
+                super::parse_default_branch("/repo", json(bad).as_bytes()).is_err(),
+                "{bad:?}"
+            );
         }
     }
 

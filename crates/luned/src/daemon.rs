@@ -484,18 +484,26 @@ async fn sweep_keeps(folder: PathBuf) -> Infallible {
 }
 
 #[derive(Default)]
-struct Alone {
-    since: Option<Instant>,
+enum Alone {
+    #[default]
+    Kept,
+    Since(Instant),
 }
 
 impl Alone {
-    fn saw(&mut self, alone: bool, now: Instant) -> Duration {
+    fn saw(&mut self, alone: bool, now: Instant) -> Option<Duration> {
         if !alone {
-            self.since = None;
-            return Duration::ZERO;
+            *self = Alone::Kept;
+            return None;
         }
-        let since = *self.since.get_or_insert(now);
-        now.saturating_duration_since(since)
+        let since = match *self {
+            Alone::Since(since) => since,
+            Alone::Kept => {
+                *self = Alone::Since(now);
+                now
+            }
+        };
+        Some(now.saturating_duration_since(since))
     }
 }
 
@@ -628,10 +636,7 @@ async fn stand(
         let streams = watchers.streams.looked();
         let (window, far_window) = (watchers.windows.looked(), watchers.far_windows.looked());
         let terminals = owns.load(Ordering::Relaxed);
-        let standing = Standing::of(terminals || clients || window, window);
-        if window {
-            assert_eq!(standing, Standing::Window);
-        }
+        let standing = Standing::of(terminals || clients, window);
         watchers
             .standing
             .send_if_modified(|was| mem::replace(was, standing) != standing);
@@ -640,11 +645,10 @@ async fn stand(
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
         let kept = standing != Standing::Idle || daemons || streams;
-        let alone_for = alone.saw(!kept, Instant::now());
-        if kept {
-            assert!(alone.since.is_none());
-        }
-        if alone_for >= ALONE {
+        if alone
+            .saw(!kept, Instant::now())
+            .is_some_and(|for_| for_ >= ALONE)
+        {
             let secs = ALONE.as_secs();
             let none = format!(
                 "lune-mux has had no terminal for {secs}s, nor luned a watcher or an open stream"
@@ -2056,28 +2060,21 @@ fn kept_image(
 ) -> Result<String, String> {
     const { assert!(!images::PATIENCE.is_zero()) };
     const { assert!(images::PARTS_MAX > 0) };
-    assert!(size.get() <= images::BYTES_MAX);
     let runtime = folder::find().map_err(|unfound| format!("{unfound}, to keep it in"))?;
     let mut keeping = Keeping::new(&runtime, size, SystemTime::now())?;
     let deadline = tokio::time::Instant::now() + images::PATIENCE;
     let minutes = images::PATIENCE.as_secs() / 60;
-    for part_index in 0..=images::PARTS_MAX {
+    let mut next_part = || -> Result<Option<KeepImageRequest>, String> {
         let next =
             handle.block_on(async { tokio::time::timeout_at(deadline, parts.message()).await });
         let next =
             next.map_err(|_| format!("the image had not all come after {minutes} minutes"))?;
-        let next =
-            next.map_err(|status| format!("the image did not all come: {}", status.message()))?;
-        let Some(part) = next else {
+        next.map_err(|status| format!("the image did not all come: {}", status.message()))
+    };
+    for _ in 0..images::PARTS_MAX {
+        let Some(part) = next_part()? else {
             return keeping.kept();
         };
-        if part_index == images::PARTS_MAX {
-            return Err(format!(
-                "the image came in more than {} parts",
-                images::PARTS_MAX
-            ));
-        }
-        assert!(part_index < images::PARTS_MAX);
         match part {
             KeepImageRequest {
                 part: Some(Part::Bytes(bytes)),
@@ -2087,7 +2084,13 @@ fn kept_image(
             _ => return Err("a part after the first is not the image's bytes".to_owned()),
         }
     }
-    unreachable!("part_index reaches images::PARTS_MAX inside the loop")
+    match next_part()? {
+        None => keeping.kept(),
+        Some(_) => Err(format!(
+            "the image came in more than {} parts",
+            images::PARTS_MAX
+        )),
+    }
 }
 
 fn kept_checks(
@@ -2948,12 +2951,12 @@ mod tests {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
         let mut alone = Alone::default();
-        assert_eq!(alone.saw(true, at(0)), Duration::ZERO);
-        assert_eq!(alone.saw(true, at(20)), Duration::from_secs(20));
-        assert_eq!(alone.saw(false, at(25)), Duration::ZERO);
-        assert_eq!(alone.saw(true, at(40)), Duration::ZERO);
-        assert_eq!(alone.saw(true, at(69)), Duration::from_secs(29));
-        assert_eq!(alone.saw(true, at(70)), Duration::from_secs(30));
+        assert_eq!(alone.saw(true, at(0)), Some(Duration::ZERO));
+        assert_eq!(alone.saw(true, at(20)), Some(Duration::from_secs(20)));
+        assert_eq!(alone.saw(false, at(25)), None);
+        assert_eq!(alone.saw(true, at(40)), Some(Duration::ZERO));
+        assert_eq!(alone.saw(true, at(69)), Some(Duration::from_secs(29)));
+        assert_eq!(alone.saw(true, at(70)), Some(Duration::from_secs(30)));
     }
 
     #[test]
