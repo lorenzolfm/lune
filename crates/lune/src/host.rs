@@ -6241,18 +6241,15 @@ impl App {
     }
 
     fn pulled_made(&mut self, menu: MenuId, made: Result<Pulled, String>, now: SystemTime) {
-        let opener = self
-            .sidebar
-            .made_for(menu)
-            .map_or(Opener::LetGo, Opener::of);
         let made = match made {
             Ok(made) => made,
             Err(why) => return self.sidebar.unmade(menu, format!("menu: {why}")),
         };
         let watched = self.pane.right().and_then(Right::making) == Some(menu);
-        let making = self.sidebar.making(menu);
-        let of = making.expect("a pulled menu is a making").of().to_owned();
-        self.sidebar.forget_making(menu);
+        let of = self
+            .sidebar
+            .finish_making(menu)
+            .expect("a pulled menu is a making");
         let Pulled { on, pulled } = made;
         if !watched {
             let (level, why) = match &pulled {
@@ -6271,7 +6268,7 @@ impl App {
             worktrees::Pulled::Unopened { worktree, why } => (worktree, None, Some(why)),
         };
         self.go_worktree(&on, worktree, focus, now);
-        self.give_opened(opener, now);
+        self.give_opened(Opener::LetGo, now);
         if let Some(why) = unrun {
             self.sidebar.notify(Level::Error, format!("menu: {why}"));
         }

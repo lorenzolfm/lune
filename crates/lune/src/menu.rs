@@ -2105,8 +2105,8 @@ fn started_skill(
     start_skill(keys.agent.harness(), on, &place, skill)
 }
 
-fn unstarted(what: impl std::fmt::Display, why: &str) -> Did {
-    Did::Closed(Done::Wrong(format!("menu: {what}: {why}")))
+fn unstarted(what: impl std::fmt::Display, why: &str) -> Done {
+    Done::Wrong(format!("menu: {what}: {why}"))
 }
 
 const ASKS_FIRST: [Action; 5] = [
@@ -2234,21 +2234,33 @@ impl ViewRow {
     }
 }
 
-pub enum Did {
-    Stays(Menu, Wants),
+pub enum InteractiveDid {
+    Interactive(InteractiveMenu, InteractiveWants),
+    CheckCloned {
+        menu: InteractiveMenu,
+        project: ProjectId,
+    },
+    Waiting(WaitingMenu, WaitingWants),
+    Plan(PlanningMenu),
     Pulls(Pulling),
+    Unread(Machine, ProjectId, ViewId),
     Closed(Done),
 }
 
-pub enum MenuDid {
-    Did(Box<Did>),
-    Unread(Machine, ProjectId, ViewId),
+pub enum PlannedDid {
+    Ask(Box<InteractiveMenu>),
+    Closed(Done),
 }
 
-impl From<Did> for MenuDid {
-    fn from(did: Did) -> Self {
-        MenuDid::Did(Box::new(did))
-    }
+pub enum SweptDid {
+    Swept(Box<InteractiveMenu>),
+    Closed(Done),
+}
+
+pub enum PulledDid {
+    Ask(Box<InteractiveMenu>),
+    Opening(Box<MakingMenu>, MakingWants),
+    Closed(Done),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2267,7 +2279,7 @@ pub enum PullWants {
 }
 
 pub struct Pulling {
-    waiting: WaitingMenu,
+    making: MakingMenu,
     first: PullWants,
     of: String,
 }
@@ -2275,12 +2287,12 @@ pub struct Pulling {
 impl Pulling {
     #[must_use]
     pub fn number(&self) -> MenuId {
-        self.waiting.number
+        self.making.number
     }
 
     #[must_use]
     pub fn context(&self) -> &Context {
-        &self.waiting.context
+        &self.making.context
     }
 
     #[must_use]
@@ -2289,15 +2301,14 @@ impl Pulling {
     }
 
     #[must_use]
-    pub fn into_parts(self) -> (WaitingMenu, PullWants) {
-        (self.waiting, self.first)
+    pub fn into_parts(self) -> (MakingMenu, PullWants) {
+        (self.making, self.first)
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Wants {
+pub enum InteractiveWants {
     Nothing,
-    Cloned(ProjectId),
     Keep(Harness),
     Skills {
         dir: Directory,
@@ -2309,10 +2320,10 @@ pub enum Wants {
         agent: Harness,
         ask: skills::AskId,
     },
-    Plan {
-        session: Listed,
-        scope: Scope,
-    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WaitingWants {
     Prunes {
         dir: Directory,
     },
@@ -2332,6 +2343,10 @@ pub enum Wants {
     Checks {
         page: PullPage,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MakingWants {
     Make {
         cwd: Directory,
         name: String,
@@ -2480,19 +2495,134 @@ fn next_skills_ask(last: &mut Option<skills::AskId>) -> skills::AskId {
     next
 }
 
+pub struct PlanningMenu {
+    number: MenuId,
+    context: Context,
+    keys: Keys,
+    close: Close,
+    agreed: Option<Plan>,
+    skills_asked: Option<skills::AskId>,
+}
+
+impl PlanningMenu {
+    #[must_use]
+    pub fn machine(&self) -> &Machine {
+        self.context.machine()
+    }
+
+    #[must_use]
+    pub fn session(&self) -> &Listed {
+        &self.close.session
+    }
+
+    #[must_use]
+    pub fn scope(&self) -> Scope {
+        self.close.scope
+    }
+
+    #[must_use]
+    pub fn planned(self, plan: Result<Plan, String>) -> PlannedDid {
+        let PlanningMenu {
+            number,
+            context,
+            keys,
+            close,
+            agreed,
+            skills_asked,
+        } = self;
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(reason) => return PlannedDid::Closed(Done::Wrong(reason)),
+        };
+        let asks = if agreed.as_ref() == Some(&plan) {
+            None
+        } else {
+            plan.question()
+        };
+        if let Some(asks) = asks {
+            let stage = InteractiveStage::Asking {
+                keys,
+                close,
+                plan,
+                asks,
+            };
+            return PlannedDid::Ask(Box::new(InteractiveMenu {
+                number,
+                context,
+                stage,
+                skills_asked,
+            }));
+        }
+        PlannedDid::Closed(Done::Act(context.machine().clone(), plan.into_act()))
+    }
+}
+
 pub struct WaitingMenu {
     number: MenuId,
     context: Context,
     stage: WaitingStage,
 }
 
+pub struct MakingMenu {
+    number: MenuId,
+    context: Context,
+    stage: MakingStage,
+}
+
+pub struct SweepingMenu {
+    number: MenuId,
+    context: Context,
+    keys: Keys,
+    dir: Directory,
+    skills_asked: Option<skills::AskId>,
+}
+
+pub struct PruningMenu {
+    number: MenuId,
+    context: Context,
+    keys: Keys,
+    dir: Directory,
+    skills_asked: Option<skills::AskId>,
+}
+
+pub struct ReadingMenu {
+    context: Context,
+    keys: Keys,
+    last: Last,
+    beside: Beside,
+    ended: Ended,
+}
+
+pub struct FetchingMenu {
+    context: Context,
+    keys: Keys,
+    resolves: Resolves,
+    page: PullPage,
+}
+
+pub struct RebasingMenu {
+    context: Context,
+    keys: Keys,
+    resolves: Resolves,
+    branch: Said,
+}
+
+pub struct ResolvingIssueMenu {
+    number: MenuId,
+    context: Context,
+    issue: github::IssueNumber,
+    pulls: Pulls,
+}
+
+pub struct PullingMenu {
+    number: MenuId,
+    context: Context,
+    work: Work,
+    pulls: Pulls,
+}
+
 enum InteractiveStage {
     Choosing(Keys),
-    Planning {
-        keys: Keys,
-        close: Close,
-        agreed: Option<Plan>,
-    },
     Asking {
         keys: Keys,
         close: Close,
@@ -2543,6 +2673,9 @@ enum WaitingStage {
         resolves: Resolves,
         branch: Said,
     },
+}
+
+enum MakingStage {
     ResolvingIssue {
         dir: Directory,
         number: github::IssueNumber,
@@ -2553,6 +2686,7 @@ enum WaitingStage {
         pulls: Pulls,
     },
     OpeningPulled {
+        #[cfg(test)]
         work: Work,
     },
 }
@@ -2564,7 +2698,7 @@ impl Menu {
         action: Action,
         agent: Picked,
         begun: Begun,
-    ) -> MenuDid {
+    ) -> InteractiveDid {
         let offer = context
             .offer(action)
             .expect("the palette lists only actions its context fits");
@@ -2658,7 +2792,6 @@ impl InteractiveMenu {
             ),
             InteractiveStage::PullChoosing { wrong: None, .. }
             | InteractiveStage::Choosing(_)
-            | InteractiveStage::Planning { .. }
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Chain { .. } => None,
         }
@@ -2669,7 +2802,6 @@ impl InteractiveMenu {
         match &self.stage {
             InteractiveStage::PullChoosing { wrong, .. } => wrong.as_deref(),
             InteractiveStage::Choosing(_)
-            | InteractiveStage::Planning { .. }
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
             | InteractiveStage::Chain { .. } => None,
@@ -2691,56 +2823,52 @@ impl InteractiveMenu {
         offer: Offer<'_>,
         begun: Begun,
         mut skills_asked: Option<skills::AskId>,
-    ) -> MenuDid {
-        let stays = |stage: InteractiveStage, wants: Wants, skills_asked: Option<skills::AskId>| {
-            Did::Stays(
-                Menu::Interactive(InteractiveMenu {
+    ) -> InteractiveDid {
+        let stays = |stage: InteractiveStage,
+                     wants: InteractiveWants,
+                     skills_asked: Option<skills::AskId>| {
+            InteractiveDid::Interactive(
+                InteractiveMenu {
                     number,
                     context: context.clone(),
                     stage,
                     skills_asked,
-                }),
+                },
                 wants,
             )
         };
-        let pending = |stage: WaitingStage, wants: Wants| {
-            Did::Stays(
-                Menu::Waiting(WaitingMenu {
+        let pending = |stage: WaitingStage, wants: WaitingWants| {
+            InteractiveDid::Waiting(
+                WaitingMenu {
                     number,
                     context: context.clone(),
                     stage,
-                }),
+                },
                 wants,
             )
         };
         let closing = |keys: Keys, session: &Listed, scope: Scope| {
-            let session = session.clone();
-            let wants = Wants::Plan {
-                session: session.clone(),
-                scope,
-            };
             let close = Close {
-                session,
+                session: session.clone(),
                 scope,
                 begun,
             };
-            stays(
-                InteractiveStage::Planning {
-                    keys,
-                    close,
-                    agreed: None,
-                },
-                wants,
+            InteractiveDid::Plan(PlanningMenu {
+                number,
+                context: context.clone(),
+                keys,
+                close,
+                agreed: None,
                 skills_asked,
-            )
+            })
         };
-        let wrong = |reason: String| Did::Closed(Done::Wrong(reason));
-        let did = match offer {
+        let wrong = |reason: String| InteractiveDid::Closed(Done::Wrong(reason));
+        match offer {
             Offer::SearchSkills(where_in) => {
                 let agent = keys.agent.harness();
                 match Chain::skills(&where_in, || next_skills_ask(&mut skills_asked), agent) {
                     Ok((chain, dir, ask)) => {
-                        let wants = Wants::Skills { dir, agent, ask };
+                        let wants = InteractiveWants::Skills { dir, agent, ask };
                         stays(InteractiveStage::Chain { keys, chain }, wants, skills_asked)
                     }
                     Err(reason) => wrong(reason),
@@ -2748,14 +2876,14 @@ impl InteractiveMenu {
             }
             Offer::Skill(place, skill) => {
                 match started_skill(&keys, context.machine(), place, skill) {
-                    Ok(done) => Did::Closed(done),
+                    Ok(done) => InteractiveDid::Closed(done),
                     Err(reason) => wrong(reason),
                 }
             }
             Offer::Last(row, terminal, ran, last) => match row.ended(terminal, ran) {
                 Ok((beside, ended)) => {
                     let session = beside.session.clone();
-                    let wants = Wants::Printed {
+                    let wants = WaitingWants::Printed {
                         session,
                         terminal,
                         ended: ended.clone(),
@@ -2790,7 +2918,7 @@ impl InteractiveMenu {
                 };
                 match resolved {
                     Ok((target, page)) => {
-                        let wants = Wants::Checks { page: page.clone() };
+                        let wants = WaitingWants::Checks { page: page.clone() };
                         pending(
                             WaitingStage::Fetching {
                                 keys,
@@ -2805,7 +2933,7 @@ impl InteractiveMenu {
             }
             Offer::OpenTerminal(place) => match place {
                 OpenPlace::View(row) => match row.beside() {
-                    Ok(Beside { session, view, .. }) => Did::Closed(Done::Open {
+                    Ok(Beside { session, view, .. }) => InteractiveDid::Closed(Done::Open {
                         on: context.machine().clone(),
                         session,
                         view,
@@ -2813,46 +2941,50 @@ impl InteractiveMenu {
                     }),
                     Err(reason) => wrong(reason),
                 },
-                OpenPlace::Worktree(worktree) => Did::Closed(Done::OpenIn {
+                OpenPlace::Worktree(worktree) => InteractiveDid::Closed(Done::OpenIn {
                     on: context.machine().clone(),
                     worktree,
                     opens: Opens::Shell,
                 }),
             },
-            Offer::NewWelcome(worktree, view) => Did::Closed(Done::Welcome {
+            Offer::NewWelcome(worktree, view) => InteractiveDid::Closed(Done::Welcome {
                 on: context.machine().clone(),
                 worktree,
                 view,
             }),
-            Offer::NewReview(worktree, view) => Did::Closed(Done::Review {
+            Offer::NewReview(worktree, view) => InteractiveDid::Closed(Done::Review {
                 on: context.machine().clone(),
                 worktree,
                 view,
             }),
-            Offer::DiffPanel(worktree) => Did::Closed(Done::DiffPanel {
+            Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
             }),
-            Offer::Arrange(worktree, view, arranged) => Did::Closed(Done::Arrange {
+            Offer::Arrange(worktree, view, arranged) => InteractiveDid::Closed(Done::Arrange {
                 on: context.machine().clone(),
                 worktree,
                 view,
                 arranged,
             }),
-            Offer::NewWorktree(project) => stays(
-                InteractiveStage::Chain {
-                    keys,
-                    chain: Chain::branch(project.id()),
+            Offer::NewWorktree(project) => InteractiveDid::CheckCloned {
+                menu: InteractiveMenu {
+                    number,
+                    context: context.clone(),
+                    stage: InteractiveStage::Chain {
+                        keys,
+                        chain: Chain::branch(project.id()),
+                    },
+                    skills_asked,
                 },
-                Wants::Cloned(project.id()),
-                skills_asked,
-            ),
+                project: project.id(),
+            },
             Offer::RenameProject(project) => stays(
                 InteractiveStage::Chain {
                     keys,
                     chain: Chain::rename(Renames::Project(project.id())),
                 },
-                Wants::Nothing,
+                InteractiveWants::Nothing,
                 skills_asked,
             ),
             Offer::RenameWorktree(worktree) => stays(
@@ -2860,31 +2992,31 @@ impl InteractiveMenu {
                     keys,
                     chain: Chain::rename(Renames::Worktree(worktree.place.worktree)),
                 },
-                Wants::Nothing,
+                InteractiveWants::Nothing,
                 skills_asked,
             ),
             Offer::OpenWorktree(project) => {
-                Did::Closed(Done::OpenWorktree(context.machine().clone(), project))
+                InteractiveDid::Closed(Done::OpenWorktree(context.machine().clone(), project))
             }
             Offer::OpenPull(pull_request) => match github_pull_link(pull_request) {
-                Ok(link) => Did::Closed(Done::Browse(link)),
+                Ok(link) => InteractiveDid::Closed(Done::Browse(link)),
                 Err(reason) => wrong(reason),
             },
             Offer::YankPull(pull_request) => match github_pull_link(pull_request) {
-                Ok(link) => Did::Closed(Done::Copy(link)),
+                Ok(link) => InteractiveDid::Closed(Done::Copy(link)),
                 Err(reason) => wrong(reason),
             },
             Offer::OpenIssue(issue) => match github_issue_link(issue) {
-                Ok(link) => Did::Closed(Done::Browse(link)),
+                Ok(link) => InteractiveDid::Closed(Done::Browse(link)),
                 Err(reason) => wrong(reason),
             },
             Offer::YankIssue(issue) => match github_issue_link(issue) {
-                Ok(link) => Did::Closed(Done::Copy(link)),
+                Ok(link) => InteractiveDid::Closed(Done::Copy(link)),
                 Err(reason) => wrong(reason),
             },
-            Offer::Shortcut(shortcut) => Did::Closed(Done::Shortcut(shortcut)),
+            Offer::Shortcut(shortcut) => InteractiveDid::Closed(Done::Shortcut(shortcut)),
             Offer::FlowStartPr { worktree, mode } => match FlowHarness::of(keys.agent.harness()) {
-                Ok(harness) => Did::Closed(Done::StartFlow {
+                Ok(harness) => InteractiveDid::Closed(Done::StartFlow {
                     on: context.machine().clone(),
                     worktree,
                     mode,
@@ -2894,7 +3026,7 @@ impl InteractiveMenu {
                 }),
                 Err(why) => wrong(format!("ship: {why}")),
             },
-            Offer::FlowControl(worktree, control) => Did::Closed(Done::ControlFlow {
+            Offer::FlowControl(worktree, control) => InteractiveDid::Closed(Done::ControlFlow {
                 on: context.machine().clone(),
                 worktree,
                 control,
@@ -2904,7 +3036,7 @@ impl InteractiveMenu {
                     keys,
                     chain: Chain::new(typing),
                 },
-                Wants::Nothing,
+                InteractiveWants::Nothing,
                 skills_asked,
             ),
             Offer::CloseView(at) => closing(keys, at.listed(), Scope::View(at.view_key())),
@@ -2913,9 +3045,11 @@ impl InteractiveMenu {
                 closing(keys, row.place.project.listed(), scope)
             }
             Offer::CloseProject(listed) => closing(keys, listed, Scope::Project),
-            Offer::ForgetMachine(destination) => Did::Closed(Done::Forget(destination.clone())),
+            Offer::ForgetMachine(destination) => {
+                InteractiveDid::Closed(Done::Forget(destination.clone()))
+            }
             Offer::DeleteMerged(dir) => {
-                let wants = Wants::Prunes { dir: dir.clone() };
+                let wants = WaitingWants::Prunes { dir: dir.clone() };
                 pending(
                     WaitingStage::Sweeping {
                         keys,
@@ -2927,7 +3061,7 @@ impl InteractiveMenu {
             }
             Offer::Rebase(rebases) => {
                 let (resolves, dir, branch) = rebases.asked();
-                let wants = Wants::Rebase {
+                let wants = WaitingWants::Rebase {
                     dir,
                     branch: branch.clone(),
                 };
@@ -2940,73 +3074,72 @@ impl InteractiveMenu {
                     wants,
                 )
             }
-            Offer::Brief(briefed) => Did::Closed(Done::Brief(briefed)),
-            Offer::Ask => Did::Closed(Done::Ask(Box::new(context.clone()))),
-            Offer::FileIssue(repository) => Did::Closed(Done::Issue(repository)),
-            Offer::Log(command) => Did::Closed(Done::Log(command)),
+            Offer::Brief(briefed) => InteractiveDid::Closed(Done::Brief(briefed)),
+            Offer::Ask => InteractiveDid::Closed(Done::Ask(Box::new(context.clone()))),
+            Offer::FileIssue(repository) => InteractiveDid::Closed(Done::Issue(repository)),
+            Offer::Log(command) => InteractiveDid::Closed(Done::Log(command)),
             Offer::Unread(project, view) => {
-                return MenuDid::Unread(context.machine().clone(), project, view);
+                InteractiveDid::Unread(context.machine().clone(), project, view)
             }
-            Offer::Quit => Did::Closed(Done::Quit),
-        };
-        MenuDid::from(did)
+            Offer::Quit => InteractiveDid::Closed(Done::Quit),
+        }
     }
 
-    pub fn key(self, key: &KeyEvent) -> MenuDid {
+    pub fn key(self, key: &KeyEvent) -> InteractiveDid {
         let InteractiveMenu {
             number,
             context,
             stage,
             mut skills_asked,
         } = self;
-        let stays = |stage: InteractiveStage, wants: Wants, skills_asked: Option<skills::AskId>| {
-            Did::Stays(
-                Menu::Interactive(InteractiveMenu {
+        let stays = |stage: InteractiveStage,
+                     wants: InteractiveWants,
+                     skills_asked: Option<skills::AskId>| {
+            InteractiveDid::Interactive(
+                InteractiveMenu {
                     number,
                     context: context.clone(),
                     stage,
                     skills_asked,
-                }),
+                },
                 wants,
             )
         };
-        let pending = |stage: WaitingStage, wants: Wants| {
-            Did::Stays(
-                Menu::Waiting(WaitingMenu {
+        let pending = |stage: WaitingStage, wants: WaitingWants| {
+            InteractiveDid::Waiting(
+                WaitingMenu {
                     number,
                     context: context.clone(),
                     stage,
-                }),
+                },
                 wants,
             )
         };
-        let did = match stage {
+        match stage {
             InteractiveStage::Choosing(mut keys) => match keys.key(key) {
-                Pressed::Close => Did::Closed(Done::Nothing),
+                Pressed::Close => InteractiveDid::Closed(Done::Nothing),
                 Pressed::Switched(agent) => stays(
                     InteractiveStage::Choosing(keys),
-                    Wants::Keep(agent),
+                    InteractiveWants::Keep(agent),
                     skills_asked,
                 ),
                 Pressed::Moved | Pressed::Nothing => stays(
                     InteractiveStage::Choosing(keys),
-                    Wants::Nothing,
+                    InteractiveWants::Nothing,
                     skills_asked,
                 ),
                 Pressed::Act(action) => match context.offer(action) {
-                    Some(offer) => {
-                        return InteractiveMenu::act(
-                            number,
-                            &context,
-                            keys,
-                            offer,
-                            Begun::Menu,
-                            skills_asked,
-                        );
-                    }
+                    Some(offer) => InteractiveMenu::act(
+                        number,
+                        &context,
+                        keys,
+                        offer,
+                        Begun::Menu,
+                        skills_asked,
+                    ),
                     None => stays(
                         InteractiveStage::Choosing(keys),
-                        Wants::Nothing,
+                        InteractiveWants::Nothing,
                         skills_asked,
                     ),
                 },
@@ -3018,40 +3151,38 @@ impl InteractiveMenu {
                 keys.agent = keys.agent.next();
                 let harness = keys.agent.harness();
                 let wants = match chain.refind(|| next_skills_ask(&mut skills_asked), harness) {
-                    Some((dir, ask)) => Wants::Refind {
+                    Some((dir, ask)) => InteractiveWants::Refind {
                         dir: dir.clone(),
                         agent: harness,
                         ask,
                     },
-                    None => Wants::Keep(harness),
+                    None => InteractiveWants::Keep(harness),
                 };
                 stays(InteractiveStage::Chain { keys, chain }, wants, skills_asked)
             }
             InteractiveStage::Chain { keys, chain } => {
                 match chain.key(key, context.machine(), keys.agent.harness()) {
-                    Chained::Close => Did::Closed(Done::Nothing),
+                    Chained::Close => InteractiveDid::Closed(Done::Nothing),
                     Chained::Back => stays(
                         InteractiveStage::Choosing(keys),
-                        Wants::Nothing,
+                        InteractiveWants::Nothing,
                         skills_asked,
                     ),
                     Chained::Stays(chain) => stays(
                         InteractiveStage::Chain { keys, chain },
-                        Wants::Nothing,
+                        InteractiveWants::Nothing,
                         skills_asked,
                     ),
-                    Chained::Done(done) => Did::Closed(done),
+                    Chained::Done(done) => InteractiveDid::Closed(done),
                 }
             }
-            InteractiveStage::Planning { .. } | InteractiveStage::PullChoosing { .. }
-                if closes(key) =>
-            {
-                Did::Closed(Done::Nothing)
+            InteractiveStage::PullChoosing { .. } if closes(key) => {
+                InteractiveDid::Closed(Done::Nothing)
             }
             InteractiveStage::PullChoosing { .. }
                 if key.code == KeyCode::Backspace && bare(key) =>
             {
-                Did::Closed(Done::Nothing)
+                InteractiveDid::Closed(Done::Nothing)
             }
             InteractiveStage::PullChoosing { work, agent, wrong }
                 if key.code == KeyCode::Tab && bare(key) =>
@@ -3059,31 +3190,30 @@ impl InteractiveMenu {
                 let agent = agents::next(agent);
                 stays(
                     InteractiveStage::PullChoosing { work, agent, wrong },
-                    Wants::Keep(agent),
+                    InteractiveWants::Keep(agent),
                     skills_asked,
                 )
             }
             InteractiveStage::PullChoosing { work, agent, wrong } => {
                 match Pull::pressed(key, &work).map(|pull| Pulls::of(pull, agent)) {
-                    Some(Ok(pulls)) => Did::Pulls(WaitingMenu::start_pull(
+                    Some(Ok(pulls)) => InteractiveDid::Pulls(MakingMenu::start_pull(
                         number,
                         context.clone(),
                         work,
                         pulls,
                     )),
-                    Some(Err(why)) => unstarted(&work, &why),
+                    Some(Err(why)) => InteractiveDid::Closed(unstarted(&work, &why)),
                     None => stays(
                         InteractiveStage::PullChoosing { work, agent, wrong },
-                        Wants::Nothing,
+                        InteractiveWants::Nothing,
                         skills_asked,
                     ),
                 }
             }
-            stage @ InteractiveStage::Planning { .. } => stays(stage, Wants::Nothing, skills_asked),
             InteractiveStage::Swept { keys, dir, plan } => {
                 match answer(key, Some(yes_key(Action::DeleteMerged))) {
                     Answer::Yes if !plan.goes.is_empty() => {
-                        let wants = Wants::Prune {
+                        let wants = WaitingWants::Prune {
                             dir: dir.clone(),
                             agreed: plan.deletes(),
                         };
@@ -3099,13 +3229,13 @@ impl InteractiveMenu {
                     }
                     Answer::Back => stays(
                         InteractiveStage::Choosing(keys),
-                        Wants::Nothing,
+                        InteractiveWants::Nothing,
                         skills_asked,
                     ),
-                    Answer::Close => Did::Closed(Done::Nothing),
+                    Answer::Close => InteractiveDid::Closed(Done::Nothing),
                     Answer::Yes | Answer::Nothing => stays(
                         InteractiveStage::Swept { keys, dir, plan },
-                        Wants::Nothing,
+                        InteractiveWants::Nothing,
                         skills_asked,
                     ),
                 }
@@ -3116,28 +3246,20 @@ impl InteractiveMenu {
                 plan,
                 asks,
             } => match answer(key, close.again()) {
-                Answer::Yes => {
-                    let session = close.session.clone();
-                    let wants = Wants::Plan {
-                        session,
-                        scope: close.scope,
-                    };
-                    stays(
-                        InteractiveStage::Planning {
-                            keys,
-                            close,
-                            agreed: Some(plan),
-                        },
-                        wants,
-                        skills_asked,
-                    )
-                }
+                Answer::Yes => InteractiveDid::Plan(PlanningMenu {
+                    number,
+                    context,
+                    keys,
+                    close,
+                    agreed: Some(plan),
+                    skills_asked,
+                }),
                 Answer::Back => stays(
                     InteractiveStage::Choosing(keys),
-                    Wants::Nothing,
+                    InteractiveWants::Nothing,
                     skills_asked,
                 ),
-                Answer::Close => Did::Closed(Done::Nothing),
+                Answer::Close => InteractiveDid::Closed(Done::Nothing),
                 Answer::Nothing => stays(
                     InteractiveStage::Asking {
                         keys,
@@ -3145,64 +3267,11 @@ impl InteractiveMenu {
                         plan,
                         asks,
                     },
-                    Wants::Nothing,
+                    InteractiveWants::Nothing,
                     skills_asked,
                 ),
             },
-        };
-        MenuDid::from(did)
-    }
-
-    pub fn planned(self, plan: Result<Plan, String>) -> Did {
-        let InteractiveMenu {
-            number,
-            context,
-            stage,
-            skills_asked,
-        } = self;
-        let InteractiveStage::Planning {
-            keys,
-            close,
-            agreed,
-        } = stage
-        else {
-            return Did::Stays(
-                Menu::Interactive(InteractiveMenu {
-                    number,
-                    context,
-                    stage,
-                    skills_asked,
-                }),
-                Wants::Nothing,
-            );
-        };
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(reason) => return Did::Closed(Done::Wrong(reason)),
-        };
-        let asks = if agreed.as_ref() == Some(&plan) {
-            None
-        } else {
-            plan.question()
-        };
-        if let Some(asks) = asks {
-            let stage = InteractiveStage::Asking {
-                keys,
-                close,
-                plan,
-                asks,
-            };
-            return Did::Stays(
-                Menu::Interactive(InteractiveMenu {
-                    number,
-                    context,
-                    stage,
-                    skills_asked,
-                }),
-                Wants::Nothing,
-            );
         }
-        Did::Closed(Done::Act(context.machine().clone(), plan.into_act()))
     }
 
     pub fn reran(&mut self, ran: Ran) {
@@ -3226,13 +3295,13 @@ impl InteractiveMenu {
         }
     }
 
-    pub fn pick(mut self, name: &Name) -> MenuDid {
+    pub fn pick(mut self, name: &Name) -> InteractiveDid {
         if let InteractiveStage::Chain { keys, chain } = &mut self.stage
             && let Some(done) = chain.pick(name, self.context.machine(), keys.agent.harness())
         {
-            return MenuDid::from(Did::Closed(done));
+            return InteractiveDid::Closed(done);
         }
-        MenuDid::from(Did::Stays(Menu::Interactive(self), Wants::Nothing))
+        InteractiveDid::Interactive(self, InteractiveWants::Nothing)
     }
 
     pub fn scroll(&mut self, by: isize) {
@@ -3309,9 +3378,8 @@ impl InteractiveMenu {
                     keyed(width, &[(Hint::Esc, "Close")]),
                 )
             }
-            InteractiveStage::Choosing(keys) | InteractiveStage::Planning { keys, .. } => {
-                let choosing = matches!(self.stage, InteractiveStage::Choosing(_));
-                return shown_keys(keys, choosing, right, width);
+            InteractiveStage::Choosing(keys) => {
+                return shown_keys(keys, true, right, width);
             }
             InteractiveStage::Asking { keys, asks, .. } => (
                 title(keys),
@@ -3402,46 +3470,6 @@ impl InteractiveMenu {
 
 impl WaitingMenu {
     #[must_use]
-    pub fn start_pull(number: MenuId, context: Context, work: Work, pulls: Pulls) -> Pulling {
-        let wanted = pulls.pull().wanted(Asks::of(&work));
-        let of = work.tab();
-        let first = PullWants::Pull(work.clone(), wanted);
-        let stage = WaitingStage::Pulling { work, pulls };
-        let waiting = WaitingMenu {
-            number,
-            context,
-            stage,
-        };
-        Pulling { waiting, first, of }
-    }
-
-    #[must_use]
-    pub fn start_resolve_issue(
-        number: MenuId,
-        context: Context,
-        dir: Directory,
-        issue: github::IssueNumber,
-        pulls: Pulls,
-    ) -> Pulling {
-        let first = PullWants::ResolveIssue {
-            dir: dir.clone(),
-            number: issue,
-        };
-        let stage = WaitingStage::ResolvingIssue {
-            dir,
-            number: issue,
-            pulls,
-        };
-        let waiting = WaitingMenu {
-            number,
-            context,
-            stage,
-        };
-        let of = issue.to_string();
-        Pulling { waiting, first, of }
-    }
-
-    #[must_use]
     pub fn number(&self) -> MenuId {
         self.number
     }
@@ -3451,92 +3479,121 @@ impl WaitingMenu {
         &self.context
     }
 
-    #[must_use]
-    pub fn sweeping(&self) -> bool {
-        matches!(self.stage, WaitingStage::Sweeping { .. })
-    }
-
+    #[cfg(test)]
     #[must_use]
     pub fn pruning(&self) -> bool {
         matches!(self.stage, WaitingStage::Pruning { .. })
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn reading(&self) -> bool {
         matches!(self.stage, WaitingStage::Reading { .. })
     }
 
-    #[must_use]
-    pub fn reading_view(&self) -> Option<(&Machine, &Listed, ViewKey)> {
-        match &self.stage {
-            WaitingStage::Reading { beside, .. } => {
-                Some((self.context.machine(), &beside.session, beside.view))
-            }
-            WaitingStage::Sweeping { .. }
-            | WaitingStage::Pruning { .. }
-            | WaitingStage::Fetching { .. }
-            | WaitingStage::Rebasing { .. }
-            | WaitingStage::ResolvingIssue { .. }
-            | WaitingStage::Pulling { .. }
-            | WaitingStage::OpeningPulled { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn fetching(&self) -> bool {
-        matches!(self.stage, WaitingStage::Fetching { .. })
-    }
-
+    #[cfg(test)]
     #[must_use]
     pub fn rebasing(&self) -> bool {
         matches!(self.stage, WaitingStage::Rebasing { .. })
     }
 
-    #[must_use]
-    pub fn pulling(&self) -> bool {
-        matches!(self.stage, WaitingStage::Pulling { .. })
-    }
-
-    #[must_use]
-    pub fn opens_pulled(&self) -> bool {
-        matches!(self.stage, WaitingStage::OpeningPulled { .. })
-    }
-
-    #[must_use]
-    pub fn making(&self) -> Option<&Work> {
-        match &self.stage {
-            WaitingStage::Pulling { work, .. } => Some(work),
-            WaitingStage::Sweeping { .. }
-            | WaitingStage::Pruning { .. }
-            | WaitingStage::Reading { .. }
-            | WaitingStage::Fetching { .. }
-            | WaitingStage::Rebasing { .. }
-            | WaitingStage::ResolvingIssue { .. }
-            | WaitingStage::OpeningPulled { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn resolving(&self) -> Option<(&Directory, github::IssueNumber)> {
-        match &self.stage {
-            WaitingStage::ResolvingIssue { dir, number, .. } => Some((dir, *number)),
-            WaitingStage::Sweeping { .. }
-            | WaitingStage::Pruning { .. }
-            | WaitingStage::Reading { .. }
-            | WaitingStage::Fetching { .. }
-            | WaitingStage::Rebasing { .. }
-            | WaitingStage::Pulling { .. }
-            | WaitingStage::OpeningPulled { .. } => None,
-        }
-    }
-
-    pub fn into_resolved_issue(
-        self,
-    ) -> Result<(MenuId, Context, github::IssueNumber, Pulls), Self> {
+    pub fn into_sweeping(self) -> Result<SweepingMenu, Self> {
         match self.stage {
-            WaitingStage::ResolvingIssue { number, pulls, .. } => {
-                Ok((self.number, self.context, number, pulls))
-            }
+            WaitingStage::Sweeping {
+                keys,
+                dir,
+                skills_asked,
+            } => Ok(SweepingMenu {
+                number: self.number,
+                context: self.context,
+                keys,
+                dir,
+                skills_asked,
+            }),
+            stage => Err(WaitingMenu {
+                number: self.number,
+                context: self.context,
+                stage,
+            }),
+        }
+    }
+
+    pub fn into_pruning(self) -> Result<PruningMenu, Self> {
+        match self.stage {
+            WaitingStage::Pruning {
+                keys,
+                dir,
+                skills_asked,
+                ..
+            } => Ok(PruningMenu {
+                number: self.number,
+                context: self.context,
+                keys,
+                dir,
+                skills_asked,
+            }),
+            stage => Err(WaitingMenu {
+                number: self.number,
+                context: self.context,
+                stage,
+            }),
+        }
+    }
+
+    pub fn into_reading(self) -> Result<ReadingMenu, Self> {
+        match self.stage {
+            WaitingStage::Reading {
+                keys,
+                last,
+                beside,
+                ended,
+            } => Ok(ReadingMenu {
+                context: self.context,
+                keys,
+                last,
+                beside,
+                ended,
+            }),
+            stage => Err(WaitingMenu {
+                number: self.number,
+                context: self.context,
+                stage,
+            }),
+        }
+    }
+
+    pub fn into_fetching(self) -> Result<FetchingMenu, Self> {
+        match self.stage {
+            WaitingStage::Fetching {
+                keys,
+                resolves,
+                page,
+            } => Ok(FetchingMenu {
+                context: self.context,
+                keys,
+                resolves,
+                page,
+            }),
+            stage => Err(WaitingMenu {
+                number: self.number,
+                context: self.context,
+                stage,
+            }),
+        }
+    }
+
+    pub fn into_rebasing(self) -> Result<RebasingMenu, Self> {
+        match self.stage {
+            WaitingStage::Rebasing {
+                keys,
+                resolves,
+                branch,
+            } => Ok(RebasingMenu {
+                context: self.context,
+                keys,
+                resolves,
+                branch,
+            }),
             stage => Err(WaitingMenu {
                 number: self.number,
                 context: self.context,
@@ -3553,410 +3610,12 @@ impl WaitingMenu {
             WaitingStage::Reading { ended, .. } => reading(ended),
             WaitingStage::Fetching { page, .. } => fetching(page),
             WaitingStage::Rebasing { branch, .. } => rebasing(branch),
-            WaitingStage::ResolvingIssue { number, .. } => format!("Finding {number}…"),
-            WaitingStage::Pulling { work, pulls } => match pulls.pull().wanted(Asks::of(work)) {
-                Wanted::AtHead => format!("Syncing {}…", work.tab()),
-                Wanted::AsItIs => format!("Making a worktree of {}…", work.tab()),
-            },
-            WaitingStage::OpeningPulled { work } => {
-                format!("Opening {}…", work.tab())
-            }
         }
     }
 
     #[must_use]
     pub fn turning(&self) -> bool {
         !matches!(self.stage, WaitingStage::Reading { .. })
-    }
-
-    #[must_use]
-    pub fn off_branch(&self, found: &Result<Found, String>) -> Option<String> {
-        let WaitingStage::Pulling {
-            work,
-            pulls: Pulls::Worktree,
-        } = &self.stage
-        else {
-            return None;
-        };
-        let Ready {
-            moved_off: true,
-            branch,
-            ..
-        } = &found.as_ref().ok()?.ready
-        else {
-            return None;
-        };
-        Some(format!(
-            "{}'s worktree is {}",
-            work.tab(),
-            work.off_branch(branch.as_deref())
-        ))
-    }
-
-    pub fn swept(self, plan: Result<prunes::Plan, String>) -> Did {
-        let WaitingMenu {
-            number,
-            context,
-            stage,
-        } = self;
-        let WaitingStage::Sweeping {
-            keys,
-            dir,
-            skills_asked,
-        } = stage
-        else {
-            return Did::Stays(
-                Menu::Waiting(WaitingMenu {
-                    number,
-                    context,
-                    stage,
-                }),
-                Wants::Nothing,
-            );
-        };
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(why) => return Did::Closed(Done::Wrong(format!("menu: nothing deleted: {why}"))),
-        };
-        Did::Stays(
-            Menu::Interactive(InteractiveMenu {
-                number,
-                context,
-                stage: InteractiveStage::Swept { keys, dir, plan },
-                skills_asked,
-            }),
-            Wants::Nothing,
-        )
-    }
-
-    pub fn changed(self, plan: prunes::Plan) -> Did {
-        let WaitingMenu {
-            number,
-            context,
-            stage,
-        } = self;
-        let WaitingStage::Pruning {
-            keys,
-            dir,
-            skills_asked,
-            ..
-        } = stage
-        else {
-            return Did::Stays(
-                Menu::Waiting(WaitingMenu {
-                    number,
-                    context,
-                    stage,
-                }),
-                Wants::Nothing,
-            );
-        };
-        Did::Stays(
-            Menu::Interactive(InteractiveMenu {
-                number,
-                context,
-                stage: InteractiveStage::Swept { keys, dir, plan },
-                skills_asked,
-            }),
-            Wants::Nothing,
-        )
-    }
-
-    pub fn pulled(self, found: Result<Found, String>, watched: Watched) -> Did {
-        let WaitingMenu {
-            number,
-            context,
-            stage,
-        } = self;
-        let WaitingStage::Pulling { work, pulls } = stage else {
-            return Did::Stays(
-                Menu::Waiting(WaitingMenu {
-                    number,
-                    context,
-                    stage,
-                }),
-                Wants::Nothing,
-            );
-        };
-        let Found {
-            on,
-            ready:
-                Ready {
-                    at,
-                    folder,
-                    branch,
-                    moved_off,
-                    work: readied,
-                },
-        } = match found {
-            Ok(found) => found,
-            Err(why) => return Did::Closed(Done::Wrong(format!("menu: {work}: {why}"))),
-        };
-        if let (Some(agent), true) = (pulls.agent(), moved_off) {
-            let off = work.off_branch(branch.as_deref());
-            let wrong = Some(format!(
-                "{folder} is {off}, so no agent starts there; w opens it"
-            ));
-            let stage = InteractiveStage::PullChoosing { work, agent, wrong };
-            return Did::Stays(
-                Menu::Interactive(InteractiveMenu {
-                    number,
-                    context,
-                    stage,
-                    skills_asked: None,
-                }),
-                Wants::Nothing,
-            );
-        }
-        let at = match (at, watched, pulls) {
-            (At::There(_), Watched::Behind, Pulls::Agent(_) | Pulls::Ship(_)) => At::Unopened,
-            (at, Watched::Shown | Watched::Behind, _) => at,
-        };
-        let origin = context.origin;
-        if let Pulls::Ship(harness) = pulls {
-            let prompt = match &readied {
-                Readied::Link(link) => match link.kind() {
-                    Kind::Issue => Some(format!("{TACKLE} {}", link.url())),
-                    Kind::Pull => None,
-                },
-                Readied::File { real } => Some(format!("{TACKLE} {real}")),
-            };
-            return match at {
-                At::There(place) => {
-                    let view = place.view_place();
-                    Did::Closed(Done::StartFlow {
-                        on,
-                        worktree: view.worktree().worktree,
-                        mode: FlowMode::Unattended,
-                        harness,
-                        prompt,
-                        go: Some(Place::View(view)),
-                    })
-                }
-                At::Unopened => {
-                    let wants = Wants::MakeAndShip {
-                        cwd: folder,
-                        name: work.tab(),
-                        harness,
-                        prompt,
-                    };
-                    let stage = WaitingStage::OpeningPulled { work };
-                    Did::Stays(
-                        Menu::Waiting(WaitingMenu {
-                            number,
-                            context: Context::of_machine(on, origin),
-                            stage,
-                        }),
-                        wants,
-                    )
-                }
-            };
-        }
-        let argv = match (pulls, &readied) {
-            (Pulls::Worktree | Pulls::Ship(_), _) => None,
-            (Pulls::Agent(agent), Readied::Link(link)) => Some(match Asks::of_link(link) {
-                Asks::Review => agents::on_skill(agent, REVIEW, Some(&link.url())),
-                Asks::Tackle => Argv::on_words(agent, format!("{TACKLE} {}", link.url()), &[]),
-            }),
-            (Pulls::Agent(agent), Readied::File { real }) => {
-                let words = format!("{TACKLE} {real}");
-                Some(Argv::on_words(agent, words, &[real.as_str()]))
-            }
-        };
-        let argv = match argv.transpose() {
-            Ok(argv) => argv,
-            Err(why) => return unstarted(&work, &why),
-        };
-        match (at, argv) {
-            (At::There(place), None) => Did::Closed(Done::Go(on, Place::View(place.view_place()))),
-            (At::There(place), Some(argv)) => Did::Closed(Done::Open {
-                on,
-                session: place.listed().clone(),
-                view: ViewKey::Terminal(place.terminal()),
-                opens: Opens::Command(argv),
-            }),
-            (At::Unopened, argv) => {
-                let wants = Wants::Make {
-                    cwd: folder,
-                    name: work.tab(),
-                    agent: argv,
-                };
-                let stage = WaitingStage::OpeningPulled { work };
-                Did::Stays(
-                    Menu::Waiting(WaitingMenu {
-                        number,
-                        context: Context::of_machine(on, origin),
-                        stage,
-                    }),
-                    wants,
-                )
-            }
-        }
-    }
-
-    pub fn printed(self, printed: Result<Printed, String>, current: &Ran) -> Did {
-        let WaitingMenu {
-            number,
-            context,
-            stage,
-        } = self;
-        let WaitingStage::Reading {
-            keys,
-            last,
-            beside: Beside { session, view, .. },
-            ended,
-        } = stage
-        else {
-            return Did::Stays(
-                Menu::Waiting(WaitingMenu {
-                    number,
-                    context,
-                    stage,
-                }),
-                Wants::Nothing,
-            );
-        };
-        let printed = match printed {
-            Ok(printed) => printed,
-            Err(why) => {
-                return Did::Closed(Done::Wrong(format!(
-                    "menu: what terminal {view} printed: {why}"
-                )));
-            }
-        };
-        if !matches!(current, Ran::Ended(now) if *now == ended) {
-            return Did::Closed(Done::Wrong(format!(
-                "menu: terminal {view}'s shell went on as lune read what `{}` printed; ask again",
-                ended.command.as_str()
-            )));
-        }
-        let prompt = printed::prompt(&printed, last.asks(), &ended);
-        let files: Vec<&str> = printed.file().into_iter().collect();
-        let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
-            Ok(argv) => Opens::Command(argv),
-            Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
-        };
-        Did::Closed(Done::Open {
-            on: context.machine().clone(),
-            session,
-            view,
-            opens,
-        })
-    }
-
-    pub fn checked(self, checks: Result<Failing, String>) -> Did {
-        let WaitingMenu {
-            number: menu,
-            context,
-            stage,
-        } = self;
-        let WaitingStage::Fetching {
-            keys,
-            resolves,
-            page,
-        } = stage
-        else {
-            return Did::Stays(
-                Menu::Waiting(WaitingMenu {
-                    number: menu,
-                    context,
-                    stage,
-                }),
-                Wants::Nothing,
-            );
-        };
-        let pull = page.number();
-        let failing = match checks {
-            Ok(failing) => failing,
-            Err(why) => {
-                return Did::Closed(Done::Wrong(format!("menu: the checks of {pull}: {why}")));
-            }
-        };
-        if failing.failed.is_empty() {
-            let pending = match failing.pending {
-                0 => String::new(),
-                1 => ", and one has yet to end".to_owned(),
-                pending => format!(", and {pending} have yet to end"),
-            };
-            return Did::Closed(Done::Wrong(format!(
-                "menu: no check failed on the head of {pull}{pending}"
-            )));
-        }
-        let prompt = checks::prompt(&page, &failing);
-        let files = checks::files(&failing);
-        let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
-            Ok(argv) => Opens::Command(argv),
-            Err(why) => return unstarted(format!("the checks of {pull}"), &why),
-        };
-        let on = context.machine().clone();
-        match resolves {
-            Resolves::Beside(Beside { session, view, .. }) => Did::Closed(Done::Open {
-                on,
-                session,
-                view,
-                opens,
-            }),
-            Resolves::In(worktree) => Did::Closed(Done::OpenIn {
-                on,
-                worktree,
-                opens,
-            }),
-        }
-    }
-
-    pub fn rebased(self, rebased: Result<Rebased, Unrebased>) -> Did {
-        let WaitingMenu {
-            number,
-            context,
-            stage,
-        } = self;
-        let WaitingStage::Rebasing {
-            keys,
-            resolves,
-            branch,
-        } = stage
-        else {
-            return Did::Stays(
-                Menu::Waiting(WaitingMenu {
-                    number,
-                    context,
-                    stage,
-                }),
-                Wants::Nothing,
-            );
-        };
-        let rebased = match rebased {
-            Ok(rebased) => rebased,
-            Err(Unrebased::Refused(why)) => {
-                return Did::Closed(Done::Wrong(format!("menu: {branch}: {why}")));
-            }
-            Err(Unrebased::InDoubt(why)) => {
-                let why = format!("menu: {branch}: {}: {why}", rebase::IN_DOUBT);
-                return Did::Closed(Done::Wrong(why));
-            }
-        };
-        let Came::Stopped(stopped) = &rebased.came else {
-            return Did::Closed(Done::Said(format!("menu: {}", rebase::said(&rebased))));
-        };
-        let prompt = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
-        let command = match Argv::on_words(keys.agent.harness(), prompt, &[]) {
-            Ok(argv) => argv,
-            Err(why) => return unstarted(branch.as_str(), &why),
-        };
-        let on = context.machine().clone();
-        match resolves {
-            Resolves::Beside(Beside { session, view, .. }) => Did::Closed(Done::Open {
-                on,
-                session,
-                view,
-                opens: Opens::Command(command),
-            }),
-            Resolves::In(worktree) => Did::Closed(Done::OpenIn {
-                on,
-                worktree,
-                opens: Opens::Command(command),
-            }),
-        }
     }
 
     #[must_use]
@@ -3990,24 +3649,6 @@ impl WaitingMenu {
             WaitingStage::Reading { keys, .. } => {
                 return shown_keys(keys, false, right, width);
             }
-            WaitingStage::ResolvingIssue { dir, number, .. } => {
-                let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
-                (
-                    number.to_string(),
-                    sidebar::short_cwd(dir.as_str()),
-                    body,
-                    keyed(width, &[(Hint::Esc, "Close")]),
-                )
-            }
-            WaitingStage::Pulling { work, .. } | WaitingStage::OpeningPulled { work } => {
-                let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
-                (
-                    work.tab(),
-                    whence(work),
-                    body,
-                    keyed(width, &[(Hint::Esc, "Close")]),
-                )
-            }
             WaitingStage::Sweeping { keys, .. } | WaitingStage::Pruning { keys, .. } => {
                 let repository = self.context.repository_name();
                 let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
@@ -4037,6 +3678,527 @@ impl WaitingMenu {
             spots: Spots::default(),
             footer,
             keys,
+        }
+    }
+}
+
+impl SweepingMenu {
+    #[must_use]
+    pub fn swept(self, plan: Result<prunes::Plan, String>) -> SweptDid {
+        let SweepingMenu {
+            number,
+            context,
+            keys,
+            dir,
+            skills_asked,
+        } = self;
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(why) => {
+                return SweptDid::Closed(Done::Wrong(format!("menu: nothing deleted: {why}")));
+            }
+        };
+        SweptDid::Swept(Box::new(InteractiveMenu {
+            number,
+            context,
+            stage: InteractiveStage::Swept { keys, dir, plan },
+            skills_asked,
+        }))
+    }
+}
+
+impl PruningMenu {
+    #[must_use]
+    pub fn changed(self, plan: prunes::Plan) -> InteractiveMenu {
+        let PruningMenu {
+            number,
+            context,
+            keys,
+            dir,
+            skills_asked,
+        } = self;
+        InteractiveMenu {
+            number,
+            context,
+            stage: InteractiveStage::Swept { keys, dir, plan },
+            skills_asked,
+        }
+    }
+}
+
+impl ReadingMenu {
+    #[must_use]
+    pub fn reading_view(&self) -> (&Machine, &Listed, ViewKey) {
+        (
+            self.context.machine(),
+            &self.beside.session,
+            self.beside.view,
+        )
+    }
+
+    #[must_use]
+    pub fn printed(self, printed: Result<Printed, String>, current: &Ran) -> Done {
+        let ReadingMenu {
+            context,
+            keys,
+            last,
+            beside: Beside { session, view, .. },
+            ended,
+        } = self;
+        let printed = match printed {
+            Ok(printed) => printed,
+            Err(why) => {
+                return Done::Wrong(format!("menu: what terminal {view} printed: {why}"));
+            }
+        };
+        if !matches!(current, Ran::Ended(now) if *now == ended) {
+            return Done::Wrong(format!(
+                "menu: terminal {view}'s shell went on as lune read what `{}` printed; ask again",
+                ended.command.as_str()
+            ));
+        }
+        let prompt = printed::prompt(&printed, last.asks(), &ended);
+        let files: Vec<&str> = printed.file().into_iter().collect();
+        let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
+            Ok(argv) => Opens::Command(argv),
+            Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
+        };
+        Done::Open {
+            on: context.machine().clone(),
+            session,
+            view,
+            opens,
+        }
+    }
+}
+
+impl FetchingMenu {
+    #[must_use]
+    pub fn checked(self, checks: Result<Failing, String>) -> Done {
+        let FetchingMenu {
+            context,
+            keys,
+            resolves,
+            page,
+        } = self;
+        let pull = page.number();
+        let failing = match checks {
+            Ok(failing) => failing,
+            Err(why) => {
+                return Done::Wrong(format!("menu: the checks of {pull}: {why}"));
+            }
+        };
+        if failing.failed.is_empty() {
+            let pending = match failing.pending {
+                0 => String::new(),
+                1 => ", and one has yet to end".to_owned(),
+                pending => format!(", and {pending} have yet to end"),
+            };
+            return Done::Wrong(format!(
+                "menu: no check failed on the head of {pull}{pending}"
+            ));
+        }
+        let prompt = checks::prompt(&page, &failing);
+        let files = checks::files(&failing);
+        let opens = match Argv::on_words(keys.agent.harness(), prompt, &files) {
+            Ok(argv) => Opens::Command(argv),
+            Err(why) => return unstarted(format!("the checks of {pull}"), &why),
+        };
+        let on = context.machine().clone();
+        match resolves {
+            Resolves::Beside(Beside { session, view, .. }) => Done::Open {
+                on,
+                session,
+                view,
+                opens,
+            },
+            Resolves::In(worktree) => Done::OpenIn {
+                on,
+                worktree,
+                opens,
+            },
+        }
+    }
+}
+
+impl RebasingMenu {
+    #[must_use]
+    pub fn rebased(self, rebased: Result<Rebased, Unrebased>) -> Done {
+        let RebasingMenu {
+            context,
+            keys,
+            resolves,
+            branch,
+        } = self;
+        let rebased = match rebased {
+            Ok(rebased) => rebased,
+            Err(Unrebased::Refused(why)) => {
+                return Done::Wrong(format!("menu: {branch}: {why}"));
+            }
+            Err(Unrebased::InDoubt(why)) => {
+                let why = format!("menu: {branch}: {}: {why}", rebase::IN_DOUBT);
+                return Done::Wrong(why);
+            }
+        };
+        let Came::Stopped(stopped) = &rebased.came else {
+            return Done::Said(format!("menu: {}", rebase::said(&rebased)));
+        };
+        let prompt = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
+        let command = match Argv::on_words(keys.agent.harness(), prompt, &[]) {
+            Ok(argv) => argv,
+            Err(why) => return unstarted(branch.as_str(), &why),
+        };
+        let on = context.machine().clone();
+        match resolves {
+            Resolves::Beside(Beside { session, view, .. }) => Done::Open {
+                on,
+                session,
+                view,
+                opens: Opens::Command(command),
+            },
+            Resolves::In(worktree) => Done::OpenIn {
+                on,
+                worktree,
+                opens: Opens::Command(command),
+            },
+        }
+    }
+}
+
+impl MakingMenu {
+    #[must_use]
+    pub fn start_pull(number: MenuId, context: Context, work: Work, pulls: Pulls) -> Pulling {
+        let wanted = pulls.pull().wanted(Asks::of(&work));
+        let of = work.tab();
+        let first = PullWants::Pull(work.clone(), wanted);
+        let stage = MakingStage::Pulling { work, pulls };
+        let making = MakingMenu {
+            number,
+            context,
+            stage,
+        };
+        Pulling { making, first, of }
+    }
+
+    #[must_use]
+    pub fn start_resolve_issue(
+        number: MenuId,
+        context: Context,
+        dir: Directory,
+        issue: github::IssueNumber,
+        pulls: Pulls,
+    ) -> Pulling {
+        let first = PullWants::ResolveIssue {
+            dir: dir.clone(),
+            number: issue,
+        };
+        let stage = MakingStage::ResolvingIssue {
+            dir,
+            number: issue,
+            pulls,
+        };
+        let making = MakingMenu {
+            number,
+            context,
+            stage,
+        };
+        let of = issue.to_string();
+        Pulling { making, first, of }
+    }
+
+    #[must_use]
+    pub fn number(&self) -> MenuId {
+        self.number
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    #[must_use]
+    pub fn opens_pulled(&self) -> bool {
+        matches!(self.stage, MakingStage::OpeningPulled { .. })
+    }
+
+    #[must_use]
+    pub fn making(&self) -> Option<&Work> {
+        match &self.stage {
+            MakingStage::Pulling { work, .. } => Some(work),
+            MakingStage::ResolvingIssue { .. } | MakingStage::OpeningPulled { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn resolving(&self) -> Option<(&Directory, github::IssueNumber)> {
+        match &self.stage {
+            MakingStage::ResolvingIssue { dir, number, .. } => Some((dir, *number)),
+            MakingStage::Pulling { .. } | MakingStage::OpeningPulled { .. } => None,
+        }
+    }
+
+    pub fn into_resolving_issue(self) -> Result<ResolvingIssueMenu, Self> {
+        match self.stage {
+            MakingStage::ResolvingIssue { number, pulls, .. } => Ok(ResolvingIssueMenu {
+                number: self.number,
+                context: self.context,
+                issue: number,
+                pulls,
+            }),
+            stage => Err(MakingMenu {
+                number: self.number,
+                context: self.context,
+                stage,
+            }),
+        }
+    }
+
+    pub fn into_pulling(self) -> Result<PullingMenu, Self> {
+        match self.stage {
+            MakingStage::Pulling { work, pulls } => Ok(PullingMenu {
+                number: self.number,
+                context: self.context,
+                work,
+                pulls,
+            }),
+            stage => Err(MakingMenu {
+                number: self.number,
+                context: self.context,
+                stage,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn pulling(&self) -> bool {
+        matches!(self.stage, MakingStage::Pulling { .. })
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn doing(&self) -> String {
+        match &self.stage {
+            MakingStage::ResolvingIssue { number, .. } => format!("Finding {number}…"),
+            MakingStage::Pulling { work, pulls } => match pulls.pull().wanted(Asks::of(work)) {
+                Wanted::AtHead => format!("Syncing {}…", work.tab()),
+                Wanted::AsItIs => format!("Making a worktree of {}…", work.tab()),
+            },
+            MakingStage::OpeningPulled { work } => format!("Opening {}…", work.tab()),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn turning(&self) -> bool {
+        matches!(
+            self.stage,
+            MakingStage::ResolvingIssue { .. }
+                | MakingStage::Pulling { .. }
+                | MakingStage::OpeningPulled { .. }
+        )
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn lines(
+        &self,
+        width: usize,
+        room: usize,
+        frame: SpinnerFrame,
+    ) -> (Vec<Line<'static>>, Spots<Choice>, Option<usize>) {
+        let body = waiting(&self.doing(), width, Style::new().fg(NAME), frame);
+        let (title, right) = match &self.stage {
+            MakingStage::ResolvingIssue { dir, number, .. } => {
+                (number.to_string(), sidebar::short_cwd(dir.as_str()))
+            }
+            MakingStage::Pulling { work, .. } | MakingStage::OpeningPulled { work } => {
+                (work.tab(), whence(work))
+            }
+        };
+        let (footer, keys) = keyed(width, &[(Hint::Esc, "Close")]);
+        let spinner = (!body.is_empty()).then_some(0);
+        render_lines(
+            false,
+            width,
+            room,
+            Shown {
+                title,
+                right,
+                body,
+                spinner,
+                spots: Spots::default(),
+                footer,
+                keys,
+            },
+        )
+    }
+}
+
+impl ResolvingIssueMenu {
+    #[must_use]
+    pub fn number(&self) -> MenuId {
+        self.number
+    }
+
+    #[must_use]
+    pub fn issue(&self) -> github::IssueNumber {
+        self.issue
+    }
+
+    #[must_use]
+    pub fn start_pull(self, work: Work) -> Pulling {
+        MakingMenu::start_pull(self.number, self.context, work, self.pulls)
+    }
+}
+
+impl PullingMenu {
+    #[must_use]
+    pub fn off_branch(&self, found: &Result<Found, String>) -> Option<String> {
+        let Pulls::Worktree = self.pulls else {
+            return None;
+        };
+        let Ready {
+            moved_off: true,
+            branch,
+            ..
+        } = &found.as_ref().ok()?.ready
+        else {
+            return None;
+        };
+        Some(format!(
+            "{}'s worktree is {}",
+            self.work.tab(),
+            self.work.off_branch(branch.as_deref())
+        ))
+    }
+
+    #[must_use]
+    pub fn pulled(self, found: Result<Found, String>, watched: Watched) -> PulledDid {
+        let PullingMenu {
+            number,
+            context,
+            work,
+            pulls,
+        } = self;
+        let Found {
+            on,
+            ready:
+                Ready {
+                    at,
+                    folder,
+                    branch,
+                    moved_off,
+                    work: readied,
+                },
+        } = match found {
+            Ok(found) => found,
+            Err(why) => return PulledDid::Closed(Done::Wrong(format!("menu: {work}: {why}"))),
+        };
+        if let (Some(agent), true) = (pulls.agent(), moved_off) {
+            let off = work.off_branch(branch.as_deref());
+            let wrong = Some(format!(
+                "{folder} is {off}, so no agent starts there; w opens it"
+            ));
+            let stage = InteractiveStage::PullChoosing { work, agent, wrong };
+            return PulledDid::Ask(Box::new(InteractiveMenu {
+                number,
+                context,
+                stage,
+                skills_asked: None,
+            }));
+        }
+        let at = match (at, watched, pulls) {
+            (At::There(_), Watched::Behind, Pulls::Agent(_) | Pulls::Ship(_)) => At::Unopened,
+            (at, Watched::Shown | Watched::Behind, _) => at,
+        };
+        let origin = context.origin;
+        if let Pulls::Ship(harness) = pulls {
+            let prompt = match &readied {
+                Readied::Link(link) => match link.kind() {
+                    Kind::Issue => Some(format!("{TACKLE} {}", link.url())),
+                    Kind::Pull => None,
+                },
+                Readied::File { real } => Some(format!("{TACKLE} {real}")),
+            };
+            return match at {
+                At::There(place) => {
+                    let view = place.view_place();
+                    PulledDid::Closed(Done::StartFlow {
+                        on,
+                        worktree: view.worktree().worktree,
+                        mode: FlowMode::Unattended,
+                        harness,
+                        prompt,
+                        go: Some(Place::View(view)),
+                    })
+                }
+                At::Unopened => {
+                    let wants = MakingWants::MakeAndShip {
+                        cwd: folder,
+                        name: work.tab(),
+                        harness,
+                        prompt,
+                    };
+                    let stage = MakingStage::OpeningPulled {
+                        #[cfg(test)]
+                        work,
+                    };
+                    PulledDid::Opening(
+                        Box::new(MakingMenu {
+                            number,
+                            context: Context::of_machine(on, origin),
+                            stage,
+                        }),
+                        wants,
+                    )
+                }
+            };
+        }
+        let argv = match (pulls, &readied) {
+            (Pulls::Worktree | Pulls::Ship(_), _) => None,
+            (Pulls::Agent(agent), Readied::Link(link)) => Some(match Asks::of_link(link) {
+                Asks::Review => agents::on_skill(agent, REVIEW, Some(&link.url())),
+                Asks::Tackle => Argv::on_words(agent, format!("{TACKLE} {}", link.url()), &[]),
+            }),
+            (Pulls::Agent(agent), Readied::File { real }) => {
+                let words = format!("{TACKLE} {real}");
+                Some(Argv::on_words(agent, words, &[real.as_str()]))
+            }
+        };
+        let argv = match argv.transpose() {
+            Ok(argv) => argv,
+            Err(why) => return PulledDid::Closed(unstarted(&work, &why)),
+        };
+        match (at, argv) {
+            (At::There(place), None) => {
+                PulledDid::Closed(Done::Go(on, Place::View(place.view_place())))
+            }
+            (At::There(place), Some(argv)) => PulledDid::Closed(Done::Open {
+                on,
+                session: place.listed().clone(),
+                view: ViewKey::Terminal(place.terminal()),
+                opens: Opens::Command(argv),
+            }),
+            (At::Unopened, argv) => {
+                let wants = MakingWants::Make {
+                    cwd: folder,
+                    name: work.tab(),
+                    agent: argv,
+                };
+                let stage = MakingStage::OpeningPulled {
+                    #[cfg(test)]
+                    work,
+                };
+                PulledDid::Opening(
+                    Box::new(MakingMenu {
+                        number,
+                        context: Context::of_machine(on, origin),
+                        stage,
+                    }),
+                    wants,
+                )
+            }
         }
     }
 }
@@ -5219,73 +5381,132 @@ mod tests {
         }
     }
 
-    fn open_menu(context: Context, key: Option<char>, agent: Picked) -> MenuDid {
+    fn open_menu(context: Context, key: Option<char>, agent: Picked) -> InteractiveDid {
         let menu = InteractiveMenu::new(id(), context, agent);
         match key {
             Some(key) => menu.key(&char(key)),
-            None => MenuDid::from(Did::Stays(Menu::Interactive(menu), Wants::Nothing)),
+            None => InteractiveDid::Interactive(menu, InteractiveWants::Nothing),
         }
     }
 
-    fn opened(context: Context, key: Option<char>) -> MenuDid {
+    fn opened(context: Context, key: Option<char>) -> InteractiveDid {
         open_menu(context, key, PICKED)
     }
 
-    fn stays(did: impl Into<MenuDid>) -> (InteractiveMenu, Wants) {
-        match did.into() {
-            MenuDid::Did(did) => match *did {
-                Did::Stays(Menu::Interactive(menu), wants) => (menu, wants),
-                Did::Stays(Menu::Waiting(_), wants) => {
-                    panic!("the menu is waiting, wanting {wants:?}")
-                }
-                Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
-                Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
-            },
-            MenuDid::Unread(on, project, view) => {
+    fn stays(did: InteractiveDid) -> (InteractiveMenu, InteractiveWants) {
+        match did {
+            InteractiveDid::Interactive(menu, wants) => (menu, wants),
+            InteractiveDid::CheckCloned { project, .. } => {
+                panic!("the menu checks cloned project {project:?}")
+            }
+            InteractiveDid::Waiting(_, wants) => {
+                panic!("the menu is waiting, wanting {wants:?}")
+            }
+            InteractiveDid::Plan(_) => panic!("the menu wants a close plan"),
+            InteractiveDid::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
+            InteractiveDid::Unread(on, project, view) => {
                 panic!("the menu toggled unread on ({on:?}, {project}, {view})")
             }
+            InteractiveDid::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
 
-    fn waits(did: impl Into<MenuDid>) -> (WaitingMenu, Wants) {
-        match did.into() {
-            MenuDid::Did(did) => match *did {
-                Did::Stays(Menu::Waiting(menu), wants) => (menu, wants),
-                Did::Stays(Menu::Interactive(_), wants) => {
-                    panic!("the menu stayed interactive, wanting {wants:?}")
-                }
-                Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
-                Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
-            },
-            MenuDid::Unread(on, project, view) => {
-                panic!("the menu toggled unread on ({on:?}, {project}, {view})")
-            }
+    fn check_cloned(did: InteractiveDid) -> (InteractiveMenu, ProjectId) {
+        match did {
+            InteractiveDid::CheckCloned { menu, project } => (menu, project),
+            other => panic!("expected CheckCloned, got {}", did_name(&other)),
         }
     }
 
-    fn pulls(did: impl Into<MenuDid>) -> (WaitingMenu, PullWants) {
-        match did.into() {
-            MenuDid::Did(did) => match *did {
-                Did::Pulls(pulling) => pulling.into_parts(),
-                Did::Stays(_, wants) => panic!("the menu stays, wanting {wants:?}"),
-                Did::Closed(done) => panic!("the menu closed, leaving {done:?}"),
-            },
-            MenuDid::Unread(on, project, view) => {
-                panic!("the menu toggled unread on ({on:?}, {project}, {view})")
-            }
+    fn planning(did: InteractiveDid) -> PlanningMenu {
+        match did {
+            InteractiveDid::Plan(menu) => menu,
+            other => panic!("expected Plan, got {}", did_name(&other)),
         }
     }
 
-    fn closed(did: impl Into<MenuDid>) -> Done {
-        match did.into() {
-            MenuDid::Did(did) => match *did {
-                Did::Closed(done) => done,
-                Did::Stays(_, wants) => panic!("the menu stays open, wanting {wants:?}"),
-                Did::Pulls(pulling) => panic!("the menu pulls {}", pulling.of()),
-            },
-            MenuDid::Unread(on, project, view) => {
-                panic!("the menu toggled unread on ({on:?}, {project}, {view})")
-            }
+    fn waits(did: InteractiveDid) -> (WaitingMenu, WaitingWants) {
+        match did {
+            InteractiveDid::Waiting(menu, wants) => (menu, wants),
+            other => panic!("expected Waiting, got {}", did_name(&other)),
+        }
+    }
+
+    fn pulls(did: InteractiveDid) -> (MakingMenu, PullWants) {
+        match did {
+            InteractiveDid::Pulls(pulling) => pulling.into_parts(),
+            other => panic!("expected Pulls, got {}", did_name(&other)),
+        }
+    }
+
+    fn closed(did: InteractiveDid) -> Done {
+        match did {
+            InteractiveDid::Closed(done) => done,
+            other => panic!("expected Closed, got {}", did_name(&other)),
+        }
+    }
+
+    fn did_name(did: &InteractiveDid) -> &'static str {
+        match did {
+            InteractiveDid::Interactive(..) => "Interactive",
+            InteractiveDid::CheckCloned { .. } => "CheckCloned",
+            InteractiveDid::Waiting(..) => "Waiting",
+            InteractiveDid::Plan(_) => "Plan",
+            InteractiveDid::Pulls(_) => "Pulls",
+            InteractiveDid::Unread(..) => "Unread",
+            InteractiveDid::Closed(_) => "Closed",
+        }
+    }
+
+    fn planned_asks(did: PlannedDid) -> InteractiveMenu {
+        match did {
+            PlannedDid::Ask(menu) => *menu,
+            PlannedDid::Closed(done) => panic!("expected Ask, got Closed({done:?})"),
+        }
+    }
+
+    fn planned_closed(did: PlannedDid) -> Done {
+        match did {
+            PlannedDid::Closed(done) => done,
+            PlannedDid::Ask(_) => panic!("expected Closed, got Ask"),
+        }
+    }
+
+    fn swept_menu(did: SweptDid) -> InteractiveMenu {
+        match did {
+            SweptDid::Swept(menu) => *menu,
+            SweptDid::Closed(done) => panic!("expected Swept, got Closed({done:?})"),
+        }
+    }
+
+    fn swept_closed(did: SweptDid) -> Done {
+        match did {
+            SweptDid::Closed(done) => done,
+            SweptDid::Swept(_) => panic!("expected Closed, got Swept"),
+        }
+    }
+
+    fn pulled_opens(did: PulledDid) -> (MakingMenu, MakingWants) {
+        match did {
+            PulledDid::Opening(menu, wants) => (*menu, wants),
+            PulledDid::Ask(_) => panic!("expected Opening, got Ask"),
+            PulledDid::Closed(done) => panic!("expected Opening, got Closed({done:?})"),
+        }
+    }
+
+    fn pulled_asks(did: PulledDid) -> InteractiveMenu {
+        match did {
+            PulledDid::Ask(menu) => *menu,
+            PulledDid::Opening(_, wants) => panic!("expected Ask, got Opening({wants:?})"),
+            PulledDid::Closed(done) => panic!("expected Ask, got Closed({done:?})"),
+        }
+    }
+
+    fn pulled_closed(did: PulledDid) -> Done {
+        match did {
+            PulledDid::Closed(done) => done,
+            PulledDid::Ask(_) => panic!("expected Closed, got Ask"),
+            PulledDid::Opening(_, wants) => panic!("expected Closed, got Opening({wants:?})"),
         }
     }
 
@@ -5314,7 +5535,7 @@ mod tests {
     #[test]
     fn a_key_opens_its_group_and_a_key_in_it_opens_a_terminal_beside_the_row() {
         let (menu, wants) = stays(opened(own_view(), Some('t')));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
@@ -5351,8 +5572,8 @@ mod tests {
     fn w_n_asks_for_a_branch_and_makes_its_worktree_in_the_row_s_project_on_its_machine() {
         let enter = KeyEvent::from(KeyCode::Enter);
         let asked = |context: Context| {
-            let (menu, wants) = stays(stays(opened(context, Some('w'))).0.key(&char('n')));
-            assert_eq!(wants, Wants::Cloned(project().id()));
+            let (menu, cloned) = check_cloned(stays(opened(context, Some('w'))).0.key(&char('n')));
+            assert_eq!(cloned, project().id());
             menu
         };
         let made = |context: Context, typed: &str| {
@@ -5459,7 +5680,7 @@ mod tests {
         );
         let (menu, _) = stays(opened(view_row(), None));
         let (menu, wants) = stays(menu.key(&char('x')));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[0],
             "─ lune ──────────── lune/main ─"
@@ -5620,7 +5841,7 @@ mod tests {
     #[test]
     fn a_key_of_the_agent_group_starts_an_agent_on_its_skill_in_the_harness_named() {
         let (menu, wants) = stays(opened(view_row(), Some('c')));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
             text(&menu.lines(31, 10, SpinnerFrame::REST).0),
             [
@@ -5641,7 +5862,7 @@ mod tests {
 
         let (menu, _) = stays(opened(view_row(), Some('c')));
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
-        assert_eq!(wants, Wants::Keep(Harness::Pi));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
         let lines = text(&menu.lines(31, 10, SpinnerFrame::REST).0);
         assert_eq!(
             [lines[0].as_str(), lines[7].as_str()],
@@ -5674,13 +5895,13 @@ mod tests {
         assert_eq!(line(&menu, 23), " \u{f03ff} pi  <TAB>");
         assert_eq!(line(&menu, 11), " \u{f03ff} pi");
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
-        assert_eq!(wants, Wants::Keep(Harness::Antigravity));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::Antigravity));
         assert_eq!(line(&menu, 31), " \u{f1a0} agy  <TAB> another agent");
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
-        assert_eq!(wants, Wants::Keep(Harness::Codex));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::Codex));
         assert_eq!(line(&menu, 31), " \u{ec81} codex  <TAB> another agent");
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
-        assert_eq!(wants, Wants::Keep(CLAUDE));
+        assert_eq!(wants, InteractiveWants::Keep(CLAUDE));
         assert_eq!(line(&menu, 31), " \u{ec82} claude  <TAB> another agent");
     }
 
@@ -5688,11 +5909,11 @@ mod tests {
     fn tab_does_nothing_where_the_menu_starts_no_agent() {
         let (menu, _) = stays(opened(view_row(), None));
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         let (menu, wants) = stays(menu.key(&char('t')));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         let (_, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
     }
 
     fn cargo_test() -> Ended {
@@ -5713,7 +5934,10 @@ mod tests {
         let went = |ran: Ran| {
             let (menu, _) = stays(opened(ended_row(), Some('c')));
             let (menu, _) = waits(menu.key(&char('f')));
-            closed(menu.printed(Ok(Printed::Nothing), &ran))
+            menu.into_reading()
+                .ok()
+                .unwrap()
+                .printed(Ok(Printed::Nothing), &ran)
         };
         let why =
             "menu: terminal 4's shell went on as lune read what `cargo test` printed; ask again";
@@ -5739,7 +5963,7 @@ mod tests {
         let (_, wants) = waits(menu.key(&char('f')));
         assert_eq!(
             wants,
-            Wants::Printed {
+            WaitingWants::Printed {
                 session: listed(),
                 terminal: at(4),
                 ended: cargo_test()
@@ -5754,13 +5978,13 @@ mod tests {
         let (menu, wants) = waits(menu.key(&char('e')));
         assert_eq!(
             wants,
-            Wants::Printed {
+            WaitingWants::Printed {
                 session: listed(),
                 terminal: at(4),
                 ended: cargo_test()
             }
         );
-        assert!(menu.reading());
+        let reading = menu.into_reading().ok().unwrap();
         let file = "/run/lune/printed/1.txt".to_owned();
         let kept = Kept {
             file,
@@ -5768,7 +5992,7 @@ mod tests {
             left_out: 0,
         };
         let printed = Printed::After(kept);
-        let done = closed(menu.printed(Ok(printed), &current));
+        let done = reading.printed(Ok(printed), &current);
         let prompt = "Explain this. In my shell, `cargo test` ended with exit status 101. What it \
                       printed is in /run/lune/printed/1.txt.";
         let read = "Read(//run/lune/printed/1.txt)";
@@ -5784,13 +6008,21 @@ mod tests {
             lines: 3,
             left_out: 0,
         };
-        let done = closed(menu.printed(Ok(Printed::After(kept)), &current));
+        let done = menu
+            .into_reading()
+            .ok()
+            .unwrap()
+            .printed(Ok(Printed::After(kept)), &current);
         let command = vec!["pi".to_owned(), "--".to_owned(), prompt.to_owned()];
         assert_eq!(done, beside_row(command));
 
         let (menu, _) = stays(opened(ended_row(), Some('c')));
         let (menu, _) = waits(menu.key(&char('f')));
-        let done = closed(menu.printed(Ok(Printed::Nothing), &current));
+        let done = menu
+            .into_reading()
+            .ok()
+            .unwrap()
+            .printed(Ok(Printed::Nothing), &current);
         let prompt = "Fix this. In my shell, `cargo test` ended with exit status 101. It printed \
                       nothing.";
         let command = vec!["claude".to_owned(), "--".to_owned(), prompt.to_owned()];
@@ -5798,7 +6030,11 @@ mod tests {
 
         let (menu, _) = stays(opened(ended_row(), Some('c')));
         let (menu, _) = waits(menu.key(&char('f')));
-        let done = closed(menu.printed(Err("lune-mux: no such terminal".to_owned()), &current));
+        let done = menu
+            .into_reading()
+            .ok()
+            .unwrap()
+            .printed(Err("lune-mux: no such terminal".to_owned()), &current);
         let why = "menu: what terminal 4 printed: lune-mux: no such terminal";
         assert_eq!(done, Done::Wrong(why.to_owned()));
     }
@@ -5857,17 +6093,20 @@ mod tests {
         let (menu, wants) = waits(menu.key(&char('c')));
         assert_eq!(
             wants,
-            Wants::Checks {
+            WaitingWants::Checks {
                 page: PullPage::parse(PULL).unwrap()
             }
         );
-        assert!(menu.fetching());
         let body = text(&menu.lines(40, 4, SpinnerFrame::REST).0);
         assert!(
             body.iter()
                 .any(|line| line.ends_with("Asking gh about the checks of !328…"))
         );
-        let done = closed(menu.checked(Ok(failing(2, 0))));
+        let done = menu
+            .into_fetching()
+            .ok()
+            .unwrap()
+            .checked(Ok(failing(2, 0)));
         let prompt = checks::prompt(&PullPage::parse(PULL).unwrap(), &failing(2, 0));
         let read = "Read(//run/lune/checks/1.log)";
         let command = ["claude", "--allowedTools", read, "--", &prompt];
@@ -5877,7 +6116,7 @@ mod tests {
         let fetched = |checks: Result<Failing, String>| {
             let (menu, _) = stays(opened(pull_row(open_state(false)), Some('g')));
             let (menu, _) = waits(menu.key(&char('c')));
-            closed(menu.checked(checks))
+            menu.into_fetching().ok().unwrap().checked(checks)
         };
         let wrong = |why: &str| Done::Wrong(why.to_owned());
         assert_eq!(
@@ -5919,12 +6158,11 @@ mod tests {
         let (menu, wants) = waits(menu.key(&char('r')));
         assert_eq!(
             wants,
-            Wants::Rebase {
+            WaitingWants::Rebase {
                 dir: main_dir(),
                 branch: said("feat/menu")
             }
         );
-        assert!(menu.rebasing());
         menu
     }
 
@@ -5937,15 +6175,27 @@ mod tests {
                 .any(|line| line.ends_with("Rebasing feat/menu onto upstream…"))
         );
         let clean = "menu: feat/menu is rebased onto origin/main, 2 commits on top";
-        let done = closed(menu.rebased(Ok(rebased(Came::Clean { ahead: 2 }))));
+        let done = menu
+            .into_rebasing()
+            .ok()
+            .unwrap()
+            .rebased(Ok(rebased(Came::Clean { ahead: 2 })));
         assert_eq!(done, Done::Said(clean.to_owned()));
-        let already = closed(rebasing(view_row()).rebased(Ok(rebased(Came::Already))));
+        let already = rebasing(view_row())
+            .into_rebasing()
+            .ok()
+            .unwrap()
+            .rebased(Ok(rebased(Came::Already)));
         assert_eq!(
             already,
             Done::Said("menu: feat/menu is on origin/main already".to_owned())
         );
         let refused = Err(Unrebased::Refused("git fetch: no route".to_owned()));
-        let failed = closed(rebasing(view_row()).rebased(refused));
+        let failed = rebasing(view_row())
+            .into_rebasing()
+            .ok()
+            .unwrap()
+            .rebased(refused);
         assert_eq!(
             failed,
             Done::Wrong("menu: feat/menu: git fetch: no route".to_owned())
@@ -5953,7 +6203,11 @@ mod tests {
         let doubt = Err(Unrebased::InDoubt(
             "me@vps: luned said nothing for 1260s".to_owned(),
         ));
-        let doubted = closed(rebasing(view_row()).rebased(doubt));
+        let doubted = rebasing(view_row())
+            .into_rebasing()
+            .ok()
+            .unwrap()
+            .rebased(doubt);
         let wrong = "menu: feat/menu: no telling how the rebase ended: me@vps: luned said \
                      nothing for 1260s";
         assert_eq!(
@@ -5975,11 +6229,19 @@ mod tests {
         let prompt = rebases::prompt("feat/menu", "origin/main", &stopped);
         let command = vec!["claude".to_owned(), "--".to_owned(), prompt];
 
-        let done = closed(rebasing(view_row()).rebased(Ok(rebased(on_conflicts()))));
+        let done = rebasing(view_row())
+            .into_rebasing()
+            .ok()
+            .unwrap()
+            .rebased(Ok(rebased(on_conflicts())));
         assert_eq!(done, beside_row(command.clone()));
 
         let worktree_row = worktree_on(Machine::Local);
-        let done = closed(rebasing(worktree_row).rebased(Ok(rebased(on_conflicts()))));
+        let done = rebasing(worktree_row)
+            .into_rebasing()
+            .ok()
+            .unwrap()
+            .rebased(Ok(rebased(on_conflicts())));
         let opens = Opens::Command(Argv::parse(command).unwrap());
         assert_eq!(
             done,
@@ -6279,7 +6541,7 @@ mod tests {
         for context in [view_row(), session_row(), local_header(), remote_header()] {
             let (menu, wants) = stays(opened(context, Some('m')));
             let (menu, _) = stays(menu.key(&char('a')));
-            assert_eq!(wants, Wants::Nothing);
+            assert_eq!(wants, InteractiveWants::Nothing);
             let menu = "me x"
                 .chars()
                 .fold(menu, |menu, c| stays(menu.key(&char(c))).0);
@@ -6337,18 +6599,21 @@ mod tests {
             }
         );
         let (menu, _) = stays(opened(view.clone(), Some('t')));
-        let (_, wants) = stays(menu.key(&char('d')));
+        let plan_view = planning(menu.key(&char('d')));
         let (session, scope) = (
             project().listed().clone(),
             Scope::View(ViewKey::terminal(4)),
         );
-        assert_eq!(wants, Wants::Plan { session, scope });
+        assert_eq!((plan_view.session(), plan_view.scope()), (&session, scope));
 
         let (menu, _) = stays(opened(worktree_on(vps()), Some('w')));
-        let (menu, wants) = stays(menu.key(&char('d')));
+        let plan_worktree = planning(menu.key(&char('d')));
         let (session, scope) = (project().listed().clone(), Scope::Worktree(worktree()));
-        assert_eq!(wants, Wants::Plan { session, scope });
-        let done = closed(menu.planned(Ok(worktree_plan(Vec::new()))));
+        assert_eq!(
+            (plan_worktree.session(), plan_worktree.scope()),
+            (&session, scope)
+        );
+        let done = planned_closed(plan_worktree.planned(Ok(worktree_plan(Vec::new()))));
         assert_eq!(done, Done::Act(vps(), worktree_act()));
 
         let name = || project().listed().name().session().clone();
@@ -6402,8 +6667,8 @@ mod tests {
     fn the_merged_worktrees_key_is_on_a_row_in_a_repository_alone() {
         let (menu, _) = stays(opened(view_row(), Some('w')));
         let (menu, wants) = waits(menu.key(&char('m')));
-        assert_eq!(wants, Wants::Prunes { dir: main_dir() });
-        assert!(menu.sweeping() && menu.turning());
+        assert_eq!(wants, WaitingWants::Prunes { dir: main_dir() });
+        assert!(menu.turning() && menu.into_sweeping().is_ok());
 
         let outside = view_context_of(
             Machine::Local,
@@ -6438,8 +6703,7 @@ mod tests {
         });
         let (menu, _) = stays(opened(view_row(), Some('w')));
         let (menu, _) = waits(menu.key(&char('m')));
-        let (menu, wants) = stays(menu.swept(Ok(plan)));
-        assert_eq!(wants, Wants::Nothing);
+        let menu = swept_menu(menu.into_sweeping().ok().unwrap().swept(Ok(plan)));
         assert_eq!(
             text(&menu.lines(33, 20, SpinnerFrame::REST).0),
             [
@@ -6475,7 +6739,7 @@ mod tests {
                 why: "it is locked".to_owned(),
             });
         }
-        let (menu, _) = stays(menu.swept(Ok(plan)));
+        let menu = swept_menu(menu.into_sweeping().ok().unwrap().swept(Ok(plan)));
         assert_eq!(
             text(&menu.lines(33, 6, SpinnerFrame::REST).0),
             [
@@ -6497,18 +6761,23 @@ mod tests {
         for key in ['y', 'm'] {
             let (asked, _) = stays(opened(view_row(), Some('w')));
             let (asked, _) = waits(asked.key(&char('m')));
-            let (asked, wants) = stays(asked.swept(Ok(merged_plan(&[one, two]))));
-            assert_eq!(wants, Wants::Nothing);
+            let asked = swept_menu(
+                asked
+                    .into_sweeping()
+                    .ok()
+                    .unwrap()
+                    .swept(Ok(merged_plan(&[one, two]))),
+            );
             let (asked, wants) = waits(asked.key(&char(key)));
             let agreed = merged_plan(&[two, one]).deletes();
             assert_eq!(
                 wants,
-                Wants::Prune {
+                WaitingWants::Prune {
                     dir: main_dir(),
                     agreed
                 }
             );
-            assert!(asked.pruning() && asked.turning());
+            assert!(asked.turning());
             assert_eq!(
                 text(&asked.lines(40, 9, SpinnerFrame::REST).0)[1],
                 format!(
@@ -6516,17 +6785,22 @@ mod tests {
                     Mark::Busy.glyph(SpinnerFrame::REST).0
                 )
             );
+            assert!(asked.into_pruning().is_ok());
         }
-        let (menu, _) = stays(menu.swept(Ok(merged_plan(&[one, two]))));
-        let (menu, wants) = stays(menu.key(&char('x')));
-        assert_eq!(wants, Wants::Nothing);
-        let (menu, _) = waits(menu.key(&char('y')));
-        let (menu, wants) = stays(menu.changed(merged_plan(&[one])));
-        assert_eq!(
-            wants,
-            Wants::Nothing,
-            "it deleted what changed since you read it"
+        let menu = swept_menu(
+            menu.into_sweeping()
+                .ok()
+                .unwrap()
+                .swept(Ok(merged_plan(&[one, two]))),
         );
+        let (menu, wants) = stays(menu.key(&char('x')));
+        assert_eq!(wants, InteractiveWants::Nothing);
+        let (menu, _) = waits(menu.key(&char('y')));
+        let menu = menu
+            .into_pruning()
+            .ok()
+            .unwrap()
+            .changed(merged_plan(&[one]));
         assert_eq!(
             text(&menu.lines(40, 9, SpinnerFrame::REST).0)[1],
             " Delete 1 merged worktree?"
@@ -6537,14 +6811,24 @@ mod tests {
             " s  Switch"
         );
         let (menu, _) = waits(menu.key(&char('m')));
-        let (menu, _) = stays(menu.swept(Ok(merged_plan(&[one]))));
+        let menu = swept_menu(
+            menu.into_sweeping()
+                .ok()
+                .unwrap()
+                .swept(Ok(merged_plan(&[one]))),
+        );
         let (menu, _) = stays(menu.key(&char('n')));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1],
             " s  Switch"
         );
         let (menu, _) = waits(menu.key(&char('m')));
-        let (menu, _) = stays(menu.swept(Ok(merged_plan(&[one]))));
+        let menu = swept_menu(
+            menu.into_sweeping()
+                .ok()
+                .unwrap()
+                .swept(Ok(merged_plan(&[one]))),
+        );
         assert_eq!(
             closed(menu.key(&KeyEvent::from(KeyCode::Esc))),
             Done::Nothing
@@ -6556,7 +6840,7 @@ mod tests {
         let asked = |plan: prunes::Plan| {
             let (menu, _) = stays(opened(view_row(), Some('w')));
             let (menu, _) = waits(menu.key(&char('m')));
-            let (menu, _) = stays(menu.swept(Ok(plan)));
+            let menu = swept_menu(menu.into_sweeping().ok().unwrap().swept(Ok(plan)));
             text(&menu.lines(33, 20, SpinnerFrame::REST).0)[1..3].to_vec()
         };
         let on_origin = |branch: &str| {
@@ -6583,8 +6867,13 @@ mod tests {
     fn nothing_to_delete_asks_nothing() {
         let (menu, _) = stays(opened(view_row(), Some('w')));
         let (waiting, _) = waits(menu.key(&char('m')));
-        assert!(waiting.sweeping());
-        let (listed, _) = stays(waiting.swept(Ok(merged_plan(&[]))));
+        let listed = swept_menu(
+            waiting
+                .into_sweeping()
+                .ok()
+                .unwrap()
+                .swept(Ok(merged_plan(&[]))),
+        );
         assert_eq!(
             text(&listed.lines(33, 9, SpinnerFrame::REST).0),
             [
@@ -6595,7 +6884,7 @@ mod tests {
             ]
         );
         let (listed, wants) = stays(listed.key(&char('y')));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
             closed(listed.key(&KeyEvent::from(KeyCode::Esc))),
             Done::Nothing
@@ -6603,7 +6892,12 @@ mod tests {
 
         let (menu, _) = stays(opened(view_row(), Some('w')));
         let (menu, _) = waits(menu.key(&char('m')));
-        let wrong = closed(menu.swept(Err("luned does not answer".to_owned())));
+        let wrong = swept_closed(
+            menu.into_sweeping()
+                .ok()
+                .unwrap()
+                .swept(Err("luned does not answer".to_owned())),
+        );
         assert_eq!(
             wrong,
             Done::Wrong("menu: nothing deleted: luned does not answer".to_owned())
@@ -6710,7 +7004,7 @@ mod tests {
         let (mut menu, wants) = stays(menu.key(&char('/')));
         assert_eq!(
             wants,
-            Wants::Skills {
+            InteractiveWants::Skills {
                 dir: main_dir(),
                 agent: CLAUDE,
                 ask: first,
@@ -6739,7 +7033,7 @@ mod tests {
         let (mut menu, wants) = stays(menu.key(&char('/')));
         assert_eq!(
             wants,
-            Wants::Skills {
+            InteractiveWants::Skills {
                 dir: main_dir(),
                 agent: CLAUDE,
                 ask: second,
@@ -6792,7 +7086,7 @@ mod tests {
         let (mut menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
         assert_eq!(
             wants,
-            Wants::Refind {
+            InteractiveWants::Refind {
                 dir: main_dir(),
                 agent: Harness::Pi,
                 ask: second,
@@ -6836,7 +7130,7 @@ mod tests {
         let fifth = skills::AskId::of(5).unwrap();
         assert_eq!(
             wants,
-            Wants::Refind {
+            InteractiveWants::Refind {
                 dir: main_dir(),
                 agent: CLAUDE,
                 ask: fifth,
@@ -6865,7 +7159,7 @@ mod tests {
         let (menu, wants) = stays(menu.key(&char('/')));
         assert_eq!(
             wants,
-            Wants::Skills {
+            InteractiveWants::Skills {
                 dir: main_dir(),
                 agent: CLAUDE,
                 ask: first,
@@ -6876,14 +7170,20 @@ mod tests {
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         let (menu, _) = stays(menu.key(&char('w')));
         let (waiting, _) = waits(menu.key(&char('m')));
-        let (menu, _) = stays(waiting.swept(Ok(merged_plan(&[one, two]))));
+        let menu = swept_menu(
+            waiting
+                .into_sweeping()
+                .ok()
+                .unwrap()
+                .swept(Ok(merged_plan(&[one, two]))),
+        );
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         let (menu, _) = stays(menu.key(&char('c')));
         let (mut menu, wants) = stays(menu.key(&char('/')));
         assert_eq!(
             wants,
-            Wants::Skills {
+            InteractiveWants::Skills {
                 dir: main_dir(),
                 agent: CLAUDE,
                 ask: second,
@@ -6900,16 +7200,26 @@ mod tests {
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         let (menu, _) = stays(menu.key(&char('w')));
         let (waiting, _) = waits(menu.key(&char('m')));
-        let (menu, _) = stays(waiting.swept(Ok(merged_plan(&[one, two]))));
+        let menu = swept_menu(
+            waiting
+                .into_sweeping()
+                .ok()
+                .unwrap()
+                .swept(Ok(merged_plan(&[one, two]))),
+        );
         let (waiting, _) = waits(menu.key(&char('y')));
-        let (menu, _) = stays(waiting.changed(merged_plan(&[one])));
+        let menu = waiting
+            .into_pruning()
+            .ok()
+            .unwrap()
+            .changed(merged_plan(&[one]));
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         let (menu, _) = stays(menu.key(&char('c')));
         let (mut menu, wants) = stays(menu.key(&char('/')));
         assert_eq!(
             wants,
-            Wants::Skills {
+            InteractiveWants::Skills {
                 dir: main_dir(),
                 agent: CLAUDE,
                 ask: third,
@@ -6954,7 +7264,7 @@ mod tests {
         assert_eq!(lit, [None, Some(LIT)]);
         let (menu, _) = stays(menu.key(&char('g')));
         let (menu, wants) = stays(menu.pick(&skill("code-review")));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         let (menu, _) = stays(menu.key(&KeyEvent::from(KeyCode::Backspace)));
         let done = closed(menu.pick(&skill("code-review")));
         let command = agents::on_skill(CLAUDE, NameRef::from_static("code-review"), None)
@@ -7018,33 +7328,26 @@ mod tests {
     #[test]
     fn a_close_with_no_agent_at_work_to_end_goes_ahead_at_once() {
         let (menu, _) = stays(opened(view_row(), Some('t')));
-        let (menu, wants) = stays(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d')));
         let scope = Scope::View(ViewKey::terminal(4));
-        assert_eq!(
-            wants,
-            Wants::Plan {
-                session: listed(),
-                scope
-            }
-        );
-        let done = closed(menu.planned(Ok(plan(vec![(4, Doing::Idle)]))));
+        assert_eq!((menu.session(), menu.scope()), (&listed(), scope));
+        let done = planned_closed(menu.planned(Ok(plan(vec![(4, Doing::Idle)]))));
         assert_eq!(
             done,
             Done::Act(Machine::Local, Act::View(ViewKey::terminal(4)))
         );
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
-        let (_, wants) = stays(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d')));
         let (session, scope) = (project().listed().clone(), Scope::Worktree(worktree()));
-        assert_eq!(wants, Wants::Plan { session, scope });
+        assert_eq!((menu.session(), menu.scope()), (&session, scope));
     }
 
     #[test]
     fn a_close_that_would_end_an_agent_at_work_asks_first() {
         let busy = || vec![(4, Doing::Busy)];
         let (menu, _) = stays(opened(view_row(), Some('t')));
-        let (menu, _) = stays(menu.key(&char('d')));
-        let (menu, wants) = stays(menu.planned(Ok(plan(busy()))));
-        assert_eq!(wants, Wants::Nothing);
+        let menu = planning(menu.key(&char('d')));
+        let menu = planned_asks(menu.planned(Ok(plan(busy()))));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0),
             [
@@ -7055,26 +7358,19 @@ mod tests {
             ]
         );
         let (menu, _) = stays(menu.key(&char('n')));
-        let (menu, _) = stays(menu.key(&char('d')));
-        let (menu, _) = stays(menu.planned(Ok(plan(busy()))));
-        let (menu, wants) = stays(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d')));
+        let menu = planned_asks(menu.planned(Ok(plan(busy()))));
+        let menu = planning(menu.key(&char('d')));
         let scope = Scope::View(ViewKey::terminal(4));
-        assert_eq!(
-            wants,
-            Wants::Plan {
-                session: listed(),
-                scope
-            }
-        );
+        assert_eq!((menu.session(), menu.scope()), (&listed(), scope));
         let waiting = || vec![(4, Doing::Waiting)];
-        let (menu, wants) = stays(menu.planned(Ok(plan(waiting()))));
-        assert_eq!(wants, Wants::Nothing);
+        let menu = planned_asks(menu.planned(Ok(plan(waiting()))));
         let asking = text(&menu.lines(31, 9, SpinnerFrame::REST).0);
         assert_eq!(asking[1..3], [" Close the view? 1 agent, 1", " waiting"]);
-        let (menu, _) = stays(menu.key(&char('y')));
+        let menu = planning(menu.key(&char('y')));
         let act = Act::View(ViewKey::terminal(4));
         assert_eq!(
-            closed(menu.planned(Ok(plan(waiting())))),
+            planned_closed(menu.planned(Ok(plan(waiting())))),
             Done::Act(Machine::Local, act)
         );
     }
@@ -7086,25 +7382,32 @@ mod tests {
             KeyEvent::new_with_kind(KeyCode::Char('d'), KeyModifiers::NONE, KeyEventKind::Repeat);
         let asking = |begun: Begun| {
             let did = Menu::acting(id(), &view_row(), Action::CloseTerminal, PICKED, begun);
-            let (menu, _) = stays(did);
-            let (menu, wants) = stays(menu.planned(Ok(plan(busy()))));
-            assert_eq!(wants, Wants::Nothing, "{begun:?} asks first");
-            menu
+            let menu = planning(did);
+            planned_asks(menu.planned(Ok(plan(busy()))))
         };
-        let plans = Wants::Plan {
-            session: listed(),
-            scope: Scope::View(ViewKey::terminal(4)),
-        };
+        let plans = (listed(), Scope::View(ViewKey::terminal(4)));
         for begun in [Begun::Menu, Begun::Chord] {
             let (menu, wants) = stays(asking(begun).key(&held));
-            assert_eq!(wants, Wants::Nothing, "a held d says no yes");
-            let (_, wants) = stays(menu.key(&char('y')));
-            assert_eq!(wants, plans, "y says yes to {begun:?}");
+            assert_eq!(wants, InteractiveWants::Nothing, "a held d says no yes");
+            let plan_menu = planning(menu.key(&char('y')));
+            assert_eq!(
+                (plan_menu.session(), plan_menu.scope()),
+                (&plans.0, plans.1),
+                "y says yes to {begun:?}"
+            );
         }
-        let (_, wants) = stays(asking(Begun::Menu).key(&char('d')));
-        assert_eq!(wants, plans, "m t d d says yes with the key again");
+        let plan_menu = planning(asking(Begun::Menu).key(&char('d')));
+        assert_eq!(
+            (plan_menu.session(), plan_menu.scope()),
+            (&plans.0, plans.1),
+            "m t d d says yes with the key again"
+        );
         let (menu, wants) = stays(asking(Begun::Chord).key(&char('d')));
-        assert_eq!(wants, Wants::Nothing, "a third d after d d says no yes");
+        assert_eq!(
+            wants,
+            InteractiveWants::Nothing,
+            "a third d after d d says no yes"
+        );
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
             [" Close the view? 1 agent, 1", " busy"],
@@ -7133,9 +7436,8 @@ mod tests {
     #[test]
     fn a_close_of_a_worktree_whose_terminals_hold_unread_files_asks_first() {
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
-        let (menu, _) = stays(menu.key(&char('d')));
-        let (menu, wants) = stays(menu.planned(Ok(worktree_plan(vec![(5, Doing::Unknown)]))));
-        assert_eq!(wants, Wants::Nothing);
+        let menu = planning(menu.key(&char('d')));
+        let menu = planned_asks(menu.planned(Ok(worktree_plan(vec![(5, Doing::Unknown)]))));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..4],
             [
@@ -7144,14 +7446,14 @@ mod tests {
                 " <y> Yes <BS> Back <ESC> Close",
             ]
         );
-        let (menu, wants) = stays(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d')));
         let (session, scope) = (project().listed().clone(), Scope::Worktree(worktree()));
-        assert_eq!(wants, Wants::Plan { session, scope });
-        let done = closed(menu.planned(Ok(worktree_plan(vec![(5, Doing::Unknown)]))));
+        assert_eq!((menu.session(), menu.scope()), (&session, scope));
+        let done = planned_closed(menu.planned(Ok(worktree_plan(vec![(5, Doing::Unknown)]))));
         assert_eq!(done, Done::Act(Machine::Local, worktree_act()));
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('w')));
-        let (menu, _) = stays(menu.key(&char('d')));
-        let done = closed(menu.planned(Ok(worktree_plan(vec![(9, Doing::Busy)]))));
+        let menu = planning(menu.key(&char('d')));
+        let done = planned_closed(menu.planned(Ok(worktree_plan(vec![(9, Doing::Busy)]))));
         assert_eq!(done, Done::Act(Machine::Local, worktree_act()));
     }
 
@@ -7168,20 +7470,20 @@ mod tests {
         let planned = |agents: Vec<(u32, Doing)>| planned(act.clone(), agents);
         for on in [Machine::Local, vps()] {
             let (menu, _) = stays(opened(project_on(on.clone()), Some('p')));
-            let (menu, wants) = stays(menu.key(&char('d')));
+            let menu = planning(menu.key(&char('d')));
             let (session, scope) = (project().listed().clone(), Scope::Project);
-            assert_eq!(wants, Wants::Plan { session, scope });
-            let (menu, _) = stays(menu.planned(Ok(planned(vec![(4, Doing::Busy)]))));
+            assert_eq!((menu.session(), menu.scope()), (&session, scope));
+            let menu = planned_asks(menu.planned(Ok(planned(vec![(4, Doing::Busy)]))));
             assert_eq!(
                 text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3],
                 [" Close project lune? 1 agent,", " 1 busy",]
             );
-            let (menu, _) = stays(menu.key(&char('d')));
-            let done = closed(menu.planned(Ok(planned(vec![(4, Doing::Busy)]))));
+            let menu = planning(menu.key(&char('d')));
+            let done = planned_closed(menu.planned(Ok(planned(vec![(4, Doing::Busy)]))));
             assert_eq!(done, Done::Act(on.clone(), act.clone()));
             let (menu, _) = stays(opened(project_on(on.clone()), Some('p')));
-            let (menu, _) = stays(menu.key(&char('d')));
-            let (menu, _) = stays(menu.planned(Ok(planned(Vec::new()))));
+            let menu = planning(menu.key(&char('d')));
+            let menu = planned_asks(menu.planned(Ok(planned(Vec::new()))));
             let asks = text(&menu.lines(31, 9, SpinnerFrame::REST).0)[1..3].to_vec();
             assert_eq!(
                 asks,
@@ -7190,9 +7492,9 @@ mod tests {
                     " <y> Yes <BS> Back <ESC> Close"
                 ]
             );
-            let (menu, _) = stays(menu.key(&char('d')));
+            let menu = planning(menu.key(&char('d')));
             assert_eq!(
-                closed(menu.planned(Ok(planned(Vec::new())))),
+                planned_closed(menu.planned(Ok(planned(Vec::new())))),
                 Done::Act(on, act.clone())
             );
         }
@@ -7343,10 +7645,9 @@ mod tests {
     fn a_click_on_a_close_asks_first_as_its_key_does() {
         let (menu, _) = stays(opened(view_row(), Some('t')));
         assert_eq!(clicked(&menu, "Close"), Some(pressed(KeyCode::Char('d'))));
-        let (menu, _) = stays(menu.key(&char('d')));
-        assert_eq!(clicked(&menu, "Close"), None);
+        let menu = planning(menu.key(&char('d')));
         let busy = vec![(4, Doing::Busy)];
-        let (menu, _) = stays(menu.planned(Ok(plan(busy))));
+        let menu = planned_asks(menu.planned(Ok(plan(busy))));
         assert_eq!(clicked(&menu, "<y>"), Some(pressed(KeyCode::Char('y'))));
         assert_eq!(clicked(&menu, "Close the view?"), None);
     }
@@ -7359,7 +7660,7 @@ mod tests {
         Work::Link(pull_request())
     }
 
-    fn pulling_on(row: Context, key: char) -> WaitingMenu {
+    fn pulling_on(row: Context, key: char) -> PullingMenu {
         let (menu, wants) = pulls(InteractiveMenu::pull(id(), row, link(), CLAUDE).key(&char(key)));
         let wanted = if key == 'r' {
             Wanted::AtHead
@@ -7368,10 +7669,10 @@ mod tests {
         };
         assert_eq!(wants, PullWants::Pull(link(), wanted));
         assert!(menu.pulling());
-        menu
+        menu.into_pulling().ok().unwrap()
     }
 
-    fn pulling(key: char) -> WaitingMenu {
+    fn pulling(key: char) -> PullingMenu {
         pulling_on(view_row(), key)
     }
 
@@ -7405,7 +7706,7 @@ mod tests {
             ]
         );
         let (menu, wants) = stays(menu.key(&char('x')));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         let syncing = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
         let (syncing, wants) = pulls(syncing.key(&char('r')));
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AtHead));
@@ -7453,9 +7754,10 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         for (key, agent) in [('w', None), ('r', Some(argv(review.clone())))] {
-            let (menu, wants) = waits(pulling(key).pulled(ready(At::Unopened), Watched::Shown));
+            let (menu, wants) =
+                pulled_opens(pulling(key).pulled(ready(At::Unopened), Watched::Shown));
             let (cwd, name) = (directory(&folder), "!2736".to_owned());
-            assert_eq!(wants, Wants::Make { cwd, name, agent });
+            assert_eq!(wants, MakingWants::Make { cwd, name, agent });
             assert_eq!(
                 menu.context(),
                 &Context::of_machine(Machine::Local, Origin::Sidebar),
@@ -7471,10 +7773,10 @@ mod tests {
         let there = || At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
         let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
         assert_eq!(
-            closed(pulling('w').pulled(ready(there()), Watched::Shown)),
+            pulled_closed(pulling('w').pulled(ready(there()), Watched::Shown)),
             Done::Go(Machine::Local, place)
         );
-        let done = closed(pulling('r').pulled(ready(there()), Watched::Shown));
+        let done = pulled_closed(pulling('r').pulled(ready(there()), Watched::Shown));
         let opens = agent(review);
         let view = ViewKey::terminal(9);
         assert_eq!(
@@ -7499,7 +7801,7 @@ mod tests {
             Some(&Choice::Key(tab))
         );
         let (menu, wants) = stays(menu.key(&tab));
-        assert_eq!(wants, Wants::Keep(Harness::Pi));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
         assert_eq!(
             text(&menu.lines(31, 9, SpinnerFrame::REST).0)[4],
             " \u{f03ff} pi  <TAB> another agent"
@@ -7516,14 +7818,19 @@ mod tests {
             moved_off: false,
             work,
         };
-        let (_, wants) = waits(menu.pulled(Ok(here(ready)), Watched::Shown));
+        let (_, wants) = pulled_opens(
+            menu.into_pulling()
+                .ok()
+                .unwrap()
+                .pulled(Ok(here(ready)), Watched::Shown),
+        );
         let review = [
             "pi",
             "/skill:thermo-nuclear-review https://github.com/cashubtc/cdk/pull/2736",
         ];
         let agent = Some(argv(review.map(str::to_owned).to_vec()));
         let (cwd, name) = (directory(&folder), "!2736".to_owned());
-        assert_eq!(wants, Wants::Make { cwd, name, agent });
+        assert_eq!(wants, MakingWants::Make { cwd, name, agent });
     }
 
     #[test]
@@ -7543,7 +7850,7 @@ mod tests {
             ]
         );
         let (menu, wants) = stays(menu.key(&char('r')));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         let (menu, wants) = pulls(menu.key(&char('t')));
         assert_eq!(wants, PullWants::Pull(issue, Wanted::AsItIs));
         let folder = "/w/cdk/issue-2736".to_owned();
@@ -7554,7 +7861,12 @@ mod tests {
             moved_off: false,
             work: Readied::Link(link),
         };
-        let (_, wants) = waits(menu.pulled(Ok(here(ready)), Watched::Shown));
+        let (_, wants) = pulled_opens(
+            menu.into_pulling()
+                .ok()
+                .unwrap()
+                .pulled(Ok(here(ready)), Watched::Shown),
+        );
         let tackle = [
             "claude",
             "--",
@@ -7562,7 +7874,7 @@ mod tests {
         ];
         let agent = Some(argv(tackle.map(str::to_owned).to_vec()));
         let (cwd, name) = (directory(&folder), "#2736".to_owned());
-        assert_eq!(wants, Wants::Make { cwd, name, agent });
+        assert_eq!(wants, MakingWants::Make { cwd, name, agent });
     }
 
     #[test]
@@ -7578,8 +7890,12 @@ mod tests {
             moved_off: true,
             work: Readied::Link(link),
         };
-        let (menu, wants) = stays(menu.pulled(Ok(here(ready)), Watched::Shown));
-        assert_eq!(wants, Wants::Nothing);
+        let menu = pulled_asks(
+            menu.into_pulling()
+                .ok()
+                .unwrap()
+                .pulled(Ok(here(ready)), Watched::Shown),
+        );
         let refused = [
             "─ #2736 ──────── cashubtc/cdk ─",
             " t  Tackle",
@@ -7600,7 +7916,7 @@ mod tests {
         );
 
         let (menu, wants) = stays(menu.key(&char('x')));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(text(&menu.lines(31, 10, SpinnerFrame::REST).0), refused);
 
         let (menu, wants) = pulls(menu.key(&char('w')));
@@ -7617,8 +7933,7 @@ mod tests {
             moved_off: true,
             work: Readied::Link(pull_request()),
         };
-        let (menu, wants) = stays(pulling('r').pulled(Ok(here(ready.clone())), Watched::Shown));
-        assert_eq!(wants, Wants::Nothing);
+        let menu = pulled_asks(pulling('r').pulled(Ok(here(ready.clone())), Watched::Shown));
         assert_eq!(
             text(&menu.lines(31, 12, SpinnerFrame::REST).0),
             [
@@ -7637,14 +7952,15 @@ mod tests {
 
         let (menu, wants) = pulls(menu.key(&char('w')));
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
+        let menu = menu.into_pulling().ok().unwrap();
         let found = Ok(here(ready));
         let note = "!2736's worktree is on stacked, not the pull request's head branch";
         assert_eq!(menu.off_branch(&found).as_deref(), Some(note));
-        let (_, wants) = waits(menu.pulled(found, Watched::Shown));
+        let (_, wants) = pulled_opens(menu.pulled(found, Watched::Shown));
         let (cwd, name) = (directory("/w/cdk/feat"), "!2736".to_owned());
         assert_eq!(
             wants,
-            Wants::Make {
+            MakingWants::Make {
                 cwd,
                 name,
                 agent: None
@@ -7665,10 +7981,15 @@ mod tests {
         let shipping = |agent| InteractiveMenu::pull(id(), view_row(), link(), agent);
         let (menu, wants) = pulls(shipping(Harness::Pi).key(&char('s')));
         assert_eq!(wants, PullWants::Pull(link(), Wanted::AsItIs));
-        let (_, wants) = waits(menu.pulled(Ok(here(ready(At::Unopened))), Watched::Shown));
+        let (_, wants) = pulled_opens(
+            menu.into_pulling()
+                .ok()
+                .unwrap()
+                .pulled(Ok(here(ready(At::Unopened))), Watched::Shown),
+        );
         assert_eq!(
             wants,
-            Wants::MakeAndShip {
+            MakingWants::MakeAndShip {
                 cwd: directory("/w/cdk/feat"),
                 name: "!2736".to_owned(),
                 harness: FlowHarness::Pi,
@@ -7677,7 +7998,12 @@ mod tests {
         );
         let (menu, _) = pulls(shipping(Harness::Pi).key(&char('s')));
         let there = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
-        let done = closed(menu.pulled(Ok(here(ready(there))), Watched::Shown));
+        let done = pulled_closed(
+            menu.into_pulling()
+                .ok()
+                .unwrap()
+                .pulled(Ok(here(ready(there))), Watched::Shown),
+        );
         let Done::StartFlow { harness, go, .. } = done else {
             panic!("a worktree that is open ships where it is: {done:?}");
         };
@@ -7685,9 +8011,14 @@ mod tests {
         assert_eq!(go, Some(Place::View(ViewPlace::new_in("cdk", 2, 1, 9))));
         let (menu, _) = pulls(shipping(Harness::Pi).key(&char('s')));
         let there = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
-        let (_, wants) = waits(menu.pulled(Ok(here(ready(there))), Watched::Behind));
+        let (_, wants) = pulled_opens(
+            menu.into_pulling()
+                .ok()
+                .unwrap()
+                .pulled(Ok(here(ready(there))), Watched::Behind),
+        );
         assert!(
-            matches!(wants, Wants::MakeAndShip { .. }),
+            matches!(wants, MakingWants::MakeAndShip { .. }),
             "a worktree open behind another view ships through luned: {wants:?}"
         );
 
@@ -7722,7 +8053,7 @@ mod tests {
             ]
         );
         let (menu, wants) = stays(menu.key(&char('r')));
-        assert_eq!(wants, Wants::Nothing);
+        assert_eq!(wants, InteractiveWants::Nothing);
         let (menu, wants) = pulls(menu.key(&char('t')));
         assert_eq!(wants, PullWants::Pull(file(), Wanted::AsItIs));
         assert_eq!(
@@ -7742,7 +8073,12 @@ mod tests {
                 real: real.to_owned(),
             },
         };
-        let (_, wants) = waits(menu.pulled(Ok(here(ready())), Watched::Shown));
+        let (_, wants) = pulled_opens(
+            menu.into_pulling()
+                .ok()
+                .unwrap()
+                .pulled(Ok(here(ready())), Watched::Shown),
+        );
         let command = [
             "claude",
             "--allowedTools",
@@ -7754,18 +8090,22 @@ mod tests {
         .to_vec();
         let made = |agent| {
             let (cwd, name) = (directory(folder), "sync-rework".to_owned());
-            Wants::Make { cwd, name, agent }
+            MakingWants::Make { cwd, name, agent }
         };
         assert_eq!(wants, made(Some(argv(command))));
 
         let pressed = |key: char| {
-            pulls(InteractiveMenu::pull(id(), view_row(), file(), CLAUDE).key(&char(key))).0
+            pulls(InteractiveMenu::pull(id(), view_row(), file(), CLAUDE).key(&char(key)))
+                .0
+                .into_pulling()
+                .ok()
+                .unwrap()
         };
-        let (_, wants) = waits(pressed('w').pulled(Ok(here(ready())), Watched::Shown));
+        let (_, wants) = pulled_opens(pressed('w').pulled(Ok(here(ready())), Watched::Shown));
         assert_eq!(wants, made(None));
 
         assert_eq!(
-            closed(pressed('w').pulled(Err("no such file".to_owned()), Watched::Shown)),
+            pulled_closed(pressed('w').pulled(Err("no such file".to_owned()), Watched::Shown)),
             Done::Wrong("menu: docs/plans/sync-rework.md: no such file".to_owned())
         );
 
@@ -7777,7 +8117,7 @@ mod tests {
             ..ready()
         };
         assert_eq!(
-            closed(pressed('t').pulled(Ok(here(bell)), Watched::Shown)),
+            pulled_closed(pressed('t').pulled(Ok(here(bell)), Watched::Shown)),
             Done::Wrong(
                 "menu: docs/plans/sync-rework.md: a command line holds a control character"
                     .to_owned()
@@ -7804,13 +8144,13 @@ mod tests {
         let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
         let there = ready(At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9)));
         assert_eq!(
-            closed(pulling_on(row(), 'w').pulled(there, Watched::Shown)),
+            pulled_closed(pulling_on(row(), 'w').pulled(there, Watched::Shown)),
             Done::Go(vps(), place)
         );
         for asked in [row(), Context::of_machine(vps(), Origin::Sidebar)] {
             let (menu, wants) =
-                waits(pulling_on(asked, 'w').pulled(ready(At::Unopened), Watched::Shown));
-            assert!(matches!(wants, Wants::Make { .. }), "{wants:?}");
+                pulled_opens(pulling_on(asked, 'w').pulled(ready(At::Unopened), Watched::Shown));
+            assert!(matches!(wants, MakingWants::Make { .. }), "{wants:?}");
             assert_eq!(
                 menu.context(),
                 &Context::of_machine(vps(), Origin::Sidebar),
@@ -7837,7 +8177,8 @@ mod tests {
         let rows = [session_row(), view_row(), local_header()];
         for row in rows {
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
-            let done = closed(pulling_on(row.clone(), 'r').pulled(found(at), Watched::Shown));
+            let done =
+                pulled_closed(pulling_on(row.clone(), 'r').pulled(found(at), Watched::Shown));
             assert!(matches!(
                 done,
                 Done::Open { on, view, .. } if on == vps() && view == ViewKey::terminal(9)
@@ -7846,22 +8187,22 @@ mod tests {
             let place = Place::View(ViewPlace::new_in("cdk", 2, 1, 9));
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
             let goes = pulling_on(row.clone(), 'w').pulled(found(at), Watched::Shown);
-            assert_eq!(closed(goes), Done::Go(vps(), place.clone()));
+            assert_eq!(pulled_closed(goes), Done::Go(vps(), place.clone()));
 
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
             let behind = pulling_on(row.clone(), 'r').pulled(found(at), Watched::Behind);
-            let (_, wants) = waits(behind);
+            let (_, wants) = pulled_opens(behind);
             assert!(
-                matches!(wants, Wants::Make { agent: Some(_), .. }),
+                matches!(wants, MakingWants::Make { agent: Some(_), .. }),
                 "an agent behind another view starts through luned: {wants:?}"
             );
             let at = At::There(sidebar::TerminalPlace::new_in("cdk", 2, 1, 9));
             let goes = pulling_on(row.clone(), 'w').pulled(found(at), Watched::Behind);
-            assert_eq!(closed(goes), Done::Go(vps(), place));
+            assert_eq!(pulled_closed(goes), Done::Go(vps(), place));
 
             let (menu, wants) =
-                waits(pulling_on(row, 'r').pulled(found(At::Unopened), Watched::Shown));
-            assert!(matches!(wants, Wants::Make { .. }), "{wants:?}");
+                pulled_opens(pulling_on(row, 'r').pulled(found(At::Unopened), Watched::Shown));
+            assert!(matches!(wants, MakingWants::Make { .. }), "{wants:?}");
             assert_eq!(menu.context(), &Context::of_machine(vps(), Origin::Sidebar));
         }
     }
@@ -8001,7 +8342,7 @@ mod tests {
         let (menu, _) = stays(opened(view_row(), Some('r')));
         let (menu, _) = stays(menu.key(&char('l')));
         let (menu, wants) = stays(menu.key(&tab));
-        assert_eq!(wants, Wants::Keep(Harness::Pi));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
         let menu = type_in(menu, "https://github.com/cashubtc/cdk/pull/2736");
         assert_eq!(
             closed(menu.key(&enter)),
@@ -8089,7 +8430,7 @@ mod tests {
             "Ship => From link with Codex rejects inline and keeps the prompt open"
         );
         let (menu, wants) = stays(menu.key(&tab));
-        assert_eq!(wants, Wants::Keep(Harness::ClaudeCode));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
         assert_eq!(
             closed(menu.key(&enter)),
             Done::Pull {
@@ -8135,15 +8476,14 @@ mod tests {
                 " <BS> - Back, <ESC> - Close",
             ]
         );
-        let (menu, wants) = stays(menu.key(&char('d')));
+        let menu = planning(menu.key(&char('d')));
         assert_eq!(
-            wants,
-            Wants::Plan {
-                session: listed(),
-                scope: Scope::View(ViewKey::Browser(ViewId::of(30).unwrap())),
-            }
+            (menu.session(), menu.scope()),
+            (
+                &listed(),
+                Scope::View(ViewKey::Browser(ViewId::of(30).unwrap()))
+            )
         );
-        let _ = menu;
     }
 
     #[test]
