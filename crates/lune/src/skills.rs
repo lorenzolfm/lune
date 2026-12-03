@@ -8,6 +8,10 @@ use crate::jobs;
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
 
+pub fn read(on: &Machine, dir: &Directory, harness: Harness) -> Result<Vec<Skill>, String> {
+    Luned::on(on, reach::ANSWER).and_then(|mut luned| luned.skills(dir, harness))
+}
+
 pub fn find(
     on: &Machine,
     dir: &Directory,
@@ -18,27 +22,27 @@ pub fn find(
     let slot = jobs::try_slot()?;
     let (on, dir) = (on.clone(), dir.clone());
     slot.run_due(events, said, move |due| {
-        let skills =
-            Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.skills(&dir, harness));
-        due.pay(skills);
+        due.pay(read(&on, &dir, harness));
     });
     Ok(())
 }
 
 type Fit = (bool, bool, Score);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Found {
     at: usize,
     hits: Vec<usize>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Skills {
     Finding,
     Found(Vec<Skill>),
     Failed(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Search {
     dir: Directory,
     term: String,
@@ -115,6 +119,14 @@ impl Search {
         self.narrow();
     }
 
+    pub fn push_str(&mut self, text: &str) {
+        let before = self.term.len();
+        self.term.extend(text.chars().filter(|c| !c.is_control()));
+        if self.term.len() != before {
+            self.narrow();
+        }
+    }
+
     pub fn pop(&mut self) -> bool {
         let popped = self.term.pop().is_some();
         if popped {
@@ -138,6 +150,8 @@ impl Search {
 
     fn narrow(&mut self) {
         let Skills::Found(skills) = &self.skills else {
+            self.found.clear();
+            self.selected = 0;
             return;
         };
         let term = self.term.as_str();
@@ -238,5 +252,15 @@ mod tests {
 
         assert!(!search.fill(Ok(Vec::new())));
         assert_eq!(search.count(), 4);
+
+        search.push_str("ti\n\tge");
+        assert_eq!(search.term(), "tige");
+        assert_eq!(names(&search), ["tigerstyle"]);
+
+        search.refind();
+        assert_eq!(search.term(), "tige");
+        assert_eq!(search.count(), 0);
+        assert_eq!(search.selected(), None);
+        assert!(search.chosen().is_none());
     }
 }

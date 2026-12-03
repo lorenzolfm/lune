@@ -8426,6 +8426,25 @@ mod tests {
                 picker_refused,
                 Some(picker::Heard::Listed { listed: Err(_), .. })
             ));
+            let skills_refused = picker::ask(
+                1,
+                picker::Ask::Skills {
+                    on: Machine::Local,
+                    dir: dir.clone(),
+                    agent: agents::Harness::ClaudeCode,
+                    ask: 1,
+                },
+                &Projected::default(),
+                &events,
+            );
+            assert!(matches!(
+                skills_refused,
+                Some(picker::Heard::Skills {
+                    agent: agents::Harness::ClaudeCode,
+                    ask: 1,
+                    skills: Err(_),
+                })
+            ));
             let issue = Issue::open(
                 1,
                 issue::Repository {

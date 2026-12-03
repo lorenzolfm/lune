@@ -32,7 +32,7 @@ use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::host::{Event, Events};
 use crate::machines::Machine;
 use crate::menu::{
-    self, Chain, ChainTarget, Chained, Context, Done, Focus, Hint, Origin, Pull, Pulls,
+    self, Chain, ChainBody, ChainTarget, Chained, Context, Done, Focus, Hint, Origin, Pull, Pulls,
 };
 use crate::moonlight;
 use crate::projected::{self, Projected};
@@ -42,6 +42,7 @@ use crate::sidebar::{
     self, ACCENT, ERROR, Finder, Fit, Keep, LIT, Listed, Mark, NAME, Place, ProjectRow,
     SpinnerFrame, TerminalPlace, ViewKey, ViewPlace, WorktreePlace,
 };
+use crate::skills;
 use crate::spots::{Drawn, Spots};
 use crate::worktrees::Folder;
 
@@ -397,6 +398,11 @@ pub enum Heard {
         path: Directory,
         listed: Result<String, String>,
     },
+    Skills {
+        agent: agents::Harness,
+        ask: u64,
+        skills: Result<Vec<skills::Skill>, String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,6 +419,12 @@ pub enum Ask {
     List {
         on: Machine,
         path: Directory,
+    },
+    Skills {
+        on: Machine,
+        dir: Directory,
+        agent: agents::Harness,
+        ask: u64,
     },
 }
 
@@ -433,6 +445,11 @@ fn refused_heard(ask: Ask, why: String) -> Heard {
             on,
             path,
             listed: Err(why),
+        },
+        Ask::Skills { agent, ask, .. } => Heard::Skills {
+            agent,
+            ask,
+            skills: Err(why),
         },
     }
 }
@@ -468,6 +485,15 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Opt
             let listed = Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.contents(&path));
             Heard::Listed { on, path, listed }
         }),
+        Ask::Skills {
+            on,
+            dir,
+            agent,
+            ask,
+        } => Box::new(move || {
+            let skills = skills::read(&on, &dir, agent);
+            Heard::Skills { agent, ask, skills }
+        }),
     };
     slot.run_due(
         events,
@@ -486,6 +512,7 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Opt
 pub enum Pick {
     Key(KeyEvent),
     Row(Key),
+    Skill(skills::Name),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -963,6 +990,7 @@ pub struct Picker {
     listing: Listing,
     lookups: HashMap<Machine, Lookup>,
     lookups_sent: u64,
+    skills_asked: u64,
     worktrees: Rows,
     agents: Rows,
     projects: Rows,
@@ -1024,6 +1052,7 @@ impl Picker {
             listing,
             lookups: HashMap::new(),
             lookups_sent: 0,
+            skills_asked: 0,
             worktrees: Rows::default(),
             agents: Rows::default(),
             projects: Rows::default(),
@@ -1198,6 +1227,14 @@ impl Picker {
                 };
                 self.contents.insert((on, path), contents);
             }
+            Heard::Skills { agent, ask, skills } => {
+                if ask == self.skills_asked
+                    && self.palette.agent.harness() == agent
+                    && let Stage::Chain { chain, .. } = &mut self.stage
+                {
+                    chain.found(skills);
+                }
+            }
         }
         Picked::Nothing
     }
@@ -1242,18 +1279,23 @@ impl Picker {
                 }
             }
             Stage::Chain { .. } if (key.code, key.modifiers) == actions::PALETTE => Picked::Close,
-            Stage::Chain { chain, on, aimed }
-                if key.code == KeyCode::Tab && plain(key) && chain.launches_agent() =>
-            {
+            Stage::Chain {
+                mut chain,
+                on,
+                aimed,
+            } if key.code == KeyCode::Tab && plain(key) && chain.launches_agent() => {
                 self.palette.agent = self.palette.agent.next();
                 let harness = self.palette.agent.harness();
+                if let Some(dir) = chain.refind() {
+                    self.ask_skills(on.clone(), dir.clone(), harness);
+                }
                 self.stage = Stage::Chain { chain, on, aimed };
                 Picked::KeepAgent(harness)
             }
             Stage::Chain { chain, on, aimed } => {
                 let harness = self.palette.agent.harness();
                 match chain.key(key, &on, harness) {
-                    Chained::Typing(chain) => {
+                    Chained::Stays(chain) => {
                         self.stage = Stage::Chain { chain, on, aimed };
                         Picked::Nothing
                     }
@@ -1285,15 +1327,20 @@ impl Picker {
 
     pub fn scroll(&mut self, by: isize) {
         self.aiming = false;
-        if let Stage::Search = self.stage {
-            self.rows_mut().step(by);
-            self.follow();
+        match &mut self.stage {
+            Stage::Search => {
+                self.rows_mut().step(by);
+                self.follow();
+            }
+            Stage::Chain { chain, .. } => chain.scroll(by),
+            Stage::Planning { .. } | Stage::Asking { .. } => {}
         }
     }
 
     pub fn click(&mut self, pick: Pick) -> Picked {
         let row = match pick {
             Pick::Key(key) => return self.key(&key),
+            Pick::Skill(name) => return self.pick_skill(&name),
             Pick::Row(row) => row,
         };
         let at = self.rows().rows.iter().position(|it| it.key.same(&row));
@@ -1305,6 +1352,32 @@ impl Picker {
         self.rows_mut().at = Some(at);
         self.follow();
         self.enter()
+    }
+
+    fn pick_skill(&mut self, name: &skills::Name) -> Picked {
+        let Stage::Chain { chain, on, .. } = &mut self.stage else {
+            return Picked::Nothing;
+        };
+        self.error = None;
+        self.aiming = false;
+        let harness = self.palette.agent.harness();
+        let Some(done) = chain.pick(name, on, harness) else {
+            return Picked::Nothing;
+        };
+        Picked::Done {
+            done,
+            origin: self.palette.context.origin(),
+        }
+    }
+
+    fn ask_skills(&mut self, on: Machine, dir: Directory, agent: agents::Harness) {
+        self.skills_asked += 1;
+        self.asking.push(Ask::Skills {
+            on,
+            dir,
+            agent,
+            ask: self.skills_asked,
+        });
     }
 
     pub fn planned(&mut self, plan: Result<Plan, String>) -> Picked {
@@ -1560,25 +1633,53 @@ impl Picker {
         chain: &Chain,
         aimed: &str,
     ) -> Spots<Pick> {
-        if let Some(full) = layout.full {
-            let inner = usize::from(full.width.saturating_sub(2));
-            framed(
-                buffer,
-                full,
-                chain.title(),
-                "",
-                menu::chain_says(chain, inner),
-            );
-        }
+        let mut spots = Spots::default();
+        let enter = match chain.body() {
+            ChainBody::Typing(says) => {
+                if let Some(full) = layout.full {
+                    let inner = usize::from(full.width.saturating_sub(2));
+                    framed(
+                        buffer,
+                        full,
+                        chain.title(),
+                        "",
+                        menu::says_lines(says, inner),
+                    );
+                }
+                chain.enter()
+            }
+            ChainBody::Skills(search) => {
+                if let Some(full) = layout.full {
+                    let inner = usize::from(full.width.saturating_sub(2));
+                    let rows = usize::from(full.height.saturating_sub(2));
+                    let (body, picks) = menu::skill_list(search, inner, rows);
+                    let (lines, body_at) = anchored(Vec::new(), body, rows);
+                    let count = count(search.selected(), search.count());
+                    framed(buffer, full, chain.title(), &count, lines);
+                    spots.extend(
+                        picks
+                            .map(Pick::Skill)
+                            .down(body_at)
+                            .placed(full.inner(Margin::new(1, 1))),
+                    );
+                }
+                if search.chosen().is_some() {
+                    chain.enter()
+                } else {
+                    ""
+                }
+            }
+        };
         let width = usize::from(layout.input.width.saturating_sub(2));
-        let prompt = typed(chain.typed(), Ok(chain.enter().to_owned()), width);
+        let prompt = typed(chain.typed(), Ok(enter.to_owned()), width);
         let right = if chain.launches_agent() {
             agents::name(self.palette.agent.harness())
         } else {
             ""
         };
         draw_input(buffer, layout, aimed, right, prompt);
-        self.draw_help(buffer, layout.help)
+        spots.extend(self.draw_help(buffer, layout.help));
+        spots
     }
 
     fn picks(&self) -> bool {
@@ -1867,9 +1968,17 @@ impl Picker {
             self.error = Some(why);
             return Picked::Nothing;
         }
-        if let Some((chain, aimed)) = Chain::of(&self.palette.context, action) {
-            let on = self.palette.context.machine().clone();
-            self.stage = Stage::Chain { chain, on, aimed };
+        if let Some(chained) = Chain::of(&self.palette.context, action) {
+            match chained {
+                Ok((chain, aimed)) => {
+                    let on = self.palette.context.machine().clone();
+                    if let Some(dir) = chain.skills_dir() {
+                        self.ask_skills(on.clone(), dir.clone(), self.palette.agent.harness());
+                    }
+                    self.stage = Stage::Chain { chain, on, aimed };
+                }
+                Err(why) => self.error = Some(why),
+            }
             return Picked::Nothing;
         }
         Picked::Menu {
@@ -3092,15 +3201,16 @@ impl Picker {
             }
             (Stage::Planning { .. }, _) => vec![(Hint::Esc, "Give up")],
             (Stage::Chain { chain, .. }, _) => {
-                if chain.launches_agent() {
-                    vec![
-                        (Hint::Enter, chain.enter()),
-                        (Hint::Tab, agents::name(self.palette.agent.harness())),
-                        (Hint::Esc, "Back"),
-                    ]
-                } else {
-                    vec![(Hint::Enter, chain.enter()), (Hint::Esc, "Back")]
+                let mut hints = Vec::new();
+                if matches!(chain.body(), ChainBody::Skills(_)) {
+                    hints.push((Hint::Moves, "Move"));
                 }
+                hints.push((Hint::Enter, chain.enter()));
+                if chain.launches_agent() {
+                    hints.push((Hint::Tab, agents::name(self.palette.agent.harness())));
+                }
+                hints.push((Hint::Esc, "Back"));
+                hints
             }
             (Stage::Search, Mode::Commands { domain }) => {
                 let mut hints = vec![
@@ -7012,5 +7122,341 @@ mod tests {
             "a machine row does not offer Ctrl r: {:?}",
             machine_picker.keys()
         );
+    }
+
+    fn skill(name: &str, description: &str) -> skills::Skill {
+        skills::Skill {
+            name: skills::Name::new(name.to_owned()).expect("a name"),
+            description: description.to_owned(),
+            runs: skills::Runs::ForAnyone,
+        }
+    }
+
+    fn opened_skill_search(picker: &mut Picker) {
+        typed(picker, "agent");
+        assert_eq!(press(picker, KeyCode::Enter), Picked::Nothing);
+        typed(picker, "search");
+        assert_eq!(keyed_action(picker).0, "Search skills…");
+        assert_eq!(press(picker, KeyCode::Enter), Picked::Nothing);
+    }
+
+    #[test]
+    fn search_skills_from_the_palette_chains_in_the_box_and_keeps_query_on_back() {
+        let mut picker = palette(Origin::Views);
+        let _ = picker.asks();
+        opened_skill_search(&mut picker);
+
+        assert_eq!(
+            picker.asks(),
+            [Ask::Skills {
+                on: Machine::Local,
+                dir: directory("/home/you/fix"),
+                agent: agents::Harness::ClaudeCode,
+                ask: 1,
+            }]
+        );
+        let finding = said(&picker);
+        assert!(finding.contains("─ Skills ─"), "{finding}");
+        assert!(finding.contains("finding skills…"), "{finding}");
+        assert!(
+            finding.contains("lune › fix · terminal 3"),
+            "aimed target stays over the input: {finding}"
+        );
+        assert!(finding.contains("claude"), "{finding}");
+        assert_eq!(
+            picker.keys(),
+            vec![
+                (Hint::Moves, "Move"),
+                (Hint::Enter, "Start"),
+                (Hint::Tab, "claude"),
+                (Hint::Esc, "Back"),
+            ]
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Nothing,
+            "Enter while finding does nothing"
+        );
+
+        let found = vec![
+            skill("code-review", "Review changes since a fixed point."),
+            skill("tigerstyle", "Review code as TigerBeetle writes it."),
+        ];
+        assert_eq!(
+            picker.heard(Heard::Skills {
+                agent: agents::Harness::ClaudeCode,
+                ask: 1,
+                skills: Ok(found.clone()),
+            }),
+            Picked::Nothing
+        );
+        let listed = said(&picker);
+        assert!(listed.contains("1/2"), "{listed}");
+        assert!(listed.contains("/code-review"), "{listed}");
+        assert!(listed.contains("/tigerstyle"), "{listed}");
+        assert!(listed.contains("<ENTER> Start"), "{listed}");
+
+        typed(&mut picker, "ti");
+        let narrowed = said(&picker);
+        assert!(narrowed.contains("1/1"), "{narrowed}");
+        assert!(narrowed.contains("/tigerstyle"), "{narrowed}");
+        assert!(!narrowed.contains("/code-review"), "{narrowed}");
+
+        assert_eq!(press(&mut picker, KeyCode::Backspace), Picked::Nothing);
+        assert_eq!(press(&mut picker, KeyCode::Backspace), Picked::Nothing);
+        assert!(said(&picker).contains("1/2"), "popping stays in skills");
+        assert_eq!(
+            press(&mut picker, KeyCode::Backspace),
+            Picked::Nothing,
+            "Backspace on empty input returns to palette list"
+        );
+        assert_eq!(
+            keyed_action(&picker).0,
+            "Search skills…",
+            "palette keeps the filtered query after Backspace"
+        );
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        assert_eq!(
+            picker.asks(),
+            [Ask::Skills {
+                on: Machine::Local,
+                dir: directory("/home/you/fix"),
+                agent: agents::Harness::ClaudeCode,
+                ask: 2,
+            }]
+        );
+        picker.paste("rev\n");
+        assert_eq!(
+            picker.heard(Heard::Skills {
+                agent: agents::Harness::ClaudeCode,
+                ask: 1,
+                skills: Ok(found.clone()),
+            }),
+            Picked::Nothing
+        );
+        assert!(
+            said(&picker).contains("finding skills…"),
+            "stale ask reply is ignored"
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Esc),
+            Picked::Nothing,
+            "Esc returns to palette list even with text typed"
+        );
+        assert_eq!(
+            keyed_action(&picker).0,
+            "Search skills…",
+            "palette keeps the filtered query after Esc"
+        );
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let _ = picker.asks();
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::Pi)
+        );
+        assert_eq!(
+            picker.asks(),
+            [Ask::Skills {
+                on: Machine::Local,
+                dir: directory("/home/you/fix"),
+                agent: agents::Harness::Pi,
+                ask: 4,
+            }]
+        );
+        assert_eq!(
+            picker.heard(Heard::Skills {
+                agent: agents::Harness::ClaudeCode,
+                ask: 3,
+                skills: Ok(found),
+            }),
+            Picked::Nothing
+        );
+        assert!(said(&picker).contains("finding skills…"));
+        assert_eq!(
+            picker.heard(Heard::Skills {
+                agent: agents::Harness::Pi,
+                ask: 4,
+                skills: Ok(vec![
+                    skill("code-review", "Review changes."),
+                    skill("tdd", "Test-driven development."),
+                ]),
+            }),
+            Picked::Nothing
+        );
+        picker.scroll(1);
+        assert!(said(&picker).contains("2/2"));
+        let expected = Done::Open {
+            on: Machine::Local,
+            session: fix().project.listed().clone(),
+            view: ViewKey::terminal(3),
+            opens: projects::Opens::Command(
+                agents::on_skill(agents::Harness::Pi, "tdd", None).unwrap(),
+            ),
+        };
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Done {
+                done: expected,
+                origin: Origin::Views,
+            }
+        );
+
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        let _ = picker.asks();
+        assert_eq!(
+            super_k(&mut picker),
+            Picked::Close,
+            "Super+k closes the palette while in skills search"
+        );
+    }
+
+    #[test]
+    fn clicking_a_skill_in_the_palette_starts_it_and_worktree_or_unsaid_targets_match_menu() {
+        let mut picker = palette(Origin::Views);
+        let _ = picker.asks();
+        opened_skill_search(&mut picker);
+        let _ = picker.asks();
+        picker.heard(Heard::Skills {
+            agent: agents::Harness::ClaudeCode,
+            ask: 1,
+            skills: Ok(vec![
+                skill("code-review", "Review changes."),
+                skill("tigerstyle", "TigerStyle review."),
+            ]),
+        });
+        let area = Rect::new(0, 0, 200, 50);
+        let mut buffer = Buffer::empty(area);
+        let (Drawn::Picker { spots, .. }, _) = picker.draw(&mut buffer, area, UNIX_EPOCH) else {
+            panic!("palette draws a picker");
+        };
+        let tigerstyle = skills::Name::new("tigerstyle".to_owned()).unwrap();
+        let clicked = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| ratatui::layout::Position::new(x, y)))
+            .find_map(|pos| {
+                spots
+                    .at(pos)
+                    .filter(|pick| **pick == Pick::Skill(tigerstyle.clone()))
+            })
+            .cloned()
+            .expect("the rendered skills list has a clickable spot for tigerstyle");
+        let expected = Done::Open {
+            on: Machine::Local,
+            session: fix().project.listed().clone(),
+            view: ViewKey::terminal(3),
+            opens: projects::Opens::Command(
+                agents::on_skill(agents::Harness::ClaudeCode, "tigerstyle", None).unwrap(),
+            ),
+        };
+        assert_eq!(
+            picker.click(clicked),
+            Picked::Done {
+                done: expected,
+                origin: Origin::Views,
+            }
+        );
+
+        let worktree_palette = Palette {
+            context: Context::of_worktree(
+                Machine::Local,
+                directory("/home/you"),
+                fix_worktree_row(),
+                Origin::Sidebar,
+            ),
+            agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+        };
+        let mut picker = palette_on(works(), worktree_palette);
+        let _ = picker.asks();
+        opened_skill_search(&mut picker);
+        assert_eq!(
+            picker.asks(),
+            [Ask::Skills {
+                on: Machine::Local,
+                dir: directory("/home/you/fix"),
+                agent: agents::Harness::ClaudeCode,
+                ask: 1,
+            }]
+        );
+        picker.heard(Heard::Skills {
+            agent: agents::Harness::ClaudeCode,
+            ask: 1,
+            skills: Ok(vec![skill("code-review", "Review changes.")]),
+        });
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Done {
+                done: Done::OpenIn {
+                    on: Machine::Local,
+                    worktree: fix().worktree,
+                    opens: projects::Opens::Command(
+                        agents::on_skill(agents::Harness::ClaudeCode, "code-review", None).unwrap(),
+                    ),
+                },
+                origin: Origin::Sidebar,
+            }
+        );
+
+        let unsaid_view = ViewRow::Terminal {
+            key: terminal_key(3),
+            ran: Ran::Unhooked,
+            shelved: None,
+        };
+        let unsaid_palette = Palette {
+            context: Context::of_view(
+                Machine::Local,
+                directory("/home/you"),
+                fix_worktree_row(),
+                unsaid_view,
+                Origin::Views,
+            ),
+            agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+        };
+        let mut picker = palette_on(works(), unsaid_palette);
+        let _ = picker.asks();
+        opened_skill_search(&mut picker);
+        assert!(picker.asks().is_empty(), "unsaid cwd asks no skills");
+        let shown = said(&picker);
+        assert!(
+            shown.contains("does not know yet where terminal 3 works"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn search_skills_in_the_palette_shows_failed_empty_and_no_match_notes() {
+        let mut picker = palette(Origin::Views);
+        let _ = picker.asks();
+        opened_skill_search(&mut picker);
+        let _ = picker.asks();
+        picker.heard(Heard::Skills {
+            agent: agents::Harness::ClaudeCode,
+            ask: 1,
+            skills: Err("daemon unreachable".to_owned()),
+        });
+        assert!(said(&picker).contains("daemon unreachable"));
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+
+        press(&mut picker, KeyCode::Esc);
+        press(&mut picker, KeyCode::Enter);
+        let _ = picker.asks();
+        picker.heard(Heard::Skills {
+            agent: agents::Harness::ClaudeCode,
+            ask: 2,
+            skills: Ok(Vec::new()),
+        });
+        assert!(said(&picker).contains("no skills here"));
+
+        press(&mut picker, KeyCode::Esc);
+        press(&mut picker, KeyCode::Enter);
+        let _ = picker.asks();
+        picker.heard(Heard::Skills {
+            agent: agents::Harness::ClaudeCode,
+            ask: 3,
+            skills: Ok(vec![skill("code-review", "Review changes.")]),
+        });
+        typed(&mut picker, "zzz");
+        assert!(said(&picker).contains("no match"));
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
     }
 }
