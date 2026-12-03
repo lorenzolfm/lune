@@ -184,18 +184,25 @@ fn listed(plan: &Plan) -> Vec<String> {
     goes.chain(kept).chain(unasked).collect()
 }
 
-pub fn plan(menu: MenuId, on: Machine, dir: Directory, events: &Events) -> Result<(), jobs::Busy> {
+pub fn plan(
+    menu: MenuId,
+    on: Machine,
+    dir: Directory,
+    luned: &Path,
+    events: &Events,
+) -> Result<(), jobs::Busy> {
     let slot = jobs::try_slot()?;
+    let luned = luned.to_owned();
     slot.run_due(
         events,
         move |plan| Event::Prunes { menu, plan },
-        move |due| due.pay(planned(&on, &dir)),
+        move |due| due.pay(planned(&luned, &on, &dir)),
     );
     Ok(())
 }
 
-fn planned(on: &Machine, dir: &Directory) -> Result<Plan, String> {
-    Luned::on(on, reach::ANSWER)?.prunes(dir)
+fn planned(luned: &Path, on: &Machine, dir: &Directory) -> Result<Plan, String> {
+    Luned::at(luned, on, reach::ANSWER)?.prunes(dir)
 }
 
 pub fn delete(
@@ -203,21 +210,28 @@ pub fn delete(
     on: Machine,
     dir: Directory,
     agreed: BTreeSet<Deleting>,
+    luned: &Path,
     events: &Events,
 ) -> Result<Job, jobs::Busy> {
     let slot = jobs::try_slot()?;
+    let luned = luned.to_owned();
     Ok(slot.run_due(
         events,
         move |pruned: Result<Result<Pruned, Unpruned>, String>| {
             let pruned = pruned.unwrap_or_else(|why| Err(Unpruned::InDoubt(why)));
             Event::Pruned { menu, pruned }
         },
-        move |due| due.pay(Ok(deleted(&on, &dir, &agreed))),
+        move |due| due.pay(Ok(deleted(&luned, &on, &dir, &agreed))),
     ))
 }
 
-fn deleted(on: &Machine, dir: &Directory, agreed: &BTreeSet<Deleting>) -> Result<Pruned, Unpruned> {
-    Luned::on(on, reach::ANSWER)
+fn deleted(
+    luned: &Path,
+    on: &Machine,
+    dir: &Directory,
+    agreed: &BTreeSet<Deleting>,
+) -> Result<Pruned, Unpruned> {
+    Luned::at(luned, on, reach::ANSWER)
         .map_err(Unpruned::Refused)?
         .prune(dir, agreed)
 }

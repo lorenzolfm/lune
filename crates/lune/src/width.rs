@@ -10,6 +10,15 @@ pub struct Width {
     file: Result<PathBuf, state::Unset>,
 }
 
+impl Default for Width {
+    fn default() -> Self {
+        Width {
+            columns: sidebar::COLUMNS,
+            file: Err(state::Unset),
+        }
+    }
+}
+
 impl Width {
     pub fn kept(state_folder: &state::Folder) -> (Self, Option<String>) {
         match state_folder.path("width") {

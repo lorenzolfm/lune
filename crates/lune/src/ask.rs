@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -379,16 +380,118 @@ impl Body {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AskId(NonZeroU64);
+
+impl AskId {
+    #[must_use]
+    pub fn next(previous: Option<AskId>) -> AskId {
+        let id = match previous {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev.0.checked_add(1).expect("ask ids do not wrap"),
+        };
+        AskId(id)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn of(number: u64) -> AskId {
+        AskId(NonZeroU64::new(number).expect("test ask id is non-zero"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TurnId(NonZeroU64);
+
+impl TurnId {
+    #[must_use]
+    pub fn next(previous: Option<TurnId>) -> TurnId {
+        let id = match previous {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev.0.checked_add(1).expect("ask turn ids do not wrap"),
+        };
+        TurnId(id)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn of(number: u64) -> TurnId {
+        TurnId(NonZeroU64::new(number).expect("test ask turn id is non-zero"))
+    }
+}
+
 #[derive(Debug)]
 struct ActiveTurn {
+    id: TurnId,
     harness: Harness,
     turn_key: Option<u64>,
-    _asking: Asking,
+}
+
+#[derive(Debug)]
+pub struct Pending {
+    number: AskId,
+    turn: TurnId,
+    on: Machine,
+    asked: Asked,
+}
+
+impl Pending {
+    #[must_use]
+    pub fn number(&self) -> AskId {
+        self.number
+    }
+
+    #[must_use]
+    pub fn turn(&self) -> TurnId {
+        self.turn
+    }
+}
+
+pub fn start(pending: Pending, luned: &Path, events: &Events) -> Result<Asking, jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    let Pending {
+        number,
+        turn,
+        on,
+        asked,
+    } = pending;
+    let luned = luned.to_owned();
+    let to_loop = events.to_loop();
+    Ok(Asking::on_slot_due(
+        slot,
+        events,
+        move |ended: Result<Result<(), String>, String>| {
+            let ended = ended
+                .and_then(|ended| ended)
+                .map_err(|why| format!("ask: {why}"));
+            Event::Heard {
+                number,
+                turn,
+                heard: Heard::Ended(ended),
+            }
+        },
+        move |wanted, due| {
+            let hear = |step| {
+                to_loop.deliver(Event::Heard {
+                    number,
+                    turn,
+                    heard: Heard::Step(step),
+                });
+            };
+            let ended = match Luned::at(&luned, &on, reach::ANSWER) {
+                Ok(mut luned) => luned.talk(&asked, wanted, &hear),
+                Err(why) => Some(Err(why)),
+            };
+            if let Some(ended) = ended {
+                due.pay(Ok(ended));
+            }
+        },
+    ))
 }
 
 #[derive(Debug)]
 pub struct Ask {
-    number: u64,
+    number: AskId,
     works: Works,
     mode: AskMode,
     turn: Option<ActiveTurn>,
@@ -398,7 +501,7 @@ pub struct Ask {
 }
 
 impl Ask {
-    pub fn new(number: u64, context: &Context, dir: &Path) -> Self {
+    pub fn new(number: AskId, context: &Context, dir: &Path) -> Self {
         let works = match context.machine() {
             Machine::Local => {
                 let cwd = context.cwd().map(|cwd| PathBuf::from(cwd.as_str()));
@@ -424,7 +527,7 @@ impl Ask {
         }
     }
 
-    pub fn homed(number: u64, on: &Machine, dir: &Dir, project: &str) -> Self {
+    pub fn homed(number: AskId, on: &Machine, dir: &Dir, project: &str) -> Self {
         let works = match on {
             Machine::Local => Works::Here(PathBuf::from(dir.as_str())),
             Machine::Remote(on) => Works::There {
@@ -454,7 +557,7 @@ impl Ask {
     }
 
     pub fn reviewed(
-        number: u64,
+        number: AskId,
         on: &Machine,
         dir: &Dir,
         excerpt: &SelectionExcerpt,
@@ -539,7 +642,7 @@ impl Ask {
         *current_highlighted = highlighted;
     }
 
-    pub fn number(&self) -> u64 {
+    pub fn number(&self) -> AskId {
         self.number
     }
 
@@ -581,13 +684,18 @@ impl Ask {
         self.typed.push_str(&text);
     }
 
-    pub fn send(&mut self, marked: Marked, picked: Harness, events: &Events) {
+    pub fn prepare_turn(
+        &mut self,
+        turns: &mut Option<TurnId>,
+        marked: Marked,
+        picked: Harness,
+    ) -> Option<Pending> {
         if self.turning() {
-            return;
+            return None;
         }
         let words = std::mem::take(&mut self.typed).trim().to_owned();
         if words.is_empty() {
-            return;
+            return None;
         }
         let (on, cwd) = match &self.works {
             Works::Here(cwd) => (Machine::Local, Some(cwd.clone())),
@@ -632,50 +740,31 @@ impl Ask {
         self.talk.push(Said::You(words));
         let asked = match asked {
             Ok(asked) => asked,
-            Err(why) => return self.talk.push(Said::Wrong(format!("ask: {why}"))),
+            Err(why) => {
+                self.talk.push(Said::Wrong(format!("ask: {why}")));
+                return None;
+            }
         };
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => return self.talk.push(Said::Wrong(format!("ask: {busy}"))),
-        };
-        let number = self.number;
-        let to_loop = events.to_loop();
-        let asking = Asking::on_slot_due(
-            slot,
-            events,
-            move |ended: Result<Result<(), String>, String>| {
-                let ended = ended
-                    .and_then(|ended| ended)
-                    .map_err(|why| format!("ask: {why}"));
-                Event::Heard {
-                    number,
-                    heard: Heard::Ended(ended),
-                }
-            },
-            move |wanted, due| {
-                let hear = |step| {
-                    let _ = to_loop.send(Event::Heard {
-                        number,
-                        heard: Heard::Step(step),
-                    });
-                };
-                let ended = match Luned::on(&on, reach::ANSWER) {
-                    Ok(mut luned) => luned.talk(&asked, wanted, &hear),
-                    Err(why) => Some(Err(why)),
-                };
-                if let Some(ended) = ended {
-                    due.pay(Ok(ended));
-                }
-            },
-        );
+        let turn = TurnId::next(*turns);
+        *turns = Some(turn);
         self.turn = Some(ActiveTurn {
+            id: turn,
             harness: runner,
             turn_key: next_turn,
-            _asking: asking,
         });
+        assert!(self.turning(), "preparing a turn marks the ask as turning");
+        Some(Pending {
+            number: self.number,
+            turn,
+            on,
+            asked,
+        })
     }
 
-    pub fn heard(&mut self, heard: Heard) {
+    pub fn heard(&mut self, turn: TurnId, heard: Heard) {
+        if self.turning_turn() != Some(turn) {
+            return;
+        }
         match heard {
             Heard::Step(Step::Session { id, runner }) => {
                 let Some(turn) = &mut self.turn else {
@@ -700,23 +789,17 @@ impl Ask {
                 }
             }
             Heard::Step(Step::Ran { id, command }) => {
-                if self.turning() {
-                    self.talk.push(Said::Ran {
-                        id,
-                        command,
-                        denied: false,
-                    });
-                }
+                self.talk.push(Said::Ran {
+                    id,
+                    command,
+                    denied: false,
+                });
             }
             Heard::Step(Step::Denied(id)) => {
-                if self.turning() {
-                    self.talk.mark_denied(&id);
-                }
+                self.talk.mark_denied(&id);
             }
             Heard::Step(Step::Said(said)) => {
-                if self.turning() {
-                    self.talk.push(Said::Agent(said));
-                }
+                self.talk.push(Said::Agent(said));
             }
             Heard::Ended(outcome) => {
                 let Some(turn) = self.turn.take() else {
@@ -745,16 +828,23 @@ impl Ask {
         self.turn.is_some()
     }
 
-    #[cfg(test)]
-    pub fn in_a_turn(&mut self, harness: Harness, turn_key: Option<u64>) {
-        self.turn = Some(ActiveTurn {
-            harness,
-            turn_key,
-            _asking: Asking::ended(),
-        });
+    #[must_use]
+    pub fn turning_turn(&self) -> Option<TurnId> {
+        self.turn.as_ref().map(|turn| turn.id)
     }
 
-    pub fn stop(&mut self, number: u64) {
+    #[cfg(test)]
+    pub fn in_a_turn(&mut self, harness: Harness, turn_key: Option<u64>) -> TurnId {
+        let id = TurnId::of(1);
+        self.turn = Some(ActiveTurn {
+            id,
+            harness,
+            turn_key,
+        });
+        id
+    }
+
+    pub fn stop(&mut self, number: AskId) {
         assert!(
             number > self.number,
             "a stopped talk is numbered past its turn's"
@@ -1401,19 +1491,19 @@ mod tests {
 
     #[test]
     fn what_you_dictate_goes_on_the_line_after_what_you_typed() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         ask.dictated("Open a tab.");
         assert_eq!(ask.typed, "Open a tab.");
         ask.dictated("Then\nrun the tests.");
         assert_eq!(ask.typed, "Open a tab. Then run the tests.");
-        ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        let _ = ask.in_a_turn(Harness::ClaudeCode, Some(1));
         ask.dictated("Close it.");
         assert_eq!(ask.typed, "Open a tab. Then run the tests.");
     }
 
     #[test]
     fn the_box_shows_the_talk_and_takes_what_you_type_between_turns() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Nothing);
         typed(&mut ask, "close bipa x");
         assert_eq!(ask.key(&key(KeyCode::Backspace)), Keyed::Nothing);
@@ -1435,21 +1525,27 @@ mod tests {
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Send);
 
         ask.talk.push(Said::You(std::mem::take(&mut ask.typed)));
-        ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(1));
         let session = SessionId::parse("7c22").unwrap();
-        ask.heard(Heard::Step(Step::Session {
-            id: session.clone(),
-            runner: Harness::ClaudeCode,
-        }));
+        ask.heard(
+            turn,
+            Heard::Step(Step::Session {
+                id: session.clone(),
+                runner: Harness::ClaudeCode,
+            }),
+        );
         let ran = |id: &str, command: &str| Step::Ran {
             id: id.to_owned(),
             command: command.to_owned(),
         };
-        ask.heard(Heard::Step(ran("toolu_1", "lune close bipa\nelo")));
-        ask.heard(Heard::Step(ran("toolu_2", "touch elo")));
-        ask.heard(Heard::Step(Step::Said(
-            "This kills bipa and elo.\n\nClose them?".to_owned(),
-        )));
+        ask.heard(turn, Heard::Step(ran("toolu_1", "lune close bipa\nelo")));
+        ask.heard(turn, Heard::Step(ran("toolu_2", "touch elo")));
+        ask.heard(
+            turn,
+            Heard::Step(Step::Said(
+                "This kills bipa and elo.\n\nClose them?".to_owned(),
+            )),
+        );
         assert_eq!(
             general_pinned(&ask).map(|(pinned, _)| &pinned.session),
             Some(&session)
@@ -1480,8 +1576,8 @@ mod tests {
         );
         assert!(ask.turning());
 
-        ask.heard(Heard::Step(Step::Denied("toolu_2".to_owned())));
-        ask.heard(Heard::Ended(Ok(())));
+        ask.heard(turn, Heard::Step(Step::Denied("toolu_2".to_owned())));
+        ask.heard(turn, Heard::Ended(Ok(())));
         assert!(!ask.turning());
         asked[3] = "│   ✗ touch elo                                  │";
         typed(&mut ask, "yes");
@@ -1496,10 +1592,11 @@ mod tests {
         );
         assert_eq!(ask.key(&key(KeyCode::Enter)), Keyed::Send);
         ask.talk.push(Said::You(std::mem::take(&mut ask.typed)));
-        ask.in_a_turn(Harness::ClaudeCode, Some(2));
-        ask.heard(Heard::Ended(Err(
-            "ask: claude failed: no such session".to_owned()
-        )));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(2));
+        ask.heard(
+            turn,
+            Heard::Ended(Err("ask: claude failed: no such session".to_owned())),
+        );
         let lines = shown(&mut ask, 50, 15);
         assert_eq!(lines[..7], asked);
         assert_eq!(
@@ -1525,7 +1622,7 @@ mod tests {
 
     #[test]
     fn a_talk_too_long_for_the_box_loses_its_start() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         ask.talk.push(Said::You("tackle these".to_owned()));
         ask.talk.extend((1..=6).map(|n| Said::Ran {
             id: format!("toolu_{n}"),
@@ -1558,7 +1655,7 @@ mod tests {
             }
         }
         let top = |ask: &mut Ask| shown(ask, 40, 7)[1].clone();
-        let mut view = Ask::new(1, &view_row(), Path::new("/w"));
+        let mut view = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         assert_eq!(view.works, Works::Here(PathBuf::from("/w/lune/main")));
         let row = "is view lune:4, in /w/lune/main, on branch feat/ask: \"this\"";
         assert!(
@@ -1567,7 +1664,7 @@ mod tests {
             general_highlighted(&view)
         );
         assert_eq!(top(&mut view), "┌─ Ask ──────────────────── lune/main ─┐");
-        let session = Ask::new(2, &project_on(Machine::Local), Path::new("/w"));
+        let session = Ask::new(AskId::of(2), &project_on(Machine::Local), Path::new("/w"));
         assert_eq!(session.works, Works::Here(PathBuf::from("/w")));
         let session_row = "is project lune: \"this\"";
         assert!(
@@ -1583,7 +1680,7 @@ mod tests {
                 cwd,
             }
         };
-        let mut view = Ask::new(3, &view_row_on(nixos()), Path::new("/w"));
+        let mut view = Ask::new(AskId::of(3), &view_row_on(nixos()), Path::new("/w"));
         assert_eq!(view.works, there(Some("/w/lune/main")));
         assert!(
             general_highlighted(&view).contains(row),
@@ -1591,7 +1688,7 @@ mod tests {
             general_highlighted(&view)
         );
         assert_eq!(top(&mut view), "┌─ Ask ─────────── lune/main on nixos ─┐");
-        let mut session = Ask::new(4, &project_on(nixos()), Path::new("/w"));
+        let mut session = Ask::new(AskId::of(4), &project_on(nixos()), Path::new("/w"));
         assert_eq!(session.works, there(None));
         assert_eq!(
             top(&mut session),
@@ -1629,7 +1726,7 @@ mod tests {
             },
             menu::Origin::Sidebar,
         );
-        let browser = Ask::new(6, &browser_row, Path::new("/w"));
+        let browser = Ask::new(AskId::of(6), &browser_row, Path::new("/w"));
         assert!(
             general_highlighted(&browser).contains(
                 "is a browser view in lune, in /w/lune/main, on branch feat/ask: \"this\""
@@ -1638,7 +1735,7 @@ mod tests {
             general_highlighted(&browser)
         );
         let header = Ask::new(
-            5,
+            AskId::of(5),
             &Context::of_machine(nixos(), menu::Origin::Sidebar),
             Path::new("/w"),
         );
@@ -1650,22 +1747,27 @@ mod tests {
             general_highlighted(&header)
         );
 
-        let home = |on: &Machine| Ask::homed(7, on, &Dir::parse("/w/lune").unwrap(), "lune").works;
+        let home = |on: &Machine| {
+            Ask::homed(AskId::of(7), on, &Dir::parse("/w/lune").unwrap(), "lune").works
+        };
         assert_eq!(home(&Machine::Local), Works::Here(PathBuf::from("/w/lune")));
         assert_eq!(home(&nixos()), there(Some("/w/lune")));
     }
 
     #[test]
     fn a_stopped_turn_ends_its_talk_goes_on_under_a_new_number_and_it_is_no_turn_before() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         ask.talk.push(Said::You("tackle these".to_owned()));
-        ask.in_a_turn(Harness::ClaudeCode, Some(7));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, Some(7));
         let session = SessionId::parse("7c22").unwrap();
-        ask.heard(Heard::Step(Step::Session {
-            id: session.clone(),
-            runner: Harness::ClaudeCode,
-        }));
-        ask.stop(2);
+        ask.heard(
+            turn,
+            Heard::Step(Step::Session {
+                id: session.clone(),
+                runner: Harness::ClaudeCode,
+            }),
+        );
+        ask.stop(AskId::of(2));
         assert!(!ask.turning());
         let AskMode::General {
             pinned: saved,
@@ -1677,7 +1779,7 @@ mod tests {
         };
         assert_eq!(
             (ask.number(), saved.as_ref().map(|it| it.session.clone())),
-            (2, Some(session.clone())),
+            (AskId::of(2), Some(session.clone())),
             "the next turn resumes it"
         );
         let stopped = [
@@ -1689,10 +1791,10 @@ mod tests {
             *turned, None,
             "the next turn has none before it, so no plan the user never read is agreed to"
         );
-        ask.stop(3);
+        ask.stop(AskId::of(3));
         assert_eq!(
             (ask.number(), ask.talk.len()),
-            (3, 2),
+            (AskId::of(3), 2),
             "a stop with no turn says nothing"
         );
         assert_eq!(
@@ -1700,8 +1802,8 @@ mod tests {
             Some(session.clone()),
             "an idle stop keeps the pinned session"
         );
-        ask.heard(Heard::Ended(Ok(())));
-        ask.heard(Heard::Ended(Err("late".to_owned())));
+        ask.heard(turn, Heard::Ended(Ok(())));
+        ask.heard(turn, Heard::Ended(Err("late".to_owned())));
         assert_eq!(
             general_pinned(&ask).map(|(pinned, _)| pinned.session.clone()),
             Some(session),
@@ -1712,10 +1814,14 @@ mod tests {
 
     #[test]
     fn a_turn_that_is_none_says_why() {
-        let mut ask = Ask::new(1, &project_on(Machine::Local), Path::new("w"));
+        let mut ask = Ask::new(AskId::of(1), &project_on(Machine::Local), Path::new("w"));
         typed(&mut ask, "close it");
-        let (events, _heard) = crate::host::events();
-        ask.send(Marked::default(), Harness::ClaudeCode, &events);
+        let mut turns = None;
+        assert!(
+            ask.prepare_turn(&mut turns, Marked::default(), Harness::ClaudeCode)
+                .is_none()
+        );
+        assert_eq!(turns, None);
         let wrong = "ask: cwd: w is no absolute path".to_owned();
         assert_eq!(
             ask.talk,
@@ -1728,42 +1834,51 @@ mod tests {
 
     #[test]
     fn a_harness_is_pinned_only_once_a_session_starts_and_names_the_active_turn() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         let session = SessionId::parse("7c22").unwrap();
-        ask.heard(Heard::Step(Step::Session {
-            id: session.clone(),
-            runner: Harness::Pi,
-        }));
+        ask.heard(
+            TurnId::of(1),
+            Heard::Step(Step::Session {
+                id: session.clone(),
+                runner: Harness::Pi,
+            }),
+        );
         assert_eq!(
             general_pinned(&ask),
             None,
             "a stray session step while idle does not pin a session"
         );
 
-        ask.in_a_turn(Harness::Pi, Some(1));
+        let turn = ask.in_a_turn(Harness::Pi, Some(1));
         let lines = shown(&mut ask, 40, 8);
         assert!(
             lines.iter().any(|line| line.contains("Asking pi…")),
             "{lines:?}"
         );
-        ask.heard(Heard::Ended(Err("ask: pi is not on the PATH".to_owned())));
+        ask.heard(
+            turn,
+            Heard::Ended(Err("ask: pi is not on the PATH".to_owned())),
+        );
         assert_eq!(
             general_pinned(&ask),
             None,
             "a failed turn with no session leaves no harness pinned"
         );
 
-        ask.in_a_turn(Harness::Pi, Some(2));
-        ask.heard(Heard::Step(Step::Session {
-            id: session.clone(),
-            runner: Harness::ClaudeCode,
-        }));
+        let turn = ask.in_a_turn(Harness::Pi, Some(2));
+        ask.heard(
+            turn,
+            Heard::Step(Step::Session {
+                id: session.clone(),
+                runner: Harness::ClaudeCode,
+            }),
+        );
         let lines = shown(&mut ask, 40, 8);
         assert!(
             lines.iter().any(|line| line.contains("Asking sonnet…")),
             "the active turn reflects the actual runner reported by luned: {lines:?}"
         );
-        ask.heard(Heard::Ended(Ok(())));
+        ask.heard(turn, Heard::Ended(Ok(())));
         assert_eq!(
             general_pinned(&ask),
             Some((
@@ -1790,7 +1905,7 @@ mod tests {
             ),
         );
         let mut ask = Ask::reviewed(
-            1,
+            AskId::of(1),
             &Machine::Local,
             &Dir::parse("/w/lune").unwrap(),
             &excerpt,
@@ -1824,19 +1939,22 @@ mod tests {
             "rehome does not strip review mode"
         );
 
-        ask.in_a_turn(Harness::Antigravity, None);
-        ask.heard(Heard::Ended(Err("ask: timed out".to_owned())));
+        let turn = ask.in_a_turn(Harness::Antigravity, None);
+        ask.heard(turn, Heard::Ended(Err("ask: timed out".to_owned())));
         assert!(
             matches!(ask.mode, AskMode::Review(ReviewSession::Unstarted { .. })),
             "turn-1 failure before Step::Session keeps diff context for retry"
         );
 
         let session = SessionId::parse("7c22").unwrap();
-        ask.in_a_turn(Harness::Antigravity, None);
-        ask.heard(Heard::Step(Step::Session {
-            id: session.clone(),
-            runner: Harness::Antigravity,
-        }));
+        let turn = ask.in_a_turn(Harness::Antigravity, None);
+        ask.heard(
+            turn,
+            Heard::Step(Step::Session {
+                id: session.clone(),
+                runner: Harness::Antigravity,
+            }),
+        );
         assert_eq!(
             ask.mode,
             AskMode::Review(ReviewSession::Started {
@@ -1850,7 +1968,7 @@ mod tests {
             lune_diff::ExcerptText::new("Binary file changed".to_owned()).unwrap(),
         );
         let deduped = Ask::reviewed(
-            2,
+            AskId::of(2),
             &Machine::Local,
             &Dir::parse("/w/lune").unwrap(),
             &expanded,
@@ -1874,9 +1992,9 @@ mod tests {
 
     #[test]
     fn a_turning_ask_spins_only_when_its_waiting_line_survives_truncation() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         ask.talk.push(Said::You("check this".to_owned()));
-        ask.in_a_turn(Harness::ClaudeCode, Some(1));
+        let _ = ask.in_a_turn(Harness::ClaudeCode, Some(1));
         let drawn = crate::clock::Moment {
             steady: std::time::Instant::now(),
             system: SystemTime::UNIX_EPOCH,
@@ -1912,7 +2030,7 @@ mod tests {
 
     #[test]
     fn dragging_copies_wrapped_paragraphs_uncut_commands_and_typed_text_without_cursor_or_chrome() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         let full_command = "cargo nextest run --workspace --profile quick --verbose";
         ask.talk.push(Said::You("check it".to_owned()));
         ask.talk.push(Said::Ran {
@@ -1995,8 +2113,8 @@ mod tests {
 
     #[test]
     fn a_sweep_survives_spinner_ticks_below_it_and_clears_when_text_shifts_or_drag_is_cancelled() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
-        ask.in_a_turn(Harness::ClaudeCode, None);
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, None);
         ask.talk.push(Said::Agent("alpha beta".to_owned()));
         let area = Rect::new(0, 0, 44, 10);
         let t0 = SystemTime::UNIX_EPOCH;
@@ -2016,9 +2134,10 @@ mod tests {
             "spinner animation below the selection keeps the highlight"
         );
 
-        ask.heard(Heard::Step(Step::Said(
-            "more text that shifts the box".to_owned(),
-        )));
+        ask.heard(
+            turn,
+            Heard::Step(Step::Said("more text that shifts the box".to_owned())),
+        );
         assert_eq!(
             reversed_cells(&mut ask, area, t1),
             [],
@@ -2071,7 +2190,7 @@ mod tests {
 
     #[test]
     fn top_truncation_shifts_cuts_and_does_not_join_onto_the_ellipsis() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
         let long_command = "cargo nextest run --workspace --profile quick --verbose";
         ask.talk.push(Said::You(
             "first line one two three four five six".to_owned(),
@@ -2108,20 +2227,23 @@ mod tests {
 
     #[test]
     fn denied_elided_command_copies_uncut_and_talk_stays_capped() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
-        ask.in_a_turn(Harness::ClaudeCode, None);
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, None);
         let long_command = "rm -rf /tmp/very-long-command-path-for-testing-elision";
         for n in 0..(TALK_MAX + 12) {
-            ask.heard(Heard::Step(Step::Said(format!("turn {n}"))));
+            ask.heard(turn, Heard::Step(Step::Said(format!("turn {n}"))));
         }
         assert_eq!(ask.talk.len(), TALK_MAX);
-        ask.heard(Heard::Step(Step::Ran {
-            id: "toolu_denied".to_owned(),
-            command: long_command.to_owned(),
-        }));
-        ask.heard(Heard::Step(Step::Denied("toolu_denied".to_owned())));
+        ask.heard(
+            turn,
+            Heard::Step(Step::Ran {
+                id: "toolu_denied".to_owned(),
+                command: long_command.to_owned(),
+            }),
+        );
+        ask.heard(turn, Heard::Step(Step::Denied("toolu_denied".to_owned())));
         assert_eq!(ask.talk.len(), TALK_MAX);
-        ask.heard(Heard::Ended(Ok(())));
+        ask.heard(turn, Heard::Ended(Ok(())));
         let area = Rect::new(0, 0, 36, 9);
         let mut buffer = Buffer::empty(area);
         ask.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
@@ -2143,15 +2265,18 @@ mod tests {
 
     #[test]
     fn active_drag_survives_spinner_ticks_but_cancels_on_capped_scroll_or_in_place_denial() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
-        ask.in_a_turn(Harness::ClaudeCode, None);
-        ask.heard(Heard::Step(Step::Said("line one".to_owned())));
-        ask.heard(Heard::Step(Step::Said("line two".to_owned())));
-        ask.heard(Heard::Step(Step::Said("line three".to_owned())));
-        ask.heard(Heard::Step(Step::Ran {
-            id: "toolu_1".to_owned(),
-            command: "cargo test".to_owned(),
-        }));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, None);
+        ask.heard(turn, Heard::Step(Step::Said("line one".to_owned())));
+        ask.heard(turn, Heard::Step(Step::Said("line two".to_owned())));
+        ask.heard(turn, Heard::Step(Step::Said("line three".to_owned())));
+        ask.heard(
+            turn,
+            Heard::Step(Step::Ran {
+                id: "toolu_1".to_owned(),
+                command: "cargo test".to_owned(),
+            }),
+        );
 
         let area = Rect::new(0, 0, 36, 9);
         let t0 = SystemTime::UNIX_EPOCH;
@@ -2182,7 +2307,7 @@ mod tests {
         );
         assert!(ask.pressed());
 
-        ask.heard(Heard::Step(Step::Denied("toolu_1".to_owned())));
+        ask.heard(turn, Heard::Step(Step::Denied("toolu_1".to_owned())));
         assert_eq!(
             reversed_cells(&mut ask, area, t1),
             [],
@@ -2217,7 +2342,10 @@ mod tests {
         );
         assert!(ask.pressed());
 
-        ask.heard(Heard::Step(Step::Said("scrolled new output".to_owned())));
+        ask.heard(
+            turn,
+            Heard::Step(Step::Said("scrolled new output".to_owned())),
+        );
         assert_eq!(
             reversed_cells(&mut ask, area, t1),
             [],
@@ -2237,15 +2365,18 @@ mod tests {
 
     #[test]
     fn mid_frame_mouse_events_and_same_top_vertical_shrink_still_invalidate_selection() {
-        let mut ask = Ask::new(1, &view_row(), Path::new("/w"));
-        ask.in_a_turn(Harness::ClaudeCode, None);
-        ask.heard(Heard::Step(Step::Said("same line".to_owned())));
-        ask.heard(Heard::Step(Step::Said("same line".to_owned())));
-        ask.heard(Heard::Step(Step::Said("same line".to_owned())));
-        ask.heard(Heard::Step(Step::Ran {
-            id: "toolu_1".to_owned(),
-            command: "cargo test".to_owned(),
-        }));
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let turn = ask.in_a_turn(Harness::ClaudeCode, None);
+        ask.heard(turn, Heard::Step(Step::Said("same line".to_owned())));
+        ask.heard(turn, Heard::Step(Step::Said("same line".to_owned())));
+        ask.heard(turn, Heard::Step(Step::Said("same line".to_owned())));
+        ask.heard(
+            turn,
+            Heard::Step(Step::Ran {
+                id: "toolu_1".to_owned(),
+                command: "cargo test".to_owned(),
+            }),
+        );
 
         let area = Rect::new(0, 0, 36, 9);
         let t0 = SystemTime::UNIX_EPOCH;
@@ -2261,7 +2392,7 @@ mod tests {
             ask.mouse(mouse(MouseEventKind::Drag(left), text.x + 4, text.y + 1)),
             Mouse::Active
         );
-        ask.heard(Heard::Step(Step::Denied("toolu_1".to_owned())));
+        ask.heard(turn, Heard::Step(Step::Denied("toolu_1".to_owned())));
         assert_eq!(
             ask.mouse(mouse(MouseEventKind::Drag(left), text.x + 6, text.y + 1)),
             Mouse::Active
@@ -2281,7 +2412,7 @@ mod tests {
             ask.mouse(mouse(MouseEventKind::Drag(left), text.x + 4, text.y + 1)),
             Mouse::Active
         );
-        ask.heard(Heard::Step(Step::Said("same line".to_owned())));
+        ask.heard(turn, Heard::Step(Step::Said("same line".to_owned())));
         assert_eq!(
             ask.mouse(mouse(MouseEventKind::Up(left), text.x + 4, text.y + 1)),
             Mouse::Copied(Excerpt::of("same".to_owned()).unwrap())

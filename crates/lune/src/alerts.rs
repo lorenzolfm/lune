@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::projects::ProjectId;
@@ -10,7 +11,7 @@ use luned::log;
 use luned::transcripts::{Reading, SessionId, TAILS_BYTES, TranscriptEnd, Turn, one_line};
 
 use crate::brief;
-use crate::host::{Event, Events};
+use crate::host::{Event, Events, NO_LUNED};
 use crate::jobs;
 use crate::machines::Machine;
 use crate::picker::{Here, Seated};
@@ -719,18 +720,24 @@ pub struct Read {
     pub alert: Alert,
 }
 
-pub fn read(due: Due, events: &Events) -> Option<Read> {
+#[must_use]
+pub fn unread(due: &Due, why: &str) -> Read {
+    log::say(&format!("an alert's transcript was not read: {why}"));
+    Read {
+        number: due.number,
+        alert: Alert::of(due, None),
+    }
+}
+
+pub fn read(due: Due, luned: Option<&Path>, events: &Events) -> Option<Read> {
+    if due.transcript.is_some() && luned.is_none() {
+        return Some(unread(&due, NO_LUNED));
+    }
     let slot = match jobs::try_slot() {
         Ok(slot) => slot,
-        Err(busy) => {
-            log::say(&format!("an alert's transcript was not read: {busy}"));
-            let alert = Alert::of(&due, None);
-            return Some(Read {
-                number: due.number,
-                alert,
-            });
-        }
+        Err(busy) => return Some(unread(&due, &busy.to_string())),
     };
+    let luned = luned.map(Path::to_owned);
     let fallback = Alert::of(&due, None);
     let number = due.number;
     slot.run_due(
@@ -744,13 +751,14 @@ pub fn read(due: Due, events: &Events) -> Option<Read> {
         },
         move |reply| {
             let end = due.transcript.clone().and_then(|id| {
+                let luned = luned.as_deref()?;
                 let reading =
                     Reading::new(vec![id], SHARE_BYTES).expect("one share fits the tails");
                 let unread = |why: String| {
                     log::say(&format!("an alert's transcript was not read: {why}"));
                     None
                 };
-                match brief::read(&due.key.on, &reading) {
+                match brief::read(luned, &due.key.on, &reading) {
                     Ok(ends) => match ends.into_values().next()? {
                         Ok(end) => Some(end),
                         Err(why) => unread(why),

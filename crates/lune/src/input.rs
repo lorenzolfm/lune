@@ -35,7 +35,7 @@ pub fn read(events: ToLoop, ends: Ends) {
     ends.tell(events.clone());
     thread::spawn(move || {
         if let Err(error) = listen(&events) {
-            let _ = events.send(Event::InputEnded(error));
+            let _ = events.input_ended(error);
         }
     });
 }
@@ -112,7 +112,7 @@ impl Ends {
         thread::spawn(move || {
             if let Some(signal) = self.signals.forever().next() {
                 let ended = Ended::by(signal);
-                let _ = events.send(Event::InputEnded(io::Error::other(ended.to_string())));
+                let _ = events.input_ended(io::Error::other(ended.to_string()));
             }
         });
     }

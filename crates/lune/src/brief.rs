@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::io;
+use std::num::NonZeroU64;
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -363,8 +366,8 @@ impl Brief {
 
 type Reads<'a> = dyn Fn(&Machine, &Reading) -> Result<Ends, String> + Sync + 'a;
 
-pub fn read(on: &Machine, reading: &Reading) -> Result<Ends, String> {
-    Luned::on(on, reach::ANSWER)?.ends(reading)
+pub fn read(luned: &Path, on: &Machine, reading: &Reading) -> Result<Ends, String> {
+    Luned::at(luned, on, reach::ANSWER)?.ends(reading)
 }
 
 fn leaves_out(left_out: &[Note]) -> String {
@@ -440,6 +443,18 @@ pub struct Written {
 }
 
 impl Written {
+    pub fn failed(why: String) -> Self {
+        Written {
+            at: None,
+            said: Err(why),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ok(at: Option<String>, said: String) -> Self {
+        Written { at, said: Ok(said) }
+    }
+
     fn shown(&self) -> &str {
         match &self.said {
             Ok(said) => said,
@@ -448,39 +463,45 @@ impl Written {
     }
 }
 
-pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Events) -> Briefing {
-    let title = brief.title().to_owned();
-    let slot = match jobs::try_slot() {
-        Ok(slot) => slot,
-        Err(busy) => {
-            return Briefing {
-                number,
-                title,
-                stage: Stage::Written {
-                    written: Written {
-                        at: None,
-                        said: Err(format!("brief: {busy}")),
-                    },
-                    read: false,
-                },
-            };
-        }
-    };
-    let asking = Asking::on_slot_due(
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BriefId(NonZeroU64);
+
+impl BriefId {
+    #[must_use]
+    pub fn next(previous: Option<BriefId>) -> BriefId {
+        let id = match previous {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev.0.checked_add(1).expect("brief ids do not wrap"),
+        };
+        BriefId(id)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn of(number: u64) -> BriefId {
+        BriefId(NonZeroU64::new(number).expect("test brief id is non-zero"))
+    }
+}
+
+pub fn start(
+    number: BriefId,
+    brief: Brief,
+    harness: Harness,
+    luned: &Path,
+    events: &Events,
+) -> Result<Asking, jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    let luned = luned.to_owned();
+    Ok(Asking::on_slot_due(
         slot,
         events,
-        move |written: Result<Written, String>| {
-            let unanswered = |why| Written {
-                at: None,
-                said: Err(format!("brief: {why}")),
-            };
-            Event::Briefed {
-                number,
-                written: written.unwrap_or_else(unanswered),
-            }
+        move |written: Result<Written, String>| Event::Briefed {
+            number,
+            written: written.unwrap_or_else(|why| Written::failed(format!("brief: {why}"))),
         },
         move |wanted, due| {
             let at = clock();
+            let read = |on: &Machine, reading: &Reading| read(&luned, on, reading);
             let prompt = brief.prompt(&read, SystemTime::now, NOTES_BYTES);
             if !wanted.still() {
                 return;
@@ -496,22 +517,13 @@ pub fn ask(number: u64, brief: Brief, harness: Harness, events: &Events) -> Brie
             };
             due.pay(Ok(Written { at, said }));
         },
-    );
-    Briefing {
-        number,
-        title,
-        stage: Stage::Asking {
-            harness,
-            _asking: asking,
-            read_once_written: false,
-        },
-    }
+    ))
 }
 
 #[derive(Debug)]
 pub struct Asking {
     cancel: Cancel,
-    ended: Receiver<()>,
+    ended: Receiver<Infallible>,
 }
 
 impl Asking {
@@ -522,19 +534,20 @@ impl Asking {
         ask: impl FnOnce(&Wanted, Due<T>) + Send + 'static,
     ) -> Self {
         let (cancel, wanted) = program::cancel();
-        let (going, ended) = mpsc::channel();
+        let (going, ended) = mpsc::channel::<Infallible>();
         slot.run_due(events, answer, move |due| {
-            let _going: Sender<()> = going;
+            let _going: Sender<Infallible> = going;
             ask(&wanted, due);
         });
         Asking { cancel, ended }
     }
 
-    #[cfg(test)]
-    pub fn ended() -> Self {
-        let (cancel, _wanted) = program::cancel();
-        let (_going, ended) = mpsc::channel();
-        Asking { cancel, ended }
+    pub fn is_finished(&self) -> bool {
+        match self.ended.try_recv() {
+            Err(mpsc::TryRecvError::Disconnected) => true,
+            Err(mpsc::TryRecvError::Empty) => false,
+            Ok(never) => match never {},
+        }
     }
 }
 
@@ -658,7 +671,6 @@ const READ_KEY: char = match aloud::KEY {
 enum Stage {
     Asking {
         harness: Harness,
-        _asking: Asking,
         read_once_written: bool,
     },
     Written {
@@ -676,13 +688,24 @@ pub enum ReadAloud {
 
 #[derive(Debug)]
 pub struct Briefing {
-    number: u64,
+    number: BriefId,
     title: String,
     stage: Stage,
 }
 
 impl Briefing {
-    pub fn number(&self) -> u64 {
+    pub fn pending(number: BriefId, title: String, harness: Harness) -> Self {
+        Briefing {
+            number,
+            title,
+            stage: Stage::Asking {
+                harness,
+                read_once_written: false,
+            },
+        }
+    }
+
+    pub fn number(&self) -> BriefId {
         self.number
     }
 
@@ -743,7 +766,6 @@ impl Briefing {
         matches!(self.stage, Stage::Written { .. })
     }
 
-    #[cfg(test)]
     pub fn turning(&self) -> bool {
         matches!(self.stage, Stage::Asking { .. })
     }
@@ -1571,20 +1593,7 @@ Its transcript was not read: it was not found, and /p/sessions/--w--: Permission
     }
 
     fn asked(number: u64, title: &str) -> Briefing {
-        let (cancel, _) = luned::program::cancel();
-        let asking = Asking {
-            cancel,
-            ended: mpsc::channel().1,
-        };
-        Briefing {
-            number,
-            title: title.to_owned(),
-            stage: Stage::Asking {
-                harness: Harness::ClaudeCode,
-                _asking: asking,
-                read_once_written: false,
-            },
-        }
+        Briefing::pending(BriefId::of(number), title.to_owned(), Harness::ClaudeCode)
     }
 
     fn shown(briefing: &Briefing, width: u16, height: u16) -> Vec<String> {

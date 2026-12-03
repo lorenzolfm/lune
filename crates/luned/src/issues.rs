@@ -303,6 +303,16 @@ impl Filing {
         self.harness
     }
 
+    #[must_use]
+    pub fn on(&self) -> &OnGitHub {
+        &self.on
+    }
+
+    #[must_use]
+    pub fn words(&self) -> &str {
+        &self.words
+    }
+
     pub fn of(request: FileIssueRequest) -> Result<(Option<On>, Filing), String> {
         let FileIssueRequest {
             on,

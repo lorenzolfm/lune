@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+use std::path::Path;
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -39,15 +41,40 @@ impl Repository {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IssueId(NonZeroU64);
+
+impl IssueId {
+    #[must_use]
+    pub fn next(previous: Option<IssueId>) -> IssueId {
+        let id = match previous {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev.0.checked_add(1).expect("issue ids do not wrap"),
+        };
+        IssueId(id)
+    }
+
+    #[must_use]
+    pub fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn of(number: u64) -> IssueId {
+        IssueId(NonZeroU64::new(number).expect("test issue id is non-zero"))
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct Kept(BTreeMap<u64, (Repository, OnGitHub, String)>);
+pub struct Kept(BTreeMap<IssueId, (Repository, OnGitHub, String)>);
 
 impl Kept {
-    pub fn keep(&mut self, number: u64, repository: Repository, to: OnGitHub, words: String) {
+    pub fn keep(&mut self, number: IssueId, repository: Repository, to: OnGitHub, words: String) {
         self.0.insert(number, (repository, to, words));
     }
 
-    fn oldest(&self, repository: &Repository) -> Option<(u64, OnGitHub, String)> {
+    fn oldest(&self, repository: &Repository) -> Option<(IssueId, OnGitHub, String)> {
         let mut kept = self.0.iter();
         let (number, (_, to, words)) = kept.find(|(_, (of, ..))| of.is(repository))?;
         Some((*number, to.clone(), words.clone()))
@@ -61,18 +88,106 @@ pub enum Keyed {
     Close,
 }
 
-pub enum Sent {
-    Started {
-        number: u64,
-        to: OnGitHub,
-        filing: Job,
-    },
-    Refused {
-        number: u64,
-        to: OnGitHub,
-        why: String,
-    },
-    Unready,
+#[derive(Debug)]
+pub struct Prepared {
+    number: IssueId,
+    repository: Repository,
+    filing: Filing,
+}
+
+impl Prepared {
+    #[must_use]
+    pub fn number(&self) -> IssueId {
+        self.number
+    }
+
+    #[must_use]
+    pub fn to(&self) -> &OnGitHub {
+        self.filing.on()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn words(&self) -> &str {
+        self.filing.words()
+    }
+
+    #[must_use]
+    pub fn into_refused(self, why: String) -> Event {
+        let to = self.filing.on().clone();
+        let words = self.filing.words().to_owned();
+        Event::Filed {
+            number: self.number,
+            repository: self.repository,
+            to,
+            words,
+            filed: Err(Unfiled::Refused(why)),
+        }
+    }
+}
+
+pub fn list_remotes(
+    number: IssueId,
+    on: Machine,
+    dir: Directory,
+    luned: &Path,
+    events: &Events,
+) -> Result<(), jobs::Busy> {
+    let slot = jobs::try_slot()?;
+    let luned = luned.to_owned();
+    slot.run_due(
+        events,
+        move |remotes: Result<Result<Vec<Remote>, String>, String>| Event::Remotes {
+            number,
+            remotes: remotes.and_then(|remotes| remotes),
+        },
+        move |due| {
+            let remotes = Luned::at(&luned, &on, reach::ANSWER)
+                .and_then(|mut luned| luned.issue_remotes(&dir));
+            due.pay(Ok(remotes));
+        },
+    );
+    Ok(())
+}
+
+pub fn start(
+    prepared: Prepared,
+    luned: &Path,
+    events: &Events,
+) -> Result<Job, (Prepared, jobs::Busy)> {
+    let slot = match jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => return Err((prepared, busy)),
+    };
+    let Prepared {
+        number,
+        repository,
+        filing,
+    } = prepared;
+    let on = repository.on.clone();
+    let luned = luned.to_owned();
+    let sent_to = filing.on().clone();
+    let words = filing.words().to_owned();
+    Ok(slot.run_due(
+        events,
+        move |filed: Result<Result<Filed, Unfiled>, String>| {
+            let filed = filed.unwrap_or_else(|why| Err(Unfiled::InDoubt(why)));
+            Event::Filed {
+                number,
+                repository,
+                to: sent_to,
+                words,
+                filed,
+            }
+        },
+        move |due| {
+            let filed = match Luned::at(&luned, &on, reach::ANSWER) {
+                Ok(mut luned) => luned.file_issue(&filing),
+                Err(why) => Err(Unfiled::Refused(why)),
+            };
+            due.pay(Ok(filed));
+        },
+    ))
 }
 
 #[derive(Debug)]
@@ -88,48 +203,17 @@ enum Stage {
 
 #[derive(Debug)]
 pub struct Issue {
-    number: u64,
+    number: IssueId,
     repository: Repository,
     harness: Harness,
     typed: String,
-    kept: Option<u64>,
+    kept: Option<IssueId>,
     sent_to: Option<OnGitHub>,
     stage: Stage,
 }
 
 impl Issue {
-    pub fn open(
-        number: u64,
-        repository: Repository,
-        harness: Harness,
-        kept: &Kept,
-        events: &Events,
-    ) -> Self {
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                let mut issue = Issue::new(number, repository, harness, kept);
-                issue.listed(Err(busy.to_string()));
-                return issue;
-            }
-        };
-        let (on, dir) = (repository.on.clone(), repository.dir.clone());
-        slot.run_due(
-            events,
-            move |remotes: Result<Result<Vec<Remote>, String>, String>| Event::Remotes {
-                number,
-                remotes: remotes.and_then(|remotes| remotes),
-            },
-            move |due| {
-                let remotes =
-                    Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.issue_remotes(&dir));
-                due.pay(Ok(remotes));
-            },
-        );
-        Issue::new(number, repository, harness, kept)
-    }
-
-    fn new(number: u64, repository: Repository, harness: Harness, kept: &Kept) -> Self {
+    pub fn new(number: IssueId, repository: Repository, harness: Harness, kept: &Kept) -> Self {
         let (kept, sent_to, typed) = match kept.oldest(&repository) {
             Some((number, to, words)) => (Some(number), Some(to), words),
             None => (None, None, String::new()),
@@ -146,7 +230,7 @@ impl Issue {
     }
 
     #[must_use]
-    pub fn number(&self) -> u64 {
+    pub fn number(&self) -> IssueId {
         self.number
     }
 
@@ -266,62 +350,24 @@ impl Issue {
         self.typed.push_str(&text);
     }
 
-    pub fn send(self, events: &Events, kept: &mut Kept) -> Sent {
-        let words = self.typed.trim().to_owned();
+    pub fn prepare(self, kept: &mut Kept) -> Option<Prepared> {
+        let words = self.typed.trim();
         let filing = self.picked().cloned().and_then(|to| {
-            let filing = Filing::new(self.repository.dir.clone(), to.clone(), &words);
-            Some((to, filing.ok()?.run_in(self.harness)))
+            let filing = Filing::new(self.repository.dir.clone(), to, words);
+            Some(filing.ok()?.run_in(self.harness))
         });
-        let Some((to, filing)) = filing else {
+        let Some(filing) = filing else {
             self.close(kept);
-            return Sent::Unready;
-        };
-        let slot = match jobs::try_slot() {
-            Ok(slot) => slot,
-            Err(busy) => {
-                if let Some(number) = self.kept {
-                    kept.0.remove(&number);
-                }
-                let Issue {
-                    number, repository, ..
-                } = self;
-                kept.keep(number, repository, to.clone(), words);
-                return Sent::Refused {
-                    number,
-                    to,
-                    why: busy.to_string(),
-                };
-            }
+            return None;
         };
         if let Some(number) = self.kept {
             kept.0.remove(&number);
         }
-        let Issue {
-            number, repository, ..
-        } = self;
-        let on = repository.on.clone();
-        let sent_to = to.clone();
-        let filing = slot.run_due(
-            events,
-            move |filed: Result<Result<Filed, Unfiled>, String>| {
-                let filed = filed.unwrap_or_else(|why| Err(Unfiled::InDoubt(why)));
-                Event::Filed {
-                    number,
-                    repository,
-                    to: sent_to,
-                    words,
-                    filed,
-                }
-            },
-            move |due| {
-                let filed = match Luned::on(&on, reach::ANSWER) {
-                    Ok(mut luned) => luned.file_issue(&filing),
-                    Err(why) => Err(Unfiled::Refused(why)),
-                };
-                due.pay(Ok(filed));
-            },
-        );
-        Sent::Started { number, to, filing }
+        Some(Prepared {
+            number: self.number,
+            repository: self.repository,
+            filing,
+        })
     }
 
     pub fn draw(&self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
@@ -479,7 +525,12 @@ mod tests {
     }
 
     fn open(number: u64, repository: &Repository, kept: &Kept, remotes: Vec<Remote>) -> Issue {
-        let mut issue = Issue::new(number, repository.clone(), Harness::ClaudeCode, kept);
+        let mut issue = Issue::new(
+            IssueId::of(number),
+            repository.clone(),
+            Harness::ClaudeCode,
+            kept,
+        );
         issue.listed(Ok(remotes));
         issue
     }
@@ -521,7 +572,12 @@ mod tests {
     #[test]
     fn the_box_names_the_harness_you_picked_as_what_writes_the_issue() {
         let only = vec![remote("origin", "o/lune")];
-        let mut issue = Issue::new(1, repository(Machine::Local), Harness::Pi, &Kept::default());
+        let mut issue = Issue::new(
+            IssueId::of(1),
+            repository(Machine::Local),
+            Harness::Pi,
+            &Kept::default(),
+        );
         issue.listed(Ok(only));
         assert_eq!(
             shown(&issue, 50, 9)[1],
@@ -569,7 +625,7 @@ mod tests {
         let far = Machine::Remote("nixos".parse().unwrap());
         let mut kept = Kept::default();
         kept.keep(
-            1,
+            IssueId::of(1),
             repository(far.clone()),
             github("o/lune"),
             "kept words".to_owned(),
@@ -631,7 +687,7 @@ mod tests {
     #[test]
     fn the_box_waits_for_the_remotes_and_says_where_none_is_on_github() {
         let mut issue = Issue::new(
-            1,
+            IssueId::of(1),
             repository(Machine::Local),
             Harness::ClaudeCode,
             &Kept::default(),
@@ -666,7 +722,7 @@ mod tests {
         assert_eq!(issue.picked(), None);
 
         let mut unsaid = Issue::new(
-            2,
+            IssueId::of(2),
             repository(Machine::Local),
             Harness::ClaudeCode,
             &Kept::default(),
@@ -702,25 +758,17 @@ mod tests {
 
     #[test]
     fn nothing_typed_sends_nothing() {
-        let (events, heard) = crate::host::events();
         let issue = open(
             1,
             &repository(Machine::Local),
             &Kept::default(),
             fork()[..1].to_vec(),
         );
-        assert!(matches!(
-            issue.send(&events, &mut Kept::default()),
-            Sent::Unready
-        ));
+        assert!(issue.prepare(&mut Kept::default()).is_none());
         let mut unpicked = open(2, &repository(Machine::Local), &Kept::default(), fork());
         unpicked.paste("a red button");
         assert!(!unpicked.ready());
-        assert!(matches!(
-            unpicked.send(&events, &mut Kept::default()),
-            Sent::Unready
-        ));
-        assert!(heard.try_recv().is_err());
+        assert!(unpicked.prepare(&mut Kept::default()).is_none());
     }
 
     fn typed_in(issue: &Issue) -> &str {
@@ -729,7 +777,6 @@ mod tests {
 
     #[test]
     fn the_words_of_an_issue_not_filed_stay_with_its_repository_until_sent() {
-        let (events, _heard) = crate::host::events();
         let here = repository(Machine::Local);
         let elsewhere = Repository {
             home: "/w/zed".to_owned(),
@@ -744,14 +791,19 @@ mod tests {
         };
 
         let blank = picked(3, &here, &kept);
-        kept.keep(1, here.clone(), github("me/lune"), "first".to_owned());
         kept.keep(
-            2,
+            IssueId::of(1),
+            here.clone(),
+            github("me/lune"),
+            "first".to_owned(),
+        );
+        kept.keep(
+            IssueId::of(2),
             here.clone(),
             github("cashubtc/lune"),
             "second".to_owned(),
         );
-        assert!(matches!(blank.send(&events, &mut kept), Sent::Unready));
+        assert!(blank.prepare(&mut kept).is_none());
         for other in [&elsewhere, &far] {
             assert_eq!(typed_in(&open(4, other, &kept, fork())), "");
         }
@@ -763,16 +815,16 @@ mod tests {
         edited.close(&mut kept);
         let mut early = picked(6, &here, &Kept::default());
         typed(&mut early, "sent while they were kept");
-        let Sent::Started { number, to, .. } = early.send(&events, &mut kept) else {
-            panic!("expected an issue to start filing");
-        };
-        assert_eq!((number, to), (6, github("cashubtc/lune")));
+        let prepared = early
+            .prepare(&mut kept)
+            .expect("expected an issue to prepare for filing");
+        assert_eq!(
+            (prepared.number(), prepared.to()),
+            (IssueId::of(6), &github("cashubtc/lune"))
+        );
         assert_eq!(typed_in(&open(7, &here, &kept, fork())), "first again");
 
-        assert!(matches!(
-            picked(8, &here, &kept).send(&events, &mut kept),
-            Sent::Started { .. }
-        ));
+        assert!(picked(8, &here, &kept).prepare(&mut kept).is_some());
         let mut cleared = picked(9, &here, &kept);
         assert_eq!(typed_in(&cleared), "second");
         let line_back = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);

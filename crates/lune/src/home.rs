@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
@@ -16,7 +17,6 @@ use unicode_width::UnicodeWidthStr as _;
 
 use crate::ask::{self, Ask};
 use crate::cadence::Cadence;
-use crate::host::Events;
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
@@ -69,19 +69,39 @@ enum Next {
     At(Instant),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HomeId(NonZeroU64);
+
+impl HomeId {
+    #[must_use]
+    fn next(previous: Option<HomeId>) -> HomeId {
+        let id = match previous {
+            None => NonZeroU64::MIN,
+            Some(prev) => prev.0.checked_add(1).expect("home ids do not wrap"),
+        };
+        HomeId(id)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn of(number: u64) -> HomeId {
+        HomeId(NonZeroU64::new(number).expect("test home id is non-zero"))
+    }
+}
+
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
     reason = "a home holds one, which goes from Not to As once"
 )]
 enum Named {
-    Not { asks: u64 },
+    Not { asks: ask::AskId },
     As { name: String, dir: Dir, ask: Ask },
 }
 
 #[derive(Debug)]
 pub struct Home {
-    number: u64,
+    number: HomeId,
     on: Machine,
     project: ProjectId,
     named: Named,
@@ -96,8 +116,15 @@ pub struct Key {
     pub project: ProjectId,
 }
 
+#[derive(Debug)]
+pub enum Keyed {
+    Nothing,
+    Send(ask::Pending),
+    Cancel(ask::TurnId),
+}
+
 impl Home {
-    pub fn new(number: u64, asks: u64, on: Machine, project: ProjectId) -> Home {
+    pub fn new(number: HomeId, asks: ask::AskId, on: Machine, project: ProjectId) -> Home {
         Home {
             number,
             on,
@@ -109,7 +136,7 @@ impl Home {
         }
     }
 
-    pub fn number(&self) -> u64 {
+    pub fn number(&self) -> HomeId {
         self.number
     }
 
@@ -128,7 +155,7 @@ impl Home {
         }
     }
 
-    pub fn ask_numbered(&mut self, number: u64) -> Option<&mut Ask> {
+    pub fn ask_numbered(&mut self, number: ask::AskId) -> Option<&mut Ask> {
         match &mut self.named {
             Named::As { ask, .. } if ask.number() == number => Some(ask),
             Named::As { .. } | Named::Not { .. } => None,
@@ -276,39 +303,68 @@ impl Home {
             .collect()
     }
 
-    pub fn key(&mut self, key: &KeyEvent, asks: &mut u64, picked: Harness, events: &Events) {
+    pub fn key(
+        &mut self,
+        key: &KeyEvent,
+        asks: &mut Option<ask::AskId>,
+        turns: &mut Option<ask::TurnId>,
+        picked: Harness,
+    ) -> Keyed {
         let bare = key.modifiers.is_empty();
         match key.code {
-            KeyCode::Up if bare => self.step_up(),
-            KeyCode::Down if bare => self.step_down(),
+            KeyCode::Up if bare => {
+                self.step_up();
+                Keyed::Nothing
+            }
+            KeyCode::Down if bare => {
+                self.step_down();
+                Keyed::Nothing
+            }
             KeyCode::Tab if bare => {
                 self.mark();
                 self.step_down();
+                Keyed::Nothing
             }
             KeyCode::BackTab if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() => {
                 self.mark();
                 self.step_up();
+                Keyed::Nothing
             }
-            _ => self.prompt(key, asks, picked, events),
+            _ => self.prompt(key, asks, turns, picked),
         }
     }
 
-    fn prompt(&mut self, key: &KeyEvent, asks: &mut u64, picked: Harness, events: &Events) {
+    fn prompt(
+        &mut self,
+        key: &KeyEvent,
+        asks: &mut Option<ask::AskId>,
+        turns: &mut Option<ask::TurnId>,
+        picked: Harness,
+    ) -> Keyed {
         let Named::As { name, dir, ask } = &mut self.named else {
-            return;
+            return Keyed::Nothing;
         };
-        match ask.key(key) {
-            ask::Keyed::Send => ask.send(self.marked.clone(), picked, events),
-            ask::Keyed::Close | ask::Keyed::Interrupt if ask.turning() => {
-                *asks += 1;
-                ask.stop(*asks);
+        match (ask.key(key), ask.turning_turn()) {
+            (ask::Keyed::Send, _) => ask
+                .prepare_turn(turns, self.marked.clone(), picked)
+                .map_or(Keyed::Nothing, Keyed::Send),
+            (ask::Keyed::Close | ask::Keyed::Interrupt, Some(stopped_turn)) => {
+                let stopped = ask.number();
+                let next = ask::AskId::next(*asks);
+                *asks = Some(next);
+                ask.stop(next);
+                assert!(ask.number() > stopped, "stopping advances the ask number");
+                assert!(!ask.turning(), "stopping clears the active turn");
+                Keyed::Cancel(stopped_turn)
             }
-            ask::Keyed::Nothing | ask::Keyed::Interrupt => {}
-            ask::Keyed::Close => {
-                *asks += 1;
-                *ask = Ask::homed(*asks, &self.on, dir, name);
+            (ask::Keyed::Close, None) => {
+                let next = ask::AskId::next(*asks);
+                *asks = Some(next);
+                *ask = Ask::homed(next, &self.on, dir, name);
                 self.marked.clear();
+                Keyed::Nothing
             }
+            (ask::Keyed::Nothing | ask::Keyed::Interrupt, _) => Keyed::Nothing,
         }
     }
 
@@ -342,7 +398,14 @@ impl Home {
     }
 
     pub fn turning(&self) -> bool {
-        matches!(&self.named, Named::As { ask, .. } if ask.turning())
+        self.turning_ask_turn().is_some()
+    }
+
+    pub fn turning_ask_turn(&self) -> Option<ask::TurnId> {
+        match &self.named {
+            Named::As { ask, .. } => ask.turning_turn(),
+            Named::Not { .. } => None,
+        }
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent) -> ask::Mouse {
@@ -581,12 +644,12 @@ struct Held {
 pub struct Homes {
     held: HashMap<Key, Held>,
     shown: u64,
-    made: u64,
+    made: Option<HomeId>,
 }
 
 impl Homes {
     #[must_use]
-    pub fn show(&mut self, key: &Key, make: impl FnOnce(u64) -> Home) -> Option<Home> {
+    pub fn show(&mut self, key: &Key, make: impl FnOnce(HomeId) -> Home) -> Option<Home> {
         self.shown += 1;
         if let Some(held) = self.held.get_mut(key) {
             held.shown = self.shown;
@@ -597,8 +660,9 @@ impl Homes {
             "lune keeps so many homes at most"
         );
         let dropped = (self.held.len() == KEPT_MAX).then(|| self.make_room());
-        self.made += 1;
-        let home = make(self.made);
+        let number = HomeId::next(self.made);
+        self.made = Some(number);
+        let home = make(number);
         assert_eq!(
             home.which(),
             *key,
@@ -640,8 +704,18 @@ impl Homes {
         &mut held.home
     }
 
-    pub fn forget(&mut self, gone: impl Fn(&Home) -> bool) {
-        self.held.retain(|_, held| !gone(&held.home));
+    #[must_use]
+    pub fn forget(&mut self, gone: impl Fn(&Home) -> bool) -> Vec<Home> {
+        let forgotten: Vec<Home> = self
+            .held
+            .extract_if(|_, held| gone(&held.home))
+            .map(|(_, held)| held.home)
+            .collect();
+        assert!(
+            forgotten.len() <= KEPT_MAX,
+            "at most {KEPT_MAX} kept homes can be forgotten"
+        );
+        forgotten
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Home> {
@@ -785,29 +859,34 @@ mod tests {
     }
 
     fn home() -> Home {
-        let mut home = Home::new(1, 1, Machine::Local, ProjectId::of(3).unwrap());
+        let mut home = Home::new(
+            HomeId::of(1),
+            ask::AskId::of(1),
+            Machine::Local,
+            ProjectId::of(3).unwrap(),
+        );
         let _ = home.named("lune", &Dir::parse("/w/lune").unwrap());
         home
     }
 
     fn press(home: &mut Home, code: KeyCode) {
-        let (events, _heard) = crate::host::events();
-        let mut asks = 1;
-        home.key(
+        let mut asks = Some(ask::AskId::of(1));
+        let mut turns = None;
+        let _ = home.key(
             &KeyEvent::from(code),
             &mut asks,
+            &mut turns,
             Harness::ClaudeCode,
-            &events,
         );
     }
 
-    fn start_over(home: &mut Home, asks: &mut u64) {
-        let (events, _heard) = crate::host::events();
-        home.key(
+    fn start_over(home: &mut Home, asks: &mut Option<ask::AskId>) {
+        let mut turns = None;
+        let _ = home.key(
             &KeyEvent::from(KeyCode::Esc),
             asks,
+            &mut turns,
             Harness::ClaudeCode,
-            &events,
         );
     }
 
@@ -1064,9 +1143,14 @@ mod tests {
 
     #[test]
     fn a_home_takes_no_prompt_until_it_knows_its_project_s_folder() {
-        let mut home = Home::new(1, 1, Machine::Local, ProjectId::of(3).unwrap());
+        let mut home = Home::new(
+            HomeId::of(1),
+            ask::AskId::of(1),
+            Machine::Local,
+            ProjectId::of(3).unwrap(),
+        );
         assert_eq!(
-            (home.known(), home.ask_numbered(1).is_some()),
+            (home.known(), home.ask_numbered(ask::AskId::of(1)).is_some()),
             (false, false)
         );
         for typed in "go".chars() {
@@ -1087,9 +1171,12 @@ mod tests {
             "and no prompt shows: {unnamed:?}"
         );
         let _ = home.named("lune", &Dir::parse("/w/lune").unwrap());
-        assert_eq!((home.known(), home.ask_numbered(1).is_some()), (true, true));
+        assert_eq!(
+            (home.known(), home.ask_numbered(ask::AskId::of(1)).is_some()),
+            (true, true)
+        );
         assert!(
-            home.ask_numbered(2).is_none(),
+            home.ask_numbered(ask::AskId::of(2)).is_none(),
             "a prompt is heard only by its own number"
         );
         let named = shown(&mut home, 60, 14);
@@ -1108,7 +1195,8 @@ mod tests {
             on: Machine::Local,
             project: of(id),
         };
-        let made = |id: u64| move |number| Home::new(number, number, Machine::Local, of(id));
+        let made =
+            |id: u64| move |number| Home::new(number, ask::AskId::of(id), Machine::Local, of(id));
         let mut homes = Homes::default();
         for id in 1..=u64::try_from(KEPT_MAX).unwrap() {
             assert!(
@@ -1118,21 +1206,23 @@ mod tests {
         }
         let again = homes.show(&key(1), |_| panic!("a held home is shown again, not made"));
         assert!(again.is_none());
-        assert_eq!(homes.shown(&key(1)).number(), 1);
+        assert_eq!(homes.shown(&key(1)).number(), HomeId::of(1));
         let dropped = homes.show(&key(17), made(17));
         assert_eq!(
             dropped.map(|home| home.number()),
-            Some(2),
+            Some(HomeId::of(2)),
             "1 was shown since, so 2 is the oldest"
         );
-        assert_eq!(homes.shown(&key(17)).number(), 17);
-        homes.forget(|home| home.project() == of(3));
+        assert_eq!(homes.shown(&key(17)).number(), HomeId::of(17));
+        let forgotten = homes.forget(|home| home.project() == of(3));
+        assert_eq!(forgotten.len(), 1);
+        assert_eq!(forgotten[0].project(), of(3));
         let far = Key {
             on: Machine::Remote("nixos".parse().unwrap()),
             project: of(3),
         };
         let dropped = homes.show(&far, |number| {
-            Home::new(number, number, far.on.clone(), far.project)
+            Home::new(number, ask::AskId::of(18), far.on.clone(), far.project)
         });
         assert!(dropped.is_none(), "the forgotten home made room");
         assert_eq!(
@@ -1149,25 +1239,32 @@ mod tests {
         home.listed(Ok(listed()), now);
         press(&mut home, KeyCode::Tab);
         press(&mut home, KeyCode::Char('x'));
-        let mut asks = 1;
-        let (events, _heard) = crate::host::events();
+        let mut asks = Some(ask::AskId::of(1));
+        let mut turns = None;
         let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        home.key(&interrupt, &mut asks, Harness::ClaudeCode, &events);
+        let _ = home.key(&interrupt, &mut asks, &mut turns, Harness::ClaudeCode);
         assert_eq!(
             (asks, home.marked.iter().count()),
-            (1, 1),
+            (Some(ask::AskId::of(1)), 1),
             "Ctrl c stops a turn, and there is none"
         );
-        assert!(home.ask_numbered(1).is_some());
+        assert!(home.ask_numbered(ask::AskId::of(1)).is_some());
         assert!(
             shown(&mut home, 60, 14).contains(
                 &"│ › x_                                                     │".to_owned()
             )
         );
         start_over(&mut home, &mut asks);
-        assert_eq!(asks, 2, "a new talk takes the next number");
+        assert_eq!(
+            asks,
+            Some(ask::AskId::of(2)),
+            "a new talk takes the next number"
+        );
         assert_eq!(home.marked, Marked::default());
-        assert!(home.ask_numbered(1).is_none() && home.ask_numbered(2).is_some());
+        assert!(
+            home.ask_numbered(ask::AskId::of(1)).is_none()
+                && home.ask_numbered(ask::AskId::of(2)).is_some()
+        );
         assert!(
             shown(&mut home, 60, 14).contains(
                 &"│ › _                                                      │".to_owned()
@@ -1186,12 +1283,15 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         let mut home = home();
-        let asked = home.ask_numbered(1).expect("named home holds ask");
-        asked.in_a_turn(Harness::ClaudeCode, None);
-        asked.heard(ask::Heard::Step(luned::asks::Step::Said(
-            "Ready to merge #524.".to_owned(),
-        )));
-        asked.heard(ask::Heard::Ended(Ok(())));
+        let asked = home
+            .ask_numbered(ask::AskId::of(1))
+            .expect("named home holds ask");
+        let turn = asked.in_a_turn(Harness::ClaudeCode, None);
+        asked.heard(
+            turn,
+            ask::Heard::Step(luned::asks::Step::Said("Ready to merge #524.".to_owned())),
+        );
+        asked.heard(turn, ask::Heard::Ended(Ok(())));
         let area = Rect::new(10, 0, 50, 16);
         let mut buffer = Buffer::empty(area);
         home.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);

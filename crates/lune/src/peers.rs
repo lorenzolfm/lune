@@ -1133,14 +1133,14 @@ mod tests {
         assert_eq!(read, [FromHolder::Clicked(key(41))]);
     }
 
-    fn next(heard: &Receiver<Event>) -> (u64, Peered) {
+    fn next(heard: &crate::host::Heard) -> (u64, Peered) {
         next_within(Patience::begun(), heard)
     }
 
-    fn next_within(patience: Patience, heard: &Receiver<Event>) -> (u64, Peered) {
-        patience.heard_first(
+    fn next_within(patience: Patience, heard: &crate::host::Heard) -> (u64, Peered) {
+        heard.wait_first(
+            patience,
             "the lune holding the lock hears it",
-            heard,
             |event| match event {
                 Event::Peers(Heard::Peer(number, peered)) => Some((number, peered)),
                 _ => None,
@@ -1155,8 +1155,8 @@ mod tests {
         }
     }
 
-    fn clicked(heard: &Receiver<Event>) -> Key {
-        Patience::begun().heard_first("a click", heard, a_click)
+    fn clicked(heard: &crate::host::Heard) -> Key {
+        heard.wait_first(Patience::begun(), "a click", a_click)
     }
 
     #[test]
@@ -1182,11 +1182,10 @@ mod tests {
         assert_eq!(clicked(&heard_clicks), far(7));
         let far_going = going(Some(9), Some("me@my-vps"));
         assert!(peers.hand_goes(&far_going));
-        let gone =
-            Patience::begun().heard_first("where to go", &heard_clicks, |event| match event {
-                Event::Goes(going) => Some(going),
-                _ => None,
-            });
+        let gone = heard_clicks.wait_first(Patience::begun(), "where to go", |event| match event {
+            Event::Goes(going) => Some(going),
+            _ => None,
+        });
         assert_eq!(
             gone, far_going,
             "the tray's click goes to the window seen last"
@@ -1253,7 +1252,7 @@ mod tests {
         );
     }
 
-    fn hear_until(heard: &Receiver<Event>, peers: &mut Peers, done: impl Fn(&Peers) -> bool) {
+    fn hear_until(heard: &crate::host::Heard, peers: &mut Peers, done: impl Fn(&Peers) -> bool) {
         let patience = Patience::begun();
         while !done(peers) {
             let (number, peered) = next_within(patience, heard);
@@ -1262,10 +1261,10 @@ mod tests {
     }
 
     #[cfg(feature = "voice")]
-    fn next_voice_within(patience: Patience, heard: &Receiver<Event>) -> (u64, VoicePeered) {
-        patience.heard_first(
+    fn next_voice_within(patience: Patience, heard: &crate::host::Heard) -> (u64, VoicePeered) {
+        heard.wait_first(
+            patience,
             "the lune holding the voice lock hears it",
-            heard,
             |event| match event {
                 Event::VoicePeers(VoiceHeard::Peer(_, number, peered)) => Some((number, peered)),
                 _ => None,
@@ -1275,7 +1274,7 @@ mod tests {
 
     #[cfg(feature = "voice")]
     fn hear_voice_until(
-        heard: &Receiver<Event>,
+        heard: &crate::host::Heard,
         peers: &mut VoicePeers,
         done: impl Fn(&VoicePeers) -> bool,
     ) {
@@ -1302,7 +1301,7 @@ mod tests {
         let reaching = VoiceReaching::to(voiced(), socket, clicks.to_loop());
         reaching.stopped();
         let stops = |event| matches!(event, Event::StopAloud(_)).then_some(());
-        let () = Patience::begun().heard_first("the key that stops", &heard, stops);
+        let () = heard.wait_first(Patience::begun(), "the key that stops", stops);
     }
 
     #[cfg(feature = "voice")]
@@ -1320,21 +1319,21 @@ mod tests {
             Event::ReadBrief { brief, .. } => Some(brief),
             _ => None,
         };
-        let read = Patience::begun().heard_first("the brief", &heard, briefs);
+        let read = heard.wait_first(Patience::begun(), "the brief", briefs);
         assert_eq!(read, brief);
     }
 
     #[cfg(feature = "voice")]
-    fn note(heard: &Receiver<Event>) -> String {
-        Patience::begun().heard_first("it says why", heard, |event| match event {
+    fn note(heard: &crate::host::Heard) -> String {
+        heard.wait_first(Patience::begun(), "it says why", |event| match event {
             Event::Notice(_, note) => Some(note.into()),
             _ => None,
         })
     }
 
     #[cfg(feature = "voice")]
-    fn standing(heard: &Receiver<Event>) -> Standing {
-        Patience::begun().heard_first("it says why", heard, |event| match event {
+    fn standing(heard: &crate::host::Heard) -> Standing {
+        heard.wait_first(Patience::begun(), "it says why", |event| match event {
             Event::Standing(standing) => Some(standing),
             _ => None,
         })
@@ -1362,7 +1361,7 @@ mod tests {
     }
 
     #[cfg(feature = "voice")]
-    fn voice_came(heard: &Receiver<Event>, peers: &mut VoicePeers) -> u64 {
+    fn voice_came(heard: &crate::host::Heard, peers: &mut VoicePeers) -> u64 {
         let patience = Patience::begun();
         loop {
             let (number, peered) = next_voice_within(patience, heard);
@@ -1375,11 +1374,15 @@ mod tests {
     }
 
     #[cfg(feature = "voice")]
-    fn read_aloud(heard: &Receiver<Event>) -> (u64, String) {
-        Patience::begun().heard_first("what to read aloud", heard, |event| match event {
-            Event::ReadAloud { from, selected, .. } => Some((from, selected)),
-            _ => None,
-        })
+    fn read_aloud(heard: &crate::host::Heard) -> (u64, String) {
+        heard.wait_first(
+            Patience::begun(),
+            "what to read aloud",
+            |event| match event {
+                Event::ReadAloud { from, selected, .. } => Some((from, selected)),
+                _ => None,
+            },
+        )
     }
 
     #[cfg(feature = "voice")]
@@ -1458,11 +1461,11 @@ mod tests {
         let (events, heard) = crate::host::events();
         let taking = path.to_owned();
         thread::spawn(move || take(&taking, &events.to_loop()));
-        let waits = lune_waits::heard("it finds the lock held", &heard);
+        let waits = heard.wait("it finds the lock held");
         assert!(matches!(waits, Event::Peers(Heard::Peering(_))));
         change();
         drop(another);
-        match lune_waits::heard("it comes to hold the lock", &heard) {
+        match heard.wait("it comes to hold the lock") {
             Event::Peers(Heard::Holding(held)) => held,
             _ => panic!("it holds the lock"),
         }
@@ -1488,17 +1491,14 @@ mod tests {
         thread::spawn(move || take(&taking, &events.to_loop()));
         assert!(
             matches!(
-                lune_waits::heard("a second lune waits behind the remade lock", &second_heard),
+                second_heard.wait("a second lune waits behind the remade lock"),
                 Event::Peers(Heard::Peering(_))
             ),
             "remaking the folder keeps single-holder exclusion"
         );
         drop(held);
         assert!(matches!(
-            lune_waits::heard(
-                "the second lune takes the lock once released",
-                &second_heard
-            ),
+            second_heard.wait("the second lune takes the lock once released"),
             Event::Peers(Heard::Holding(Held::Folder(_, _)))
         ));
 
@@ -1612,7 +1612,7 @@ mod tests {
 
         let (events, heard) = crate::host::events();
         take_voice(voiced(), &folder, &events.to_loop()).expect("voice lock succeeds");
-        let event = lune_waits::heard("it holds the voice lock", &heard);
+        let event = heard.wait("it holds the voice lock");
         assert!(
             matches!(
                 event,
@@ -1630,7 +1630,7 @@ mod tests {
         listen(&folder.path().join(SOCKET), events.to_loop()).expect("it listens");
         let far = going(Some(9), Some("me@my-vps"));
         go(folder.path(), &far).expect("it is told");
-        let gone = Patience::begun().heard_first("where to go", &heard, |event| match event {
+        let gone = heard.wait_first(Patience::begun(), "where to go", |event| match event {
             Event::Goes(going) => Some(going),
             _ => None,
         });

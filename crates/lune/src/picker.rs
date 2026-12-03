@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -30,7 +31,7 @@ use crate::attached;
 use crate::cadence::Cadence;
 use crate::close::{self, Act, Plan};
 use crate::fuzzy::{Fuzzy, Score, SingleLine, Typos};
-use crate::host::{Event, Events};
+use crate::host::{Event, Events, NO_LUNED};
 use crate::machines::Machine;
 use crate::menu::{
     self, Chain, ChainOffer, ChainTarget, Context, Done, Focus, Hint, Origin, ProjectQuery, Prompt,
@@ -443,7 +444,7 @@ pub enum Ask {
     },
 }
 
-fn refused_heard(ask: Ask, why: String) -> Heard {
+pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
     match ask {
         Ask::Peek { on, project, asked } => Heard::Peek {
             on,
@@ -474,7 +475,23 @@ fn refused_heard(ask: Ask, why: String) -> Heard {
     }
 }
 
-pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Option<Heard> {
+pub fn ask(
+    number: u64,
+    ask: Ask,
+    projected: &Projected,
+    luned: Option<&Path>,
+    events: &Events,
+) -> Option<Heard> {
+    if matches!(
+        ask,
+        Ask::Repositories { .. }
+            | Ask::GitHubRepositories { .. }
+            | Ask::List { .. }
+            | Ask::Skills { .. }
+    ) && luned.is_none()
+    {
+        return Some(refused_heard(ask, NO_LUNED.to_owned()));
+    }
     let slot = match crate::jobs::try_slot() {
         Ok(slot) => slot,
         Err(busy) => return Some(refused_heard(ask, busy.to_string())),
@@ -497,32 +514,52 @@ pub fn ask(number: u64, ask: Ask, projected: &Projected, events: &Events) -> Opt
                 }
             })
         }
-        Ask::Repositories { on, ask } => Box::new(move || {
-            let found = Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.repositories());
-            Heard::Repositories { on, ask, found }
-        }),
-        Ask::GitHubRepositories { on, ask } => Box::new(move || {
-            let found =
-                Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.github_repositories());
-            Heard::GitHubRepositories { on, ask, found }
-        }),
-        Ask::List { on, path } => Box::new(move || {
-            let listed = Luned::on(&on, reach::ANSWER).and_then(|mut luned| luned.contents(&path));
-            Heard::Listed { on, path, listed }
-        }),
+        Ask::Repositories { on, ask } => {
+            let luned = luned
+                .expect("repositories ask requires a luned folder")
+                .to_owned();
+            Box::new(move || {
+                let found = Luned::at(&luned, &on, reach::ANSWER)
+                    .and_then(|mut luned| luned.repositories());
+                Heard::Repositories { on, ask, found }
+            })
+        }
+        Ask::GitHubRepositories { on, ask } => {
+            let luned = luned
+                .expect("GitHub repositories ask requires a luned folder")
+                .to_owned();
+            Box::new(move || {
+                let found = Luned::at(&luned, &on, reach::ANSWER)
+                    .and_then(|mut luned| luned.github_repositories());
+                Heard::GitHubRepositories { on, ask, found }
+            })
+        }
+        Ask::List { on, path } => {
+            let luned = luned.expect("list ask requires a luned folder").to_owned();
+            Box::new(move || {
+                let listed = Luned::at(&luned, &on, reach::ANSWER)
+                    .and_then(|mut luned| luned.contents(&path));
+                Heard::Listed { on, path, listed }
+            })
+        }
         Ask::Skills {
             on,
             dir,
             agent,
             ask: ask_id,
-        } => Box::new(move || {
-            let skills = skills::read(&on, &dir, agent);
-            Heard::Skills {
-                agent,
-                ask: ask_id,
-                skills,
-            }
-        }),
+        } => {
+            let luned = luned
+                .expect("skills ask requires a luned folder")
+                .to_owned();
+            Box::new(move || {
+                let skills = skills::read(&luned, &on, &dir, agent);
+                Heard::Skills {
+                    agent,
+                    ask: ask_id,
+                    skills,
+                }
+            })
+        }
     };
     slot.run_due(
         events,
@@ -7233,8 +7270,8 @@ mod tests {
 
     fn asked(ask: Ask, projected: &Projected) -> Heard {
         let (events, heard) = crate::host::events();
-        super::ask(1, ask, projected, &events);
-        match lune_waits::heard("the picker's ask", &heard) {
+        super::ask(1, ask, projected, None, &events);
+        match heard.wait("the picker's ask") {
             Event::Picker { number: 1, heard } => heard,
             _ => panic!("the picker hears another event"),
         }
