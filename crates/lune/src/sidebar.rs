@@ -691,6 +691,52 @@ impl SpinnerFrame {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveMark {
+    Waiting,
+    Idle,
+    Busy,
+    Error,
+    Shell,
+    Other(char),
+    Unreported,
+}
+
+impl LiveMark {
+    fn of(agent: &Agent) -> Self {
+        match AgentStatus::of_api(agent) {
+            AgentStatus::Blocked { .. } => LiveMark::Waiting,
+            AgentStatus::Idle | AgentStatus::Stopped | AgentStatus::Done { .. } => LiveMark::Idle,
+            AgentStatus::Working => LiveMark::Busy,
+            AgentStatus::Error { .. } => LiveMark::Error,
+            AgentStatus::Shell => LiveMark::Shell,
+            AgentStatus::Other(word) => {
+                initial(word.as_str()).map_or(LiveMark::Unreported, LiveMark::Other)
+            }
+            AgentStatus::Unreported => LiveMark::Unreported,
+        }
+    }
+
+    #[must_use]
+    pub fn glyph(self, spinner_frame: SpinnerFrame) -> (String, Style) {
+        Mark::from(self).glyph(spinner_frame)
+    }
+}
+
+impl From<LiveMark> for Mark {
+    fn from(mark: LiveMark) -> Self {
+        match mark {
+            LiveMark::Waiting => Mark::Waiting,
+            LiveMark::Idle => Mark::Idle,
+            LiveMark::Busy => Mark::Busy,
+            LiveMark::Error => Mark::Error,
+            LiveMark::Shell => Mark::Shell,
+            LiveMark::Other(letter) => Mark::Other(letter),
+            LiveMark::Unreported => Mark::Unreported,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mark {
     Waiting,
@@ -708,17 +754,7 @@ pub enum Mark {
 
 impl Mark {
     fn of(agent: &Agent) -> Self {
-        match AgentStatus::of_api(agent) {
-            AgentStatus::Blocked { .. } => Mark::Waiting,
-            AgentStatus::Idle | AgentStatus::Stopped | AgentStatus::Done { .. } => Mark::Idle,
-            AgentStatus::Working => Mark::Busy,
-            AgentStatus::Error { .. } => Mark::Error,
-            AgentStatus::Shell => Mark::Shell,
-            AgentStatus::Other(word) => {
-                initial(word.as_str()).map_or(Mark::Unreported, Mark::Other)
-            }
-            AgentStatus::Unreported => Mark::Unreported,
-        }
+        LiveMark::of(agent).into()
     }
 
     fn is_news(&self) -> bool {
@@ -809,6 +845,124 @@ fn initial(word: &str) -> Option<char> {
     (initial.width() == Some(MARK)).then_some(initial)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveShellMark {
+    Busy,
+    Waiting,
+}
+
+impl From<ActiveShellMark> for LiveMark {
+    fn from(mark: ActiveShellMark) -> Self {
+        match mark {
+            ActiveShellMark::Busy => LiveMark::Busy,
+            ActiveShellMark::Waiting => LiveMark::Waiting,
+        }
+    }
+}
+
+impl From<ActiveShellMark> for Mark {
+    fn from(mark: ActiveShellMark) -> Self {
+        LiveMark::from(mark).into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndedShellMark {
+    Passed,
+    Failed,
+    Ran,
+}
+
+impl From<EndedShellMark> for Mark {
+    fn from(mark: EndedShellMark) -> Self {
+        match mark {
+            EndedShellMark::Passed => Mark::Passed,
+            EndedShellMark::Failed => Mark::Failed,
+            EndedShellMark::Ran => Mark::Ran,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellMark {
+    Active {
+        mark: ActiveShellMark,
+        since: SystemTime,
+    },
+    Ended {
+        mark: EndedShellMark,
+        at: SystemTime,
+    },
+}
+
+impl ShellMark {
+    fn of_active(
+        doing: &Doing,
+        now: SystemTime,
+    ) -> Option<(ActiveShellMark, SystemTime, Option<String>)> {
+        let Doing::Going {
+            command,
+            since,
+            front,
+        } = doing
+        else {
+            return None;
+        };
+        let since = end_of_second(*since)?;
+        if now < since.checked_add(LONG)? {
+            return None;
+        }
+        let mark = match front {
+            Front::Working => ActiveShellMark::Busy,
+            Front::Asking => ActiveShellMark::Waiting,
+            Front::Interactive => return None,
+        };
+        let command = command.as_ref().map(|command| command.as_str().to_owned());
+        Some((mark, since, command))
+    }
+
+    fn of(doing: &Doing, now: SystemTime) -> Option<(Self, Option<String>)> {
+        if let Some((mark, since, command)) = Self::of_active(doing, now) {
+            return Some((Self::Active { mark, since }, command));
+        }
+        let Doing::Ended {
+            command,
+            at,
+            ending,
+            took,
+        } = doing
+        else {
+            return None;
+        };
+        if *took < LONG {
+            return None;
+        }
+        let mark = match ending {
+            Some(Ending::Exited(0)) => EndedShellMark::Passed,
+            Some(Ending::Exited(_)) => EndedShellMark::Failed,
+            Some(Ending::Resumed) | None => EndedShellMark::Ran,
+        };
+        let at = end_of_second(*at)?;
+        let command = command.as_ref().map(|command| command.as_str().to_owned());
+        Some((Self::Ended { mark, at }, command))
+    }
+}
+
+#[derive(Debug)]
+struct InvalidStatusSince;
+
+fn parse_status_since(agent: &Agent) -> Result<Option<SystemTime>, InvalidStatusSince> {
+    let Some(at) = agent.status_since else {
+        return Ok(None);
+    };
+    if at.seconds < 0 || !(0..1_000_000_000).contains(&at.nanos) {
+        return Err(InvalidStatusSince);
+    }
+    SystemTime::try_from(at)
+        .map(Some)
+        .map_err(|_| InvalidStatusSince)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Marked {
     mark: Mark,
@@ -817,63 +971,10 @@ struct Marked {
 
 impl Marked {
     fn of(agent: &Agent) -> Self {
-        let since = agent.status_since.and_then(|at| at.try_into().ok());
+        let since = parse_status_since(agent).ok().flatten();
         Marked {
             mark: Mark::of(agent),
             since,
-        }
-    }
-
-    fn of_shell(doing: &Doing, now: SystemTime) -> Option<(Self, Option<String>)> {
-        let (mark, since, command) = match doing {
-            Doing::Going {
-                command,
-                since,
-                front,
-            } => {
-                let since = end_of_second(*since)?;
-                if now < since.checked_add(LONG)? {
-                    return None;
-                }
-                let mark = match front {
-                    Front::Working => Mark::Busy,
-                    Front::Asking => Mark::Waiting,
-                    Front::Interactive => return None,
-                };
-                (mark, since, command)
-            }
-            Doing::Ended {
-                command,
-                at,
-                ending,
-                took,
-            } => {
-                if *took < LONG {
-                    return None;
-                }
-                let mark = match ending {
-                    Some(Ending::Exited(0)) => Mark::Passed,
-                    Some(Ending::Exited(_)) => Mark::Failed,
-                    Some(Ending::Resumed) | None => Mark::Ran,
-                };
-                (mark, end_of_second(*at)?, command)
-            }
-            Doing::Stopped { .. } | Doing::Ready => return None,
-        };
-        let command = command.as_ref().map(|command| command.as_str().to_owned());
-        Some((
-            Marked {
-                mark,
-                since: Some(since),
-            },
-            command,
-        ))
-    }
-
-    fn ended(&self) -> Option<SystemTime> {
-        match self.mark {
-            Mark::Passed | Mark::Failed | Mark::Ran => self.since,
-            _ => None,
         }
     }
 }
@@ -1290,6 +1391,14 @@ impl Attached<github::IssueNumber> {
     }
 }
 
+#[must_use]
+pub const fn issue_colour(state: IssueState) -> Color {
+    match state {
+        IssueState::Open => moonlight::GREEN,
+        IssueState::Closed => moonlight::MAUVE,
+    }
+}
+
 impl IssueNumbered {
     fn of(issue: &Issue) -> IssueNumbered {
         IssueNumbered {
@@ -1300,10 +1409,7 @@ impl IssueNumbered {
     }
 
     fn colour(&self) -> Color {
-        match self.state {
-            IssueState::Open => moonlight::GREEN,
-            IssueState::Closed => moonlight::MAUVE,
-        }
+        issue_colour(self.state)
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
@@ -5124,6 +5230,17 @@ impl SidebarState {
             {
                 self.anomalies.say(anomaly_note(&machine, &why));
             }
+            if let Some(heard) = &heard {
+                let unreadable = heard
+                    .agents
+                    .iter()
+                    .filter(|agent| parse_status_since(agent).is_err())
+                    .count();
+                if unreadable > 0 {
+                    let why = format!("agent status_since dropped: {unreadable} unreadable");
+                    self.anomalies.say(anomaly_note(&machine, &why));
+                }
+            }
             if projects.is_empty() {
                 if finder.is_none() {
                     rows.push(Row::Machine {
@@ -5200,14 +5317,30 @@ impl SidebarState {
                         if let Some(long) = long_at(doing).filter(|long| *long > now) {
                             due = Some(due.map_or(long, |due| due.min(long)));
                         }
-                        let mut shell = Marked::of_shell(doing, now);
-                        let ended = shell.as_ref().and_then(|(shell, _)| shell.ended());
-                        if let Some(ended) = ended {
-                            finished.insert((machine.clone(), key), ended);
-                            if here || !self.news.is_new(key, Some(ended)) {
-                                shell = None;
-                            }
-                        }
+                        let shell =
+                            ShellMark::of(doing, now).and_then(|(shell, command)| match shell {
+                                ShellMark::Active { mark, since } => Some((
+                                    Marked {
+                                        mark: mark.into(),
+                                        since: Some(since),
+                                    },
+                                    command,
+                                )),
+                                ShellMark::Ended { mark, at } => {
+                                    finished.insert((machine.clone(), key), at);
+                                    if here || !self.news.is_new(key, Some(at)) {
+                                        None
+                                    } else {
+                                        Some((
+                                            Marked {
+                                                mark: mark.into(),
+                                                since: Some(at),
+                                            },
+                                            command,
+                                        ))
+                                    }
+                                }
+                            });
                         let (marked, ran) = shell.unzip();
                         let ran = ran.flatten().filter(|command| !command.trim().is_empty());
                         let label = ran.unwrap_or_else(|| label(None, terminal));
@@ -7709,7 +7842,7 @@ impl SidebarState {
                         view: view.key,
                         name: label(Some(agent), view),
                         status: status_word(agent),
-                        since: agent.status_since.and_then(|at| at.try_into().ok()),
+                        since: parse_status_since(agent).ok().flatten(),
                         branch,
                         cwd: cwd.to_owned(),
                         transcript: transcript(agent),
@@ -9311,12 +9444,22 @@ fn build_worktree_status(
                 stale,
             }
         });
+    let issue = co
+        .as_ref()
+        .and_then(|checkout| checkout.issue.as_ref())
+        .map(|issue| statusbar::IssueInfo {
+            number: issue.number.number,
+            repository: issue.number.repository.clone(),
+            state: issue.state,
+            others: issue.others,
+        });
     statusbar::WorktreeInfo {
         name: worktree.name.as_str().to_owned(),
         branch,
         git_status,
         changed,
         pull_request,
+        issue,
         missing: worktree.seen == projects::Seen::Missing,
     }
 }
@@ -9363,7 +9506,10 @@ fn build_view_status(
                 let view_label = label(Some(agent), terminal);
                 let telemetry = agent.parsed_telemetry();
                 return Some(statusbar::ViewInfo {
-                    mark: Some(Mark::of(agent)),
+                    marked: Some(statusbar::ViewMarked {
+                        mark: LiveMark::of(agent),
+                        since: parse_status_since(agent).ok().flatten(),
+                    }),
                     icon,
                     label: view_label,
                     harness,
@@ -9371,13 +9517,20 @@ fn build_view_status(
                 });
             }
             let shell = match &terminal.told {
-                Told::Doing(doing) => {
-                    Marked::of_shell(doing, wall).filter(|(marked, _)| marked.ended().is_none())
-                }
+                Told::Doing(doing) => ShellMark::of_active(doing, wall),
                 Told::Unhooked | Told::Unread => None,
             };
-            let (marked, ran) = shell.unzip();
-            let ran = ran.flatten().filter(|cmd| !cmd.trim().is_empty());
+            let (marked, ran) = match shell {
+                Some((mark, since, ran)) => (
+                    Some(statusbar::ViewMarked {
+                        mark: mark.into(),
+                        since: Some(since),
+                    }),
+                    ran,
+                ),
+                None => (None, None),
+            };
+            let ran = ran.filter(|cmd| !cmd.trim().is_empty());
             let view_label = ran.unwrap_or_else(|| label(None, terminal));
             let icon = terminal
                 .command
@@ -9385,7 +9538,7 @@ fn build_view_status(
                 .and_then(icons::program)
                 .and_then(icons::of);
             Some(statusbar::ViewInfo {
-                mark: marked.map(|marked| marked.mark),
+                marked,
                 icon,
                 label: view_label,
                 harness: None,
@@ -17383,6 +17536,200 @@ mod tests {
                 step: StepAt::of(3, 5).unwrap(),
                 stage_label: label("illegal-states"),
                 stage_skill: Some(label("make-illegal-states-unrepresentable")),
+            })
+        );
+    }
+
+    #[test]
+    fn status_bar_reads_branch_git_pr_issue_and_agent_state_from_watch() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let since = wall - Duration::from_secs(90);
+        let dir = "/w/work";
+        let views = vec![view(1, 1, dir, "claude")];
+        let mut waiting = agent("s", 1, Status::Waiting, Some("Finish status bar"));
+        waiting.status_since = Some(since.into());
+        let mut watched = host(vec![session("s", 10, views)], vec![waiting]);
+        let checkout_status = GitStatus::Checkout {
+            repository: None,
+            head: Head::Branch {
+                name: Said::new("feat/statusbar".to_owned()).unwrap(),
+                upstream: Some(lune_protocol::git::Upstream {
+                    ahead: 2,
+                    behind: 1,
+                }),
+                changed: Changed::new(14, 5),
+            },
+            changes: Changes {
+                modified: 1,
+                ..Changes::default()
+            },
+            stashes: 0,
+        };
+        watched.git_statuses.push(checkout_status.to_api(dir));
+        let pull = PullRequest {
+            page: owner_s_page(334),
+            state: State::Open {
+                draft: false,
+                checks: Some(lune_protocol::github::Checks {
+                    passed: 3,
+                    pending: 0,
+                    failed: 0,
+                }),
+                mergeability: None,
+            },
+            stale: false,
+        };
+        watched.pull_requests.push(pull.to_api(dir));
+        watched
+            .issues
+            .push(issue_of(1018, IssueState::Open, 2).to_api(dir));
+
+        let mut sidebar = fresh();
+        sidebar.hear(watched);
+        let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
+            .worktrees()
+            .first()
+            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .unwrap();
+        let target = RightTarget::Worktree {
+            on: Machine::Local,
+            worktree: worktree_id,
+            focused: Some(FocusedView::Terminal {
+                id: view_id,
+                key: None,
+            }),
+        };
+        let snapshot = sidebar.status_bar(&target, None, None, false, false, wall);
+
+        let wt = snapshot.worktree.as_ref().unwrap();
+        assert_eq!(wt.branch.as_deref(), Some("feat/statusbar"));
+        assert_eq!(wt.git_status, "!⇕");
+        assert_eq!(wt.changed, Changed::new(14, 5));
+        assert_eq!(
+            wt.pull_request.as_ref().map(|pr| (pr.number, pr.verdict)),
+            Some((github::PullNumber::of(334).unwrap(), Some(Verdict::Passing)))
+        );
+        let issue = wt.issue.as_ref().unwrap();
+        assert_eq!(issue.number, github::IssueNumber::of(1018).unwrap());
+        assert_eq!(issue.state, IssueState::Open);
+        assert_eq!(issue.colour(), moonlight::GREEN);
+        assert_eq!(issue.others, github::Others::new(2).unwrap());
+        assert_eq!(
+            issue.link(),
+            Link::parse("https://github.com/owner/repo/issues/1018")
+        );
+
+        let view = snapshot.view.as_ref().unwrap();
+        assert_eq!(
+            view.marked,
+            Some(statusbar::ViewMarked {
+                mark: LiveMark::Waiting,
+                since: Some(since),
+            })
+        );
+        assert_eq!(view.label, "Finish status bar");
+
+        let area = Rect::new(0, 0, 140, 1);
+        let mut buffer = Buffer::empty(area);
+        let (spots, _) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(
+            rendered.contains("(feat/statusbar) !⇕ +14 -5 !334✓ #1018+2 › ● "),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Finish status bar 1m"), "{rendered}");
+        let issue_col = u16::try_from(rendered[..rendered.find("#1018").unwrap()].width()).unwrap();
+        assert_eq!(
+            spots.at(Position::new(issue_col, 0)),
+            Link::parse("https://github.com/owner/repo/issues/1018").as_ref()
+        );
+    }
+
+    #[test]
+    fn status_bar_reads_long_running_shell_mark_and_age_from_watch() {
+        let wall_secs = 1_800_000_007i64;
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(wall_secs as u64);
+        let started_secs = wall_secs - 91;
+        let shell_view = in_shell(1, going("cargo test", started_secs, Front::Working));
+        let watched = host(vec![session("s", 10, vec![shell_view])], vec![]);
+
+        let mut sidebar = fresh();
+        sidebar.hear(watched);
+        let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
+            .worktrees()
+            .first()
+            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .unwrap();
+        let target = RightTarget::Worktree {
+            on: Machine::Local,
+            worktree: worktree_id,
+            focused: Some(FocusedView::Terminal {
+                id: view_id,
+                key: None,
+            }),
+        };
+        let snapshot = sidebar.status_bar(&target, None, None, false, false, wall);
+
+        let view = snapshot.view.as_ref().unwrap();
+        let expected_since = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(started_secs as u64)
+            + Duration::from_millis(999);
+        assert_eq!(
+            view.marked,
+            Some(statusbar::ViewMarked {
+                mark: LiveMark::Busy,
+                since: Some(expected_since),
+            })
+        );
+        assert_eq!(view.label, "cargo test");
+
+        let area = Rect::new(0, 0, 120, 1);
+        let mut buffer = Buffer::empty(area);
+        let (_, cadence) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::F2, wall);
+        let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(rendered.contains("⠹ "), "{rendered}");
+        assert!(rendered.contains("cargo test 1m"), "{rendered}");
+        assert_ne!(cadence, Cadence::default());
+    }
+
+    #[test]
+    fn unreadable_agent_status_since_records_anomaly_and_omits_age() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let views = vec![view(1, 1, "/w/work", "claude")];
+        let mut corrupt = agent("s", 1, Status::Busy, Some("Work"));
+        corrupt.status_since = Some(prost_types::Timestamp {
+            seconds: 100,
+            nanos: 1_000_000_000,
+        });
+        assert!(parse_status_since(&corrupt).is_err());
+        let watched = host(vec![session("s", 10, views)], vec![corrupt]);
+
+        let mut sidebar = fresh();
+        sidebar.hear(watched);
+        let anomalies = format!("{:?}", sidebar.state().anomalies);
+        assert!(
+            anomalies.contains("local: agent status_since dropped: 1 unreadable"),
+            "{anomalies}"
+        );
+        let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
+            .worktrees()
+            .first()
+            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .unwrap();
+        let target = RightTarget::Worktree {
+            on: Machine::Local,
+            worktree: worktree_id,
+            focused: Some(FocusedView::Terminal {
+                id: view_id,
+                key: None,
+            }),
+        };
+        let snapshot = sidebar.status_bar(&target, None, None, false, false, wall);
+        assert_eq!(
+            snapshot.view.as_ref().unwrap().marked,
+            Some(statusbar::ViewMarked {
+                mark: LiveMark::Busy,
+                since: None,
             })
         );
     }

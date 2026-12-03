@@ -1,10 +1,10 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::flows::{FlowBadgeKind, FlowLabel, StepAt};
 use lune_protocol::git::Changed;
-use lune_protocol::github::{PullNumber, Verdict};
+use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber, Verdict};
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
 };
@@ -21,7 +21,7 @@ use crate::cadence::Cadence;
 use crate::icons;
 use crate::moonlight;
 use crate::pull::Link;
-use crate::sidebar::{ACCENT, ERROR, Mark, SpinnerFrame};
+use crate::sidebar::{self, ACCENT, ERROR, LiveMark, SpinnerFrame};
 use crate::spots::Spots;
 
 pub const ROWS: u16 = 1;
@@ -74,18 +74,47 @@ pub struct PullRequestInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueInfo {
+    pub number: IssueNumber,
+    pub repository: Option<NameWithOwner>,
+    pub state: IssueState,
+    pub others: Others,
+}
+
+impl IssueInfo {
+    #[must_use]
+    pub fn link(&self) -> Option<Link> {
+        self.repository
+            .as_ref()
+            .map(|repository| Link::issue(repository.clone(), self.number))
+    }
+
+    #[must_use]
+    pub const fn colour(&self) -> Color {
+        sidebar::issue_colour(self.state)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeInfo {
     pub name: String,
     pub branch: Option<String>,
     pub git_status: String,
     pub changed: Option<Changed>,
     pub pull_request: Option<PullRequestInfo>,
+    pub issue: Option<IssueInfo>,
     pub missing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewMarked {
+    pub mark: LiveMark,
+    pub since: Option<SystemTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewInfo {
-    pub mark: Option<Mark>,
+    pub marked: Option<ViewMarked>,
     pub icon: Option<&'static str>,
     pub label: String,
     pub harness: Option<agents::Harness>,
@@ -96,7 +125,7 @@ impl ViewInfo {
     #[must_use]
     pub fn plain(label: String) -> Self {
         Self {
-            mark: None,
+            marked: None,
             icon: None,
             label,
             harness: None,
@@ -107,7 +136,7 @@ impl ViewInfo {
     #[must_use]
     pub fn labeled(icon: Option<&'static str>, label: String) -> Self {
         Self {
-            mark: None,
+            marked: None,
             icon,
             label,
             harness: None,
@@ -208,6 +237,10 @@ impl FitTier {
         (self as u8) <= (Self::NoHardware as u8)
     }
 
+    const fn show_issue(self) -> bool {
+        (self as u8) <= (Self::NoView as u8)
+    }
+
     const fn show_view(self) -> bool {
         (self as u8) <= (Self::NoBranch as u8)
     }
@@ -257,6 +290,8 @@ const _: () = {
     while index < FitTier::WHOLE.len() {
         let tier = FitTier::WHOLE[index];
         assert!(tier.show_view());
+        assert!(tier.show_pr());
+        assert!(tier.show_issue());
         assert!(tier.show_flow());
         assert!(tier.show_flow_skill());
         index += 1;
@@ -267,13 +302,80 @@ const _: () = {
         if tier.show_flow_skill() {
             assert!(tier.show_flow());
         }
+        if tier.show_pr_marks() {
+            assert!(tier.show_pr());
+        }
+        if tier.show_pr() {
+            assert!(tier.show_worktree());
+        }
+        if tier.show_issue() {
+            assert!(tier.show_worktree());
+        }
         index += 1;
     }
+    assert!(!FitTier::Minimal.show_issue());
+    assert!(!FitTier::Minimal.show_view());
 };
+
+struct LinkSpot {
+    start: usize,
+    width: NonZeroUsize,
+    link: Link,
+}
+
+impl LinkSpot {
+    fn new(start: usize, width: NonZeroUsize, link: Link) -> Self {
+        Self { start, width, link }
+    }
+
+    fn shift(self, offset: usize) -> Self {
+        Self {
+            start: self.start + offset,
+            ..self
+        }
+    }
+
+    fn end(&self) -> usize {
+        self.start + self.width.get()
+    }
+
+    fn columns(&self) -> Range<usize> {
+        self.start..self.end()
+    }
+}
+
+#[derive(Default)]
+struct WorktreeLinks {
+    pull_request: Option<LinkSpot>,
+    issue: Option<LinkSpot>,
+}
+
+impl WorktreeLinks {
+    fn shift(self, offset: usize) -> Self {
+        Self {
+            pull_request: self.pull_request.map(|spot| spot.shift(offset)),
+            issue: self.issue.map(|spot| spot.shift(offset)),
+        }
+    }
+}
+
+impl IntoIterator for WorktreeLinks {
+    type Item = LinkSpot;
+    type IntoIter = std::iter::Flatten<std::array::IntoIter<Option<LinkSpot>, 2>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        [self.pull_request, self.issue].into_iter().flatten()
+    }
+}
 
 struct WorktreeRendered {
     spans: Vec<Span<'static>>,
-    pr_spot: Option<(Range<usize>, Link)>,
+    link_spots: WorktreeLinks,
+}
+
+struct ViewRendered {
+    spans: Vec<Span<'static>>,
+    age_since: Option<SystemTime>,
 }
 
 struct Built {
@@ -281,7 +383,7 @@ struct Built {
     left_width: usize,
     right: Vec<Span<'static>>,
     right_width: usize,
-    pr_spot: Option<(Range<usize>, Link)>,
+    link_spots: WorktreeLinks,
     cadence: Cadence,
 }
 
@@ -367,8 +469,13 @@ pub fn draw(
     buffer.set_line(area.x, area.y, &line, area.width);
 
     let mut spots = Spots::default();
-    if let Some((columns, link)) = built.pr_spot {
-        spots.add(0, (columns.start + pad)..(columns.end + pad), link);
+    for spot in built.link_spots {
+        let columns = spot.columns();
+        assert!(
+            columns.end + pad <= width,
+            "status bar link spot stays within the painted row"
+        );
+        spots.add(0, (columns.start + pad)..(columns.end + pad), spot.link);
     }
     (spots.placed(area), built.cadence)
 }
@@ -416,7 +523,8 @@ fn build(
     wall: SystemTime,
 ) -> Built {
     let mut left: Vec<Span<'static>> = Vec::new();
-    let mut pr_spot: Option<(Range<usize>, Link)> = None;
+    let mut link_spots = WorktreeLinks::default();
+    let mut cadence = Cadence::default();
 
     push_segment(&mut left, build_luneta(snapshot, policy));
     if let Some(model_effort) = build_model_effort(snapshot, policy) {
@@ -426,21 +534,34 @@ fn build(
         push_segment(&mut left, project);
     }
     if let Some(worktree) = build_worktree(snapshot, policy) {
+        let worktree_width = spans_width(&worktree.spans);
         let base_col = spans_width(&left) + if left.is_empty() { 0 } else { SEP.width() };
-        if let Some((range, link)) = worktree.pr_spot {
-            pr_spot = Some(((base_col + range.start)..(base_col + range.end), link));
-        }
         push_segment(&mut left, worktree.spans);
+        let left_after = spans_width(&left);
+        assert_eq!(
+            base_col + worktree_width,
+            left_after,
+            "worktree link base column matches pushed segment offset"
+        );
+        link_spots = worktree.link_spots.shift(base_col);
+        for spot in [&link_spots.pull_request, &link_spots.issue]
+            .into_iter()
+            .flatten()
+        {
+            assert!(spot.end() <= left_after);
+        }
     }
-    if let Some(view) = build_view(snapshot, policy, spinner_frame) {
-        push_segment(&mut left, view);
+    if let Some(view) = build_view(snapshot, policy, spinner_frame, wall) {
+        if let Some(since) = view.age_since {
+            cadence.age(since, wall);
+        }
+        push_segment(&mut left, view.spans);
     }
     if let Some(flow) = build_taken_over_flow(snapshot, policy) {
         push_segment(&mut left, flow);
     }
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    let mut cadence = Cadence::default();
     if let Some(hardware) = build_hardware(snapshot, policy) {
         push_segment(&mut right, hardware);
     }
@@ -458,7 +579,7 @@ fn build(
         left_width,
         right,
         right_width,
-        pr_spot,
+        link_spots,
         cadence,
     }
 }
@@ -498,7 +619,7 @@ fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
         busy,
     } = snapshot.tallies;
     if waiting > 0 {
-        let (glyph, style) = Mark::Waiting.glyph(SpinnerFrame::REST);
+        let (glyph, style) = LiveMark::Waiting.glyph(SpinnerFrame::REST);
         spans.push(Span::raw(" "));
         spans.push(Span::styled(format!("{glyph}{waiting}"), style));
     }
@@ -508,7 +629,7 @@ fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
         spans.push(Span::styled(format!("{NEW_DOT}{unread}"), style));
     }
     if busy > 0 {
-        let (glyph, style) = Mark::Busy.glyph(SpinnerFrame::REST);
+        let (glyph, style) = LiveMark::Busy.glyph(SpinnerFrame::REST);
         spans.push(Span::raw(" "));
         spans.push(Span::styled(format!("{glyph}{busy}"), style));
     }
@@ -619,7 +740,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
     {
         push_changed(&mut spans, changed);
     }
-    let mut pr_spot = None;
+    let mut link_spots = WorktreeLinks::default();
     if policy.tier().show_pr()
         && let Some(pr) = &worktree.pull_request
     {
@@ -630,8 +751,10 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
             Style::new().fg(pr.colour),
         ));
         let end = spans_width(&spans);
+        let width =
+            NonZeroUsize::new(end - start).expect("a pull request number has positive width");
         if let Some(link) = &pr.link {
-            pr_spot = Some((start..end, link.clone()));
+            link_spots.pull_request = Some(LinkSpot::new(start, width, link.clone()));
         }
         if policy.tier().show_pr_marks() {
             if let Some(verdict) = pr.verdict {
@@ -642,7 +765,35 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
             }
         }
     }
-    Some(WorktreeRendered { spans, pr_spot })
+    if policy.tier().show_issue()
+        && let Some(issue) = &worktree.issue
+    {
+        spans.push(Span::raw(" "));
+        let start = spans_width(&spans);
+        spans.push(Span::styled(
+            issue.number.to_string(),
+            Style::new().fg(issue.colour()),
+        ));
+        let end = spans_width(&spans);
+        let width = NonZeroUsize::new(end - start).expect("an issue number has positive width");
+        if let Some(link) = issue.link() {
+            link_spots.issue = Some(LinkSpot::new(start, width, link));
+        }
+        let others = issue.others.get();
+        if others > 0 {
+            spans.push(Span::styled(
+                format!("+{others}"),
+                Style::new().fg(moonlight::MUTE),
+            ));
+        }
+    }
+    if let (Some(pr), Some(issue)) = (&link_spots.pull_request, &link_spots.issue) {
+        assert!(
+            pr.end() < issue.start,
+            "worktree link spots are strictly ordered and separated"
+        );
+    }
+    Some(WorktreeRendered { spans, link_spots })
 }
 
 fn push_changed(spans: &mut Vec<Span<'static>>, changed: Changed) {
@@ -708,25 +859,35 @@ fn build_view(
     snapshot: &Snapshot,
     policy: FitPolicy,
     spinner_frame: SpinnerFrame,
-) -> Option<Vec<Span<'static>>> {
+    wall: SystemTime,
+) -> Option<ViewRendered> {
     if !policy.tier().show_view() {
         return None;
     }
     let view = snapshot.view.as_ref()?;
-    let label_style = match view.mark {
-        Some(Mark::Waiting) => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-        Some(_) => Style::new().fg(moonlight::TEXT),
+    let mark = view.marked.map(|marked| marked.mark);
+    let label_style = match mark {
+        Some(LiveMark::Waiting) => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Some(
+            LiveMark::Idle
+            | LiveMark::Busy
+            | LiveMark::Error
+            | LiveMark::Shell
+            | LiveMark::Other(_)
+            | LiveMark::Unreported,
+        ) => Style::new().fg(moonlight::TEXT),
         None => Style::new().fg(moonlight::MUTE),
     };
     let mut spans = Vec::new();
-    if let Some(mark) = &view.mark {
+    if let Some(mark) = mark {
         let (glyph, style) = mark.glyph(spinner_frame);
         spans.push(Span::styled(glyph, style));
-        spans.push(Span::raw(" "));
     }
     if let Some(icon) = view.icon {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
+        }
         spans.push(Span::styled(icon, label_style));
-        spans.push(Span::raw(" "));
     }
     let shown = match policy {
         FitPolicy::CutLabel { room } => {
@@ -735,11 +896,27 @@ fn build_view(
         }
         FitPolicy::Tier(_) => whole(&view.label),
     };
-    if shown.is_empty() && spans.is_empty() {
+    if !shown.is_empty() {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(shown, label_style));
+    }
+    let age_since = view.marked.as_ref().and_then(|marked| marked.since);
+    if let Some(since) = age_since {
+        let age = sidebar::age(since, wall);
+        assert!(age.width() > 0, "a formatted age has positive width");
+        assert!(
+            !spans.is_empty(),
+            "a marked view with an age has a mark glyph before it"
+        );
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(age, Style::new().fg(moonlight::MUTE)));
+    }
+    if spans.is_empty() {
         return None;
     }
-    spans.push(Span::styled(shown, label_style));
-    Some(spans)
+    Some(ViewRendered { spans, age_since })
 }
 
 fn build_hardware(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
@@ -1083,10 +1260,19 @@ mod tests {
                     conflicting: false,
                     stale: false,
                 }),
+                issue: Some(IssueInfo {
+                    number: IssueNumber::of(1018).unwrap(),
+                    repository: Some(NameWithOwner::parse("lorenzolfm", "lune").unwrap()),
+                    state: IssueState::Open,
+                    others: Others::NONE,
+                }),
                 missing: false,
             }),
             view: Some(ViewInfo {
-                mark: Some(Mark::Busy),
+                marked: Some(ViewMarked {
+                    mark: LiveMark::Busy,
+                    since: Some(wall - Duration::from_mins(3)),
+                }),
                 icon: icons::of("claude"),
                 label: "Implement status bar".to_owned(),
                 harness: Some(agents::Harness::ClaudeCode),
@@ -1098,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn full_status_bar_renders_all_segments_rule_colors_and_pr_spot() {
+    fn full_status_bar_renders_all_segments_rule_colors_and_link_spots() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let snapshot = full_snapshot(wall);
         let area = Rect::new(0, 0, 140, 1);
@@ -1109,27 +1295,28 @@ mod tests {
         assert!(rendered.contains("☾ › "), "{rendered}");
         assert!(rendered.contains("Opus 4.7 · high"), "{rendered}");
         assert!(
-            rendered.contains(" › lune › statusbar !⇡ +12 -3 !334✓ › "),
+            rendered.contains(" › lune › statusbar !⇡ +12 -3 !334✓ #1018 › "),
             "{rendered}"
         );
         assert!(rendered.contains("⠹ "), "{rendered}");
-        assert!(rendered.contains("Implement status bar"), "{rendered}");
+        assert!(rendered.contains("Implement status bar 3m"), "{rendered}");
         assert!(rendered.contains("───"), "{rendered}");
         assert!(
             rendered.contains("1.9%/1M › 5h 35% 2h10m · 7d 82% 2d4h"),
             "{rendered}"
         );
 
-        let pr_start = rendered
-            .find("!334")
-            .expect("PR label is rendered")
-            .checked_sub(0)
-            .unwrap();
+        let pr_start = rendered.find("!334").expect("PR label is rendered");
         let pr_col = u16::try_from(rendered[..pr_start].width()).unwrap();
-        assert!(
-            spots
-                .at(ratatui::layout::Position::new(pr_col, 0))
-                .is_some()
+        assert_eq!(
+            spots.at(ratatui::layout::Position::new(pr_col, 0)),
+            Link::parse("https://github.com/lorenzolfm/lune/pull/334").as_ref()
+        );
+        let issue_start = rendered.find("#1018").expect("issue label is rendered");
+        let issue_col = u16::try_from(rendered[..issue_start].width()).unwrap();
+        assert_eq!(
+            spots.at(ratatui::layout::Position::new(issue_col, 0)),
+            Link::parse("https://github.com/lorenzolfm/lune/issues/1018").as_ref()
         );
         assert!(
             !cadence.spinning(),
@@ -1306,6 +1493,10 @@ mod tests {
         assert!(!row.contains("5h"), "{row}");
 
         snapshot.view.as_mut().unwrap().telemetry = told(vec![reset]);
+        snapshot.view.as_mut().unwrap().marked = Some(ViewMarked {
+            mark: LiveMark::Busy,
+            since: None,
+        });
         let (row, cadence) = drawn(&snapshot, 160);
         assert!(!row.contains("5h"), "{row}");
         assert_eq!(cadence, Cadence::default());
@@ -1357,10 +1548,11 @@ mod tests {
                 git_status: String::new(),
                 changed: None,
                 pull_request: None,
+                issue: None,
                 missing: false,
             }),
             view: Some(ViewInfo {
-                mark: None,
+                marked: None,
                 icon: icons::of("zsh"),
                 label: "lune/main".to_owned(),
                 harness: None,
@@ -1398,7 +1590,10 @@ mod tests {
         .unwrap();
         let snapshot = Snapshot {
             view: Some(ViewInfo {
-                mark: Some(Mark::Idle),
+                marked: Some(ViewMarked {
+                    mark: LiveMark::Idle,
+                    since: None,
+                }),
                 icon: icons::of("pi"),
                 label: "task".to_owned(),
                 harness: Some(agents::Harness::Pi),
@@ -1502,5 +1697,210 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         }
+    }
+
+    #[test]
+    fn worktree_issue_renders_with_colour_others_spot_and_drops_whole() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mut snapshot = full_snapshot(wall);
+        let issue_link = Link::parse("https://github.com/lorenzolfm/lune/issues/42").unwrap();
+        snapshot.worktree.as_mut().unwrap().issue = Some(IssueInfo {
+            number: IssueNumber::of(42).unwrap(),
+            repository: Some(NameWithOwner::parse("lorenzolfm", "lune").unwrap()),
+            state: IssueState::Closed,
+            others: Others::new(2).unwrap(),
+        });
+        let area = Rect::new(0, 0, 160, 1);
+        let mut buffer = Buffer::empty(area);
+        let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let rendered = row_text(&buffer, area);
+        assert!(rendered.contains("!334✓ #42+2"), "{rendered}");
+
+        let issue_at = rendered.find("#42").unwrap();
+        let issue_col = u16::try_from(rendered[..issue_at].width()).unwrap();
+        assert_eq!(buffer[(issue_col, 0)].style().fg, Some(moonlight::MAUVE));
+        assert_eq!(
+            spots.at(ratatui::layout::Position::new(issue_col, 0)),
+            Some(&issue_link)
+        );
+        let plus_at = rendered.find("+2").unwrap();
+        let plus_col = u16::try_from(rendered[..plus_at].width()).unwrap();
+        assert_eq!(buffer[(plus_col, 0)].style().fg, Some(moonlight::MUTE));
+        assert_eq!(
+            spots.at(ratatui::layout::Position::new(plus_col, 0)),
+            None,
+            "+others suffix is not part of the issue link spot"
+        );
+
+        let mut shown_widths = 0;
+        let mut dropped_widths = 0;
+        for width in 0..=160u16 {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&buffer, area);
+            let has_issue = row.contains("#42+2");
+            assert_eq!(has_issue, row.contains("#42"), "width={width}: {row}");
+            assert_eq!(has_issue, row.contains('#'), "width={width}: {row}");
+            if has_issue {
+                shown_widths += 1;
+                let col = u16::try_from(row[..row.find("#42").unwrap()].width()).unwrap();
+                assert_eq!(
+                    spots.at(ratatui::layout::Position::new(col, 0)),
+                    Some(&issue_link),
+                    "width={width}: {row}"
+                );
+            } else {
+                dropped_widths += 1;
+                for x in 0..width {
+                    assert_ne!(
+                        spots.at(ratatui::layout::Position::new(x, 0)),
+                        Some(&issue_link),
+                        "dropped issue leaves no phantom spot at width={width}"
+                    );
+                }
+            }
+        }
+        assert!(shown_widths > 0);
+        assert!(dropped_widths > 0);
+    }
+
+    #[test]
+    fn agent_state_age_renders_for_each_state_wakes_on_next_tick_and_drops_with_view() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let drawn = Moment {
+            steady: std::time::Instant::now(),
+            system: wall,
+        };
+        let cases = [
+            (
+                LiveMark::Busy,
+                Duration::from_secs(45),
+                "⠹",
+                "45s",
+                Duration::from_secs(1),
+            ),
+            (
+                LiveMark::Waiting,
+                Duration::from_mins(3),
+                "●",
+                "3m",
+                Duration::from_mins(1),
+            ),
+            (
+                LiveMark::Idle,
+                Duration::from_hours(2),
+                "✓",
+                "2h",
+                Duration::from_hours(1),
+            ),
+        ];
+        for (mark, ago, expected_glyph, expected_age, expected_wait) in cases {
+            let snapshot = Snapshot {
+                project: Some(ProjectInfo {
+                    name: "lune".to_owned(),
+                    colour: moonlight::BLUE,
+                }),
+                worktree: Some(WorktreeInfo {
+                    name: "issue-1018".to_owned(),
+                    branch: Some("feat-statusbar".to_owned()),
+                    git_status: "!⇡".to_owned(),
+                    changed: Some(Changed::new(10, 2).unwrap()),
+                    pull_request: None,
+                    issue: None,
+                    missing: false,
+                }),
+                view: Some(ViewInfo {
+                    marked: Some(ViewMarked {
+                        mark,
+                        since: Some(wall - ago),
+                    }),
+                    icon: icons::of("claude"),
+                    label: "Status bar work".to_owned(),
+                    harness: Some(agents::Harness::ClaudeCode),
+                    telemetry: None,
+                }),
+                ..Snapshot::default()
+            };
+            let area = Rect::new(0, 0, 120, 1);
+            let mut buffer = Buffer::empty(area);
+            let (_, cadence) = draw(&mut buffer, area, &snapshot, SpinnerFrame::F2, wall);
+            let row = row_text(&buffer, area);
+            assert!(row.contains(expected_glyph), "{mark:?}: {row}");
+            assert!(
+                row.contains(&format!("Status bar work {expected_age}")),
+                "{mark:?}: {row}"
+            );
+            let age_at = row.rfind(expected_age).unwrap();
+            let age_col = u16::try_from(row[..age_at].width()).unwrap();
+            assert_eq!(buffer[(age_col, 0)].style().fg, Some(moonlight::MUTE));
+            assert!(!cadence.spinning());
+            assert_eq!(cadence.wait(drawn, drawn), Some(expected_wait));
+
+            let narrow = Rect::new(0, 0, 25, 1);
+            let mut narrow_buffer = Buffer::empty(narrow);
+            let (_, narrow_cadence) = draw(
+                &mut narrow_buffer,
+                narrow,
+                &snapshot,
+                SpinnerFrame::F2,
+                wall,
+            );
+            let narrow_row = row_text(&narrow_buffer, narrow);
+            assert!(!narrow_row.contains("Status bar"), "{narrow_row}");
+            assert!(!narrow_row.contains(expected_age), "{narrow_row}");
+            assert_eq!(
+                narrow_cadence,
+                Cadence::default(),
+                "hidden view age must not schedule wakeups"
+            );
+        }
+    }
+
+    #[test]
+    fn marked_view_with_empty_label_spaces_age_cleanly_and_leaves_no_trailing_space() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let area = Rect::new(0, 0, 80, 1);
+
+        let with_age = Snapshot {
+            view: Some(ViewInfo {
+                marked: Some(ViewMarked {
+                    mark: LiveMark::Busy,
+                    since: Some(wall - Duration::from_mins(3)),
+                }),
+                icon: None,
+                label: String::new(),
+                harness: None,
+                telemetry: None,
+            }),
+            taken_over_flow: Some(FlowInfo {
+                step: StepAt::of(1, 2).unwrap(),
+                stage_label: FlowLabel::parse("label", "review").unwrap(),
+                stage_skill: None,
+            }),
+            ..Snapshot::default()
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &with_age, SpinnerFrame::F2, wall);
+        let row = row_text(&buffer, area);
+        assert!(row.contains("☾ › ⠹ 3m › ⏸ 1/2 review"), "{row}");
+
+        let without_age = Snapshot {
+            view: Some(ViewInfo {
+                marked: Some(ViewMarked {
+                    mark: LiveMark::Busy,
+                    since: None,
+                }),
+                icon: None,
+                label: String::new(),
+                harness: None,
+                telemetry: None,
+            }),
+            ..with_age
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &without_age, SpinnerFrame::F2, wall);
+        let row = row_text(&buffer, area);
+        assert!(row.contains("☾ › ⠹ › ⏸ 1/2 review"), "{row}");
     }
 }
