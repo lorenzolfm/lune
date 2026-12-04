@@ -418,6 +418,15 @@ impl Argv {
         Ok(Argv { words, line })
     }
 
+    #[must_use]
+    pub fn bare(harness: Harness) -> Argv {
+        let program = harness.program();
+        Argv {
+            words: vec![program.to_owned()],
+            line: Line(program.to_owned()),
+        }
+    }
+
     pub fn on_words(harness: Harness, words: String, files: &[&str]) -> Result<Argv, String> {
         let mut command = vec![harness.program().to_owned()];
         match harness {
@@ -1410,6 +1419,15 @@ mod tests {
         assert_eq!(Session::parse("7c22-ab").unwrap().as_str(), "7c22-ab");
         for refused in ["", "-7c22", "--debug", "7c22 ab", "7c22\n"] {
             assert!(Session::parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_agent_is_the_argv_its_program_alone_parses_to() {
+        for harness in Harness::ALL {
+            let alone = Argv::parse(vec![harness.program().to_owned()]).unwrap();
+            assert_eq!(Argv::bare(harness), alone);
+            assert_eq!(Argv::bare(harness).words(), [harness.program()]);
         }
     }
 
