@@ -979,9 +979,8 @@ impl SkillsChain {
     ) -> Result<(SkillsChain, Directory, skills::AskId), String> {
         let (place, dir) = match *where_in {
             SkillsIn::View(row) => {
-                let beside = row.beside()?;
-                let dir = beside.cwd.clone();
-                (Resolves::Beside(beside), dir)
+                let dir = row.view.folder()?.dir.clone();
+                (Resolves::Beside(row.beside()), dir)
             }
             SkillsIn::Worktree(worktree) => (
                 Resolves::In(worktree.place.worktree),
@@ -1390,17 +1389,15 @@ impl<'t> ViewAt<'t> {
         self.view.view()
     }
 
-    fn beside(self) -> Result<Beside, String> {
-        let cwd = self.view.folder()?.dir.clone();
-        Ok(Beside {
+    fn beside(self) -> Beside {
+        Beside {
             session: self.listed().clone(),
             view: self.view_key(),
-            cwd,
-        })
+        }
     }
 
     fn ended(self, terminal: TerminalKey, ran: &Ran) -> Result<(Beside, Ended), String> {
-        let beside = self.beside()?;
+        let beside = self.beside();
         let view = terminal.id;
         match ran {
             Ran::Ended(ended) => Ok((beside, ended.clone())),
@@ -1442,10 +1439,10 @@ enum OpenPlace<'t> {
 }
 
 impl OpenPlace<'_> {
-    fn resolves(self) -> Result<Resolves, String> {
+    fn resolves(self) -> Resolves {
         match self {
-            OpenPlace::View(row) => Ok(Resolves::Beside(row.beside()?)),
-            OpenPlace::Worktree(worktree) => Ok(Resolves::In(worktree)),
+            OpenPlace::View(row) => Resolves::Beside(row.beside()),
+            OpenPlace::Worktree(worktree) => Resolves::In(worktree),
         }
     }
 }
@@ -2040,9 +2037,8 @@ impl Context {
             let beside = Beside {
                 session: worktree.place.project.listed().clone(),
                 view: view.view(),
-                cwd: dir.clone(),
             };
-            return Some(Rebases::View(beside, branch));
+            return Some(Rebases::View(beside, dir, branch));
         }
         let worktree = self.worktree_row()?;
         worktree.repository.as_ref()?;
@@ -2235,7 +2231,7 @@ fn started_skill(
     place: OpenPlace<'_>,
     skill: NameRef<'_>,
 ) -> Result<Done, String> {
-    start_skill(keys.agent.harness(), on, &place.resolves()?, skill)
+    start_skill(keys.agent.harness(), on, &place.resolves(), skill)
 }
 
 fn unstarted(what: impl std::fmt::Display, why: &str) -> Done {
@@ -2272,11 +2268,10 @@ fn yes_key(action: Action) -> char {
 struct Beside {
     session: Listed,
     view: ViewKey,
-    cwd: Directory,
 }
 
 enum Rebases<'t> {
-    View(Beside, &'t Said),
+    View(Beside, &'t Directory, &'t Said),
     Worktree(&'t WorktreeRow, &'t Said),
 }
 
@@ -2307,9 +2302,8 @@ impl Resolves {
 impl Rebases<'_> {
     fn asked(self) -> (Resolves, Directory, Said) {
         match self {
-            Rebases::View(beside, branch) => {
-                let dir = beside.cwd.clone();
-                (Resolves::Beside(beside), dir, branch.clone())
+            Rebases::View(beside, dir, branch) => {
+                (Resolves::Beside(beside), dir.clone(), branch.clone())
             }
             Rebases::Worktree(row, branch) => (
                 Resolves::In(row.place.worktree),
@@ -3074,14 +3068,13 @@ impl InteractiveMenu {
             },
             Offer::FixChecks(where_in) => {
                 let resolved = match where_in {
-                    ChecksIn::View(at) => at.beside().and_then(|beside| {
-                        let pull_request = at
-                            .view
-                            .cwd()
-                            .and_then(|folder| folder.pull_request.as_ref())
+                    ChecksIn::View(at) => at.view.folder().and_then(|folder| {
+                        let pull_request = folder
+                            .pull_request
+                            .as_ref()
                             .or(at.worktree.pull_request.as_ref());
                         let page = open_pull_page(pull_request, &view_named(at.view_key()))?;
-                        Ok((Resolves::Beside(beside), page))
+                        Ok((Resolves::Beside(at.beside()), page))
                     }),
                     ChecksIn::Worktree(worktree) => {
                         open_pull_page(worktree.pull_request.as_ref(), &worktree.name)
@@ -3103,19 +3096,13 @@ impl InteractiveMenu {
                     Err(reason) => wrong(reason),
                 }
             }
-            Offer::OpenTerminal(place) => match place.resolves() {
-                Ok(resolves) => {
-                    InteractiveDid::Closed(resolves.open(context.machine(), Opens::Shell))
-                }
-                Err(reason) => wrong(reason),
-            },
-            Offer::NewAgent(place) => match place.resolves() {
-                Ok(resolves) => {
-                    let opens = Opens::Command(agents::bare(keys.agent.harness()));
-                    InteractiveDid::Closed(resolves.open(context.machine(), opens))
-                }
-                Err(reason) => wrong(reason),
-            },
+            Offer::OpenTerminal(place) => {
+                InteractiveDid::Closed(place.resolves().open(context.machine(), Opens::Shell))
+            }
+            Offer::NewAgent(place) => {
+                let opens = Opens::Command(Argv::bare(keys.agent.harness()));
+                InteractiveDid::Closed(place.resolves().open(context.machine(), opens))
+            }
             Offer::NewWelcome(worktree, view) => InteractiveDid::Closed(Done::Welcome {
                 on: context.machine().clone(),
                 worktree,
@@ -6125,6 +6112,25 @@ mod tests {
             in_worktree(bare("codex"))
         );
         assert!(!project_on(Machine::Local).fits(Action::NewAgent));
+    }
+
+    #[test]
+    fn a_view_whose_folder_is_not_known_yet_still_opens_a_terminal_or_an_agent_beside_it() {
+        let opened_by = |group: char, key: char| {
+            let unsaid = view_context_of(Machine::Local, unshelved_row());
+            let (menu, _) = stays(opened(unsaid, Some(group)));
+            closed(menu.key(&char(key)))
+        };
+        assert_eq!(opened_by('c', 'n'), beside_row(vec!["claude".to_owned()]));
+        assert_eq!(
+            opened_by('t', 'o'),
+            Done::Open {
+                on: Machine::Local,
+                session: listed(),
+                view: ViewKey::terminal(4),
+                opens: Opens::Shell,
+            }
+        );
     }
 
     #[test]

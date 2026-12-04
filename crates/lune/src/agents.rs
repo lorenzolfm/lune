@@ -67,10 +67,6 @@ pub fn of(agent: &api::Agent) -> Option<Harness> {
     }
 }
 
-pub fn bare(harness: Harness) -> Argv {
-    Argv::parse(vec![name(harness).to_owned()]).expect("a harness's program is a command line")
-}
-
 pub fn on_skill(harness: Harness, skill: NameRef<'_>, given: Option<&str>) -> Result<Argv, String> {
     let spelled = spelled(harness, skill);
     let prompt = match given {
@@ -288,13 +284,6 @@ mod tests {
                 .words(),
             ["codex", "$code-review since main"]
         );
-    }
-
-    #[test]
-    fn a_bare_agent_runs_its_harness_s_program_alone() {
-        for harness in Harness::ALL {
-            assert_eq!(bare(harness).words(), [name(harness)]);
-        }
     }
 
     #[test]

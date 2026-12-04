@@ -677,15 +677,14 @@ pub fn unattended_step_argv(
 }
 
 pub fn takeover_argv(harness: FlowHarness, session_id: Option<&SessionId>) -> Result<Argv, String> {
-    let words = match session_id {
-        Some(id) => vec![
-            harness.program().to_owned(),
-            harness.harness().resumes().to_owned(),
-            id.as_str().to_owned(),
-        ],
-        None => vec![harness.program().to_owned()],
+    let Some(id) = session_id else {
+        return Ok(Argv::bare(harness.harness()));
     };
-    Argv::parse(words)
+    Argv::parse(vec![
+        harness.program().to_owned(),
+        harness.harness().resumes().to_owned(),
+        id.as_str().to_owned(),
+    ])
 }
 
 #[cfg(test)]
