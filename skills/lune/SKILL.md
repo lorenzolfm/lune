@@ -128,10 +128,12 @@ commands. When they ask you for one, tell them which:
 - "Browser" (`o`) opens an embedded browser view on a URL (or its start page);
   when focused on a browser view, it offers "Open…" (`o o`), "Close" (`o d`) and
   "Unread" (`o u`).
-- "Agent" (`c`) starts "/tigerstyle" (`c t`) or
-  "/make-illegal-states-unrepresentable" (`c m`), searches any other skill with
-  "Search skills…" (`c /`), switches agents (`Ctrl b` / `c s`), or runs "Fix
-  last command" (`c f`) / "Explain last command" (`c e`). "Review" (`r`) opens
+- "Agent" (`c`) opens "New" (`c n`), a terminal running the picked agent with
+  no prompt where "Open" (`t o`) would open a shell, starts "/tigerstyle"
+  (`c t`) or "/make-illegal-states-unrepresentable" (`c m`), searches any
+  other skill with "Search skills…" (`c /`), switches agents (`Ctrl b` /
+  `c s`), or runs "Fix last command" (`c f`) / "Explain last command" (`c e`).
+  `Tab` in the group picks another agent for all of these. "Review" (`r`) opens
   "Diff" (`r d`), runs "/thermo-nuclear-review" (`r t`), or reviews a PR with
   "From link…" (`r l`).
 - "Ship" (`s`) starts a ship workflow on the current worktree — "PR (auto)"

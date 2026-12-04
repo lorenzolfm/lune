@@ -1155,6 +1155,7 @@ impl Chain {
             | Offer::Last(..)
             | Offer::FixChecks(_)
             | Offer::OpenTerminal(_)
+            | Offer::NewAgent(_)
             | Offer::NewWelcome(..)
             | Offer::NewReview(..)
             | Offer::DiffPanel(_)
@@ -1456,6 +1457,7 @@ enum Offer<'t> {
     Last(ViewAt<'t>, TerminalKey, &'t Ran, Last),
     FixChecks(ChecksIn<'t>),
     OpenTerminal(OpenPlace<'t>),
+    NewAgent(OpenPlace<'t>),
     NewWelcome(WorktreeId, Option<ViewKey>),
     NewReview(WorktreeId, Option<ViewKey>),
     DiffPanel(WorktreeId),
@@ -1665,6 +1667,14 @@ impl Context {
         }
     }
 
+    fn open_place(&self) -> Option<OpenPlace<'_>> {
+        match &self.focus {
+            Focus::View { worktree, view, .. } => Some(OpenPlace::View(ViewAt { worktree, view })),
+            Focus::Worktree { worktree, .. } => Some(OpenPlace::Worktree(worktree.place.worktree)),
+            Focus::Machine | Focus::Project(_) => None,
+        }
+    }
+
     fn project_row(&self) -> Option<&ProjectRow> {
         match &self.focus {
             Focus::Machine => None,
@@ -1727,15 +1737,7 @@ impl Context {
 
     fn offer(&self, action: Action) -> Option<Offer<'_>> {
         let offer = match action {
-            Action::OpenTerminal => match &self.focus {
-                Focus::View { worktree, view, .. } => {
-                    Offer::OpenTerminal(OpenPlace::View(ViewAt { worktree, view }))
-                }
-                Focus::Worktree { worktree, .. } => {
-                    Offer::OpenTerminal(OpenPlace::Worktree(worktree.place.worktree))
-                }
-                Focus::Machine | Focus::Project(_) => return None,
-            },
+            Action::OpenTerminal => Offer::OpenTerminal(self.open_place()?),
             Action::CloseTerminal => match self.view_at() {
                 Some(at) if matches!(at.view, ViewRow::Terminal { .. }) => Offer::CloseView(at),
                 _ => return None,
@@ -1877,6 +1879,7 @@ impl Context {
                 kind: LinkKind::Tackle,
                 from: self.link_dir(),
             }),
+            Action::NewAgent => Offer::NewAgent(self.open_place()?),
             Action::Agents => Offer::Shortcut(Shortcut::Agents),
             Action::SearchSkills => match &self.focus {
                 Focus::View { worktree, view, .. } => {
@@ -2224,6 +2227,25 @@ fn start_skill(
         Resolves::In(worktree) => Ok(Done::OpenIn {
             on: on.clone(),
             worktree: *worktree,
+            opens,
+        }),
+    }
+}
+
+fn open_at(on: &Machine, place: OpenPlace<'_>, opens: Opens) -> Result<Done, String> {
+    match place {
+        OpenPlace::View(row) => {
+            let Beside { session, view, .. } = row.beside()?;
+            Ok(Done::Open {
+                on: on.clone(),
+                session,
+                view,
+                opens,
+            })
+        }
+        OpenPlace::Worktree(worktree) => Ok(Done::OpenIn {
+            on: on.clone(),
+            worktree,
             opens,
         }),
     }
@@ -3089,22 +3111,17 @@ impl InteractiveMenu {
                     Err(reason) => wrong(reason),
                 }
             }
-            Offer::OpenTerminal(place) => match place {
-                OpenPlace::View(row) => match row.beside() {
-                    Ok(Beside { session, view, .. }) => InteractiveDid::Closed(Done::Open {
-                        on: context.machine().clone(),
-                        session,
-                        view,
-                        opens: Opens::Shell,
-                    }),
-                    Err(reason) => wrong(reason),
-                },
-                OpenPlace::Worktree(worktree) => InteractiveDid::Closed(Done::OpenIn {
-                    on: context.machine().clone(),
-                    worktree,
-                    opens: Opens::Shell,
-                }),
+            Offer::OpenTerminal(place) => match open_at(context.machine(), place, Opens::Shell) {
+                Ok(done) => InteractiveDid::Closed(done),
+                Err(reason) => wrong(reason),
             },
+            Offer::NewAgent(place) => {
+                let opens = Opens::Command(agents::bare(keys.agent.harness()));
+                match open_at(context.machine(), place, opens) {
+                    Ok(done) => InteractiveDid::Closed(done),
+                    Err(reason) => wrong(reason),
+                }
+            }
             Offer::NewWelcome(worktree, view) => InteractiveDid::Closed(Done::Welcome {
                 on: context.machine().clone(),
                 worktree,
@@ -6042,9 +6059,10 @@ mod tests {
         let (menu, wants) = stays(opened(view_row(), Some('c')));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
-            text(&menu.lines(31, 10, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 11, SpinnerFrame::REST).0),
             [
                 "─ Agent ─────────── lune/main ─",
+                " n  New",
                 " s  Switch",
                 " /  Search skills…",
                 " m  /make-illegal-states-unrep…",
@@ -6062,9 +6080,9 @@ mod tests {
         let (menu, _) = stays(opened(view_row(), Some('c')));
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
-        let lines = text(&menu.lines(31, 10, SpinnerFrame::REST).0);
+        let lines = text(&menu.lines(31, 11, SpinnerFrame::REST).0);
         assert_eq!(
-            [lines[0].as_str(), lines[7].as_str()],
+            [lines[0].as_str(), lines[8].as_str()],
             [
                 "─ Agent ─────────── lune/main ─",
                 " \u{f03ff} pi  <TAB> another agent",
@@ -6076,11 +6094,51 @@ mod tests {
     }
 
     #[test]
+    fn c_n_opens_the_picked_agent_with_no_words_where_t_o_opens_a_shell() {
+        let bare = |program: &str| agent(vec![program.to_owned()]);
+        let in_worktree = |opens: Opens| Done::OpenIn {
+            on: Machine::Local,
+            worktree: worktree(),
+            opens,
+        };
+
+        let (menu, _) = stays(opened(view_row(), Some('c')));
+        assert_eq!(
+            closed(menu.key(&char('n'))),
+            beside_row(vec!["claude".to_owned()])
+        );
+        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('c')));
+        assert_eq!(closed(menu.key(&char('n'))), in_worktree(bare("claude")));
+
+        let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('c')));
+        let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
+        assert_eq!(closed(menu.key(&char('n'))), in_worktree(bare("pi")));
+
+        let codex = Picked::ByYou(Harness::Codex);
+        let palette = |context: &Context| {
+            closed(Menu::acting(
+                id(),
+                context,
+                Action::NewAgent,
+                codex,
+                Begun::Menu,
+            ))
+        };
+        assert_eq!(palette(&view_row()), beside_row(vec!["codex".to_owned()]));
+        assert_eq!(
+            palette(&worktree_on(Machine::Local)),
+            in_worktree(bare("codex"))
+        );
+        assert!(!project_on(Machine::Local).fits(Action::NewAgent));
+    }
+
+    #[test]
     fn the_agent_line_says_where_the_terminal_s_agent_picked_the_harness() {
         let pi = Picked::ByView(Harness::Pi);
         let (menu, _) = stays(open_menu(view_row(), Some('c'), pi));
         let line = |menu: &InteractiveMenu, width| {
-            text(&menu.lines(width, 10, SpinnerFrame::REST).0)[7].clone()
+            text(&menu.lines(width, 11, SpinnerFrame::REST).0)[8].clone()
         };
         assert_eq!(
             line(&menu, 42),
@@ -7768,9 +7826,10 @@ mod tests {
         let right = "z".repeat(7);
         let rule = format!("─ Agent {} lune/main ─", "─".repeat(21));
         assert_eq!(
-            floated(drawing(&menu), 50, 11)[1..],
+            floated(drawing(&menu), 50, 12)[1..],
             [
                 format!("{right}┌{rule}┐"),
+                format!("{right}│{:<41}│", " n  New"),
                 format!("{right}│{:<41}│", " s  Switch"),
                 format!("{right}│{:<41}│", " /  Search skills…"),
                 format!(
@@ -7785,8 +7844,8 @@ mod tests {
                 format!("{right}└{}┘", "─".repeat(41)),
             ]
         );
-        let narrow = floated(drawing(&menu), 30, 11);
-        assert_eq!(narrow[2], format!("│{:<28}│", " s  Switch"));
+        let narrow = floated(drawing(&menu), 30, 12);
+        assert_eq!(narrow[2], format!("│{:<28}│", " n  New"));
     }
 
     fn drawn_at(buffer: &Buffer, text: &str) -> Option<Position> {

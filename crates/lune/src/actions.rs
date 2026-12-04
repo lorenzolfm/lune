@@ -325,6 +325,7 @@ actions! {
     Ask,
     FileIssue,
     IssueFromLink,
+    NewAgent,
     Agents,
     SearchSkills,
     IllegalStates,
@@ -736,6 +737,12 @@ impl Action {
             ),
             Action::OpenIssue => sub(Domain::Issue, 'o', "Open", &["browser", "github", "page"]),
             Action::YankIssue => sub(Domain::Issue, 'y', "Yank link", &["copy", "url", "github"]),
+            Action::NewAgent => sub(
+                Domain::Agent,
+                'n',
+                "New",
+                &["bare", "plain", "session", "claude", "pi", "codex"],
+            ),
             Action::Agents => sub_chord(
                 Domain::Agent,
                 's',
