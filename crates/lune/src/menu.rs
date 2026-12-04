@@ -1865,16 +1865,9 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::Review | Action::IllegalStates | Action::TigerStyle => match &self.focus {
-                Focus::View { worktree, view, .. } => {
-                    Offer::Skill(OpenPlace::View(ViewAt { worktree, view }), action.skill()?)
-                }
-                Focus::Worktree { worktree, .. } => Offer::Skill(
-                    OpenPlace::Worktree(worktree.place.worktree),
-                    action.skill()?,
-                ),
-                Focus::Machine | Focus::Project(_) => return None,
-            },
+            Action::Review | Action::IllegalStates | Action::TigerStyle => {
+                Offer::Skill(self.open_place()?, action.skill()?)
+            }
             Action::ReviewFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Review,
                 from: self.link_dir(),
