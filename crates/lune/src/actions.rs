@@ -741,7 +741,7 @@ impl Action {
                 Domain::Agent,
                 'n',
                 "New",
-                &["bare", "plain", "session", "claude", "pi", "codex"],
+                &["bare", "plain", "session", "claude", "pi", "agy", "codex"],
             ),
             Action::Agents => sub_chord(
                 Domain::Agent,

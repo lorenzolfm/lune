@@ -1441,6 +1441,15 @@ enum OpenPlace<'t> {
     Worktree(WorktreeId),
 }
 
+impl OpenPlace<'_> {
+    fn resolves(self) -> Result<Resolves, String> {
+        match self {
+            OpenPlace::View(row) => Ok(Resolves::Beside(row.beside()?)),
+            OpenPlace::Worktree(worktree) => Ok(Resolves::In(worktree)),
+        }
+    }
+}
+
 enum SkillsIn<'t> {
     View(ViewAt<'t>),
     Worktree(&'t WorktreeRow),
@@ -2217,38 +2226,7 @@ fn start_skill(
 ) -> Result<Done, String> {
     let argv = agents::on_skill(harness, skill, None);
     let opens = Opens::Command(argv.map_err(|why| format!("menu: {skill}: {why}"))?);
-    match place {
-        Resolves::Beside(Beside { session, view, .. }) => Ok(Done::Open {
-            on: on.clone(),
-            session: session.clone(),
-            view: *view,
-            opens,
-        }),
-        Resolves::In(worktree) => Ok(Done::OpenIn {
-            on: on.clone(),
-            worktree: *worktree,
-            opens,
-        }),
-    }
-}
-
-fn open_at(on: &Machine, place: OpenPlace<'_>, opens: Opens) -> Result<Done, String> {
-    match place {
-        OpenPlace::View(row) => {
-            let Beside { session, view, .. } = row.beside()?;
-            Ok(Done::Open {
-                on: on.clone(),
-                session,
-                view,
-                opens,
-            })
-        }
-        OpenPlace::Worktree(worktree) => Ok(Done::OpenIn {
-            on: on.clone(),
-            worktree,
-            opens,
-        }),
-    }
+    Ok(place.open(on, opens))
 }
 
 fn started_skill(
@@ -2257,11 +2235,7 @@ fn started_skill(
     place: OpenPlace<'_>,
     skill: NameRef<'_>,
 ) -> Result<Done, String> {
-    let place = match place {
-        OpenPlace::View(row) => Resolves::Beside(row.beside()?),
-        OpenPlace::Worktree(worktree) => Resolves::In(worktree),
-    };
-    start_skill(keys.agent.harness(), on, &place, skill)
+    start_skill(keys.agent.harness(), on, &place.resolves()?, skill)
 }
 
 fn unstarted(what: impl std::fmt::Display, why: &str) -> Done {
@@ -2310,6 +2284,24 @@ enum Rebases<'t> {
 enum Resolves {
     Beside(Beside),
     In(WorktreeId),
+}
+
+impl Resolves {
+    fn open(&self, on: &Machine, opens: Opens) -> Done {
+        match self {
+            Resolves::Beside(Beside { session, view, .. }) => Done::Open {
+                on: on.clone(),
+                session: session.clone(),
+                view: *view,
+                opens,
+            },
+            Resolves::In(worktree) => Done::OpenIn {
+                on: on.clone(),
+                worktree: *worktree,
+                opens,
+            },
+        }
+    }
 }
 
 impl Rebases<'_> {
@@ -3111,17 +3103,19 @@ impl InteractiveMenu {
                     Err(reason) => wrong(reason),
                 }
             }
-            Offer::OpenTerminal(place) => match open_at(context.machine(), place, Opens::Shell) {
-                Ok(done) => InteractiveDid::Closed(done),
+            Offer::OpenTerminal(place) => match place.resolves() {
+                Ok(resolves) => {
+                    InteractiveDid::Closed(resolves.open(context.machine(), Opens::Shell))
+                }
                 Err(reason) => wrong(reason),
             },
-            Offer::NewAgent(place) => {
-                let opens = Opens::Command(agents::bare(keys.agent.harness()));
-                match open_at(context.machine(), place, opens) {
-                    Ok(done) => InteractiveDid::Closed(done),
-                    Err(reason) => wrong(reason),
+            Offer::NewAgent(place) => match place.resolves() {
+                Ok(resolves) => {
+                    let opens = Opens::Command(agents::bare(keys.agent.harness()));
+                    InteractiveDid::Closed(resolves.open(context.machine(), opens))
                 }
-            }
+                Err(reason) => wrong(reason),
+            },
             Offer::NewWelcome(worktree, view) => InteractiveDid::Closed(Done::Welcome {
                 on: context.machine().clone(),
                 worktree,
