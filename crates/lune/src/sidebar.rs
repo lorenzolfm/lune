@@ -15907,12 +15907,13 @@ mod tests {
     }
 
     #[test]
-    fn every_warning_said_at_once_toasts_in_turn_until_x_dismisses_it() {
+    fn every_warning_said_at_once_toasts_in_turn_and_x_dismisses_the_newest() {
         let mut sidebar = two_sessions();
         let toasts = |sidebar: &Sidebar| -> Vec<String> {
             let toasts = sidebar.notices().toasts();
             toasts.map(|toast| toast.text().to_owned()).collect()
         };
+        sidebar.clock(moment(160_000));
         sidebar.notify(Level::Error, "folds: denied".to_owned());
         sidebar.notify(Level::Warn, "width: denied".to_owned());
         for focused in [false, true] {
