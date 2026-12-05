@@ -449,3 +449,134 @@ fn an_issue_starts_in_a_worktree_named_after_it_with_an_agent_on_it() {
         "with its agent as its one terminal"
     );
 }
+
+fn started_args(host: &Host, from: &Path, args: &[&str]) -> Output {
+    let mut lune = host.vars().command(&LUNE);
+    luned::local_git(&mut lune);
+    lune.current_dir(from).args(args);
+    lune.output().unwrap()
+}
+
+#[test]
+fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses_non_issues() {
+    let owned = Owned::new();
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (bare, main, feat) = (clone.join(".bare"), clone.join("main"), clone.join("feat"));
+    let github = "git@github.com:o/n.git";
+    git(&bare, &["remote", "add", "upstream", github]);
+    git(
+        &bare,
+        &["config", &format!("url.{}.insteadOf", up.display()), github],
+    );
+    let state = host.home.path().join(".local/state/lune");
+    fs::create_dir_all(&state).unwrap();
+    let agent_file = state.join("agent");
+    fs::write(&agent_file, "claude\n").unwrap();
+
+    for args in [
+        &["start", "feat", "--harness", "agy"][..],
+        &["start", "main", "--harness", "agy"][..],
+        &["start", "https://github.com/o/n/pull/5", "--harness", "agy"][..],
+    ] {
+        let why = refused(&started_args(host, &main, args));
+        assert!(
+            why.contains("--harness applies only with --ship or to an issue"),
+            "{args:?}: {why}"
+        );
+    }
+    let why = refused(&started_args(
+        host,
+        &main,
+        &["start", "feat", "--ship", "--harness", "codex"],
+    ));
+    assert!(why.starts_with("lune: no flow runs on codex: "), "{why}");
+    assert!(!feat.exists(), "refused --harness starts make no worktree");
+
+    host.gh.issue(11, "https://github.com/o/n/issues/11");
+    let asked = host.home.path().join("codex-asked");
+    let codex = format!(
+        "printf '%s\\n' \"$@\" > {0}.part && mv {0}.part {0}\nexec sleep 600\n",
+        asked.display()
+    );
+    script(&host.bin().join("codex"), &codex);
+
+    let issue = clone.join("issue-11");
+    assert_eq!(
+        said(&started_args(
+            host,
+            &main,
+            &["start", "#11", "--harness", "codex"]
+        )),
+        shown(&issue)
+    );
+    let agent = eventually("codex starts on the issue", || {
+        fs::read_to_string(&asked).ok()
+    });
+    assert_eq!(agent, "--\nTackle https://github.com/o/n/issues/11\n");
+    assert_eq!(
+        fs::read_to_string(&agent_file).unwrap(),
+        "claude\n",
+        "CLI --harness applies to this start only"
+    );
+}
+
+#[test]
+fn start_ship_harness_overrides_kept_harness_without_changing_it() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (bare, main) = (clone.join(".bare"), clone.join("main"));
+    let github = "git@github.com:o/n.git";
+    git(&bare, &["remote", "add", "upstream", github]);
+    git(
+        &bare,
+        &["config", &format!("url.{}.insteadOf", up.display()), github],
+    );
+    let state = host.home.path().join(".local/state/lune");
+    fs::create_dir_all(&state).unwrap();
+    let agent_file = state.join("agent");
+    fs::write(&agent_file, "codex\n").unwrap();
+
+    host.gh.issue(12, "https://github.com/o/n/issues/12");
+    let agy = concat!(
+        "printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"conv-1041\",\"init\":{\"cwd\":\"/w\",\"permission_mode\":\"always-proceed\"}}'\n",
+        "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-1041\",\"status\":\"SUCCESS\",\"response\":\"Done\\n\"}}'\n",
+    );
+    script(&host.bin().join("agy"), agy);
+
+    let issue = clone.join("issue-12");
+    assert_eq!(
+        said(&started_args(
+            host,
+            &main,
+            &["start", "#12", "--ship", "--harness", "agy"]
+        )),
+        shown(&issue)
+    );
+    let dir = issue.display().to_string();
+    let flow_said = |what: &str| format!("flow {dir}: {what}");
+    let log_path = state.join("lune.log");
+    let log = eventually("the shipped flow runs its step on agy and pauses", || {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        log.contains(&flow_said("Flow paused")).then_some(log)
+    });
+    assert!(
+        log.contains(&flow_said(
+            "default starts unattended from a prompt, on agy, through implement"
+        )),
+        "{log}"
+    );
+    assert_eq!(
+        fs::read_to_string(&agent_file).unwrap(),
+        "codex\n",
+        "CLI --ship --harness does not overwrite the kept harness"
+    );
+}

@@ -922,6 +922,10 @@ impl Prompt {
         self.wrong = None;
     }
 
+    pub fn clear_wrong(&mut self) {
+        self.wrong = None;
+    }
+
     #[must_use]
     pub fn title(&self) -> &'static str {
         self.typing.title()
@@ -3211,10 +3215,12 @@ impl InteractiveMenu {
                     ),
                 },
             },
-            InteractiveStage::Typing { mut keys, prompt }
-                if key.code == KeyCode::Tab && bare(key) && prompt.launches_agent() =>
-            {
+            InteractiveStage::Typing {
+                mut keys,
+                mut prompt,
+            } if key.code == KeyCode::Tab && bare(key) && prompt.launches_agent() => {
                 keys.agent = keys.agent.next();
+                prompt.clear_wrong();
                 let harness = keys.agent.harness();
                 stays(
                     InteractiveStage::Typing { keys, prompt },
@@ -8540,9 +8546,7 @@ mod tests {
             Picked::ByYou(Harness::Codex),
         ));
         let (mut menu, _) = stays(menu.key(&char('l')));
-        for c in "https://github.com/cashubtc/cdk/pull/2736".chars() {
-            menu = stays(menu.key(&char(c))).0;
-        }
+        menu.paste("https://github.com/cashubtc/cdk/pull/2736");
         let (menu, _) = stays(menu.key(&enter));
         assert!(
             matches!(
@@ -8554,6 +8558,14 @@ mod tests {
         );
         let (menu, wants) = stays(menu.key(&tab));
         assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
+        assert!(
+            matches!(
+                &menu.stage,
+                InteractiveStage::Typing { prompt, .. }
+                    if matches!(prompt.says(), Says::Hint(_))
+            ),
+            "Tab clears the stale Codex error inline"
+        );
         assert_eq!(
             closed(menu.key(&enter)),
             Done::Pull {
