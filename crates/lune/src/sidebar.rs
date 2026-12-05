@@ -1487,22 +1487,11 @@ impl Row {
         }
     }
 
-    fn gap(&self) -> usize {
-        match self {
-            Row::Project { .. } | Row::Making { .. } => 1,
-            Row::Machine { .. } | Row::Worktree { .. } | Row::View { .. } => 0,
-        }
-    }
-
     fn own(&self) -> usize {
         match self {
             Row::Worktree { named, flow, .. } => named.height() + usize::from(flow.is_some()),
             Row::Machine { .. } | Row::Project { .. } | Row::View { .. } | Row::Making { .. } => 1,
         }
-    }
-
-    fn height(&self) -> usize {
-        self.gap() + self.own()
     }
 
     #[cfg(test)]
@@ -3065,6 +3054,150 @@ fn live(host: Option<&Host>, away: bool, shelves: &[Shelf]) -> Live {
     Live::Reached(live)
 }
 
+mod row_list {
+    use std::ops::{Deref, Range};
+
+    use super::{ROWS_MAX, Row};
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(super) struct Rows(Vec<Row>);
+
+    #[derive(Clone, Copy)]
+    pub(super) struct PlacedRow<'a> {
+        pub(super) index: usize,
+        pub(super) at: usize,
+        pub(super) row: &'a Row,
+        pub(super) start: usize,
+        pub(super) first: usize,
+        pub(super) end: usize,
+    }
+
+    impl PlacedRow<'_> {
+        pub(super) fn height(&self) -> usize {
+            self.end - self.start
+        }
+    }
+
+    fn gap(row: &Row, at_top: bool) -> usize {
+        match row {
+            Row::Machine { .. } => usize::from(!at_top),
+            Row::Project { .. } | Row::Making { .. } => 1,
+            Row::Worktree { .. } | Row::View { .. } => 0,
+        }
+    }
+
+    fn height(row: &Row, at_top: bool) -> usize {
+        gap(row, at_top) + row.own()
+    }
+
+    impl Rows {
+        pub(super) fn from_vec(rows: Vec<Row>) -> Self {
+            assert!(
+                rows.len() <= ROWS_MAX,
+                "sidebar rows stay within their upper bound"
+            );
+            Rows(rows)
+        }
+
+        pub(super) fn retain(&mut self, keep: impl FnMut(&Row) -> bool) {
+            self.0.retain(keep);
+        }
+
+        pub(super) fn insert(&mut self, index: usize, row: Row) {
+            assert!(
+                self.0.len() < ROWS_MAX,
+                "sidebar rows stay within their upper bound"
+            );
+            self.0.insert(index, row);
+        }
+
+        pub(super) fn placed(&self) -> impl Iterator<Item = PlacedRow<'_>> {
+            self.placed_in(None)
+        }
+
+        pub(super) fn placed_in<'a>(
+            &'a self,
+            order: Option<&'a [usize]>,
+        ) -> impl Iterator<Item = PlacedRow<'a>> {
+            if let Some(order) = order {
+                assert_eq!(
+                    order.len(),
+                    self.0.len(),
+                    "reordered rows cover the whole list"
+                );
+            }
+            let count = order.map_or(self.0.len(), <[usize]>::len);
+            let mut start = 0;
+            (0..count).map(move |index| {
+                let at = order.map_or(index, |order| order[index]);
+                let row = &self.0[at];
+                let row_start = start;
+                let first = row_start + gap(row, index == 0);
+                let end = first + row.own();
+                start = end;
+                PlacedRow {
+                    index,
+                    at,
+                    row,
+                    start: row_start,
+                    first,
+                    end,
+                }
+            })
+        }
+
+        pub(super) fn total_lines(&self) -> usize {
+            self.total_lines_in(None)
+        }
+
+        pub(super) fn total_lines_in(&self, order: Option<&[usize]>) -> usize {
+            self.placed_in(order).last().map_or(0, |placed| placed.end)
+        }
+
+        pub(super) fn gap_at(&self, index: usize) -> usize {
+            gap(&self.0[index], index == 0)
+        }
+
+        pub(super) fn height_at(&self, index: usize) -> usize {
+            height(&self.0[index], index == 0)
+        }
+
+        pub(super) fn line_of(&self, index: usize) -> usize {
+            self.span_lines(0..index)
+        }
+
+        #[cfg(test)]
+        pub(super) fn first_line_of(&self, index: usize) -> usize {
+            self.line_of(index) + self.gap_at(index)
+        }
+
+        pub(super) fn span_lines(&self, span: Range<usize>) -> usize {
+            assert!(span.start <= span.end, "row span is ordered");
+            assert!(span.end <= self.0.len(), "row span stays within rows");
+            span.map(|index| height(&self.0[index], index == 0)).sum()
+        }
+    }
+
+    impl Deref for Rows {
+        type Target = [Row];
+
+        fn deref(&self) -> &[Row] {
+            &self.0
+        }
+    }
+
+    impl<'a> IntoIterator for &'a Rows {
+        type Item = &'a Row;
+        type IntoIter = std::slice::Iter<'a, Row>;
+
+        fn into_iter(self) -> Self::IntoIter {
+            self.0.iter()
+        }
+    }
+}
+
+use row_list::Rows;
+
 pub struct SidebarState {
     host: Option<Host>,
     this: String,
@@ -3082,7 +3215,7 @@ pub struct SidebarState {
     finished: HashMap<(Machine, Key), SystemTime>,
     view_titles: HashMap<Machine, HashMap<WorktreeId, BTreeMap<ViewId, String>>>,
     view_titles_revision: u64,
-    rows: Vec<Row>,
+    rows: Rows,
     counts: Counts,
     refused: Vec<String>,
     unlisted_machines: usize,
@@ -4165,7 +4298,7 @@ impl SidebarState {
             finished: HashMap::new(),
             view_titles: HashMap::new(),
             view_titles_revision: 0,
-            rows: Vec::new(),
+            rows: Rows::default(),
             counts: Counts::default(),
             refused: Vec::new(),
             unlisted_machines: 0,
@@ -5263,15 +5396,9 @@ impl SidebarState {
             return false;
         }
         let shown = laid.top..laid.top + laid.room;
-        let mut line = 0;
-        for row in &self.rows {
-            let first = line + row.gap();
-            if row.spinning() && shown.contains(&first) {
-                return true;
-            }
-            line += row.height();
-        }
-        false
+        self.rows
+            .placed()
+            .any(|placed| placed.row.spinning() && shown.contains(&placed.first))
     }
 
     fn view(&self) -> SidebarView {
@@ -5301,14 +5428,11 @@ impl SidebarState {
             || matches!(self.modes.mode(), Mode::Reorder(_));
         let top = laid.top;
         let shown = top..top + laid.room;
-        let mut line = 0;
         let mut rows = Vec::new();
-        for row in &self.rows {
-            let end = line + row.height();
-            if all || (line < shown.end && end > shown.start) {
-                rows.push((line, row.clone()));
+        for placed in self.rows.placed() {
+            if all || (placed.start < shown.end && placed.end > shown.start) {
+                rows.push((placed.start, placed.row.clone()));
             }
-            line = end;
         }
         let (note_lines, _, _) = notes.into_parts();
         SidebarView::Expanded(Box::new(ExpandedView {
@@ -5767,7 +5891,7 @@ impl SidebarState {
         if let Some(kin) = self.kin_of_gone(&rows) {
             self.lit = Some(Lit::On(kin));
         }
-        self.rows = rows;
+        self.rows = Rows::from_vec(rows);
         if self.view_titles != view_titles {
             self.view_titles = view_titles;
             self.view_titles_revision = self.view_titles_revision.wrapping_add(1);
@@ -6625,10 +6749,10 @@ impl SidebarState {
         if !over {
             return Some((spans, lifted));
         }
-        let lines = |span: Range<usize>| self.rows[span].iter().map(Row::height).sum::<usize>();
-        let above = HEADER + lines(lifted.start..at) + self.rows[at].gap();
+        let lines = |span: Range<usize>| self.rows.span_lines(span);
+        let above = HEADER + lines(lifted.start..at) + self.rows.gap_at(at);
         let top = (top + usize::from(line)) as isize - above as isize;
-        let mut line = lines(0..rows[0].start);
+        let mut line = self.rows.line_of(rows[0].start);
         let mut gaps = Vec::with_capacity(rows.len());
         for (index, span) in rows.iter().enumerate() {
             if index != from {
@@ -8574,20 +8698,17 @@ impl SidebarState {
     }
 
     fn lines(&self) -> usize {
-        self.rows.iter().map(Row::height).sum()
+        self.rows.total_lines()
     }
 
     fn row_at(&self, line: usize) -> Option<usize> {
-        let mut start = 0;
-        for (at, row) in self.rows.iter().enumerate() {
-            if line < start + row.gap() {
+        for placed in self.rows.placed() {
+            if line < placed.first {
                 return None;
             }
-            let end = start + row.height();
-            if line < end {
-                return Some(at);
+            if line < placed.end {
+                return Some(placed.at);
             }
-            start = end;
         }
         None
     }
@@ -8615,7 +8736,7 @@ impl SidebarState {
         area: Rect,
         top: usize,
         geometry: NotesGeometry,
-        landing: Option<&(Spans, Range<usize>)>,
+        landed: Option<&[usize]>,
         notes: Notes,
         buttons: Spots<aloud::Button>,
     ) -> Layout {
@@ -8623,14 +8744,11 @@ impl SidebarState {
             self.rows.len() <= ROWS_MAX,
             "sidebar rows stay within their upper bound"
         );
-        let landed = landing.map(|(spans, _)| self.landed(&spans.rows()));
-        let count = landed.as_ref().map_or(self.rows.len(), Vec::len);
-        let mut rows = Vec::with_capacity(count);
-        for index in 0..count {
-            let at = landed.as_ref().map_or(index, |order| order[index]);
-            let row = &self.rows[at];
-            rows.push((row.spot(), row.height()));
-        }
+        let rows = self
+            .rows
+            .placed_in(landed)
+            .map(|placed| (placed.row.spot(), placed.height()))
+            .collect();
         let aloud_buttons = buttons.down(geometry.notes_from).placed(inside(area));
         Layout {
             area,
@@ -8678,11 +8796,26 @@ impl SidebarState {
             }
             Highlight::Resting(_) | Highlight::Off => {}
         }
-        top = top.min(self.lines().saturating_sub(1));
+        let mut landed = landing
+            .as_ref()
+            .map(|(spans, _)| self.landed(&spans.rows()));
+        top = top.min(
+            self.rows
+                .total_lines_in(landed.as_deref())
+                .saturating_sub(1),
+        );
         if top != top_before && lifted {
             landing = self.lifted_landing_at(top);
+            landed = landing
+                .as_ref()
+                .map(|(spans, _)| self.landed(&spans.rows()));
+            top = top.min(
+                self.rows
+                    .total_lines_in(landed.as_deref())
+                    .saturating_sub(1),
+            );
         }
-        let laid = self.layout_with(area, top, geometry, landing.as_ref(), notes, buttons);
+        let laid = self.layout_with(area, top, geometry, landed.as_deref(), notes, buttons);
         let mut moving = match &mut self.viewport {
             Viewport::Collapsed { .. } => Moving::Still,
             Viewport::Expanded { moving, .. } => std::mem::take(moving),
@@ -8793,21 +8926,21 @@ impl SidebarState {
         let mut cuts = Vec::new();
         let mut marks = Vec::with_capacity(count);
         let mut end = 0;
-        for index in 0..count {
-            let at = landed.as_ref().map_or(index, |order| order[index]);
-            let row = &self.rows[at];
-            let (laid_spot, laid_height) = &laid.rows[index];
+        for placed in self.rows.placed_in(landed.as_deref()) {
+            let at = placed.at;
+            let row = placed.row;
+            let (laid_spot, laid_height) = &laid.rows[placed.index];
             assert!(
                 row.is_spot(laid_spot),
                 "each rendered row matches its laid-out spot"
             );
             assert_eq!(
                 *laid_height,
-                row.height(),
+                placed.height(),
                 "each rendered row matches its laid-out height"
             );
-            let first = end + row.gap();
-            end = first + row.own();
+            let first = placed.first;
+            end = placed.end;
             if end <= shown.start {
                 continue;
             }
@@ -9395,9 +9528,9 @@ impl SidebarState {
     }
 }
 
-fn reveal(rows: &[Row], top: &mut usize, at: usize, room: usize) {
-    let start: usize = rows[..at].iter().map(Row::height).sum();
-    let end = start + rows[at].height();
+fn reveal(rows: &Rows, top: &mut usize, at: usize, room: usize) {
+    let start = rows.line_of(at);
+    let end = start + rows.height_at(at);
     if end - start > room {
         *top = end.saturating_sub(room);
     } else if start < *top {
@@ -12264,25 +12397,27 @@ mod tests {
             remote("pi", Reached::Reaching(())),
         ];
         sidebar.hear(host);
-        let lines = screen(&mut sidebar, false, 32, 13);
+        let lines = screen(&mut sidebar, false, 32, 15);
         assert_eq!(
-            lines[2..13],
+            lines[2..15],
             [
                 " ▾ \u{f108} MAC",
                 "",
                 " ● here",
                 "  ▾ Tab #1",
                 "     \u{e795} w/a",
+                "",
                 " ▾ \u{f108} NIXOS · unreachable    1m",
                 "",
                 " ● main",
                 "  ▾ fix",
                 "     \u{e795} w/b",
+                "",
                 " ▸ \u{f108} PI · reaching…",
             ]
         );
-        let buffer = drawn(&mut sidebar, false, 32, 13);
-        assert_eq!([buffer[(10, 7)].fg, buffer[(13, 7)].fg], [ERROR, ERROR]);
+        let buffer = drawn(&mut sidebar, false, 32, 15);
+        assert_eq!([buffer[(10, 8)].fg, buffer[(13, 8)].fg], [ERROR, ERROR]);
         sidebar.focus(Keys::Sidebar, test_wall());
         let why = "it ended before it reached luned (exit status: 255)";
         let said = format!("nixos: {why}; ssh said \"ssh: Could not resolve hostname vps\"");
@@ -12652,9 +12787,10 @@ mod tests {
             let lines = screen(&mut sidebar, false, 80, 9);
             let rows = [
                 " ▸ \u{f108} MAC · no projects",
+                "",
                 " ▸ \u{f108} NIXOS · no projects",
             ];
-            assert_eq!(lines[2..4], rows);
+            assert_eq!(lines[2..5], rows);
             assert_eq!(lines[7], format!(" luned's projects: {why}"));
             assert_eq!(lines[8], format!(" nixos's projects: {why}"));
         }
@@ -16384,7 +16520,9 @@ mod tests {
 
     #[test]
     fn a_scrolled_sidebar_draws_the_lines_a_tall_one_draws_below_its_top() {
-        for mut sidebar in [two_sessions(), pulls()] {
+        let mut with_machines = fresh();
+        with_machines.hear(machines());
+        for mut sidebar in [two_sessions(), pulls(), with_machines] {
             sidebar.focus(Keys::Terminal, test_wall());
             let tall = Rect::new(0, 0, 32, 64);
             let mut whole = Buffer::empty(tall);
@@ -20098,7 +20236,7 @@ mod tests {
             (6, 7, format!("{long} !246")),
             (7, 7, long.to_owned()),
             (
-                8,
+                9,
                 5,
                 "me@a-host-too-long-for-the-sidebar · unreachable 1m".to_owned(),
             ),
@@ -20242,7 +20380,7 @@ mod tests {
         let mut sidebar = fresh();
         sidebar.hear(machines());
         assert_eq!(
-            screen(&mut sidebar, false, 32, 14),
+            screen(&mut sidebar, false, 32, 17),
             [
                 " ☾ lune  2 projects         ●1",
                 "",
@@ -20251,18 +20389,90 @@ mod tests {
                 " ● main",
                 "  ▾ Tab #1",
                 "     \u{e795} w/a",
+                "",
                 " ▾ \u{f108} NIXOS                  ●1",
                 "",
                 " ● main                     ●1",
                 "  ▾ Tab #1                  ●1",
                 "   ● \u{ec82} fix                  1m",
+                "",
                 " ▸ \u{f108} ME@VPS · unreachable   1m",
+                "",
                 " ▸ \u{f108} PI · reaching…",
             ]
         );
-        let buffer = drawn(&mut sidebar, false, 32, 14);
+        let buffer = drawn(&mut sidebar, false, 32, 17);
         let dim = |y: u16| buffer[(3, y)].modifier.contains(Modifier::DIM);
-        assert_eq!((dim(7), dim(12)), (false, true));
+        assert_eq!((dim(8), dim(14)), (false, true));
+    }
+
+    #[test]
+    fn the_blank_line_above_a_machine_is_no_row_s() {
+        let mut sidebar = fresh();
+        sidebar.hear(machines());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let area = Rect::new(0, 0, 32, 28);
+        let nixos_machine = Machine::Remote(nixos());
+        let vps = Machine::Remote("me@vps".parse().unwrap());
+        let mac_view = Spot::Local(view_of("main", 10, 1));
+        let nixos_project = Spot::Remote(nixos(), Place::Session(listed("main", 20)));
+        let nixos_view = Spot::Remote(nixos(), view_of("main", 20, 1));
+
+        sidebar.light(mac_view.clone());
+        let lines = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(
+            lines[6..9],
+            [
+                "     \u{e795} w/a",
+                "",
+                " ▾ \u{f108} NIXOS                  ●1"
+            ]
+        );
+        for column in [1, 10] {
+            assert_eq!(
+                click(&mut sidebar, column, 7, area),
+                Asked::Take,
+                "{column}"
+            );
+            assert!(!sidebar.folds.contains(Fold::Machine(&nixos_machine)));
+            assert_eq!(sidebar.lit_spot(), Some(&mac_view));
+        }
+        let down = mouse(MouseEventKind::Down(MouseButton::Left), 10, 7);
+        assert_eq!(sidebar.mouse_rows(down, area, test_wall()), Asked::Nothing);
+        let drag = mouse(MouseEventKind::Drag(MouseButton::Left), 10, 4);
+        assert_eq!(sidebar.mouse_rows(drag, area, test_wall()), Asked::Nothing);
+        sidebar.let_go();
+
+        type_in(&mut sidebar, "j");
+        assert_eq!(sidebar.lit_spot(), Some(&nixos_project));
+        type_in(&mut sidebar, "k");
+        assert_eq!(sidebar.lit_spot(), Some(&mac_view));
+
+        sidebar.light(nixos_view.clone());
+        type_in(&mut sidebar, "j");
+        assert_eq!(sidebar.lit_spot(), Some(&Spot::Machine(vps.clone())));
+        let buffer = drawn(&mut sidebar, true, area.width, area.height);
+        assert_eq!(buffer[(1, 14)].bg, LIT);
+        assert_ne!(buffer[(1, 13)].bg, LIT);
+        assert_ne!(buffer[(1, 13)].bg, RESTING);
+        type_in(&mut sidebar, "k");
+        assert_eq!(sidebar.lit_spot(), Some(&nixos_view));
+
+        sidebar.edit(|state| {
+            assert_eq!(
+                state.folds.set(Fold::Machine(&nixos_machine), true),
+                FoldSet::Changed
+            );
+            state.rebuild(test_wall());
+        });
+        sidebar.light(mac_view.clone());
+        type_in(&mut sidebar, "j");
+        assert_eq!(sidebar.lit_spot(), Some(&Spot::Machine(nixos_machine)));
+        let buffer = drawn(&mut sidebar, true, area.width, area.height);
+        assert_eq!(buffer[(1, 8)].bg, LIT);
+        assert_ne!(buffer[(1, 7)].bg, LIT);
+        type_in(&mut sidebar, "k");
+        assert_eq!(sidebar.lit_spot(), Some(&mac_view));
     }
 
     #[test]
@@ -20286,11 +20496,14 @@ mod tests {
             " ● main",
             "  ▾ Tab #1",
             "     \u{e795} w/a",
+            "",
             " ▸ \u{f108} NIXOS                  ●1",
+            "",
             " ▸ \u{f108} ME@VPS · unreachable   1m",
+            "",
             " ▸ \u{f108} PI · reaching…",
         ];
-        assert_eq!(screen(&mut sidebar, false, 32, 14)[2..10], folded);
+        assert_eq!(screen(&mut sidebar, false, 32, 14)[2..13], folded);
         assert!(
             sidebar.row_of(&project).is_none(),
             "its projects go with it"
@@ -20305,13 +20518,14 @@ mod tests {
         assert_eq!(sidebar.key(&enter, moment(160_000)), Asked::Nothing);
         assert!(sidebar.folds.contains(Fold::Machine(&nixos_machine)));
         let area = Rect::new(0, 0, 32, 14);
-        assert_eq!(click(&mut sidebar, 20, 7, area), Asked::Take);
+        assert_eq!(click(&mut sidebar, 20, 8, area), Asked::Take);
         assert!(!sidebar.folds.contains(Fold::Machine(&nixos_machine)));
         assert_eq!(click(&mut sidebar, 20, 2, area), Asked::Take);
         assert!(sidebar.folds.contains(Fold::Machine(&Machine::Local)));
         let lines = screen(&mut sidebar, false, 32, 14);
         assert_eq!(lines[2], " ▸ \u{f108} MAC");
-        assert_eq!(lines[3], " ▾ \u{f108} NIXOS                  ●1");
+        assert_eq!(lines[3], "");
+        assert_eq!(lines[4], " ▾ \u{f108} NIXOS                  ●1");
 
         let vps = Machine::Remote("me@vps".parse().unwrap());
         sidebar.light(Spot::Machine(vps.clone()));
@@ -20349,7 +20563,8 @@ mod tests {
         sidebar.hear(machines());
         let lines = screen(&mut sidebar, false, 32, 14);
         assert_eq!(lines[2], " ▾ \u{f108} MAC");
-        assert_eq!(lines[7], " ▾ \u{f108} NIXOS                  ●1");
+        assert_eq!(lines[7], "");
+        assert_eq!(lines[8], " ▾ \u{f108} NIXOS                  ●1");
     }
 
     #[test]
@@ -20698,12 +20913,12 @@ mod tests {
         assert!(sidebar.open().is_none());
 
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[11], "  •✓ \u{ec82} fix                  1m");
-        assert_eq!(click(&mut sidebar, 10, 11, area), there);
+        assert_eq!(lines[12], "  •✓ \u{ec82} fix                  1m");
+        assert_eq!(click(&mut sidebar, 10, 12, area), there);
 
         type_in(&mut sidebar, "u");
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[11], "   ✓ \u{ec82} fix                  1m");
+        assert_eq!(lines[12], "   ✓ \u{ec82} fix                  1m");
 
         assert_eq!(
             sidebar.paste("https://github.com/lorenzolfm/lune/pull/5", test_wall()),
@@ -21221,8 +21436,8 @@ mod tests {
         let mut host = machines();
         host.remotes[1] = remote("me@mac", Reached::Here(()));
         sidebar.hear(host);
-        let lines = screen(&mut sidebar, false, 32, 14);
-        assert_eq!(lines[12], " ▸ \u{f108} ME@MAC · this machine", "{lines:?}");
+        let lines = screen(&mut sidebar, false, 32, 16);
+        assert_eq!(lines[14], " ▸ \u{f108} ME@MAC · this machine", "{lines:?}");
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Machine(Machine::Remote("me@mac".parse().unwrap())));
         let said = format!("me@mac: {}", luned::THIS_MACHINE);
@@ -21768,12 +21983,12 @@ mod tests {
         sidebar.hear(machines_with(vec![notes], vec![old, lab]));
         type_in(&mut sidebar, "/quartz");
         let (rows, lit) = drawn_rows(&mut sidebar);
-        assert_eq!(rows.len(), 14, "{rows:?}");
+        assert_eq!(rows.len(), 15, "{rows:?}");
         assert!(
-            rows[12].ends_with(" quartz") && rows[13].ends_with(" quill"),
+            rows[13].ends_with(" quartz") && rows[14].ends_with(" quill"),
             "{rows:?}"
         );
-        assert_eq!(lit, [10, 12], "the view and its worktree: {rows:?}");
+        assert_eq!(lit, [11, 13], "the view and its worktree: {rows:?}");
         let quartz = Spot::on(&Machine::Remote(nixos()), view_of("quartz lab", 40, 2));
         assert_eq!(sidebar.lit_spot(), Some(&quartz));
     }
@@ -21789,10 +22004,12 @@ mod tests {
         });
         let lines = screen(&mut sidebar, false, 32, 8);
         assert_eq!(
-            lines[HEADER..HEADER + 3],
+            lines[HEADER..HEADER + 5],
             [
                 " ▸ \u{f108} Mac-176357… · no projects",
+                "",
                 " ▸ \u{f108} LORENZO@NIXOS · unrea… 1m",
+                "",
                 " ▸ \u{f108} ME@VPS-FRANKFURT · un… 1m",
             ]
         );
@@ -21814,12 +22031,12 @@ mod tests {
                 ..host(Vec::new(), Vec::new())
             }
         };
-        let row = |sidebar: &mut Sidebar| screen(sidebar, false, 32, 9)[7].clone();
+        let row = |sidebar: &mut Sidebar| screen(sidebar, false, 32, 10)[8].clone();
         let seen = "   ✓ \u{ec82} fix                  1m";
         let new = "  •✓ \u{ec82} fix                  1m";
         sidebar.hear(reached(true));
         assert_eq!(row(&mut sidebar), new);
-        let empty = screen(&mut sidebar, false, 32, 9)[2].clone();
+        let empty = screen(&mut sidebar, false, 32, 10)[2].clone();
         assert_eq!(
             empty, " ▸ \u{f108} MAC · no projects",
             "a machine with none is one row"
@@ -22796,7 +23013,7 @@ mod tests {
         let expected_lit = sidebar.lit_spot().cloned();
         let rows = framed_rows(short);
         let lit_row = sidebar.lit_index().unwrap();
-        let lit_line: usize = sidebar.rows[..lit_row].iter().map(Row::height).sum();
+        let lit_line = sidebar.rows.line_of(lit_row);
         let lit_y = rows.y + u16::try_from(HEADER + lit_line - sidebar.viewport.top()).unwrap();
 
         let draw_shared =
@@ -22910,11 +23127,7 @@ mod tests {
             .iter()
             .position(|row| matches!(row, Row::Project { .. }))
             .unwrap();
-        let project_line: usize = sidebar.rows[..project_row]
-            .iter()
-            .map(Row::height)
-            .sum::<usize>()
-            + sidebar.rows[project_row].gap();
+        let project_line = sidebar.rows.first_line_of(project_row);
         let y = rows_area.y + u16::try_from(HEADER + project_line).unwrap();
         let left = MouseButton::Left;
 
@@ -22998,7 +23211,7 @@ mod tests {
         sidebar.place(framed);
         let older_view = Spot::Local(view_of("older", 10, 1));
         let view_index = sidebar.row_of(&older_view).unwrap();
-        let view_line: usize = sidebar.rows[..view_index].iter().map(Row::height).sum();
+        let view_line = sidebar.rows.line_of(view_index);
         let view_y = rows_area.y + u16::try_from(HEADER + view_line).unwrap();
 
         assert_eq!(
@@ -23031,11 +23244,7 @@ mod tests {
         sidebar.place(framed);
         let newer_spot = Spot::Local(Place::Session(listed("newer", 20)));
         let newer_index = sidebar.row_of(&newer_spot).unwrap();
-        let newer_line: usize = sidebar.rows[..newer_index]
-            .iter()
-            .map(Row::height)
-            .sum::<usize>()
-            + sidebar.rows[newer_index].gap();
+        let newer_line = sidebar.rows.first_line_of(newer_index);
         let newer_y = rows_area.y + u16::try_from(HEADER + newer_line).unwrap();
 
         assert_eq!(
