@@ -130,10 +130,6 @@ impl SchemaVersion {
             SchemaVersion::Laid(LaidVersion::V12 | LaidVersion::V13 | LaidVersion::V14)
         )
     }
-
-    fn allows_browsers(self) -> bool {
-        matches!(self, SchemaVersion::Laid(LaidVersion::V13))
-    }
 }
 
 const CHAR_BYTES_MAX: usize = 4;
@@ -172,6 +168,9 @@ struct Kept<P> {
 }
 
 type Current = KeptProject<KeptFolderWorktree<KeptLayout>, KeptCloneWorktree<KeptLayout>>;
+
+type BrowsedProject =
+    KeptProject<KeptFolderWorktree<BrowsedLayout>, KeptCloneWorktree<BrowsedLayout>>;
 
 type LaidBefore =
     KeptProject<KeptFolderWorktree<KeptOlderLayout>, KeptCloneWorktree<KeptOlderLayout>>;
@@ -349,6 +348,22 @@ enum KeptNode {
     Split(KeptSplit),
     Terminal(KeptTerminal),
     Welcome(KeptWelcome),
+    Review(KeptReview),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowsedLayout {
+    shown: KeptShown,
+    tree: Vec<BrowsedNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+enum BrowsedNode {
+    Split(KeptSplit),
+    Terminal(KeptTerminal),
+    Welcome(KeptWelcome),
     Browser(KeptBrowser),
     Review(KeptReview),
 }
@@ -359,12 +374,12 @@ struct KeptWelcome {
     id: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeptBrowser {
     id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
+    #[serde(default, rename = "url")]
+    _url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -438,7 +453,9 @@ pub fn parse(
         SchemaVersion::Laid(laid @ (LaidVersion::V11 | LaidVersion::V12 | LaidVersion::V14)) => {
             read_laid(laid, parsed::<Current>(text, version)?)
         }
-        SchemaVersion::Laid(LaidVersion::V13) => read_browsed(parsed::<Current>(text, version)?),
+        SchemaVersion::Laid(LaidVersion::V13) => {
+            read_browsed(parsed::<BrowsedProject>(text, version)?)
+        }
         SchemaVersion::Laid(laid @ (LaidVersion::V9 | LaidVersion::V10)) => {
             read_laid(laid, parsed::<LaidBefore>(text, version)?)
         }
@@ -513,22 +530,11 @@ fn read_unopened(version: UnopenedVersion, kept: Vec<Unopened>) -> Result<Parsed
     })
 }
 
-fn read_browsed(kept: Vec<Current>) -> Result<Parsed, String> {
+fn read_browsed(kept: Vec<BrowsedProject>) -> Result<Parsed, String> {
     let version = LaidVersion::V13;
-    bounded(SchemaVersion::Laid(version), kept.len(), || {
-        kept.iter().flat_map(KeptProject::counted)
-    })?;
+    let worktrees = kept.iter().map(KeptProject::worktrees_count).sum();
+    held_bounded(kept.len(), worktrees)?;
     let (laid, dropped_ids) = browsers_dropped(kept)?;
-    let browsed = laid
-        .iter()
-        .flat_map(KeptProject::counted)
-        .filter_map(|it| it.tree)
-        .flatten()
-        .any(|node| matches!(node, KeptNode::Browser(_)));
-    assert!(
-        !browsed,
-        "a file read after its browsers dropped holds none"
-    );
     let Parsed { projects, migrated } = read_laid(version, laid)?;
     assert!(!migrated, "reading a laid file migrates nothing");
     for id in &dropped_ids {
@@ -542,7 +548,7 @@ fn read_browsed(kept: Vec<Current>) -> Result<Parsed, String> {
     })
 }
 
-fn browsers_dropped(projects: Vec<Current>) -> Result<(Vec<Current>, BTreeSet<Id>), String> {
+fn browsers_dropped(projects: Vec<BrowsedProject>) -> Result<(Vec<Current>, BTreeSet<Id>), String> {
     let projects_count = projects.len();
     let mut dropped_ids = BTreeSet::new();
     let mut laid = Vec::with_capacity(projects_count);
@@ -623,6 +629,18 @@ enum Browsed {
     Browser(ViewId),
 }
 
+impl BrowsedNode {
+    fn unbrowsed(self) -> Result<KeptNode, KeptBrowser> {
+        match self {
+            BrowsedNode::Split(split) => Ok(KeptNode::Split(split)),
+            BrowsedNode::Terminal(terminal) => Ok(KeptNode::Terminal(terminal)),
+            BrowsedNode::Welcome(welcome) => Ok(KeptNode::Welcome(welcome)),
+            BrowsedNode::Review(review) => Ok(KeptNode::Review(review)),
+            BrowsedNode::Browser(browser) => Err(browser),
+        }
+    }
+}
+
 impl Leaf for Browsed {
     fn id(&self) -> ViewId {
         match self {
@@ -632,22 +650,26 @@ impl Leaf for Browsed {
 }
 
 fn without_browsers(
-    layout: KeptLayout,
+    layout: BrowsedLayout,
     dropped_ids: &mut BTreeSet<Id>,
 ) -> Result<Option<KeptLayout>, String> {
-    let KeptLayout { shown, tree } = layout;
+    let BrowsedLayout { shown, tree } = layout;
     let nodes_count = tree.len();
     let mut kept: Vec<Option<KeptNode>> = Vec::with_capacity(nodes_count);
     let mut preorder = Vec::with_capacity(nodes_count);
     for node in tree {
+        let node = match node.unbrowsed() {
+            Ok(node) => node,
+            Err(KeptBrowser { id, .. }) => {
+                preorder.push(Preordered::View(Browsed::Browser(id.parse()?)));
+                continue;
+            }
+        };
         let leaf = match node {
             KeptNode::Split(KeptSplit { towards, share }) => Preordered::Split {
                 towards: towards.read(),
                 share,
             },
-            KeptNode::Browser(KeptBrowser { id, .. }) => {
-                Preordered::View(Browsed::Browser(id.parse()?))
-            }
             KeptNode::Terminal(KeptTerminal { id: ref view, .. })
             | KeptNode::Welcome(KeptWelcome { id: ref view })
             | KeptNode::Review(KeptReview { id: ref view }) => {
@@ -802,6 +824,16 @@ fn unopened_forgotten(projects: Vec<Unopened>) -> Result<(Vec<LaidBefore>, BTree
     Ok((laid, dropped_ids))
 }
 
+fn held_bounded(projects: usize, worktrees: usize) -> Result<(), String> {
+    if projects > PROJECTS_MAX {
+        return Err(format!("it holds over {PROJECTS_MAX} projects"));
+    }
+    if worktrees > WORKTREES_MAX {
+        return Err(format!("it holds over {WORKTREES_MAX} worktrees"));
+    }
+    Ok(())
+}
+
 fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
     version: SchemaVersion,
     projects: usize,
@@ -810,12 +842,7 @@ fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
     let number = version.number();
     let laid = || worktrees().filter_map(|it| it.tree);
     let nodes = || laid().flatten();
-    if projects > PROJECTS_MAX {
-        return Err(format!("it holds over {PROJECTS_MAX} projects"));
-    }
-    if worktrees().count() > WORKTREES_MAX {
-        return Err(format!("it holds over {WORKTREES_MAX} worktrees"));
-    }
+    held_bounded(projects, worktrees().count())?;
     if nodes()
         .filter(|node| !matches!(node, KeptNode::Split(_)))
         .count()
@@ -842,9 +869,6 @@ fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
     }
     if !version.allows_welcomes() && nodes().any(|it| matches!(it, KeptNode::Welcome(_))) {
         return Err(format!("it is of version {number}, which holds no welcome"));
-    }
-    if !version.allows_browsers() && nodes().any(|it| matches!(it, KeptNode::Browser(_))) {
-        return Err(format!("it is of version {number}, which holds no browser"));
     }
     if !version.allows_reviews() && nodes().any(|it| matches!(it, KeptNode::Review(_))) {
         return Err(format!("it is of version {number}, which holds no review"));
@@ -1173,6 +1197,15 @@ trait CountedWorktree {
     fn counted(&self) -> Counted<'_>;
 }
 
+impl<F, C> KeptProject<F, C> {
+    fn worktrees_count(&self) -> usize {
+        match &self.holds {
+            KeptHolds::Folder(_) => 1,
+            KeptHolds::Clone(rows) => rows.len(),
+        }
+    }
+}
+
 impl<F: CountedWorktree, C: CountedWorktree> KeptProject<F, C> {
     fn counted(&self) -> impl Iterator<Item = Counted<'_>> {
         let (own, rows): (_, &[C]) = match &self.holds {
@@ -1429,9 +1462,6 @@ fn read_tree(tree: Vec<KeptNode>) -> Result<Vec<Preordered<View>>, String> {
             .map(|terminal| Preordered::View(View::Terminal(terminal))),
         KeptNode::Welcome(KeptWelcome { id }) => {
             id.parse().map(|id| Preordered::View(View::Welcome(id)))
-        }
-        KeptNode::Browser(KeptBrowser { id, .. }) => {
-            unreachable!("browser {id} is dropped before a layout is read")
         }
         KeptNode::Review(KeptReview { id }) => {
             id.parse().map(|id| Preordered::View(View::Review(id)))
@@ -2351,8 +2381,11 @@ mod tests {
         );
         let browsed = clone_of_rows(&[browsed]);
         for version in [12, 14] {
-            let refused = format!("it is of version {version}, which holds no browser");
-            assert_eq!(parse(&kept_of(version, &browsed)), Err(refused));
+            let refused = parse(&kept_of(version, &browsed)).unwrap_err();
+            assert!(
+                refused.contains("unknown variant `browser`"),
+                "version {version}: {refused}"
+            );
         }
         let twice = row_of(
             2,
