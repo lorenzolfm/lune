@@ -14,6 +14,10 @@ pub const LOG_MAX: usize = 256;
 
 pub const INFO_SHOWS: Duration = Duration::from_secs(3);
 
+pub const WARN_SHOWS: Duration = Duration::from_secs(10);
+
+pub const ERROR_SHOWS: Duration = Duration::from_secs(15);
+
 pub const TEXT_MAX: usize = log::SAID_MAX;
 
 pub const NOTHING_TO_DISMISS: &str = "log: nothing to dismiss";
@@ -28,6 +32,12 @@ const _: () = assert!(
 );
 
 const _: () = assert!(TEXT_MAX > CUT.len_utf8(), "a cut notice keeps some words");
+
+const _: () = assert!(
+    INFO_SHOWS.as_millis() < WARN_SHOWS.as_millis()
+        && WARN_SHOWS.as_millis() < ERROR_SHOWS.as_millis(),
+    "a notice that carries more to read shows longer"
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -56,10 +66,11 @@ impl Level {
     }
 
     #[must_use]
-    pub const fn fades(self) -> bool {
+    pub const fn shows(self) -> Duration {
         match self {
-            Level::Info => true,
-            Level::Error | Level::Warn => false,
+            Level::Error => ERROR_SHOWS,
+            Level::Warn => WARN_SHOWS,
+            Level::Info => INFO_SHOWS,
         }
     }
 }
@@ -195,12 +206,9 @@ impl Notice {
         format!("{at} {level} {}", self.text())
     }
 
-    fn fades_at(&self) -> Option<Instant> {
-        if !self.level().fades() {
-            return None;
-        }
-        let fades = self.at.steady.checked_add(INFO_SHOWS);
-        Some(fades.expect("an info toast fades within the clock's range"))
+    fn fades_at(&self) -> Instant {
+        let fades = self.at.steady.checked_add(self.level().shows());
+        fades.expect("a toast fades within the clock's range")
     }
 }
 
@@ -300,13 +308,9 @@ impl Notices {
     pub fn fade(&mut self) -> bool {
         let now = self.now.steady;
         let before = self.toasts.len();
-        self.toasts
-            .retain(|toast| toast.fades_at().is_none_or(|fades| now < fades));
+        self.toasts.retain(|toast| now < toast.fades_at());
         assert!(
-            self.toasts
-                .iter()
-                .filter_map(Notice::fades_at)
-                .all(|fades| now < fades),
+            self.toasts.iter().all(|toast| now < toast.fades_at()),
             "no faded toast is left"
         );
         self.toasts.len() != before
@@ -314,7 +318,7 @@ impl Notices {
 
     #[must_use]
     pub fn due(&self) -> Option<Instant> {
-        self.toasts.iter().filter_map(Notice::fades_at).min()
+        self.toasts.iter().map(Notice::fades_at).min()
     }
 
     #[must_use]
@@ -510,25 +514,45 @@ mod tests {
         );
     }
 
+    fn millis(shows: Duration) -> u64 {
+        u64::try_from(shows.as_millis()).unwrap()
+    }
+
     #[test]
-    fn info_fades_and_warnings_and_errors_stay() {
+    fn each_level_fades_after_its_own_time_and_stays_in_the_log() {
         let mut notices = Notices::new(moment(0));
         notices.push(Level::Error, said("width: denied"));
         notices.push(Level::Warn, said("folds: unread"));
         notices.push(Level::Info, said("nothing needs you"));
-        assert_eq!(notices.due(), Some(moment(0).steady + INFO_SHOWS));
-        let shows = u64::try_from(INFO_SHOWS.as_millis()).unwrap();
-        notices.clock(moment(shows - 1));
-        assert!(!notices.fade());
-        assert_eq!(notices.toasts().len(), 3);
-        notices.clock(moment(shows));
-        assert!(notices.fade());
-        assert_eq!(texts(notices.toasts()), ["folds: unread", "width: denied"]);
+        let mut shown = vec!["nothing needs you", "folds: unread", "width: denied"];
+        for level in [Level::Info, Level::Warn, Level::Error] {
+            let shows = millis(level.shows());
+            assert_eq!(notices.due(), Some(moment(shows).steady));
+            notices.clock(moment(shows - 1));
+            assert!(!notices.fade());
+            assert_eq!(texts(notices.toasts()), shown);
+            notices.clock(moment(shows));
+            assert!(notices.fade(), "{} fades", level.name());
+            shown.remove(0);
+            assert_eq!(texts(notices.toasts()), shown);
+        }
         assert_eq!(notices.due(), None, "nothing else fades");
-        notices.clock(moment(3_600_000));
-        assert!(!notices.fade());
-        assert_eq!(notices.toasts().len(), 2);
         assert_eq!(notices.log().len(), 3, "a faded notice stays in the log");
+    }
+
+    #[test]
+    fn an_error_said_again_shows_its_whole_time_from_then() {
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Error, said("width: denied"));
+        notices.clock(moment(10_000));
+        notices.push(Level::Error, said("width: denied"));
+        notices.clock(moment(millis(ERROR_SHOWS)));
+        assert!(!notices.fade());
+        assert_eq!(
+            notices.due(),
+            Some(moment(10_000).steady + ERROR_SHOWS),
+            "the toast said again fades from its newest saying"
+        );
     }
 
     #[test]

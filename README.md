@@ -66,10 +66,10 @@ commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,
 agents.
 
 Notices pop up as toasts in the top-right corner of the views. Info fades after
-a few seconds, while warnings and errors stay until `x` in the sidebar (or
-`Log` › `Dismiss notice`) dismisses them. `Log` › `Open` shows every notice of
-this lune, newest first, and `Log` › `Yank` copies the one under the cursor, or
-the whole log when the window is closed.
+3 seconds, warnings after 10 and errors after 15; `x` in the sidebar (or
+`Log` › `Dismiss notice`) dismisses the newest sooner. `Log` › `Open` shows
+every notice of this lune, faded ones too, newest first, and `Log` › `Yank`
+copies the one under the cursor, or the whole log when the window is closed.
 
 ### The menu bar and system tray
 

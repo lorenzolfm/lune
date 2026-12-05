@@ -8777,7 +8777,7 @@ mod tests {
     use ratatui::{TerminalOptions, Viewport};
 
     use super::*;
-    use crate::notices::{INFO_SHOWS, Notice};
+    use crate::notices::{ERROR_SHOWS, INFO_SHOWS, Notice};
 
     #[test]
     fn a_home_is_gone_only_from_a_machine_reached_whose_projects_read_and_hold_it_no_more() {
@@ -12514,7 +12514,7 @@ mod tests {
     }
 
     #[test]
-    fn notices_toast_over_the_views_top_right_corner_and_only_info_fades() {
+    fn notices_toast_over_the_views_top_right_corner_and_fade_by_level() {
         let (mut terminal, _written) = test_terminal(100, 24);
         let (mut app, _inbox, _state) = test_app(100, 24);
         let now = Moment::now();
@@ -12547,7 +12547,17 @@ mod tests {
         app.tick(faded);
         let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
         assert!(!text.contains("nothing needs you"), "info fades: {text}");
-        assert!(text.contains("width: denied"), "an error stays: {text}");
+        assert!(
+            text.contains("width: denied"),
+            "an error shows longer: {text}"
+        );
+        let faded = now + ERROR_SHOWS;
+        app.tick(faded);
+        let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
+        assert!(
+            !text.contains("width: denied"),
+            "an error fades too: {text}"
+        );
         assert_eq!(app.sidebar.notices().log().len(), 2);
     }
 

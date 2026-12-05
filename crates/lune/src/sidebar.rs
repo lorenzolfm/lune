@@ -15907,7 +15907,7 @@ mod tests {
     }
 
     #[test]
-    fn every_warning_said_at_once_toasts_in_turn_until_x_dismisses_it() {
+    fn every_warning_said_at_once_toasts_in_turn_and_x_dismisses_the_newest() {
         let mut sidebar = two_sessions();
         let toasts = |sidebar: &Sidebar| -> Vec<String> {
             let toasts = sidebar.notices().toasts();
