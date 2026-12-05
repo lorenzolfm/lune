@@ -8777,7 +8777,7 @@ mod tests {
     use ratatui::{TerminalOptions, Viewport};
 
     use super::*;
-    use crate::notices::{ERROR_SHOWS, INFO_SHOWS, Notice};
+    use crate::notices::Notice;
 
     #[test]
     fn a_home_is_gone_only_from_a_machine_reached_whose_projects_read_and_hold_it_no_more() {
@@ -12540,10 +12540,10 @@ mod tests {
             "toasts sit in the right half of the views"
         );
 
-        app.tick(now + INFO_SHOWS - Duration::from_millis(1));
+        app.tick(now + Level::Info.shows() - Duration::from_millis(1));
         let text = painted_text(&painted_buffer(&mut app, 100, 24, now)).join("\n");
         assert!(text.contains("nothing needs you"), "{text}");
-        let faded = now + INFO_SHOWS;
+        let faded = now + Level::Info.shows();
         app.tick(faded);
         let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
         assert!(!text.contains("nothing needs you"), "info fades: {text}");
@@ -12551,7 +12551,7 @@ mod tests {
             text.contains("width: denied"),
             "an error shows longer: {text}"
         );
-        let faded = now + ERROR_SHOWS;
+        let faded = now + Level::Error.shows();
         app.tick(faded);
         let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
         assert!(
@@ -12575,7 +12575,7 @@ mod tests {
             "nothing needs you",
             now,
         );
-        let later = now + INFO_SHOWS;
+        let later = now + Level::Info.shows();
         app.tick(later);
         let toasts: Vec<&str> = app.sidebar.notices().toasts().map(Notice::text).collect();
         assert_eq!(toasts, ["width: denied", "folds: unread"]);

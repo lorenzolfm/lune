@@ -12,11 +12,11 @@ pub const TOASTS_MAX: usize = 16;
 
 pub const LOG_MAX: usize = 256;
 
-pub const INFO_SHOWS: Duration = Duration::from_secs(3);
+const INFO_SHOWS: Duration = Duration::from_secs(3);
 
-pub const WARN_SHOWS: Duration = Duration::from_secs(10);
+const WARN_SHOWS: Duration = Duration::from_secs(10);
 
-pub const ERROR_SHOWS: Duration = Duration::from_secs(15);
+const ERROR_SHOWS: Duration = Duration::from_secs(15);
 
 pub const TEXT_MAX: usize = log::SAID_MAX;
 
@@ -407,7 +407,16 @@ fn bounded(mut text: String) -> String {
 fn same_toast(toast: &Notice, notice: &Notice) -> bool {
     match (&toast.kind, &notice.kind) {
         (Kind::Standing(a), Kind::Standing(b)) => a == b,
-        (Kind::Free { text: a, .. }, Kind::Free { text: b, .. }) => a == b,
+        (
+            Kind::Free {
+                level: level_a,
+                text: a,
+            },
+            Kind::Free {
+                level: level_b,
+                text: b,
+            },
+        ) => level_a == level_b && a == b,
         (Kind::Standing(_), Kind::Free { .. }) | (Kind::Free { .. }, Kind::Standing(_)) => false,
     }
 }
@@ -562,11 +571,11 @@ mod tests {
         notices.push(Level::Error, said("width: denied"));
         notices.clock(moment(10_000));
         notices.push(Level::Error, said("width: denied"));
-        notices.clock(moment(millis(ERROR_SHOWS)));
+        notices.clock(moment(millis(Level::Error.shows())));
         assert!(!notices.fade());
         assert_eq!(
             notices.due(),
-            Some(moment(10_000).steady + ERROR_SHOWS),
+            Some(moment(10_000).steady + Level::Error.shows()),
             "the toast said again fades from its newest saying"
         );
     }
@@ -595,6 +604,23 @@ mod tests {
         assert!(!notices.forget(Standing::NoReader));
         assert_eq!(texts(notices.toasts()), ["c", "a"]);
         assert_eq!(texts(notices.log()), ["c", Standing::NoReader.text(), "a"]);
+    }
+
+    #[test]
+    fn the_same_words_at_another_level_toast_apart_each_on_its_own_time() {
+        let mut notices = Notices::new(moment(0));
+        notices.push(Level::Error, said("width: denied"));
+        notices.push(Level::Info, said("width: denied"));
+        assert_eq!(texts(notices.toasts()), ["width: denied", "width: denied"]);
+        notices.clock(moment(millis(Level::Info.shows())));
+        assert!(notices.fade());
+        let left: Vec<Level> = notices.toasts().map(Notice::level).collect();
+        assert_eq!(
+            left,
+            [Level::Error],
+            "the info does not cut the error short"
+        );
+        assert_eq!(notices.due(), Some(moment(0).steady + Level::Error.shows()));
     }
 
     #[test]
