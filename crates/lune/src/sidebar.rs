@@ -1170,7 +1170,6 @@ enum Row {
         name: String,
         away: Option<Away>,
         heads: Heads,
-        gap: bool,
     },
     Project {
         machine: Machine,
@@ -1488,9 +1487,9 @@ impl Row {
         }
     }
 
-    fn gap(&self) -> usize {
+    fn gap(&self, index: usize) -> usize {
         match self {
-            Row::Machine { gap, .. } => usize::from(*gap),
+            Row::Machine { .. } => usize::from(index > 0),
             Row::Project { .. } | Row::Making { .. } => 1,
             Row::Worktree { .. } | Row::View { .. } => 0,
         }
@@ -1503,8 +1502,8 @@ impl Row {
         }
     }
 
-    fn height(&self) -> usize {
-        self.gap() + self.own()
+    fn height(&self, index: usize) -> usize {
+        self.gap(index) + self.own()
     }
 
     #[cfg(test)]
@@ -5266,12 +5265,12 @@ impl SidebarState {
         }
         let shown = laid.top..laid.top + laid.room;
         let mut line = 0;
-        for row in &self.rows {
-            let first = line + row.gap();
+        for (index, row) in self.rows.iter().enumerate() {
+            let first = line + row.gap(index);
             if row.spinning() && shown.contains(&first) {
                 return true;
             }
-            line += row.height();
+            line += row.height(index);
         }
         false
     }
@@ -5305,8 +5304,8 @@ impl SidebarState {
         let shown = top..top + laid.room;
         let mut line = 0;
         let mut rows = Vec::new();
-        for row in &self.rows {
-            let end = line + row.height();
+        for (index, row) in self.rows.iter().enumerate() {
+            let end = line + row.height(index);
             if all || (line < shown.end && end > shown.start) {
                 rows.push((line, row.clone()));
             }
@@ -5429,7 +5428,6 @@ impl SidebarState {
                         name,
                         away,
                         heads: Heads::Nothing,
-                        gap: !rows.is_empty(),
                     });
                 }
                 continue;
@@ -5749,7 +5747,6 @@ impl SidebarState {
                 name,
                 away,
                 heads,
-                gap: !rows.is_empty(),
             });
             rows.append(&mut machine_rows);
         }
@@ -5767,12 +5764,6 @@ impl SidebarState {
         assert!(
             rows.len() <= ROWS_MAX,
             "sidebar rows stay within their upper bound"
-        );
-        assert!(
-            rows.iter().enumerate().all(|(index, row)| {
-                !matches!(row, Row::Machine { gap, .. } if *gap != (index > 0))
-            }),
-            "every machine after the first has a blank line above it, and the first has none"
         );
         if let Some(kin) = self.kin_of_gone(&rows) {
             self.lit = Some(Lit::On(kin));
@@ -5884,7 +5875,6 @@ impl SidebarState {
                 name,
                 away,
                 heads,
-                ..
             } => (of == machine).then_some((name.as_str(), away.as_ref(), *heads)),
             Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } | Row::Making { .. } => {
                 None
@@ -6636,8 +6626,8 @@ impl SidebarState {
         if !over {
             return Some((spans, lifted));
         }
-        let lines = |span: Range<usize>| self.rows[span].iter().map(Row::height).sum::<usize>();
-        let above = HEADER + lines(lifted.start..at) + self.rows[at].gap();
+        let lines = |span: Range<usize>| row_span_lines(&self.rows, span);
+        let above = HEADER + lines(lifted.start..at) + self.rows[at].gap(at);
         let top = (top + usize::from(line)) as isize - above as isize;
         let mut line = lines(0..rows[0].start);
         let mut gaps = Vec::with_capacity(rows.len());
@@ -8585,16 +8575,16 @@ impl SidebarState {
     }
 
     fn lines(&self) -> usize {
-        self.rows.iter().map(Row::height).sum()
+        row_span_lines(&self.rows, 0..self.rows.len())
     }
 
     fn row_at(&self, line: usize) -> Option<usize> {
         let mut start = 0;
         for (at, row) in self.rows.iter().enumerate() {
-            if line < start + row.gap() {
+            if line < start + row.gap(at) {
                 return None;
             }
-            let end = start + row.height();
+            let end = start + row.height(at);
             if line < end {
                 return Some(at);
             }
@@ -8640,7 +8630,7 @@ impl SidebarState {
         for index in 0..count {
             let at = landed.as_ref().map_or(index, |order| order[index]);
             let row = &self.rows[at];
-            rows.push((row.spot(), row.height()));
+            rows.push((row.spot(), row.height(index)));
         }
         let aloud_buttons = buttons.down(geometry.notes_from).placed(inside(area));
         Layout {
@@ -8814,10 +8804,10 @@ impl SidebarState {
             );
             assert_eq!(
                 *laid_height,
-                row.height(),
+                row.height(index),
                 "each rendered row matches its laid-out height"
             );
-            let first = end + row.gap();
+            let first = end + row.gap(index);
             end = first + row.own();
             if end <= shown.start {
                 continue;
@@ -9406,9 +9396,15 @@ impl SidebarState {
     }
 }
 
+fn row_span_lines(rows: &[Row], span: Range<usize>) -> usize {
+    assert!(span.start <= span.end, "row span is ordered");
+    assert!(span.end <= rows.len(), "row span stays within rows");
+    span.map(|index| rows[index].height(index)).sum()
+}
+
 fn reveal(rows: &[Row], top: &mut usize, at: usize, room: usize) {
-    let start: usize = rows[..at].iter().map(Row::height).sum();
-    let end = start + rows[at].height();
+    let start = row_span_lines(rows, 0..at);
+    let end = start + rows[at].height(at);
     if end - start > room {
         *top = end.saturating_sub(room);
     } else if start < *top {
@@ -10290,7 +10286,6 @@ fn row_lines(row: &Row, width: usize, spinner_frame: SpinnerFrame, now: SystemTi
             name,
             away,
             heads: Heads::Nothing,
-            ..
         } => {
             let (word, since) = away.as_ref().map_or((NO_PROJECTS, None), Away::said);
             let age = since.map_or_default(|since| age(since, now));
@@ -20317,7 +20312,7 @@ mod tests {
             assert_eq!(sidebar.lit_spot(), Some(&mac_view));
         }
         let down = mouse(MouseEventKind::Down(MouseButton::Left), 10, 7);
-        sidebar.mouse_rows(down, area, test_wall());
+        assert_eq!(sidebar.mouse_rows(down, area, test_wall()), Asked::Nothing);
         let drag = mouse(MouseEventKind::Drag(MouseButton::Left), 10, 4);
         assert_eq!(sidebar.mouse_rows(drag, area, test_wall()), Asked::Nothing);
         sidebar.let_go();
@@ -20338,7 +20333,10 @@ mod tests {
         assert_eq!(sidebar.lit_spot(), Some(&nixos_view));
 
         sidebar.edit(|state| {
-            let _ = state.folds.set(Fold::Machine(&nixos_machine), true);
+            assert_eq!(
+                state.folds.set(Fold::Machine(&nixos_machine), true),
+                FoldSet::Changed
+            );
             state.rebuild(test_wall());
         });
         sidebar.light(mac_view.clone());
@@ -22889,7 +22887,7 @@ mod tests {
         let expected_lit = sidebar.lit_spot().cloned();
         let rows = framed_rows(short);
         let lit_row = sidebar.lit_index().unwrap();
-        let lit_line: usize = sidebar.rows[..lit_row].iter().map(Row::height).sum();
+        let lit_line = row_span_lines(&sidebar.rows, 0..lit_row);
         let lit_y = rows.y + u16::try_from(HEADER + lit_line - sidebar.viewport.top()).unwrap();
 
         let draw_shared =
@@ -23003,11 +23001,8 @@ mod tests {
             .iter()
             .position(|row| matches!(row, Row::Project { .. }))
             .unwrap();
-        let project_line: usize = sidebar.rows[..project_row]
-            .iter()
-            .map(Row::height)
-            .sum::<usize>()
-            + sidebar.rows[project_row].gap();
+        let project_line = row_span_lines(&sidebar.rows, 0..project_row)
+            + sidebar.rows[project_row].gap(project_row);
         let y = rows_area.y + u16::try_from(HEADER + project_line).unwrap();
         let left = MouseButton::Left;
 
@@ -23091,7 +23086,7 @@ mod tests {
         sidebar.place(framed);
         let older_view = Spot::Local(view_of("older", 10, 1));
         let view_index = sidebar.row_of(&older_view).unwrap();
-        let view_line: usize = sidebar.rows[..view_index].iter().map(Row::height).sum();
+        let view_line = row_span_lines(&sidebar.rows, 0..view_index);
         let view_y = rows_area.y + u16::try_from(HEADER + view_line).unwrap();
 
         assert_eq!(
@@ -23124,11 +23119,8 @@ mod tests {
         sidebar.place(framed);
         let newer_spot = Spot::Local(Place::Session(listed("newer", 20)));
         let newer_index = sidebar.row_of(&newer_spot).unwrap();
-        let newer_line: usize = sidebar.rows[..newer_index]
-            .iter()
-            .map(Row::height)
-            .sum::<usize>()
-            + sidebar.rows[newer_index].gap();
+        let newer_line = row_span_lines(&sidebar.rows, 0..newer_index)
+            + sidebar.rows[newer_index].gap(newer_index);
         let newer_y = rows_area.y + u16::try_from(HEADER + newer_line).unwrap();
 
         assert_eq!(
