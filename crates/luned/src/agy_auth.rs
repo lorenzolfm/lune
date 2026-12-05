@@ -4,7 +4,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 use lune_protocol::env::{MUX_RESERVED_ENV_NAMES, MuxEnv, MuxEnvVar};
@@ -308,6 +308,9 @@ pub fn read_model_provider(agy_dir: &Path) -> Result<ModelProvider, SettingsRead
     if bytes.len() as u64 > SETTINGS_BYTES_MAX {
         return Err(SettingsReadError::TooLarge { path });
     }
+    if std::str::from_utf8(&bytes).is_ok_and(|text| text.trim().is_empty()) {
+        return Ok(ModelProvider::Default);
+    }
     let value = match serde_json::from_slice::<Value>(&bytes) {
         Ok(value) => value,
         Err(error) => {
@@ -434,26 +437,7 @@ fn probe_shell_env(shell: &shells::Shell) -> ProbeOutcome {
             status,
             stdout,
             stderr,
-        }) => {
-            if !status.success() {
-                let first_stderr = String::from_utf8_lossy(&stderr)
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .map(str::to_owned);
-                match first_stderr {
-                    Some(line) => log::say(&format!(
-                        "agy auth: {} env probe exited with {status}: {line}",
-                        shell.as_str()
-                    )),
-                    None => log::say(&format!(
-                        "agy auth: {} env probe exited with {status}",
-                        shell.as_str()
-                    )),
-                }
-            }
-            ProbeOutcome::Probed(parse_probe_output(&stdout))
-        }
+        }) => interpret_probe_result(shell.as_str(), status, &stdout, &stderr),
         Ok(program::Ran::Stuck) => {
             log::say(&format!(
                 "agy auth: {} did not answer env probe within {}s",
@@ -478,11 +462,63 @@ fn probe_shell_env(shell: &shells::Shell) -> ProbeOutcome {
     }
 }
 
+fn interpret_probe_result(
+    shell_path: &str,
+    status: ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> ProbeOutcome {
+    assert_ne!(shell_path, "");
+    let first_stderr = String::from_utf8_lossy(stderr)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned);
+    if !status.success() {
+        match &first_stderr {
+            Some(line) => log::say(&format!(
+                "agy auth: {shell_path} env probe exited with {status}: {line}"
+            )),
+            None => log::say(&format!(
+                "agy auth: {shell_path} env probe exited with {status}"
+            )),
+        }
+    }
+    if let Some(entries) = parse_probe_output(stdout) {
+        return ProbeOutcome::Probed(entries);
+    }
+    let why = match (status.success(), first_stderr) {
+        (false, Some(line)) => format!("exited with {status}: {line}"),
+        (false, None) => format!("exited with {status}"),
+        (true, Some(line)) => {
+            let why = format!("exited without printing env probe output: {line}");
+            log::say(&format!("agy auth: {shell_path} env probe {why}"));
+            why
+        }
+        (true, None) => {
+            let why = "exited without printing env probe output".to_owned();
+            log::say(&format!("agy auth: {shell_path} env probe {why}"));
+            why
+        }
+    };
+    ProbeOutcome::Failed {
+        shell: shell_path.to_owned(),
+        why,
+    }
+}
+
 fn build_probe_command(shell_path: &str, kind: ShellKind) -> Command {
     assert_ne!(shell_path, "");
     let snippet = probe_snippet(kind);
     let mut command = Command::new(shell_path);
-    command.args(["-i", "-c", &snippet]);
+    match kind {
+        ShellKind::Nushell => {
+            command.args(["-l", "-c", &snippet]);
+        }
+        ShellKind::Bash | ShellKind::Zsh | ShellKind::Posix | ShellKind::Fish => {
+            command.args(["-i", "-c", &snippet]);
+        }
+    }
     command
 }
 
@@ -514,7 +550,7 @@ fn probe_snippet(kind: ShellKind) -> String {
         ShellKind::Nushell => format!(
             "print -n \"{PROBE_SENTINEL_TEXT}\\u{{0}}\"; \
              for k in [{names}] {{ \
-               let v = ($env | get -o $k | default \"\"); \
+               let v = (try {{ $env | get $k }} catch {{ \"\" }}); \
                if ($v | is-not-empty) {{ print -n $\"($k)=($v)\\u{{0}}\" }} \
              }}; \
              print -n \"{PROBE_SENTINEL_TEXT}\\u{{0}}\""
@@ -530,15 +566,11 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn parse_probe_output(stdout: &[u8]) -> AuthEnv {
+fn parse_probe_output(stdout: &[u8]) -> Option<AuthEnv> {
     assert!(stdout.len() as u64 <= PROBE_STDOUT_BYTES_MAX);
-    let Some(start) = find_subslice(stdout, PROBE_SENTINEL) else {
-        return AuthEnv::default();
-    };
+    let start = find_subslice(stdout, PROBE_SENTINEL)?;
     let rest = &stdout[start + PROBE_SENTINEL.len()..];
-    let Some(end) = find_subslice(rest, PROBE_SENTINEL) else {
-        return AuthEnv::default();
-    };
+    let end = find_subslice(rest, PROBE_SENTINEL)?;
     let body = &rest[..end];
     let mut entries = AuthEnv::default();
     for record in body.split(|&byte| byte == 0).take(PROBE_RECORDS_MAX) {
@@ -556,12 +588,14 @@ fn parse_probe_output(stdout: &[u8]) -> AuthEnv {
         };
         entries.insert_if_absent(var, value);
     }
-    entries
+    Some(entries)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::fs;
+    use std::os::unix::process::ExitStatusExt as _;
     use std::path::PathBuf;
 
     use serde_json::json;
@@ -631,6 +665,15 @@ mod tests {
             read_model_provider(dir.path()),
             Err(SettingsReadError::NotObject { .. })
         ));
+
+        for empty in ["", "   \n\t  "] {
+            fs::write(dir.path().join(SETTINGS_FILE), empty).unwrap();
+            assert_eq!(
+                read_model_provider(dir.path()),
+                Ok(ModelProvider::Default),
+                "empty settings {empty:?}"
+            );
+        }
 
         fs::write(dir.path().join(SETTINGS_FILE), "not-json").unwrap();
         assert!(matches!(
@@ -799,7 +842,7 @@ mod tests {
         raw.extend_from_slice(PROBE_SENTINEL);
         raw.extend_from_slice(b"trailing noise\n");
 
-        let parsed = parse_probe_output(&raw);
+        let parsed = parse_probe_output(&raw).unwrap();
         assert_eq!(
             parsed,
             auth_env(&[
@@ -808,6 +851,8 @@ mod tests {
             ])
         );
         assert!(!format!("{parsed:?}").contains("secret-1"));
+        assert_eq!(parse_probe_output(b"no sentinel at all"), None);
+        assert_eq!(parse_probe_output(PROBE_SENTINEL), None);
     }
 
     #[test]
@@ -820,7 +865,37 @@ mod tests {
         raw.extend_from_slice(b"GEMINI_API_KEY=past-bound\0");
         raw.extend_from_slice(PROBE_SENTINEL);
 
-        assert_eq!(parse_probe_output(&raw), AuthEnv::default());
+        assert_eq!(parse_probe_output(&raw), Some(AuthEnv::default()));
+    }
+
+    #[test]
+    fn interpret_probe_result_reports_failed_or_unframed_exits_honestly() {
+        let ok = ExitStatus::from_raw(0);
+        let err = ExitStatus::from_raw(1 << 8);
+
+        let failed_nonzero =
+            interpret_probe_result("/bin/zsh", err, b"", b"  .zshrc:12: parse error  \n");
+        assert!(matches!(
+            failed_nonzero,
+            ProbeOutcome::Failed { ref shell, ref why }
+                if shell == "/bin/zsh" && why.contains("parse error")
+        ));
+
+        let failed_unframed = interpret_probe_result("/bin/bash", ok, b"banner only\n", b"");
+        assert!(matches!(
+            failed_unframed,
+            ProbeOutcome::Failed { ref shell, ref why }
+                if shell == "/bin/bash" && why.contains("without printing env probe output")
+        ));
+
+        let mut framed = Vec::new();
+        framed.extend_from_slice(PROBE_SENTINEL);
+        framed.extend_from_slice(b"GEMINI_API_KEY=framed-key\0");
+        framed.extend_from_slice(PROBE_SENTINEL);
+        assert_eq!(
+            interpret_probe_result("/bin/bash", ok, &framed, b""),
+            ProbeOutcome::Probed(auth_env(&[(AuthEnvVar::GeminiApiKey, "framed-key")]))
+        );
     }
 
     #[test]
@@ -841,6 +916,21 @@ mod tests {
                     var.as_str()
                 );
             }
+            let command = build_probe_command("/bin/shell", kind);
+            let args: Vec<&OsStr> = command.get_args().collect();
+            let expected_flag = match kind {
+                ShellKind::Nushell => "-l",
+                ShellKind::Bash | ShellKind::Zsh | ShellKind::Posix | ShellKind::Fish => "-i",
+            };
+            assert_eq!(
+                args,
+                [
+                    OsStr::new(expected_flag),
+                    OsStr::new("-c"),
+                    OsStr::new(&snippet)
+                ],
+                "{kind:?}"
+            );
         }
     }
 
@@ -874,7 +964,7 @@ mod tests {
         else {
             panic!("bash probe timed out");
         };
-        let parsed = parse_probe_output(&stdout);
+        let parsed = parse_probe_output(&stdout).unwrap();
         assert_eq!(
             parsed,
             auth_env(&[

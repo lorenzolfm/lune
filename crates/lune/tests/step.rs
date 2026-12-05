@@ -1061,7 +1061,8 @@ fn agy_step_loads_gemini_api_key_from_user_shell_profile_when_env_lacks_it() {
             command.env("ENV", env_file);
         }
         ShellKind::Nushell => {
-            let nu_dir = dir.path().join(".config/nushell");
+            let xdg = dir.path().join(".config");
+            let nu_dir = xdg.join("nushell");
             fs::create_dir_all(&nu_dir).unwrap();
             fs::write(
                 nu_dir.join("env.nu"),
@@ -1069,6 +1070,7 @@ fn agy_step_loads_gemini_api_key_from_user_shell_profile_when_env_lacks_it() {
                  $env.GOOGLE_GEMINI_BASE_URL = 'http://127.0.0.1:8888'\n",
             )
             .unwrap();
+            command.env("XDG_CONFIG_HOME", xdg);
         }
     }
 
