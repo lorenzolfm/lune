@@ -261,9 +261,11 @@ impl OwnedMux {
         let ends = mux_api::Ends::Holds.into();
         let opens = Some(mux_api::Opens {
             cwd: self.home.clone(),
-            program,
-            ends,
-            resume_in_shell: None,
+            launch: Some(mux_api::opens::Launch::Direct(mux_api::opens::Direct {
+                program,
+                ends,
+                env: Vec::new(),
+            })),
         });
         let size = Some(mux_api::Size {
             columns: 80,

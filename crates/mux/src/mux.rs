@@ -1115,14 +1115,16 @@ fn spawned(
     let token =
         ResumeToken::generate().map_err(|error| failed("no resume token generated", error))?;
     let (spec, ends, extra_vars, resume_guard) = match &opens.launch {
-        Launch::Direct { program, ends } => (
+        Launch::Direct { program, ends, env } => (
             SpawnSpec {
                 cwd: opens.cwd.clone(),
                 program: program.program().to_owned(),
                 args: program.args().to_vec(),
             },
             *ends,
-            Vec::new(),
+            env.iter()
+                .map(|entry| (entry.name().to_owned(), entry.value().to_owned()))
+                .collect(),
             None,
         ),
         Launch::ResumeInShell { shell, resume } => {
@@ -1137,14 +1139,14 @@ fn spawned(
             (prep.spec, Ends::Closes, prep.vars, Some(prep.guard))
         }
     };
-    let mut vars: Vec<(&str, String)> = vec![
-        (pty::TERMINAL_VAR, key.id.to_string()),
-        (pty::TERMINAL_MADE_VAR, key.made.nanos().to_string()),
-        (TOKEN_VAR, token.as_str().to_owned()),
-    ];
+    let mut vars: Vec<(&str, String)> = Vec::with_capacity(extra_vars.len() + 3);
     for (name, value) in &extra_vars {
         vars.push((name.as_str(), value.clone()));
     }
+    vars.push((pty::TERMINAL_VAR, key.id.to_string()));
+    vars.push((pty::TERMINAL_MADE_VAR, key.made.nanos().to_string()));
+    vars.push((TOKEN_VAR, token.as_str().to_owned()));
+    assert_eq!(vars.len(), extra_vars.len() + 3);
     let pty = Pty::opened(size).map_err(|error| failed("no pseudoterminal opened", error))?;
     let child = pty
         .spawned(&spec, &vars)
@@ -1210,6 +1212,7 @@ pub(crate) mod tests {
             launch: Launch::Direct {
                 program: crate::asked::DirectProgram::parse("argv", words).unwrap(),
                 ends: Ends::Holds,
+                env: lune_protocol::env::MuxEnv::new(),
             },
         }
     }
@@ -1221,6 +1224,7 @@ pub(crate) mod tests {
             launch: Launch::Direct {
                 program: crate::asked::DirectProgram::parse("argv", argv).unwrap(),
                 ends: Ends::Holds,
+                env: lune_protocol::env::MuxEnv::new(),
             },
         }
     }
@@ -1602,6 +1606,7 @@ pub(crate) mod tests {
                 )
                 .unwrap(),
                 ends: Ends::Closes,
+                env: lune_protocol::env::MuxEnv::new(),
             },
         };
         let closing = mux

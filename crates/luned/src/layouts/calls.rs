@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Size, TerminalViewId, VIEWS_MAX, ViewId};
+use lune_protocol::env::MuxEnv;
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
 use lune_protocol::tag::Tag;
 
@@ -55,6 +56,7 @@ pub enum RunsOwned {
     Command {
         program: String,
         args: Vec<String>,
+        env: MuxEnv,
     },
     ResumeInShell {
         shell: Shell,
@@ -67,7 +69,7 @@ impl RunsOwned {
     fn runs(&self) -> Runs<'_> {
         match self {
             RunsOwned::Shell(shell) => Runs::Shell(shell),
-            RunsOwned::Command { program, args } => Runs::Command { program, args },
+            RunsOwned::Command { program, args, env } => Runs::Command { program, args, env },
             RunsOwned::ResumeInShell { shell, kind, argv } => Runs::ResumeInShell {
                 shell,
                 kind: *kind,

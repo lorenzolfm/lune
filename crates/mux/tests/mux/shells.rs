@@ -35,9 +35,11 @@ fn bash(script: &str) -> api::Opens {
     let argv = ["bash", "-c", script].map(str::to_owned).to_vec();
     api::Opens {
         cwd: "/".to_owned(),
-        program: Some(api::Program { argv }),
-        ends: api::Ends::Holds.into(),
-        resume_in_shell: None,
+        launch: Some(api::opens::Launch::Direct(api::opens::Direct {
+            program: Some(api::Program { argv }),
+            ends: api::Ends::Holds.into(),
+            env: Vec::new(),
+        })),
     }
 }
 

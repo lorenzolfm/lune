@@ -63,14 +63,27 @@ message InfoResponse {
 
 message Opens {
   string cwd = 1;
-  Program program = 2;
-  Ends ends = 3;
-  optional ResumeInShell resume_in_shell = 4;
+  reserved 2, 3, 4;
+  oneof launch {
+    Direct direct = 5;
+    ResumeInShell resume_in_shell = 6;
+  }
+
+  message Direct {
+    Program program = 1;
+    Ends ends = 2;
+    repeated EnvVar env = 3;
+  }
 
   message ResumeInShell {
     string shell = 1;
     Program argv = 2;
   }
+}
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
 }
 
 message Program {

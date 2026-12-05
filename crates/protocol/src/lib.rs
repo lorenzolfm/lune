@@ -3,6 +3,7 @@ use std::time::Duration;
 pub mod agent_status;
 pub mod clipboard;
 pub mod diff;
+pub mod env;
 pub mod git;
 pub mod github;
 pub mod grapheme;
@@ -91,6 +92,12 @@ pub const MUX_LISTENING: ReadyPrefix =
 
 pub const MUX_TERMINALS_MAX: usize = 1024;
 
+pub const MUX_ENV_VARS_MAX: usize = 32;
+
+pub const MUX_ENV_NAME_BYTES_MAX: usize = 128;
+
+pub const MUX_ENV_VALUE_BYTES_MAX: usize = 16 * 1024;
+
 pub const RPC_MESSAGE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 pub const LISTING_CHILDREN_BYTES_MAX: usize = 8 * 1024 * 1024;
@@ -124,6 +131,12 @@ const _: () = assert!(UNTRACKED_BYTES_MAX <= UNTRACKED_TOTAL_BYTES_MAX);
 const _: () = assert!(PATCH_BYTES_MAX + UNTRACKED_TOTAL_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
 const _: () = assert!(CLIPBOARD_BYTES_MAX > 0);
 const _: () = assert!(CLIPBOARD_BYTES_MAX < RPC_MESSAGE_BYTES_MAX);
+const _: () = assert!(MUX_ENV_VARS_MAX > 0);
+const _: () = assert!(MUX_ENV_NAME_BYTES_MAX > 0);
+const _: () = assert!(MUX_ENV_VALUE_BYTES_MAX > 0);
+const _: () = assert!(
+    MUX_ENV_VARS_MAX * (MUX_ENV_NAME_BYTES_MAX + MUX_ENV_VALUE_BYTES_MAX) < RPC_MESSAGE_BYTES_MAX
+);
 
 #[allow(
     clippy::allow_attributes,

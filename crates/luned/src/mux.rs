@@ -3,6 +3,7 @@ use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 
 use lune_domain::mux::TerminalKey;
+use lune_protocol::env::MuxEnv;
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
 
 use crate::{process, shells};
@@ -41,6 +42,7 @@ pub enum Runs<'a> {
     Command {
         program: &'a str,
         args: &'a [String],
+        env: &'a MuxEnv,
     },
     ResumeInShell {
         shell: &'a shells::Shell,

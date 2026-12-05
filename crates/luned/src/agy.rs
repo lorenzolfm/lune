@@ -83,7 +83,7 @@ exit 0
 
 const SCRIPT_FILE: &str = "lune-title.sh";
 
-const SETTINGS_FILE: &str = "settings.json";
+pub(crate) const SETTINGS_FILE: &str = "settings.json";
 
 const LOCK_FILE: &str = ".lune-title.lock";
 
@@ -101,7 +101,7 @@ const AGENT_FILES_MAX: usize = SOURCE_AGENTS_MAX;
 
 const SCRIPT_BYTES_MAX: u64 = 64 * 1024;
 
-const SETTINGS_BYTES_MAX: u64 = 1024 * 1024;
+pub(crate) const SETTINGS_BYTES_MAX: u64 = 1024 * 1024;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1598,5 +1598,78 @@ mod tests {
         assert_eq!(windows[0].resets_at, None);
         assert_eq!(windows[1].label.as_str(), "flash");
         assert_eq!(windows[1].resets_at, Some(now + Duration::from_mins(2)));
+    }
+
+    #[test]
+    fn install_preserves_gemini_api_key_settings_and_parses_api_key_hook_payload() {
+        let scratch = tempfile::tempdir().unwrap();
+        let agy = scratch.path().join("agy");
+        let lune = scratch.path().join("lune");
+        fs::create_dir_all(&agy).unwrap();
+        fs::create_dir_all(lune.join(FOLDER)).unwrap();
+
+        let existing = json!({
+            "modelProvider": "gemini",
+            "customModelsConfig": {
+                "customModels": [
+                    { "modelName": "gemini-api://example.test/models/gemini-3.1-pro" }
+                ]
+            }
+        });
+        fs::write(agy.join(SETTINGS_FILE), existing.to_string()).unwrap();
+
+        install(&agy, &lune).unwrap();
+        let updated: Value =
+            serde_json::from_str(&fs::read_to_string(agy.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(updated["modelProvider"], json!("gemini"));
+        assert_eq!(
+            updated["customModelsConfig"],
+            existing["customModelsConfig"]
+        );
+        assert!(
+            updated["title"]["command"]
+                .as_str()
+                .is_some_and(|cmd| cmd.contains(SCRIPT_FILE))
+        );
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_777_000_009);
+        let hook_payload = json!({
+            "procStart": "99",
+            "state": {
+                "cwd": "/w",
+                "session_id": "conv-api-key",
+                "conversation_id": "conv-api-key",
+                "model": {
+                    "id": "Gemini 3.1 Pro (Low)",
+                    "display_name": "Gemini 3.1 Pro (Low)",
+                    "effort": "low"
+                },
+                "context_window": {
+                    "context_window_size": 1_048_576,
+                    "used_percentage": 1.25,
+                    "current_usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 5,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0
+                    }
+                },
+                "agent_state": "working"
+            }
+        });
+        let envelope: Envelope = serde_json::from_value(hook_payload).unwrap();
+        assert_eq!(envelope.state.cwd().unwrap().as_str(), "/w");
+        assert_eq!(
+            envelope.state.session_id().as_ref().map(Said::as_str),
+            Some("conv-api-key")
+        );
+        assert_eq!(state_of(&envelope.state), Some(ActiveStatus::Working));
+        let telemetry = envelope.state.telemetry(now).unwrap();
+        assert_eq!(
+            telemetry.model().map(TelemetryText::as_str),
+            Some("Gemini 3.1 Pro")
+        );
+        assert_eq!(telemetry.effort().map(TelemetryText::as_str), Some("low"));
+        assert_eq!(telemetry.usage(), None);
     }
 }

@@ -399,14 +399,14 @@ fn shell_hosted_resume_runs_hostile_argv_verbatim_bypasses_builtins_and_returns_
             ];
             let opens = api::Opens {
                 cwd: scratch.path().to_str().unwrap().to_owned(),
-                program: None,
-                ends: api::Ends::Unspecified.into(),
-                resume_in_shell: Some(api::opens::ResumeInShell {
-                    shell: shell_path.clone(),
-                    argv: Some(api::Program {
-                        argv: hostile_args.clone(),
-                    }),
-                }),
+                launch: Some(api::opens::Launch::ResumeInShell(
+                    api::opens::ResumeInShell {
+                        shell: shell_path.clone(),
+                        argv: Some(api::Program {
+                            argv: hostile_args.clone(),
+                        }),
+                    },
+                )),
             };
             let key = new_terminal(&mut mux, opens, b"h", size(80, 24)).await;
 
@@ -488,14 +488,14 @@ fn shell_hosted_resume_runs_hostile_argv_verbatim_bypasses_builtins_and_returns_
 
         let eval_opens = api::Opens {
             cwd: scratch.path().to_str().unwrap().to_owned(),
-            program: None,
-            ends: api::Ends::Unspecified.into(),
-            resume_in_shell: Some(api::opens::ResumeInShell {
-                shell: shells_to_test[0].clone(),
-                argv: Some(api::Program {
-                    argv: vec!["eval".to_owned(), format!("touch {}", pwned.display())],
-                }),
-            }),
+            launch: Some(api::opens::Launch::ResumeInShell(
+                api::opens::ResumeInShell {
+                    shell: shells_to_test[0].clone(),
+                    argv: Some(api::Program {
+                        argv: vec!["eval".to_owned(), format!("touch {}", pwned.display())],
+                    }),
+                },
+            )),
         };
         let eval_key = new_terminal(&mut mux, eval_opens, b"e", size(80, 24)).await;
         let eval_raw = eventually_async("eval binary ran instead of shell builtin", async || {
@@ -573,14 +573,14 @@ fn bash_resume_runs_before_prompt_command_emits_osc_133_prompt() {
         let mut watch = mux.watch(api::WatchRequest {}).await.unwrap().into_inner();
         let opens = api::Opens {
             cwd: scratch.path().to_str().unwrap().to_owned(),
-            program: None,
-            ends: api::Ends::Unspecified.into(),
-            resume_in_shell: Some(api::opens::ResumeInShell {
-                shell: bash_path.to_str().unwrap().to_owned(),
-                argv: Some(api::Program {
-                    argv: vec![prog.to_str().unwrap().to_owned()],
-                }),
-            }),
+            launch: Some(api::opens::Launch::ResumeInShell(
+                api::opens::ResumeInShell {
+                    shell: bash_path.to_str().unwrap().to_owned(),
+                    argv: Some(api::Program {
+                        argv: vec![prog.to_str().unwrap().to_owned()],
+                    }),
+                },
+            )),
         };
         let key = new_terminal(&mut mux, opens, b"b", size(80, 24)).await;
         eventually_async("resumed program starts in bash", async || {

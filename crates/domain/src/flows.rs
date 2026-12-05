@@ -907,10 +907,16 @@ impl fmt::Display for TerminalExit {
 pub enum StepFailure {
     TimedOut { limit_secs: NonZeroU64 },
     Idle { limit_secs: NonZeroU64 },
+    Auth(StepSaid),
     Said(StepSaid),
 }
 
 impl StepFailure {
+    #[must_use]
+    pub fn auth(why: impl AsRef<str>) -> StepFailure {
+        StepFailure::Auth(StepSaid::folded(why.as_ref()))
+    }
+
     #[must_use]
     pub fn said(why: impl AsRef<str>) -> StepFailure {
         StepFailure::Said(StepSaid::folded(why.as_ref()))
@@ -922,6 +928,11 @@ impl StepFailure {
             self,
             StepFailure::TimedOut { .. } | StepFailure::Idle { .. }
         )
+    }
+
+    #[must_use]
+    pub const fn is_auth(&self) -> bool {
+        matches!(self, StepFailure::Auth(_))
     }
 
     #[must_use]
@@ -959,6 +970,7 @@ impl StepFailure {
                     spoken_span(*limit_secs)
                 )
             }
+            StepFailure::Auth(why) => format!("{step} failed to authenticate: {}", why.as_str()),
             StepFailure::Said(why) => format!("{step} failed: {}", why.as_str()),
         }
     }
@@ -981,7 +993,7 @@ impl fmt::Display for StepFailure {
                     spoken_span(*limit_secs)
                 )
             }
-            StepFailure::Said(why) => f.write_str(why.as_str()),
+            StepFailure::Auth(why) | StepFailure::Said(why) => f.write_str(why.as_str()),
         }
     }
 }
@@ -1149,6 +1161,9 @@ pub enum FlowEvent {
     },
     ViewOpenFailed {
         why: String,
+    },
+    StepAuthFailed {
+        why: StepSaid,
     },
     SessionCaptured {
         view: ViewId,
@@ -1632,11 +1647,27 @@ impl UnknownStreak {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpeningFailure {
+    StepFailed,
+    AuthFailed,
+}
+
+impl OpeningFailure {
+    const fn pause_reason(self) -> PauseReason {
+        match self {
+            OpeningFailure::StepFailed => PauseReason::StepFailed,
+            OpeningFailure::AuthFailed => PauseReason::AuthFailed,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PauseReason {
     UserPaused,
     DaemonRestarted,
     StepFailed,
+    AuthFailed,
     DirtyTree,
     NoPullRequest,
     PullRequestClosed,
@@ -1658,10 +1689,11 @@ pub enum PauseReason {
 }
 
 impl PauseReason {
-    pub const ALL: [PauseReason; 21] = [
+    pub const ALL: [PauseReason; 22] = [
         PauseReason::UserPaused,
         PauseReason::DaemonRestarted,
         PauseReason::StepFailed,
+        PauseReason::AuthFailed,
         PauseReason::DirtyTree,
         PauseReason::NoPullRequest,
         PauseReason::PullRequestClosed,
@@ -1688,6 +1720,7 @@ impl PauseReason {
             PauseReason::UserPaused => "paused",
             PauseReason::DaemonRestarted => "luned restarted",
             PauseReason::StepFailed => "step failed",
+            PauseReason::AuthFailed => "auth failed",
             PauseReason::DirtyTree => "uncommitted changes",
             PauseReason::NoPullRequest => "no pull request",
             PauseReason::PullRequestClosed => "pull request closed",
@@ -1717,6 +1750,10 @@ impl PauseReason {
             PauseReason::StepFailed => (
                 Remedy::RetryStep,
                 "retry the step, or take over to see what went wrong",
+            ),
+            PauseReason::AuthFailed => (
+                Remedy::RetryStep,
+                "sign in to the agent or check its API key, then retry",
             ),
             PauseReason::DirtyTree => (
                 Remedy::TakeOver,
@@ -1768,6 +1805,7 @@ impl PauseReason {
             PauseReason::UserPaused => api::FlowPauseReason::UserPaused,
             PauseReason::DaemonRestarted => api::FlowPauseReason::DaemonRestarted,
             PauseReason::StepFailed => api::FlowPauseReason::StepFailed,
+            PauseReason::AuthFailed => api::FlowPauseReason::AuthFailed,
             PauseReason::DirtyTree => api::FlowPauseReason::DirtyTree,
             PauseReason::NoPullRequest => api::FlowPauseReason::NoPullRequest,
             PauseReason::PullRequestClosed => api::FlowPauseReason::PullRequestClosed,
@@ -2062,9 +2100,17 @@ impl PauseState {
     #[must_use]
     pub fn remedy(&self) -> (Remedy, &'static str) {
         match &self.body {
+            PauseBody::Continuing { .. } if self.reason == PauseReason::AuthFailed => (
+                Remedy::Resume,
+                "sign in to the agent or check its API key, then resume",
+            ),
             PauseBody::Continuing { .. } => (Remedy::Resume, CONTINUE_ADVICE),
             PauseBody::Stopped { .. }
-                if self.is_taken_over() && self.reason == PauseReason::StepFailed =>
+                if self.is_taken_over()
+                    && matches!(
+                        self.reason,
+                        PauseReason::StepFailed | PauseReason::AuthFailed
+                    ) =>
             {
                 (Remedy::Resume, TAKEN_OVER_FAILED_ADVICE)
             }
@@ -4255,6 +4301,7 @@ impl FlowRun {
         match event {
             FlowEvent::ViewOpened { view } => self.on_view_opened(view),
             FlowEvent::ViewOpenFailed { why } => self.on_view_open_failed(&why, &mut effects),
+            FlowEvent::StepAuthFailed { why } => self.on_step_auth_failed(&why, &mut effects),
             FlowEvent::SessionCaptured { view, session_id } => {
                 self.on_session_captured(view, &session_id, &mut effects);
             }
@@ -4563,50 +4610,62 @@ impl FlowRun {
 
     fn on_view_open_failed(&mut self, why: &str, effects: &mut Vec<FlowEffect>) {
         let detail = format!("the step's view did not open: {why}");
+        self.pause_opening_step(OpeningFailure::StepFailed, detail, effects);
+    }
+
+    fn on_step_auth_failed(&mut self, why: &StepSaid, effects: &mut Vec<FlowEffect>) {
+        self.pause_opening_step(OpeningFailure::AuthFailed, why.as_str().to_owned(), effects);
+    }
+
+    fn pause_opening_step(
+        &mut self,
+        failure: OpeningFailure,
+        detail: String,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        let reason = failure.pause_reason();
+        assert_ne!(detail, "", "a pause detail is non-empty");
         let paused = match &self.phase {
-            FlowPhase::RunningStage(step) => {
+            FlowPhase::RunningStage(step) if step.view.is_none() => {
                 let step = step.clone();
                 if self.mode == FlowMode::Unattended
                     && let Some(continuing) = step.clone().into_continuing()
                 {
-                    PauseState::continuing(
-                        PauseReason::StepFailed,
-                        detail,
-                        continuing,
-                        PauseContinuation::Stage,
-                    )
+                    PauseState::continuing(reason, detail, continuing, PauseContinuation::Stage)
                 } else {
-                    step.paused_restart(PauseReason::StepFailed, detail)
+                    step.paused_restart(reason, detail)
                 }
             }
             FlowPhase::Landing(LandState::FixingChecks {
                 expected_head,
                 step,
                 ..
-            }) => {
+            }) if step.view.is_none() => {
                 let (expected_head, step) = (expected_head.clone(), step.clone());
                 if let Some(continuing) = step.clone().into_continuing() {
                     PauseState::continuing(
-                        PauseReason::StepFailed,
+                        reason,
                         detail,
                         continuing,
                         PauseContinuation::FixChecks { expected_head },
                     )
                 } else {
-                    step.paused_restart(PauseReason::StepFailed, detail)
+                    step.paused_restart(reason, detail)
                 }
             }
-            FlowPhase::Landing(LandState::ResolvingRebase { onto, step, .. }) => {
+            FlowPhase::Landing(LandState::ResolvingRebase { onto, step, .. })
+                if step.view.is_none() =>
+            {
                 let (onto, step) = (onto.clone(), step.clone());
                 if let Some(continuing) = step.clone().into_continuing() {
                     PauseState::continuing(
-                        PauseReason::StepFailed,
+                        reason,
                         detail,
                         continuing,
                         PauseContinuation::Rebase { onto },
                     )
                 } else {
-                    step.paused_resolve_rebase(PauseReason::StepFailed, detail, onto)
+                    step.paused_resolve_rebase(reason, detail, onto)
                 }
             }
             _ => return,
@@ -4739,6 +4798,11 @@ impl FlowRun {
             Some(failure) => failure.of_step(&step.view_name),
             None => format!("{} ended with {exit}", step.view_name),
         };
+        let reason = if failure.is_some_and(StepFailure::is_auth) {
+            PauseReason::AuthFailed
+        } else {
+            PauseReason::StepFailed
+        };
         match &self.phase {
             FlowPhase::RunningStage(step) if step.view == Some(view) => {
                 assert_eq!(
@@ -4752,6 +4816,7 @@ impl FlowRun {
                     let paused = if failure.is_some_and(StepFailure::is_timeout)
                         && let Some(continuing) = step.clone().into_continuing()
                     {
+                        assert_eq!(reason, PauseReason::StepFailed);
                         PauseState::continuing(
                             PauseReason::StepFailed,
                             detail,
@@ -4759,7 +4824,7 @@ impl FlowRun {
                             PauseContinuation::Stage,
                         )
                     } else {
-                        step.paused_restart(PauseReason::StepFailed, detail)
+                        step.paused_restart(reason, detail)
                     };
                     self.pause(paused, effects, true);
                     return;
@@ -4775,6 +4840,7 @@ impl FlowRun {
                     let paused = if failure.is_some_and(StepFailure::is_timeout)
                         && let Some(continuing) = step.clone().into_continuing()
                     {
+                        assert_eq!(reason, PauseReason::StepFailed);
                         PauseState::continuing(
                             PauseReason::StepFailed,
                             detail,
@@ -4782,7 +4848,7 @@ impl FlowRun {
                             PauseContinuation::Rebase { onto },
                         )
                     } else {
-                        step.paused_resolve_rebase(PauseReason::StepFailed, detail, onto)
+                        step.paused_resolve_rebase(reason, detail, onto)
                     };
                     self.pause(paused, effects, true);
                     return;
@@ -4809,6 +4875,7 @@ impl FlowRun {
                     let paused = if failure.is_some_and(StepFailure::is_timeout)
                         && let Some(continuing) = step.clone().into_continuing()
                     {
+                        assert_eq!(reason, PauseReason::StepFailed);
                         PauseState::continuing(
                             PauseReason::StepFailed,
                             detail,
@@ -4816,7 +4883,7 @@ impl FlowRun {
                             PauseContinuation::FixChecks { expected_head },
                         )
                     } else {
-                        step.paused_restart(PauseReason::StepFailed, detail)
+                        step.paused_restart(reason, detail)
                     };
                     self.pause(paused, effects, true);
                     return;
@@ -5667,6 +5734,12 @@ impl FlowRun {
         };
         self.stop_running_step(effects);
         self.phase = FlowPhase::Paused(paused);
+    }
+
+    #[must_use]
+    pub fn take_over_opens_agent_immediately(&self) -> bool {
+        matches!(self.phase, FlowPhase::Paused(_))
+            && !matches!((self.resume_session(), self.active_view()), (None, Some(_)))
     }
 
     fn on_take_over(&mut self, effects: &mut Vec<FlowEffect>) {
@@ -6855,6 +6928,100 @@ mod tests {
 
         let (_, detail) = paused_by(None);
         assert_eq!(detail, format!("tigerstyle ended with exit code 1{advice}"));
+    }
+
+    #[test]
+    fn auth_failure_before_open_or_on_exit_pauses_with_auth_remedy() {
+        let auth_advice = "; sign in to the agent or check its API key, then retry";
+
+        let (mut before_open, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        let effects = before_open.handle(FlowEvent::StepAuthFailed {
+            why: StepSaid::folded(
+                "agy has modelProvider set to \"gemini\" in settings.json, but GEMINI_API_KEY is not set",
+            ),
+        });
+        let [FlowEffect::Alert { title, detail, .. }] = effects.as_slice() else {
+            panic!("pre-open auth failure alerts once: {effects:?}");
+        };
+        assert_eq!(title, "Flow paused: auth failed");
+        assert_eq!(
+            detail,
+            &format!(
+                "agy has modelProvider set to \"gemini\" in settings.json, but GEMINI_API_KEY is \
+                 not set{auth_advice}"
+            )
+        );
+        let summary = before_open.summary();
+        assert_eq!(summary.status.pause_reason(), Some(PauseReason::AuthFailed));
+        assert_eq!(summary.active_view, None);
+        assert_eq!(summary.controls[0], FlowControl::RetryStep);
+        let retry_effects = before_open.control(FlowControl::RetryStep).unwrap();
+        assert!(
+            matches!(
+                retry_effects.as_slice(),
+                [FlowEffect::OpenUnattendedStage {
+                    harness: FlowHarness::Antigravity,
+                    ..
+                }]
+            ),
+            "{retry_effects:?}"
+        );
+
+        let (mut on_exit, _) = FlowRun::start(
+            wt(2),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        on_exit.handle(FlowEvent::ViewOpened { view: view(12) });
+        let auth_failure = StepFailure::auth("authentication failed or timed out");
+        assert_eq!(
+            StepFailure::decode(&auth_failure.encoded()),
+            Ok(auth_failure.clone())
+        );
+        let effects = on_exit.handle(FlowEvent::TerminalExited {
+            view: view(12),
+            exit: TerminalExit::Code(1),
+            failure: Some(auth_failure),
+        });
+        let [FlowEffect::Alert { title, detail, .. }] = effects.as_slice() else {
+            panic!("runtime auth failure alerts once: {effects:?}");
+        };
+        assert_eq!(title, "Flow paused: auth failed");
+        assert_eq!(
+            detail,
+            &format!(
+                "tigerstyle failed to authenticate: authentication failed or timed out{auth_advice}"
+            )
+        );
+        assert_eq!(
+            on_exit.summary().status.pause_reason(),
+            Some(PauseReason::AuthFailed)
+        );
+
+        let (mut already_open, _) = FlowRun::start(
+            wt(3),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        already_open.handle(FlowEvent::ViewOpened { view: view(13) });
+        let stray = already_open.handle(FlowEvent::StepAuthFailed {
+            why: StepSaid::folded("stray pre-open auth failure"),
+        });
+        assert!(stray.is_empty(), "{stray:?}");
+        assert_eq!(already_open.summary().status.pause_reason(), None);
     }
 
     #[test]

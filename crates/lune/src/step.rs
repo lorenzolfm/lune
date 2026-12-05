@@ -332,6 +332,7 @@ enum Unfinished {
         harness: Harness,
         limit_secs: NonZeroU64,
     },
+    Auth(String),
     Said(String),
 }
 
@@ -345,6 +346,7 @@ impl Unfinished {
             Unfinished::Idle { limit_secs, .. } => Some(StepFailure::Idle {
                 limit_secs: *limit_secs,
             }),
+            Unfinished::Auth(why) => Some(StepFailure::auth(why)),
             Unfinished::Said(why) => Some(StepFailure::said(why)),
         }
     }
@@ -353,8 +355,12 @@ impl Unfinished {
 impl fmt::Display for Unfinished {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unfinished::Said(why) if why.trim().is_empty() => f.write_str(STEP_SAID_NOTHING),
-            Unfinished::StoppedByFlow(why) | Unfinished::Said(why) => f.write_str(why),
+            Unfinished::Auth(why) | Unfinished::Said(why) if why.trim().is_empty() => {
+                f.write_str(STEP_SAID_NOTHING)
+            }
+            Unfinished::StoppedByFlow(why) | Unfinished::Auth(why) | Unfinished::Said(why) => {
+                f.write_str(why)
+            }
             Unfinished::TimedOut(limit_secs) => StepFailure::TimedOut {
                 limit_secs: *limit_secs,
             }
@@ -745,6 +751,12 @@ fn run_turn(
 ) -> Result<Turn, Unfinished> {
     let harness = plan.harness.into_harness();
     let mut command = build_command(plan.harness, prompt, resume_handle);
+    if plan.harness == StepHarness::Agy {
+        let extra_env = luned::agy_auth::resolve_for_step().map_err(Unfinished::Auth)?;
+        for entry in extra_env {
+            command.env(entry.name(), entry.value());
+        }
+    }
     #[cfg(target_os = "linux")]
     luned::program::ends_with_its_starter(&mut command);
     let mut agent = Alone::started(&mut command).map_err(|error| {
@@ -886,7 +898,13 @@ fn run_turn(
         &stderr_text,
         heard.unparsed_lines,
     )
-    .map_err(Unfinished::Said)?;
+    .map_err(|why| {
+        if plan.harness == StepHarness::Agy && luned::agy_auth::is_auth_error(&why) {
+            Unfinished::Auth(why)
+        } else {
+            Unfinished::Said(why)
+        }
+    })?;
     Ok(Turn {
         session_id: heard.session_id,
         summary,

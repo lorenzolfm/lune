@@ -22,9 +22,7 @@ use rustix::termios::{
 use crate::asked::{Size, SpawnSpec};
 use crate::process::Group;
 
-pub const TERMINAL_VAR: &str = "LUNE_MUX_TERMINAL";
-
-pub const TERMINAL_MADE_VAR: &str = "LUNE_MUX_TERMINAL_MADE";
+pub use lune_protocol::env::{TERMINAL_MADE_VAR, TERMINAL_VAR};
 
 const OWN_VARS: [&str; 3] = [
     TERMINAL_VAR,

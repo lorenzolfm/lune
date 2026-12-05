@@ -5,6 +5,7 @@ use std::path::Path;
 
 use libghostty_vt::key::{self as keys, Mods};
 use libghostty_vt::mouse;
+use lune_protocol::env::{EnvListError, EnvVarError, MuxEnv};
 use lune_protocol::made::Made;
 use lune_protocol::program_resume::{ResumeArgv, ShellKind};
 pub use lune_protocol::tag::Tag;
@@ -19,6 +20,16 @@ pub const SIDE_MAX: u16 = 1000;
 pub const SHOWN_MAX: usize = 1024;
 
 pub const PRESSED_MAX: usize = 64;
+
+pub const ENV_VARS_MAX: usize = lune_protocol::MUX_ENV_VARS_MAX;
+
+pub const ENV_NAME_BYTES_MAX: usize = lune_protocol::MUX_ENV_NAME_BYTES_MAX;
+
+pub const ENV_VALUE_BYTES_MAX: usize = lune_protocol::MUX_ENV_VALUE_BYTES_MAX;
+
+const _: () = assert!(ENV_VARS_MAX > 0);
+const _: () = assert!(ENV_NAME_BYTES_MAX > 0);
+const _: () = assert!(ENV_VALUE_BYTES_MAX > 0);
 
 pub(crate) fn refused(field: &str, why: impl fmt::Display) -> Status {
     Status::invalid_argument(format!("{field} {why}"))
@@ -175,11 +186,34 @@ impl ResumeShell {
     }
 }
 
+fn parse_env(field: &str, raw: Vec<api::EnvVar>) -> Result<MuxEnv, Status> {
+    MuxEnv::parse(raw.into_iter().map(|entry| (entry.name, entry.value))).map_err(|error| {
+        match error {
+            EnvListError::TooMany => {
+                refused(field, format_args!("has over {ENV_VARS_MAX} entries"))
+            }
+            EnvListError::Entry {
+                index,
+                error: EnvVarError::Name(why),
+            } => refused(&format!("{field}[{index}].name"), why),
+            EnvListError::Entry {
+                index,
+                error: EnvVarError::Value(why),
+            } => refused(&format!("{field}[{index}].value"), why),
+            EnvListError::Duplicate { index } => refused(
+                &format!("{field}[{index}]"),
+                "duplicates an earlier variable",
+            ),
+        }
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Launch {
     Direct {
         program: DirectProgram,
         ends: Ends,
+        env: MuxEnv,
     },
     ResumeInShell {
         shell: ResumeShell,
@@ -203,48 +237,40 @@ impl Opens {
     pub fn parse(field: &str, opens: Option<api::Opens>) -> Result<Opens, Status> {
         let opens = present(field, opens)?;
         let cwd = AbsoluteCwd::parse(&format!("{field}.cwd"), opens.cwd)?;
-        if let Some(resume) = opens.resume_in_shell {
-            if opens.program.is_some() {
-                return Err(refused(
-                    &format!("{field}.program"),
-                    "cannot be set with resume_in_shell",
-                ));
+        let launch = match opens.launch {
+            Some(api::opens::Launch::Direct(direct)) => {
+                let direct_field = format!("{field}.direct");
+                let api::Program { argv } =
+                    present(&format!("{direct_field}.program"), direct.program)?;
+                let program = DirectProgram::parse(&format!("{direct_field}.program.argv"), argv)?;
+                let ends = match api::Ends::try_from(direct.ends) {
+                    Ok(api::Ends::Closes) => Ends::Closes,
+                    Ok(api::Ends::Holds) => Ends::Holds,
+                    Ok(api::Ends::Unspecified) | Err(_) => {
+                        return Err(refused(
+                            &format!("{direct_field}.ends"),
+                            "is not one of CLOSES or HOLDS",
+                        ));
+                    }
+                };
+                let env = parse_env(&format!("{direct_field}.env"), direct.env)?;
+                Launch::Direct { program, ends, env }
             }
-            if !matches!(api::Ends::try_from(opens.ends), Ok(api::Ends::Unspecified)) {
-                return Err(refused(
-                    &format!("{field}.ends"),
-                    "cannot be set with resume_in_shell",
-                ));
-            }
-            let shell =
-                ResumeShell::parse(&format!("{field}.resume_in_shell.shell"), resume.shell)?;
-            let argv_field = format!("{field}.resume_in_shell.argv");
-            let api::Program { argv } = present(&argv_field, resume.argv)?;
-            let resume_argv = ResumeArgv::parse(argv).map_err(|why| refused(&argv_field, why))?;
-            return Ok(Opens {
-                cwd,
-                launch: Launch::ResumeInShell {
+            Some(api::opens::Launch::ResumeInShell(resume)) => {
+                let shell =
+                    ResumeShell::parse(&format!("{field}.resume_in_shell.shell"), resume.shell)?;
+                let argv_field = format!("{field}.resume_in_shell.argv");
+                let api::Program { argv } = present(&argv_field, resume.argv)?;
+                let resume_argv =
+                    ResumeArgv::parse(argv).map_err(|why| refused(&argv_field, why))?;
+                Launch::ResumeInShell {
                     shell,
                     resume: resume_argv,
-                },
-            });
-        }
-        let api::Program { argv } = present(&format!("{field}.program"), opens.program)?;
-        let program = DirectProgram::parse(&format!("{field}.program.argv"), argv)?;
-        let ends = match api::Ends::try_from(opens.ends) {
-            Ok(api::Ends::Closes) => Ends::Closes,
-            Ok(api::Ends::Holds) => Ends::Holds,
-            Ok(api::Ends::Unspecified) | Err(_) => {
-                return Err(refused(
-                    &format!("{field}.ends"),
-                    "is not one of CLOSES or HOLDS",
-                ));
+                }
             }
+            None => return Err(refused(&format!("{field}.launch"), "is missing")),
         };
-        Ok(Opens {
-            cwd,
-            launch: Launch::Direct { program, ends },
-        })
+        Ok(Opens { cwd, launch })
     }
 }
 
@@ -717,9 +743,11 @@ mod tests {
                 "opens",
                 Some(api::Opens {
                     cwd: cwd.to_owned(),
-                    program,
-                    ends,
-                    resume_in_shell: None,
+                    launch: Some(api::opens::Launch::Direct(api::opens::Direct {
+                        program,
+                        ends,
+                        env: Vec::new(),
+                    })),
                 }),
             )
         };
@@ -735,6 +763,7 @@ mod tests {
                 program: DirectProgram::parse("argv", vec!["ls".to_owned(), "-l".to_owned()])
                     .unwrap(),
                 ends: Ends::Holds,
+                env: MuxEnv::new(),
             }
         );
         let refused = [
@@ -743,55 +772,59 @@ mod tests {
                 "opens.cwd is not an absolute path",
             ),
             (
+                Opens::parse(
+                    "opens",
+                    Some(api::Opens {
+                        cwd: "/".to_owned(),
+                        launch: None,
+                    }),
+                ),
+                "opens.launch is missing",
+            ),
+            (
                 opens("/", None, api::Ends::Holds),
-                "opens.program is missing",
+                "opens.direct.program is missing",
             ),
             (
                 opens("/", program(&[]), api::Ends::Holds),
-                "opens.program.argv is empty",
+                "opens.direct.program.argv is empty",
             ),
             (
                 opens("/", program(&[""]), api::Ends::Holds),
-                "opens.program.argv names no program",
+                "opens.direct.program.argv names no program",
             ),
             (
                 opens("/", program(&["ls", "a\0"]), api::Ends::Holds),
-                "opens.program.argv has a NUL",
+                "opens.direct.program.argv has a NUL",
             ),
             (
                 opens("/\0", shell.clone(), api::Ends::Holds),
                 "opens.cwd has a NUL",
             ),
             (
-                opens("/", shell.clone(), api::Ends::Unspecified),
-                "opens.ends is not one of CLOSES or HOLDS",
+                opens("/", shell, api::Ends::Unspecified),
+                "opens.direct.ends is not one of CLOSES or HOLDS",
             ),
         ];
         for (opens, message) in refused {
             assert_eq!(opens.unwrap_err().message(), message);
         }
 
-        let resume = |shell_path: &str, argv, prog, ends: api::Ends| {
+        let resume = |shell_path: &str, argv| {
             Opens::parse(
                 "opens",
                 Some(api::Opens {
                     cwd: "/".to_owned(),
-                    program: prog,
-                    ends: ends.into(),
-                    resume_in_shell: Some(api::opens::ResumeInShell {
-                        shell: shell_path.to_owned(),
-                        argv,
-                    }),
+                    launch: Some(api::opens::Launch::ResumeInShell(
+                        api::opens::ResumeInShell {
+                            shell: shell_path.to_owned(),
+                            argv,
+                        },
+                    )),
                 }),
             )
         };
-        let parsed_resume = resume(
-            "/bin/bash",
-            program(&["nvim"]),
-            None,
-            api::Ends::Unspecified,
-        )
-        .unwrap();
+        let parsed_resume = resume("/bin/bash", program(&["nvim"])).unwrap();
         assert_eq!(
             parsed_resume.launch,
             Launch::ResumeInShell {
@@ -800,32 +833,122 @@ mod tests {
             }
         );
         assert_eq!(
-            resume(
-                "/bin/bash",
-                program(&["nvim"]),
-                shell,
-                api::Ends::Unspecified
-            )
-            .unwrap_err()
-            .message(),
-            "opens.program cannot be set with resume_in_shell"
-        );
-        assert_eq!(
-            resume("/bin/bash", program(&["nvim"]), None, api::Ends::Holds)
+            resume("/bin/tcsh", program(&["nvim"]))
                 .unwrap_err()
                 .message(),
-            "opens.ends cannot be set with resume_in_shell"
-        );
-        assert_eq!(
-            resume(
-                "/bin/tcsh",
-                program(&["nvim"]),
-                None,
-                api::Ends::Unspecified
-            )
-            .unwrap_err()
-            .message(),
             "opens.resume_in_shell.shell is not a supported shell"
+        );
+    }
+
+    #[test]
+    fn opens_env_validates_bounds_and_redacts_values_in_debug() {
+        let parse_with_env = |env: Vec<api::EnvVar>| {
+            Opens::parse(
+                "opens",
+                Some(api::Opens {
+                    cwd: "/".to_owned(),
+                    launch: Some(api::opens::Launch::Direct(api::opens::Direct {
+                        program: Some(api::Program {
+                            argv: vec!["agy".to_owned()],
+                        }),
+                        ends: api::Ends::Holds.into(),
+                        env,
+                    })),
+                }),
+            )
+        };
+        let valid = parse_with_env(vec![api::EnvVar {
+            name: "GEMINI_API_KEY".to_owned(),
+            value: "secret-api-key".to_owned(),
+        }])
+        .unwrap();
+        let debug = format!("{valid:?}");
+        assert!(debug.contains("GEMINI_API_KEY"), "{debug}");
+        assert!(!debug.contains("secret-api-key"), "{debug}");
+
+        for (env, expected) in [
+            (
+                vec![api::EnvVar {
+                    name: String::new(),
+                    value: "v".to_owned(),
+                }],
+                "opens.direct.env[0].name is empty",
+            ),
+            (
+                vec![api::EnvVar {
+                    name: "A=B".to_owned(),
+                    value: "v".to_owned(),
+                }],
+                "opens.direct.env[0].name has '='",
+            ),
+            (
+                vec![api::EnvVar {
+                    name: crate::pty::TERMINAL_VAR.to_owned(),
+                    value: "1".to_owned(),
+                }],
+                "opens.direct.env[0].name is reserved by lune-mux",
+            ),
+            (
+                vec![api::EnvVar {
+                    name: crate::pty::TERMINAL_MADE_VAR.to_owned(),
+                    value: "1".to_owned(),
+                }],
+                "opens.direct.env[0].name is reserved by lune-mux",
+            ),
+            (
+                vec![api::EnvVar {
+                    name: lune_protocol::program_resume::TOKEN_VAR.to_owned(),
+                    value: "tok".to_owned(),
+                }],
+                "opens.direct.env[0].name is reserved by lune-mux",
+            ),
+            (
+                vec![api::EnvVar {
+                    name: "TERM".to_owned(),
+                    value: "dumb".to_owned(),
+                }],
+                "opens.direct.env[0].name is reserved by lune-mux",
+            ),
+            (
+                vec![api::EnvVar {
+                    name: "COLORTERM".to_owned(),
+                    value: "24bit".to_owned(),
+                }],
+                "opens.direct.env[0].name is reserved by lune-mux",
+            ),
+            (
+                vec![api::EnvVar {
+                    name: "GEMINI_API_KEY".to_owned(),
+                    value: "a\0b".to_owned(),
+                }],
+                "opens.direct.env[0].value has a NUL",
+            ),
+            (
+                vec![
+                    api::EnvVar {
+                        name: "GEMINI_API_KEY".to_owned(),
+                        value: "one".to_owned(),
+                    },
+                    api::EnvVar {
+                        name: "GEMINI_API_KEY".to_owned(),
+                        value: "two".to_owned(),
+                    },
+                ],
+                "opens.direct.env[1] duplicates an earlier variable",
+            ),
+        ] {
+            assert_eq!(parse_with_env(env).unwrap_err().message(), expected);
+        }
+
+        let too_many: Vec<api::EnvVar> = (0..=ENV_VARS_MAX)
+            .map(|i| api::EnvVar {
+                name: format!("VAR_{i}"),
+                value: "ok".to_owned(),
+            })
+            .collect();
+        assert_eq!(
+            parse_with_env(too_many).unwrap_err().message(),
+            format!("opens.direct.env has over {ENV_VARS_MAX} entries")
         );
     }
 
