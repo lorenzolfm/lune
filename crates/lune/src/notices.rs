@@ -34,9 +34,18 @@ const _: () = assert!(
 const _: () = assert!(TEXT_MAX > CUT.len_utf8(), "a cut notice keeps some words");
 
 const _: () = assert!(
-    INFO_SHOWS.as_millis() < WARN_SHOWS.as_millis()
-        && WARN_SHOWS.as_millis() < ERROR_SHOWS.as_millis(),
-    "a notice that carries more to read shows longer"
+    !INFO_SHOWS.is_zero(),
+    "an info toast is seen before it fades"
+);
+
+const _: () = assert!(
+    INFO_SHOWS.as_millis() < WARN_SHOWS.as_millis(),
+    "a warning carries more to read than an info, so it shows longer"
+);
+
+const _: () = assert!(
+    WARN_SHOWS.as_millis() < ERROR_SHOWS.as_millis(),
+    "an error carries more to read than a warning, so it shows longer"
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,12 +317,19 @@ impl Notices {
     pub fn fade(&mut self) -> bool {
         let now = self.now.steady;
         let before = self.toasts.len();
+        let due = self.due();
         self.toasts.retain(|toast| now < toast.fades_at());
+        let faded = self.toasts.len() != before;
+        assert_eq!(
+            faded,
+            due.is_some_and(|due| due <= now),
+            "fade takes a toast exactly when one is due"
+        );
         assert!(
-            self.toasts.iter().all(|toast| now < toast.fades_at()),
+            self.due().is_none_or(|due| now < due),
             "no faded toast is left"
         );
-        self.toasts.len() != before
+        faded
     }
 
     #[must_use]

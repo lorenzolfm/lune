@@ -15913,6 +15913,7 @@ mod tests {
             let toasts = sidebar.notices().toasts();
             toasts.map(|toast| toast.text().to_owned()).collect()
         };
+        sidebar.clock(moment(160_000));
         sidebar.notify(Level::Error, "folds: denied".to_owned());
         sidebar.notify(Level::Warn, "width: denied".to_owned());
         for focused in [false, true] {
