@@ -549,17 +549,17 @@ mod tests {
         notices.push(Level::Error, said("width: denied"));
         notices.push(Level::Warn, said("folds: unread"));
         notices.push(Level::Info, said("nothing needs you"));
-        let mut shown = vec!["nothing needs you", "folds: unread", "width: denied"];
+        let mut left = vec!["nothing needs you", "folds: unread", "width: denied"];
         for level in [Level::Info, Level::Warn, Level::Error] {
             let shows = millis(level.shows());
             assert_eq!(notices.due(), Some(moment(shows).steady));
             notices.clock(moment(shows - 1));
             assert!(!notices.fade());
-            assert_eq!(texts(notices.toasts()), shown);
+            assert_eq!(texts(notices.toasts()), left);
             notices.clock(moment(shows));
             assert!(notices.fade(), "{} fades", level.name());
-            shown.remove(0);
-            assert_eq!(texts(notices.toasts()), shown);
+            left.remove(0);
+            assert_eq!(texts(notices.toasts()), left);
         }
         assert_eq!(notices.due(), None, "nothing else fades");
         assert_eq!(notices.log().len(), 3, "a faded notice stays in the log");
