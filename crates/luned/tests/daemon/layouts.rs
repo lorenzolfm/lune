@@ -11,8 +11,8 @@ use lune_domain::projects::{Opens, Size, ViewId, WorktreeId};
 use lune_waits::{Patience, QUIET, Span, eventually, eventually_showing, shell};
 use luned::Daemon;
 use luned::api::change_projects_request::{
-    AddWorktree, Bring, Change, CloseBrowser, CloseProject, CloseView, CloseWorktree, OpenBrowser,
-    RenameTerminal, RenameWorktree, ReviveView, open_browser,
+    AddWorktree, Bring, Change, CloseProject, CloseView, CloseWorktree, RenameTerminal,
+    RenameWorktree, ReviveView,
 };
 use luned::api::change_projects_response::{Made, Opened};
 use luned::api::projects::Held;
@@ -347,13 +347,7 @@ fn full_of(laid: &Laid) -> Option<u64> {
 fn key(view: &View) -> Option<TerminalKey> {
     match &view.found {
         Some(Found::Key(key)) => Some(*key),
-        Some(
-            Found::Lost(())
-            | Found::Looking(())
-            | Found::Welcome(())
-            | Found::Browser(_)
-            | Found::Review(()),
-        )
+        Some(Found::Lost(()) | Found::Looking(()) | Found::Welcome(()) | Found::Review(()))
         | None => None,
     }
 }
@@ -1192,7 +1186,7 @@ fn a_layout_comes_back_with_its_terminals_when_luned_starts_again() {
             .then_some(())
     });
     let file = fs::read_to_string(kept(&owned.host)).unwrap();
-    assert!(file.starts_with("{\n  \"version\": 13,"), "{file}");
+    assert!(file.starts_with("{\n  \"version\": 14,"), "{file}");
     assert!(file.contains(r#""command": "sleep 600""#), "{file}");
 
     owned.stop_daemon();
@@ -1508,7 +1502,6 @@ fn a_worktree_closes_with_its_terminals_and_ends_the_layouts_of_it() {
         Change::CloseWorktree(CloseWorktree {
             worktree: closing,
             seen: seen.to_vec(),
-            seen_browsers: None,
         })
     };
     let close = || closed(&terminals);
@@ -1753,7 +1746,6 @@ fn a_project_closes_with_each_worktree_s_terminals_and_one_with_none_is_forgotte
             project,
             worktrees,
             seen,
-            seen_browsers: None,
         })
     };
     let close = || closed(made, &[one, two], &terminals);
@@ -1858,7 +1850,6 @@ fn a_close_luned_cannot_keep_is_in_doubt_only_once_the_mux_closed_a_terminal() {
             "worktree" => Change::CloseWorktree(CloseWorktree {
                 worktree,
                 seen: vec![terminal],
-                seen_browsers: None,
             }),
             _ => {
                 let (worktrees, seen) = (vec![worktree, other], vec![terminal, beside]);
@@ -1866,7 +1857,6 @@ fn a_close_luned_cannot_keep_is_in_doubt_only_once_the_mux_closed_a_terminal() {
                     project,
                     worktrees,
                     seen,
-                    seen_browsers: None,
                 })
             }
         };
@@ -1900,7 +1890,6 @@ fn a_close_luned_cannot_keep_is_in_doubt_only_once_the_mux_closed_a_terminal() {
         project,
         worktrees,
         seen: Vec::new(),
-        seen_browsers: None,
     });
     let refused = asked(&owned.host, close).unwrap_err();
     assert_eq!(
@@ -3582,326 +3571,6 @@ fn a_viewer_is_seen_while_others_on_the_same_lune_mux_hold_their_frames() {
 }
 
 #[test]
-fn a_browser_view_opens_navigates_and_comes_back_when_luned_starts_again() {
-    let mut owned = Owned::new();
-    let worktree = worktree_in_home(&owned);
-    let mut shown = Shown::new(&owned, worktree, 100, 30);
-    shown.ask(Event::Browser(show_request::Browser {
-        url: Some("https://example.com".to_owned()),
-    }));
-    let opened = shown.until("the browser view opens with its url", |laid| {
-        laid.views.iter().any(|view| {
-            matches!(
-                &view.found,
-                Some(Found::Browser(browser)) if browser.url.as_deref() == Some("https://example.com")
-            )
-        })
-    });
-    let browser_id = opened
-        .views
-        .iter()
-        .find_map(|view| matches!(&view.found, Some(Found::Browser(_))).then_some(view.id))
-        .unwrap();
-
-    shown.ask(Event::Navigate(show_request::Navigate {
-        view: browser_id,
-        url: Some("https://example.com/docs".to_owned()),
-    }));
-    let navigated = shown.until("the browser view reports its navigated url", |laid| {
-        laid.views.iter().any(|view| {
-            view.id == browser_id
-                && matches!(
-                    &view.found,
-                    Some(Found::Browser(browser))
-                        if browser.url.as_deref() == Some("https://example.com/docs")
-                )
-        })
-    });
-    drop(shown);
-    eventually("the navigated browser url is kept in projects", || {
-        fs::read_to_string(kept(&owned.host))
-            .unwrap()
-            .contains("https://example.com/docs")
-            .then_some(())
-    });
-
-    owned.stop_daemon();
-    owned.start_daemon();
-    let mut again = Shown::new(&owned, worktree, 100, 30);
-    let restored = again.until("the browser view comes back after restart", |laid| {
-        laid.views.iter().any(|view| {
-            view.id == browser_id
-                && matches!(
-                    &view.found,
-                    Some(Found::Browser(browser))
-                        if browser.url.as_deref() == Some("https://example.com/docs")
-                )
-        })
-    });
-    assert_eq!(
-        Laid {
-            version: None,
-            ..restored
-        },
-        Laid {
-            version: None,
-            ..navigated
-        }
-    );
-}
-
-#[test]
-fn open_browser_and_terminal_socket_manage_views_and_panes() {
-    use std::io::{BufRead as _, BufReader, Write as _};
-    use std::os::unix::net::UnixStream;
-
-    let owned = Owned::new();
-    let worktree = worktree_in_home(&owned);
-    let mut shown = Shown::new(&owned, worktree, 120, 40);
-    shown.open_panes();
-    let terminal_id = shown.open();
-    let with_key = shown.until("terminal key is ready", |laid| {
-        laid.views
-            .iter()
-            .find(|view| view.id == terminal_id)
-            .and_then(key)
-            .is_some()
-    });
-    let terminal_key = with_key
-        .views
-        .iter()
-        .find(|view| view.id == terminal_id)
-        .and_then(key)
-        .unwrap();
-    let opened = projects::made(
-        &owned.host,
-        Change::OpenBrowser(OpenBrowser {
-            target: Some(open_browser::Target::From(open_browser::FromTerminal {
-                from: Some(terminal_key),
-                fallback_folder: None,
-            })),
-            url: Some("https://example.com/start".to_owned()),
-        }),
-    )
-    .unwrap();
-    assert_eq!(opened, Some(Made::Taken(worktree)));
-    let laid = shown.until("open_browser adds a browser view", |laid| {
-        laid.views.iter().any(|view| {
-            matches!(
-                &view.found,
-                Some(Found::Browser(browser))
-                    if browser.url.as_deref() == Some("https://example.com/start")
-            )
-        })
-    });
-    let browser_id = laid
-        .views
-        .iter()
-        .find_map(|view| matches!(&view.found, Some(Found::Browser(_))).then_some(view.id))
-        .unwrap();
-
-    let socket = owned.host.folder().join(luned::terminal_socket::SOCKET);
-    let ask_socket = |payload: &serde_json::Value| -> serde_json::Value {
-        let mut stream = UnixStream::connect(&socket).unwrap();
-        let line = format!("{payload}\n");
-        stream.write_all(line.as_bytes()).unwrap();
-        stream.flush().unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut reply = String::new();
-        reader.read_line(&mut reply).unwrap();
-        serde_json::from_str(&reply).unwrap()
-    };
-
-    let hello = ask_socket(&serde_json::json!({
-        "id": "1",
-        "method": "hello",
-        "params": { "protocol": 1 }
-    }));
-    assert_eq!(hello["result"]["name"], "lune");
-
-    eventually(
-        "listPanes reports terminal tty and null browser tty before registration",
-        || {
-            let reply = ask_socket(&serde_json::json!({
-                "id": "2a",
-                "method": "listPanes",
-                "params": {}
-            }));
-            let panes = reply["result"]["panes"].as_array()?;
-            let has_terminal_tty = panes.iter().any(|pane| {
-                pane["id"].as_str() == Some(&format!("{terminal_id:016x}"))
-                    && pane["tty"]
-                        .as_str()
-                        .is_some_and(|tty| tty.starts_with("/dev/"))
-            });
-            let browser_unregistered = panes.iter().any(|pane| {
-                pane["id"].as_str() == Some(&format!("{browser_id:016x}")) && pane["tty"].is_null()
-            });
-            (has_terminal_tty && browser_unregistered).then_some(())
-        },
-    );
-
-    let expected_browser_tty = luned::terminal_socket::browser_client_tty_path(
-        &owned.host.folder(),
-        lune_domain::projects::ViewId::of(browser_id).unwrap(),
-        std::process::id(),
-        1,
-    )
-    .to_string_lossy()
-    .into_owned();
-    shown.ask(Event::BrowserTty(show_request::BrowserTty {
-        view: browser_id,
-        tty: Some(expected_browser_tty.clone()),
-    }));
-
-    let panes = eventually("listPanes reports registered live browser tty", || {
-        owned.block_on(tokio::task::yield_now());
-        let reply = ask_socket(&serde_json::json!({
-            "id": "2",
-            "method": "listPanes",
-            "params": {}
-        }));
-        let panes = reply["result"]["panes"].as_array()?.clone();
-        let has_browser_tty = panes.iter().any(|pane| {
-            pane["id"].as_str() == Some(&format!("{browser_id:016x}"))
-                && pane["tty"].as_str() == Some(expected_browser_tty.as_str())
-        });
-        has_browser_tty.then_some(panes)
-    });
-
-    let browser_tty = panes
-        .iter()
-        .find(|pane| pane["id"].as_str() == Some(&format!("{browser_id:016x}")))
-        .unwrap()["tty"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let current_browser = ask_socket(&serde_json::json!({
-        "id": "3",
-        "method": "getCurrentPane",
-        "params": { "tty": browser_tty }
-    }));
-    assert_eq!(
-        current_browser["result"]["pane"]["id"],
-        format!("{browser_id:016x}")
-    );
-
-    let outside_tty = format!("/tmp/b-{browser_id:016x}-1-1.tty");
-    let current_outside = ask_socket(&serde_json::json!({
-        "id": "3b",
-        "method": "getCurrentPane",
-        "params": { "tty": outside_tty }
-    }));
-    assert!(
-        current_outside["result"]["pane"].is_null(),
-        "{current_outside}"
-    );
-
-    let spoofed_terminal_tty = luned::terminal_socket::browser_client_tty_path(
-        &owned.host.folder(),
-        lune_domain::projects::ViewId::of(terminal_id).unwrap(),
-        std::process::id(),
-        2,
-    )
-    .to_string_lossy()
-    .into_owned();
-    let current_spoofed = ask_socket(&serde_json::json!({
-        "id": "3c",
-        "method": "getCurrentPane",
-        "params": { "tty": spoofed_terminal_tty }
-    }));
-    assert!(
-        current_spoofed["result"]["pane"].is_null(),
-        "{current_spoofed}"
-    );
-
-    let split_reply = ask_socket(&serde_json::json!({
-        "id": "4",
-        "method": "split",
-        "params": {
-            "from": format!("{terminal_id:016x}"),
-            "direction": "right",
-            "command": ["terminal-browser", "open", "https://rust-lang.org"]
-        }
-    }));
-    assert!(split_reply.get("error").is_none(), "{split_reply}");
-    shown.until(
-        "split with terminal-browser opens a new browser view",
-        |laid| {
-            laid.views.iter().any(|view| {
-                matches!(
-                    &view.found,
-                    Some(Found::Browser(browser))
-                        if browser.url.as_deref() == Some("https://rust-lang.org")
-                )
-            })
-        },
-    );
-
-    let focus_reply = ask_socket(&serde_json::json!({
-        "id": "5",
-        "method": "focusPane",
-        "params": { "pane": format!("{terminal_id:016x}") }
-    }));
-    assert!(focus_reply.get("error").is_none(), "{focus_reply}");
-    shown.until("focusPane moves focus to the asked terminal", |laid| {
-        focused_of(laid) == Some(terminal_id)
-    });
-}
-
-#[test]
-fn open_browser_is_atomic_for_bare_clones_and_new_folders() {
-    let owned = Owned::new();
-
-    let scratch = tempfile::tempdir().unwrap();
-    let scratch_path = fs::canonicalize(scratch.path()).unwrap();
-    let (up, clone) = (scratch_path.join("up"), scratch_path.join("clone"));
-    cloned_as_wt(&scratch_path, &up, &clone);
-    let before = fs::read_to_string(kept(&owned.host)).ok();
-    let err = projects::made(
-        &owned.host,
-        Change::OpenBrowser(OpenBrowser {
-            target: Some(open_browser::Target::Folder(
-                clone.to_string_lossy().into_owned(),
-            )),
-            url: Some("https://example.com".to_owned()),
-        }),
-    )
-    .unwrap_err();
-    assert!(err.message().contains("no open worktree"), "{err}");
-    assert_eq!(
-        fs::read_to_string(kept(&owned.host)).ok(),
-        before,
-        "failed open_browser leaves projects untouched"
-    );
-
-    let fresh = directory("fresh-browser-folder");
-    let made = projects::made(
-        &owned.host,
-        Change::OpenBrowser(OpenBrowser {
-            target: Some(open_browser::Target::Folder(
-                fresh.path.to_string_lossy().into_owned(),
-            )),
-            url: Some("https://example.com/fresh".to_owned()),
-        }),
-    )
-    .unwrap();
-    let Some(Made::Worktree(worktree)) = made else {
-        panic!("expected Made::Worktree, got {made:?}");
-    };
-    let mut shown = Shown::new(&owned, worktree, 100, 30);
-    let laid = shown.until("new folder opens with only its browser view", |laid| {
-        laid.views.len() == 1
-            && matches!(
-                &laid.views[0].found,
-                Some(Found::Browser(browser))
-                    if browser.url.as_deref() == Some("https://example.com/fresh")
-            )
-    });
-    assert_eq!(laid.views.len(), 1, "no stray shell terminal is spawned");
-}
-
-#[test]
 fn show_echoes_asked_numbers_on_laid_refused_and_across_stranding() {
     let owned = Owned::new();
     let home = fs::canonicalize(owned.host.home.path()).unwrap();
@@ -3995,7 +3664,6 @@ fn show_echoes_asked_numbers_on_laid_refused_and_across_stranding() {
         project: first_project,
         worktrees: vec![first.get()],
         seen: vec![view.get()],
-        seen_browsers: None,
     });
     asked(&owned.host, close).unwrap();
     assert_eq!(
@@ -4068,7 +3736,6 @@ fn show_refuses_non_monotonic_asked_numbers_and_awaited_size_while_stranded() {
             project: project_id,
             worktrees: vec![first],
             seen: Vec::new(),
-            seen_browsers: None,
         });
         let request = luned::api::ChangeProjectsRequest {
             on: None,
@@ -4108,148 +3775,6 @@ fn show_refuses_non_monotonic_asked_numbers_and_awaited_size_while_stranded() {
             other => panic!("expected refusal for awaited size while stranded, got {other:?}"),
         }
     });
-}
-
-#[test]
-fn a_browser_view_is_watched_in_layout_order_updates_on_navigate_and_closes_by_view_id() {
-    use luned::api::worktree::view::Kind;
-
-    let owned = Owned::new();
-    let (_, worktree, _) = two_in_a_clone(&owned, "clone");
-    let mut shown = Shown::new(&owned, worktree, 100, 30);
-    let [terminal_id] = shown.terminals()[..] else {
-        panic!("a worktree is made with one terminal");
-    };
-    shown.until("initial terminal key is ready", |laid| {
-        laid.views
-            .iter()
-            .find(|view| view.id == terminal_id)
-            .and_then(key)
-            .is_some()
-    });
-    let terminal_key = shown.key_of(terminal_id);
-
-    shown.ask(Event::Browser(show_request::Browser {
-        url: Some("https://example.com".to_owned()),
-    }));
-    let opened = shown.until("browser opens in layout", |laid| {
-        laid.views
-            .iter()
-            .any(|view| matches!(&view.found, Some(Found::Browser(_))))
-    });
-    let browser_id = opened
-        .views
-        .iter()
-        .find_map(|view| matches!(&view.found, Some(Found::Browser(_))).then_some(view.id))
-        .unwrap();
-
-    eventually("watch lists terminal and browser in layout order", || {
-        let worktree_row = watched_worktree(&owned, worktree)?;
-        let views = &worktree_row.views.as_ref()?.items;
-        let legacy_ok =
-            worktree_row.terminals.len() == 1 && worktree_row.terminals[0].id == terminal_id;
-        let views_ok = views.len() == 2
-            && matches!(&views[0].kind, Some(Kind::TerminalId(id)) if *id == terminal_id)
-            && matches!(
-                &views[1].kind,
-                Some(Kind::Browser(browser))
-                    if browser.id == browser_id
-                        && browser.url.as_deref() == Some("https://example.com")
-            );
-        (legacy_ok && views_ok).then_some(())
-    });
-
-    shown.ask(Event::Navigate(show_request::Navigate {
-        view: browser_id,
-        url: Some("https://example.com/docs".to_owned()),
-    }));
-    shown.until("browser layout reflects navigated url", |laid| {
-        laid.views.iter().any(|view| {
-            view.id == browser_id
-                && matches!(
-                    &view.found,
-                    Some(Found::Browser(browser))
-                        if browser.url.as_deref() == Some("https://example.com/docs")
-                )
-        })
-    });
-    eventually("watch updates browser url after navigate", || {
-        let worktree_row = watched_worktree(&owned, worktree)?;
-        worktree_row
-            .views
-            .as_ref()?
-            .items
-            .iter()
-            .any(|view| {
-                matches!(
-                    &view.kind,
-                    Some(Kind::Browser(browser))
-                        if browser.id == browser_id
-                            && browser.url.as_deref() == Some("https://example.com/docs")
-                )
-            })
-            .then_some(())
-    });
-
-    let legacy_worktree_close = asked(
-        &owned.host,
-        Change::CloseWorktree(CloseWorktree {
-            worktree,
-            seen: vec![terminal_id],
-            seen_browsers: None,
-        }),
-    )
-    .unwrap_err();
-    assert_eq!(
-        legacy_worktree_close.code(),
-        Code::Aborted,
-        "{legacy_worktree_close:?}"
-    );
-    let stale_browsers_worktree_close = asked(
-        &owned.host,
-        Change::CloseWorktree(CloseWorktree {
-            worktree,
-            seen: vec![terminal_id],
-            seen_browsers: Some(luned::api::change_projects_request::SeenViews { ids: Vec::new() }),
-        }),
-    )
-    .unwrap_err();
-    assert_eq!(
-        stale_browsers_worktree_close.code(),
-        Code::Aborted,
-        "{stale_browsers_worktree_close:?}"
-    );
-
-    let missing = asked(&owned.host, Change::CloseView(CloseView { terminal: None })).unwrap_err();
-    assert_eq!(missing.code(), Code::InvalidArgument, "{missing:?}");
-
-    assert_eq!(
-        asked(
-            &owned.host,
-            Change::CloseBrowser(CloseBrowser { view: browser_id })
-        )
-        .unwrap(),
-        None
-    );
-    eventually(
-        "watch removes closed browser view while terminal stays",
-        || {
-            let worktree_row = watched_worktree(&owned, worktree)?;
-            let views = &worktree_row.views.as_ref()?.items;
-            let only_terminal = views.len() == 1
-                && matches!(&views[0].kind, Some(Kind::TerminalId(id)) if *id == terminal_id);
-            only_terminal.then_some(())
-        },
-    );
-
-    let again = asked(
-        &owned.host,
-        Change::CloseBrowser(CloseBrowser { view: browser_id }),
-    )
-    .unwrap_err();
-    assert_eq!(again.code(), Code::NotFound, "{again:?}");
-
-    let _ = terminal_key;
 }
 
 fn revive_view(host: &Host) -> Result<(Made, u64), Status> {
@@ -4309,20 +3834,6 @@ fn revive_view_reopens_closed_views_in_lifo_order_preserving_kind_name_and_cwd()
         (entry.folder == sub.to_str().unwrap()).then_some(())
     });
 
-    shown.ask(Event::Browser(show_request::Browser {
-        url: Some("https://example.com/docs".to_owned()),
-    }));
-    let browser_id = shown
-        .until("browser opens", |laid| {
-            laid.views
-                .iter()
-                .any(|v| matches!(v.found, Some(Found::Browser(_))))
-        })
-        .views
-        .into_iter()
-        .find_map(|v| matches!(v.found, Some(Found::Browser(_))).then_some(v.id))
-        .unwrap();
-
     shown.ask(Event::Review(()));
     let review_id = shown
         .until("review opens", |laid| {
@@ -4347,10 +3858,6 @@ fn revive_view_reopens_closed_views_in_lifo_order_preserving_kind_name_and_cwd()
         .find_map(|v| matches!(v.found, Some(Found::Welcome(()))).then_some(v.id))
         .unwrap();
 
-    shown.ask(Event::Close(browser_id));
-    shown.until("browser closed", |laid| {
-        !laid.views.iter().any(|v| v.id == browser_id)
-    });
     shown.ask(Event::Close(review_id));
     shown.until("review closed", |laid| {
         !laid.views.iter().any(|v| v.id == review_id)
@@ -4408,20 +3915,6 @@ fn revive_view_reopens_closed_views_in_lifo_order_preserving_kind_name_and_cwd()
                 .views
                 .iter()
                 .any(|v| v.id == revived_review && matches!(v.found, Some(Found::Review(()))))
-    });
-
-    let (made_browser, revived_browser) = revive_view(&owned.host).unwrap();
-    assert_eq!(made_browser, Made::Found(worktree));
-    shown.until("revived browser keeps its url and is focused", |laid| {
-        focused_of(laid) == Some(revived_browser)
-            && laid.views.iter().any(|v| {
-                v.id == revived_browser
-                    && matches!(
-                        &v.found,
-                        Some(Found::Browser(browser))
-                            if browser.url.as_deref() == Some("https://example.com/docs")
-                    )
-            })
     });
 
     let empty_again = revive_view(&owned.host).unwrap_err();
@@ -4492,7 +3985,6 @@ fn revive_view_reopens_closed_clone_worktree_and_skips_deleted_worktree() {
         Change::CloseWorktree(CloseWorktree {
             worktree: reopened_worktree,
             seen: vec![revived_first, second_view],
-            seen_browsers: None,
         }),
     )
     .unwrap();
@@ -4532,7 +4024,6 @@ fn revive_view_reopens_closed_clone_worktree_and_skips_deleted_worktree() {
         Change::CloseWorktree(CloseWorktree {
             worktree: reopened_again,
             seen: vec![view_a, view_b],
-            seen_browsers: None,
         }),
     )
     .unwrap();

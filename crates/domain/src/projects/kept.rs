@@ -4,19 +4,17 @@ use std::io;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::layout::{Leaf as _, NODES_MAX, Preordered, Towards};
-use super::{Arranged, Browser, BrowserUrl, Focus, Laid, Layout, Shape, Worktree, WorktreeId};
+use super::layout::{LAYOUT_VIEWS_MAX, Leaf, NODES_MAX, Preordered, Removed, Towards, Tree};
+use super::{Arranged, Focus, Laid, Layout, Shape, Worktree, WorktreeId};
 use super::{Below, Dir, Holds, Id, Line, Listed, Name, Project, ProjectId, ProjectName, Projects};
-use super::{
-    LINE_BYTES_MAX, NAME_CHARS_MAX, PATH_BYTES_MAX, PROJECTS_MAX, SESSION_BYTES_MAX, URL_BYTES_MAX,
-};
+use super::{LINE_BYTES_MAX, NAME_CHARS_MAX, PATH_BYTES_MAX, PROJECTS_MAX, SESSION_BYTES_MAX};
 use super::{Runs, Session, Spot, Subfolder, Terminal, TerminalViewId, Used, View, ViewId};
 use super::{VIEWS_MAX, WORKTREES_MAX};
 use crate::agent::Harness;
 
 const VERSION_FIRST: u32 = UnrootedVersion::V1 as u32;
 
-const VERSION: u32 = LaidVersion::V13 as u32;
+const VERSION: u32 = LaidVersion::V14 as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SchemaVersion {
@@ -51,6 +49,7 @@ enum LaidVersion {
     V11 = 11,
     V12 = 12,
     V13 = 13,
+    V14 = 14,
 }
 
 impl SchemaVersion {
@@ -69,6 +68,7 @@ impl SchemaVersion {
             11 => Ok(SchemaVersion::Laid(LaidVersion::V11)),
             12 => Ok(SchemaVersion::Laid(LaidVersion::V12)),
             13 => Ok(SchemaVersion::Laid(LaidVersion::V13)),
+            14 => Ok(SchemaVersion::Laid(LaidVersion::V14)),
             _ => {
                 let read = format!("this luned reads only {VERSION_FIRST} to {VERSION}");
                 Err(format!("it is of version {version}, and {read}"))
@@ -115,7 +115,11 @@ impl SchemaVersion {
         matches!(
             self,
             SchemaVersion::Laid(
-                LaidVersion::V10 | LaidVersion::V11 | LaidVersion::V12 | LaidVersion::V13
+                LaidVersion::V10
+                    | LaidVersion::V11
+                    | LaidVersion::V12
+                    | LaidVersion::V13
+                    | LaidVersion::V14
             )
         )
     }
@@ -123,12 +127,8 @@ impl SchemaVersion {
     fn allows_reviews(self) -> bool {
         matches!(
             self,
-            SchemaVersion::Laid(LaidVersion::V12 | LaidVersion::V13)
+            SchemaVersion::Laid(LaidVersion::V12 | LaidVersion::V13 | LaidVersion::V14)
         )
-    }
-
-    fn allows_browsers(self) -> bool {
-        matches!(self, SchemaVersion::Laid(LaidVersion::V13))
     }
 }
 
@@ -144,13 +144,9 @@ const TERMINAL_BYTES_MAX: usize = ESCAPED_BYTES_PER_BYTE
     * (PATH_BYTES_MAX + LINE_BYTES_MAX + SESSION_BYTES_MAX + NAME_BYTES_MAX)
     + 256;
 
-const BROWSER_BYTES_MAX: usize = ESCAPED_BYTES_PER_BYTE * URL_BYTES_MAX + 256;
-
 const SPLIT_BYTES_MAX: usize = 128;
 
 pub const FILE_BYTES_MAX: usize = 32 * 1024 * 1024;
-
-const _: () = assert!(BROWSER_BYTES_MAX <= TERMINAL_BYTES_MAX);
 
 const _: () = assert!(
     (PROJECTS_MAX + WORKTREES_MAX) * ENTRY_BYTES_MAX
@@ -172,6 +168,9 @@ struct Kept<P> {
 }
 
 type Current = KeptProject<KeptFolderWorktree<KeptLayout>, KeptCloneWorktree<KeptLayout>>;
+
+type BrowsedProject =
+    KeptProject<KeptFolderWorktree<BrowsedLayout>, KeptCloneWorktree<BrowsedLayout>>;
 
 type LaidBefore =
     KeptProject<KeptFolderWorktree<KeptOlderLayout>, KeptCloneWorktree<KeptOlderLayout>>;
@@ -349,6 +348,22 @@ enum KeptNode {
     Split(KeptSplit),
     Terminal(KeptTerminal),
     Welcome(KeptWelcome),
+    Review(KeptReview),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowsedLayout {
+    shown: KeptShown,
+    tree: Vec<BrowsedNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+enum BrowsedNode {
+    Split(KeptSplit),
+    Terminal(KeptTerminal),
+    Welcome(KeptWelcome),
     Browser(KeptBrowser),
     Review(KeptReview),
 }
@@ -359,12 +374,12 @@ struct KeptWelcome {
     id: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeptBrowser {
     id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
+    #[serde(default, rename = "url")]
+    _url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -435,8 +450,11 @@ pub fn parse(
     let Versioned { version } = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let schema = SchemaVersion::of(version)?;
     match schema {
-        SchemaVersion::Laid(laid @ (LaidVersion::V11 | LaidVersion::V12 | LaidVersion::V13)) => {
+        SchemaVersion::Laid(laid @ (LaidVersion::V11 | LaidVersion::V12 | LaidVersion::V14)) => {
             read_laid(laid, parsed::<Current>(text, version)?)
+        }
+        SchemaVersion::Laid(LaidVersion::V13) => {
+            read_browsed(parsed::<BrowsedProject>(text, version)?)
         }
         SchemaVersion::Laid(laid @ (LaidVersion::V9 | LaidVersion::V10)) => {
             read_laid(laid, parsed::<LaidBefore>(text, version)?)
@@ -510,6 +528,215 @@ fn read_unopened(version: UnopenedVersion, kept: Vec<Unopened>) -> Result<Parsed
         projects,
         migrated: !dropped_ids.is_empty(),
     })
+}
+
+fn read_browsed(kept: Vec<BrowsedProject>) -> Result<Parsed, String> {
+    let version = LaidVersion::V13;
+    let worktrees = kept.iter().map(KeptProject::worktrees_count).sum();
+    held_bounded(kept.len(), worktrees)?;
+    let (laid, dropped_ids) = browsers_dropped(kept)?;
+    let Parsed { projects, migrated } = read_laid(version, laid)?;
+    assert!(!migrated, "reading a laid file migrates nothing");
+    for id in &dropped_ids {
+        if projects.holds(*id) {
+            return Err(format!("the id {id} comes twice"));
+        }
+    }
+    Ok(Parsed {
+        projects,
+        migrated: !dropped_ids.is_empty(),
+    })
+}
+
+fn browsers_dropped(projects: Vec<BrowsedProject>) -> Result<(Vec<Current>, BTreeSet<Id>), String> {
+    let projects_count = projects.len();
+    let mut dropped_ids = BTreeSet::new();
+    let mut laid = Vec::with_capacity(projects_count);
+    for project in projects {
+        let KeptProject {
+            id,
+            name,
+            dir,
+            holds,
+        } = project;
+        let holds = match holds {
+            KeptHolds::Folder(own) => {
+                let KeptFolderWorktree {
+                    id,
+                    name,
+                    layout,
+                    used_millis,
+                } = own;
+                let layout = match layout {
+                    None => None,
+                    Some(layout) => without_browsers(layout, &mut dropped_ids)?,
+                };
+                KeptHolds::Folder(KeptFolderWorktree {
+                    id,
+                    name,
+                    layout,
+                    used_millis,
+                })
+            }
+            KeptHolds::Clone(rows) => {
+                let mut kept = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let KeptCloneWorktree {
+                        id,
+                        name,
+                        subfolder,
+                        layout,
+                        used_millis,
+                    } = row;
+                    let Some(layout) = without_browsers(layout, &mut dropped_ids)? else {
+                        let parsed_id: WorktreeId = id.parse()?;
+                        let _ = read_worktree(parsed_id, name.as_deref(), (), used_millis)?;
+                        Subfolder::parse(&subfolder)
+                            .map_err(|why| format!("worktree {parsed_id}: {why}"))?;
+                        if !dropped_ids.insert(parsed_id.id()) {
+                            return Err(format!("the id {} comes twice", parsed_id.id()));
+                        }
+                        continue;
+                    };
+                    kept.push(KeptCloneWorktree {
+                        id,
+                        name,
+                        subfolder,
+                        layout,
+                        used_millis,
+                    });
+                }
+                KeptHolds::Clone(kept)
+            }
+        };
+        laid.push(KeptProject {
+            id,
+            name,
+            dir,
+            holds,
+        });
+    }
+    assert_eq!(
+        laid.len(),
+        projects_count,
+        "dropping browsers keeps every project"
+    );
+    Ok((laid, dropped_ids))
+}
+
+enum Browsed {
+    Kept { id: ViewId, at: usize },
+    Browser(ViewId),
+}
+
+impl BrowsedNode {
+    fn unbrowsed(self) -> Result<KeptNode, KeptBrowser> {
+        match self {
+            BrowsedNode::Split(split) => Ok(KeptNode::Split(split)),
+            BrowsedNode::Terminal(terminal) => Ok(KeptNode::Terminal(terminal)),
+            BrowsedNode::Welcome(welcome) => Ok(KeptNode::Welcome(welcome)),
+            BrowsedNode::Review(review) => Ok(KeptNode::Review(review)),
+            BrowsedNode::Browser(browser) => Err(browser),
+        }
+    }
+}
+
+impl Leaf for Browsed {
+    fn id(&self) -> ViewId {
+        match self {
+            Browsed::Kept { id, .. } | Browsed::Browser(id) => *id,
+        }
+    }
+}
+
+fn without_browsers(
+    layout: BrowsedLayout,
+    dropped_ids: &mut BTreeSet<Id>,
+) -> Result<Option<KeptLayout>, String> {
+    let BrowsedLayout { shown, tree } = layout;
+    let nodes_count = tree.len();
+    let mut kept: Vec<Option<KeptNode>> = Vec::with_capacity(nodes_count);
+    let mut preorder = Vec::with_capacity(nodes_count);
+    for node in tree {
+        let node = match node.unbrowsed() {
+            Ok(node) => node,
+            Err(KeptBrowser { id, .. }) => {
+                preorder.push(Preordered::View(Browsed::Browser(id.parse()?)));
+                continue;
+            }
+        };
+        let leaf = match node {
+            KeptNode::Split(KeptSplit { towards, share }) => Preordered::Split {
+                towards: towards.read(),
+                share,
+            },
+            KeptNode::Terminal(KeptTerminal { id: ref view, .. })
+            | KeptNode::Welcome(KeptWelcome { id: ref view })
+            | KeptNode::Review(KeptReview { id: ref view }) => {
+                let id = view.parse()?;
+                let at = kept.len();
+                kept.push(Some(node));
+                Preordered::View(Browsed::Kept { id, at })
+            }
+        };
+        preorder.push(leaf);
+    }
+    let mut laid = Tree::of_preorder(preorder)?;
+    let browsers: BTreeSet<ViewId> = laid
+        .leaves()
+        .filter(|leaf| matches!(leaf, Browsed::Browser(_)))
+        .map(Leaf::id)
+        .collect();
+    assert!(
+        browsers.len() <= LAYOUT_VIEWS_MAX,
+        "a layout read holds at most {LAYOUT_VIEWS_MAX} browsers"
+    );
+    for &browser in &browsers {
+        if !dropped_ids.insert(browser.id()) {
+            return Err(format!("the id {browser} comes twice"));
+        }
+    }
+    for &browser in &browsers {
+        match laid.remove(browser) {
+            Removed::Out { gone, .. } => {
+                assert!(
+                    matches!(gone, Browsed::Browser(_)),
+                    "only browsers leave the tree"
+                );
+            }
+            Removed::Last => {
+                assert!(
+                    kept.is_empty(),
+                    "a tree whose last view is a browser kept none"
+                );
+                return Ok(None);
+            }
+        }
+    }
+    let tree: Vec<KeptNode> = laid
+        .preorder()
+        .into_iter()
+        .map(|node| match node {
+            Preordered::Split { towards, share } => KeptNode::Split(KeptSplit {
+                towards: KeptTowards::of(towards),
+                share,
+            }),
+            Preordered::View(Browsed::Kept { at, .. }) => {
+                kept[*at].take().expect("a kept view is laid once")
+            }
+            Preordered::View(Browsed::Browser(id)) => {
+                unreachable!("browser {id} left the tree")
+            }
+        })
+        .collect();
+    assert!(kept.iter().all(Option::is_none), "every kept view is laid");
+    assert_eq!(
+        tree.len(),
+        nodes_count - 2 * browsers.len(),
+        "each browser takes its split with it"
+    );
+    let shown = shown.unfocused_from(&browsers)?;
+    Ok(Some(KeptLayout { shown, tree }))
 }
 
 fn unopened_forgotten(projects: Vec<Unopened>) -> Result<(Vec<LaidBefore>, BTreeSet<Id>), String> {
@@ -597,6 +824,16 @@ fn unopened_forgotten(projects: Vec<Unopened>) -> Result<(Vec<LaidBefore>, BTree
     Ok((laid, dropped_ids))
 }
 
+fn held_bounded(projects: usize, worktrees: usize) -> Result<(), String> {
+    if projects > PROJECTS_MAX {
+        return Err(format!("it holds over {PROJECTS_MAX} projects"));
+    }
+    if worktrees > WORKTREES_MAX {
+        return Err(format!("it holds over {WORKTREES_MAX} worktrees"));
+    }
+    Ok(())
+}
+
 fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
     version: SchemaVersion,
     projects: usize,
@@ -605,12 +842,7 @@ fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
     let number = version.number();
     let laid = || worktrees().filter_map(|it| it.tree);
     let nodes = || laid().flatten();
-    if projects > PROJECTS_MAX {
-        return Err(format!("it holds over {PROJECTS_MAX} projects"));
-    }
-    if worktrees().count() > WORKTREES_MAX {
-        return Err(format!("it holds over {WORKTREES_MAX} worktrees"));
-    }
+    held_bounded(projects, worktrees().count())?;
     if nodes()
         .filter(|node| !matches!(node, KeptNode::Split(_)))
         .count()
@@ -637,9 +869,6 @@ fn bounded<'a, I: Iterator<Item = Counted<'a>>>(
     }
     if !version.allows_welcomes() && nodes().any(|it| matches!(it, KeptNode::Welcome(_))) {
         return Err(format!("it is of version {number}, which holds no welcome"));
-    }
-    if !version.allows_browsers() && nodes().any(|it| matches!(it, KeptNode::Browser(_))) {
-        return Err(format!("it is of version {number}, which holds no browser"));
     }
     if !version.allows_reviews() && nodes().any(|it| matches!(it, KeptNode::Review(_))) {
         return Err(format!("it is of version {number}, which holds no review"));
@@ -968,6 +1197,15 @@ trait CountedWorktree {
     fn counted(&self) -> Counted<'_>;
 }
 
+impl<F, C> KeptProject<F, C> {
+    fn worktrees_count(&self) -> usize {
+        match &self.holds {
+            KeptHolds::Folder(_) => 1,
+            KeptHolds::Clone(rows) => rows.len(),
+        }
+    }
+}
+
 impl<F: CountedWorktree, C: CountedWorktree> KeptProject<F, C> {
     fn counted(&self) -> impl Iterator<Item = Counted<'_>> {
         let (own, rows): (_, &[C]) = match &self.holds {
@@ -1225,16 +1463,6 @@ fn read_tree(tree: Vec<KeptNode>) -> Result<Vec<Preordered<View>>, String> {
         KeptNode::Welcome(KeptWelcome { id }) => {
             id.parse().map(|id| Preordered::View(View::Welcome(id)))
         }
-        KeptNode::Browser(KeptBrowser { id, url }) => {
-            let id = id.parse()?;
-            let why = |why: String| format!("browser {id}: {why}");
-            let url = url
-                .as_deref()
-                .map(BrowserUrl::parse)
-                .transpose()
-                .map_err(why)?;
-            Ok(Preordered::View(View::Browser(Browser::new(id, url))))
-        }
         KeptNode::Review(KeptReview { id }) => {
             id.parse().map(|id| Preordered::View(View::Review(id)))
         }
@@ -1272,10 +1500,6 @@ impl KeptLayout {
             Preordered::View(View::Welcome(id)) => {
                 KeptNode::Welcome(KeptWelcome { id: id.to_string() })
             }
-            Preordered::View(View::Browser(browser)) => KeptNode::Browser(KeptBrowser {
-                id: browser.id().to_string(),
-                url: browser.url().map(|url| url.as_str().to_owned()),
-            }),
             Preordered::View(View::Review(id)) => {
                 KeptNode::Review(KeptReview { id: id.to_string() })
             }
@@ -1288,6 +1512,31 @@ impl KeptLayout {
 }
 
 impl KeptShown {
+    fn unfocused_from(self, gone: &BTreeSet<ViewId>) -> Result<KeptShown, String> {
+        let is_gone = |id: &str| id.parse::<ViewId>().map(|it| gone.contains(&it));
+        let unfocused = match self {
+            KeptShown::Tabs { last: Some(last) } if is_gone(&last)? => {
+                KeptShown::Tabs { last: None }
+            }
+            KeptShown::Panes {
+                focus: Some(KeptFocus::Last(id) | KeptFocus::Full(id)),
+            } if is_gone(&id)? => KeptShown::Panes { focus: None },
+            kept => kept,
+        };
+        let focused = match &unfocused {
+            KeptShown::Tabs { last } => last.as_deref(),
+            KeptShown::Panes { focus: None } => None,
+            KeptShown::Panes {
+                focus: Some(KeptFocus::Last(id) | KeptFocus::Full(id)),
+            } => Some(id.as_str()),
+        };
+        assert!(
+            focused.is_none_or(|id| !is_gone(id).expect("a focus kept was read")),
+            "a layout is focused on no view gone"
+        );
+        Ok(unfocused)
+    }
+
     fn read(self) -> Result<Shape, String> {
         let view = |id: String| id.parse::<ViewId>();
         Ok(match self {
@@ -1583,7 +1832,7 @@ mod tests {
         };
         (projects, _) = projects.changed(change, None, &mut draw).unwrap();
         let want = r#"{
-  "version": 13,
+  "version": 14,
   "projects": [
     {
       "id": "0000000000000001",
@@ -1646,28 +1895,28 @@ mod tests {
 "#;
         assert_eq!(written(&projects), want);
         assert_eq!(parse(want), Ok(projects.clone()));
+        for laid in [13, 12] {
+            let laid = want.replace(r#""version": 14"#, &format!(r#""version": {laid}"#));
+            assert_eq!(parse(&laid), Ok(projects.clone()));
+        }
         assert_eq!(
-            parse(&want.replace(r#""version": 13"#, r#""version": 12"#)),
-            Ok(projects.clone())
-        );
-        assert_eq!(
-            parse(&want.replace(r#""version": 13"#, r#""version": 11"#)),
+            parse(&want.replace(r#""version": 14"#, r#""version": 11"#)),
             Ok(projects.clone())
         );
         let tabbed = "\n              \"shown\": {\n                \"tabs\": {}\n              },";
         let older = want.replace(tabbed, "");
         assert!(parse(&older).unwrap_err().contains("missing field `shown`"));
         for before in [7, 8, 9, 10] {
-            let before = older.replace(r#""version": 13"#, &format!(r#""version": {before}"#));
+            let before = older.replace(r#""version": 14"#, &format!(r#""version": {before}"#));
             assert_eq!(parse(&before), Ok(projects.clone()));
         }
-        let shown_before = want.replace(r#""version": 13"#, r#""version": 10"#);
+        let shown_before = want.replace(r#""version": 14"#, r#""version": 10"#);
         assert!(
             parse(&shown_before)
                 .unwrap_err()
                 .contains("unknown field `shown`")
         );
-        let viewed = older.replace(r#""version": 13"#, r#""version": 6"#);
+        let viewed = older.replace(r#""version": 14"#, r#""version": 6"#);
         assert_eq!(
             parse(&viewed.replace(r#""layout": {"#, r#""view": {"#)),
             Ok(projects.clone())
@@ -1677,7 +1926,7 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown field `layout`")
         );
-        let before = want.replace(r#""version": 13"#, r#""version": 5"#);
+        let before = want.replace(r#""version": 14"#, r#""version": 5"#);
         assert!(
             parse(&before)
                 .unwrap_err()
@@ -1693,7 +1942,7 @@ mod tests {
         let alone = |dir: &Dir| Ok(Some(Spot::in_folder(dir.clone(), None)));
         for before in [7, 8] {
             let version = format!(r#""version": {before}"#);
-            let before = with_unopened.replace(r#""version": 13"#, &version);
+            let before = with_unopened.replace(r#""version": 14"#, &version);
             let read = rooted_as(&before, alone).unwrap();
             assert_eq!(
                 read.projects, projects,
@@ -1703,7 +1952,7 @@ mod tests {
         }
         for since in [9, 10] {
             let version = format!(r#""version": {since}"#);
-            let missing = with_unopened.replace(r#""version": 13"#, &version);
+            let missing = with_unopened.replace(r#""version": 14"#, &version);
             let refused = parse(&missing).unwrap_err();
             assert!(
                 refused.contains("missing field `layout`"),
@@ -1713,7 +1962,7 @@ mod tests {
         let with_unopened_current = want.replace(r#""clone": ["#, unopened);
         for since in [11, 12, 13] {
             let version = format!(r#""version": {since}"#);
-            let missing = with_unopened_current.replace(r#""version": 13"#, &version);
+            let missing = with_unopened_current.replace(r#""version": 14"#, &version);
             let refused = parse(&missing).unwrap_err();
             assert!(
                 refused.contains("missing field `layout`"),
@@ -1793,7 +2042,7 @@ mod tests {
             })
             .unwrap();
         let want = r#"{
-  "version": 13,
+  "version": 14,
   "projects": [
     {
       "id": "0000000000000001",
@@ -1864,12 +2113,12 @@ mod tests {
 "#;
         assert_eq!(written(&projects), want);
         assert_eq!(parse(want), Ok(projects.clone()));
+        for laid in [13, 12] {
+            let laid = want.replace(r#""version": 14"#, &format!(r#""version": {laid}"#));
+            assert_eq!(parse(&laid), Ok(projects.clone()));
+        }
         assert_eq!(
-            parse(&want.replace(r#""version": 13"#, r#""version": 12"#)),
-            Ok(projects.clone())
-        );
-        assert_eq!(
-            parse(&want.replace(r#""version": 13"#, r#""version": 11"#)),
+            parse(&want.replace(r#""version": 14"#, r#""version": 11"#)),
             Ok(projects.clone())
         );
         let (_, top) = projects.find(worktree).unwrap();
@@ -1909,13 +2158,13 @@ mod tests {
         let older = want.replace(&shown, &format!("{vim_full},"));
         for before in [7, 8, 9, 10] {
             let version = format!(r#""version": {before}"#);
-            let older = older.replace(r#""version": 13"#, &version);
+            let older = older.replace(r#""version": 14"#, &version);
             assert_eq!(
                 parse(&older),
                 Ok(as_tabs.clone()),
                 "an older file shows tabs"
             );
-            let refused = parse(&want.replace(r#""version": 13"#, &version)).unwrap_err();
+            let refused = parse(&want.replace(r#""version": 14"#, &version)).unwrap_err();
             assert!(
                 refused.contains("unknown field `shown`"),
                 "an older file shows no panes"
@@ -1943,7 +2192,7 @@ mod tests {
         let older_focus = r#""last_focus": "0000000000000003""#;
         let older_both = format!("{vim_full},\n              {older_focus}");
         let older_both = older.replace(vim_full, &older_both);
-        let older_both = older_both.replace(r#""version": 13"#, r#""version": 10"#);
+        let older_both = older_both.replace(r#""version": 14"#, r#""version": 10"#);
         let refused = parse(&older_both).unwrap_err();
         assert!(
             refused.contains("and so is focused on no other view"),
@@ -1954,11 +2203,11 @@ mod tests {
             let version = format!(r#""version": {before}"#);
             let refused = format!("it is of version {before}, which keeps no last focus");
             assert_eq!(
-                parse(&older_on_shell.replace(r#""version": 13"#, &version)),
+                parse(&older_on_shell.replace(r#""version": 14"#, &version)),
                 Err(refused)
             );
         }
-        let viewed = older.replace(r#""version": 13"#, r#""version": 6"#);
+        let viewed = older.replace(r#""version": 14"#, r#""version": 6"#);
         assert_eq!(
             parse(&viewed.replace(r#""layout": {"#, r#""view": {"#)),
             Ok(as_tabs)
@@ -2023,39 +2272,145 @@ mod tests {
         assert_eq!(parse(&text(11)), Err(refused.to_owned()));
     }
 
+    fn kept_of(version: u32, holds: &str) -> String {
+        format!(
+            r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
+            "dir": "/a", "holds": {holds}}}]}}"#
+        )
+    }
+
+    fn row_of(id: u64, at: &str, shown: &str, tree: &[&str]) -> String {
+        let tree = tree.join(", ");
+        format!(
+            r#"{{"id": "{id:016x}", "worktree": "{at}", "layout": {{"shown": {shown},
+            "tree": [{tree}]}}}}"#
+        )
+    }
+
+    fn clone_of_rows(rows: &[String]) -> String {
+        format!(r#"{{"clone": [{}]}}"#, rows.join(", "))
+    }
+
+    const SPLIT: &str = r#"{"split": {"towards": "right", "share": 500000}}"#;
+
+    fn shell(id: u64, folder: &str) -> String {
+        format!(r#"{{"terminal": {{"id": "{id:016x}", "folder": "{folder}", "runs": "shell"}}}}"#)
+    }
+
+    fn browser(id: u64) -> String {
+        format!(r#"{{"browser": {{"id": "{id:016x}", "url": "https://example.com/pr/1"}}}}"#)
+    }
+
+    fn unrooted(text: &str) -> Result<Parsed, String> {
+        rooted_as(text, |_| panic!("a laid file asks git nothing"))
+    }
+
     #[test]
-    fn a_browser_view_is_kept_with_its_url_and_only_from_version_13() {
-        let text = |version: u32| {
-            format!(
-                r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
-                "dir": "/a", "holds": {{"clone": [{{"id": "0000000000000002", "worktree": "b",
-                "layout": {{"shown": {{"tabs": {{}}}}, "tree": [
-                {{"split": {{"towards": "right", "share": 500000}}}},
-                {{"browser": {{"id": "0000000000000003", "url": "https://example.com/pr/1"}}}},
-                {{"browser": {{"id": "0000000000000004"}}}}]}}}}]}}}}]}}"#
-            )
+    fn a_version_13_file_drops_its_browsers_and_keeps_their_neighbours() {
+        let rows = [
+            row_of(
+                2,
+                "b",
+                r#"{"panes": {"focus": {"last": "0000000000000004"}}}"#,
+                &[SPLIT, &shell(3, "/a/b"), &browser(4)],
+            ),
+            row_of(
+                5,
+                "c",
+                r#"{"tabs": {"last": "0000000000000006"}}"#,
+                &[&browser(6)],
+            ),
+            row_of(
+                7,
+                "d",
+                r#"{"tabs": {"last": "0000000000000008"}}"#,
+                &[
+                    SPLIT,
+                    SPLIT,
+                    &browser(8),
+                    &shell(9, "/a/d"),
+                    &shell(10, "/a/d"),
+                ],
+            ),
+        ];
+        let Parsed { projects, migrated } = unrooted(&kept_of(13, &clone_of_rows(&rows))).unwrap();
+        assert!(migrated, "a file that held browsers is written anew");
+        let view = |id: u64| ViewId::of(id).unwrap();
+        let worktree = |id: u64| projects.find(WorktreeId::of(id).unwrap()).map(|(_, it)| it);
+        let views = |id: u64| -> Vec<ViewId> {
+            let held = worktree(id).unwrap().layout().views();
+            held.map(super::super::layout::Leaf::id).collect()
         };
-        let projects = parse(&text(13)).unwrap();
-        let (_, worktree) = projects.find(WorktreeId::of(2).unwrap()).unwrap();
-        let views: Vec<&View> = worktree.layout().views().collect();
-        let expected_url = BrowserUrl::parse("https://example.com/pr/1").unwrap();
         assert_eq!(
-            views,
-            [
-                &View::Browser(Browser::new(ViewId::of(3).unwrap(), Some(expected_url))),
-                &View::Browser(Browser::new(ViewId::of(4).unwrap(), None)),
-            ]
+            views(2),
+            [view(3)],
+            "the browser's split gives way to its neighbour"
         );
-        let serialized = written(&projects);
-        assert_eq!(parse(&serialized), Ok(projects.clone()));
-        assert!(serialized.contains(r#""browser": {"#));
-        assert!(serialized.contains(r#""url": "https://example.com/pr/1""#));
-        let refused = "it is of version 12, which holds no browser";
-        assert_eq!(parse(&text(12)), Err(refused.to_owned()));
-        let about_blank = text(13).replace("https://example.com/pr/1", "about:blank");
         assert!(
-            parse(&about_blank).is_err(),
-            "about:blank is not stored; Start Page is omitted"
+            worktree(5).is_none(),
+            "a clone worktree that held only a browser is no longer open"
+        );
+        assert_eq!(views(7), [view(9), view(10)]);
+        let rewritten = written(&projects);
+        assert!(!rewritten.contains("browser"), "{rewritten}");
+        assert!(rewritten.contains(r#""version": 14"#), "{rewritten}");
+        assert_eq!(parse(&rewritten), Ok(projects.clone()));
+
+        let unbrowsed = row_of(2, "b", r#"{"tabs": {}}"#, &[&shell(3, "/a/b")]);
+        let unbrowsed = kept_of(13, &clone_of_rows(&[unbrowsed]));
+        assert!(!unrooted(&unbrowsed).unwrap().migrated);
+    }
+
+    #[test]
+    fn a_folder_that_held_only_a_browser_keeps_its_worktree_with_no_layout() {
+        let holds = r#"{"folder": {"id": "0000000000000002", "layout": {"shown": {"tabs": {}},
+            "tree": [{"browser": {"id": "0000000000000003"}}]}}}"#;
+        let projects = parse(&kept_of(13, holds)).unwrap();
+        let (_, worktree) = projects.find(WorktreeId::of(2).unwrap()).unwrap();
+        assert_eq!(worktree.layout().views().count(), 0);
+        assert!(!written(&projects).contains("layout"));
+    }
+
+    #[test]
+    fn browsers_are_read_only_from_version_13_and_their_ids_stay_unique() {
+        let browsed = row_of(
+            2,
+            "b",
+            r#"{"tabs": {}}"#,
+            &[SPLIT, &shell(3, "/a/b"), &browser(4)],
+        );
+        let browsed = clone_of_rows(&[browsed]);
+        for version in [12, 14] {
+            let refused = parse(&kept_of(version, &browsed)).unwrap_err();
+            assert!(
+                refused.contains("unknown variant `browser`"),
+                "version {version}: {refused}"
+            );
+        }
+        let twice = row_of(
+            2,
+            "b",
+            r#"{"tabs": {}}"#,
+            &[SPLIT, &shell(4, "/a/b"), &browser(4)],
+        );
+        assert_eq!(
+            parse(&kept_of(13, &clone_of_rows(&[twice]))),
+            Err("a layout holds a terminal twice".to_owned())
+        );
+        let as_worktree = row_of(
+            2,
+            "b",
+            r#"{"tabs": {}}"#,
+            &[SPLIT, &shell(3, "/a/b"), &browser(2)],
+        );
+        assert_eq!(
+            parse(&kept_of(13, &clone_of_rows(&[as_worktree]))),
+            Err("the id 0000000000000002 comes twice".to_owned())
+        );
+        let unhalved = row_of(2, "b", r#"{"tabs": {}}"#, &[SPLIT, &browser(4)]);
+        assert_eq!(
+            parse(&kept_of(13, &clone_of_rows(&[unhalved]))),
+            Err("a split of a layout lacks a half".to_owned())
         );
     }
 

@@ -239,14 +239,6 @@ fn commands_of(held: &mut Held) -> Vec<Vec<Option<String>>> {
         };
         for worktree in worktrees {
             let terminals = std::mem::take(&mut worktree.terminals);
-            let views = std::mem::take(&mut worktree.views)
-                .expect("luned populates views")
-                .items;
-            assert_eq!(
-                views.len(),
-                terminals.len(),
-                "each terminal is also listed as a view"
-            );
             commands.push(terminals.into_iter().map(|it| it.command).collect());
         }
     }
@@ -291,7 +283,6 @@ fn projects_and_worktrees_are_watched_and_come_back_when_luned_starts_again() {
                         folder: text(&clone.join("main")),
                         seen: Some(Seen::Stage(Stage::Working.into())),
                         terminals: Vec::new(),
-                        views: None,
                         used_at: None,
                         arranged: Some(api::Arrangement::Tabs.into()),
                         flow: None,
@@ -313,7 +304,6 @@ fn projects_and_worktrees_are_watched_and_come_back_when_luned_starts_again() {
                     folder: text(&vault),
                     seen: Some(Seen::Stage(Stage::NoBranch.into())),
                     terminals: Vec::new(),
-                    views: None,
                     used_at: None,
                     arranged: None,
                     flow: None,
@@ -508,7 +498,6 @@ fn a_clone_s_worktrees_made_or_removed_outside_lune_are_listed_unopened_on_the_s
     let closing = Change::CloseWorktree(CloseWorktree {
         worktree: made,
         seen,
-        seen_browsers: None,
     });
     assert_eq!(asked(&host, closing).unwrap(), None);
     eventually("closed, it is offered no more", || {
@@ -602,7 +591,7 @@ fn an_old_file_forgets_the_worktrees_it_kept_with_no_view_and_is_written_again()
     );
     let written = fs::read_to_string(&file).unwrap();
     assert!(
-        written.starts_with("{\n  \"version\": 13,"),
+        written.starts_with("{\n  \"version\": 14,"),
         "written at once: {written}"
     );
     assert!(!written.contains("\"old\""), "{written}");
@@ -795,11 +784,11 @@ fn a_projects_file_luned_cannot_read_is_left_as_it_is_and_no_change_is_kept() {
     let host = Host::new();
     let file = kept(&host);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let newer = "{\"version\": 14, \"projects\": [], \"views\": []}\n";
+    let newer = "{\"version\": 15, \"projects\": [], \"views\": []}\n";
     fs::write(&file, newer).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let mut daemon = start(host.vars()).unwrap();
-    let unread = "of version 14, and this luned reads only 1 to 13";
+    let unread = "of version 15, and this luned reads only 1 to 14";
     daemon.says("luned says it cannot read the file", |line| {
         line.contains(unread)
     });
@@ -1058,7 +1047,6 @@ fn a_start_or_a_pull_on_another_machine_finds_its_project_through_a_link_there()
     let close = Change::CloseWorktree(CloseWorktree {
         worktree: 1,
         seen: Vec::new(),
-        seen_browsers: None,
     });
     let unsent = answered_on(&here, Some("nowhere"), close).unwrap_err();
     let unreached = Unchanged::Refused("luned does not reach nowhere now".to_owned());

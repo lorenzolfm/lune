@@ -10,8 +10,8 @@ and on the others you watch, and what the agent in each terminal is doing.
   worktrees, or a plain folder, whose one worktree is the folder itself.
 - A **worktree** has a row in the sidebar once you open it. Its **terminals** are
   terminals of `lune-mux`, lune's own multiplexer, each running a shell or an
-  agent (Claude Code, pi, Antigravity or Codex); a worktree can also hold
-  embedded browser views and diff review views.
+  agent (Claude Code, pi, Antigravity or Codex); a worktree can also hold diff
+  review views.
 - **luned**, lune's daemon, keeps the projects, their worktrees and their
   terminals, and watches the agents in them. It outlives `lune`, so the shells
   and agents keep running when you close it.
@@ -61,7 +61,7 @@ lune --help          # every command
 terminal. `Alt a` (or `m` in the sidebar) opens the which-key command menu, and
 `Super k` opens the two-step command palette — both share the same domain-first
 commands (`Terminal`, `Worktree`, `Project`, `Ship`, `Review`, `Ask`, `Issue`,
-`Agent`, `Browser`, `Brief`, `Machine`, `Git`, `Voice`, `Layout`, `Log`, `Quit`).
+`Agent`, `Brief`, `Machine`, `Git`, `Voice`, `Layout`, `Log`, `Quit`).
 `Super j`, `Super o`, and `Ctrl b` jump directly to worktrees, projects, and
 agents.
 

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    Arranged, BrowserUrl, LAYOUT_VIEWS_MAX, Opens, ProjectId, Size, ViewId, WorktreeId,
+    Arranged, LAYOUT_VIEWS_MAX, Opens, ProjectId, Size, ViewId, WorktreeId,
 };
 use luned::folder;
 use luned::log;
@@ -23,15 +23,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr as _;
 
-use crate::answers::{CellPixels, Colours};
 use crate::attached::{
     Applied, Clean, Pointer, Screen, Selection, Spot, TAB_BAR_ROWS, TAB_PAD, TabSpan, below_bar,
     border, draw_screen, draw_tab_spans, key_said, link, mouse_said, on_views, screen_rect,
     selects, span_under, spot_in, tab_columns_max, tab_spans, tab_spans_capped, text, within,
 };
 use crate::copied::Excerpt;
-use crate::desktop;
-use crate::embedded::{self, Browsers, Desired, Outcome, PointerShape, Shown};
 use crate::host::{Event, Events, NO_LUNED, RuntimeFolder};
 use crate::machines::Machine;
 use crate::menu;
@@ -53,27 +50,12 @@ const UNTITLED: &str = "terminal";
 
 const WELCOME_TAB: &str = "welcome";
 
-const BROWSER_TAB: &str = "browser";
-
 const WELCOME: [&str; 4] = [
     "Welcome",
     "",
     "This view runs no terminal.",
     "d d  close it   Ctrl hjkl  another view",
 ];
-
-const BROWSER_UNSUPPORTED_TERMINAL: &str = "This terminal does not support Kitty graphics.";
-
-const BROWSER_UNSUPPORTED_SSH: &str = "Inline browser graphics are unavailable over SSH.";
-
-const BROWSER_LIMIT_REACHED: &str =
-    "At the limit of inline browsers; close another to render this one.";
-
-const BROWSER_FALLBACK_HELP: &str =
-    "o  open in OS browser   y  copy URL   d d  close it   Ctrl hjkl  another view";
-
-const BROWSER_RETRY_HELP: &str =
-    "r  retry   o  open in OS browser   y  copy URL   d d  close it   Ctrl hjkl  another view";
 
 const PHONE_TITLE: &str = "Phone";
 
@@ -125,10 +107,6 @@ pub enum FocusedView {
         id: ViewId,
         key: Option<TerminalKey>,
     },
-    Browser {
-        id: ViewId,
-        title: Option<String>,
-    },
     Welcome,
     Review {
         title: String,
@@ -154,12 +132,6 @@ enum Moused {
     Focus(ViewId),
     TakeBack(ViewId),
     Sent(TerminalKey, api::Mouse),
-    Browser {
-        view: ViewId,
-        mouse: MouseEvent,
-        column: u16,
-        row: u16,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +148,6 @@ pub enum Heeded {
     Sent(WorktreeId),
     Note(String),
     Copy(Excerpt),
-    OpenOsBrowser(BrowserUrl),
     Emptied,
     Forgotten(String),
     Lost(String),
@@ -438,26 +409,6 @@ impl Layout {
                 .is_some_and(|view| view.found == Found::Welcome)
     }
 
-    fn browses(&self) -> bool {
-        self.awaiting.is_none()
-            && self
-                .laid()
-                .and_then(Laid::focused)
-                .is_some_and(|view| matches!(view.found, Found::Browser { .. }))
-    }
-
-    fn focused_browser(&self) -> Option<(ViewId, Option<&BrowserUrl>, Rect)> {
-        if self.awaiting.is_some() {
-            return None;
-        }
-        let (view, placed) = self.laid()?.focused_at()?;
-        let Found::Browser { url } = &view.found else {
-            return None;
-        };
-        let inner = screen_rect(view_rect(Rect::default(), placed));
-        Some((view.id, url.as_ref(), inner))
-    }
-
     fn reviews(&self) -> bool {
         self.awaiting.is_none()
             && self
@@ -476,12 +427,10 @@ impl Layout {
 
     fn closes(&mut self, key: &KeyEvent, input: u64) -> Option<ViewId> {
         assert!(
-            self.welcomes() || self.browses() || self.reviews(),
-            "only a welcome, browser, or review view is closed by its keys"
+            self.welcomes() || self.reviews(),
+            "only a welcome or review view is closed by its keys"
         );
-        let focused = self
-            .focused()
-            .expect("a welcome, browser, or review view is focused");
+        let focused = self.focused().expect("a welcome or review view is focused");
         let closing = std::mem::replace(&mut self.closing, Closing::Unarmed);
         let pressed = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         if !pressed || key.code != KeyCode::Char(CLOSE) {
@@ -533,12 +482,9 @@ impl Layout {
     fn phone_held_size(&self, view: &View) -> Option<Size> {
         match view.found {
             Found::Key { key, phone_size } if Some(key) != self.runs_in => phone_size,
-            Found::Key { .. }
-            | Found::Lost
-            | Found::Looking
-            | Found::Welcome
-            | Found::Browser { .. }
-            | Found::Review => None,
+            Found::Key { .. } | Found::Lost | Found::Looking | Found::Welcome | Found::Review => {
+                None
+            }
         }
     }
 
@@ -563,11 +509,7 @@ impl Layout {
                 phone_size: None,
             } if Some(*key) != self.runs_in => Typing::Into(*key),
             Found::Looking => Typing::Later,
-            Found::Key { .. }
-            | Found::Lost
-            | Found::Welcome
-            | Found::Browser { .. }
-            | Found::Review => Typing::Never,
+            Found::Key { .. } | Found::Lost | Found::Welcome | Found::Review => Typing::Never,
         }
     }
 
@@ -840,7 +782,7 @@ impl Layout {
         tabs.map(|tab| (tab.worktree, tab.name.as_str()))
     }
 
-    fn view_tabs(&self, outer: Rect, browsers: Option<&Browsers>) -> Vec<TabSpan<ViewId>> {
+    fn view_tabs(&self, outer: Rect) -> Vec<TabSpan<ViewId>> {
         let Some(laid) = self.laid().filter(|laid| laid.shows() == Some(Shows::Tabs)) else {
             return Vec::new();
         };
@@ -854,7 +796,7 @@ impl Layout {
             .id;
         let named: Vec<(ViewId, String)> = laid
             .in_order()
-            .map(|view| (view.id, self.view_title(view, browsers)))
+            .map(|view| (view.id, self.view_title(view)))
             .collect();
         let named_refs: Vec<(ViewId, &str)> = named
             .iter()
@@ -869,13 +811,8 @@ impl Layout {
         drawn.expect("the focused tab is drawn on a border of a column or more")
     }
 
-    fn view_title(&self, view: &View, browsers: Option<&Browsers>) -> String {
+    fn view_title(&self, view: &View) -> String {
         match &view.found {
-            Found::Browser { url } => browsers
-                .and_then(|browsers| browsers.title(view.id))
-                .or_else(|| url.as_ref().map(BrowserUrl::short))
-                .unwrap_or(BROWSER_TAB)
-                .to_owned(),
             Found::Welcome => WELCOME_TAB.to_owned(),
             Found::Review => self
                 .titles
@@ -897,24 +834,18 @@ impl Layout {
         }
     }
 
-    fn tab_under(&self, at: Position, browsers: Option<&Browsers>) -> Option<ViewId> {
+    fn tab_under(&self, at: Position) -> Option<ViewId> {
         let (_, placed) = self.laid()?.focused_at()?;
         let outer = view_rect(Rect::default(), placed);
         if at.y == outer.y {
             let column = at.x.checked_sub(outer.x)?.checked_sub(1)?;
-            span_under(&self.view_tabs(outer, browsers), column)
+            span_under(&self.view_tabs(outer), column)
         } else {
             None
         }
     }
 
-    fn moused(
-        &mut self,
-        mouse: MouseEvent,
-        at: Spot,
-        width: u16,
-        browsers: Option<&Browsers>,
-    ) -> Moused {
+    fn moused(&mut self, mouse: MouseEvent, at: Spot, width: u16) -> Moused {
         let down = matches!(mouse.kind, MouseEventKind::Down(_));
         if self.pointer == Pointer::Sending {
             if !down {
@@ -930,7 +861,7 @@ impl Layout {
                 Some(_) | None => Moused::Nothing,
             };
         };
-        let under = self.tab_under(spot, browsers).or_else(|| {
+        let under = self.tab_under(spot).or_else(|| {
             let drawn = self.drawn().into_iter();
             let mut under =
                 drawn.filter(|(_, placed)| view_rect(Rect::default(), *placed).contains(spot));
@@ -971,43 +902,6 @@ impl Layout {
 
     fn sent(&mut self, mouse: MouseEvent, at: Position) -> Moused {
         let sending = self.pointer == Pointer::Sending;
-        if let Some((view, _, inner)) = self.focused_browser()
-            && !inner.is_empty()
-        {
-            let inside = inner.contains(at);
-            let sends = match mouse.kind {
-                MouseEventKind::Down(_) => {
-                    self.pointer = if inside {
-                        Pointer::Sending
-                    } else {
-                        Pointer::Free
-                    };
-                    inside
-                }
-                MouseEventKind::Drag(_) => sending,
-                MouseEventKind::Up(_) => {
-                    if sending {
-                        self.pointer = Pointer::Free;
-                    }
-                    sending
-                }
-                MouseEventKind::Moved
-                | MouseEventKind::ScrollUp
-                | MouseEventKind::ScrollDown
-                | MouseEventKind::ScrollLeft
-                | MouseEventKind::ScrollRight => inside,
-            };
-            if sends {
-                let spot = spot_in(inner, at);
-                return Moused::Browser {
-                    view,
-                    mouse,
-                    column: spot.column,
-                    row: spot.row,
-                };
-            }
-            return Moused::Nothing;
-        }
         let Some((inner, key, _)) = self.focused_screen() else {
             if sending {
                 self.pointer = Pointer::Free;
@@ -1118,7 +1012,6 @@ impl Layout {
         &mut self,
         clean: Clean<'_>,
         hover: Option<Spot>,
-        browsers: Option<&Browsers>,
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
     ) -> (Option<Position>, Vec<RibbonOverlay>) {
         let (buffer, area) = clean.into_buffer();
@@ -1168,13 +1061,8 @@ impl Layout {
             } else {
                 Style::new().fg(moonlight::MUTE)
             };
-            let tabs = self.view_tabs(outer, browsers);
+            let tabs = self.view_tabs(outer);
             let titled = match &view_found {
-                Found::Browser { url } => browsers
-                    .and_then(|browsers| browsers.title(view_id))
-                    .or_else(|| url.as_ref().map(BrowserUrl::short))
-                    .unwrap_or(BROWSER_TAB)
-                    .to_owned(),
                 Found::Review => self
                     .titles
                     .get(&view_id)
@@ -1217,10 +1105,6 @@ impl Layout {
                     for (line, y) in WELCOME.iter().zip(seen.top()..seen.bottom()) {
                         buffer.set_stringn(seen.x, y, line, usize::from(seen.width), style);
                     }
-                    continue;
-                }
-                Found::Browser { url } => {
-                    draw_browser(buffer, seen, view_id, url.as_ref(), mine, colour, browsers);
                     continue;
                 }
                 Found::Review => {
@@ -1336,101 +1220,6 @@ fn draw_view_tabs(
         }
         buffer.set_line(x, outer.y, &said, lit.width);
     }
-}
-
-fn paint_lines(buffer: &mut Buffer, seen: Rect, lines: &[(&str, Style)]) {
-    assert!(
-        (1..=8).contains(&lines.len()),
-        "browser status panel paints 1 to 8 lines"
-    );
-    for (&(line, style), y) in lines.iter().zip(seen.top()..seen.bottom()) {
-        buffer.set_stringn(seen.x, y, line, usize::from(seen.width), style);
-    }
-}
-
-fn draw_browser(
-    buffer: &mut Buffer,
-    seen: Rect,
-    view: ViewId,
-    url: Option<&BrowserUrl>,
-    mine: bool,
-    colour: Color,
-    browsers: Option<&Browsers>,
-) {
-    assert!(!seen.is_empty(), "drawn browser rect is non-empty");
-    let url_line = url.map_or("Start page", BrowserUrl::as_str);
-    let accent = Style::new().fg(if mine { colour } else { moonlight::MUTE });
-    let text_style = Style::new().fg(moonlight::TEXT);
-    let dim = Style::new().fg(moonlight::MUTE);
-    if let Some(browsers) = browsers
-        && browsers.supported()
-    {
-        match browsers.draw(view, buffer, seen) {
-            Shown::Live => return,
-            Shown::Starting => {
-                paint_lines(
-                    buffer,
-                    seen,
-                    &[
-                        ("Starting browser…", accent),
-                        ("", dim),
-                        (url_line, text_style),
-                    ],
-                );
-                return;
-            }
-            Shown::AtLimit => {
-                paint_lines(
-                    buffer,
-                    seen,
-                    &[
-                        ("Browser", accent),
-                        ("", dim),
-                        (url_line, text_style),
-                        ("", dim),
-                        (BROWSER_LIMIT_REACHED, dim),
-                        ("", dim),
-                        (BROWSER_FALLBACK_HELP, dim),
-                    ],
-                );
-                return;
-            }
-            Shown::Failed(why) => {
-                paint_lines(
-                    buffer,
-                    seen,
-                    &[
-                        ("Browser", accent),
-                        ("", dim),
-                        (url_line, text_style),
-                        ("", dim),
-                        (why, dim),
-                        ("", dim),
-                        (BROWSER_RETRY_HELP, dim),
-                    ],
-                );
-                return;
-            }
-        }
-    }
-    let why = if desktop::elsewhere() {
-        BROWSER_UNSUPPORTED_SSH
-    } else {
-        BROWSER_UNSUPPORTED_TERMINAL
-    };
-    paint_lines(
-        buffer,
-        seen,
-        &[
-            ("Browser", accent),
-            ("", dim),
-            (url_line, text_style),
-            ("", dim),
-            (why, dim),
-            ("", dim),
-            (BROWSER_FALLBACK_HELP, dim),
-        ],
-    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1711,8 +1500,6 @@ pub struct Viewed {
     greeting: Greeting,
     runs_in_here: Option<TerminalKey>,
     layout: Layout,
-    browsers: Browsers,
-    window_focused: bool,
     watcher: Option<Watcher>,
     watchers: u64,
     watched_at: Option<Instant>,
@@ -1731,11 +1518,9 @@ impl Viewed {
         size: Size,
         greeting: Greeting,
         runs_in_here: Option<TerminalKey>,
-        browser_config: embedded::Config,
         events: &Events,
     ) -> (Viewed, Result<(), String>) {
         let runs_in = where_on(&machine, runs_in_here).runs_in();
-        let browsers = Browsers::new(number, browser_config, events.clone());
         let mut viewed = Viewed {
             number,
             folder,
@@ -1747,8 +1532,6 @@ impl Viewed {
             greeting,
             runs_in_here,
             layout: Layout::new(worktree, runs_in),
-            browsers,
-            window_focused: true,
             watcher: None,
             watchers: 0,
             unwatched_why: None,
@@ -1781,25 +1564,7 @@ impl Viewed {
         let again = self.laid_in == Some(worktree);
         let show = luned::show(opened, self.at(), worktree, self.size, again, told);
         self.show = ShowStream::Connecting(show);
-        if self.machine == Machine::Local {
-            for (view, tty) in self.browsers.active_ttys() {
-                self.ask(LayoutAsked::BrowserTty {
-                    view,
-                    tty: Some(tty),
-                });
-            }
-        }
         Ok(())
-    }
-
-    fn flush_browser_ttys(&mut self) {
-        let changes = self.browsers.drain_tty_changes();
-        if self.machine != Machine::Local {
-            return;
-        }
-        for (view, tty) in changes {
-            self.ask(LayoutAsked::BrowserTty { view, tty });
-        }
     }
 
     #[must_use]
@@ -1839,119 +1604,6 @@ impl Viewed {
         self.layout.welcomes()
     }
 
-    pub fn browser(&mut self, view: ViewId, heard: embedded::Heard) -> Heeded {
-        let failed = matches!(heard, embedded::Heard::Exited(embedded::Exit::Failed(_)));
-        let title_before = self.browsers.title(view).map(str::to_owned);
-        let pointer_before = self.browsers.pointer(view).cloned();
-        let outcome = self.browsers.heard(view, heard);
-        self.flush_browser_ttys();
-        match outcome {
-            Some(Outcome::Copy(text)) => Excerpt::of(text).map_or(Heeded::Quiet, Heeded::Copy),
-            Some(Outcome::Navigated { view, url }) => {
-                self.ask(LayoutAsked::Navigate { view, url });
-                Heeded::Quiet
-            }
-            Some(Outcome::Close(view)) => {
-                self.ask_focus(FocusAsked::Close(view));
-                Heeded::Changed
-            }
-            None => {
-                let changed = failed
-                    || self.browsers.has_pending_graphics()
-                    || self.browsers.title(view) != title_before.as_deref()
-                    || self.browsers.pointer(view) != pointer_before.as_ref();
-                if changed {
-                    Heeded::Changed
-                } else {
-                    Heeded::Quiet
-                }
-            }
-        }
-    }
-
-    pub fn colours(&mut self, colours: Colours) {
-        self.browsers.colours(colours);
-        self.flush_browser_ttys();
-        assert_eq!(self.browsers.config().colours, colours);
-    }
-
-    pub fn cell_resized(&mut self, cell: CellPixels) {
-        self.browsers.cell_resized(cell);
-        self.flush_browser_ttys();
-        assert_eq!(self.browsers.config().cell, cell);
-    }
-
-    #[must_use]
-    pub fn has_pending_graphics(&self) -> bool {
-        self.browsers.has_pending_graphics()
-    }
-
-    pub fn drain_graphics(&mut self) -> Vec<u8> {
-        self.browsers.drain_graphics()
-    }
-
-    pub fn drain_all_deletes(&mut self) -> Vec<u8> {
-        self.browsers.drain_all_deletes()
-    }
-
-    #[must_use]
-    pub fn pointer_shape(&self, hover: Option<Spot>) -> Option<&PointerShape> {
-        let at = on_views(hover?)?;
-        for (view, placed) in self.layout.drawn() {
-            if !matches!(view.found, Found::Browser { .. }) {
-                continue;
-            }
-            let inner = screen_rect(view_rect(Rect::default(), placed));
-            if inner.contains(at) {
-                return self.browsers.pointer(view.id);
-            }
-        }
-        None
-    }
-
-    fn sync_browsers(&mut self) {
-        let Some(laid) = self.layout.laid() else {
-            self.browsers.clear();
-            self.flush_browser_ttys();
-            return;
-        };
-        let drawn: BTreeMap<ViewId, Placed> = laid
-            .drawn()
-            .into_iter()
-            .map(|(view, placed)| (view.id, placed))
-            .collect();
-        let desired: Vec<Desired<'_>> = laid
-            .in_order()
-            .filter_map(|view| {
-                let Found::Browser { url } = &view.found else {
-                    return None;
-                };
-                let (placed, visible) = match drawn.get(&view.id) {
-                    Some(&placed) => (placed, true),
-                    None => (view.rect, false),
-                };
-                let inner = screen_rect(view_rect(Rect::default(), placed));
-                Some(Desired {
-                    view: view.id,
-                    url: url.as_ref(),
-                    inner,
-                    visible,
-                })
-            })
-            .collect();
-        assert!(
-            desired.len() <= lune_domain::projects::LAYOUT_VIEWS_MAX,
-            "desired browsers stay within LAYOUT_VIEWS_MAX"
-        );
-        self.browsers.sync(
-            &self.machine,
-            &desired,
-            laid.focused().map(|view| view.id),
-            self.window_focused,
-        );
-        self.flush_browser_ttys();
-    }
-
     pub fn reviews(&self) -> bool {
         self.layout.reviews()
     }
@@ -1976,13 +1628,9 @@ impl Viewed {
                 id: view.id,
                 key: None,
             },
-            Found::Browser { .. } => FocusedView::Browser {
-                id: view.id,
-                title: self.browsers.title(view.id).map(str::to_owned),
-            },
             Found::Welcome => FocusedView::Welcome,
             Found::Review => FocusedView::Review {
-                title: self.layout.view_title(view, Some(&self.browsers)),
+                title: self.layout.view_title(view),
             },
         })
     }
@@ -2035,7 +1683,6 @@ impl Viewed {
                     }
                 }
                 self.watch();
-                self.sync_browsers();
                 self.send_unsent();
                 let became_live = !was_live && self.show.is_live();
                 match (emptied, followed, laid_changed || became_live) {
@@ -2070,7 +1717,6 @@ impl Viewed {
                     return Heeded::Quiet;
                 }
                 self.watch();
-                self.sync_browsers();
                 Heeded::Emptied
             }
             Heard::Refused { why, heard } => {
@@ -2231,7 +1877,6 @@ impl Viewed {
             FocusAsked::Go(_)
             | FocusAsked::Open { .. }
             | FocusAsked::Welcome
-            | FocusAsked::Browser(_)
             | FocusAsked::Review
             | FocusAsked::Close(_)
             | FocusAsked::Focus(_) => None,
@@ -2277,36 +1922,24 @@ impl Viewed {
         self.layout.crossed_edge(Instant::now());
     }
 
-    pub fn go(&mut self, on: &Machine, worktree: WorktreeId) -> (Vec<u8>, Result<(), String>) {
+    pub fn go(&mut self, on: &Machine, worktree: WorktreeId) -> Result<(), String> {
         if *on != self.machine {
-            let deletes = self.browsers.drain_all_deletes();
             let (number, folder, on) = (self.number + 1, self.folder.clone(), on.clone());
             let (size, greeting, here) = (self.size, self.greeting, self.runs_in_here);
-            let (browser_config, events) = (self.browsers.config().clone(), self.events.clone());
+            let events = self.events.clone();
             let shown;
-            (*self, shown) = Viewed::start(
-                number,
-                folder,
-                on,
-                worktree,
-                size,
-                greeting,
-                here,
-                browser_config,
-                &events,
-            );
-            return (deletes, shown);
+            (*self, shown) =
+                Viewed::start(number, folder, on, worktree, size, greeting, here, &events);
+            return shown;
         }
         if worktree == self.layout.worktree {
-            return (Vec::new(), Ok(()));
+            return Ok(());
         }
         self.opened.remove(&worktree);
         self.layout.go(worktree, Instant::now());
-        self.browsers.clear();
-        let _ = self.browsers.drain_tty_changes();
         self.ask_focus(FocusAsked::Go(worktree));
         self.watch();
-        (self.browsers.drain_all_deletes(), Ok(()))
+        Ok(())
     }
 
     fn mark_opening(&mut self) {
@@ -2321,11 +1954,6 @@ impl Viewed {
     pub fn welcome(&mut self) {
         self.mark_opening();
         self.ask_focus(FocusAsked::Welcome);
-    }
-
-    pub fn open_browser(&mut self, url: Option<BrowserUrl>) {
-        self.mark_opening();
-        self.ask_focus(FocusAsked::Browser(url));
     }
 
     pub fn review(&mut self) {
@@ -2454,46 +2082,6 @@ impl Viewed {
             }
             return (plain, ReviewAction::None);
         }
-        if let Some((view, url, inner)) = self.layout.focused_browser() {
-            let url = url.cloned();
-            let handled = self.browsers.key(view, key);
-            self.flush_browser_ttys();
-            if handled {
-                return (plain, ReviewAction::None);
-            }
-            if let Some(closed) = self.layout.closes(key, input) {
-                self.ask_focus(FocusAsked::Close(closed));
-                return (plain, ReviewAction::None);
-            }
-            let pressed = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
-            if pressed {
-                match key.code {
-                    KeyCode::Char('o') => {
-                        if let Some(url) = url {
-                            return (Heeded::OpenOsBrowser(url), ReviewAction::None);
-                        }
-                    }
-                    KeyCode::Char('y') => {
-                        if let Some(url) = url {
-                            return (Heeded::Copy(Excerpt::from(&url)), ReviewAction::None);
-                        }
-                    }
-                    KeyCode::Char('r') if self.browsers.supported() => {
-                        self.browsers.retry(
-                            view,
-                            &self.machine,
-                            url.as_ref(),
-                            inner,
-                            self.window_focused,
-                        );
-                        self.flush_browser_ttys();
-                        return (Heeded::Changed, ReviewAction::None);
-                    }
-                    _ => {}
-                }
-            }
-            return (plain, ReviewAction::None);
-        }
         if self.layout.reviews() {
             let Some(view) = self.layout.focused() else {
                 return (plain, ReviewAction::None);
@@ -2533,11 +2121,6 @@ impl Viewed {
         if self.layout.phone_controlled().is_some() {
             return unselected;
         }
-        if let Some((view, _, _)) = self.layout.focused_browser() {
-            let _ = self.browsers.paste(view, text);
-            self.flush_browser_ttys();
-            return unselected;
-        }
         self.type_focused(typed::Event::Paste(api::Paste {
             text: text.to_owned(),
         }));
@@ -2545,15 +2128,13 @@ impl Viewed {
     }
 
     pub fn focus(&mut self, focused: bool) {
-        self.window_focused = focused;
-        self.sync_browsers();
         if self.layout.phone_controlled().is_none() {
             self.type_focused(typed::Event::Focus(api::Focus { focused }));
         }
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent, at: Spot, width: u16) -> Option<WorktreeId> {
-        match self.layout.moused(mouse, at, width, Some(&self.browsers)) {
+        match self.layout.moused(mouse, at, width) {
             Moused::Nothing => None,
             Moused::Go(worktree) => Some(worktree),
             Moused::Focus(terminal) => {
@@ -2566,16 +2147,6 @@ impl Viewed {
             }
             Moused::Sent(key, said) => {
                 self.type_in(key, typed::Event::Mouse(said));
-                None
-            }
-            Moused::Browser {
-                view,
-                mouse,
-                column,
-                row,
-            } => {
-                let _ = self.browsers.mouse(view, mouse, column, row);
-                self.flush_browser_ttys();
                 None
             }
         }
@@ -2624,8 +2195,7 @@ impl Viewed {
         hover: Option<Spot>,
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
     ) -> (Option<Position>, Vec<RibbonOverlay>) {
-        self.layout
-            .draw(clean, hover, Some(&self.browsers), kitty_cell_px)
+        self.layout.draw(clean, hover, kitty_cell_px)
     }
 
     #[must_use]
@@ -2829,7 +2399,6 @@ mod tests {
             Clean::of_empty(&mut buffer, Rect::new(2, 0, 22, 6)),
             None,
             None,
-            None,
         );
         assert_eq!(row(&buffer, 0, 2, 17), "\u{e0b6} one \u{e0b4}   two  ");
         assert_eq!(
@@ -2859,7 +2428,6 @@ mod tests {
             layout
                 .draw(
                     Clean::of_empty(&mut small, Rect::new(0, 0, 14, 3)),
-                    None,
                     None,
                     None
                 )
@@ -2908,7 +2476,6 @@ mod tests {
             Clean::of_empty(&mut buffer, Rect::new(0, 0, 20, 5)),
             None,
             None,
-            None,
         );
         assert_eq!(row(&buffer, 1, 0, 20), "╭ p2 ──────────────╮");
         assert_eq!(row(&buffer, 2, 0, 10), "│qrstuvwx ");
@@ -2926,7 +2493,6 @@ mod tests {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 5));
         here.draw(
             Clean::of_empty(&mut buffer, Rect::new(0, 0, 20, 5)),
-            None,
             None,
             None,
         );
@@ -2958,7 +2524,6 @@ mod tests {
             Clean::of_empty(&mut buffer, Rect::new(0, 0, 20, 5)),
             None,
             None,
-            None,
         );
         assert_eq!(row(&buffer, 1, 0, 20), "╭  p  ─ ● p ─  t  ─╮");
         assert_eq!(row(&buffer, 2, 0, 10), "│qrstuvwx ");
@@ -2975,17 +2540,17 @@ mod tests {
         );
         let down = mouse(MouseEventKind::Down(MouseButton::Left));
         assert_eq!(
-            layout.moused(down, spot(1, 2), 20, None),
+            layout.moused(down, spot(1, 2), 20),
             Moused::Focus(terminal(11))
         );
         assert_eq!(
-            layout.moused(down, spot(1, 14), 20, None),
+            layout.moused(down, spot(1, 14), 20),
             Moused::Focus(terminal(13))
         );
-        let on_the_focused = layout.moused(down, spot(1, 7), 20, None);
+        let on_the_focused = layout.moused(down, spot(1, 7), 20);
         assert_eq!(on_the_focused, Moused::Nothing, "the focused tab is there");
         assert!(!matches!(
-            layout.moused(down, spot(2, 3), 20, None),
+            layout.moused(down, spot(2, 3), 20),
             Moused::Focus(_)
         ));
     }
@@ -3017,11 +2582,10 @@ mod tests {
             Clean::of_empty(&mut buffer, Rect::new(0, 0, 20, 5)),
             None,
             None,
-            None,
         );
         assert_eq!(row(&buffer, 1, 0, 20), "╭  a  ─  a  ─ ● t ─╮");
         let drawn = |columns| {
-            let spans = layout.view_tabs(Rect::new(0, 0, columns, 4), None);
+            let spans = layout.view_tabs(Rect::new(0, 0, columns, 4));
             spans
                 .iter()
                 .map(|span| (span.id, span.column, span.columns))
@@ -3050,35 +2614,19 @@ mod tests {
         let up = mouse(MouseEventKind::Up(MouseButton::Left));
         let at = |moused: Moused| match moused {
             Moused::Sent(key, said) => Some((key.id.get(), said.row, said.column)),
-            Moused::Nothing
-            | Moused::Go(_)
-            | Moused::Focus(_)
-            | Moused::TakeBack(_)
-            | Moused::Browser { .. } => None,
+            Moused::Nothing | Moused::Go(_) | Moused::Focus(_) | Moused::TakeBack(_) => None,
         };
         assert_eq!(
-            layout.moused(down, spot(2, 14), 22, None),
+            layout.moused(down, spot(2, 14), 22),
             Moused::Focus(terminal(12))
         );
-        assert_eq!(
-            layout.moused(down, spot(0, 9), 22, None),
-            Moused::Go(worktree(2))
-        );
-        assert_eq!(layout.moused(down, spot(0, 1), 22, None), Moused::Nothing);
-        assert_eq!(layout.moused(down, spot(1, 0), 22, None), Moused::Nothing);
-        assert_eq!(
-            at(layout.moused(down, spot(2, 3), 22, None)),
-            Some((1, 0, 2))
-        );
-        assert_eq!(
-            at(layout.moused(drag, spot(0, 15), 22, None)),
-            Some((1, 0, 7))
-        );
-        assert_eq!(
-            at(layout.moused(up, spot(4, 15), 22, None)),
-            Some((1, 1, 7))
-        );
-        assert_eq!(layout.moused(up, spot(2, 3), 22, None), Moused::Nothing);
+        assert_eq!(layout.moused(down, spot(0, 9), 22), Moused::Go(worktree(2)));
+        assert_eq!(layout.moused(down, spot(0, 1), 22), Moused::Nothing);
+        assert_eq!(layout.moused(down, spot(1, 0), 22), Moused::Nothing);
+        assert_eq!(at(layout.moused(down, spot(2, 3), 22)), Some((1, 0, 2)));
+        assert_eq!(at(layout.moused(drag, spot(0, 15), 22)), Some((1, 0, 7)));
+        assert_eq!(at(layout.moused(up, spot(4, 15), 22)), Some((1, 1, 7)));
+        assert_eq!(layout.moused(up, spot(2, 3), 22), Moused::Nothing);
     }
 
     #[test]
@@ -3133,7 +2681,6 @@ mod tests {
         layout.draw(
             Clean::of_empty(&mut buffer, Rect::new(0, 0, 20, 5)),
             Some(spot(2, 2)),
-            None,
             None,
         );
         let underlined = |x| buffer[(x, 2)].modifier.contains(Modifier::UNDERLINED);
@@ -3252,7 +2799,6 @@ mod tests {
             Clean::of_empty(&mut buffer, Rect::new(0, 0, 20, 5)),
             None,
             None,
-            None,
         );
         assert_eq!(row(&buffer, 2, 1, 9), "abcdefgh");
         assert_eq!(row(&buffer, 3, 1, 9), "QRSTUVWX");
@@ -3268,7 +2814,6 @@ mod tests {
         }
         let _ = layout.draw(
             Clean::unchecked(&mut buffer, Rect::new(2, 0, 22, 6)),
-            None,
             None,
             None,
         );
@@ -3385,14 +2930,6 @@ mod tests {
             background: None,
         };
         let folder = unserved.path().to_owned();
-        let browser_config = embedded::Config {
-            mode: embedded::Mode::Unsupported,
-            cell: CellPixels {
-                width: NonZeroU16::new(10).unwrap(),
-                height: NonZeroU16::new(20).unwrap(),
-            },
-            colours: Colours::default(),
-        };
         let (mut viewed, shown) = Viewed::start(
             1,
             RuntimeFolder::new(folder),
@@ -3401,7 +2938,6 @@ mod tests {
             size,
             greeting,
             None,
-            browser_config,
             &events,
         );
         assert!(shown.is_err(), "no luned serves this folder");
@@ -3416,10 +2952,10 @@ mod tests {
             matches!(emptied, Heeded::Emptied),
             "its last terminal closed, lune leaves it"
         );
-        viewed.go(&Machine::Local, worktree(2)).1.unwrap();
+        viewed.go(&Machine::Local, worktree(2)).unwrap();
         let two = vec![view(21, (0, 0, 20, 4), Some(2))];
         assert!(matches!(viewed.heard(laid_in(2, two)), Heeded::Changed));
-        viewed.go(&Machine::Local, worktree(1)).1.unwrap();
+        viewed.go(&Machine::Local, worktree(1)).unwrap();
         let back = viewed.heard(laid_in(1, Vec::new()));
         assert!(
             matches!(back, Heeded::Changed),
@@ -3430,62 +2966,6 @@ mod tests {
         assert!(
             matches!(again, Heeded::Emptied),
             "emptied again, lune leaves it again"
-        );
-    }
-
-    #[test]
-    fn opening_browser_on_empty_worktree_waits_for_browser_before_allowing_emptied() {
-        use show_response::view::{Browser, Found as Said};
-        let unserved = tempfile::tempdir().unwrap();
-        let (events, _heard) = crate::host::events();
-        let size = layout_size(NonZeroU16::new(20).unwrap(), NonZeroU16::new(6).unwrap());
-        let greeting = Greeting {
-            foreground: None,
-            background: None,
-        };
-        let browser_config = embedded::Config {
-            mode: embedded::Mode::Unsupported,
-            cell: CellPixels {
-                width: NonZeroU16::new(10).unwrap(),
-                height: NonZeroU16::new(20).unwrap(),
-            },
-            colours: Colours::default(),
-        };
-        let (mut viewed, shown) = Viewed::start(
-            1,
-            RuntimeFolder::new(unserved.path().to_owned()),
-            Machine::Local,
-            worktree(1),
-            size,
-            greeting,
-            None,
-            browser_config,
-            &events,
-        );
-        assert!(shown.is_err(), "no luned serves this folder");
-        viewed.open_browser(None);
-        assert!(
-            matches!(viewed.heard(laid_in(1, Vec::new())), Heeded::Changed),
-            "initial empty Laid before Asked::Browser settles must not bounce user out"
-        );
-        let browser_view = show_response::View {
-            id: 31,
-            rect: Some(show_response::Rect {
-                column: 0,
-                row: 0,
-                columns: 20,
-                rows: 4,
-            }),
-            found: Some(Said::Browser(Browser { url: None })),
-            phone_size: None,
-        };
-        assert!(matches!(
-            viewed.heard(laid_in(1, vec![browser_view])),
-            Heeded::Changed
-        ));
-        assert!(
-            matches!(viewed.heard(laid_in(1, Vec::new())), Heeded::Emptied),
-            "closing the browser later leaves the emptied worktree"
         );
     }
 
@@ -3712,71 +3192,6 @@ mod tests {
     }
 
     #[test]
-    fn browser_view_draws_fallback_and_handles_open_copy_and_close_when_unsupported() {
-        use show_response::view::{Browser, Found as Said};
-        let mut layout = Layout::new(worktree(1), None);
-        let browser = show_response::View {
-            id: 31,
-            rect: Some(show_response::Rect {
-                column: 0,
-                row: 0,
-                columns: 48,
-                rows: 10,
-            }),
-            found: Some(Said::Browser(Browser {
-                url: Some("https://example.com/pull/809".to_owned()),
-            })),
-            phone_size: None,
-        };
-        let laid_browser = Laid::heard(show_response::Laid {
-            worktree: 1,
-            size: Some(show_request::Size {
-                columns: 48,
-                rows: 10,
-            }),
-            views: vec![browser],
-            shown: Some(show_response::laid::Shown::Tiled(31)),
-            version: None,
-        })
-        .unwrap();
-        assert_eq!(layout.laid_out(laid_browser), LaidOut::Shown);
-        let (_, url, _) = layout.focused_browser().unwrap();
-        assert_eq!(
-            url.map(BrowserUrl::as_str),
-            Some("https://example.com/pull/809")
-        );
-
-        let area = Rect::new(0, 0, 48, 12);
-        let mut buffer = Buffer::empty(area);
-        let (events, _rx) = crate::host::events();
-        let config = embedded::Config {
-            mode: embedded::Mode::Unsupported,
-            cell: crate::answers::CellPixels {
-                width: NonZeroU16::new(10).unwrap(),
-                height: NonZeroU16::new(20).unwrap(),
-            },
-            colours: crate::answers::Colours::default(),
-        };
-        let browsers = embedded::Browsers::new(1, config, events);
-        let _ = layout.draw(
-            Clean::of_empty(&mut buffer, area),
-            None,
-            Some(&browsers),
-            None,
-        );
-        let rendered: String = (0..area.height)
-            .map(|y| row(&buffer, y, 0, area.width))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            rendered.contains("https://example.com/pull/809"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("o  open in OS browser"), "{rendered}");
-        assert!(rendered.contains("y  copy URL"), "{rendered}");
-    }
-
-    #[test]
     fn a_review_view_renders_loads_diff_and_handles_split_ribbons_and_keys() {
         use show_response::view::Found as Said;
         let mut layout = Layout::new(worktree(1), None);
@@ -3825,13 +3240,12 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let area = Rect::new(0, 0, 112, 15);
         let mut buf = Buffer::empty(area);
-        let (_, overlays_unicode) = layout.draw(Clean::of_empty(&mut buf, area), None, None, None);
+        let (_, overlays_unicode) = layout.draw(Clean::of_empty(&mut buf, area), None, None);
         assert!(overlays_unicode.is_empty());
 
         let mut buf_kitty = Buffer::empty(area);
         let (_, overlays_kitty) = layout.draw(
             Clean::of_empty(&mut buf_kitty, area),
-            None,
             None,
             Some((NonZeroU16::new(8).unwrap(), NonZeroU16::new(16).unwrap())),
         );
@@ -4301,14 +3715,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             foreground: None,
             background: None,
         };
-        let browser_config = embedded::Config {
-            mode: embedded::Mode::Unsupported,
-            cell: CellPixels {
-                width: NonZeroU16::new(10).unwrap(),
-                height: NonZeroU16::new(20).unwrap(),
-            },
-            colours: Colours::default(),
-        };
         let (mut viewed, shown) = Viewed::start(
             1,
             RuntimeFolder::new(served),
@@ -4317,7 +3723,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             size,
             greeting,
             None,
-            browser_config,
             &events,
         );
         shown.unwrap();
@@ -4376,7 +3781,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             "startup typeahead survives auto-opening Beside::Alone",
         );
 
-        viewed.go(&Machine::Local, worktree(2)).1.unwrap();
+        viewed.go(&Machine::Local, worktree(2)).unwrap();
         assert!(!viewed.paste("go-a"));
         assert!(matches!(viewed.heard(empty(2, at(3))), Heeded::Changed));
         assert!(!viewed.paste("go-b"));
@@ -4403,14 +3808,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             foreground: None,
             background: None,
         };
-        let browser_config = embedded::Config {
-            mode: embedded::Mode::Unsupported,
-            cell: CellPixels {
-                width: NonZeroU16::new(10).unwrap(),
-                height: NonZeroU16::new(20).unwrap(),
-            },
-            colours: Colours::default(),
-        };
         let (mut viewed, shown) = Viewed::start(
             1,
             RuntimeFolder::new(served),
@@ -4419,7 +3816,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             size,
             greeting,
             None,
-            browser_config,
             &events,
         );
         shown.unwrap();
@@ -4508,14 +3904,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             background: None,
         };
         let folder = unserved.path().to_owned();
-        let browser_config = embedded::Config {
-            mode: embedded::Mode::Unsupported,
-            cell: CellPixels {
-                width: NonZeroU16::new(10).unwrap(),
-                height: NonZeroU16::new(20).unwrap(),
-            },
-            colours: Colours::default(),
-        };
         let (mut viewed, shown) = Viewed::start(
             1,
             RuntimeFolder::new(folder),
@@ -4524,7 +3912,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             size,
             greeting,
             None,
-            browser_config,
             &events,
         );
         assert!(shown.is_err(), "no luned serves this folder");
@@ -4577,14 +3964,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             foreground: None,
             background: None,
         };
-        let browser_config = embedded::Config {
-            mode: embedded::Mode::Unsupported,
-            cell: CellPixels {
-                width: NonZeroU16::new(10).unwrap(),
-                height: NonZeroU16::new(20).unwrap(),
-            },
-            colours: Colours::default(),
-        };
         let (mut viewed, shown) = Viewed::start(
             1,
             RuntimeFolder::new(dir.path().to_owned()),
@@ -4593,7 +3972,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             size,
             greeting,
             None,
-            browser_config,
             &events,
         );
         assert!(shown.is_err(), "no luned serves this folder");
@@ -4647,14 +4025,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             foreground: None,
             background: None,
         };
-        let browser_config = embedded::Config {
-            mode: embedded::Mode::Unsupported,
-            cell: CellPixels {
-                width: NonZeroU16::new(10).unwrap(),
-                height: NonZeroU16::new(20).unwrap(),
-            },
-            colours: Colours::default(),
-        };
         let (mut viewed, _) = Viewed::start(
             1,
             RuntimeFolder::new(dir.path().to_owned()),
@@ -4663,7 +4033,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             size,
             greeting,
             None,
-            browser_config,
             &events,
         );
         let two = vec![
@@ -4735,7 +4104,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         let area = Rect::new(0, 0, 80, 13);
         let mut buffer = Buffer::empty(area);
-        let (cursor, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None, None);
+        let (cursor, _) = layout.draw(Clean::of_empty(&mut buffer, area), None, None);
         assert_eq!(
             cursor, None,
             "a phone-controlled view hides the desktop cursor"
@@ -4767,7 +4136,6 @@ diff --git a/src/lib.rs b/src/lib.rs
                     row: y + TAB_BAR_ROWS,
                 },
                 80,
-                None,
             )
         };
         assert_eq!(
@@ -4848,7 +4216,6 @@ diff --git a/src/lib.rs b/src/lib.rs
                     row: button.y + TAB_BAR_ROWS,
                 },
                 40,
-                None,
             ),
             Moused::Nothing,
             "clicking on lune's own host terminal does not hit an undrawn take-back button"

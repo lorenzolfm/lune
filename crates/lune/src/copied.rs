@@ -4,7 +4,6 @@ use std::num::NonZeroUsize;
 use std::ops::Deref;
 
 use base64::Engine as _;
-use lune_domain::projects::BrowserUrl;
 use lune_protocol::clipboard::ClipboardText;
 use lune_protocol::github::WorkNumber;
 use luned::issues::Filed;
@@ -51,12 +50,6 @@ impl Excerpt {
 impl From<ClipboardText> for Excerpt {
     fn from(text: ClipboardText) -> Self {
         Excerpt(text.into_string())
-    }
-}
-
-impl From<&BrowserUrl> for Excerpt {
-    fn from(url: &BrowserUrl) -> Self {
-        Excerpt(url.as_str().to_owned())
     }
 }
 

@@ -23,7 +23,6 @@ use prost::Message as _;
 
 use crate::agreed::{self, Agreed};
 use crate::bridge;
-use crate::browse;
 use crate::daemon::{self, Unreached};
 use crate::flow;
 use crate::machines::{self, Added};
@@ -188,18 +187,6 @@ pub enum Command {
             help = "Step idle limit in seconds for `lune flow limit`"
         )]
         idle_secs: Option<u64>,
-    },
-    #[command(
-        about = "Open a browser view in the current worktree, or the start page when no URL is \
-                 given. Run in a terminal of lune's, it opens beside it and brings the lune on \
-                 that terminal to the browser view"
-    )]
-    Browse {
-        #[arg(
-            value_name = "URL",
-            help = "A URL to open, with or without its `https://`. Without one, the start page"
-        )]
-        url: Option<String>,
     },
     #[command(
         about = "Delete the worktrees of a repository whose pull requests are merged, with their \
@@ -405,7 +392,6 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             },
             folder,
         ),
-        Command::Browse { url } => browse::run(url.as_deref(), folder),
     }
 }
 

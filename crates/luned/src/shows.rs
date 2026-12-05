@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::pin::pin;
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Arranged, BrowserUrl, Opens, Size, ViewId, WorktreeId};
+use lune_domain::projects::{Arranged, Opens, Size, ViewId, WorktreeId};
 use lune_domain::projects::{FRAME_CELLS, LAYOUT_VIEWS_MAX};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_stream::StreamExt as _;
@@ -143,9 +143,6 @@ pub enum Found {
     Lost,
     Looking,
     Welcome,
-    Browser {
-        url: Option<BrowserUrl>,
-    },
     Review,
 }
 
@@ -161,11 +158,7 @@ impl View {
     pub fn key(&self) -> Option<TerminalKey> {
         match &self.found {
             Found::Key { key, .. } => Some(*key),
-            Found::Lost
-            | Found::Looking
-            | Found::Welcome
-            | Found::Browser { .. }
-            | Found::Review => None,
+            Found::Lost | Found::Looking | Found::Welcome | Found::Review => None,
         }
     }
 
@@ -173,11 +166,7 @@ impl View {
     pub fn phone_size(&self) -> Option<Size> {
         match &self.found {
             Found::Key { phone_size, .. } => *phone_size,
-            Found::Lost
-            | Found::Looking
-            | Found::Welcome
-            | Found::Browser { .. }
-            | Found::Review => None,
+            Found::Lost | Found::Looking | Found::Welcome | Found::Review => None,
         }
     }
 }
@@ -380,15 +369,6 @@ fn heard_view(view: show_response::View) -> Result<View, String> {
                 Said::Lost(()) => Found::Lost,
                 Said::Looking(()) => Found::Looking,
                 Said::Welcome(()) => Found::Welcome,
-                Said::Browser(browser) => {
-                    let url = browser
-                        .url
-                        .as_deref()
-                        .map(BrowserUrl::parse)
-                        .transpose()
-                        .map_err(|why| format!("view {id}: {why}"))?;
-                    Found::Browser { url }
-                }
                 Said::Review(()) => Found::Review,
                 Said::Key(_) => unreachable!("live terminal handled above"),
             }
@@ -472,14 +452,6 @@ pub enum Beside {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutAsked {
     Size(Size),
-    Navigate {
-        view: ViewId,
-        url: Option<BrowserUrl>,
-    },
-    BrowserTty {
-        view: ViewId,
-        tty: Option<String>,
-    },
     Resize(Growth),
     Fullscreen,
     Arrange(Arranged),
@@ -494,7 +466,6 @@ pub enum FocusAsked {
         opens: Opens,
     },
     Welcome,
-    Browser(Option<BrowserUrl>),
     Review,
     Close(ViewId),
     Focus(ViewId),
@@ -516,18 +487,6 @@ impl Outgoing {
             Outgoing::Layout(asked) => {
                 let event = match asked {
                     LayoutAsked::Size(size) => Event::Size(size_said(size)),
-                    LayoutAsked::Navigate { view, url } => {
-                        Event::Navigate(show_request::Navigate {
-                            view: view.get(),
-                            url: url.map(|url| url.as_str().to_owned()),
-                        })
-                    }
-                    LayoutAsked::BrowserTty { view, tty } => {
-                        Event::BrowserTty(show_request::BrowserTty {
-                            view: view.get(),
-                            tty,
-                        })
-                    }
                     LayoutAsked::Resize(growth) => {
                         let sides = Some(show_request::resize::Sides::Every(()));
                         let growth = match growth {
@@ -559,9 +518,6 @@ impl Outgoing {
                         Event::Open(show_request::Open { beside, opens })
                     }
                     FocusAsked::Welcome => Event::Welcome(()),
-                    FocusAsked::Browser(url) => Event::Browser(show_request::Browser {
-                        url: url.map(|url| url.as_str().to_owned()),
-                    }),
                     FocusAsked::Review => Event::Review(()),
                     FocusAsked::Close(view) => Event::Close(view.get()),
                     FocusAsked::Focus(view) => {

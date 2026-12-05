@@ -897,14 +897,11 @@
               ${macBuildEnv}
             '';
           };
-
-          terminal-browser = import ./nix/terminal-browser.nix { inherit pkgs; };
         in
         {
           inherit
             dev
             luned
-            terminal-browser
             checks
             cachedPaths
             ;
@@ -937,7 +934,6 @@
         inherit (built)
           dev
           luned
-          terminal-browser
           ;
         default = built.luned;
       }) bySystem;

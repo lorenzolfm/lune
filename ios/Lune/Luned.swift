@@ -186,8 +186,7 @@ final class Luned {
     func close(_ worktree: Worktree, on machine: String) async throws {
         let (core, far) = try route(to: machine)
         try await core.closeWorktree(
-            on: far, worktree: worktree.id, seen: worktree.views.map(\.id),
-            seenBrowsers: worktree.browsers)
+            on: far, worktree: worktree.id, seen: worktree.views.map(\.id))
     }
 
     func startFlow(

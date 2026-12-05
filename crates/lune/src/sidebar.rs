@@ -134,7 +134,6 @@ const BEING_MADE: &str = " · being made";
 
 const NOT_MADE: &str = " · not made";
 const NO_PROJECTS: &str = "no projects";
-const BROWSER_LABEL: &str = "browser";
 const COMPUTER: &str = "\u{f108}";
 const EDGE: &str = "│";
 const INDENT: &str = " ";
@@ -375,7 +374,7 @@ impl TerminalPlace {
 
     #[must_use]
     pub fn view_place(&self) -> ViewPlace {
-        ViewPlace::of(&self.worktree, ViewKey::Terminal(self.terminal))
+        ViewPlace::of(&self.worktree, ViewKey::of(self.terminal))
     }
 
     #[must_use]
@@ -385,7 +384,7 @@ impl TerminalPlace {
 
     #[must_use]
     pub fn matches_view(&self, other: &ViewPlace) -> bool {
-        self.worktree.same(&other.worktree) && other.view == ViewKey::Terminal(self.terminal)
+        self.worktree.same(&other.worktree) && other.view == ViewKey::of(self.terminal)
     }
 
     #[cfg(test)]
@@ -405,18 +404,17 @@ impl TerminalPlace {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ViewKey {
-    Terminal(TerminalKey),
-    Browser(ViewId),
-}
+pub struct ViewKey(TerminalKey);
 
 impl ViewKey {
     #[must_use]
-    pub fn terminal_key(self) -> Option<TerminalKey> {
-        match self {
-            ViewKey::Terminal(key) => Some(key),
-            ViewKey::Browser(_) => None,
-        }
+    pub const fn of(key: TerminalKey) -> ViewKey {
+        ViewKey(key)
+    }
+
+    #[must_use]
+    pub const fn key(self) -> TerminalKey {
+        self.0
     }
 }
 
@@ -424,24 +422,16 @@ impl ViewKey {
     #[cfg(test)]
     pub fn terminal(id: u32) -> Self {
         let made = luned::mux::own::OwnMade::from_nanos(0);
-        ViewKey::Terminal(TerminalKey {
+        ViewKey(TerminalKey {
             id: NonZeroU32::new(id).unwrap(),
             made,
         })
-    }
-
-    #[cfg(test)]
-    pub fn browser(id: u64) -> Self {
-        ViewKey::Browser(ViewId::of(id).unwrap())
     }
 }
 
 impl fmt::Display for ViewKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ViewKey::Terminal(key) => key.id.fmt(f),
-            ViewKey::Browser(id) => id.fmt(f),
-        }
+        self.key().id.fmt(f)
     }
 }
 
@@ -1017,59 +1007,24 @@ impl Tally {
     }
 }
 
-enum Shows<'a> {
-    Terminal {
-        terminal: &'a FoundTerminal,
-        marked: Option<Marked>,
-        label: String,
-        unread: bool,
-    },
-    Browser {
-        browser: &'a KnownBrowser,
-        label: String,
-        unread: bool,
-    },
+struct Shows<'a> {
+    terminal: &'a FoundTerminal,
+    marked: Option<Marked>,
+    label: String,
+    unread: bool,
 }
 
 impl Shows<'_> {
-    fn id(&self) -> ViewId {
-        match self {
-            Shows::Terminal { terminal, .. } => terminal.id,
-            Shows::Browser { browser, .. } => browser.id,
-        }
-    }
-
-    fn label(&self) -> &str {
-        match self {
-            Shows::Terminal { label, .. } | Shows::Browser { label, .. } => label,
-        }
-    }
-
     fn mark(&self) -> Option<&Mark> {
-        match self {
-            Shows::Terminal {
-                marked: Some(marked),
-                ..
-            } => Some(&marked.mark),
-            Shows::Terminal { marked: None, .. } | Shows::Browser { .. } => None,
-        }
+        self.marked.as_ref().map(|marked| &marked.mark)
     }
 
     fn dotted(&self) -> bool {
-        match self {
-            Shows::Terminal { unread, marked, .. } => dotted(*unread, marked.as_ref()),
-            Shows::Browser { unread, .. } => *unread,
-        }
+        dotted(self.unread, self.marked.as_ref())
     }
 
     fn look(&self) -> Look {
-        match self {
-            Shows::Terminal { unread, marked, .. } => {
-                Look::of(marked.as_ref().map(|marked| &marked.mark), *unread)
-            }
-            Shows::Browser { unread: true, .. } => Look::News,
-            Shows::Browser { unread: false, .. } => Look::Seen,
-        }
+        Look::of(self.mark(), self.unread)
     }
 }
 
@@ -1641,111 +1596,18 @@ struct KnownWorktree {
     folder: Dir,
     seen: projects::Seen,
     used: Option<Used>,
-    views: Vec<KnownView>,
+    terminals: Vec<KnownTerminal>,
     arranged: Option<Arranged>,
     flow: Option<Box<FlowRow>>,
 }
 
 impl KnownWorktree {
-    fn shown(&self) -> impl Iterator<Item = KnownShown<'_>> {
-        self.views.iter().filter_map(KnownView::shown)
-    }
-
-    fn terminals(&self) -> impl Iterator<Item = &FoundTerminal> {
-        self.views.iter().filter_map(KnownView::terminal)
+    fn found(&self) -> impl Iterator<Item = &FoundTerminal> {
+        self.terminals.iter().filter_map(KnownTerminal::found)
     }
 
     fn terminal_ids(&self) -> impl Iterator<Item = ViewId> + '_ {
-        self.views.iter().filter_map(KnownView::terminal_id)
-    }
-
-    fn browser_ids(&self) -> impl Iterator<Item = ViewId> + '_ {
-        self.views.iter().filter_map(KnownView::browser_id)
-    }
-
-    fn view_ids(&self) -> impl Iterator<Item = ViewId> + '_ {
-        self.views.iter().map(KnownView::id)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum KnownView {
-    Terminal(KnownTerminal),
-    Browser(KnownBrowser),
-}
-
-impl KnownView {
-    fn of(view: &rows::View) -> Self {
-        match view {
-            rows::View::Terminal(terminal) => KnownView::Terminal(KnownTerminal::of(terminal)),
-            rows::View::Browser(browser) => KnownView::Browser(KnownBrowser {
-                id: browser.id,
-                url: browser.url.clone(),
-            }),
-        }
-    }
-
-    fn id(&self) -> ViewId {
-        match self {
-            KnownView::Terminal(terminal) => terminal.id(),
-            KnownView::Browser(browser) => browser.id,
-        }
-    }
-
-    fn terminal_id(&self) -> Option<ViewId> {
-        match self {
-            KnownView::Terminal(terminal) => Some(terminal.id()),
-            KnownView::Browser(_) => None,
-        }
-    }
-
-    fn browser_id(&self) -> Option<ViewId> {
-        match self {
-            KnownView::Terminal(_) => None,
-            KnownView::Browser(browser) => Some(browser.id),
-        }
-    }
-
-    fn terminal(&self) -> Option<&FoundTerminal> {
-        match self {
-            KnownView::Terminal(terminal) => terminal.found(),
-            KnownView::Browser(_) => None,
-        }
-    }
-
-    fn shown(&self) -> Option<KnownShown<'_>> {
-        match self {
-            KnownView::Terminal(terminal) => terminal.found().map(KnownShown::Terminal),
-            KnownView::Browser(browser) => Some(KnownShown::Browser(browser)),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct KnownBrowser {
-    id: ViewId,
-    url: Option<projects::BrowserUrl>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum KnownShown<'a> {
-    Terminal(&'a FoundTerminal),
-    Browser(&'a KnownBrowser),
-}
-
-impl KnownShown<'_> {
-    fn id(self) -> ViewId {
-        match self {
-            KnownShown::Terminal(view) => view.id,
-            KnownShown::Browser(browser) => browser.id,
-        }
-    }
-
-    fn view_key(self) -> ViewKey {
-        match self {
-            KnownShown::Terminal(view) => ViewKey::Terminal(view.key),
-            KnownShown::Browser(browser) => ViewKey::Browser(browser.id),
-        }
+        self.terminals.iter().map(KnownTerminal::id)
     }
 }
 
@@ -1842,7 +1704,7 @@ impl Known {
             folder: worktree.folder.clone(),
             seen: worktree.seen,
             used: worktree.used,
-            views: worktree.views.iter().map(KnownView::of).collect(),
+            terminals: worktree.terminals.iter().map(KnownTerminal::of).collect(),
             arranged: worktree.arranged,
             flow: worktree.flow.clone(),
         };
@@ -1898,42 +1760,26 @@ impl Known {
     }
 
     fn view_ids(&self) -> impl Iterator<Item = ViewId> {
-        self.worktrees().iter().flat_map(KnownWorktree::view_ids)
+        self.worktrees()
+            .iter()
+            .flat_map(KnownWorktree::terminal_ids)
     }
 
     fn terminals(&self) -> impl Iterator<Item = &FoundTerminal> {
-        self.worktrees().iter().flat_map(KnownWorktree::terminals)
+        self.worktrees().iter().flat_map(KnownWorktree::found)
     }
 
     fn placed_terminals(&self) -> impl Iterator<Item = (&WorktreePlace, &FoundTerminal)> {
         let each = self.worktrees().iter();
-        each.flat_map(|worktree| {
-            worktree
-                .terminals()
-                .map(move |view| (&worktree.place, view))
-        })
-    }
-
-    fn placed_views(&self) -> impl Iterator<Item = (&WorktreePlace, KnownShown<'_>)> {
-        let each = self.worktrees().iter();
-        each.flat_map(|worktree| worktree.shown().map(move |view| (&worktree.place, view)))
+        each.flat_map(|worktree| worktree.found().map(move |view| (&worktree.place, view)))
     }
 
     fn terminal(&self, key: TerminalKey) -> Option<&FoundTerminal> {
         self.terminals().find(|view| view.key == key)
     }
 
-    fn has_browser(&self, id: ViewId) -> bool {
-        self.worktrees().iter().any(|worktree| {
-            worktree
-                .views
-                .iter()
-                .any(|view| matches!(view, KnownView::Browser(browser) if browser.id == id))
-        })
-    }
-
     fn has_view(&self, id: ViewId) -> bool {
-        self.placed_views().any(|(_, view)| view.id() == id)
+        self.terminals().any(|view| view.id == id)
     }
 }
 
@@ -1978,10 +1824,7 @@ fn view_id_of(shelves: &[Shelf], on: &Machine, listed: &Listed, view: ViewKey) -
     let known = shelf(shelves, on)
         .iter()
         .find(|it| it.project.id() == listed.project())?;
-    match view {
-        ViewKey::Terminal(key) => known.terminal(key).map(|view| view.id),
-        ViewKey::Browser(id) => known.has_browser(id).then_some(id),
-    }
+    known.terminal(view.key()).map(|view| view.id)
 }
 
 fn has_view(shelves: &[Shelf], on: &Machine, project: ProjectId, view_id: ViewId) -> bool {
@@ -2320,12 +2163,6 @@ pub enum Asked {
         on: Machine,
         worktree: WorktreeId,
         view: Option<ViewKey>,
-    },
-    Browser {
-        asking: Held,
-        on: Machine,
-        place: menu::BrowserPlace,
-        url: Option<lune_domain::projects::BrowserUrl>,
     },
     Review {
         asking: Held,
@@ -4862,10 +4699,10 @@ impl SidebarState {
         let Some(view) = going.view else {
             return Some(Place::Worktree(worktree.place.clone()));
         };
-        let shown = worktree.shown().find(|shown| shown.id() == view)?;
+        let shown = worktree.found().find(|shown| shown.id == view)?;
         Some(Place::View(ViewPlace::of(
             &worktree.place,
-            shown.view_key(),
+            ViewKey::of(shown.key),
         )))
     }
 
@@ -4879,9 +4716,9 @@ impl SidebarState {
     }
 
     fn view_place(&self, project: ProjectId, view: ViewKey) -> Option<ViewPlace> {
-        let mut placed = self.known_of(project)?.placed_views();
-        let (worktree, shown) = placed.find(|(_, shown)| shown.view_key() == view)?;
-        Some(ViewPlace::of(worktree, shown.view_key()))
+        let mut placed = self.known_of(project)?.placed_terminals();
+        let (worktree, _) = placed.find(|(_, shown)| ViewKey::of(shown.key) == view)?;
+        Some(ViewPlace::of(worktree, view))
     }
 
     fn here_worktree(&self) -> Option<WorktreePlace> {
@@ -4917,7 +4754,7 @@ impl SidebarState {
 
     fn here_agent(&self) -> Option<HereAgent> {
         let place = self.here_place()?;
-        let key = place.view.terminal_key()?;
+        let key = place.view.key();
         let seen = self.seen(self.on())?;
         let seated = seen.seated();
         let agent = seated.get(&key)?;
@@ -4949,7 +4786,7 @@ impl SidebarState {
         let seen = self.seen(on)?;
         let seated = seen.seated();
         let terminal = self.find_worktree(on, *worktree).and_then(|(_, wt)| {
-            wt.terminals()
+            wt.found()
                 .find(|term| Some(term.key) == *key || term.id == *id)
         })?;
         let agent = seated.get(&terminal.key)?;
@@ -5178,7 +5015,7 @@ impl SidebarState {
             let branch = statuses
                 .get(worktree.folder.as_str())
                 .and_then(|status| Some(checkout(status, None, None)?.branch));
-            let terminals = worktree.terminals().map(|view| view.key);
+            let terminals = worktree.found().map(|view| view.key);
             Worktree {
                 id: worktree.place.worktree,
                 named: Named::of(worktree.name.clone(), branch),
@@ -5257,7 +5094,7 @@ impl SidebarState {
         let Some(Here::View { place, .. }) = self.whereabouts() else {
             return None;
         };
-        let key = place.view.terminal_key()?;
+        let key = place.view.key();
         let seen = self.seen(self.on())?;
         seen.seated().contains_key(&key).then_some(on)
     }
@@ -5572,34 +5409,21 @@ impl SidebarState {
                 let agent = |view: &FoundTerminal| agents.get(&view.key).copied();
                 let mut worktrees = Vec::with_capacity(known.worktrees().len());
                 for worktree in known.worktrees() {
-                    let mut by_view: Vec<Shows<'_>> = Vec::with_capacity(worktree.views.len());
-                    for view in worktree.shown() {
+                    let mut by_view: Vec<Shows<'_>> = Vec::with_capacity(worktree.terminals.len());
+                    for terminal in worktree.found() {
                         counts.views += 1;
-                        let key = listed.key(view.id());
+                        let key = listed.key(terminal.id);
                         let here = here_key.as_ref().is_some_and(|(at_machine, at_key)| {
                             *at_machine == machine && *at_key == key
                         });
                         let unread = self.news.is_unread(key);
-                        let terminal = match view {
-                            KnownShown::Terminal(terminal) => terminal,
-                            KnownShown::Browser(browser) => {
-                                let label = browser_label(browser);
-                                assert!(!label.trim().is_empty(), "a view label is non-empty");
-                                by_view.push(Shows::Browser {
-                                    browser,
-                                    label,
-                                    unread,
-                                });
-                                continue;
-                            }
-                        };
                         if let Some(agent) = agent(terminal) {
                             let (marked, done) = agent_marked(&self.news, agent, key, here);
                             if let Some(done) = done {
                                 finished.insert((machine.clone(), key), done);
                             }
                             let label = label(Some(agent), terminal);
-                            by_view.push(Shows::Terminal {
+                            by_view.push(Shows {
                                 terminal,
                                 marked: Some(marked),
                                 label,
@@ -5609,7 +5433,7 @@ impl SidebarState {
                         }
                         let Told::Doing(doing) = &terminal.told else {
                             let label = label(None, terminal);
-                            by_view.push(Shows::Terminal {
+                            by_view.push(Shows {
                                 terminal,
                                 marked: None,
                                 label,
@@ -5648,7 +5472,7 @@ impl SidebarState {
                         let ran = ran.flatten().filter(|command| !command.trim().is_empty());
                         let label = ran.unwrap_or_else(|| label(None, terminal));
                         assert!(!label.trim().is_empty(), "a view label is non-empty");
-                        by_view.push(Shows::Terminal {
+                        by_view.push(Shows {
                             terminal,
                             marked,
                             label,
@@ -5657,7 +5481,7 @@ impl SidebarState {
                     }
                     let mut titles = BTreeMap::new();
                     for shows in &by_view {
-                        let replaced = titles.insert(shows.id(), shows.label().to_owned());
+                        let replaced = titles.insert(shows.terminal.id, shows.label.clone());
                         assert!(
                             replaced.is_none(),
                             "each view in a worktree has a distinct id"
@@ -5707,62 +5531,24 @@ impl SidebarState {
                             .as_ref()
                             .and_then(|finder| finder.worktree(&worktree.name, branch, dir))
                             .unzip();
-                        let mut shown = Vec::with_capacity(worktree.views.len());
+                        let mut shown = Vec::with_capacity(worktree.terminals.len());
                         let listing = by_view.into_iter().filter(|_| !worktree_folded);
-                        for shows in listing {
-                            let (view_id, view_key, unread, marked, icon, label, (found, hits)) =
-                                match shows {
-                                    Shows::Terminal {
-                                        terminal,
-                                        marked,
-                                        label,
-                                        unread,
-                                    } => {
-                                        let command = terminal.command.as_deref();
-                                        let program = agent(terminal)
-                                            .and_then(|agent| icons::agent(agent.runs_in()))
-                                            .or_else(|| command.and_then(icons::program));
-                                        let dir = terminal.cwd.as_str();
-                                        let matched = finder
-                                            .as_ref()
-                                            .and_then(|finder| {
-                                                finder.view(&label, None, &worktree.name, dir)
-                                            })
-                                            .unzip();
-                                        (
-                                            terminal.id,
-                                            ViewKey::Terminal(terminal.key),
-                                            unread,
-                                            marked,
-                                            program.and_then(icons::of),
-                                            label,
-                                            matched,
-                                        )
-                                    }
-                                    Shows::Browser {
-                                        browser,
-                                        label,
-                                        unread,
-                                    } => {
-                                        let url =
-                                            browser.url.as_ref().map(projects::BrowserUrl::as_str);
-                                        let matched = finder
-                                            .as_ref()
-                                            .and_then(|finder| {
-                                                finder.browser(&label, url, &worktree.name, dir)
-                                            })
-                                            .unzip();
-                                        (
-                                            browser.id,
-                                            ViewKey::Browser(browser.id),
-                                            unread,
-                                            None,
-                                            Some(icons::BROWSER),
-                                            label,
-                                            matched,
-                                        )
-                                    }
-                                };
+                        for Shows {
+                            terminal,
+                            marked,
+                            label,
+                            unread,
+                        } in listing
+                        {
+                            let command = terminal.command.as_deref();
+                            let program = agent(terminal)
+                                .and_then(|agent| icons::agent(agent.runs_in()))
+                                .or_else(|| command.and_then(icons::program));
+                            let dir = terminal.cwd.as_str();
+                            let (found, hits) = finder
+                                .as_ref()
+                                .and_then(|finder| finder.view(&label, None, &worktree.name, dir))
+                                .unzip();
                             if finder.is_some()
                                 && found.is_none()
                                 && worktree_found.is_none()
@@ -5770,11 +5556,12 @@ impl SidebarState {
                             {
                                 continue;
                             }
-                            let place = ViewPlace::of(&worktree.place, view_key);
+                            let place = ViewPlace::of(&worktree.place, ViewKey::of(terminal.key));
                             let here = on && here_view.as_ref() == Some(&place);
+                            let icon = program.and_then(icons::of);
                             let found = found
                                 .map(|fit| (Spot::on(&machine, Place::View(place.clone())), fit));
-                            let machine = machine.clone();
+                            let (machine, view_id) = (machine.clone(), terminal.id);
                             let row = Row::View {
                                 machine,
                                 place,
@@ -6810,12 +6597,9 @@ impl SidebarState {
         let Focus::View { worktree, view, .. } = context.focus() else {
             return None;
         };
-        let ViewRow::Terminal { key, .. } = **view else {
-            return None;
-        };
         let machine = context.machine();
         let seen = self.seen(machine)?;
-        let shown = self.terminal_of(machine, worktree.place.project.listed(), key)?;
+        let shown = self.terminal_of(machine, worktree.place.project.listed(), view.key)?;
         seen.seated()
             .get(&shown.key)
             .and_then(|agent| agents::of(agent))
@@ -6895,7 +6679,7 @@ impl SidebarState {
     }
 
     fn view_row_of(&self, machine: &Machine, place: &ViewPlace) -> ViewRow {
-        let (session, view) = (place.listed(), place.view);
+        let (session, key) = (place.listed(), place.view.key());
         let seen = self.seen(machine);
         let folder_of = |dir: Directory| {
             let (branch, repository) = git_in(seen.as_ref(), &dir);
@@ -6913,39 +6697,14 @@ impl SidebarState {
                 issue,
             })
         };
-        match view {
-            ViewKey::Terminal(key) => {
-                let ran = self.ran_in(machine, session, key);
-                let shelved =
-                    self.terminal_of(machine, session, key)
-                        .map(|shown| ShelvedTerminal {
-                            id: shown.id,
-                            folder: folder_of(Directory::from(&shown.cwd)),
-                        });
-                ViewRow::Terminal { key, ran, shelved }
-            }
-            ViewKey::Browser(id) => ViewRow::Browser {
-                id,
-                shelved: self.browser_folder_of(machine, session, id).map(folder_of),
-            },
-        }
-    }
-
-    fn browser_folder_of(
-        &self,
-        machine: &Machine,
-        listed: &Listed,
-        id: ViewId,
-    ) -> Option<Directory> {
-        let mut known = shelf(&self.shelves, machine).iter();
-        let known = known.find(|it| it.project.id() == listed.project())?;
-        let worktree = known.worktrees().iter().find(|worktree| {
-            worktree
-                .views
-                .iter()
-                .any(|view| matches!(view, KnownView::Browser(browser) if browser.id == id))
-        })?;
-        Some(Directory::from(&worktree.folder))
+        let ran = self.ran_in(machine, session, key);
+        let shelved = self
+            .terminal_of(machine, session, key)
+            .map(|shown| ShelvedTerminal {
+                id: shown.id,
+                folder: folder_of(Directory::from(&shown.cwd)),
+            });
+        ViewRow { key, ran, shelved }
     }
 
     fn project_target_of(&self, machine: &Machine, listed: &Listed) -> Option<ProjectTarget> {
@@ -7015,13 +6774,10 @@ impl SidebarState {
         let Focus::View { worktree, view, .. } = menu.context().focus() else {
             return;
         };
-        let ViewRow::Terminal { key, .. } = **view else {
-            return;
-        };
         let ran = self.ran_in(
             menu.context().machine(),
             worktree.place.project.listed(),
-            key,
+            view.key,
         );
         if let Some(Menu::Interactive(menu)) = self.open_mut() {
             menu.reran(ran);
@@ -7632,12 +7388,6 @@ impl SidebarState {
                 worktree,
                 view,
             },
-            Done::Browser { on, place, url } => Asked::Browser {
-                asking: taken.held(),
-                on,
-                place,
-                url,
-            },
             Done::Review { on, worktree, view } => Asked::Review {
                 asking: taken.held(),
                 on,
@@ -7964,9 +7714,7 @@ impl SidebarState {
             return Asked::Nothing;
         };
         let (machine, session, view) = reading.reading_view();
-        let current = view
-            .terminal_key()
-            .map_or(Ran::Unhooked, |key| self.ran_in(machine, session, key));
+        let current = self.ran_in(machine, session, view.key());
         let done = reading.printed(printed, &current);
         self.menu_closed(taken.taken(), done)
     }
@@ -8060,29 +7808,23 @@ impl SidebarState {
             .worktrees()
             .iter()
             .flat_map(KnownWorktree::terminal_ids);
-        let seen_browsers = known
-            .worktrees()
-            .iter()
-            .flat_map(KnownWorktree::browser_ids);
         let session = listed.name().session().clone();
         Ok(Act::Project {
             session,
             project,
             worktrees,
             seen: seen.collect(),
-            seen_browsers: seen_browsers.collect(),
         })
     }
 
     fn worktree_closes(&self, on: &Machine, worktree: WorktreeId) -> Result<Act, String> {
         let worktrees = shelf(&self.shelves, on).iter().flat_map(Known::worktrees);
         let mut held = worktrees.filter(|it| it.place.worktree == worktree);
-        let Some(found) = held.next() else {
+        let Some(listed) = held.next() else {
             return Err(format!("worktree {worktree} is no longer listed"));
         };
-        let views: Vec<TerminalKey> = found.terminals().map(|view| view.key).collect();
-        let seen: Vec<ViewId> = found.terminal_ids().collect();
-        let seen_browsers: Vec<ViewId> = found.browser_ids().collect();
+        let views: Vec<TerminalKey> = listed.found().map(|view| view.key).collect();
+        let seen: Vec<ViewId> = listed.terminal_ids().collect();
         assert!(
             views.len() <= seen.len(),
             "every keyed terminal is counted among the worktree's terminal ids"
@@ -8091,7 +7833,6 @@ impl SidebarState {
             worktree,
             views,
             seen,
-            seen_browsers,
         })
     }
 
@@ -9803,27 +9544,9 @@ fn build_view_status(
             Some(icons::GIT),
             title.clone(),
         )),
-        FocusedView::Browser { id, title } => {
-            let label = title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    let wt = worktree?;
-                    wt.views.iter().find_map(|view| match view {
-                        KnownView::Browser(browser) if browser.id == *id => {
-                            Some(browser_label(browser))
-                        }
-                        KnownView::Browser(_) | KnownView::Terminal(_) => None,
-                    })
-                })
-                .unwrap_or_else(|| BROWSER_LABEL.to_owned());
-            Some(statusbar::ViewInfo::labeled(Some(icons::BROWSER), label))
-        }
         FocusedView::Terminal { id, key } => {
             let terminal = worktree?
-                .terminals()
+                .found()
                 .find(|term| key.is_some_and(|key| term.key == key) || term.id == *id)?;
             let seated = seen.map(Seen::seated).unwrap_or_default();
             if let Some(agent) = seated.get(&terminal.key).copied() {
@@ -9872,13 +9595,6 @@ fn build_view_status(
             })
         }
     }
-}
-
-fn browser_label(browser: &KnownBrowser) -> String {
-    browser
-        .url
-        .as_ref()
-        .map_or_else(|| BROWSER_LABEL.to_owned(), |url| url.short().to_owned())
 }
 
 fn tray_name(machine: &Machine, project: &ProjectName, worktree: &str) -> String {
@@ -10060,25 +9776,6 @@ impl Finder {
     ) -> Option<(Fit, Vec<usize>)> {
         let cwd = short_cwd(cwd);
         self.find(label, &[branch, Some(worktree), Some(cwd.as_str())])
-    }
-
-    fn browser(
-        &self,
-        label: &str,
-        url: Option<&str>,
-        worktree: &str,
-        folder: &str,
-    ) -> Option<(Fit, Vec<usize>)> {
-        let folder = short_cwd(folder);
-        self.find(
-            label,
-            &[
-                Some(BROWSER_LABEL),
-                url,
-                Some(worktree),
-                Some(folder.as_str()),
-            ],
-        )
     }
 
     #[must_use]
@@ -11422,7 +11119,7 @@ mod tests {
     }
 
     fn view_key(project: u64, view: u32) -> ViewKey {
-        ViewKey::Terminal(terminal_key(project, view))
+        ViewKey::of(terminal_key(project, view))
     }
 
     fn named(session: &str) -> i32 {
@@ -11499,7 +11196,6 @@ mod tests {
             project,
             worktrees,
             seen,
-            seen_browsers: Vec::new(),
         }
     }
 
@@ -12156,14 +11852,11 @@ mod tests {
         sidebar.light(Spot::Local(Place::Worktree(lune_worktree(31))));
         type_in(&mut sidebar, "mw");
         let seen = [1, 2].map(|id| ViewId::of(id).unwrap()).to_vec();
-        let views = [1, 2]
-            .map(|id| ViewKey::terminal(id).terminal_key().unwrap())
-            .to_vec();
+        let views = [1, 2].map(|id| ViewKey::terminal(id).key()).to_vec();
         let act = Act::Worktree {
             worktree,
             views,
             seen,
-            seen_browsers: Vec::new(),
         };
         let asked = sidebar.key(&char('d'), moment(160_000));
         assert_eq!(asked, close_here(act, 1));
@@ -12201,9 +11894,8 @@ mod tests {
         assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
         let act = Act::Worktree {
             worktree: WorktreeId::of(32).unwrap(),
-            views: vec![ViewKey::terminal(3).terminal_key().unwrap()],
+            views: vec![ViewKey::terminal(3).key()],
             seen: vec![ViewId::of(3).unwrap()],
-            seen_browsers: Vec::new(),
         };
         let asked = sidebar.key(&char('d'), moment(160_000));
         assert_eq!(asked, close_here(act, 2));
@@ -13790,7 +13482,7 @@ mod tests {
         let seated = seated(&agents);
         assert_eq!(
             seated
-                .get(&view_key(1, 1).terminal_key().unwrap())
+                .get(&view_key(1, 1).key())
                 .and_then(|agent| agent.name.as_ref())
                 .map(|name| name.text.as_str()),
             Some("prompt")
@@ -13811,7 +13503,7 @@ mod tests {
         let agents = [of("on its own", "print", 10), of("prompt", "tui", 90)];
         let agents = agents.map(|agent| in_own(agent, 1, 1));
         let seated = seated(&agents);
-        let at = view_key(1, 1).terminal_key().unwrap();
+        let at = view_key(1, 1).key();
         let name = seated.get(&at).and_then(|agent| agent.name.as_ref());
         assert_eq!(name.map(|name| name.text.as_str()), Some("prompt"));
     }
@@ -14357,7 +14049,7 @@ mod tests {
             project: project_row("s", 1),
             worktree: tab_of(1, 0),
         };
-        let fish = ViewPlace::new(s, ViewKey::Terminal(fish));
+        let fish = ViewPlace::new(s, ViewKey::of(fish));
         sit(&mut sidebar, &Place::View(fish));
         assert_eq!(rows(&mut sidebar)[6..], marked);
     }
@@ -17937,7 +17629,7 @@ mod tests {
         let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
             .worktrees()
             .first()
-            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .map(|wt| (wt.place.worktree, wt.terminals[0].id()))
             .unwrap();
         let target = RightTarget::Worktree {
             on: Machine::Local,
@@ -18006,7 +17698,7 @@ mod tests {
         let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
             .worktrees()
             .first()
-            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .map(|wt| (wt.place.worktree, wt.terminals[0].id()))
             .unwrap();
         let target = RightTarget::Worktree {
             on: Machine::Local,
@@ -18062,7 +17754,7 @@ mod tests {
         let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
             .worktrees()
             .first()
-            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .map(|wt| (wt.place.worktree, wt.terminals[0].id()))
             .unwrap();
         let target = RightTarget::Worktree {
             on: Machine::Local,
@@ -18340,7 +18032,7 @@ mod tests {
             at,
         };
         let (on, s) = (Machine::Local, listed("s", 10));
-        let terminal = view_key(10, 1).terminal_key().unwrap();
+        let terminal = view_key(10, 1).key();
         let printed = Asked::Printed {
             menu: MenuId::of(1),
             on,
@@ -18387,7 +18079,7 @@ mod tests {
             at,
         };
         let (on, s) = (Machine::Local, listed("s", 10));
-        let terminal = view_key(10, 2).terminal_key().unwrap();
+        let terminal = view_key(10, 2).key();
         let printed = Asked::Printed {
             menu: MenuId::of(3),
             on,
@@ -18578,7 +18270,7 @@ mod tests {
         let view = floating_menu(&sidebar).and_then(|menu| menu.context().view_row().cloned());
         assert_eq!(
             view,
-            Some(ViewRow::Terminal {
+            Some(ViewRow {
                 key: terminal_key(1, 1),
                 ran: Ran::Unhooked,
                 shelved: Some(ShelvedTerminal {
@@ -19341,15 +19033,11 @@ mod tests {
             ..in_own
         };
         let worktree = tab_of(1, 0);
-        let (views, seen) = (
-            vec![view_key(1, 1).terminal_key().unwrap()],
-            vec![view_id_in(1, 1)],
-        );
+        let (views, seen) = (vec![view_key(1, 1).key()], vec![view_id_in(1, 1)]);
         let close = Act::Worktree {
             worktree,
             views,
             seen,
-            seen_browsers: Vec::new(),
         };
         for (file, asks) in [(in_own, true), (in_other, false)] {
             let mut sidebar = fresh();
@@ -20889,7 +20577,7 @@ mod tests {
             pull_request: None,
             issue: None,
         });
-        let row = ViewRow::Terminal {
+        let row = ViewRow {
             key: terminal_key(20, 1),
             ran: Ran::Unhooked,
             shelved: Some(ShelvedTerminal {
@@ -21184,12 +20872,8 @@ mod tests {
         );
         let act = Act::Worktree {
             worktree: place.worktree,
-            views: vec![
-                view_key(20, 1).terminal_key().unwrap(),
-                view_key(20, 2).terminal_key().unwrap(),
-            ],
+            views: vec![view_key(20, 1).key(), view_key(20, 2).key()],
             seen: vec![view_id_in(20, 1), view_id_in(20, 2)],
-            seen_browsers: Vec::new(),
         };
         let on = Machine::Remote(nixos());
         assert_eq!(
@@ -23447,318 +23131,6 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_view_shows_as_a_row_in_layout_order_and_behaves_like_a_terminal() {
-        use api::worktree::{View as ApiView, view::Kind};
-
-        let make_host = |browser_url: Option<&str>| {
-            let made_at = Some(Timestamp {
-                seconds: 1,
-                nanos: 0,
-            });
-            let terminal = api::Terminal {
-                id: 1,
-                found: Some(api::terminal::Found::Key(api::TerminalKey {
-                    id: 1,
-                    made_at,
-                })),
-                folder: "/w/lune/main".to_owned(),
-                command: Some("fish".to_owned()),
-                ..api::Terminal::default()
-            };
-            let browser_a = api::Browser {
-                id: 20,
-                url: browser_url.map(str::to_owned),
-            };
-            let browser_b = api::Browser { id: 21, url: None };
-            let worktree = api::Worktree {
-                id: tab_of(1, 0).get(),
-                name: "main".to_owned(),
-                folder: "/w/lune/main".to_owned(),
-                seen: Some(api::worktree::Seen::Unread(())),
-                terminals: vec![terminal.clone()],
-                views: Some(api::worktree::Views {
-                    items: vec![
-                        ApiView {
-                            kind: Some(Kind::TerminalId(terminal.id)),
-                        },
-                        ApiView {
-                            kind: Some(Kind::Browser(browser_a)),
-                        },
-                        ApiView {
-                            kind: Some(Kind::Browser(browser_b)),
-                        },
-                    ],
-                }),
-                arranged: Some(api::Arrangement::Tabs.into()),
-                ..api::Worktree::default()
-            };
-            let project = api::Project {
-                id: 1,
-                name: "lune".to_owned(),
-                dir: "/w/lune".to_owned(),
-                holds: Some(api::project::Holds::Clone(api::project::Clone {
-                    worktrees: vec![worktree],
-                    listing: None,
-                })),
-                ..api::Project::default()
-            };
-            Host {
-                projects: Some(kept(vec![project])),
-                ..Host::default()
-            }
-        };
-
-        let mut sidebar = fresh();
-        sidebar.hear(make_host(Some("https://example.com/docs/")));
-
-        let worktree_place = WorktreePlace {
-            project: project_row("lune", 1),
-            worktree: tab_of(1, 0),
-        };
-        let browser_20 = ViewPlace::new(worktree_place.clone(), ViewKey::browser(20));
-        let browser_21 = ViewPlace::new(worktree_place.clone(), ViewKey::browser(21));
-
-        let lines = screen(&mut sidebar, false, 36, 12);
-        let view_lines: Vec<&str> = lines.iter().skip(6).take(3).map(String::as_str).collect();
-        assert!(view_lines[0].contains("lune/main"), "{view_lines:#?}");
-        assert!(
-            view_lines[1].contains(icons::BROWSER) && view_lines[1].contains("example.com/docs"),
-            "{view_lines:#?}"
-        );
-        assert!(
-            view_lines[2].contains(icons::BROWSER) && view_lines[2].contains("browser"),
-            "{view_lines:#?}"
-        );
-
-        let seat = Seat {
-            on: Machine::Local,
-            project: ProjectId::of(1).unwrap(),
-            at: Sitting::Worktree {
-                worktree: worktree_place.worktree,
-                layout: SeatedLayout::Live {
-                    arranged: Arranged::Tabs,
-                    version: None,
-                    view: Some(ViewKey::browser(20)),
-                },
-            },
-        };
-        sidebar.sit(seat, test_wall());
-        let seated_lines = screen(&mut sidebar, false, 36, 12);
-        assert!(
-            seated_lines[7].starts_with(HERE_MARK) && seated_lines[7].contains("example.com/docs"),
-            "{seated_lines:#?}"
-        );
-        assert_eq!(
-            sidebar.here_row,
-            Some(Spot::Local(Place::View(browser_20.clone())))
-        );
-        let browser_context = sidebar.view_context();
-        assert_eq!(browser_context.machine(), &Machine::Local);
-        assert!(browser_context.worktree_row().is_some());
-        assert_eq!(browser_context.arranged(), Some(Arranged::Tabs));
-        assert_eq!(browser_context.view_place(), Some(browser_20.clone()));
-        assert!(matches!(
-            browser_context.view_row(),
-            Some(ViewRow::Browser {
-                shelved: Some(_),
-                ..
-            })
-        ));
-        let gone_browser = ViewPlace::new(worktree_place.clone(), ViewKey::browser(99));
-        let gone_context = sidebar
-            .context_at(&Machine::Local, Place::View(gone_browser), Origin::Views)
-            .expect("worktree still produces a context for an unlisted browser view");
-        assert_eq!(gone_context.machine(), &Machine::Local);
-        assert!(matches!(
-            gone_context.view_row(),
-            Some(ViewRow::Browser { shelved: None, .. })
-        ));
-
-        sidebar.focus(Keys::Sidebar, test_wall());
-        assert_eq!(
-            sidebar.lit_spot(),
-            Some(&Spot::Local(Place::View(browser_20.clone())))
-        );
-        assert_eq!(
-            sidebar.key(&KeyEvent::from(KeyCode::Enter), moment(160_000)),
-            Asked::Go {
-                on: Machine::Local,
-                place: Place::View(browser_20.clone())
-            }
-        );
-
-        sidebar.key(&char('u'), moment(160_000));
-        let dotted_lines = screen(&mut sidebar, true, 36, 12);
-        assert!(
-            dotted_lines[7].contains(NEW),
-            "unread dot appears on browser row: {dotted_lines:#?}"
-        );
-        let _ = sidebar.ticked(moment(161_000), false);
-        let still_dotted = screen(&mut sidebar, true, 36, 12);
-        assert!(
-            still_dotted[7].contains(NEW),
-            "unread dot on browser row survives live pruning: {still_dotted:#?}"
-        );
-
-        type_in(&mut sidebar, "/example");
-        assert_eq!(
-            sidebar.lit_spot(),
-            Some(&Spot::Local(Place::View(browser_20.clone())))
-        );
-        sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(162_000));
-
-        type_in(&mut sidebar, "/browser");
-        let browser_rows = sidebar
-            .rows
-            .iter()
-            .filter(|row| matches!(row, Row::View { .. }))
-            .count();
-        assert_eq!(
-            browser_rows, 2,
-            "searching 'browser' matches both URL and start-page browsers"
-        );
-        sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(162_000));
-
-        sidebar.light(Spot::Local(Place::View(browser_20.clone())));
-        type_in(&mut sidebar, "mo");
-        assert_eq!(
-            sidebar.key(&char('d'), moment(162_000)),
-            close_here(Act::View(ViewKey::browser(20)), 1)
-        );
-        assert_eq!(
-            sidebar.lit.as_ref().and_then(|lit| match lit {
-                Lit::Closing { landing, .. } => landing.clone(),
-                Lit::On(_) => None,
-            }),
-            Some(Spot::Local(Place::View(browser_21))),
-            "closing a browser row lands on the next browser row"
-        );
-
-        sidebar.light(Spot::Local(Place::Worktree(worktree_place.clone())));
-        let plan = sidebar
-            .plan(
-                &Machine::Local,
-                worktree_place.project.listed(),
-                Scope::Worktree(worktree_place.worktree),
-            )
-            .unwrap();
-        let Act::Worktree {
-            seen,
-            seen_browsers,
-            ..
-        } = plan.into_act()
-        else {
-            panic!("expected worktree close act");
-        };
-        assert_eq!(
-            seen,
-            vec![ViewId::of(1).unwrap()],
-            "worktree close seen lists terminal ids only, matching luned"
-        );
-        assert_eq!(
-            seen_browsers,
-            vec![ViewId::of(20).unwrap(), ViewId::of(21).unwrap()],
-            "worktree close seen_browsers lists browser ids, guarding browser views too"
-        );
-
-        let project_plan = sidebar
-            .plan(
-                &Machine::Local,
-                worktree_place.project.listed(),
-                Scope::Project,
-            )
-            .unwrap();
-        let Act::Project {
-            seen,
-            seen_browsers,
-            ..
-        } = project_plan.into_act()
-        else {
-            panic!("expected project close act");
-        };
-        assert_eq!(seen, vec![ViewId::of(1).unwrap()]);
-        assert_eq!(
-            seen_browsers,
-            vec![ViewId::of(20).unwrap(), ViewId::of(21).unwrap()]
-        );
-    }
-
-    #[test]
-    fn a_worktree_with_only_a_browser_view_renders_and_folds_like_a_terminal_worktree() {
-        use api::worktree::{View as ApiView, view::Kind};
-
-        let browser = api::Browser {
-            id: 30,
-            url: Some("https://lune.dev".to_owned()),
-        };
-        let worktree = api::Worktree {
-            id: tab_of(1, 0).get(),
-            name: "docs".to_owned(),
-            folder: "/w/lune/docs".to_owned(),
-            seen: Some(api::worktree::Seen::Unread(())),
-            terminals: Vec::new(),
-            views: Some(api::worktree::Views {
-                items: vec![ApiView {
-                    kind: Some(Kind::Browser(browser)),
-                }],
-            }),
-            arranged: Some(api::Arrangement::Tabs.into()),
-            ..api::Worktree::default()
-        };
-        let project = api::Project {
-            id: 1,
-            name: "lune".to_owned(),
-            dir: "/w/lune".to_owned(),
-            holds: Some(api::project::Holds::Clone(api::project::Clone {
-                worktrees: vec![worktree],
-                listing: None,
-            })),
-            ..api::Project::default()
-        };
-        let mut sidebar = fresh();
-        sidebar.hear(Host {
-            projects: Some(kept(vec![project])),
-            ..Host::default()
-        });
-        sidebar.focus(Keys::Sidebar, test_wall());
-
-        let worktree_place = WorktreePlace {
-            project: project_row("lune", 1),
-            worktree: tab_of(1, 0),
-        };
-        let browser_place = ViewPlace::new(worktree_place.clone(), ViewKey::browser(30));
-        let lines = screen(&mut sidebar, true, 36, 10);
-        assert!(
-            lines.iter().any(|line| line.contains("lune.dev")),
-            "{lines:#?}"
-        );
-
-        sidebar.light(Spot::Local(Place::View(browser_place.clone())));
-        sidebar.key(&char('h'), moment(160_000));
-        assert_eq!(
-            sidebar.lit_spot(),
-            Some(&Spot::Local(Place::Worktree(worktree_place)))
-        );
-        assert!(
-            !screen(&mut sidebar, true, 36, 10)
-                .iter()
-                .any(|line| line.contains("lune.dev")),
-            "folding hides the browser row"
-        );
-
-        sidebar.key(&char('l'), moment(160_000));
-        assert_eq!(
-            sidebar.lit_spot(),
-            Some(&Spot::Local(Place::View(browser_place)))
-        );
-        assert!(
-            screen(&mut sidebar, true, 36, 10)
-                .iter()
-                .any(|line| line.contains("lune.dev"))
-        );
-    }
-
-    #[test]
     fn aimed_view_falls_back_to_the_shown_worktree_when_the_focused_view_is_not_listed() {
         let mut sidebar = two_sessions();
         let older = tab_of(10, 0);
@@ -23962,9 +23334,9 @@ mod tests {
                 sidebar.key(&char('d'), moment(170_010)),
                 Asked::Close {
                     on: Machine::Local,
-                    act: Act::View(ViewKey::Terminal(key)),
+                    act: Act::View(view),
                     ..
-                } if key.id.get() == 1
+                } if view.key().id.get() == 1
             ),
             "dd close chord survives a project rename between the two presses"
         );
@@ -24086,77 +23458,6 @@ mod tests {
             "Unread on a gone view writes no stale mark"
         );
         assert_eq!(sidebar.notices.newest(), Some("menu: that view is gone"));
-    }
-
-    #[test]
-    fn unread_from_a_browser_view_toggles_its_unread_dot() {
-        use api::worktree::{View as ApiView, view::Kind};
-
-        let browser = api::Browser {
-            id: 30,
-            url: Some("https://lune.dev".to_owned()),
-        };
-        let worktree = api::Worktree {
-            id: tab_of(1, 0).get(),
-            name: "docs".to_owned(),
-            folder: "/w/lune/docs".to_owned(),
-            seen: Some(api::worktree::Seen::Unread(())),
-            terminals: Vec::new(),
-            views: Some(api::worktree::Views {
-                items: vec![ApiView {
-                    kind: Some(Kind::Browser(browser)),
-                }],
-            }),
-            arranged: Some(api::Arrangement::Tabs.into()),
-            ..api::Worktree::default()
-        };
-        let project = api::Project {
-            id: 1,
-            name: "lune".to_owned(),
-            dir: "/w/lune".to_owned(),
-            holds: Some(api::project::Holds::Clone(api::project::Clone {
-                worktrees: vec![worktree],
-                listing: None,
-            })),
-            ..api::Project::default()
-        };
-        let mut sidebar = fresh();
-        sidebar.hear(Host {
-            projects: Some(kept(vec![project])),
-            ..Host::default()
-        });
-        sidebar.sit(
-            Seat {
-                on: Machine::Local,
-                project: ProjectId::of(1).unwrap(),
-                at: Sitting::Worktree {
-                    worktree: tab_of(1, 0),
-                    layout: SeatedLayout::Live {
-                        arranged: Arranged::Tabs,
-                        version: None,
-                        view: Some(ViewKey::browser(30)),
-                    },
-                },
-            },
-            test_wall(),
-        );
-
-        let ctx = sidebar.view_context();
-        assert!(ctx.fits(Action::UnreadBrowser));
-        assert!(!ctx.fits(Action::UnreadTerminal));
-        let agent = sidebar.agent_for(&ctx);
-        let key = listed("lune", 1).key(ViewId::of(30).unwrap());
-
-        assert_eq!(
-            sidebar.act_in_menu(&ctx, Action::UnreadBrowser, agent, moment(160_000).system),
-            Asked::Nothing
-        );
-        assert!(sidebar.news.is_unread(key));
-        assert_eq!(
-            sidebar.act_in_menu(&ctx, Action::UnreadBrowser, agent, moment(160_001).system),
-            Asked::Nothing
-        );
-        assert!(!sidebar.news.is_unread(key));
     }
 
     #[test]

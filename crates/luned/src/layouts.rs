@@ -13,13 +13,11 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
 use lune_domain::projects::{Argv, Arranged, BARE, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
-    Ask, Browser, BrowserTarget, BrowserUrl, Change, CloneTarget, CloseTarget, Closing, Dir, Id,
-    Line, NAME_CHARS_MAX, Name, Placed, ReviveWorktree, Subfolder,
+    Ask, Change, CloneTarget, Closing, Dir, Id, Line, NAME_CHARS_MAX, Name, Placed, ReviveWorktree,
+    Subfolder,
 };
 use lune_domain::projects::{Holds, ProjectName, WorktreeRef};
-use lune_domain::projects::{
-    LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, PATH_BYTES_MAX, VIEWS_MAX, WorktreeId,
-};
+use lune_domain::projects::{LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, VIEWS_MAX, WorktreeId};
 use lune_domain::projects::{
     Laid, LayoutRef, Made, MoveTo, Project, ProjectId, Projects, Ran, Relaid, Runs, SplitAt,
 };
@@ -46,7 +44,6 @@ use crate::resume::synthesize::{LiveTerminal, SynthesizedResume, Synthesizer};
 use crate::resume::{self, trust};
 use crate::shells::Shell;
 use crate::shows::{AskNumber, direction_said};
-use crate::terminal_socket::{self, PaneInfo, PaneRef, SocketCommand, SplitAction};
 use crate::watch::Troubles;
 use crate::{Directory, log, shells};
 
@@ -190,7 +187,6 @@ pub enum Command {
     ReloadResume {
         answer: oneshot::Sender<api::ReloadResumeResponse>,
     },
-    Socket(SocketCommand),
     WorktreeFolder {
         worktree: WorktreeId,
         answer: oneshot::Sender<Result<Rooted, Unrooted<WorktreeId>>>,
@@ -374,15 +370,6 @@ pub enum Asked {
         opens: Opens,
     },
     Welcome,
-    Browser(Option<BrowserUrl>),
-    Navigate {
-        view: ViewId,
-        url: Option<BrowserUrl>,
-    },
-    BrowserTty {
-        view: ViewId,
-        tty: Option<String>,
-    },
     Review,
     Close(ViewId),
     Focus(Focus),
@@ -466,34 +453,6 @@ impl Asked {
                 Asked::Open { beside, opens }
             }
             Event::Welcome(()) => Asked::Welcome,
-            Event::Browser(show_request::Browser { url }) => {
-                let url = url
-                    .as_deref()
-                    .map(BrowserUrl::parse)
-                    .transpose()
-                    .map_err(|why| format!("browser: {why}"))?;
-                Asked::Browser(url)
-            }
-            Event::Navigate(show_request::Navigate { view, url }) => {
-                let view = id("navigate", view).map(ViewId::new)?;
-                let url = url
-                    .as_deref()
-                    .map(BrowserUrl::parse)
-                    .transpose()
-                    .map_err(|why| format!("navigate: {why}"))?;
-                Asked::Navigate { view, url }
-            }
-            Event::BrowserTty(show_request::BrowserTty { view, tty }) => {
-                let view = id("browser_tty", view).map(ViewId::new)?;
-                if let Some(tty) = &tty
-                    && (tty.is_empty()
-                        || tty.len() > PATH_BYTES_MAX
-                        || tty.chars().any(char::is_control))
-                {
-                    return Err("browser_tty: invalid tty path".to_owned());
-                }
-                Asked::BrowserTty { view, tty }
-            }
             Event::Review(()) => Asked::Review,
             Event::Close(view) => Asked::Close(id("close", view).map(ViewId::new)?),
             Event::Focus(show_request::Focus { to, step }) => {
@@ -758,7 +717,6 @@ struct ClosedTerminal {
 #[derive(Clone, Debug)]
 enum ClosedKind {
     Terminal(Box<ClosedTerminal>),
-    Browser { url: Option<BrowserUrl> },
     Review,
     Welcome,
 }
@@ -793,7 +751,6 @@ struct PreparedTerminal {
 
 enum PreparedKind {
     Terminal(Box<PreparedTerminal>),
-    Browser { url: Option<BrowserUrl> },
     Review,
     Welcome,
 }
@@ -968,7 +925,6 @@ struct Opening {
 
 enum Opener {
     Client(ClientId),
-    Socket(oneshot::Sender<Result<(), String>>),
     Flow {
         replaces: Option<ViewId>,
         answer: oneshot::Sender<Result<ViewId, String>>,
@@ -1051,7 +1007,6 @@ enum Asker {
 struct WorktreeClosing {
     worktree: WorktreeId,
     terminals: Vec<TerminalViewId>,
-    browsers: BTreeSet<ViewId>,
     snapshots: Vec<ClosedView>,
 }
 
@@ -1059,7 +1014,6 @@ struct ProjectClosing {
     project: ProjectId,
     worktrees: Vec<WorktreeId>,
     terminals: Vec<TerminalViewId>,
-    browsers: BTreeSet<ViewId>,
 }
 
 enum Closes {
@@ -1117,7 +1071,6 @@ enum ClientPlace {
     Showing {
         worktree: WorktreeId,
         focus: Option<ViewId>,
-        browser_ttys: BTreeMap<ViewId, String>,
         laid_said: Option<show_response::Laid>,
     },
     Stranded {
@@ -1146,17 +1099,6 @@ impl Client {
 
     fn showing_worktree(&self, worktree: WorktreeId) -> bool {
         matches!(self.place, ClientPlace::Showing { worktree: shown, .. } if shown == worktree)
-    }
-
-    fn browser_ttys(&self, worktree: WorktreeId) -> Option<&BTreeMap<ViewId, String>> {
-        match &self.place {
-            ClientPlace::Showing {
-                worktree: shown,
-                browser_ttys,
-                ..
-            } if *shown == worktree => Some(browser_ttys),
-            ClientPlace::Showing { .. } | ClientPlace::Stranded { .. } => None,
-        }
     }
 }
 
@@ -1378,17 +1320,12 @@ impl Layouts {
             Command::Change { change, answer } => {
                 let changing = match change {
                     Ask::Change(change) => self.changed_opening(change),
-                    Ask::CloseWorktree {
-                        worktree,
-                        seen,
-                        seen_browsers,
-                    } => self.close_worktree(worktree, &seen, seen_browsers.as_ref()),
+                    Ask::CloseWorktree { worktree, seen } => self.close_worktree(worktree, &seen),
                     Ask::CloseProject {
                         project,
                         worktrees,
                         seen,
-                        seen_browsers,
-                    } => self.close_project(project, &worktrees, &seen, seen_browsers.as_ref()),
+                    } => self.close_project(project, &worktrees, &seen),
                     Ask::Bring { worktree, from } => self.bring(worktree, from).map(|taken| {
                         Changing::Done(match taken {
                             Some(worktree) => Outcome::Taken {
@@ -1398,10 +1335,7 @@ impl Layouts {
                             None => Outcome::Untaken { opened: None },
                         })
                     }),
-                    Ask::CloseView(target) => self.close_view(target),
-                    Ask::OpenBrowser { target, url } => {
-                        self.open_browser(target, url).map(Changing::Done)
-                    }
+                    Ask::CloseView(key) => self.close_view(key),
                     Ask::ReviveView => self.revive_view(),
                 };
                 self.changing(changing, answer);
@@ -1545,7 +1479,7 @@ impl Layouts {
             },
             Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
             Command::FocusView { view, answer } => {
-                let _ = answer.send(self.socket_focus_pane(view));
+                let _ = answer.send(self.focus_view(view));
             }
             Command::StepRunning { view, answer } => {
                 let _ = answer.send(self.step_running(view));
@@ -1583,7 +1517,6 @@ impl Layouts {
                 self.retain_known(|_, known| !gone(known));
                 self.listed.clear();
             }
-            Command::Socket(command) => self.socket_command(command),
         }
     }
 
@@ -1830,9 +1763,6 @@ impl Layouts {
                     self.tell(client, show_response::Event::Refused(why));
                 }
             }
-            Opener::Socket(answer) => {
-                let _ = answer.send(made);
-            }
             Opener::Flow { replaces, answer } => {
                 self.replace(replaces, made.map(|()| view), answer);
             }
@@ -1981,330 +1911,7 @@ impl Layouts {
         }
     }
 
-    fn socket_command(&mut self, command: SocketCommand) {
-        assert!(
-            self.clients.len() <= CLIENTS_MAX,
-            "layouts tracks at most CLIENTS_MAX clients"
-        );
-        match command {
-            SocketCommand::CurrentPane {
-                tty,
-                cwd,
-                runtime,
-                answer,
-            } => {
-                let _ =
-                    answer.send(self.socket_current_pane(tty.as_deref(), cwd.as_deref(), &runtime));
-            }
-            SocketCommand::ListPanes {
-                tty,
-                runtime,
-                answer,
-            } => {
-                let _ = answer.send(self.socket_list_panes(tty.as_deref(), &runtime));
-            }
-            SocketCommand::Neighbor {
-                from,
-                direction,
-                answer,
-            } => {
-                let _ = answer.send(self.socket_neighbor(from, direction));
-            }
-            SocketCommand::Split {
-                from,
-                direction,
-                action,
-                answer,
-            } => match self.socket_split(from, direction, action) {
-                Ok(Some(opening)) => {
-                    let then = OnMade::Open(opening.then, Opener::Socket(answer));
-                    self.awaits_made(opening.call, then);
-                }
-                Ok(None) => {
-                    let _ = answer.send(Ok(()));
-                }
-                Err(why) => {
-                    let _ = answer.send(Err(why));
-                }
-            },
-            SocketCommand::TerminalKey { pane, answer } => {
-                let _ = answer.send(self.socket_terminal_key(pane));
-            }
-            SocketCommand::FocusPane { pane, answer } => {
-                let _ = answer.send(self.socket_focus_pane(pane));
-            }
-        }
-    }
-
-    fn socket_current_pane(
-        &self,
-        tty: Option<&str>,
-        cwd: Option<&str>,
-        runtime: &Path,
-    ) -> Result<Option<PaneRef>, String> {
-        assert_ne!(runtime.as_os_str(), "", "runtime folder is non-empty");
-        let projects = self.kept()?;
-        assert!(
-            self.known.len() <= VIEWS_MAX,
-            "known terminals stay within VIEWS_MAX"
-        );
-        if let Some(tty) = tty {
-            if let Some(view) = terminal_socket::view_from_browser_tty(runtime, tty)
-                && let Some((worktree, _)) = projects.holding_browser(view)
-            {
-                return Ok(Some(PaneRef {
-                    id: view,
-                    tab: worktree.id(),
-                }));
-            }
-            for (terminal, known) in &self.known {
-                if self
-                    .listed
-                    .get(&known.key)
-                    .and_then(|listed| listed.tty.as_deref())
-                    == Some(tty)
-                    && let Some((worktree, _)) = projects.holding_view(terminal.view())
-                {
-                    return Ok(Some(PaneRef {
-                        id: terminal.view(),
-                        tab: worktree.id(),
-                    }));
-                }
-            }
-        }
-        if let Some(cwd) = cwd {
-            for (terminal, known) in &self.known {
-                if self
-                    .listed
-                    .get(&known.key)
-                    .and_then(|listed| listed.cwd.as_ref())
-                    .is_some_and(|listed_cwd| listed_cwd.as_str() == cwd)
-                    && let Some((worktree, _)) = projects.holding_view(terminal.view())
-                {
-                    return Ok(Some(PaneRef {
-                        id: terminal.view(),
-                        tab: worktree.id(),
-                    }));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    fn socket_list_panes(
-        &self,
-        tty: Option<&str>,
-        runtime: &Path,
-    ) -> Result<Vec<PaneInfo>, String> {
-        assert_ne!(runtime.as_os_str(), "", "runtime folder is non-empty");
-        let projects = self.kept()?;
-        let scoped = self
-            .socket_current_pane(tty, None, runtime)?
-            .map(|pane| pane.tab);
-        let mut panes = Vec::new();
-        for (_, worktree) in projects.worktrees() {
-            if scoped.is_some_and(|tab| tab != worktree.id()) {
-                continue;
-            }
-            for view in worktree.layout().views() {
-                let (id, tty, command) = match view {
-                    View::Terminal(terminal) => {
-                        let listed = self
-                            .known
-                            .get(&terminal.id())
-                            .and_then(|known| self.listed.get(&known.key));
-                        let tty = listed.and_then(|it| it.tty.clone());
-                        let command = listed.and_then(|it| match &it.is {
-                            Is::Running {
-                                front: Some(front), ..
-                            } => front.argv.first().cloned(),
-                            Is::Running { front: None, .. } | Is::Ended { .. } => None,
-                        });
-                        (terminal.id().view(), tty, command)
-                    }
-                    View::Browser(browser) => (
-                        browser.id(),
-                        self.live_browser_tty(worktree.id(), browser.id(), tty, runtime),
-                        Some("terminal-browser".to_owned()),
-                    ),
-                    View::Welcome(id) | View::Review(id) => (*id, None, None),
-                };
-                panes.push(PaneInfo {
-                    id,
-                    tab: worktree.id(),
-                    tty,
-                    command,
-                });
-            }
-        }
-        assert!(
-            panes.len() <= VIEWS_MAX,
-            "listed panes never exceed VIEWS_MAX"
-        );
-        Ok(panes)
-    }
-
-    fn live_browser_tty(
-        &self,
-        worktree: WorktreeId,
-        view: ViewId,
-        caller_tty: Option<&str>,
-        runtime: &Path,
-    ) -> Option<String> {
-        let valid = |registered: &str| {
-            terminal_socket::view_from_browser_tty(runtime, registered) == Some(view)
-        };
-        let matching_ttys = caller_tty.and_then(|caller| {
-            self.clients
-                .values()
-                .filter_map(|client| client.browser_ttys(worktree))
-                .find(|ttys| ttys.values().any(|it| it == caller))
-        });
-        if let Some(ttys) = matching_ttys
-            && let Some(registered) = ttys.get(&view)
-            && valid(registered)
-        {
-            return Some(registered.clone());
-        }
-        self.clients
-            .values()
-            .filter_map(|client| client.browser_ttys(worktree))
-            .find_map(|ttys| {
-                let registered = ttys.get(&view)?;
-                valid(registered).then(|| registered.clone())
-            })
-    }
-
-    fn socket_neighbor(
-        &self,
-        from: ViewId,
-        direction: Direction,
-    ) -> Result<Option<PaneRef>, String> {
-        let projects = self.kept()?;
-        let Some((worktree, _)) = projects.holding_view(from) else {
-            return Ok(None);
-        };
-        let shown = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree.id()));
-        let size = fit(shown, worktree.layout().as_layout(), &self.known)
-            .map_or(UNSHOWN_SIZE, |fit| fit.size);
-        let Some(neighbor) = worktree.layout().beside(from, direction, size) else {
-            return Ok(None);
-        };
-        assert_ne!(neighbor, from, "a view's neighbour is another view");
-        assert!(
-            worktree.layout().holds(neighbor),
-            "the neighbour belongs to the same worktree"
-        );
-        Ok(Some(PaneRef {
-            id: neighbor,
-            tab: worktree.id(),
-        }))
-    }
-
-    fn socket_split(
-        &mut self,
-        from: ViewId,
-        direction: Option<Direction>,
-        action: SplitAction,
-    ) -> Result<Option<Pending<MakeCall, Opening>>, String> {
-        let projects = self.kept()?;
-        let Some((worktree_ref, _)) = projects.holding_view(from) else {
-            return Err(format!("no layout holds view {from}"));
-        };
-        let worktree = worktree_ref.id();
-        let shown = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree));
-        let size = fit(shown, worktree_ref.layout().as_layout(), &self.known)
-            .map_or(UNSHOWN_SIZE, |fit| fit.size);
-        let preferred = match direction {
-            Some(Direction::Left | Direction::Right) => BesideLaid::Towards(Towards::Right),
-            Some(Direction::Up | Direction::Down) => BesideLaid::Towards(Towards::Down),
-            None => BesideLaid::Focused,
-        };
-        let argv = match action {
-            SplitAction::Browser(url) => {
-                let view = self
-                    .place_browser(
-                        worktree,
-                        Some(from),
-                        preferred,
-                        Some(BesideLaid::Focused),
-                        url,
-                        size,
-                    )
-                    .map_err(Failed::said)?;
-                for client in self.clients.values_mut() {
-                    if let ClientPlace::Showing {
-                        worktree: shown,
-                        focus,
-                        ..
-                    } = &mut client.place
-                        && *shown == worktree
-                    {
-                        *focus = Some(view);
-                    }
-                }
-                return Ok(None);
-            }
-            SplitAction::Command(argv) => argv,
-        };
-        let opens = Opens::Command(argv);
-        let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
-        let projects = self.kept()?;
-        let (project, found) = projects.find(worktree).ok_or("the worktree is gone")?;
-        let (placed, inner) =
-            placement(found.layout(), Some(from), preferred, terminal.view(), size).or_else(
-                |_| {
-                    placement(
-                        found.layout(),
-                        Some(from),
-                        BesideLaid::Focused,
-                        terminal.view(),
-                        size,
-                    )
-                },
-            )?;
-        let folder = project.folder(worktree).ok_or("its project holds it not")?;
-        let cwd = Directory::from(&folder);
-        let made = Terminal::new(terminal, folder, opens.runs());
-        self.changed(Change::Open {
-            worktree,
-            view: View::Terminal(made),
-            placed,
-            size,
-        })?;
-        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
-        assert_eq!(
-            last_focus,
-            Ok(Some(terminal.view())),
-            "split terminal opens focused"
-        );
-        self.focus_on(None, terminal.view());
-        self.spawned(terminal, &cwd, &opens, inner).map(Some)
-    }
-
-    fn socket_terminal_key(&self, pane: ViewId) -> Result<TerminalKey, String> {
-        let projects = self.kept()?;
-        let Some((_, terminal)) = projects.holding_terminal(pane) else {
-            return Err(format!("view {pane} runs no terminal"));
-        };
-        let Some(known) = self.known.get(&terminal.id()) else {
-            return Err(format!("terminal {pane} is not running"));
-        };
-        assert_eq!(
-            terminal.id().view(),
-            pane,
-            "resolved terminal matches requested pane"
-        );
-        Ok(known.key)
-    }
-
-    fn socket_focus_pane(&mut self, pane: ViewId) -> Result<(), String> {
+    fn focus_view(&mut self, pane: ViewId) -> Result<(), String> {
         let projects = self.kept()?;
         let Some((worktree_ref, _)) = projects.holding_view(pane) else {
             return Err(format!("no layout holds view {pane}"));
@@ -2352,7 +1959,6 @@ impl Layouts {
         let place = ClientPlace::Showing {
             worktree,
             focus,
-            browser_ttys: BTreeMap::new(),
             laid_said: None,
         };
         let client = Client {
@@ -2521,7 +2127,6 @@ impl Layouts {
                 self.client(client).place = ClientPlace::Showing {
                     worktree: to,
                     focus,
-                    browser_ttys: BTreeMap::new(),
                     laid_said: None,
                 };
                 self.went(to);
@@ -2799,9 +2404,8 @@ impl Layouts {
         project: ProjectId,
         seen_worktrees: &BTreeSet<WorktreeId>,
         seen: &BTreeSet<ViewId>,
-        seen_browsers: Option<&BTreeSet<ViewId>>,
     ) -> Result<Changing, Failed> {
-        let closing = self.seen_project(project, seen_worktrees, seen, seen_browsers)?;
+        let closing = self.seen_project(project, seen_worktrees, seen)?;
         if closing.terminals.is_empty() {
             if let Some(why) = self.store.closed(Closing::Project(project))? {
                 self.unwritten(&why);
@@ -2821,7 +2425,6 @@ impl Layouts {
         project: ProjectId,
         seen_worktrees: &BTreeSet<WorktreeId>,
         seen: &BTreeSet<ViewId>,
-        seen_browsers: Option<&BTreeSet<ViewId>>,
     ) -> Result<ProjectClosing, Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unknown = || Failed::Refused(format!("no project has the id {project}"));
@@ -2831,16 +2434,12 @@ impl Layouts {
             .worktrees()
             .flat_map(|worktree| worktree.layout().terminals().map(Terminal::id))
             .collect();
-        let browsers: BTreeSet<ViewId> = held
-            .worktrees()
-            .flat_map(|worktree| worktree.layout().browsers().map(Browser::id))
-            .collect();
         assert!(
             worktrees.len() <= WORKTREES_MAX,
             "a project holds at most {WORKTREES_MAX}"
         );
         assert!(
-            terminals.len() + browsers.len() <= VIEWS_MAX,
+            terminals.len() <= VIEWS_MAX,
             "a project holds at most {VIEWS_MAX} views"
         );
         let held_worktrees: BTreeSet<WorktreeId> = worktrees.iter().copied().collect();
@@ -2849,23 +2448,10 @@ impl Layouts {
             let changed = format!("project {project}'s worktrees or terminals are not those seen");
             return Err(Failed::Stale(format!("{changed}: they changed since")));
         }
-        match seen_browsers {
-            Some(expected) if *expected != browsers => {
-                let changed = format!("project {project}'s browsers are not those seen");
-                return Err(Failed::Stale(format!("{changed}: they changed since")));
-            }
-            None if !browsers.is_empty() => {
-                return Err(Failed::Stale(format!(
-                    "project {project} holds browser views this client did not see"
-                )));
-            }
-            Some(_) | None => {}
-        }
         Ok(ProjectClosing {
             project,
             worktrees,
             terminals,
-            browsers,
         })
     }
 
@@ -2874,14 +2460,13 @@ impl Layouts {
             project,
             worktrees,
             terminals,
-            browsers,
         } = &closing;
         let project = *project;
         let what = format!("project {project}'s terminals");
         let mux_closed = self.closed_terminals(terminals, CloseRollback::Ended, closed)?;
         let seen_worktrees = worktrees.iter().copied().collect();
         let seen = terminals.iter().map(|it| it.view()).collect();
-        let seen = self.seen_project(project, &seen_worktrees, &seen, Some(browsers));
+        let seen = self.seen_project(project, &seen_worktrees, &seen);
         if let Err(failed) = seen {
             self.unclose(&closing.terminals, CloseRollback::Ended);
             return Err(if mux_closed {
@@ -2932,9 +2517,8 @@ impl Layouts {
         &mut self,
         worktree: WorktreeId,
         seen: &BTreeSet<ViewId>,
-        seen_browsers: Option<&BTreeSet<ViewId>>,
     ) -> Result<Changing, Failed> {
-        let (terminals, browsers) = self.seen_worktree(worktree, seen, seen_browsers)?;
+        let terminals = self.seen_worktree(worktree, seen)?;
         if !terminals.is_empty() {
             self.read_runs();
         }
@@ -2948,7 +2532,6 @@ impl Layouts {
         let closing = WorktreeClosing {
             worktree,
             terminals,
-            browsers,
             snapshots,
         };
         if closing.terminals.is_empty() {
@@ -2969,13 +2552,11 @@ impl Layouts {
         &self,
         worktree: WorktreeId,
         seen: &BTreeSet<ViewId>,
-        seen_browsers: Option<&BTreeSet<ViewId>>,
-    ) -> Result<(Vec<TerminalViewId>, BTreeSet<ViewId>), Failed> {
+    ) -> Result<Vec<TerminalViewId>, Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unknown = || Failed::Refused(format!("no worktree has the id {worktree}"));
         let (_, shown) = projects.find(worktree).ok_or_else(unknown)?;
         let terminals: Vec<TerminalViewId> = shown.layout().terminals().map(Terminal::id).collect();
-        let browsers: BTreeSet<ViewId> = shown.layout().browsers().map(Browser::id).collect();
         if terminals
             .iter()
             .map(|it| it.view())
@@ -2985,24 +2566,12 @@ impl Layouts {
             let changed = format!("worktree {worktree}'s terminals are not the ones seen");
             return Err(Failed::Stale(format!("{changed}: they changed since")));
         }
-        match seen_browsers {
-            Some(expected) if *expected != browsers => {
-                let changed = format!("worktree {worktree}'s browsers are not the ones seen");
-                return Err(Failed::Stale(format!("{changed}: they changed since")));
-            }
-            None if !browsers.is_empty() => {
-                return Err(Failed::Stale(format!(
-                    "worktree {worktree} holds browser views this client did not see"
-                )));
-            }
-            Some(_) | None => {}
-        }
         let most = LAYOUT_VIEWS_MAX;
         assert!(
-            terminals.len() + browsers.len() <= most,
+            terminals.len() <= most,
             "a layout holds at most {most} views"
         );
-        Ok((terminals, browsers))
+        Ok(terminals)
     }
 
     fn closed_worktree(&mut self, closing: WorktreeClosing, closed: Closed) -> Result<(), Failed> {
@@ -3011,7 +2580,7 @@ impl Layouts {
         let terminals = &closing.terminals;
         let mux_closed = self.closed_terminals(terminals, CloseRollback::LiveIfKnown, closed)?;
         let seen = terminals.iter().map(|it| it.view()).collect();
-        if let Err(failed) = self.seen_worktree(worktree, &seen, Some(&closing.browsers)) {
+        if let Err(failed) = self.seen_worktree(worktree, &seen) {
             self.unclose(&closing.terminals, CloseRollback::LiveIfKnown);
             return Err(if mux_closed {
                 half_closed(what)(failed)
@@ -3034,7 +2603,6 @@ impl Layouts {
 
     fn left_worktree(&mut self, closing: WorktreeClosing) {
         let WorktreeClosing {
-            worktree,
             terminals,
             snapshots,
             ..
@@ -3042,56 +2610,19 @@ impl Layouts {
         for snapshot in snapshots {
             self.push_closed(snapshot);
         }
-        for client in self.clients.values_mut() {
-            if let ClientPlace::Showing {
-                worktree: shown,
-                browser_ttys,
-                ..
-            } = &mut client.place
-                && *shown == worktree
-            {
-                browser_ttys.clear();
-            }
-        }
         self.forget_closed(&terminals);
     }
 
-    fn close_view(&mut self, target: CloseTarget) -> Result<Changing, Failed> {
-        match target {
-            CloseTarget::Terminal(key) => {
-                let held = self.known.iter().find(|(_, known)| known.key == key);
-                let Some((&terminal, _)) = held else {
-                    let id = key.id;
-                    return Err(Failed::Gone(format!(
-                        "no view holds terminal {id} made then"
-                    )));
-                };
-                let closing = self.close_terminal(terminal, Recall::Kept)?;
-                Ok(Changing::ClosingView(closing))
-            }
-            CloseTarget::Browser(view) => {
-                let projects = self.kept().map_err(Failed::NotKept)?;
-                if projects.holding_browser(view).is_none() {
-                    return Err(Failed::Gone(format!("no layout holds browser view {view}")));
-                }
-                let known_count = self.known.len();
-                self.close_now(view, Recall::Kept)?;
-                let projects = self
-                    .store
-                    .projects()
-                    .expect("projects just changed are kept");
-                assert!(
-                    projects.holding_browser(view).is_none(),
-                    "browser view {view} left its layout"
-                );
-                assert_eq!(
-                    self.known.len(),
-                    known_count,
-                    "closing a browser leaves known terminals unchanged"
-                );
-                Ok(Changing::Done(Outcome::Done))
-            }
-        }
+    fn close_view(&mut self, key: TerminalKey) -> Result<Changing, Failed> {
+        let held = self.known.iter().find(|(_, known)| known.key == key);
+        let Some((&terminal, _)) = held else {
+            let id = key.id;
+            return Err(Failed::Gone(format!(
+                "no view holds terminal {id} made then"
+            )));
+        };
+        let closing = self.close_terminal(terminal, Recall::Kept)?;
+        Ok(Changing::ClosingView(closing))
     }
 
     fn shut_of(&self, terminal: TerminalViewId) -> Shut {
@@ -3460,7 +2991,6 @@ impl Layouts {
                 let ClientPlace::Showing {
                     worktree,
                     focus: focused,
-                    browser_ttys,
                     ..
                 } = &mut self.client(client).place
                 else {
@@ -3468,7 +2998,6 @@ impl Layouts {
                 };
                 *worktree = to;
                 *focused = focus;
-                browser_ttys.clear();
                 self.went(to);
             }
             Asked::Open { beside, opens } => {
@@ -3478,41 +3007,6 @@ impl Layouts {
                 }
             }
             Asked::Welcome => self.welcome(client)?,
-            Asked::Browser(url) => self.browser(client, url)?,
-            Asked::Navigate { view, url } => {
-                if !self.layout(worktree)?.holds(view) {
-                    return Ok(Done::Quiet);
-                }
-                if self.kept()?.holding_browser(view).is_none() {
-                    return Err(format!("view {view} runs no browser"));
-                }
-                self.changed(Change::Navigate { view, url })?;
-            }
-            Asked::BrowserTty { view, tty } => {
-                if !self.layout(worktree)?.holds(view) {
-                    return Ok(Done::Quiet);
-                }
-                if self.kept()?.holding_browser(view).is_none() {
-                    return Err(format!("view {view} runs no browser"));
-                }
-                let ClientPlace::Showing { browser_ttys, .. } = &mut self.client(client).place
-                else {
-                    unreachable!("a showing client updates browser tty");
-                };
-                match tty {
-                    Some(tty) => {
-                        if !terminal_socket::is_browser_client_tty(&tty, view) {
-                            return Err(format!(
-                                "browser_tty: {tty:?} is no browser tty for view {view}"
-                            ));
-                        }
-                        browser_ttys.insert(view, tty);
-                    }
-                    None => {
-                        browser_ttys.remove(&view);
-                    }
-                }
-            }
             Asked::Review => self.review(client)?,
             Asked::Close(view) => {
                 if !self.layout(worktree)?.holds(view) {
@@ -3752,208 +3246,6 @@ impl Layouts {
             "welcome view {view} opens focused"
         );
         Ok(())
-    }
-
-    fn place_browser(
-        &mut self,
-        worktree: WorktreeId,
-        focus: Option<ViewId>,
-        preferred: BesideLaid,
-        fallback: Option<BesideLaid>,
-        url: Option<BrowserUrl>,
-        size: Size,
-    ) -> Result<ViewId, Failed> {
-        let view = self.store.fresh()?;
-        let projects = self.kept().map_err(Failed::NotKept)?;
-        let (_, shown) = projects
-            .find(worktree)
-            .ok_or_else(|| Failed::Refused(format!("no worktree has the id {worktree}")))?;
-        let placed = match placement(shown.layout(), focus, preferred, view, size) {
-            Ok((placed, _)) => placed,
-            Err(why) => match fallback {
-                Some(fallback) => {
-                    placement(shown.layout(), focus, fallback, view, size)
-                        .map_err(Failed::Refused)?
-                        .0
-                }
-                None => return Err(Failed::Refused(why)),
-            },
-        };
-        let browser = View::Browser(Browser::new(view, url));
-        self.store.change(Change::Open {
-            worktree,
-            view: browser,
-            placed,
-            size,
-        })?;
-        let projects = self.kept().map_err(Failed::NotKept)?;
-        let held_in = projects.holding_browser(view).map(|(it, _)| it.id());
-        assert_eq!(
-            held_in,
-            Some(worktree),
-            "browser view {view} opened in its worktree"
-        );
-        let last_focus = self.layout(worktree).map(LayoutRef::last_focus);
-        assert_eq!(
-            last_focus,
-            Ok(Some(view)),
-            "browser view {view} opens focused"
-        );
-        Ok(view)
-    }
-
-    fn browser(&mut self, client: ClientId, url: Option<BrowserUrl>) -> Result<(), String> {
-        let (worktree, focus) = self.clients[&client]
-            .showing()
-            .expect("a showing client browses");
-        let size = self.size_of(client);
-        let beside = if focus.is_some() {
-            BesideLaid::Focused
-        } else {
-            BesideLaid::Largest
-        };
-        let view = self
-            .place_browser(worktree, focus, beside, None, url, size)
-            .map_err(Failed::said)?;
-        if let ClientPlace::Showing { focus, .. } = &mut self.client(client).place {
-            *focus = Some(view);
-        }
-        assert_eq!(
-            self.clients[&client].showing(),
-            Some((worktree, Some(view))),
-            "client focuses opened browser"
-        );
-        Ok(())
-    }
-
-    fn open_browser(
-        &mut self,
-        target: BrowserTarget,
-        url: Option<BrowserUrl>,
-    ) -> Result<Outcome, Failed> {
-        let known_view = |key: TerminalKey| {
-            self.known
-                .iter()
-                .find(|(_, known)| known.key == key)
-                .map(|(it, _)| it.view())
-        };
-        let (resolved, from_key) = match target {
-            BrowserTarget::Worktree { worktree, from } => {
-                let projects = self.kept().map_err(Failed::NotKept)?;
-                let in_same = from.and_then(known_view).filter(|view| {
-                    projects
-                        .holding_view(*view)
-                        .is_some_and(|(held, _)| held.id() == worktree)
-                });
-                (Ok((worktree, in_same)), from)
-            }
-            BrowserTarget::From { from, fallback } => {
-                let projects = self.kept().map_err(Failed::NotKept)?;
-                let found = known_view(from).and_then(|view| {
-                    projects
-                        .holding_view(view)
-                        .map(|(held, _)| (held.id(), Some(view)))
-                });
-                match (found, fallback) {
-                    (Some(existing), _) => (Ok(existing), Some(from)),
-                    (None, Some(spot)) => (Err(spot), Some(from)),
-                    (None, None) => {
-                        return Err(Failed::Refused(
-                            "no worktree holds that terminal".to_owned(),
-                        ));
-                    }
-                }
-            }
-            BrowserTarget::Folder(spot) => (Err(spot), None),
-        };
-        let (worktree, view, created) = match resolved {
-            Ok((worktree, beside_view)) => {
-                let view = self.open_browser_in(worktree, beside_view, url)?;
-                (worktree, view, false)
-            }
-            Err(spot) => {
-                let existing = self
-                    .kept()
-                    .map_err(Failed::NotKept)?
-                    .existing_worktree_for(&spot);
-                if let Some(worktree) = existing {
-                    let view = self.open_browser_in(worktree, None, url)?;
-                    (worktree, view, false)
-                } else {
-                    let made = self.store.change(Change::StartBrowser { spot, url })?;
-                    let Some(Made::Worktree(worktree)) = made else {
-                        unreachable!("StartBrowser for an unmade spot returns Made::Worktree");
-                    };
-                    let projects = self.kept().map_err(Failed::NotKept)?;
-                    let (_, shown) = projects
-                        .find(worktree)
-                        .expect("a worktree just started for a browser is held");
-                    let view = shown
-                        .layout()
-                        .last_focus()
-                        .expect("a started browser worktree focuses its new browser view");
-                    assert!(
-                        projects.holding_browser(view).is_some(),
-                        "started browser view {view} is a browser"
-                    );
-                    (worktree, view, true)
-                }
-            }
-        };
-        let outcome = match from_key {
-            Some(from_key) => match self.bring(worktree, from_key)? {
-                Some(worktree) => Outcome::Taken {
-                    worktree,
-                    opened: Some(view),
-                },
-                None => Outcome::Untaken { opened: Some(view) },
-            },
-            None if created => Outcome::Worktree {
-                worktree,
-                opened: Some(view),
-            },
-            None => Outcome::Found {
-                worktree,
-                opened: Some(projects::Opened::View(view)),
-            },
-        };
-        for client in self.clients.values_mut() {
-            if let ClientPlace::Showing {
-                worktree: shown,
-                focus,
-                ..
-            } = &mut client.place
-                && *shown == worktree
-            {
-                *focus = Some(view);
-            }
-        }
-        Ok(outcome)
-    }
-
-    fn open_browser_in(
-        &mut self,
-        worktree: WorktreeId,
-        beside_view: Option<ViewId>,
-        url: Option<BrowserUrl>,
-    ) -> Result<ViewId, Failed> {
-        let projects = self.kept().map_err(Failed::NotKept)?;
-        let (_, shown) = projects
-            .find(worktree)
-            .ok_or_else(|| Failed::Refused(format!("no worktree has the id {worktree}")))?;
-        let shown_clients = self
-            .clients
-            .values()
-            .filter(|it| it.showing_worktree(worktree));
-        let size =
-            fit(shown_clients, shown.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
-        let focus = beside_view.or_else(|| shown.layout().last_focus());
-        let beside = if focus.is_some() {
-            BesideLaid::Focused
-        } else {
-            BesideLaid::Largest
-        };
-        self.place_browser(worktree, focus, beside, None, url, size)
     }
 
     fn review(&mut self, client: ClientId) -> Result<(), String> {
@@ -4672,16 +3964,10 @@ impl Layouts {
             }
         }
         for client in self.clients.values_mut() {
-            if let ClientPlace::Showing {
-                focus,
-                browser_ttys,
-                ..
-            } = &mut client.place
+            if let ClientPlace::Showing { focus, .. } = &mut client.place
+                && *focus == Some(view)
             {
-                browser_ttys.remove(&view);
-                if *focus == Some(view) {
-                    *focus = heir;
-                }
+                *focus = heir;
             }
         }
         let projects = self.kept().map_err(Failed::NotKept)?;
@@ -4859,9 +4145,6 @@ impl Layouts {
                     resume,
                 }))
             }
-            View::Browser(browser) => ClosedKind::Browser {
-                url: browser.url().cloned(),
-            },
             View::Review(_) => ClosedKind::Review,
             View::Welcome(_) => ClosedKind::Welcome,
         };
@@ -5091,7 +4374,6 @@ impl Layouts {
                     resume: resume.clone(),
                 }))
             }
-            ClosedKind::Browser { url } => PreparedKind::Browser { url: url.clone() },
             ClosedKind::Review => PreparedKind::Review,
             ClosedKind::Welcome => PreparedKind::Welcome,
         };
@@ -5161,10 +4443,6 @@ impl Layouts {
                 let made = Terminal::new(terminal, spawn_folder.clone(), runs.clone()).named(name);
                 terminal_spawn = Some((terminal, spawn_folder, changed_folder, runs, resume));
                 View::Terminal(made)
-            }
-            PreparedKind::Browser { url } => {
-                let id = self.store.fresh().map_err(ReviveFailure::Requeue)?;
-                View::Browser(Browser::new(id, url))
             }
             PreparedKind::Review => {
                 View::Review(self.store.fresh().map_err(ReviveFailure::Requeue)?)
@@ -5886,14 +5164,8 @@ impl Layouts {
             .moved(terminal, to, size, followed)
             .map_err(Failed::said)?;
         for client in self.clients.values_mut().filter(|client| follows(client)) {
-            if let ClientPlace::Showing {
-                worktree,
-                browser_ttys,
-                ..
-            } = &mut client.place
-            {
+            if let ClientPlace::Showing { worktree, .. } = &mut client.place {
                 *worktree = to;
-                browser_ttys.clear();
             }
         }
         if followed {
@@ -6901,12 +6173,6 @@ fn laid(
         let id = layout::Leaf::id(view);
         let (found, phone_size) = match view {
             View::Welcome(_) => (Found::Welcome(()), None),
-            View::Browser(browser) => (
-                Found::Browser(show_response::view::Browser {
-                    url: browser.url().map(|url| url.as_str().to_owned()),
-                }),
-                None,
-            ),
             View::Review(_) => (Found::Review(()), None),
             View::Terminal(terminal) => match known.get(&terminal.id()) {
                 Some(known) => {
@@ -7066,7 +6332,6 @@ mod tests {
             size: None,
             cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
             title: String::new(),
-            tty: None,
             is,
         }
     }
@@ -7576,7 +6841,6 @@ mod tests {
                     size,
                     cwd: Directory::parse(cwd.to_owned()).ok(),
                     title: title.to_owned(),
-                    tty: None,
                     is,
                 },
             )])
@@ -7794,7 +7058,6 @@ mod tests {
             size: None,
             cwd: None,
             title: String::new(),
-            tty: None,
             is: Is::Running {
                 root: AgentPid::new(10).unwrap(),
                 front: None,
@@ -7810,7 +7073,6 @@ mod tests {
             size: None,
             cwd: None,
             title: String::new(),
-            tty: None,
             is: Is::Running {
                 root: AgentPid::new(10).unwrap(),
                 front: None,

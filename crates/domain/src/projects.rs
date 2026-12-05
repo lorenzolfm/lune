@@ -27,9 +27,9 @@ pub use view::{
     Argv, Arranged, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs, Session, SplitAt,
     quoted,
 };
-pub use view::{Browser, BrowserUrl, Terminal, TerminalViewId};
 pub use view::{Focus, Shape};
-pub use view::{LINE_BYTES_MAX, SESSION_BYTES_MAX, URL_BYTES_MAX};
+pub use view::{LINE_BYTES_MAX, SESSION_BYTES_MAX};
+pub use view::{Terminal, TerminalViewId};
 
 pub const PROJECTS_MAX: usize = 64;
 
@@ -1014,14 +1014,6 @@ pub enum Change {
         arranged: Arranged,
     },
     Ran(Vec<Ran>),
-    Navigate {
-        view: ViewId,
-        url: Option<BrowserUrl>,
-    },
-    StartBrowser {
-        spot: Spot,
-        url: Option<BrowserUrl>,
-    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1083,47 +1075,22 @@ pub enum Closing {
 }
 
 #[derive(Debug)]
-pub enum BrowserTarget {
-    Worktree {
-        worktree: WorktreeId,
-        from: Option<TerminalKey>,
-    },
-    From {
-        from: TerminalKey,
-        fallback: Option<Spot>,
-    },
-    Folder(Spot),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseTarget {
-    Terminal(TerminalKey),
-    Browser(ViewId),
-}
-
-#[derive(Debug)]
 pub enum Ask {
     Change(Change),
     CloseWorktree {
         worktree: WorktreeId,
         seen: BTreeSet<ViewId>,
-        seen_browsers: Option<BTreeSet<ViewId>>,
     },
     CloseProject {
         project: ProjectId,
         worktrees: BTreeSet<WorktreeId>,
         seen: BTreeSet<ViewId>,
-        seen_browsers: Option<BTreeSet<ViewId>>,
     },
     Bring {
         worktree: WorktreeId,
         from: TerminalKey,
     },
-    CloseView(CloseTarget),
-    OpenBrowser {
-        target: BrowserTarget,
-        url: Option<BrowserUrl>,
-    },
+    CloseView(TerminalKey),
     ReviveView,
 }
 
@@ -1224,33 +1191,16 @@ impl Ask {
             Asked::ForgetProject(asked::ForgetProject { project }) => Change::ForgetProject {
                 project: id("project", project).map(ProjectId)?,
             },
-            Asked::CloseWorktree(asked::CloseWorktree {
-                worktree,
-                seen,
-                seen_browsers,
-            }) => {
+            Asked::CloseWorktree(asked::CloseWorktree { worktree, seen }) => {
                 let worktree = id("worktree", worktree).map(WorktreeId)?;
                 let seen = seen.into_iter().map(|it| id("seen", it).map(ViewId));
                 let seen = seen.collect::<Result<BTreeSet<ViewId>, String>>()?;
-                let seen_browsers = seen_browsers
-                    .map(|seen| {
-                        seen.ids
-                            .into_iter()
-                            .map(|it| id("seen_browsers", it).map(ViewId))
-                            .collect::<Result<BTreeSet<ViewId>, String>>()
-                    })
-                    .transpose()?;
-                return Ok(Ask::CloseWorktree {
-                    worktree,
-                    seen,
-                    seen_browsers,
-                });
+                return Ok(Ask::CloseWorktree { worktree, seen });
             }
             Asked::CloseProject(asked::CloseProject {
                 project,
                 worktrees,
                 seen,
-                seen_browsers,
             }) => {
                 let project = id("project", project).map(ProjectId)?;
                 let held = worktrees
@@ -1259,19 +1209,10 @@ impl Ask {
                 let worktrees = held.collect::<Result<BTreeSet<WorktreeId>, String>>()?;
                 let seen = seen.into_iter().map(|it| id("seen", it).map(ViewId));
                 let seen = seen.collect::<Result<BTreeSet<ViewId>, String>>()?;
-                let seen_browsers = seen_browsers
-                    .map(|seen| {
-                        seen.ids
-                            .into_iter()
-                            .map(|it| id("seen_browsers", it).map(ViewId))
-                            .collect::<Result<BTreeSet<ViewId>, String>>()
-                    })
-                    .transpose()?;
                 return Ok(Ask::CloseProject {
                     project,
                     worktrees,
                     seen,
-                    seen_browsers,
                 });
             }
             Asked::Bring(asked::Bring { worktree, from }) => {
@@ -1284,13 +1225,6 @@ impl Ask {
                 let terminal = terminal.ok_or("close_view: it names no terminal")?;
                 return TerminalKey::of(&terminal)
                     .map_err(field("terminal"))
-                    .map(CloseTarget::Terminal)
-                    .map(Ask::CloseView);
-            }
-            Asked::CloseBrowser(asked::CloseBrowser { view }) => {
-                return id("view", view)
-                    .map(ViewId)
-                    .map(CloseTarget::Browser)
                     .map(Ask::CloseView);
             }
             Asked::RenameTerminal(asked::RenameTerminal { terminal, to }) => {
@@ -1298,44 +1232,6 @@ impl Ask {
                     terminal: id("terminal", terminal).map(ViewId)?,
                     to: name(to).map_err(field("to"))?,
                 }
-            }
-            Asked::OpenBrowser(asked::OpenBrowser { target, url }) => {
-                use asked::open_browser::{FromTerminal, InWorktree, Target};
-                let target =
-                    match target.ok_or("open_browser: it names no worktree, folder or terminal")? {
-                        Target::Worktree(InWorktree { worktree, from }) => {
-                            let worktree = id("worktree", worktree).map(WorktreeId)?;
-                            let from = from
-                                .as_ref()
-                                .map(TerminalKey::of)
-                                .transpose()
-                                .map_err(field("from"))?;
-                            BrowserTarget::Worktree { worktree, from }
-                        }
-                        Target::From(FromTerminal {
-                            from,
-                            fallback_folder,
-                        }) => {
-                            let from = from.ok_or("from: it names no terminal")?;
-                            let from = TerminalKey::of(&from).map_err(field("from"))?;
-                            let fallback = fallback_folder
-                                .as_deref()
-                                .map(spot)
-                                .transpose()
-                                .map_err(field("fallback_folder"))?;
-                            BrowserTarget::From { from, fallback }
-                        }
-                        Target::Folder(folder) => {
-                            let spot = spot(&folder).map_err(field("folder"))?;
-                            BrowserTarget::Folder(spot)
-                        }
-                    };
-                let url = url
-                    .as_deref()
-                    .map(BrowserUrl::parse)
-                    .transpose()
-                    .map_err(field("url"))?;
-                return Ok(Ask::OpenBrowser { target, url });
             }
             Asked::ReviveView(asked::ReviveView {}) => return Ok(Ask::ReviveView),
         };
@@ -1372,13 +1268,10 @@ impl Change {
             | Change::RenameTerminal { .. }
             | Change::Open { .. }
             | Change::Close { .. }
-            | Change::Unopen { .. }
-            | Change::StartBrowser { .. } => true,
-            Change::Went { .. }
-            | Change::Swap { .. }
-            | Change::Arrange { .. }
-            | Change::Ran(_)
-            | Change::Navigate { .. } => false,
+            | Change::Unopen { .. } => true,
+            Change::Went { .. } | Change::Swap { .. } | Change::Arrange { .. } | Change::Ran(_) => {
+                false
+            }
         }
     }
 }
@@ -1612,10 +1505,9 @@ impl Projects {
     fn added_at<'a>(&self, change: &'a Change) -> Option<&'a Dir> {
         match change {
             Change::AddProject { spot, .. } => Some(spot.dir()),
-            Change::Start { spot, .. }
-            | Change::StartBrowser { spot, .. }
-            | Change::Pull { spot, .. }
-            | Change::Join { spot, .. } => self.inside(spot).is_none().then_some(spot.dir()),
+            Change::Start { spot, .. } | Change::Pull { spot, .. } | Change::Join { spot, .. } => {
+                self.inside(spot).is_none().then_some(spot.dir())
+            }
             _ => None,
         }
     }
@@ -1902,64 +1794,6 @@ impl Projects {
                         .ran(folder, runs);
                 }
                 None
-            }
-            Change::Navigate { view, url } => {
-                changed.layout_of(view)?.browser_mut(view)?.navigated(url);
-                None
-            }
-            Change::StartBrowser { spot, url } => {
-                if self.view_count() >= VIEWS_MAX {
-                    let many = format!("there are {VIEWS_MAX} views");
-                    return Err(format!("{many}, as many as are kept"));
-                }
-                let (project, within) = match self.inside(&spot) {
-                    Some(found) => found,
-                    None => changed.made_inside(&spot, None, &mut draw)?,
-                };
-                'browser: {
-                    let worktree = match within {
-                        Within::Unmade(subfolder) => {
-                            let made = changed.worktree_made(
-                                project,
-                                &subfolder,
-                                None,
-                                true,
-                                |_, view| View::Browser(Browser::new(view, url)),
-                                &mut draw,
-                            )?;
-                            break 'browser Some(Made::Worktree(made));
-                        }
-                        Within::Worktree(worktree) => worktree,
-                        Within::Project => changed
-                            .project_of(project)
-                            .and_then(Project::last_used)
-                            .ok_or_else(|| "that project has no open worktree".to_owned())?,
-                    };
-                    let view = ViewId(changed.fresh(&mut draw)?);
-                    let browser = View::Browser(Browser::new(view, url));
-                    let default_size = Size::of(80, 24).expect("80x24 is a valid size");
-                    let open_beside = |laid: &mut Laid, browser: View| -> Result<(), String> {
-                        let placed = laid
-                            .room_for(view, laid.last_focus(), default_size)
-                            .ok_or_else(|| {
-                                format!("worktree {worktree} has no room for a browser view")
-                            })?;
-                        laid.opened(browser, placed, default_size)?;
-                        laid.focused(view);
-                        Ok(())
-                    };
-                    match changed.worktree_mut(worktree)? {
-                        WorktreeMut::Folder(own) => match own.layout.laid_mut() {
-                            None => {
-                                own.layout = Layout::first(browser);
-                                own.layout.focused(view);
-                            }
-                            Some(laid) => open_beside(laid, browser)?,
-                        },
-                        WorktreeMut::Clone(row) => open_beside(&mut row.layout, browser)?,
-                    }
-                    Some(self.made(worktree))
-                }
             }
         };
         Projects::kept_as(&changed);
@@ -2609,13 +2443,6 @@ impl Projects {
         }
     }
 
-    fn made(&self, worktree: WorktreeId) -> Made {
-        match self.find(worktree) {
-            Some(_) => Made::Found(worktree),
-            None => Made::Worktree(worktree),
-        }
-    }
-
     #[must_use]
     pub fn home(&self, terminal: TerminalViewId, spot: &Spot) -> Option<MoveTo> {
         let (from, _) = self.holding_terminal(terminal.view())?;
@@ -2642,12 +2469,6 @@ impl Projects {
     ) -> Option<(WorktreeRef<'_, &Laid>, &Terminal)> {
         let (worktree, view) = self.holding_view(terminal)?;
         Some((worktree, view.terminal()?))
-    }
-
-    #[must_use]
-    pub fn holding_browser(&self, view: ViewId) -> Option<(WorktreeRef<'_, &Laid>, &Browser)> {
-        let (worktree, found) = self.holding_view(view)?;
-        Some((worktree, found.browser()?))
     }
 
     pub fn terminals(&self) -> impl Iterator<Item = (WorktreeRef<'_>, &Terminal)> {
@@ -5072,51 +4893,8 @@ mod tests {
     }
 
     #[test]
-    fn open_browser_target_and_start_browser_are_typed_and_atomic() {
-        use api::change_projects_request::{Change as Asked, OpenBrowser, open_browser};
-
-        let missing = Asked::OpenBrowser(OpenBrowser {
-            target: None,
-            url: None,
-        });
-        assert!(Ask::of_api(missing, |_| panic!("spot must not run")).is_err());
-
-        let by_worktree = Asked::OpenBrowser(OpenBrowser {
-            target: Some(open_browser::Target::Worktree(open_browser::InWorktree {
-                worktree: 5,
-                from: None,
-            })),
-            url: Some("https://example.com".to_owned()),
-        });
-        let ask = Ask::of_api(by_worktree, |_| {
-            panic!("spot must not run for worktree target")
-        })
-        .unwrap();
-        assert!(matches!(
-            ask,
-            Ask::OpenBrowser {
-                target: BrowserTarget::Worktree { worktree, from: None },
-                url: Some(_),
-            } if worktree == WorktreeId::of(5).unwrap()
-        ));
-
-        let bare_spot = Spot::in_clone(dir("/w/bare"), Listed::of(BTreeSet::new()).unwrap(), None);
-        let projects = Projects::default();
-        let failed = change(
-            &projects,
-            Change::StartBrowser {
-                spot: bare_spot,
-                url: Some(BrowserUrl::parse("https://example.com").unwrap()),
-            },
-        );
-        assert_eq!(failed.unwrap_err(), "that project has no open worktree");
-    }
-
-    #[test]
-    fn close_view_and_close_browser_parse_their_targets_and_refuse_missing_or_zero() {
-        use api::change_projects_request::{
-            Change as Asked, CloseBrowser, CloseProject, CloseView, CloseWorktree, SeenViews,
-        };
+    fn close_view_parses_its_terminal_and_refuses_none() {
+        use api::change_projects_request::{Change as Asked, CloseView};
 
         let key = api::TerminalKey {
             id: 4,
@@ -5128,53 +4906,14 @@ mod tests {
         let ask = Ask::of_api(terminal, |_| panic!("spot must not run")).unwrap();
         assert!(matches!(
             ask,
-            Ask::CloseView(CloseTarget::Terminal(k)) if k == TerminalKey::of(&key).unwrap()
+            Ask::CloseView(k) if k == TerminalKey::of(&key).unwrap()
         ));
-
-        let browser = Asked::CloseBrowser(CloseBrowser { view: 42 });
-        let ask = Ask::of_api(browser, |_| panic!("spot must not run")).unwrap();
-        assert!(matches!(
-            ask,
-            Ask::CloseView(CloseTarget::Browser(id)) if id == ViewId::of(42).unwrap()
-        ));
-
-        let zero = Asked::CloseBrowser(CloseBrowser { view: 0 });
-        assert!(
-            Ask::of_api(zero, |_| panic!("spot must not run"))
-                .unwrap_err()
-                .contains("no id is 0")
-        );
 
         let missing = Asked::CloseView(CloseView { terminal: None });
         assert!(
             Ask::of_api(missing, |_| panic!("spot must not run"))
                 .unwrap_err()
                 .contains("names no terminal")
-        );
-
-        let worktree_with_browsers = Asked::CloseWorktree(CloseWorktree {
-            worktree: 10,
-            seen: vec![1],
-            seen_browsers: Some(SeenViews { ids: vec![30] }),
-        });
-        assert!(matches!(
-            Ask::of_api(worktree_with_browsers, |_| panic!("spot must not run")).unwrap(),
-            Ask::CloseWorktree {
-                seen_browsers: Some(browsers),
-                ..
-            } if browsers == BTreeSet::from([ViewId::of(30).unwrap()])
-        ));
-
-        let zero_browser = Asked::CloseProject(CloseProject {
-            project: 1,
-            worktrees: vec![10],
-            seen: vec![],
-            seen_browsers: Some(SeenViews { ids: vec![0] }),
-        });
-        assert!(
-            Ask::of_api(zero_browser, |_| panic!("spot must not run"))
-                .unwrap_err()
-                .contains("no id is 0")
         );
     }
 
@@ -5236,10 +4975,6 @@ mod tests {
         };
 
         let revived_view = ViewId::of(99).unwrap();
-        let browser = View::Browser(Browser::new(
-            revived_view,
-            Some(BrowserUrl::parse("https://example.com").unwrap()),
-        ));
         let listed = listing(&["main", "feat"]);
         let reopened;
         (projects, reopened) = revive(
@@ -5250,7 +4985,7 @@ mod tests {
                 subfolder: tree("feat"),
                 name: Some(name("feature work")),
                 arranged: Arranged::Panes,
-                view: browser,
+                view: View::Welcome(revived_view),
             },
         )
         .unwrap();

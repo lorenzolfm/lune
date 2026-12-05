@@ -332,7 +332,6 @@ pub async fn serve(
         SWEEP,
     )?;
     let _sweeping = AbortOnDrop::new(tokio::spawn(sweep_keeps(claim.folder().to_owned())));
-    let browser_bound = crate::terminal_socket::bind(claim.folder());
     log::say(&format!("listening on {}", claim.socket.display()));
     if let Some(why) = unkept {
         log::say(&format!("what goes wrong is kept in no log: {why}"));
@@ -355,13 +354,6 @@ pub async fn serve(
     });
     let (begun, beginning) = oneshot::channel();
     let (closing, closed) = tokio::sync::watch::channel(false);
-    let mut browser_socket = browser_bound.map(|bound| {
-        AbortOnDrop::new(tokio::spawn(crate::terminal_socket::serve(
-            bound,
-            host.layouts.clone(),
-            closed.clone(),
-        )))
-    });
     let ended = async move {
         if ending.await.is_err() {
             log::say("luned no longer follows what keeps it, and so it ends");
@@ -421,11 +413,6 @@ pub async fn serve(
         };
         if let Err(error) = tailnet_ended {
             log::say(&format!("the tailnet's server did not end: {error}"));
-        }
-        if let Some(browser_socket) = browser_socket.as_mut()
-            && let Err(error) = browser_socket.await
-        {
-            log::say(&format!("the terminal browser socket did not end: {error}"));
         }
         (&mut served).await
     };

@@ -28,9 +28,7 @@ use crossterm::{execute, queue};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{self, FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{
-    self, Argv, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId,
-};
+use lune_domain::projects::{self, Argv, Arranged, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
 use lune_protocol::git::GitStatus;
 use lune_protocol::github::{IssueNumber, NameWithOwner, PullPage};
@@ -60,9 +58,7 @@ use crate::actions::{
 use crate::agents::{self, Kept};
 use crate::alerts::{self, Alerts};
 use crate::aloud::{self, Aloud};
-use crate::answers::{
-    self, Answer, CellPixels, Colours, DisableThemeChange, EnableThemeChange, WindowPixels,
-};
+use crate::answers::{self, Answer, Colours, DisableThemeChange, EnableThemeChange};
 use crate::ask::{self, Ask, AskId, Keyed};
 use crate::attached;
 use crate::brief::{self, Asking, BriefId, Briefing, ReadAloud, Written};
@@ -75,7 +71,6 @@ use crate::copied::{self, Clip, Copies, Excerpt};
 use crate::desktop::{self, Desktop, Reader, Told};
 use crate::dictation::{self, Dictated, Dictation};
 use crate::diff_panel::{self, DiffPanel, DiffPanelAction, WorktreeWatch};
-use crate::embedded;
 use crate::folds::{self, Folds};
 use crate::hardware;
 use crate::home::{self, Home, HomeId};
@@ -231,11 +226,6 @@ pub enum Event {
         number: u64,
         watcher: u64,
         seen: Seen,
-    },
-    Browser {
-        number: u64,
-        view: ViewId,
-        heard: embedded::Heard,
     },
     Daemon(Result<Host, String>),
     Notice(Level, Said),
@@ -1185,7 +1175,6 @@ impl DiffFetch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Hover {
     link: Option<attached::Selection>,
-    pointer_shape: Option<embedded::PointerShape>,
     drawn: DrawnHover,
     aloud: Option<Rect>,
     bar: Option<Rect>,
@@ -1493,7 +1482,6 @@ enum Effect {
     Ssh(Destination),
     Forget(Destination),
     BrowseLink(pull::Link),
-    BrowseUrl(BrowserUrl),
     KeepWidth,
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
@@ -1640,12 +1628,7 @@ pub struct App {
     last_usage: Option<(agents::Harness, AgentUsage)>,
     hardware: hardware::Poll,
     pointer: Option<Position>,
-    pointer_shape: Option<embedded::PointerShape>,
-    pending_graphics: Vec<u8>,
     clip_pending: Option<Clip>,
-    graphics: Graphics,
-    exact_cell: Option<CellPixels>,
-    cell: CellPixels,
     cursor: Option<CursorStyle>,
     title: Option<String>,
     pacing: Pacing,
@@ -1750,8 +1733,6 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             colours: answers.colours,
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
-            cell: answers.cell,
-            window_pixels: answers.window_pixels,
             desktop: Desktop::start(&events, luned.clone()),
         };
         run_in(
@@ -1885,24 +1866,11 @@ fn put_away(
     ran: io::Result<()>,
     sent: &mut Vec<Job>,
 ) -> io::Result<Option<String>> {
-    let mut deletes = std::mem::take(&mut app.pending_graphics);
-    if let Some(right) = app.viewed_mut() {
-        deletes.extend(right.drain_all_deletes());
-    }
-    let flushed = if deletes.is_empty() {
-        Ok(())
-    } else {
-        terminal
-            .backend_mut()
-            .write_all(&deletes)
-            .and_then(|()| terminal.backend_mut().flush())
-    };
     if let Err(error) = app.clear_graphics(terminal.backend_mut()) {
         log::say(&format!("graphics cleanup failed: {error}"));
     }
     sent.extend(runtime.sent());
     ran?;
-    flushed?;
     Ok(app.failure())
 }
 
@@ -1921,8 +1889,6 @@ struct Arriving {
     colours: Colours,
     releases: bool,
     graphics: Graphics,
-    cell: Option<CellPixels>,
-    window_pixels: Option<WindowPixels>,
     desktop: Desktop,
 }
 
@@ -1939,8 +1905,6 @@ struct Parts {
     colours: Colours,
     releases: bool,
     graphics: Graphics,
-    cell: Option<CellPixels>,
-    window_pixels: Option<WindowPixels>,
     desktop: Desktop,
     events: Events,
     now: Moment,
@@ -2554,11 +2518,6 @@ impl Runner {
                     app.notice_at(Level::Error, why, now);
                 }
             }
-            Effect::BrowseUrl(url) => {
-                if let Err(why) = self.browser.open_url(&url, &self.events, now.steady) {
-                    app.notice_at(Level::Error, why, now);
-                }
-            }
             Effect::KeepWidth => {
                 if let Err(why) = app.width.keep() {
                     app.notice_at(
@@ -2773,25 +2732,16 @@ impl Runner {
         let events = self.events.to_loop();
         self.keep_change(slot.run(move || {
             let asked = || match &act {
-                Act::View(ViewKey::Terminal(key)) => worktrees::closed_view(&luned, &on, *key),
-                Act::View(ViewKey::Browser(view)) => {
-                    worktrees::closed_browser_view(&luned, &on, *view)
+                Act::View(view) => worktrees::closed_view(&luned, &on, view.key()),
+                Act::Worktree { worktree, seen, .. } => {
+                    worktrees::closed(&luned, &on, *worktree, seen)
                 }
-                Act::Worktree {
-                    worktree,
-                    seen,
-                    seen_browsers,
-                    ..
-                } => worktrees::closed(&luned, &on, *worktree, seen, seen_browsers),
                 Act::Project {
                     project,
                     worktrees,
                     seen,
-                    seen_browsers,
                     ..
-                } => {
-                    worktrees::closed_project(&luned, &on, *project, worktrees, seen, seen_browsers)
-                }
+                } => worktrees::closed_project(&luned, &on, *project, worktrees, seen),
             };
             if let Err(unchanged) = doubted(CLOSE_PANICKED, asked) {
                 events.deliver(Event::Unclosed {
@@ -3038,8 +2988,6 @@ impl App {
             colours: Colours::default(),
             releases: false,
             graphics: Graphics::Plain,
-            cell: None,
-            window_pixels: None,
             desktop,
             events,
             now: Moment::now(),
@@ -3084,8 +3032,6 @@ impl App {
             colours: Colours::default(),
             releases: false,
             graphics: Graphics::Plain,
-            cell: None,
-            window_pixels: None,
             desktop,
             events,
             now: Moment::now(),
@@ -3131,8 +3077,6 @@ impl App {
             colours,
             releases,
             graphics,
-            cell,
-            window_pixels,
             desktop,
             events,
             now,
@@ -3147,8 +3091,6 @@ impl App {
             initial_areas.0,
             now,
         );
-        let exact_cell = cell;
-        let cell = embedded::cell_pixels(exact_cell, window_pixels, columns, rows);
         let pane = Pane::SidebarOnly;
         let over: Option<Over> = None;
         sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), now.system);
@@ -3189,12 +3131,7 @@ impl App {
             last_usage: None,
             hardware: hardware::Poll::default(),
             pointer: None,
-            pointer_shape: None,
-            pending_graphics: Vec::new(),
             clip_pending: None,
-            graphics,
-            exact_cell,
-            cell,
             cursor: None,
             title: None,
             pacing: Pacing::default(),
@@ -3254,8 +3191,6 @@ impl App {
             colours,
             releases,
             graphics,
-            cell,
-            window_pixels,
             desktop,
         } = arriving;
         let (width, width_unread) = Width::kept(state_folder);
@@ -3291,8 +3226,6 @@ impl App {
             colours,
             releases,
             graphics,
-            cell,
-            window_pixels,
             desktop,
             events: events.clone(),
             now,
@@ -3587,7 +3520,7 @@ impl App {
                 self.sidebar.notify(Level::Error, notice);
                 self.pacing.mark_dirty();
             }
-            Effect::Ssh(_) | Effect::Forget(_) | Effect::BrowseLink(_) | Effect::BrowseUrl(_) => {
+            Effect::Ssh(_) | Effect::Forget(_) | Effect::BrowseLink(_) => {
                 self.notice_at(Level::Error, why, now);
             }
             Effect::CancelBrief(number) => self.effects.cancel_brief(number),
@@ -3601,16 +3534,6 @@ impl App {
 
     fn take_effects(&mut self) -> Vec<Effect> {
         self.effects.take()
-    }
-}
-
-fn browser_mode(graphics: Graphics, luned: Option<&RuntimeFolder>) -> embedded::Mode {
-    if graphics.supported() && !desktop::elsewhere() {
-        luned
-            .and_then(|folder| embedded::Folder::new(folder.as_path().to_path_buf()))
-            .map_or(embedded::Mode::Unsupported, embedded::Mode::Supported)
-    } else {
-        embedded::Mode::Unsupported
     }
 }
 
@@ -4166,18 +4089,6 @@ impl App {
                     false
                 }
             }
-            Event::Browser {
-                number,
-                view,
-                heard,
-            } => {
-                if let Some(right) = self.viewed_mut().filter(|it| it.number() == number) {
-                    let heeded = right.browser(view, heard);
-                    self.heeded(heeded, now.system)
-                } else {
-                    false
-                }
-            }
             Event::Work { number, listed } => {
                 let shown = self.home().is_some_and(|home| home.number() == number);
                 if let Some(home) = self.homes.iter_mut().find(|it| it.number() == number) {
@@ -4367,7 +4278,10 @@ impl App {
             Event::Clicked(key) => self.clicked(&key, now.system),
             Event::Goes(going) => self.goes(going, now.system),
             #[cfg(not(target_os = "macos"))]
-            Event::IssueClicked(desktop::Came::Filed(link)) => self.browse_link(&link, now),
+            Event::IssueClicked(desktop::Came::Filed(link)) => {
+                self.queue_effect(Effect::BrowseLink(link));
+                false
+            }
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Unfiled) => {
                 self.queue_effect(Effect::RaiseWindow(self.title.clone()));
@@ -4619,8 +4533,6 @@ impl App {
         }
         dirty |= self.leave_gone_making(now.system);
         dirty |= self.settle();
-        dirty |= !self.pending_graphics.is_empty()
-            || self.viewed().is_some_and(Viewed::has_pending_graphics);
         if dirty {
             self.pacing.mark_dirty();
         }
@@ -4805,7 +4717,6 @@ impl App {
         let Some(pointer) = self.pointer else {
             return Hover {
                 link: None,
-                pointer_shape: None,
                 drawn: DrawnHover::None,
                 aloud: None,
                 bar: None,
@@ -4818,16 +4729,11 @@ impl App {
             column: pointer.x - right.x,
         });
         let link = spot.and_then(|spot| self.viewed().and_then(|viewed| viewed.pointed(spot)));
-        let pointer_shape = self
-            .viewed()
-            .and_then(|viewed| viewed.pointer_shape(spot))
-            .cloned();
         let bar = (!covered)
             .then(|| self.drawn_bar_links.hovered(pointer))
             .flatten();
         Hover {
             link,
-            pointer_shape,
             drawn: self.drawn.hovered(pointer),
             aloud: self.drawn_aloud.hovered(pointer),
             bar,
@@ -5589,11 +5495,10 @@ impl App {
             "the sidebar marks the making lune shows"
         );
         if let Pane::Split {
-            right: Right::Worktree(mut right),
+            right: Right::Worktree(right),
             ..
         } = old
         {
-            self.pending_graphics.extend(right.drain_all_deletes());
             let number = right.number();
             let dropped = self.shown_number_dropped;
             assert!(
@@ -6220,9 +6125,7 @@ impl App {
             Asked::CopyText(excerpt) => {
                 self.clip_after(Clip::Excerpt(excerpt));
             }
-            Asked::Browse(link) => {
-                let _ = self.browse_link(&link, now);
-            }
+            Asked::Browse(link) => self.queue_effect(Effect::BrowseLink(link)),
             Asked::Go { on, place } => {
                 self.go(&on, &place, wall);
                 self.leave(wall);
@@ -6244,14 +6147,6 @@ impl App {
                 view,
             } => {
                 self.welcome(asking, &on, worktree, view, wall);
-            }
-            Asked::Browser {
-                asking,
-                on,
-                place,
-                url,
-            } => {
-                self.open_browser(asking, &on, &place, url, wall);
             }
             Asked::Review {
                 asking,
@@ -6673,64 +6568,6 @@ impl App {
         self.go_worktree(on, worktree, target, now);
         self.shown().welcome();
         self.give_opened(Opener::of(asking), now);
-    }
-
-    fn open_browser(
-        &mut self,
-        asking: sidebar::Held,
-        on: &Machine,
-        place: &menu::BrowserPlace,
-        url: Option<BrowserUrl>,
-        now: SystemTime,
-    ) {
-        match place {
-            menu::BrowserPlace::View { session, view } => {
-                let project = self.projected.project(on, session.project());
-                let held = project.and_then(|project| view_location(project, *view));
-                let Some((worktree, target)) = held else {
-                    return self.sidebar.notify(Level::Error, no_view(*view));
-                };
-                self.go_worktree(on, worktree, Some(target), now);
-            }
-            menu::BrowserPlace::Worktree(worktree) => {
-                self.go_worktree(on, *worktree, None, now);
-            }
-        }
-        self.shown().open_browser(url);
-        self.give_opened(Opener::of(asking), now);
-    }
-
-    fn can_embed_browser(&self) -> bool {
-        matches!(
-            browser_mode(self.graphics, self.luned.as_ref()),
-            embedded::Mode::Supported(_)
-        )
-    }
-
-    fn browser_config(&self) -> embedded::Config {
-        embedded::Config {
-            mode: browser_mode(self.graphics, self.luned.as_ref()),
-            cell: self.cell,
-            colours: self.colours,
-        }
-    }
-
-    #[must_use]
-    fn browse_link(&mut self, link: &crate::pull::Link, now: Moment) -> bool {
-        if self.can_embed_browser() && self.viewed().is_some() {
-            match BrowserUrl::parse(&link.url()) {
-                Ok(url) => {
-                    self.shown().open_browser(Some(url));
-                    self.leave(now.system);
-                    return true;
-                }
-                Err(why) => {
-                    log::say(&format!("pull link did not parse as browser URL: {why}"));
-                }
-            }
-        }
-        self.queue_effect(Effect::BrowseLink(link.clone()));
-        false
     }
 
     fn review(
@@ -7722,26 +7559,15 @@ impl App {
         now: SystemTime,
     ) {
         let shown = if let Some(right) = self.viewed_mut() {
-            let (deletes, shown) = right.go(on, worktree);
-            self.pending_graphics.extend(deletes);
-            shown
+            right.go(on, worktree)
         } else {
             self.unshow_right();
             let (size, greeting) = (layout_size(self.areas().1), greeting(self.colours));
             let (folder, events) = (self.luned.clone(), &self.events);
             let (number, on) = (self.shown_number_dropped + 1, on.clone());
             let runs_in = self.runs_in;
-            let browser_config = self.browser_config();
             let (started, shown) = Viewed::start(
-                number,
-                folder,
-                on,
-                worktree,
-                size,
-                greeting,
-                runs_in,
-                browser_config,
-                events,
+                number, folder, on, worktree, size, greeting, runs_in, events,
             );
             self.replace_right(Right::Worktree(started));
             shown
@@ -7782,7 +7608,7 @@ impl App {
         let held = |machine: &Machine| {
             let projects = self.projected.projects(machine).iter();
             let worktrees = projects.flat_map(rows::Project::worktrees);
-            let open = worktrees.filter(|it| !it.views.is_empty());
+            let open = worktrees.filter(|it| !it.terminals.is_empty());
             let others = open.filter(|it| machine != on || Some(it.id) != left);
             projects::last_used(others.map(|it| (it.id, it.used)))
         };
@@ -7831,10 +7657,8 @@ impl App {
         };
         let view = right
             .focused()
-            .and_then(|focused| match shown_worktree.view(focused)? {
-                rows::View::Terminal(terminal) => terminal.key().map(ViewKey::Terminal),
-                rows::View::Browser(browser) => Some(ViewKey::Browser(browser.id)),
-            });
+            .and_then(|focused| shown_worktree.terminal(focused)?.key())
+            .map(ViewKey::of);
         let layout = match (right.arranged(), view) {
             (Some((arranged, version)), view) => SeatedLayout::Live {
                 arranged,
@@ -7881,10 +7705,6 @@ impl App {
             }
             Heeded::Copy(excerpt) => {
                 self.clip_after(Clip::Excerpt(excerpt));
-                false
-            }
-            Heeded::OpenOsBrowser(url) => {
-                self.queue_effect(Effect::BrowseUrl(url));
                 false
             }
             Heeded::Emptied => {
@@ -8242,37 +8062,12 @@ impl App {
     fn answered(&mut self, answer: Answer) -> bool {
         let mut dirty = false;
         match answer {
-            Answer::Foreground(_) | Answer::Background(_) => {
-                self.colours.hear(answer);
-                let colours = self.colours;
-                if let Some(right) = self.viewed_mut() {
-                    right.colours(colours);
-                }
-            }
+            Answer::Foreground(_) | Answer::Background(_) => self.colours.hear(answer),
             Answer::Turned(_) => {
                 self.queue_effect(Effect::WriteTerminal(TerminalWrite::ThemeQuery));
             }
-            Answer::CellSize(cell) => {
-                self.exact_cell = Some(cell);
-                self.cell = cell;
-                if let Some(right) = self.viewed_mut() {
-                    right.cell_resized(cell);
-                }
-            }
-            Answer::WindowPixels(window_pixels) => {
-                let cols = self.frame.width;
-                let rows = self.frame.height;
-                let cell = embedded::cell_pixels(self.exact_cell, Some(window_pixels), cols, rows);
-                if cell != self.cell {
-                    self.cell = cell;
-                    if let Some(right) = self.viewed_mut() {
-                        right.cell_resized(cell);
-                    }
-                }
-            }
             Answer::Graphics => {
-                dirty = self.graphics != Graphics::Kitty;
-                self.graphics = Graphics::Kitty;
+                dirty = matches!(self.ribbons, Ribbons::Unsupported);
                 self.ribbons.enable();
             }
             Answer::Device | Answer::Kitty => {}
@@ -8342,13 +8137,6 @@ impl App {
         terminal.autoresize()?;
         let area = terminal.current_buffer_mut().area;
         self.resize_frame(area, now.system);
-        let mut graphics = std::mem::take(&mut self.pending_graphics);
-        if let Some(right) = self.viewed_mut() {
-            graphics.extend(right.drain_graphics());
-        }
-        if !graphics.is_empty() {
-            terminal.backend_mut().write_all(&graphics)?;
-        }
         let (painted, cursor_position, aloud_buttons) = {
             let mut frame = terminal.get_frame();
             self.paint_at(&mut frame, now)
@@ -8363,27 +8151,6 @@ impl App {
         if self.cursor != Some(cursor) {
             execute!(terminal.backend_mut(), cursor_style(cursor))?;
             self.cursor = Some(cursor);
-        }
-        let (_, right_area, _) = self.areas();
-        let covered = self.covered();
-        let hover = self
-            .pointer
-            .filter(|at| !covered && right_area.contains(*at))
-            .map(|at| attached::Spot {
-                row: at.y - right_area.y,
-                column: at.x - right_area.x,
-            });
-        let shape = self
-            .viewed()
-            .and_then(|right| right.pointer_shape(hover))
-            .cloned();
-        if self.pointer_shape != shape {
-            self.pointer_shape.clone_from(&shape);
-            let seq = match &shape {
-                Some(shape) => format!("\x1b]22;{}\x1b\\", shape.as_str()),
-                None => "\x1b]22;\x1b\\".to_owned(),
-            };
-            terminal.backend_mut().write_all(seq.as_bytes())?;
         }
         if let Some(title) = self.sidebar.own_title()
             && self.title.as_deref() != Some(title)
@@ -8622,17 +8389,11 @@ impl App {
 }
 
 fn view_location(project: &rows::Project, view: ViewKey) -> Option<(WorktreeId, ViewId)> {
-    match view {
-        ViewKey::Terminal(key) => project.view_of(key),
-        ViewKey::Browser(id) => project.browser_of(id),
-    }
+    project.view_of(view.key())
 }
 
 fn no_view(view: ViewKey) -> String {
-    match view {
-        ViewKey::Terminal(key) => format!("menu: luned lists no view {}", key.id),
-        ViewKey::Browser(_) => "menu: luned lists no browser view".to_owned(),
-    }
+    format!("menu: luned lists no view {}", view.key().id)
 }
 
 fn whole<W: io::Write, T>(
@@ -9079,7 +8840,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_browser_config_survives_watch_and_late_window_pixels_keep_exact_cell() {
+    fn an_opened_app_holds_its_daemon_watch_task() {
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let launch = Launch {
@@ -9097,43 +8858,13 @@ mod tests {
             colours: Colours::default(),
             releases: false,
             graphics: Graphics::Plain,
-            cell: None,
-            window_pixels: None,
             desktop: Desktop::unserved(&events),
         };
         let state_folder = state::Folder::at(state.path().to_owned());
-        let (mut app, runtime) = App::opened(launch, &state_folder, arriving, events);
-        app.graphics = Graphics::Kitty;
+        let (_app, runtime) = App::opened(launch, &state_folder, arriving, events);
         assert!(
             runtime.watch.is_some(),
             "App::opened holds an AbortOnDrop watch task"
-        );
-        assert_eq!(app.can_embed_browser(), !desktop::elsewhere());
-        assert_eq!(
-            app.browser_config().mode,
-            browser_mode(Graphics::Kitty, app.luned.as_ref())
-        );
-        if !desktop::elsewhere() {
-            assert!(matches!(
-                app.browser_config().mode,
-                embedded::Mode::Supported(_)
-            ));
-        }
-
-        let nz = |value| NonZeroU16::new(value).unwrap();
-        let exact = CellPixels {
-            width: nz(11),
-            height: nz(23),
-        };
-        assert!(!app.answered(Answer::CellSize(exact)));
-        assert_eq!(app.cell, exact);
-        assert!(!app.answered(Answer::WindowPixels(WindowPixels {
-            width: nz(1200),
-            height: nz(800),
-        })));
-        assert_eq!(
-            app.cell, exact,
-            "late WindowPixels must not clobber exact CellSize"
         );
     }
 
@@ -11539,34 +11270,6 @@ mod tests {
     }
 
     #[test]
-    fn resize_preserves_cell_pixels_derived_from_window_pixels() {
-        let (mut app, _inbox, _state) = test_app(120, 40);
-        let nz = |value| NonZeroU16::new(value).unwrap();
-        let expected = CellPixels {
-            width: nz(10),
-            height: nz(20),
-        };
-        assert!(!app.answered(Answer::WindowPixels(WindowPixels {
-            width: nz(1200),
-            height: nz(800),
-        })));
-        assert_eq!(app.cell, expected);
-
-        app.handle_at(Event::Input(Input::Resize(60, 20)), Moment::now());
-        assert_eq!(
-            app.cell, expected,
-            "resizing the window must not recompute cell size from startup window_pixels"
-        );
-
-        let (mut larger, _larger_written) = test_terminal(180, 60);
-        larger.draw(|frame| app.paint(frame)).unwrap();
-        assert_eq!(
-            app.cell, expected,
-            "painting a resized frame must preserve cell size derived from startup window_pixels"
-        );
-    }
-
-    #[test]
     fn aloud_buttons_match_painted_frame_and_settling_on_clicks() {
         let (mut terminal, _written) = test_terminal(80, 20);
         let (mut app, _inbox, _state) = test_app(80, 20);
@@ -11810,74 +11513,6 @@ mod tests {
             "revived view regains terminal focus when collapsed"
         );
         assert_eq!(app.pane.side(), SplitSide::Collapsed);
-    }
-
-    #[test]
-    fn browser_views_resolve_in_project_and_keep_their_worktree_open() {
-        use luned::api::worktree::{View as ApiView, Views as ApiViews, view::Kind};
-        use luned::api::{self, projects};
-
-        let browser = api::Browser {
-            id: 30,
-            url: Some("https://example.com".to_owned()),
-        };
-        let worktree = api::Worktree {
-            id: 100,
-            name: "docs".to_owned(),
-            folder: "/w/lune/docs".to_owned(),
-            seen: Some(api::worktree::Seen::Unread(())),
-            terminals: Vec::new(),
-            views: Some(ApiViews {
-                items: vec![ApiView {
-                    kind: Some(Kind::Browser(browser)),
-                }],
-            }),
-            arranged: Some(api::Arrangement::Tabs.into()),
-            ..api::Worktree::default()
-        };
-        let project = api::Project {
-            id: 1,
-            name: "lune".to_owned(),
-            dir: "/w/lune".to_owned(),
-            missing: false,
-            holds: Some(api::project::Holds::Clone(api::project::Clone {
-                worktrees: vec![worktree],
-                listing: None,
-            })),
-        };
-        let kept = projects::Kept {
-            projects: vec![project],
-            version: None,
-        };
-        let host = Host {
-            projects: Some(api::Projects {
-                held: Some(projects::Held::Kept(kept)),
-            }),
-            ..Host::default()
-        };
-        let projected = Projected::adapted(&host).unwrap();
-        let project_id = ProjectId::of(1).unwrap();
-        let worktree_id = WorktreeId::of(100).unwrap();
-        let browser_id = ViewId::of(30).unwrap();
-        let parsed = projected.project(&Machine::Local, project_id).unwrap();
-        assert_eq!(
-            view_location(parsed, ViewKey::Browser(browser_id)),
-            Some((worktree_id, browser_id))
-        );
-        assert_eq!(
-            view_location(parsed, ViewKey::Browser(ViewId::of(99).unwrap())),
-            None
-        );
-        assert_eq!(
-            no_view(ViewKey::Browser(browser_id)),
-            "menu: luned lists no browser view"
-        );
-        assert_eq!(no_view(ViewKey::terminal(4)), "menu: luned lists no view 4");
-
-        let (mut app, _inbox, _state) = test_app(80, 20);
-        app.handle_at(Event::Daemon(Ok(host)), Moment::now());
-        app.go_other_than(&Machine::Local, None, Moment::now().system);
-        assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree_id));
     }
 
     #[test]
@@ -12906,7 +12541,7 @@ mod tests {
         let note = brief::Note {
             on: Machine::Local,
             session: session.clone(),
-            view: ViewKey::terminal(1).terminal_key().unwrap(),
+            view: ViewKey::terminal(1).key(),
             name: "claude".to_owned(),
             status: "idle".to_owned(),
             since: None,

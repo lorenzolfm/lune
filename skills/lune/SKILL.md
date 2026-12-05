@@ -11,9 +11,8 @@ folder: the root of a clone `wt clone` made, which holds each of its worktrees,
 or a plain folder, whose one worktree is the folder itself. A worktree has a row
 in the sidebar once it is opened. Its terminals are terminals of lune-mux,
 lune's own multiplexer, each running a shell or an agent (a worktree can also
-hold embedded browser views and diff review views). luned, lune's daemon, keeps
-the projects, their worktrees and their terminals, and the commands below ask
-it.
+hold diff review views). luned, lune's daemon, keeps the projects, their
+worktrees and their terminals, and the commands below ask it.
 
 You run in one of those terminals, where `$LUNE_MUX_TERMINAL` holds its id, in
 lune's ask box, or in a terminal of the user's own. `lune` alone, or with a
@@ -44,7 +43,6 @@ gh pr view          # the pull request of the branch you run on
 ```sh
 lune start [--ship] [--flow <name>] [--interactive] <folder|branch|'#issue'|issue or PR link>
 lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
-lune browse [<url>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -78,8 +76,6 @@ lune info
   at a time; the step that paused the flow keeps its view until the flow moves
   on. `past steps:` lists how to resume each passed step's agent session from
   the worktree's folder.
-- `browse` opens an embedded browser view beside your view (or in the current
-  worktree), on `<url>` or the start page when omitted.
 - `agents` lists the agents that run on this machine.
 - `prune` deletes the worktrees of a repository's merged pull requests: see
   [Merged worktrees](#merged-worktrees).
@@ -105,7 +101,7 @@ terminal instead.
 
 ## What the user does in lune
 
-Past what `start`, `browse` and `rebase` open, the worktrees `prune` deletes, and what
+Past what `start` and `rebase` open, the worktrees `prune` deletes, and what
 `terminate` ends and forgets, no command opens, closes, moves or renames a terminal,
 a worktree's row or a project, and only `start` takes the user anywhere.
 The user does those in lune, whose which-key menu (`Alt a`, or `m` in the
@@ -125,9 +121,6 @@ commands. When they ask you for one, tell them which:
   dot on the focused terminal; **Terminal** => "Close" (`t d`), **Worktree** =>
   "Close" (`w d`) and **Project** => "Close" (`p d`) end the shells and agents
   in them.
-- "Browser" (`o`) opens an embedded browser view on a URL (or its start page);
-  when focused on a browser view, it offers "Open…" (`o o`), "Close" (`o d`) and
-  "Unread" (`o u`).
 - "Agent" (`c`) opens "New" (`c n`), a terminal running the picked agent with
   no prompt where "Open" (`t o`) would open a shell, starts "/tigerstyle"
   (`c t`) or "/make-illegal-states-unrepresentable" (`c m`), searches any
