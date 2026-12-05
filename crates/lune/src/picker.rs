@@ -950,7 +950,9 @@ enum PromptBack {
 
 #[derive(Debug)]
 enum Stage {
-    Search,
+    Search {
+        error: Option<String>,
+    },
     Planning {
         on: Machine,
         session: Listed,
@@ -967,6 +969,7 @@ enum Stage {
     PickProject {
         query: ProjectQuery,
         back: ChainBack,
+        error: Option<String>,
     },
     Prompt {
         prompt: Prompt,
@@ -978,6 +981,12 @@ enum Stage {
         skills: SkillsChain,
         on: Machine,
     },
+}
+
+impl Stage {
+    fn search() -> Stage {
+        Stage::Search { error: None }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1016,7 +1025,10 @@ enum DrawStage<'a> {
     Skills {
         skills: &'a SkillsChain,
     },
-    List(ActiveList<'a>),
+    List {
+        active: ActiveList<'a>,
+        error: Option<&'a str>,
+    },
 }
 
 enum RenameRow<'a> {
@@ -1186,7 +1198,6 @@ pub struct Picker {
     peeks: HashMap<Looked, Peek>,
     contents: HashMap<Located, Contents>,
     wanted: Option<(Preview, Instant)>,
-    error: Option<String>,
     asking: Vec<Ask>,
     aim: Machine,
     aiming: bool,
@@ -1222,7 +1233,7 @@ impl Picker {
                 back: Back::Close,
             }),
         });
-        Picker::open_with(number, mode, Stage::Search, listing, aim, palette)
+        Picker::open_with(number, mode, Stage::search(), listing, aim, palette)
     }
 
     pub fn new_worktree_in(
@@ -1234,6 +1245,7 @@ impl Picker {
         let stage = Stage::PickProject {
             query: ProjectQuery::default(),
             back: ChainBack::Close,
+            error: None,
         };
         Picker::open_with(
             number,
@@ -1252,7 +1264,14 @@ impl Picker {
         aim: Machine,
         palette: Palette,
     ) -> Picker {
-        Picker::open_with(number, Mode::of(list), Stage::Search, listing, aim, palette)
+        Picker::open_with(
+            number,
+            Mode::of(list),
+            Stage::search(),
+            listing,
+            aim,
+            palette,
+        )
     }
 
     fn open_with(
@@ -1280,7 +1299,6 @@ impl Picker {
             peeks: HashMap::new(),
             contents: HashMap::new(),
             wanted: None,
-            error: None,
             asking: Vec::new(),
             aim,
             aiming: true,
@@ -1514,10 +1532,9 @@ impl Picker {
             self.cancel_skills_ask();
             return Picked::Close;
         }
-        self.error = None;
         self.aiming = false;
-        let picked = match std::mem::replace(&mut self.stage, Stage::Search) {
-            Stage::Search => self.search_key(key),
+        let picked = match std::mem::replace(&mut self.stage, Stage::search()) {
+            Stage::Search { error: _ } => self.search_key(key),
             Stage::Planning {
                 on,
                 session,
@@ -1554,22 +1571,6 @@ impl Picker {
                 self.cancel_skills_ask();
                 Picked::Close
             }
-            Stage::Prompt {
-                prompt,
-                on,
-                aimed,
-                back,
-            } if key.code == KeyCode::Tab && plain(key) && prompt.launches_agent() => {
-                self.palette.agent = self.palette.agent.next();
-                let harness = self.palette.agent.harness();
-                self.stage = Stage::Prompt {
-                    prompt,
-                    on,
-                    aimed,
-                    back,
-                };
-                Picked::KeepAgent(harness)
-            }
             Stage::Skills { mut skills, on } if key.code == KeyCode::Tab && plain(key) => {
                 self.palette.agent = self.palette.agent.next();
                 let harness = self.palette.agent.harness();
@@ -1579,40 +1580,54 @@ impl Picker {
                 self.stage = Stage::Skills { skills, on };
                 Picked::KeepAgent(harness)
             }
-            Stage::PickProject { query, back } => self.pick_project_key(key, query, back),
+            Stage::PickProject {
+                query,
+                back,
+                error: _,
+            } => self.pick_project_key(key, query, back),
             Stage::Prompt {
                 prompt,
                 on,
                 aimed,
                 back,
-            } => {
-                let harness = self.palette.agent.harness();
-                match prompt.key(key, &on, harness) {
-                    Prompted::Typing(prompt) => {
-                        self.stage = Stage::Prompt {
-                            prompt,
-                            on,
-                            aimed,
-                            back,
-                        };
-                        Picked::Nothing
-                    }
-                    Prompted::Back => {
-                        match back {
-                            PromptBack::Search => {}
-                            PromptBack::PickProject { query, back } => {
-                                self.stage = Stage::PickProject { query, back };
-                            }
-                        }
-                        Picked::Nothing
-                    }
-                    Prompted::Close => Picked::Close,
-                    Prompted::Done(done) => Picked::Done {
-                        done,
-                        origin: self.palette.context.origin(),
-                    },
+            } => match prompt.key(key, &on, &mut self.palette.agent) {
+                Prompted::Typing(prompt) => {
+                    self.stage = Stage::Prompt {
+                        prompt,
+                        on,
+                        aimed,
+                        back,
+                    };
+                    Picked::Nothing
                 }
-            }
+                Prompted::Switched(prompt, harness) => {
+                    self.stage = Stage::Prompt {
+                        prompt,
+                        on,
+                        aimed,
+                        back,
+                    };
+                    Picked::KeepAgent(harness)
+                }
+                Prompted::Back => {
+                    match back {
+                        PromptBack::Search => {}
+                        PromptBack::PickProject { query, back } => {
+                            self.stage = Stage::PickProject {
+                                query,
+                                back,
+                                error: None,
+                            };
+                        }
+                    }
+                    Picked::Nothing
+                }
+                Prompted::Close => Picked::Close,
+                Prompted::Done(done) => Picked::Done {
+                    done,
+                    origin: self.palette.context.origin(),
+                },
+            },
             Stage::Skills { skills, on } => {
                 let harness = self.palette.agent.harness();
                 match skills.key(key, &on, harness) {
@@ -1651,21 +1666,49 @@ impl Picker {
         let (stage, rebuild) = match key.code {
             KeyCode::Down => {
                 self.projects.step(1);
-                (Stage::PickProject { query, back }, false)
+                (
+                    Stage::PickProject {
+                        query,
+                        back,
+                        error: None,
+                    },
+                    false,
+                )
             }
             KeyCode::Up => {
                 self.projects.step(-1);
-                (Stage::PickProject { query, back }, false)
+                (
+                    Stage::PickProject {
+                        query,
+                        back,
+                        error: None,
+                    },
+                    false,
+                )
             }
             KeyCode::Enter if plain(key) => (self.pick_project_enter(query, back), false),
             _ => match query.edit(key) {
-                QueryKey::Changed => (Stage::PickProject { query, back }, true),
-                QueryKey::Unchanged => (Stage::PickProject { query, back }, false),
+                QueryKey::Changed => (
+                    Stage::PickProject {
+                        query,
+                        back,
+                        error: None,
+                    },
+                    true,
+                ),
+                QueryKey::Unchanged => (
+                    Stage::PickProject {
+                        query,
+                        back,
+                        error: None,
+                    },
+                    false,
+                ),
                 QueryKey::Back => {
                     return match back {
                         ChainBack::Search => {
                             assert!(
-                                matches!(self.stage, Stage::Search),
+                                matches!(self.stage, Stage::Search { .. }),
                                 "backing out of project picking returns to search"
                             );
                             self.rebuild_projects(true);
@@ -1686,14 +1729,21 @@ impl Picker {
 
     fn pick_project_enter(&mut self, query: ProjectQuery, back: ChainBack) -> Stage {
         let Some(key) = self.projects.selected().map(|row| row.key.clone()) else {
-            return Stage::PickProject { query, back };
+            return Stage::PickProject {
+                query,
+                back,
+                error: None,
+            };
         };
         let (on, target) = match key {
             ProjectKey::Housed { on, goes, .. } => {
                 let project = goes.project().clone();
                 if let Some(why) = self.row_housed(&on, &project).refuses_new_worktree() {
-                    self.error = Some(why);
-                    return Stage::PickProject { query, back };
+                    return Stage::PickProject {
+                        query,
+                        back,
+                        error: Some(why),
+                    };
                 }
                 (on, WorktreeTarget::Project(project))
             }
@@ -1728,12 +1778,12 @@ impl Picker {
     pub fn paste(&mut self, text: &str) {
         self.aiming = false;
         match &mut self.stage {
-            Stage::Search => {
-                self.error = None;
+            Stage::Search { error } => {
+                *error = None;
                 self.edit_term(|term| term.push_str(text));
             }
-            Stage::PickProject { query, .. } => {
-                self.error = None;
+            Stage::PickProject { query, error, .. } => {
+                *error = None;
                 query.paste(text);
                 self.rebuild_projects(true);
             }
@@ -1746,7 +1796,7 @@ impl Picker {
     pub fn scroll(&mut self, by: isize) {
         self.aiming = false;
         match &mut self.stage {
-            Stage::Search | Stage::PickProject { .. } => {
+            Stage::Search { .. } | Stage::PickProject { .. } => {
                 self.step_rows(by);
                 self.follow();
             }
@@ -1761,28 +1811,28 @@ impl Picker {
             Pick::Skill(name) => return self.pick_skill(&name),
             other => other,
         };
-        match std::mem::replace(&mut self.stage, Stage::Search) {
-            Stage::PickProject { query, back } => {
+        match std::mem::replace(&mut self.stage, Stage::search()) {
+            Stage::PickProject { query, back, error } => {
                 let Pick::ProjectRow(row) = pick else {
-                    self.stage = Stage::PickProject { query, back };
+                    self.stage = Stage::PickProject { query, back, error };
                     return Picked::Nothing;
                 };
                 let Some(at) = self.projects.rows.iter().position(|it| it.key.same(&row)) else {
-                    self.stage = Stage::PickProject { query, back };
+                    self.stage = Stage::PickProject { query, back, error };
                     return Picked::Nothing;
                 };
-                self.error = None;
                 self.aiming = false;
                 self.projects.at = Some(at);
                 self.follow();
                 self.stage = self.pick_project_enter(query, back);
                 Picked::Nothing
             }
-            Stage::Search => {
+            Stage::Search { error } => {
                 match (&mut self.mode, pick) {
                     (Mode::Browse(Browse::Projects), Pick::ProjectRow(row)) => {
                         let Some(at) = self.projects.rows.iter().position(|it| it.key.same(&row))
                         else {
+                            self.stage = Stage::Search { error };
                             return Picked::Nothing;
                         };
                         self.projects.at = Some(at);
@@ -1790,6 +1840,7 @@ impl Picker {
                     (Mode::Commands { .. }, Pick::Row(row)) => {
                         let Some(at) = self.actions.rows.iter().position(|it| it.key.same(&row))
                         else {
+                            self.stage = Stage::Search { error };
                             return Picked::Nothing;
                         };
                         self.actions.at = Some(at);
@@ -1797,6 +1848,7 @@ impl Picker {
                     (Mode::Browse(Browse::Worktrees { .. }), Pick::Row(row)) => {
                         let Some(at) = self.worktrees.rows.iter().position(|it| it.key.same(&row))
                         else {
+                            self.stage = Stage::Search { error };
                             return Picked::Nothing;
                         };
                         self.worktrees.at = Some(at);
@@ -1804,13 +1856,16 @@ impl Picker {
                     (Mode::Browse(Browse::Agents), Pick::Row(row)) => {
                         let Some(at) = self.agents.rows.iter().position(|it| it.key.same(&row))
                         else {
+                            self.stage = Stage::Search { error };
                             return Picked::Nothing;
                         };
                         self.agents.at = Some(at);
                     }
-                    _ => return Picked::Nothing,
+                    _ => {
+                        self.stage = Stage::Search { error };
+                        return Picked::Nothing;
+                    }
                 }
-                self.error = None;
                 self.aiming = false;
                 self.follow();
                 self.enter()
@@ -1829,14 +1884,13 @@ impl Picker {
         let Stage::Skills { skills, on } = &mut self.stage else {
             return Picked::Nothing;
         };
-        self.error = None;
         self.aiming = false;
         let harness = self.palette.agent.harness();
         let Some(done) = skills.pick(name, on, harness) else {
             return Picked::Nothing;
         };
         self.cancel_skills_ask();
-        self.stage = Stage::Search;
+        self.stage = Stage::search();
         self.follow();
         Picked::Done {
             done,
@@ -1885,14 +1939,14 @@ impl Picker {
             session,
             scope,
             agreed,
-        } = std::mem::replace(&mut self.stage, Stage::Search)
+        } = std::mem::replace(&mut self.stage, Stage::search())
         else {
             return Picked::Nothing;
         };
         let plan = match plan {
             Ok(plan) => plan,
             Err(why) => {
-                self.error = Some(why);
+                self.stage = Stage::Search { error: Some(why) };
                 return Picked::Nothing;
             }
         };
@@ -2013,7 +2067,7 @@ impl Picker {
                 ..layout
             }
         };
-        let active = match self.draw_stage() {
+        let (active, error) = match self.draw_stage() {
             DrawStage::Prompt { prompt, on, aimed } => {
                 let aimed = match aimed {
                     ChainTarget::Palette => self.aimed_at(),
@@ -2049,13 +2103,13 @@ impl Picker {
                     cadence,
                 );
             }
-            DrawStage::List(active) => active,
+            DrawStage::List { active, error } => (active, error),
         };
         let mut spots = Spots::default();
         if let Some(results) = layout.results {
             let inner = usize::from(results.width.saturating_sub(2));
             let rows = usize::from(results.height.saturating_sub(2));
-            let notes = self.notes(active, inner);
+            let notes = self.notes(active, error, inner);
             let (body, picks, body_cadence) =
                 self.body(active, inner, rows.saturating_sub(notes.len()), wall);
             cadence.merge(body_cadence);
@@ -2101,25 +2155,34 @@ impl Picker {
                 prompt, on, aimed, ..
             } => DrawStage::Prompt { prompt, on, aimed },
             Stage::Skills { skills, .. } => DrawStage::Skills { skills },
-            Stage::PickProject { query, .. } => {
-                DrawStage::List(ActiveList::PickProject(query.as_str()))
-            }
-            Stage::Search | Stage::Planning { .. } | Stage::Asking { .. } => {
-                let term = self.term.as_str();
-                let list = match &self.mode {
-                    Mode::Commands { domain } => ActiveList::Commands {
-                        domain: *domain,
-                        term,
-                    },
-                    Mode::Browse(Browse::Worktrees { scope }) => ActiveList::Worktrees {
-                        scope: scope.as_ref(),
-                        term,
-                    },
-                    Mode::Browse(Browse::Agents) => ActiveList::Agents(term),
-                    Mode::Browse(Browse::Projects) => ActiveList::Projects(term),
-                };
-                DrawStage::List(list)
-            }
+            Stage::PickProject { query, error, .. } => DrawStage::List {
+                active: ActiveList::PickProject(query.as_str()),
+                error: error.as_deref(),
+            },
+            Stage::Search { error } => DrawStage::List {
+                active: self.search_list(),
+                error: error.as_deref(),
+            },
+            Stage::Planning { .. } | Stage::Asking { .. } => DrawStage::List {
+                active: self.search_list(),
+                error: None,
+            },
+        }
+    }
+
+    fn search_list(&self) -> ActiveList<'_> {
+        let term = self.term.as_str();
+        match &self.mode {
+            Mode::Commands { domain } => ActiveList::Commands {
+                domain: *domain,
+                term,
+            },
+            Mode::Browse(Browse::Worktrees { scope }) => ActiveList::Worktrees {
+                scope: scope.as_ref(),
+                term,
+            },
+            Mode::Browse(Browse::Agents) => ActiveList::Agents(term),
+            Mode::Browse(Browse::Projects) => ActiveList::Projects(term),
         }
     }
 
@@ -2130,7 +2193,7 @@ impl Picker {
                 back: PromptBack::PickProject { query, .. },
                 ..
             } => query.as_str(),
-            Stage::Search
+            Stage::Search { .. }
             | Stage::Planning { .. }
             | Stage::Asking { .. }
             | Stage::Skills { .. }
@@ -2196,7 +2259,7 @@ impl Picker {
             return false;
         };
         match &self.stage {
-            Stage::Search => {
+            Stage::Search { .. } => {
                 if domain.is_some_and(Domain::launches_agent) {
                     return true;
                 }
@@ -2287,7 +2350,7 @@ impl Picker {
     }
 
     fn picks(&self) -> bool {
-        matches!(self.stage, Stage::Search | Stage::PickProject { .. })
+        matches!(self.stage, Stage::Search { .. } | Stage::PickProject { .. })
     }
 
     fn step_rows(&mut self, by: isize) {
@@ -2563,7 +2626,7 @@ impl Picker {
                 let pulls = match Pulls::of(*pull, self.palette.agent.harness()) {
                     Ok(pulls) => pulls,
                     Err(why) => {
-                        self.error = Some(why);
+                        self.stage = Stage::Search { error: Some(why) };
                         return Picked::Nothing;
                     }
                 };
@@ -2590,7 +2653,7 @@ impl Picker {
             return Picked::Nothing;
         }
         if let Some(why) = self.refused(action) {
-            self.error = Some(why);
+            self.stage = Stage::Search { error: Some(why) };
             return Picked::Nothing;
         }
         let harness = self.palette.agent.harness();
@@ -2612,6 +2675,7 @@ impl Picker {
                         self.stage = Stage::PickProject {
                             query: ProjectQuery::default(),
                             back: ChainBack::Search,
+                            error: None,
                         };
                         self.aim = self.palette.context.machine().clone();
                         self.aiming = true;
@@ -2634,7 +2698,7 @@ impl Picker {
                 return Picked::Nothing;
             }
             ChainOffer::Refused(why) => {
-                self.error = Some(why);
+                self.stage = Stage::Search { error: Some(why) };
                 return Picked::Nothing;
             }
             ChainOffer::None => {}
@@ -2813,7 +2877,9 @@ impl Picker {
             }
             Key::Project { project, .. } => {
                 let name = project.listed().name();
-                self.error = Some(format!("{name} holds no worktree to close"));
+                self.stage = Stage::Search {
+                    error: Some(format!("{name} holds no worktree to close")),
+                };
                 Picked::Nothing
             }
             Key::Agent { on, place } => self.plan(
@@ -2823,7 +2889,9 @@ impl Picker {
                 None,
             ),
             Key::Unopened { .. } => {
-                self.error = Some("a worktree not open has no terminals to close".to_owned());
+                self.stage = Stage::Search {
+                    error: Some("a worktree not open has no terminals to close".to_owned()),
+                };
                 Picked::Nothing
             }
             Key::Machine { .. }
@@ -3235,14 +3303,19 @@ impl Picker {
         }
     }
 
-    fn notes(&self, active: ActiveList<'_>, width: usize) -> Vec<Line<'static>> {
+    fn notes(
+        &self,
+        active: ActiveList<'_>,
+        list_error: Option<&str>,
+        width: usize,
+    ) -> Vec<Line<'static>> {
         let error = Style::new().fg(ERROR);
         let mut notes = Vec::new();
         if let Stage::Asking { asks, .. } = &self.stage {
             let asking = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
             notes.extend(menu::wrap(asks, width, asking));
         }
-        if let Some(why) = &self.error {
+        if let Some(why) = list_error {
             notes.extend(menu::wrap(why, width, error));
         }
         match active {
@@ -4161,7 +4234,7 @@ impl Picker {
                 (Hint::Tab, agents::name(self.palette.agent.harness())),
                 (Hint::Esc, "Back"),
             ],
-            (Stage::Search, Mode::Commands { domain }) => {
+            (Stage::Search { .. }, Mode::Commands { domain }) => {
                 let mut hints = vec![
                     (Hint::Moves, "Move"),
                     (Hint::Enter, self.palette_enter_label()),
@@ -4172,7 +4245,7 @@ impl Picker {
                 hints.push((Hint::Esc, if domain.is_some() { "Back" } else { "Close" }));
                 hints
             }
-            (Stage::Search, Mode::Browse(Browse::Worktrees { .. })) => {
+            (Stage::Search { .. }, Mode::Browse(Browse::Worktrees { .. })) => {
                 let mut hints = vec![
                     (Hint::Moves, "Move"),
                     (Hint::Enter, "Go"),
@@ -4185,14 +4258,14 @@ impl Picker {
                 hints.push((Hint::Esc, "Close"));
                 hints
             }
-            (Stage::Search, Mode::Browse(Browse::Agents)) => vec![
+            (Stage::Search { .. }, Mode::Browse(Browse::Agents)) => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Enter, "Go"),
                 (Hint::Tab, BrowseKind::Agents.next().title()),
                 (Hint::Delete, "Close its terminal"),
                 (Hint::Esc, "Close"),
             ],
-            (Stage::Search, Mode::Browse(Browse::Projects)) => {
+            (Stage::Search { .. }, Mode::Browse(Browse::Projects)) => {
                 let mut hints = vec![
                     (Hint::Moves, "Move"),
                     (Hint::Enter, "Open"),
@@ -7463,12 +7536,17 @@ mod tests {
         press(&mut picker, KeyCode::Enter);
         typed(&mut picker, "from link");
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        picker.paste("https://github.com/lorenzolfm/lune/pull/650");
         assert_eq!(
             press(&mut picker, KeyCode::Tab),
             Picked::KeepAgent(agents::Harness::Pi),
-            "Tab cycles harness inside From link prompt"
+            "Tab cycles harness inside From link prompt after pasting"
         );
-        typed(&mut picker, "https://github.com/lorenzolfm/lune/pull/650");
+        assert!(
+            said(&picker).contains("pi"),
+            "From link prompt shows the cycled harness: {}",
+            said(&picker)
+        );
         let work = Work::parse("https://github.com/lorenzolfm/lune/pull/650", None).unwrap();
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
@@ -7829,6 +7907,15 @@ mod tests {
         assert!(
             said(&picker).contains("codex"),
             "unsupported ship harness error is shown inline: {}",
+            said(&picker)
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::ClaudeCode),
+        );
+        assert!(
+            !said(&picker).contains("no flow runs on codex"),
+            "Tab clears the stale Codex error inline: {}",
             said(&picker)
         );
     }

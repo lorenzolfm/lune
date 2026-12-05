@@ -166,25 +166,8 @@ impl Kept {
         let Backing::File(store) = &self.backing else {
             return Ok(());
         };
-        let text = match read_bounded(&store.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.harness = Harness::ClaudeCode;
-                return Ok(());
-            }
-            Err(error) => return Err(format!("{}: {error}", store.path.display())),
-        };
-        let program = text.trim();
-        match Harness::from_program(program) {
-            Some(harness) => {
-                self.harness = harness;
-                Ok(())
-            }
-            None => Err(format!(
-                "{}: {program:?} is no harness lune knows",
-                store.path.display()
-            )),
-        }
+        self.harness = read_file(&store.path)?;
+        Ok(())
     }
 
     pub fn keep(&mut self, harness: Harness) -> Result<(), String> {
@@ -210,6 +193,22 @@ impl Kept {
         self.harness = harness;
         Ok(())
     }
+}
+
+pub fn read_kept(state_folder: &state::Folder) -> Result<Harness, String> {
+    let path = state_folder.path(FILE).map_err(|unset| unset.to_string())?;
+    read_file(&path)
+}
+
+fn read_file(path: &Path) -> Result<Harness, String> {
+    let text = match read_bounded(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Harness::ClaudeCode),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let program = text.trim();
+    Harness::from_program(program)
+        .ok_or_else(|| format!("{}: {program:?} is no harness lune knows", path.display()))
 }
 
 fn read_bounded(path: &Path) -> std::io::Result<String> {
@@ -383,5 +382,26 @@ mod tests {
         )
         .unwrap();
         assert!(kept.reload().is_err());
+    }
+
+    #[test]
+    fn read_kept_reports_corrupt_files_and_does_not_create_missing_folders() {
+        let scratch = tempfile::tempdir().unwrap();
+        let missing_dir = scratch.path().join("uncreated");
+        let missing = state::Folder::at(missing_dir.clone());
+        assert_eq!(read_kept(&missing), Ok(Harness::ClaudeCode));
+        assert!(
+            !missing_dir.exists(),
+            "read-only lookup does not create the state directory"
+        );
+
+        let folder = state::Folder::at(scratch.path().to_path_buf());
+        let file = scratch.path().join(FILE);
+        fs::write(&file, "pi\n").unwrap();
+        assert_eq!(read_kept(&folder), Ok(Harness::Pi));
+
+        fs::write(&file, "opencode\n").unwrap();
+        let why = read_kept(&folder).unwrap_err();
+        assert!(why.contains("\"opencode\" is no harness"), "{why}");
     }
 }

@@ -127,6 +127,13 @@ pub enum Command {
             help = "Run the started flow in interactive mode instead of unattended"
         )]
         interactive: bool,
+        #[arg(
+            long,
+            value_enum,
+            help = "Agent harness for `--ship` or an issue: claude, pi, agy, or codex (flows do \
+                    not run on codex). Applies to this run only"
+        )]
+        harness: Option<start::StartHarness>,
     },
     #[command(
         about = "Start, inspect, or control worktree flows managed by luned. Without an action, \
@@ -356,12 +363,22 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             ship,
             flow,
             interactive,
+            harness,
         } => {
-            let shipped = ship
-                .then(|| start::ShipOptions::on_the_agent_picked(flow.clone(), *interactive))
-                .transpose();
-            match shipped {
-                Ok(options) => start::run(what, options.as_ref(), folder),
+            let mode = if *ship {
+                let flow_mode = if *interactive {
+                    lune_domain::flows::FlowMode::Interactive
+                } else {
+                    lune_domain::flows::FlowMode::Unattended
+                };
+                start::Mode::ship(flow.clone(), flow_mode, *harness)
+            } else if flow.is_some() || *interactive {
+                Err("--flow and --interactive require --ship".to_owned())
+            } else {
+                Ok(start::Mode::open(*harness))
+            };
+            match mode {
+                Ok(mode) => start::run(what, &mode, folder),
                 Err(why) => {
                     eprintln!("lune: {why}");
                     ExitCode::FAILURE
