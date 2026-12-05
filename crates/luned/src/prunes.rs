@@ -1895,7 +1895,7 @@ mod tests {
     }
 
     #[test]
-    fn a_view_of_a_layout_keeps_its_folder_whether_terminal_or_browser() {
+    fn a_view_of_a_layout_keeps_its_folder_whether_its_terminal_is_found_or_not() {
         let host = viewed(Ok(vec![
             held_view("/w/a/src", Some(4)),
             held_view("/w/b", None),

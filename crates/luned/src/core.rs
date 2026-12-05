@@ -9,7 +9,7 @@ use lune_domain::agent::{Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
     Arranged, Dir, Holds, LAYOUT_VIEWS_MAX, Laid, Listed, Name, Project, Projects, Seen, Stage,
-    Subfolder, Terminal, VIEWS_MAX, View, ViewId, WORKTREES_MAX, Worktree, WorktreeId, WorktreeRef,
+    Subfolder, Terminal, VIEWS_MAX, ViewId, WORKTREES_MAX, Worktree, WorktreeId, WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::git::{GitStatus, Head};
@@ -1413,38 +1413,21 @@ impl Known {
         };
         let mut held = Vec::new();
         for project in projects.all() {
-            for (folder, worktree) in project.placed() {
-                let mut has_browser = false;
-                for view in worktree.layout().views() {
-                    match view {
-                        View::Terminal(terminal) => {
-                            let (terminal_key, folder) =
-                                match self.terminals.get(&terminal.id().view()) {
-                                    Some(Located::Shown(Shown::Listed { key, cwd, .. })) => (
-                                        Some(*key),
-                                        cwd.clone().unwrap_or_else(|| terminal.folder().clone()),
-                                    ),
-                                    Some(Located::Shown(Shown::Unlisted(key))) => {
-                                        (Some(*key), terminal.folder().clone())
-                                    }
-                                    Some(Located::Lost | Located::Looking) | None => {
-                                        (None, terminal.folder().clone())
-                                    }
-                                };
-                            held.push(HeldView {
-                                terminal: terminal_key,
-                                folder,
-                            });
+            for worktree in project.worktrees() {
+                for terminal in worktree.layout().terminals() {
+                    let (terminal, folder) = match self.terminals.get(&terminal.id().view()) {
+                        Some(Located::Shown(Shown::Listed { key, cwd, .. })) => (
+                            Some(*key),
+                            cwd.clone().unwrap_or_else(|| terminal.folder().clone()),
+                        ),
+                        Some(Located::Shown(Shown::Unlisted(key))) => {
+                            (Some(*key), terminal.folder().clone())
                         }
-                        View::Browser(_) => has_browser = true,
-                        View::Welcome(_) | View::Review(_) => {}
-                    }
-                }
-                if has_browser {
-                    held.push(HeldView {
-                        terminal: None,
-                        folder,
-                    });
+                        Some(Located::Lost | Located::Looking) | None => {
+                            (None, terminal.folder().clone())
+                        }
+                    };
+                    held.push(HeldView { terminal, folder });
                 }
             }
         }
@@ -1463,7 +1446,7 @@ impl Known {
         let worktree =
             |folder: Dir, given: &str, worktree: WorktreeRef<'_>, arranged: Option<Arranged>| {
                 let renamed = worktree.renamed().map(Name::as_str);
-                let (terminals, views) = self.built_views_and_terminals(worktree);
+                let terminals = self.built_terminals(worktree);
                 api::Worktree {
                     id: worktree.id().get(),
                     name: renamed.unwrap_or(given).to_owned(),
@@ -1471,7 +1454,6 @@ impl Known {
                     seen: Some(self.seen(&folder).to_api()),
                     folder: folder.as_str().to_owned(),
                     terminals,
-                    views: Some(api::worktree::Views { items: views }),
                     used_at: worktree.used().map(|used| used.time().into()),
                     arranged: arranged.map(|it| it.to_api().into()),
                     flow: self.flows.get(&worktree.id()).cloned(),
@@ -1540,43 +1522,17 @@ impl Known {
         Said::Unopened(api::project::Unopened { subfolders })
     }
 
-    fn built_views_and_terminals(
-        &self,
-        worktree: WorktreeRef<'_>,
-    ) -> (Vec<api::Terminal>, Vec<api::worktree::View>) {
-        use api::worktree::view::Kind;
-        let mut terminals = Vec::new();
-        let mut views = Vec::new();
-        for view in worktree.layout().views() {
-            match view {
-                View::Terminal(terminal) => {
-                    let built = self.built_terminal(terminal);
-                    let terminal_id = built.id;
-                    terminals.push(built);
-                    views.push(api::worktree::View {
-                        kind: Some(Kind::TerminalId(terminal_id)),
-                    });
-                }
-                View::Browser(browser) => {
-                    views.push(api::worktree::View {
-                        kind: Some(Kind::Browser(api::Browser {
-                            id: browser.id().get(),
-                            url: browser.url().map(|url| url.as_str().to_owned()),
-                        })),
-                    });
-                }
-                View::Welcome(_) | View::Review(_) => {}
-            }
-        }
+    fn built_terminals(&self, worktree: WorktreeRef<'_>) -> Vec<api::Terminal> {
+        let terminals: Vec<api::Terminal> = worktree
+            .layout()
+            .terminals()
+            .map(|terminal| self.built_terminal(terminal))
+            .collect();
         assert!(
-            views.len() <= LAYOUT_VIEWS_MAX,
+            terminals.len() <= LAYOUT_VIEWS_MAX,
             "a worktree layout holds at most {LAYOUT_VIEWS_MAX} views"
         );
-        assert!(
-            terminals.len() <= views.len(),
-            "every terminal is listed as a view"
-        );
-        (terminals, views)
+        terminals
     }
 
     fn built_terminal(&self, terminal: &Terminal) -> api::Terminal {
@@ -2077,7 +2033,7 @@ mod tests {
 
     use lune_domain::agent::Declared;
     use lune_domain::mux::OwnMade;
-    use lune_domain::projects::{Change, Id, Made, Opens, Spot, Subfolder};
+    use lune_domain::projects::{Change, Id, Made, Opens, Spot, Subfolder, View};
     use lune_protocol::agent_status::{AgentStatus, BlockedReason};
     use lune_protocol::program_status::{
         AppName, ChildId, ChildProgramStatus, Message, OscBlockedKind, ProgramPhase, ProgramStatus,
@@ -2121,7 +2077,6 @@ mod tests {
             size: None,
             cwd: Some(dir("/w")),
             title: String::new(),
-            tty: None,
             is: Is::Running {
                 root: AgentPid::new(100).unwrap(),
                 front: None,
@@ -2261,7 +2216,6 @@ mod tests {
                     size: None,
                     cwd: Some(dir("/w")),
                     title: String::new(),
-                    tty: None,
                     is: Is::Running {
                         root: AgentPid::new(100).unwrap(),
                         front: Some(server::Foreground {
@@ -2450,7 +2404,6 @@ mod tests {
                     size: None,
                     cwd: Some(dir("/w")),
                     title: String::new(),
-                    tty: None,
                     is: Is::Running {
                         root: root_pid,
                         front: Some(server::Foreground {
@@ -2529,7 +2482,6 @@ mod tests {
                 size: None,
                 cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
                 title: String::new(),
-                tty: None,
                 is: Is::Running {
                     root: root_pid,
                     front: Some(server::Foreground {
@@ -2724,7 +2676,6 @@ mod tests {
                     size: None,
                     cwd: Some(dir("/w")),
                     title: String::new(),
-                    tty: None,
                     is: Is::Running {
                         root: AgentPid::new(100).unwrap(),
                         front: front.map(|pid| server::Foreground {
@@ -2851,7 +2802,6 @@ mod tests {
                     size: None,
                     cwd: Some(dir("/w")),
                     title: String::new(),
-                    tty: None,
                     is: Is::Running {
                         root: AgentPid::new(100).unwrap(),
                         front: Some(server::Foreground {
@@ -2907,7 +2857,6 @@ mod tests {
                 size: None,
                 cwd,
                 title: String::new(),
-                tty: None,
                 is: Is::Ended {
                     exit: lune_domain::flows::TerminalExit::Code(0),
                     statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
@@ -3067,7 +3016,6 @@ mod tests {
             size: None,
             cwd: Some(dir(cwd)),
             title: title.to_owned(),
-            tty: None,
             is,
         };
         let running = Is::Running {
@@ -3504,12 +3452,9 @@ mod tests {
     }
 
     #[test]
-    fn built_projects_lists_browser_views_in_layout_order_and_updates_on_navigate() {
-        use api::worktree::view::Kind;
+    fn built_projects_lists_a_layout_s_terminals_and_not_its_other_views() {
         use lune_domain::projects::layout::Towards;
-        use lune_domain::projects::{
-            Browser, BrowserUrl, Change, Id, Made, Opens, Placed, Size, Spot,
-        };
+        use lune_domain::projects::{Change, Id, Made, Opens, Placed, Size, Spot};
 
         let wake = || mpsc::sync_channel(1).0;
         let core = start(Wakes {
@@ -3556,10 +3501,8 @@ mod tests {
         };
         let terminal_id = projects.terminals().next().unwrap().1.id().view();
         let size = Size::of(120, 40).unwrap();
-        let browser_a = ViewId::new(fresh().unwrap());
         let welcome_id = ViewId::new(fresh().unwrap());
         let review_id = ViewId::new(fresh().unwrap());
-        let browser_b = ViewId::new(fresh().unwrap());
         let mut open_after = |projects: Projects, after: ViewId, view: View| {
             let placed = Placed::Beside {
                 at: after,
@@ -3579,19 +3522,8 @@ mod tests {
                 .unwrap()
                 .0
         };
-        let url_a = BrowserUrl::parse("https://example.com").unwrap();
-        let projects = open_after(
-            projects,
-            terminal_id,
-            View::Browser(Browser::new(browser_a, Some(url_a))),
-        );
-        let projects = open_after(projects, browser_a, View::Welcome(welcome_id));
+        let projects = open_after(projects, terminal_id, View::Welcome(welcome_id));
         let projects = open_after(projects, welcome_id, View::Review(review_id));
-        let projects = open_after(
-            projects,
-            review_id,
-            View::Browser(Browser::new(browser_b, None)),
-        );
 
         core.send(Command::Projects {
             projects: Ok(projects.clone()),
@@ -3603,76 +3535,15 @@ mod tests {
             panic!("projects kept");
         };
         let worktree_row = &kept.projects[0].worktrees().unwrap()[0];
-        let views = &worktree_row
-            .views
-            .as_ref()
-            .expect("views are present")
-            .items;
         assert_eq!(worktree_row.terminals.len(), 1);
         assert_eq!(worktree_row.terminals[0].id, terminal_id.get());
-        assert_eq!(
-            views.len(),
-            3,
-            "welcome and review are omitted from sidebar views"
-        );
-        assert!(matches!(
-            &views[0].kind,
-            Some(Kind::TerminalId(id)) if *id == terminal_id.get()
-        ));
-        assert!(matches!(
-            &views[1].kind,
-            Some(Kind::Browser(browser))
-                if browser.id == browser_a.get()
-                    && browser.url.as_deref() == Some("https://example.com")
-        ));
-        assert!(matches!(
-            &views[2].kind,
-            Some(Kind::Browser(browser)) if browser.id == browser_b.get() && browser.url.is_none()
-        ));
         let local = ask(&core, Command::HostLocal).unwrap().into_local();
         let held_views = local.held_views.as_ref().unwrap();
-        assert_eq!(
-            held_views.len(),
-            2,
-            "terminal plus deduplicated browser occupancy for the worktree"
-        );
+        assert_eq!(held_views.len(), 1, "the terminal alone holds the worktree");
         assert!(
             held_views
                 .iter()
                 .all(|view| view.folder.as_str() == "/w/lune/main")
         );
-
-        let url_next = BrowserUrl::parse("https://lune.dev/docs").unwrap();
-        let (projects, _) = projects
-            .changed(
-                Change::Navigate {
-                    view: browser_a,
-                    url: Some(url_next),
-                },
-                None,
-                &mut fresh,
-            )
-            .unwrap();
-        core.send(Command::Projects {
-            projects: Ok(projects),
-            revision: Revision::default(),
-        })
-        .unwrap();
-        let host = ask(&core, Command::HostAll).unwrap().to_api(None);
-        let Some(api::projects::Held::Kept(kept)) = host.projects.and_then(|it| it.held) else {
-            panic!("projects kept");
-        };
-        let worktree_row = &kept.projects[0].worktrees().unwrap()[0];
-        let views = &worktree_row
-            .views
-            .as_ref()
-            .expect("views are present")
-            .items;
-        assert!(matches!(
-            &views[1].kind,
-            Some(Kind::Browser(browser))
-                if browser.id == browser_a.get()
-                    && browser.url.as_deref() == Some("https://lune.dev/docs")
-        ));
     }
 }

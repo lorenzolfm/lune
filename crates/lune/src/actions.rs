@@ -61,7 +61,6 @@ pub enum Domain {
     Ask,
     Issue,
     Agent,
-    Browser,
     Brief,
     Machine,
     Git,
@@ -78,11 +77,6 @@ pub enum DomainKind {
         action: Action,
         summary: &'static str,
     },
-    LeafOrGroup {
-        default: Action,
-        summary: &'static str,
-        group_context: &'static str,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +86,7 @@ pub struct DirectLeaf {
 }
 
 impl Domain {
-    pub const ALL: [Domain; 16] = [
+    pub const ALL: [Domain; 15] = [
         Domain::Terminal,
         Domain::Worktree,
         Domain::Project,
@@ -101,7 +95,6 @@ impl Domain {
         Domain::Ask,
         Domain::Issue,
         Domain::Agent,
-        Domain::Browser,
         Domain::Brief,
         Domain::Machine,
         Domain::Git,
@@ -122,7 +115,6 @@ impl Domain {
             Domain::Ask => 'a',
             Domain::Issue => 'i',
             Domain::Agent => 'c',
-            Domain::Browser => 'o',
             Domain::Brief => 'b',
             Domain::Machine => 'm',
             Domain::Git => 'g',
@@ -144,7 +136,6 @@ impl Domain {
             Domain::Ask => "Ask",
             Domain::Issue => "Issue",
             Domain::Agent => "Agent",
-            Domain::Browser => "Browser",
             Domain::Brief => "Brief",
             Domain::Machine => "Machine",
             Domain::Git => "Git",
@@ -165,11 +156,6 @@ impl Domain {
             Domain::Quit => DomainKind::Leaf {
                 action: Action::Quit,
                 summary: "quit / detach lune",
-            },
-            Domain::Browser => DomainKind::LeafOrGroup {
-                default: Action::NewBrowser,
-                summary: "open url…",
-                group_context: "on browser",
             },
             Domain::Terminal
             | Domain::Worktree
@@ -198,15 +184,9 @@ impl Domain {
     #[must_use]
     pub fn direct_leaf(self, fitting: &[Action]) -> Option<DirectLeaf> {
         match (self.kind(), fitting) {
-            (
-                DomainKind::Leaf { action, summary }
-                | DomainKind::LeafOrGroup {
-                    default: action,
-                    summary,
-                    ..
-                },
-                [only],
-            ) if *only == action => Some(DirectLeaf { action, summary }),
+            (DomainKind::Leaf { action, summary }, [only]) if *only == action => {
+                Some(DirectLeaf { action, summary })
+            }
             _ => None,
         }
     }
@@ -332,9 +312,6 @@ actions! {
     TigerStyle,
     FixLast,
     ExplainLast,
-    NewBrowser,
-    CloseBrowser,
-    UnreadBrowser,
     BriefEvery,
     BriefThis,
     BriefHighlighted,
@@ -427,7 +404,7 @@ impl Command {
     pub const fn of(action: Action) -> Option<Command> {
         match action {
             Action::Search => Some(Command::Search),
-            Action::UnreadTerminal | Action::UnreadBrowser => Some(Command::Unread),
+            Action::UnreadTerminal => Some(Command::Unread),
             Action::NeedsYou => Some(Command::NeedsYou),
             Action::Reorder => Some(Command::Reorder),
             Action::Dismiss => Some(Command::Dismiss),
@@ -775,14 +752,6 @@ impl Action {
                 "Explain last command",
                 &["error", "shell", "why"],
             ),
-            Action::NewBrowser => sub(
-                Domain::Browser,
-                'o',
-                "Open…",
-                &["url", "page", "site", "http"],
-            ),
-            Action::CloseBrowser => sub(Domain::Browser, 'd', "Close", &["kill", "exit", "end"]),
-            Action::UnreadBrowser => sub(Domain::Browser, 'u', "Unread", &["mark", "read", "dot"]),
             Action::BriefEvery => sub(Domain::Brief, 'e', "Every session", &["summary", "all"]),
             Action::BriefThis => sub(Domain::Brief, 't', "This session", &["summary", "project"]),
             Action::BriefHighlighted => sub(
@@ -1171,25 +1140,6 @@ const _: () = {
                 );
                 assert!(!summary.is_empty(), "a leaf domain has a non-empty summary");
             }
-            DomainKind::LeafOrGroup {
-                default,
-                summary,
-                group_context,
-            } => {
-                assert!(leaves == 0, "a leaf-or-group domain has no leaf placement");
-                assert!(subs > 0, "a leaf-or-group domain has sub-actions");
-                assert!(
-                    matches!(
-                        default.placement(),
-                        Placement::Sub { domain: own, .. } if own as u8 == domain as u8
-                    ),
-                    "a leaf-or-group domain names one of its own sub-actions"
-                );
-                assert!(
-                    !summary.is_empty() && !group_context.is_empty(),
-                    "a leaf-or-group domain has a summary and group context"
-                );
-            }
             DomainKind::Group => {
                 assert!(leaves == 0, "a group domain has no leaf action");
                 assert!(subs > 0, "a group domain has at least one sub-action");
@@ -1306,12 +1256,12 @@ mod tests {
     }
 
     #[test]
-    fn sixteen_domain_commands_have_exact_root_keys() {
+    fn fifteen_domain_commands_have_exact_root_keys() {
         let keys: Vec<char> = Domain::ALL.into_iter().map(Domain::key).collect();
         assert_eq!(
             keys,
             [
-                't', 'w', 'p', 's', 'r', 'a', 'i', 'c', 'o', 'b', 'm', 'g', 'v', 'l', 'n', 'q'
+                't', 'w', 'p', 's', 'r', 'a', 'i', 'c', 'b', 'm', 'g', 'v', 'l', 'n', 'q'
             ]
         );
     }

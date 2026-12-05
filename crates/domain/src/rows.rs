@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use lune_protocol::said::Said;
 use lune_protocol::shell::Doing;
@@ -9,9 +9,7 @@ use crate::flows::{
     StepAt, StepLimits,
 };
 use crate::mux::TerminalKey;
-use crate::projects::{
-    Arranged, BrowserUrl, Dir, ProjectId, ProjectName, Seen, Subfolder, Used, ViewId,
-};
+use crate::projects::{Arranged, Dir, ProjectId, ProjectName, Seen, Subfolder, Used, ViewId};
 use crate::projects::{
     CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
 };
@@ -135,49 +133,11 @@ pub struct Worktree {
     pub name: Said,
     pub folder: Dir,
     pub tab: u32,
-    pub views: Vec<View>,
+    pub terminals: Vec<Terminal>,
     pub used: Option<Used>,
     pub seen: Seen,
     pub arranged: Option<Arranged>,
     pub flow: Option<Box<FlowRow>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Browser {
-    pub id: ViewId,
-    pub url: Option<BrowserUrl>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum View {
-    Terminal(Terminal),
-    Browser(Browser),
-}
-
-impl View {
-    #[must_use]
-    pub fn id(&self) -> ViewId {
-        match self {
-            View::Terminal(terminal) => terminal.id,
-            View::Browser(browser) => browser.id,
-        }
-    }
-
-    #[must_use]
-    pub fn terminal(&self) -> Option<&Terminal> {
-        match self {
-            View::Terminal(terminal) => Some(terminal),
-            View::Browser(_) => None,
-        }
-    }
-
-    #[must_use]
-    pub fn browser(&self) -> Option<&Browser> {
-        match self {
-            View::Browser(browser) => Some(browser),
-            View::Terminal(_) => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,17 +235,9 @@ impl Terminal {
 }
 
 impl Worktree {
-    pub fn terminals(&self) -> impl Iterator<Item = &Terminal> {
-        self.views.iter().filter_map(View::terminal)
-    }
-
-    pub fn browsers(&self) -> impl Iterator<Item = &Browser> {
-        self.views.iter().filter_map(View::browser)
-    }
-
     #[must_use]
-    pub fn view(&self, view: ViewId) -> Option<&View> {
-        self.views.iter().find(|it| it.id() == view)
+    pub fn terminal(&self, view: ViewId) -> Option<&Terminal> {
+        self.terminals.iter().find(|it| it.id == view)
     }
 }
 
@@ -304,28 +256,23 @@ impl Project {
 
     #[must_use]
     pub fn terminal_key(&self, view: ViewId) -> Option<TerminalKey> {
-        let mut held = self.worktrees().iter().flat_map(Worktree::terminals);
+        let mut held = self.worktrees().iter().flat_map(|it| &it.terminals);
         held.find(|it| it.id == view)?.key()
     }
 
     #[must_use]
     pub fn first_keyed(&self) -> Option<TerminalKey> {
-        let mut held = self.worktrees().iter().flat_map(Worktree::terminals);
+        let mut held = self.worktrees().iter().flat_map(|it| &it.terminals);
         held.find_map(Terminal::key)
     }
 
     #[must_use]
     pub fn view_of(&self, terminal: TerminalKey) -> Option<(WorktreeId, ViewId)> {
         self.worktrees().iter().find_map(|worktree| {
-            let held = worktree.terminals().find(|it| it.key() == Some(terminal))?;
-            Some((worktree.id, held.id))
-        })
-    }
-
-    #[must_use]
-    pub fn browser_of(&self, view: ViewId) -> Option<(WorktreeId, ViewId)> {
-        self.worktrees().iter().find_map(|worktree| {
-            let held = worktree.browsers().find(|it| it.id == view)?;
+            let held = worktree
+                .terminals
+                .iter()
+                .find(|it| it.key() == Some(terminal))?;
             Some((worktree.id, held.id))
         })
     }
@@ -352,21 +299,7 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
                     row.terminals.len()
                 ));
             }
-            let said_views = row.views.as_ref().map(|views| views.items.as_slice());
-            if let Some(items) = said_views
-                && items.len() > LAYOUT_VIEWS_MAX
-            {
-                return Err(format!(
-                    "worktree {} holds {} views, over the {LAYOUT_VIEWS_MAX} a layout holds",
-                    row.name,
-                    items.len()
-                ));
-            }
-            let count = match said_views {
-                Some(items) => items.len(),
-                None => row.terminals.len(),
-            };
-            view_count = view_count.saturating_add(count);
+            view_count = view_count.saturating_add(row.terminals.len());
             if view_count > VIEWS_MAX {
                 return Err(format!(
                     "they hold {view_count} views, over the {VIEWS_MAX} kept"
@@ -384,7 +317,7 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
         worktree_count,
         "parsed worktrees match the counted bound"
     );
-    let views: usize = worktrees.iter().map(|it| it.views.len()).sum();
+    let views: usize = worktrees.iter().map(|it| it.terminals.len()).sum();
     assert_eq!(views, view_count, "parsed views match the counted bound");
     let mut seen_projects = BTreeSet::new();
     let mut seen_worktrees = BTreeSet::new();
@@ -397,9 +330,9 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
             if !seen_worktrees.insert(worktree.id) {
                 return Err(format!("two worktrees share id {}", worktree.id));
             }
-            for view in &worktree.views {
-                if !seen_views.insert(view.id()) {
-                    return Err(format!("two views have id {}", view.id()));
+            for terminal in &worktree.terminals {
+                if !seen_views.insert(terminal.id) {
+                    return Err(format!("two views have id {}", terminal.id));
                 }
             }
         }
@@ -418,7 +351,7 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
     let mut keyed = BTreeSet::new();
     for key in worktrees
         .iter()
-        .flat_map(|it| it.terminals())
+        .flat_map(|it| &it.terminals)
         .filter_map(Terminal::key)
     {
         if !keyed.insert(key) {
@@ -517,116 +450,38 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
     Ok(Terminal { id, cwd, found })
 }
 
-fn parse_browser(browser: &api::Browser, named: &str) -> Result<Browser, String> {
-    let held = ViewId::of(browser.id);
-    let id = held.ok_or_else(|| format!("a browser of worktree {named} has id 0"))?;
-    let url = browser
-        .url
-        .as_deref()
-        .map(BrowserUrl::parse)
-        .transpose()
-        .map_err(|why| format!("browser {id}'s url: {why}"))?;
-    Ok(Browser { id, url })
-}
-
 fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, String> {
     assert!(
         worktree.terminals.len() <= LAYOUT_VIEWS_MAX,
         "a layout holds at most {LAYOUT_VIEWS_MAX} terminals"
-    );
-    assert!(
-        worktree
-            .views
-            .as_ref()
-            .is_none_or(|views| views.items.len() <= LAYOUT_VIEWS_MAX),
-        "a layout holds at most {LAYOUT_VIEWS_MAX} views"
     );
     let id = WorktreeId::of(worktree.id);
     let id = id.ok_or_else(|| format!("worktree {} of project {of} has id 0", worktree.name))?;
     let name = Said::new(worktree.name.clone())
         .ok_or_else(|| format!("worktree {id} of project {of} has an empty name"))?;
     let named = name.as_str();
-    let views = if let Some(said_views) = worktree.views.as_ref() {
-        let mut terminals = BTreeMap::new();
-        for terminal in &worktree.terminals {
-            let parsed = parse_terminal(terminal, named)?;
-            if terminals.insert(parsed.id, parsed).is_some() {
-                return Err(format!(
-                    "worktree {named} lists terminal {} twice",
-                    terminal.id
-                ));
-            }
-        }
-        let mut views = Vec::with_capacity(said_views.items.len());
-        let mut view_ids = BTreeSet::new();
-        for view in &said_views.items {
-            let parsed = match view.kind.as_ref() {
-                Some(api::worktree::view::Kind::TerminalId(raw)) => {
-                    let id = ViewId::of(*raw)
-                        .ok_or_else(|| format!("a terminal view of worktree {named} has id 0"))?;
-                    let terminal = terminals.remove(&id).ok_or_else(|| {
-                        format!("worktree {named} lists unknown terminal view {id}")
-                    })?;
-                    View::Terminal(terminal)
-                }
-                Some(api::worktree::view::Kind::Browser(browser)) => {
-                    View::Browser(parse_browser(browser, named)?)
-                }
-                None => {
-                    return Err(format!(
-                        "a view of worktree {named} says not what kind it is"
-                    ));
-                }
-            };
-            if !view_ids.insert(parsed.id()) {
-                return Err(format!(
-                    "worktree {named} has two views with id {}",
-                    parsed.id()
-                ));
-            }
-            views.push(parsed);
-        }
-        if let Some((extra, _)) = terminals.into_iter().next() {
+    let mut terminals = Vec::with_capacity(worktree.terminals.len());
+    let mut view_ids = BTreeSet::new();
+    for terminal in &worktree.terminals {
+        let parsed = parse_terminal(terminal, named)?;
+        if !view_ids.insert(parsed.id) {
             return Err(format!(
-                "worktree {named} lists terminal {extra} outside its views"
+                "worktree {named} has two views with id {}",
+                parsed.id
             ));
         }
-        assert_eq!(
-            views.len(),
-            said_views.items.len(),
-            "every view said is read"
-        );
-        assert_eq!(
-            view_ids.len(),
-            views.len(),
-            "every view in a worktree has a distinct id"
-        );
-        views
-    } else {
-        let mut views = Vec::with_capacity(worktree.terminals.len());
-        let mut view_ids = BTreeSet::new();
-        for terminal in &worktree.terminals {
-            let parsed = parse_terminal(terminal, named)?;
-            if !view_ids.insert(parsed.id) {
-                return Err(format!(
-                    "worktree {named} has two views with id {}",
-                    parsed.id
-                ));
-            }
-            views.push(View::Terminal(parsed));
-        }
-        assert_eq!(
-            views.len(),
-            worktree.terminals.len(),
-            "every terminal said is read"
-        );
-        assert_eq!(
-            view_ids.len(),
-            views.len(),
-            "every view in a worktree has a distinct id"
-        );
-        views
-    };
+        terminals.push(parsed);
+    }
+    assert_eq!(
+        terminals.len(),
+        worktree.terminals.len(),
+        "every terminal said is read"
+    );
+    assert_eq!(
+        view_ids.len(),
+        terminals.len(),
+        "every view in a worktree has a distinct id"
+    );
     let folder = Dir::parse(&worktree.folder);
     let folder = folder.map_err(|why| format!("worktree {named}'s folder: {why}"))?;
     let used = worktree.used_at.map(Used::of_api).transpose();
@@ -647,7 +502,7 @@ fn worktree(worktree: &api::Worktree, tab: u32, of: &str) -> Result<Worktree, St
         name,
         folder,
         tab,
-        views,
+        terminals,
         used,
         seen,
         arranged,
@@ -984,7 +839,7 @@ mod tests {
             },
         ];
         let project = read(&typed).unwrap();
-        let terminals: Vec<&Terminal> = project.worktrees()[0].terminals().collect();
+        let terminals: Vec<&Terminal> = project.worktrees()[0].terminals.iter().collect();
         assert!(matches!(
             &terminals[0].found,
             Found::Running {
@@ -1370,117 +1225,9 @@ mod tests {
     }
 
     #[test]
-    fn worktree_views_preserve_mixed_terminal_and_browser_order_and_reject_bad_browsers() {
-        use api::worktree::{View as ApiView, Views as ApiViews, view::Kind};
-
-        let views_of = |items| Some(ApiViews { items });
-        let terminal_view = |id| ApiView {
-            kind: Some(Kind::TerminalId(id)),
-        };
-        let browser_view = |id, url: Option<&str>| ApiView {
-            kind: Some(Kind::Browser(api::Browser {
-                id,
-                url: url.map(str::to_owned),
-            })),
-        };
-        let mut mixed = kept();
-        rows(&mut mixed)[0].views = views_of(vec![
-            terminal_view(21),
-            browser_view(30, Some("https://example.com/docs")),
-            browser_view(31, None),
-            terminal_view(22),
-        ]);
-        let project = read(&mixed).unwrap();
-        let worktree_row = &project.worktrees()[0];
-        let ids: Vec<u64> = worktree_row.views.iter().map(|it| it.id().get()).collect();
-        assert_eq!(ids, [21, 30, 31, 22]);
-        assert!(matches!(
-            &worktree_row.views[1],
-            View::Browser(Browser { id, url: Some(url) })
-                if id.get() == 30 && url.as_str() == "https://example.com/docs"
-        ));
-        assert!(matches!(
-            &worktree_row.views[2],
-            View::Browser(Browser { id, url: None }) if id.get() == 31
-        ));
-        let browser_30 = ViewId::of(30).unwrap();
-        assert_eq!(
-            project.browser_of(browser_30),
-            Some((worktree(11), browser_30))
-        );
-        assert_eq!(project.browser_of(ViewId::of(21).unwrap()), None);
-        assert!(matches!(
-            worktree_row.view(browser_30),
-            Some(View::Browser(_))
-        ));
-        assert!(matches!(
-            worktree_row.view(ViewId::of(21).unwrap()),
-            Some(View::Terminal(_))
-        ));
-
-        let bad_cases = [
-            ApiView { kind: None },
-            terminal_view(0),
-            terminal_view(999),
-            browser_view(0, None),
-            browser_view(30, Some("not-a-url")),
-            browser_view(30, Some("ftp://example.com")),
-        ];
-        for bad in bad_cases {
-            let mut invalid = kept();
-            rows(&mut invalid)[0].terminals.clear();
-            rows(&mut invalid)[0].views = views_of(vec![bad.clone()]);
-            assert!(read(&invalid).is_err(), "{bad:?}");
-        }
-
-        let mut explicit_empty_with_terminals = kept();
-        rows(&mut explicit_empty_with_terminals)[0].views = views_of(Vec::new());
-        assert!(
-            read(&explicit_empty_with_terminals)
-                .unwrap_err()
-                .contains("outside its views"),
-            "explicit empty views must not silently fall back to terminals"
-        );
-
-        let mut explicit_empty = kept();
-        rows(&mut explicit_empty)[0].terminals.clear();
-        rows(&mut explicit_empty)[0].views = views_of(Vec::new());
-        assert_eq!(read(&explicit_empty).unwrap().worktrees()[0].views, []);
-
-        let mut duplicate_terminal_ref = kept();
-        rows(&mut duplicate_terminal_ref)[0].views = views_of(vec![
-            terminal_view(21),
-            terminal_view(21),
-            terminal_view(22),
-        ]);
-        assert!(read(&duplicate_terminal_ref).is_err());
-
-        let mut unreferenced_terminal = kept();
-        rows(&mut unreferenced_terminal)[0].views = views_of(vec![terminal_view(21)]);
-        assert!(
-            read(&unreferenced_terminal)
-                .unwrap_err()
-                .contains("outside its views")
-        );
-
-        let mut duplicate_browser_same_worktree = kept();
-        rows(&mut duplicate_browser_same_worktree)[0]
-            .terminals
-            .clear();
-        rows(&mut duplicate_browser_same_worktree)[0].views =
-            views_of(vec![browser_view(30, None), browser_view(30, None)]);
-        assert!(
-            read(&duplicate_browser_same_worktree)
-                .unwrap_err()
-                .contains("has two views with id")
-        );
-
+    fn view_ids_are_unique_across_worktrees_and_projects_and_a_layout_is_bounded() {
         let mut duplicate_across_worktrees = kept();
-        rows(&mut duplicate_across_worktrees)[0].views = views_of(vec![
-            terminal_view(21),
-            terminal_view(22),
-            browser_view(23, None),
-        ]);
+        rows(&mut duplicate_across_worktrees)[1].terminals[0].id = 21;
         assert!(
             read(&duplicate_across_worktrees)
                 .unwrap_err()
@@ -1492,12 +1239,8 @@ mod tests {
             name: "other".to_owned(),
             dir: "/w/other".to_owned(),
             holds: Some(api::project::Holds::Folder(api::Worktree {
-                id: 99,
-                name: "other".to_owned(),
-                folder: "/w/other".to_owned(),
-                seen: Some(api::worktree::Seen::Unread(())),
-                views: views_of(vec![browser_view(23, None)]),
-                ..api::Worktree::default()
+                terminals: vec![terminal(23, terminal::Found::Lost(()), None)],
+                ..row(99, "other")
             })),
             ..api::Project::default()
         };
@@ -1515,46 +1258,14 @@ mod tests {
 
         let mut over_layout = kept();
         let over_per_layout = u64::try_from(LAYOUT_VIEWS_MAX + 1).unwrap();
-        rows(&mut over_layout)[0].terminals.clear();
-        rows(&mut over_layout)[0].views = views_of(
-            (1..=over_per_layout)
-                .map(|id| browser_view(id, None))
-                .collect(),
-        );
+        rows(&mut over_layout)[0].terminals = (1..=over_per_layout)
+            .map(|id| terminal(100 + id, terminal::Found::Lost(()), None))
+            .collect();
         assert!(
             read(&over_layout)
                 .unwrap_err()
                 .contains(&format!("over the {LAYOUT_VIEWS_MAX} a layout holds"))
         );
-
-        let mut too_many = kept();
-        let mut next_id = 1u64;
-        let worktree_count = (VIEWS_MAX / LAYOUT_VIEWS_MAX) + 1;
-        *rows(&mut too_many) = (1..=worktree_count)
-            .map(|index| {
-                let mut entry = row(u64::try_from(index).unwrap(), &format!("b{index}"));
-                let count = if index == worktree_count {
-                    1
-                } else {
-                    LAYOUT_VIEWS_MAX
-                };
-                entry.views = views_of(
-                    (0..count)
-                        .map(|_| {
-                            let id = next_id;
-                            next_id += 1;
-                            browser_view(id, None)
-                        })
-                        .collect(),
-                );
-                entry
-            })
-            .collect();
-        let expected = format!(
-            "they hold {} views, over the {VIEWS_MAX} kept",
-            VIEWS_MAX + 1
-        );
-        assert_eq!(read(&too_many), Err(expected));
 
         let mut overlong_unopened = kept();
         let long_sub = "a".repeat(crate::projects::PATH_BYTES_MAX - 1);

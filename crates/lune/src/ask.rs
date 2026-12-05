@@ -25,7 +25,7 @@ use crate::machines::Machine;
 use crate::menu::{self, Context, Focus, Hint, ProjectTarget};
 use crate::moonlight;
 use crate::reach::{self, Luned};
-use crate::sidebar::{self, ACCENT, SpinnerFrame, ViewKey};
+use crate::sidebar::{self, ACCENT, SpinnerFrame};
 use crate::spots::Spots;
 use crate::sweep::{self, Continuation, Join, NonEmptyRect, Page, Sweep};
 
@@ -1322,10 +1322,7 @@ fn highlighted(context: &Context) -> String {
     let row = match context.focus() {
         Focus::View { worktree, view, .. } => {
             let name = worktree.place.project.listed().name();
-            match view.view() {
-                ViewKey::Terminal(key) => format!("view {name}:{}", key.id),
-                ViewKey::Browser(_) => format!("a browser view in {name}"),
-            }
+            format!("view {name}:{}", view.key.id)
         }
         Focus::Worktree { worktree, .. } => format!(
             "worktree {} of project {}",
@@ -1375,8 +1372,8 @@ mod tests {
         let place = ViewPlace::new_in("lune", 3, 1, 4);
         let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
         let branch = lune_protocol::said::Said::new("feat/ask".to_owned());
-        let row = ViewRow::Terminal {
-            key: place.view().terminal_key().unwrap(),
+        let row = ViewRow {
+            key: place.view().key(),
             ran: Ran::Unhooked,
             shelved: Some(ShelvedTerminal {
                 id: lune_domain::projects::ViewId::of(4).unwrap(),
@@ -1693,46 +1690,6 @@ mod tests {
         assert_eq!(
             top(&mut session),
             "┌─ Ask ─────────────────── ~ on nixos ─┐"
-        );
-        let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
-        let branch = lune_protocol::said::Said::new("feat/ask".to_owned());
-        let wt_place = sidebar::WorktreePlace {
-            project: sidebar::ProjectRow::new("lune", 1),
-            worktree: lune_domain::projects::WorktreeId::of(2).unwrap(),
-        };
-        let browser_row = Context::of_view(
-            Machine::Local,
-            Directory::parse("/w/lune".to_owned()).unwrap(),
-            menu::WorktreeRow {
-                place: wt_place,
-                name: "main".to_owned(),
-                folder: dir.clone(),
-                branch: branch.clone(),
-                repository: None,
-                pull_request: None,
-                issue: None,
-                arranged: None,
-                flow: None,
-            },
-            menu::ViewRow::Browser {
-                id: lune_domain::projects::ViewId::of(30).unwrap(),
-                shelved: Some(Box::new(menu::Folder {
-                    dir,
-                    branch,
-                    repository: None,
-                    pull_request: None,
-                    issue: None,
-                })),
-            },
-            menu::Origin::Sidebar,
-        );
-        let browser = Ask::new(AskId::of(6), &browser_row, Path::new("/w"));
-        assert!(
-            general_highlighted(&browser).contains(
-                "is a browser view in lune, in /w/lune/main, on branch feat/ask: \"this\""
-            ),
-            "{}",
-            general_highlighted(&browser)
         );
         let header = Ask::new(
             AskId::of(5),

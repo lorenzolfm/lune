@@ -48,7 +48,6 @@ pub struct Mux {
     listing: watch::Sender<Listed>,
     leaders: Leaders,
     runtime_dir: Option<PathBuf>,
-    browser_socket: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,11 +133,11 @@ impl Mux {
     #[cfg(test)]
     #[must_use]
     pub fn new() -> Arc<Mux> {
-        Mux::serving(None, None)
+        Mux::serving(None)
     }
 
     #[must_use]
-    pub fn serving(runtime_dir: Option<PathBuf>, browser_socket: Option<PathBuf>) -> Arc<Mux> {
+    pub fn serving(runtime_dir: Option<PathBuf>) -> Arc<Mux> {
         let (listing, _) = watch::channel(Listed::Holds(api::Listing::default()));
         let model = Shared::new(Model::new());
         Arc::new(Mux {
@@ -146,7 +145,6 @@ impl Mux {
             listing,
             leaders: Leaders::new(),
             runtime_dir,
-            browser_socket,
         })
     }
 
@@ -421,7 +419,6 @@ mod model {
         size: Size,
         title: String,
         cwd: AbsoluteCwd,
-        tty: String,
         program: Program,
         handle: Handle,
     }
@@ -535,7 +532,6 @@ mod model {
             tag: Tag,
             size: Size,
             cwd: AbsoluteCwd,
-            tty: String,
             pid: ProcessId,
             ends: Ends,
             handle: Handle,
@@ -546,7 +542,6 @@ mod model {
                 size,
                 title: String::new(),
                 cwd,
-                tty,
                 program: Program::Runs {
                     pid,
                     ends,
@@ -605,7 +600,6 @@ mod model {
                 cwd: self.cwd.as_str().to_owned(),
                 program: Some(program),
                 statuses,
-                tty: Some(self.tty.clone()),
             }
         }
     }
@@ -1151,14 +1145,7 @@ fn spawned(
     for (name, value) in &extra_vars {
         vars.push((name.as_str(), value.clone()));
     }
-    if let Some(socket) = &mux.browser_socket {
-        vars.push((
-            pty::TERMINAL_BROWSER_SOCKET_VAR,
-            socket.to_string_lossy().into_owned(),
-        ));
-    }
     let pty = Pty::opened(size).map_err(|error| failed("no pseudoterminal opened", error))?;
-    let tty = pty.tty().to_owned();
     let child = pty
         .spawned(&spec, &vars)
         .map_err(|error| Status::failed_precondition(format!("opens did not start: {error}")))?;
@@ -1169,7 +1156,6 @@ fn spawned(
         tag,
         size,
         opens.cwd.clone(),
-        tty,
         started.pid,
         ends,
         started.handle,

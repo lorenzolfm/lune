@@ -220,7 +220,6 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
         cwd: "/tmp".to_owned(),
         program: Some(program),
         statuses,
-        tty: Some("/dev/pts/1".to_owned()),
     }
 }
 

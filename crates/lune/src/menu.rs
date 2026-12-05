@@ -8,9 +8,7 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{
-    self, Argv, Arranged, BrowserUrl, Opens, ProjectId, ViewId, WorktreeId,
-};
+use lune_domain::projects::{self, Argv, Arranged, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows::FlowRow;
 use lune_protocol::github::{self, Issue, PullRequest, State};
 use lune_protocol::said::Said;
@@ -25,9 +23,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::actions::{
-    self, Action, Command, Domain, DomainKind, Pasted, Placement, REVIEW, Shortcut,
-};
+use crate::actions::{self, Action, Command, Domain, Pasted, Placement, REVIEW, Shortcut};
 use crate::agents::{self, Harness, Picked};
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
@@ -132,7 +128,6 @@ const SEARCH_TITLE: &str = "Skills";
 const SSH_TITLE: &str = "ssh";
 const WORKTREE_TITLE: &str = "New worktree";
 const RENAME_TITLE: &str = "Rename";
-const BROWSER_TITLE: &str = "Browser";
 const SHIP_PROMPT_TITLE: &str = "Ship prompt";
 const SHIP_LINK_TITLE: &str = "Ship from link";
 const REVIEW_LINK_TITLE: &str = "Review PR";
@@ -502,8 +497,6 @@ const RENAME_HINT: &str = "its new name";
 const BRANCH_HINT: &str = "its branch: one git has is checked out, and any other is made from the \
                            default branch";
 
-const BROWSER_HINT: &str = "a URL, or Enter for the start page";
-
 const SHIP_PROMPT_HINT: &str =
     "what to implement before opening a PR and running the review stages";
 
@@ -631,12 +624,6 @@ pub enum PullTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BrowserPlace {
-    View { session: Listed, view: ViewKey },
-    Worktree(WorktreeId),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeTarget {
     Project(ProjectRow),
     Folder {
@@ -660,7 +647,6 @@ enum Typing {
     Machine,
     Branch(WorktreeTarget),
     Rename(Renames),
-    Browser(BrowserPlace),
     FlowPrompt {
         worktree: WorktreeId,
         mode: FlowMode,
@@ -707,7 +693,6 @@ impl Typing {
             Typing::Machine => SSH_TITLE,
             Typing::Branch(_) => WORKTREE_TITLE,
             Typing::Rename(_) => RENAME_TITLE,
-            Typing::Browser(_) => BROWSER_TITLE,
             Typing::FlowPrompt { .. } => SHIP_PROMPT_TITLE,
             Typing::Link { kind, .. } => kind.title(),
         }
@@ -719,7 +704,6 @@ impl Typing {
             Typing::Branch(_) => BRANCH_HINT,
             Typing::Rename(Renames::Terminal(_) | Renames::Worktree(_)) => UNRENAME_HINT,
             Typing::Rename(Renames::Project(_)) => RENAME_HINT,
-            Typing::Browser(_) => BROWSER_HINT,
             Typing::FlowPrompt { .. } => SHIP_PROMPT_HINT,
             Typing::Link { kind, .. } => kind.hint(),
         }
@@ -730,7 +714,6 @@ impl Typing {
             Typing::Machine => "Add",
             Typing::Branch(_) => "Make",
             Typing::Rename(_) => "Rename",
-            Typing::Browser(_) => "Open",
             Typing::FlowPrompt { .. } => "Ship",
             Typing::Link { kind, .. } => kind.enter(),
         }
@@ -740,7 +723,7 @@ impl Typing {
         match self {
             Typing::FlowPrompt { .. } => true,
             Typing::Link { kind, .. } => kind.launches_agent(),
-            Typing::Machine | Typing::Branch(_) | Typing::Rename(_) | Typing::Browser(_) => false,
+            Typing::Machine | Typing::Branch(_) | Typing::Rename(_) => false,
         }
     }
 
@@ -780,14 +763,6 @@ impl Typing {
                     Err(why) => Entered::Wrong(why),
                 }
             }
-            Typing::Browser(place) => match BrowserUrl::from_user(typed) {
-                Ok(url) => Entered::Done(Done::Browser {
-                    on: on.clone(),
-                    place,
-                    url,
-                }),
-                Err(why) => Entered::Wrong(why),
-            },
             Typing::FlowPrompt { worktree, mode } => {
                 let prompt = typed.trim();
                 if prompt.is_empty() {
@@ -1518,16 +1493,10 @@ pub struct ShelvedTerminal {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ViewRow {
-    Terminal {
-        key: TerminalKey,
-        ran: Ran,
-        shelved: Option<ShelvedTerminal>,
-    },
-    Browser {
-        id: ViewId,
-        shelved: Option<Box<Folder>>,
-    },
+pub struct ViewRow {
+    pub key: TerminalKey,
+    pub ran: Ran,
+    pub shelved: Option<ShelvedTerminal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1558,10 +1527,7 @@ pub struct Ended {
 }
 
 fn view_named(view: ViewKey) -> String {
-    match view {
-        ViewKey::Terminal(key) => format!("terminal {}", key.id),
-        ViewKey::Browser(_) => "the browser view".to_owned(),
-    }
+    format!("terminal {}", view.key().id)
 }
 
 impl Context {
@@ -1744,12 +1710,9 @@ impl Context {
     fn offer(&self, action: Action) -> Option<Offer<'_>> {
         let offer = match action {
             Action::OpenTerminal => Offer::OpenTerminal(self.open_place()?),
-            Action::CloseTerminal => match self.view_at() {
-                Some(at) if matches!(at.view, ViewRow::Terminal { .. }) => Offer::CloseView(at),
-                _ => return None,
-            },
+            Action::CloseTerminal => Offer::CloseView(self.view_at()?),
             Action::RenameTerminal => match self.view_row() {
-                Some(ViewRow::Terminal {
+                Some(ViewRow {
                     shelved: Some(shelved),
                     ..
                 }) => Offer::Typed(Typing::Rename(Renames::Terminal(shelved.id))),
@@ -1767,7 +1730,7 @@ impl Context {
             },
             Action::UnreadTerminal => match &self.focus {
                 Focus::View { worktree, view, .. }
-                    if let ViewRow::Terminal {
+                    if let ViewRow {
                         shelved: Some(shelved),
                         ..
                     } = &**view =>
@@ -1891,58 +1854,22 @@ impl Context {
             },
             Action::FixLast => {
                 let at = self.view_at()?;
-                match at.view {
-                    ViewRow::Terminal { key, ran, .. } => Offer::Last(at, *key, ran, Last::Fix),
-                    ViewRow::Browser { .. } => return None,
-                }
+                Offer::Last(at, at.view.key, &at.view.ran, Last::Fix)
             }
             Action::ExplainLast => {
                 let at = self.view_at()?;
-                match at.view {
-                    ViewRow::Terminal { key, ran, .. } => Offer::Last(at, *key, ran, Last::Explain),
-                    ViewRow::Browser { .. } => return None,
-                }
+                Offer::Last(at, at.view.key, &at.view.ran, Last::Explain)
             }
-            Action::NewBrowser => match &self.focus {
-                Focus::View { worktree, view, .. } => {
-                    Offer::Typed(Typing::Browser(BrowserPlace::View {
-                        session: worktree.place.project.listed().clone(),
-                        view: view.view(),
-                    }))
-                }
-                Focus::Worktree { worktree, .. } => Offer::Typed(Typing::Browser(
-                    BrowserPlace::Worktree(worktree.place.worktree),
-                )),
-                Focus::Machine | Focus::Project(_) => return None,
-            },
-            Action::CloseBrowser => match self.view_at() {
-                Some(at) if matches!(at.view, ViewRow::Browser { .. }) => Offer::CloseView(at),
-                _ => return None,
-            },
-            Action::UnreadBrowser => match &self.focus {
-                Focus::View { worktree, view, .. }
-                    if let ViewRow::Browser {
-                        id,
-                        shelved: Some(_),
-                    } = &**view =>
-                {
-                    Offer::Unread(worktree.place.project.id(), *id)
-                }
-                _ => return None,
-            },
             Action::BriefEvery => Offer::Brief(Briefed::Every),
             Action::BriefThis => Offer::Brief(self.brief_session()),
             Action::BriefHighlighted => match &self.focus {
-                Focus::View { worktree, view, .. }
-                    if let ViewRow::Terminal { key, .. } = &**view =>
-                {
+                Focus::View { worktree, view, .. } => {
                     let session = worktree.place.project.listed().name().session().clone();
-                    Offer::Brief(Briefed::Agent(self.machine.clone(), session, *key))
+                    Offer::Brief(Briefed::Agent(self.machine.clone(), session, view.key))
                 }
-                Focus::Machine
-                | Focus::Project(_)
-                | Focus::Worktree { .. }
-                | Focus::View { .. } => Offer::Brief(self.brief_session()),
+                Focus::Machine | Focus::Project(_) | Focus::Worktree { .. } => {
+                    Offer::Brief(self.brief_session())
+                }
             },
             Action::NewMachine => Offer::Typed(Typing::Machine),
             Action::ForgetMachine => match &self.machine {
@@ -2231,9 +2158,8 @@ fn unstarted(what: impl std::fmt::Display, why: &str) -> Done {
     Done::Wrong(format!("menu: {what}: {why}"))
 }
 
-const ASKS_FIRST: [Action; 5] = [
+const ASKS_FIRST: [Action; 4] = [
     Action::CloseTerminal,
-    Action::CloseBrowser,
     Action::CloseWorktree,
     Action::CloseProject,
     Action::DeleteMerged,
@@ -2350,18 +2276,12 @@ fn github_issue_link(issue: Option<&Issue>) -> Result<Link, String> {
 impl ViewRow {
     #[must_use]
     pub fn view(&self) -> ViewKey {
-        match self {
-            ViewRow::Terminal { key, .. } => ViewKey::Terminal(*key),
-            ViewRow::Browser { id, .. } => ViewKey::Browser(*id),
-        }
+        ViewKey::Terminal(self.key)
     }
 
     #[must_use]
     pub fn cwd(&self) -> Option<&Folder> {
-        match self {
-            ViewRow::Terminal { shelved, .. } => shelved.as_ref().map(|it| &*it.folder),
-            ViewRow::Browser { shelved, .. } => shelved.as_deref(),
-        }
+        self.shelved.as_ref().map(|it| &*it.folder)
     }
 
     fn folder(&self) -> Result<&Folder, String> {
@@ -2531,11 +2451,6 @@ pub enum Done {
         on: Machine,
         worktree: WorktreeId,
         view: Option<ViewKey>,
-    },
-    Browser {
-        on: Machine,
-        place: BrowserPlace,
-        url: Option<BrowserUrl>,
     },
     Review {
         on: Machine,
@@ -3456,10 +3371,8 @@ impl InteractiveMenu {
     }
 
     pub fn reran(&mut self, ran: Ran) {
-        if let Focus::View { view, .. } = &mut self.context.focus
-            && let ViewRow::Terminal { ran: current, .. } = &mut **view
-        {
-            *current = ran;
+        if let Focus::View { view, .. } = &mut self.context.focus {
+            view.ran = ran;
         }
     }
 
@@ -4977,30 +4890,10 @@ impl AllKeys {
             for action in domain.actions() {
                 let (keys, does) = match action.placement() {
                     Placement::Leaf { .. } => (domain.key().to_string(), domain.name().to_owned()),
-                    Placement::Sub { key, .. } => {
-                        if let DomainKind::LeafOrGroup {
-                            default,
-                            group_context,
-                            ..
-                        } = domain.kind()
-                            && action == default
-                        {
-                            (
-                                domain.key().to_string(),
-                                format!(
-                                    "{}: {} ({} {key} {group_context})",
-                                    domain.name(),
-                                    action.name(),
-                                    domain.key(),
-                                ),
-                            )
-                        } else {
-                            (
-                                format!("{} {key}", domain.key()),
-                                format!("{}: {}", domain.name(), action.name()),
-                            )
-                        }
-                    }
+                    Placement::Sub { key, .. } => (
+                        format!("{} {key}", domain.key()),
+                        format!("{}: {}", domain.name(), action.name()),
+                    ),
                     _ => continue,
                 };
                 commands.push(KeysRow { keys, does });
@@ -5421,7 +5314,7 @@ mod tests {
     }
 
     fn row_in(folder: Folder) -> ViewRow {
-        ViewRow::Terminal {
+        ViewRow {
             key: at(4),
             ran: Ran::Unhooked,
             shelved: Some(ShelvedTerminal {
@@ -5432,7 +5325,7 @@ mod tests {
     }
 
     fn unshelved_row() -> ViewRow {
-        ViewRow::Terminal {
+        ViewRow {
             key: at(4),
             ran: Ran::Unhooked,
             shelved: None,
@@ -5445,9 +5338,7 @@ mod tests {
 
     fn row_ran(ran: Ran) -> ViewRow {
         let mut row = row();
-        if let ViewRow::Terminal { ran: current, .. } = &mut row {
-            *current = ran;
-        }
+        row.ran = ran;
         row
     }
 
@@ -5832,10 +5723,10 @@ mod tests {
     }
 
     #[test]
-    fn the_first_group_has_all_sixteen_domains_and_backspace_goes_back_to_it() {
+    fn the_first_group_has_all_fifteen_domains_and_backspace_goes_back_to_it() {
         let (menu, _) = stays(opened(own_view(), None));
         assert_eq!(
-            text(&menu.lines(31, 18, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 17, SpinnerFrame::REST).0),
             [
                 "─ lune ──────────── lune/main ─",
                 " t  Terminal ▸",
@@ -5846,7 +5737,6 @@ mod tests {
                 " a  Ask",
                 " i  Issue ▸",
                 " c  Agent ▸",
-                " o  Browser",
                 " b  Brief ▸",
                 " m  Machine ▸",
                 " g  Git ▸",
@@ -5909,16 +5799,6 @@ mod tests {
             narrow_spots
                 .at(ratatui::layout::Position::new(4, 0))
                 .is_none()
-        );
-        let commands = AllKeys::groups()
-            .into_iter()
-            .find_map(|(name, rows)| (name == "Commands").then_some(rows))
-            .expect("AllKeys includes Commands");
-        assert!(
-            commands
-                .iter()
-                .any(|row| { row.keys == "o" && row.does == "Browser: Open… (o o on browser)" }),
-            "AllKeys shows both direct-leaf and grouped Browser: Open keys"
         );
         assert_eq!(Top::of('m'), Some(Top::Menu));
         assert_eq!(Top::of('/'), Some(Top::Command(Command::Search)));
@@ -6000,17 +5880,9 @@ mod tests {
             flowing,
             Origin::Sidebar,
         );
-        let browser = view_context_of(
-            Machine::Local,
-            ViewRow::Browser {
-                id: ViewId::of(30).unwrap(),
-                shelved: Some(Box::new(folder())),
-            },
-        );
         let contexts = [
             own_view(),
             view_row(),
-            browser,
             worktree_on(Machine::Local),
             flowing_ctx,
             project_on(Machine::Local),
@@ -7570,7 +7442,7 @@ mod tests {
     }
 
     fn at(id: u32) -> lune_domain::mux::TerminalKey {
-        ViewKey::terminal(id).terminal_key().unwrap()
+        ViewKey::terminal(id).key()
     }
 
     fn plan(agents: Vec<(u32, Doing)>) -> Plan {
@@ -7677,7 +7549,6 @@ mod tests {
             worktree: worktree(),
             views,
             seen,
-            seen_browsers: Vec::new(),
         }
     }
 
@@ -7717,7 +7588,6 @@ mod tests {
             project: project().id(),
             worktrees: vec![worktree()],
             seen: worktree_seen(),
-            seen_browsers: Vec::new(),
         };
         let planned = |agents: Vec<(u32, Doing)>| planned(act.clone(), agents);
         for on in [Machine::Local, vps()] {
@@ -7790,7 +7660,7 @@ mod tests {
         let menu = InteractiveMenu::new(id(), view_row(), PICKED);
         let boxed = |inner: &str| format!("{}│{inner:<24}│", "z".repeat(24));
         assert_eq!(
-            floated(drawing(&menu), 50, 20),
+            floated(drawing(&menu), 50, 19),
             [
                 "z".repeat(50),
                 format!("{}┌─ lune ───── lune/main ─┐", "z".repeat(24)),
@@ -7802,7 +7672,6 @@ mod tests {
                 boxed(" a  Ask"),
                 boxed(" i  Issue ▸"),
                 boxed(" c  Agent ▸"),
-                boxed(" o  Browser"),
                 boxed(" b  Brief ▸"),
                 boxed(" m  Machine ▸"),
                 boxed(" g  Git ▸"),
@@ -8693,140 +8562,6 @@ mod tests {
                 pulls: Pulls::Ship(FlowHarness::ClaudeCode),
             }
         );
-    }
-
-    #[test]
-    fn browser_is_direct_leaf_on_terminal_and_group_on_browser_view() {
-        let (menu, _) = stays(opened(view_row(), Some('o')));
-        assert!(
-            matches!(menu.stage, InteractiveStage::Typing { .. }),
-            "o on a terminal directly prompts for URL"
-        );
-
-        let worktree = WorktreePlace {
-            project: ProjectRow::new("lune", 1),
-            worktree: WorktreeId::of(2).unwrap(),
-        };
-        let folder = Folder {
-            dir: directory("/w/lune/main"),
-            branch: Said::new("main".to_owned()),
-            repository: Some("/w/lune".to_owned()),
-            pull_request: None,
-            issue: None,
-        };
-        let browser_row = ViewRow::Browser {
-            id: ViewId::of(30).unwrap(),
-            shelved: Some(Box::new(folder)),
-        };
-        let context = view_context_at(Machine::Local, worktree, browser_row, Some(Arranged::Tabs));
-        let (menu, _) = stays(opened(context, Some('o')));
-        assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0),
-            [
-                "─ Browser ───────── lune/main ─",
-                " o  Open…",
-                " d  Close",
-                " u  Unread",
-                " <BS> - Back, <ESC> - Close",
-            ]
-        );
-        let menu = planning(menu.key(&char('d')));
-        assert_eq!(
-            (menu.session(), menu.scope()),
-            (
-                &listed(),
-                Scope::View(ViewKey::Browser(ViewId::of(30).unwrap()))
-            )
-        );
-    }
-
-    #[test]
-    fn a_browser_view_row_offers_view_actions_and_omits_terminal_only_ones() {
-        let worktree = WorktreePlace {
-            project: ProjectRow::new("lune", 1),
-            worktree: WorktreeId::of(2).unwrap(),
-        };
-        let folder = Folder {
-            dir: directory("/w/lune/main"),
-            branch: Said::new("main".to_owned()),
-            repository: Some("/w/lune".to_owned()),
-            pull_request: None,
-            issue: None,
-        };
-        let row = ViewRow::Browser {
-            id: ViewId::of(30).unwrap(),
-            shelved: Some(Box::new(folder)),
-        };
-        let unsaid = ViewRow::Browser {
-            id: ViewId::of(30).unwrap(),
-            shelved: None,
-        };
-        assert_eq!(
-            unsaid.folder().err().as_deref(),
-            Some(
-                "menu: lune does not know yet where the browser view works; try again in a moment"
-            )
-        );
-        let unsaid_context = view_context_at(
-            Machine::Local,
-            worktree.clone(),
-            unsaid,
-            Some(Arranged::Tabs),
-        );
-        assert!(
-            !unsaid_context.fits(Action::UnreadBrowser),
-            "an unshelved browser view omits UnreadBrowser"
-        );
-        let context = view_context_at(Machine::Local, worktree, row, Some(Arranged::Tabs));
-        let mut menu = InteractiveMenu::new(id(), context.clone(), PICKED);
-        menu.reran(Ran::Ended(cargo_test()));
-        assert_eq!(
-            menu.context(),
-            &context,
-            "reran leaves a browser context untouched"
-        );
-        for allowed in [
-            Action::CloseBrowser,
-            Action::UnreadBrowser,
-            Action::OpenTerminal,
-            Action::NewBrowser,
-            Action::NewWelcome,
-            Action::NewReview,
-            Action::ShowPanes,
-            Action::SearchSkills,
-            Action::Review,
-            Action::IllegalStates,
-            Action::TigerStyle,
-            Action::FixChecks,
-            Action::NewWorktree,
-            Action::NewMachine,
-            Action::DeleteMerged,
-            Action::Rebase,
-            Action::BriefEvery,
-            Action::BriefThis,
-            Action::BriefHighlighted,
-            Action::Ask,
-            Action::FileIssue,
-            Action::Quit,
-        ] {
-            assert!(
-                context.fits(allowed),
-                "{allowed:?} should fit a browser row"
-            );
-        }
-        for omitted in [
-            Action::CloseTerminal,
-            Action::RenameTerminal,
-            Action::UnreadTerminal,
-            Action::FixLast,
-            Action::ExplainLast,
-            Action::ShowTabs,
-        ] {
-            assert!(
-                !context.fits(omitted),
-                "{omitted:?} must not fit a browser row"
-            );
-        }
     }
 
     #[test]

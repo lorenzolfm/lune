@@ -1410,9 +1410,7 @@ impl Picker {
     }
 
     fn focus(&self, on: &Machine, worktree: &Worktree) -> Option<TerminalKey> {
-        let here = self
-            .here_view(on)
-            .and_then(|place| place.view().terminal_key());
+        let here = self.here_view(on).map(|place| place.view().key());
         let focused = here.filter(|terminal| worktree.terminals.contains(terminal));
         focused.or_else(|| worktree.terminals.first().copied())
     }
@@ -2743,12 +2741,8 @@ impl Picker {
         let named = match context.focus() {
             Focus::View { worktree, view, .. } => {
                 let project = worktree.place.project.listed().name();
-                let kind = match view.view() {
-                    ViewKey::Terminal(key) => format!("terminal {}", key.id),
-                    ViewKey::Browser(_) => "browser".to_owned(),
-                };
                 let named = in_project(project, &worktree.name);
-                format!("{named} · {kind}")
+                format!("{named} · terminal {}", view.key.id)
             }
             Focus::Worktree { worktree, .. } => {
                 in_project(worktree.place.project.listed().name(), &worktree.name)
@@ -4807,7 +4801,7 @@ mod tests {
     }
 
     fn terminal_key(id: u32) -> TerminalKey {
-        ViewKey::terminal(id).terminal_key().unwrap()
+        ViewKey::terminal(id).key()
     }
 
     fn dump(columns: u16, rows: u16, text: &str) -> ScreenDump {
@@ -5023,7 +5017,7 @@ mod tests {
     }
 
     fn fix_view_row() -> ViewRow {
-        ViewRow::Terminal {
+        ViewRow {
             key: terminal_key(3),
             ran: Ran::Unhooked,
             shelved: Some(ShelvedTerminal {
@@ -5755,13 +5749,12 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(give_up, Some(Pick::Key(KeyEvent::from(KeyCode::Esc))));
-        let terminal = ViewKey::terminal(1).terminal_key().unwrap();
+        let terminal = ViewKey::terminal(1).key();
         let (worktree, views) = (main_place().worktree, vec![terminal]);
         let act = Act::Worktree {
             worktree,
             views,
             seen: Vec::new(),
-            seen_browsers: Vec::new(),
         };
         let busy = Plan::of(act, Ok(&[(terminal, Doing::Busy)]));
         assert_eq!(picker.planned(Ok(busy)), Picked::Nothing);
@@ -5943,13 +5936,12 @@ mod tests {
             scope,
         };
         assert_eq!(press(&mut picker, KeyCode::Delete), planning);
-        let terminal = ViewKey::terminal(4).terminal_key().unwrap();
+        let terminal = ViewKey::terminal(4).key();
         let (worktree, views) = (api().worktree, vec![terminal]);
         let act = Act::Worktree {
             worktree,
             views,
             seen: Vec::new(),
-            seen_browsers: Vec::new(),
         };
         let plan = || Plan::of(act.clone(), Ok(&[(terminal, Doing::Busy)]));
         assert_eq!(picker.planned(Ok(plan())), Picked::Nothing);
@@ -6500,12 +6492,7 @@ mod tests {
             scope,
         };
         let act = || Act::View(ViewKey::terminal(4));
-        let plan = |doing: Doing| {
-            Plan::of(
-                act(),
-                Ok(&[(ViewKey::terminal(4).terminal_key().unwrap(), doing)]),
-            )
-        };
+        let plan = |doing: Doing| Plan::of(act(), Ok(&[(ViewKey::terminal(4).key(), doing)]));
         assert_eq!(press(&mut picker, KeyCode::Delete), planning);
         assert_eq!(picker.planned(Ok(plan(Doing::Busy))), Picked::Nothing);
         let asks = |picker: &Picker| said(picker).contains("Close the view? 1 agent, 1 busy");
@@ -7306,7 +7293,7 @@ mod tests {
             names,
             [
                 "Terminal", "Worktree", "Project", "Ship", "Review", "Ask", "Issue", "Agent",
-                "Browser", "Brief", "Machine", "Git", "Voice", "Layout", "Log", "Quit",
+                "Brief", "Machine", "Git", "Voice", "Layout", "Log", "Quit",
             ]
         );
         assert!(
@@ -7320,14 +7307,9 @@ mod tests {
             shown[5]
         );
         assert!(
-            shown[8].ends_with("Alt a o"),
-            "Browser is a direct leaf outside browser views: {}",
-            shown[8]
-        );
-        assert!(
-            shown[15].ends_with("Alt a q"),
+            shown[14].ends_with("Alt a q"),
             "Quit is a direct leaf: {}",
-            shown[15]
+            shown[14]
         );
 
         typed(&mut picker, "fix");
@@ -7436,15 +7418,6 @@ mod tests {
                 action: Action::Ask,
                 agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
             }
-        );
-
-        let mut picker = palette(Origin::Views);
-        typed(&mut picker, "browser");
-        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-        assert!(
-            said(&picker).contains("─ Browser ─"),
-            "Browser direct leaf prompts immediately for URL: {}",
-            said(&picker)
         );
     }
 
@@ -7699,55 +7672,6 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_palette_drills_into_browser_group_and_names_itself_browser() {
-        let browser = ViewRow::Browser {
-            id: ViewId::of(30).unwrap(),
-            shelved: Some(Box::new(Folder {
-                dir: directory("/home/you/fix"),
-                branch: None,
-                repository: None,
-                pull_request: None,
-                issue: None,
-            })),
-        };
-        let context = Context::of_view(
-            Machine::Local,
-            directory("/home/you"),
-            fix_worktree_row(),
-            browser,
-            Origin::Views,
-        );
-        let aimed = Palette {
-            context,
-            agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
-        };
-        let mut picker = palette_on(works(), aimed);
-        assert_eq!(picker.aimed_at(), "lune › fix · browser");
-        typed(&mut picker, "browser");
-        let (_, lit) = shown_actions(&picker);
-        assert!(
-            lit.as_deref().is_some_and(|line| line.ends_with('▸')),
-            "Browser is a group when focused on a browser view: {lit:?}"
-        );
-        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-        let (shown, _) = shown_actions(&picker);
-        let names: Vec<String> = shown.iter().map(|line| named(line)).collect();
-        assert_eq!(names, ["Open…", "Close", "Unread"]);
-        press(&mut picker, KeyCode::Esc);
-
-        typed(&mut picker, "terminal");
-        press(&mut picker, KeyCode::Enter);
-        let (shown, _) = shown_actions(&picker);
-        let names: Vec<String> = shown.iter().map(|line| named(line)).collect();
-        assert!(
-            !names.contains(&"Rename…".to_owned())
-                && !names.contains(&"Close".to_owned())
-                && !names.contains(&"Unread".to_owned()),
-            "browser omits terminal-only Rename, Close and Unread: {names:?}"
-        );
-    }
-
-    #[test]
     fn from_a_view_the_palette_lists_unread_pr_actions_and_open_unopened_with_origin_keys() {
         for (origin, expected_unread) in [(Origin::Views, "Alt a t m"), (Origin::Sidebar, "u")] {
             let mut picker = palette(origin);
@@ -7769,54 +7693,6 @@ mod tests {
                 Picked::Menu {
                     context: fix_context(origin),
                     action: Action::UnreadTerminal,
-                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
-                }
-            );
-        }
-
-        for (origin, expected_unread) in [(Origin::Views, "Alt a o u"), (Origin::Sidebar, "u")] {
-            let browser = ViewRow::Browser {
-                id: ViewId::of(30).unwrap(),
-                shelved: Some(Box::new(Folder {
-                    dir: directory("/home/you/fix"),
-                    branch: None,
-                    repository: None,
-                    pull_request: None,
-                    issue: None,
-                })),
-            };
-            let browser_context = Context::of_view(
-                Machine::Local,
-                directory("/home/you"),
-                fix_worktree_row(),
-                browser,
-                origin,
-            );
-            let mut picker = palette_on(
-                works(),
-                Palette {
-                    context: browser_context.clone(),
-                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
-                },
-            );
-            typed(&mut picker, "unread");
-            let (_, lit) = shown_actions(&picker);
-            assert!(
-                lit.as_deref()
-                    .is_some_and(|line| line.starts_with("Browser")),
-                "{origin:?}: on a browser view, typing unread surfaces Browser: {lit:?}"
-            );
-            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-            typed(&mut picker, "unread");
-            assert_eq!(
-                keyed_action(&picker),
-                ("Unread".to_owned(), expected_unread.to_owned())
-            );
-            assert_eq!(
-                press(&mut picker, KeyCode::Enter),
-                Picked::Menu {
-                    context: browser_context,
-                    action: Action::UnreadBrowser,
                     agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
                 }
             );
@@ -7856,7 +7732,6 @@ mod tests {
         };
 
         assert!(!context.fits(Action::UnreadTerminal));
-        assert!(!context.fits(Action::UnreadBrowser));
         assert!(!context.fits(Action::OpenPull));
         assert!(!context.fits(Action::YankPull));
 
@@ -8621,7 +8496,7 @@ mod tests {
             }
         );
 
-        let unsaid_view = ViewRow::Terminal {
+        let unsaid_view = ViewRow {
             key: terminal_key(3),
             ran: Ran::Unhooked,
             shelved: None,

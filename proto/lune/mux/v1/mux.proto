@@ -162,7 +162,8 @@ message Terminal {
     Exit ended = 7;
   }
   ProgramStatuses statuses = 8;
-  optional string tty = 9;
+  reserved 9;
+  reserved "tty";
 }
 
 message TerminalResumes {

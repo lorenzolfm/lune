@@ -453,7 +453,6 @@ mod tests {
             size: None,
             cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
             title: String::new(),
-            tty: None,
             is: server::Is::Running {
                 root: AgentPid::new(100).unwrap(),
                 front: Some(server::Foreground {

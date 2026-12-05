@@ -56,7 +56,6 @@ mod statuses;
 mod streams;
 mod tailnet;
 pub mod tasks;
-pub mod terminal_socket;
 pub mod terminate;
 mod titles;
 mod topics;

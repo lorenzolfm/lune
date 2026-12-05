@@ -975,9 +975,7 @@ mod tests {
     use super::*;
 
     fn terminal_key(id: u32) -> TerminalKey {
-        crate::sidebar::ViewKey::terminal(id)
-            .terminal_key()
-            .unwrap()
+        crate::sidebar::ViewKey::terminal(id).key()
     }
 
     fn note(session: &str, view: u32, name: &str, transcript: Option<&str>) -> Note {

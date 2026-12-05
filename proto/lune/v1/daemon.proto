@@ -925,24 +925,9 @@ message Worktree {
   repeated Terminal terminals = 8;
   google.protobuf.Timestamp used_at = 9;
   optional Arrangement arranged = 10;
-  Views views = 11;
   optional FlowSummary flow = 12;
-
-  message Views {
-    repeated View items = 1;
-  }
-
-  message View {
-    oneof kind {
-      fixed64 terminal_id = 1;
-      Browser browser = 2;
-    }
-  }
-}
-
-message Browser {
-  fixed64 id = 1;
-  optional string url = 2;
+  reserved 11;
+  reserved "views";
 }
 
 message Terminal {
@@ -1029,10 +1014,10 @@ message ChangeProjectsRequest {
     CloseWorktree close_worktree = 14;
     Bring bring = 15;
     CloseView close_view = 16;
-    OpenBrowser open_browser = 17;
     ReviveView revive_view = 18;
-    CloseBrowser close_browser = 19;
   }
+  reserved 17, 19;
+  reserved "open_browser", "close_browser";
 
   message AddProject {
     string dir = 1;
@@ -1092,21 +1077,19 @@ message ChangeProjectsRequest {
     fixed64 project = 1;
   }
 
-  message SeenViews {
-    repeated fixed64 ids = 1;
-  }
-
   message CloseProject {
     fixed64 project = 1;
     repeated fixed64 worktrees = 2;
     repeated fixed64 seen = 3;
-    SeenViews seen_browsers = 4;
+    reserved 4;
+    reserved "seen_browsers";
   }
 
   message CloseWorktree {
     fixed64 worktree = 1;
     repeated fixed64 seen = 2;
-    SeenViews seen_browsers = 3;
+    reserved 3;
+    reserved "seen_browsers";
   }
 
   message Bring {
@@ -1116,29 +1099,6 @@ message ChangeProjectsRequest {
 
   message CloseView {
     TerminalKey terminal = 1;
-  }
-
-  message CloseBrowser {
-    fixed64 view = 1;
-  }
-
-  message OpenBrowser {
-    oneof target {
-      InWorktree worktree = 1;
-      FromTerminal from = 2;
-      string folder = 3;
-    }
-    optional string url = 4;
-
-    message InWorktree {
-      fixed64 worktree = 1;
-      TerminalKey from = 2;
-    }
-
-    message FromTerminal {
-      TerminalKey from = 1;
-      optional string fallback_folder = 2;
-    }
   }
 
   message ReviveView {}
@@ -1248,26 +1208,11 @@ message ShowRequest {
     google.protobuf.Empty welcome = 10;
     Arrangement arrange = 11;
     google.protobuf.Empty review = 12;
-    Browser browser = 13;
-    Navigate navigate = 14;
-    BrowserTty browser_tty = 15;
     fixed64 take_back = 17;
   }
   fixed64 asked = 16;
-
-  message Browser {
-    optional string url = 1;
-  }
-
-  message Navigate {
-    fixed64 view = 1;
-    optional string url = 2;
-  }
-
-  message BrowserTty {
-    fixed64 view = 1;
-    optional string tty = 2;
-  }
+  reserved 13 to 15;
+  reserved "browser", "navigate", "browser_tty";
 
   message Hello {
     fixed64 worktree = 1;
@@ -1413,13 +1358,10 @@ message ShowResponse {
       google.protobuf.Empty looking = 5;
       google.protobuf.Empty welcome = 6;
       google.protobuf.Empty review = 7;
-      Browser browser = 8;
     }
     optional ShowRequest.Size phone_size = 9;
-
-    message Browser {
-      optional string url = 1;
-    }
+    reserved 8;
+    reserved "browser";
   }
 
   message Rect {

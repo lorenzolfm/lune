@@ -6,7 +6,6 @@ use std::process::Child;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use lune_domain::projects::BrowserUrl;
 use lune_protocol::said::Said;
 
 use crate::desktop;
@@ -30,24 +29,11 @@ pub struct Browser {
 
 impl Browser {
     pub fn open(&mut self, link: &Link, events: &Events, now: Instant) -> Result<(), String> {
-        self.open_str(&link.url(), events, now)
-    }
-
-    pub fn open_url(
-        &mut self,
-        url: &BrowserUrl,
-        events: &Events,
-        now: Instant,
-    ) -> Result<(), String> {
-        self.open_str(url.as_str(), events, now)
-    }
-
-    fn open_str(&mut self, url: &str, events: &Events, now: Instant) -> Result<(), String> {
         if desktop::elsewhere() {
             let why = "lune runs over ssh, far from your browser: `y p` copies the link";
             return Err(why.to_owned());
         }
-        self.open_with(Command::new(OPENER), url, events, now)
+        self.open_with(Command::new(OPENER), &link.url(), events, now)
     }
 
     fn open_with(
