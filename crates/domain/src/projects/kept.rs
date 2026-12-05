@@ -4,7 +4,7 @@ use std::io;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::layout::{LAYOUT_VIEWS_MAX, Leaf as _, NODES_MAX, Preordered, Towards};
+use super::layout::{LAYOUT_VIEWS_MAX, Leaf, NODES_MAX, Preordered, Removed, Towards, Tree};
 use super::{Arranged, Focus, Laid, Layout, Shape, Worktree, WorktreeId};
 use super::{Below, Dir, Holds, Id, Line, Listed, Name, Project, ProjectId, ProjectName, Projects};
 use super::{LINE_BYTES_MAX, NAME_CHARS_MAX, PATH_BYTES_MAX, PROJECTS_MAX, SESSION_BYTES_MAX};
@@ -519,6 +519,16 @@ fn read_browsed(kept: Vec<Current>) -> Result<Parsed, String> {
         kept.iter().flat_map(KeptProject::counted)
     })?;
     let (laid, dropped_ids) = browsers_dropped(kept)?;
+    let browsed = laid
+        .iter()
+        .flat_map(KeptProject::counted)
+        .filter_map(|it| it.tree)
+        .flatten()
+        .any(|node| matches!(node, KeptNode::Browser(_)));
+    assert!(
+        !browsed,
+        "a file read after its browsers dropped holds none"
+    );
     let Parsed { projects, migrated } = read_laid(version, laid)?;
     assert!(!migrated, "reading a laid file migrates nothing");
     for id in &dropped_ids {
@@ -608,66 +618,103 @@ fn browsers_dropped(projects: Vec<Current>) -> Result<(Vec<Current>, BTreeSet<Id
     Ok((laid, dropped_ids))
 }
 
+enum Browsed {
+    Kept { id: ViewId, at: usize },
+    Browser(ViewId),
+}
+
+impl Leaf for Browsed {
+    fn id(&self) -> ViewId {
+        match self {
+            Browsed::Kept { id, .. } | Browsed::Browser(id) => *id,
+        }
+    }
+}
+
 fn without_browsers(
     layout: KeptLayout,
     dropped_ids: &mut BTreeSet<Id>,
 ) -> Result<Option<KeptLayout>, String> {
     let KeptLayout { shown, tree } = layout;
-    if tree.len() > NODES_MAX {
-        return Err(format!("a layout holds at most {LAYOUT_VIEWS_MAX} views"));
+    let nodes_count = tree.len();
+    let mut kept: Vec<Option<KeptNode>> = Vec::with_capacity(nodes_count);
+    let mut preorder = Vec::with_capacity(nodes_count);
+    for node in tree {
+        let leaf = match node {
+            KeptNode::Split(KeptSplit { towards, share }) => Preordered::Split {
+                towards: towards.read(),
+                share,
+            },
+            KeptNode::Browser(KeptBrowser { id, .. }) => {
+                Preordered::View(Browsed::Browser(id.parse()?))
+            }
+            KeptNode::Terminal(KeptTerminal { id: ref view, .. })
+            | KeptNode::Welcome(KeptWelcome { id: ref view })
+            | KeptNode::Review(KeptReview { id: ref view }) => {
+                let id = view.parse()?;
+                let at = kept.len();
+                kept.push(Some(node));
+                Preordered::View(Browsed::Kept { id, at })
+            }
+        };
+        preorder.push(leaf);
     }
-    let mut browsers = BTreeSet::new();
-    let mut nodes = tree.into_iter();
-    let tree = pruned(&mut nodes, &mut browsers)?;
-    if nodes.next().is_some() {
-        return Err("a layout holds nodes after its last terminal".to_owned());
-    }
+    let mut laid = Tree::of_preorder(preorder)?;
+    let browsers: BTreeSet<ViewId> = laid
+        .leaves()
+        .filter(|leaf| matches!(leaf, Browsed::Browser(_)))
+        .map(Leaf::id)
+        .collect();
+    assert!(
+        browsers.len() <= LAYOUT_VIEWS_MAX,
+        "a layout read holds at most {LAYOUT_VIEWS_MAX} browsers"
+    );
     for &browser in &browsers {
         if !dropped_ids.insert(browser.id()) {
             return Err(format!("the id {browser} comes twice"));
         }
     }
-    if tree.is_empty() {
-        return Ok(None);
+    for &browser in &browsers {
+        match laid.remove(browser) {
+            Removed::Out { gone, .. } => {
+                assert!(
+                    matches!(gone, Browsed::Browser(_)),
+                    "only browsers leave the tree"
+                );
+            }
+            Removed::Last => {
+                assert!(
+                    kept.is_empty(),
+                    "a tree whose last view is a browser kept none"
+                );
+                return Ok(None);
+            }
+        }
     }
+    let tree: Vec<KeptNode> = laid
+        .preorder()
+        .into_iter()
+        .map(|node| match node {
+            Preordered::Split { towards, share } => KeptNode::Split(KeptSplit {
+                towards: KeptTowards::of(towards),
+                share,
+            }),
+            Preordered::View(Browsed::Kept { at, .. }) => {
+                kept[*at].take().expect("a kept view is laid once")
+            }
+            Preordered::View(Browsed::Browser(id)) => {
+                unreachable!("browser {id} left the tree")
+            }
+        })
+        .collect();
+    assert!(kept.iter().all(Option::is_none), "every kept view is laid");
+    assert_eq!(
+        tree.len(),
+        nodes_count - 2 * browsers.len(),
+        "each browser takes its split with it"
+    );
     let shown = shown.unfocused_from(&browsers)?;
     Ok(Some(KeptLayout { shown, tree }))
-}
-
-fn pruned(
-    nodes: &mut impl Iterator<Item = KeptNode>,
-    browsers: &mut BTreeSet<ViewId>,
-) -> Result<Vec<KeptNode>, String> {
-    let Some(node) = nodes.next() else {
-        return Err("a split of a layout lacks a half".to_owned());
-    };
-    match node {
-        KeptNode::Split(split) => {
-            let first = pruned(nodes, browsers)?;
-            let second = pruned(nodes, browsers)?;
-            if first.is_empty() {
-                return Ok(second);
-            }
-            if second.is_empty() {
-                return Ok(first);
-            }
-            let mut kept = Vec::with_capacity(1 + first.len() + second.len());
-            kept.push(KeptNode::Split(split));
-            kept.extend(first);
-            kept.extend(second);
-            Ok(kept)
-        }
-        KeptNode::Browser(KeptBrowser { id, .. }) => {
-            let id: ViewId = id.parse()?;
-            if !browsers.insert(id) {
-                return Err("a layout holds a terminal twice".to_owned());
-            }
-            Ok(Vec::new())
-        }
-        kept @ (KeptNode::Terminal(_) | KeptNode::Welcome(_) | KeptNode::Review(_)) => {
-            Ok(vec![kept])
-        }
-    }
 }
 
 fn unopened_forgotten(projects: Vec<Unopened>) -> Result<(Vec<LaidBefore>, BTreeSet<Id>), String> {
@@ -1384,7 +1431,7 @@ fn read_tree(tree: Vec<KeptNode>) -> Result<Vec<Preordered<View>>, String> {
             id.parse().map(|id| Preordered::View(View::Welcome(id)))
         }
         KeptNode::Browser(KeptBrowser { id, .. }) => {
-            Err(format!("browser {id} is dropped before a layout is read"))
+            unreachable!("browser {id} is dropped before a layout is read")
         }
         KeptNode::Review(KeptReview { id }) => {
             id.parse().map(|id| Preordered::View(View::Review(id)))
@@ -1437,7 +1484,7 @@ impl KeptLayout {
 impl KeptShown {
     fn unfocused_from(self, gone: &BTreeSet<ViewId>) -> Result<KeptShown, String> {
         let is_gone = |id: &str| id.parse::<ViewId>().map(|it| gone.contains(&it));
-        Ok(match self {
+        let unfocused = match self {
             KeptShown::Tabs { last: Some(last) } if is_gone(&last)? => {
                 KeptShown::Tabs { last: None }
             }
@@ -1445,7 +1492,19 @@ impl KeptShown {
                 focus: Some(KeptFocus::Last(id) | KeptFocus::Full(id)),
             } if is_gone(&id)? => KeptShown::Panes { focus: None },
             kept => kept,
-        })
+        };
+        let focused = match &unfocused {
+            KeptShown::Tabs { last } => last.as_deref(),
+            KeptShown::Panes { focus: None } => None,
+            KeptShown::Panes {
+                focus: Some(KeptFocus::Last(id) | KeptFocus::Full(id)),
+            } => Some(id.as_str()),
+        };
+        assert!(
+            focused.is_none_or(|id| !is_gone(id).expect("a focus kept was read")),
+            "a layout is focused on no view gone"
+        );
+        Ok(unfocused)
     }
 
     fn read(self) -> Result<Shape, String> {
@@ -2303,7 +2362,7 @@ mod tests {
         );
         assert_eq!(
             parse(&kept_of(13, &clone_of_rows(&[twice]))),
-            Err("the id 0000000000000004 comes twice".to_owned())
+            Err("a layout holds a terminal twice".to_owned())
         );
         let as_worktree = row_of(
             2,

@@ -2819,7 +2819,7 @@ impl Picker {
             Key::Agent { on, place } => self.plan(
                 on,
                 place.listed().clone(),
-                close::Scope::View(ViewKey::Terminal(place.terminal())),
+                close::Scope::View(ViewKey::of(place.terminal())),
                 None,
             ),
             Key::Unopened { .. } => {

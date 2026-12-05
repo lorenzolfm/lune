@@ -2276,7 +2276,7 @@ fn github_issue_link(issue: Option<&Issue>) -> Result<Link, String> {
 impl ViewRow {
     #[must_use]
     pub fn view(&self) -> ViewKey {
-        ViewKey::Terminal(self.key)
+        ViewKey::of(self.key)
     }
 
     #[must_use]
@@ -4279,7 +4279,7 @@ impl PullingMenu {
             (At::There(place), Some(argv)) => PulledDid::Closed(Done::Open {
                 on,
                 session: place.listed().clone(),
-                view: ViewKey::Terminal(place.terminal()),
+                view: ViewKey::of(place.terminal()),
                 opens: Opens::Command(argv),
             }),
             (At::Unopened, argv) => {

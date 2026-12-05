@@ -374,7 +374,7 @@ impl TerminalPlace {
 
     #[must_use]
     pub fn view_place(&self) -> ViewPlace {
-        ViewPlace::of(&self.worktree, ViewKey::Terminal(self.terminal))
+        ViewPlace::of(&self.worktree, ViewKey::of(self.terminal))
     }
 
     #[must_use]
@@ -384,7 +384,7 @@ impl TerminalPlace {
 
     #[must_use]
     pub fn matches_view(&self, other: &ViewPlace) -> bool {
-        self.worktree.same(&other.worktree) && other.view == ViewKey::Terminal(self.terminal)
+        self.worktree.same(&other.worktree) && other.view == ViewKey::of(self.terminal)
     }
 
     #[cfg(test)]
@@ -404,16 +404,17 @@ impl TerminalPlace {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ViewKey {
-    Terminal(TerminalKey),
-}
+pub struct ViewKey(TerminalKey);
 
 impl ViewKey {
     #[must_use]
-    pub fn key(self) -> TerminalKey {
-        match self {
-            ViewKey::Terminal(key) => key,
-        }
+    pub const fn of(key: TerminalKey) -> ViewKey {
+        ViewKey(key)
+    }
+
+    #[must_use]
+    pub const fn key(self) -> TerminalKey {
+        self.0
     }
 }
 
@@ -421,7 +422,7 @@ impl ViewKey {
     #[cfg(test)]
     pub fn terminal(id: u32) -> Self {
         let made = luned::mux::own::OwnMade::from_nanos(0);
-        ViewKey::Terminal(TerminalKey {
+        ViewKey(TerminalKey {
             id: NonZeroU32::new(id).unwrap(),
             made,
         })
@@ -1595,18 +1596,18 @@ struct KnownWorktree {
     folder: Dir,
     seen: projects::Seen,
     used: Option<Used>,
-    views: Vec<KnownTerminal>,
+    terminals: Vec<KnownTerminal>,
     arranged: Option<Arranged>,
     flow: Option<Box<FlowRow>>,
 }
 
 impl KnownWorktree {
-    fn terminals(&self) -> impl Iterator<Item = &FoundTerminal> {
-        self.views.iter().filter_map(KnownTerminal::found)
+    fn found(&self) -> impl Iterator<Item = &FoundTerminal> {
+        self.terminals.iter().filter_map(KnownTerminal::found)
     }
 
     fn terminal_ids(&self) -> impl Iterator<Item = ViewId> + '_ {
-        self.views.iter().map(KnownTerminal::id)
+        self.terminals.iter().map(KnownTerminal::id)
     }
 }
 
@@ -1703,7 +1704,7 @@ impl Known {
             folder: worktree.folder.clone(),
             seen: worktree.seen,
             used: worktree.used,
-            views: worktree.terminals.iter().map(KnownTerminal::of).collect(),
+            terminals: worktree.terminals.iter().map(KnownTerminal::of).collect(),
             arranged: worktree.arranged,
             flow: worktree.flow.clone(),
         };
@@ -1765,16 +1766,12 @@ impl Known {
     }
 
     fn terminals(&self) -> impl Iterator<Item = &FoundTerminal> {
-        self.worktrees().iter().flat_map(KnownWorktree::terminals)
+        self.worktrees().iter().flat_map(KnownWorktree::found)
     }
 
     fn placed_terminals(&self) -> impl Iterator<Item = (&WorktreePlace, &FoundTerminal)> {
         let each = self.worktrees().iter();
-        each.flat_map(|worktree| {
-            worktree
-                .terminals()
-                .map(move |view| (&worktree.place, view))
-        })
+        each.flat_map(|worktree| worktree.found().map(move |view| (&worktree.place, view)))
     }
 
     fn terminal(&self, key: TerminalKey) -> Option<&FoundTerminal> {
@@ -4702,10 +4699,10 @@ impl SidebarState {
         let Some(view) = going.view else {
             return Some(Place::Worktree(worktree.place.clone()));
         };
-        let shown = worktree.terminals().find(|shown| shown.id == view)?;
+        let shown = worktree.found().find(|shown| shown.id == view)?;
         Some(Place::View(ViewPlace::of(
             &worktree.place,
-            ViewKey::Terminal(shown.key),
+            ViewKey::of(shown.key),
         )))
     }
 
@@ -4720,7 +4717,7 @@ impl SidebarState {
 
     fn view_place(&self, project: ProjectId, view: ViewKey) -> Option<ViewPlace> {
         let mut placed = self.known_of(project)?.placed_terminals();
-        let (worktree, _) = placed.find(|(_, shown)| ViewKey::Terminal(shown.key) == view)?;
+        let (worktree, _) = placed.find(|(_, shown)| ViewKey::of(shown.key) == view)?;
         Some(ViewPlace::of(worktree, view))
     }
 
@@ -4789,7 +4786,7 @@ impl SidebarState {
         let seen = self.seen(on)?;
         let seated = seen.seated();
         let terminal = self.find_worktree(on, *worktree).and_then(|(_, wt)| {
-            wt.terminals()
+            wt.found()
                 .find(|term| Some(term.key) == *key || term.id == *id)
         })?;
         let agent = seated.get(&terminal.key)?;
@@ -5018,7 +5015,7 @@ impl SidebarState {
             let branch = statuses
                 .get(worktree.folder.as_str())
                 .and_then(|status| Some(checkout(status, None, None)?.branch));
-            let terminals = worktree.terminals().map(|view| view.key);
+            let terminals = worktree.found().map(|view| view.key);
             Worktree {
                 id: worktree.place.worktree,
                 named: Named::of(worktree.name.clone(), branch),
@@ -5412,8 +5409,8 @@ impl SidebarState {
                 let agent = |view: &FoundTerminal| agents.get(&view.key).copied();
                 let mut worktrees = Vec::with_capacity(known.worktrees().len());
                 for worktree in known.worktrees() {
-                    let mut by_view: Vec<Shows<'_>> = Vec::with_capacity(worktree.views.len());
-                    for terminal in worktree.terminals() {
+                    let mut by_view: Vec<Shows<'_>> = Vec::with_capacity(worktree.terminals.len());
+                    for terminal in worktree.found() {
                         counts.views += 1;
                         let key = listed.key(terminal.id);
                         let here = here_key.as_ref().is_some_and(|(at_machine, at_key)| {
@@ -5534,7 +5531,7 @@ impl SidebarState {
                             .as_ref()
                             .and_then(|finder| finder.worktree(&worktree.name, branch, dir))
                             .unzip();
-                        let mut shown = Vec::with_capacity(worktree.views.len());
+                        let mut shown = Vec::with_capacity(worktree.terminals.len());
                         let listing = by_view.into_iter().filter(|_| !worktree_folded);
                         for Shows {
                             terminal,
@@ -5559,8 +5556,7 @@ impl SidebarState {
                             {
                                 continue;
                             }
-                            let place =
-                                ViewPlace::of(&worktree.place, ViewKey::Terminal(terminal.key));
+                            let place = ViewPlace::of(&worktree.place, ViewKey::of(terminal.key));
                             let here = on && here_view.as_ref() == Some(&place);
                             let icon = program.and_then(icons::of);
                             let found = found
@@ -7824,11 +7820,11 @@ impl SidebarState {
     fn worktree_closes(&self, on: &Machine, worktree: WorktreeId) -> Result<Act, String> {
         let worktrees = shelf(&self.shelves, on).iter().flat_map(Known::worktrees);
         let mut held = worktrees.filter(|it| it.place.worktree == worktree);
-        let Some(found) = held.next() else {
+        let Some(listed) = held.next() else {
             return Err(format!("worktree {worktree} is no longer listed"));
         };
-        let views: Vec<TerminalKey> = found.terminals().map(|view| view.key).collect();
-        let seen: Vec<ViewId> = found.terminal_ids().collect();
+        let views: Vec<TerminalKey> = listed.found().map(|view| view.key).collect();
+        let seen: Vec<ViewId> = listed.terminal_ids().collect();
         assert!(
             views.len() <= seen.len(),
             "every keyed terminal is counted among the worktree's terminal ids"
@@ -9550,7 +9546,7 @@ fn build_view_status(
         )),
         FocusedView::Terminal { id, key } => {
             let terminal = worktree?
-                .terminals()
+                .found()
                 .find(|term| key.is_some_and(|key| term.key == key) || term.id == *id)?;
             let seated = seen.map(Seen::seated).unwrap_or_default();
             if let Some(agent) = seated.get(&terminal.key).copied() {
@@ -11123,7 +11119,7 @@ mod tests {
     }
 
     fn view_key(project: u64, view: u32) -> ViewKey {
-        ViewKey::Terminal(terminal_key(project, view))
+        ViewKey::of(terminal_key(project, view))
     }
 
     fn named(session: &str) -> i32 {
@@ -14053,7 +14049,7 @@ mod tests {
             project: project_row("s", 1),
             worktree: tab_of(1, 0),
         };
-        let fish = ViewPlace::new(s, ViewKey::Terminal(fish));
+        let fish = ViewPlace::new(s, ViewKey::of(fish));
         sit(&mut sidebar, &Place::View(fish));
         assert_eq!(rows(&mut sidebar)[6..], marked);
     }
@@ -17633,7 +17629,7 @@ mod tests {
         let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
             .worktrees()
             .first()
-            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .map(|wt| (wt.place.worktree, wt.terminals[0].id()))
             .unwrap();
         let target = RightTarget::Worktree {
             on: Machine::Local,
@@ -17702,7 +17698,7 @@ mod tests {
         let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
             .worktrees()
             .first()
-            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .map(|wt| (wt.place.worktree, wt.terminals[0].id()))
             .unwrap();
         let target = RightTarget::Worktree {
             on: Machine::Local,
@@ -17758,7 +17754,7 @@ mod tests {
         let (worktree_id, view_id) = sidebar.state().shelves[0].projects()[0]
             .worktrees()
             .first()
-            .map(|wt| (wt.place.worktree, wt.views[0].id()))
+            .map(|wt| (wt.place.worktree, wt.terminals[0].id()))
             .unwrap();
         let target = RightTarget::Worktree {
             on: Machine::Local,
@@ -23338,9 +23334,9 @@ mod tests {
                 sidebar.key(&char('d'), moment(170_010)),
                 Asked::Close {
                     on: Machine::Local,
-                    act: Act::View(ViewKey::Terminal(key)),
+                    act: Act::View(view),
                     ..
-                } if key.id.get() == 1
+                } if view.key().id.get() == 1
             ),
             "dd close chord survives a project rename between the two presses"
         );

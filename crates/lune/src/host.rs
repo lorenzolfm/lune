@@ -2732,7 +2732,7 @@ impl Runner {
         let events = self.events.to_loop();
         self.keep_change(slot.run(move || {
             let asked = || match &act {
-                Act::View(ViewKey::Terminal(key)) => worktrees::closed_view(&luned, &on, *key),
+                Act::View(view) => worktrees::closed_view(&luned, &on, view.key()),
                 Act::Worktree { worktree, seen, .. } => {
                     worktrees::closed(&luned, &on, *worktree, seen)
                 }
@@ -7658,7 +7658,7 @@ impl App {
         let view = right
             .focused()
             .and_then(|focused| shown_worktree.terminal(focused)?.key())
-            .map(ViewKey::Terminal);
+            .map(ViewKey::of);
         let layout = match (right.arranged(), view) {
             (Some((arranged, version)), view) => SeatedLayout::Live {
                 arranged,
