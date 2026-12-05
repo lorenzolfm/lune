@@ -1487,23 +1487,11 @@ impl Row {
         }
     }
 
-    fn gap(&self, index: usize) -> usize {
-        match self {
-            Row::Machine { .. } => usize::from(index > 0),
-            Row::Project { .. } | Row::Making { .. } => 1,
-            Row::Worktree { .. } | Row::View { .. } => 0,
-        }
-    }
-
     fn own(&self) -> usize {
         match self {
             Row::Worktree { named, flow, .. } => named.height() + usize::from(flow.is_some()),
             Row::Machine { .. } | Row::Project { .. } | Row::View { .. } | Row::Making { .. } => 1,
         }
-    }
-
-    fn height(&self, index: usize) -> usize {
-        self.gap(index) + self.own()
     }
 
     #[cfg(test)]
@@ -3066,6 +3054,150 @@ fn live(host: Option<&Host>, away: bool, shelves: &[Shelf]) -> Live {
     Live::Reached(live)
 }
 
+mod row_list {
+    use std::ops::{Deref, Range};
+
+    use super::{ROWS_MAX, Row};
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(super) struct Rows(Vec<Row>);
+
+    #[derive(Clone, Copy)]
+    pub(super) struct PlacedRow<'a> {
+        pub(super) index: usize,
+        pub(super) at: usize,
+        pub(super) row: &'a Row,
+        pub(super) start: usize,
+        pub(super) first: usize,
+        pub(super) end: usize,
+    }
+
+    impl PlacedRow<'_> {
+        pub(super) fn height(&self) -> usize {
+            self.end - self.start
+        }
+    }
+
+    fn gap(row: &Row, at_top: bool) -> usize {
+        match row {
+            Row::Machine { .. } => usize::from(!at_top),
+            Row::Project { .. } | Row::Making { .. } => 1,
+            Row::Worktree { .. } | Row::View { .. } => 0,
+        }
+    }
+
+    fn height(row: &Row, at_top: bool) -> usize {
+        gap(row, at_top) + row.own()
+    }
+
+    impl Rows {
+        pub(super) fn from_vec(rows: Vec<Row>) -> Self {
+            assert!(
+                rows.len() <= ROWS_MAX,
+                "sidebar rows stay within their upper bound"
+            );
+            Rows(rows)
+        }
+
+        pub(super) fn retain(&mut self, keep: impl FnMut(&Row) -> bool) {
+            self.0.retain(keep);
+        }
+
+        pub(super) fn insert(&mut self, index: usize, row: Row) {
+            assert!(
+                self.0.len() < ROWS_MAX,
+                "sidebar rows stay within their upper bound"
+            );
+            self.0.insert(index, row);
+        }
+
+        pub(super) fn placed(&self) -> impl Iterator<Item = PlacedRow<'_>> {
+            self.placed_in(None)
+        }
+
+        pub(super) fn placed_in<'a>(
+            &'a self,
+            order: Option<&'a [usize]>,
+        ) -> impl Iterator<Item = PlacedRow<'a>> {
+            if let Some(order) = order {
+                assert_eq!(
+                    order.len(),
+                    self.0.len(),
+                    "reordered rows cover the whole list"
+                );
+            }
+            let count = order.map_or(self.0.len(), <[usize]>::len);
+            let mut start = 0;
+            (0..count).map(move |index| {
+                let at = order.map_or(index, |order| order[index]);
+                let row = &self.0[at];
+                let row_start = start;
+                let first = row_start + gap(row, index == 0);
+                let end = first + row.own();
+                start = end;
+                PlacedRow {
+                    index,
+                    at,
+                    row,
+                    start: row_start,
+                    first,
+                    end,
+                }
+            })
+        }
+
+        pub(super) fn total_lines(&self) -> usize {
+            self.total_lines_in(None)
+        }
+
+        pub(super) fn total_lines_in(&self, order: Option<&[usize]>) -> usize {
+            self.placed_in(order).last().map_or(0, |placed| placed.end)
+        }
+
+        pub(super) fn gap_at(&self, index: usize) -> usize {
+            gap(&self.0[index], index == 0)
+        }
+
+        pub(super) fn height_at(&self, index: usize) -> usize {
+            height(&self.0[index], index == 0)
+        }
+
+        pub(super) fn line_of(&self, index: usize) -> usize {
+            self.span_lines(0..index)
+        }
+
+        #[cfg(test)]
+        pub(super) fn first_line_of(&self, index: usize) -> usize {
+            self.line_of(index) + self.gap_at(index)
+        }
+
+        pub(super) fn span_lines(&self, span: Range<usize>) -> usize {
+            assert!(span.start <= span.end, "row span is ordered");
+            assert!(span.end <= self.0.len(), "row span stays within rows");
+            span.map(|index| height(&self.0[index], index == 0)).sum()
+        }
+    }
+
+    impl Deref for Rows {
+        type Target = [Row];
+
+        fn deref(&self) -> &[Row] {
+            &self.0
+        }
+    }
+
+    impl<'a> IntoIterator for &'a Rows {
+        type Item = &'a Row;
+        type IntoIter = std::slice::Iter<'a, Row>;
+
+        fn into_iter(self) -> Self::IntoIter {
+            self.0.iter()
+        }
+    }
+}
+
+use row_list::Rows;
+
 pub struct SidebarState {
     host: Option<Host>,
     this: String,
@@ -3083,7 +3215,7 @@ pub struct SidebarState {
     finished: HashMap<(Machine, Key), SystemTime>,
     view_titles: HashMap<Machine, HashMap<WorktreeId, BTreeMap<ViewId, String>>>,
     view_titles_revision: u64,
-    rows: Vec<Row>,
+    rows: Rows,
     counts: Counts,
     refused: Vec<String>,
     unlisted_machines: usize,
@@ -4166,7 +4298,7 @@ impl SidebarState {
             finished: HashMap::new(),
             view_titles: HashMap::new(),
             view_titles_revision: 0,
-            rows: Vec::new(),
+            rows: Rows::default(),
             counts: Counts::default(),
             refused: Vec::new(),
             unlisted_machines: 0,
@@ -5264,15 +5396,9 @@ impl SidebarState {
             return false;
         }
         let shown = laid.top..laid.top + laid.room;
-        let mut line = 0;
-        for (index, row) in self.rows.iter().enumerate() {
-            let first = line + row.gap(index);
-            if row.spinning() && shown.contains(&first) {
-                return true;
-            }
-            line += row.height(index);
-        }
-        false
+        self.rows
+            .placed()
+            .any(|placed| placed.row.spinning() && shown.contains(&placed.first))
     }
 
     fn view(&self) -> SidebarView {
@@ -5302,14 +5428,11 @@ impl SidebarState {
             || matches!(self.modes.mode(), Mode::Reorder(_));
         let top = laid.top;
         let shown = top..top + laid.room;
-        let mut line = 0;
         let mut rows = Vec::new();
-        for (index, row) in self.rows.iter().enumerate() {
-            let end = line + row.height(index);
-            if all || (line < shown.end && end > shown.start) {
-                rows.push((line, row.clone()));
+        for placed in self.rows.placed() {
+            if all || (placed.start < shown.end && placed.end > shown.start) {
+                rows.push((placed.start, placed.row.clone()));
             }
-            line = end;
         }
         let (note_lines, _, _) = notes.into_parts();
         SidebarView::Expanded(Box::new(ExpandedView {
@@ -5768,7 +5891,7 @@ impl SidebarState {
         if let Some(kin) = self.kin_of_gone(&rows) {
             self.lit = Some(Lit::On(kin));
         }
-        self.rows = rows;
+        self.rows = Rows::from_vec(rows);
         if self.view_titles != view_titles {
             self.view_titles = view_titles;
             self.view_titles_revision = self.view_titles_revision.wrapping_add(1);
@@ -6626,10 +6749,10 @@ impl SidebarState {
         if !over {
             return Some((spans, lifted));
         }
-        let lines = |span: Range<usize>| row_span_lines(&self.rows, span);
-        let above = HEADER + lines(lifted.start..at) + self.rows[at].gap(at);
+        let lines = |span: Range<usize>| self.rows.span_lines(span);
+        let above = HEADER + lines(lifted.start..at) + self.rows.gap_at(at);
         let top = (top + usize::from(line)) as isize - above as isize;
-        let mut line = lines(0..rows[0].start);
+        let mut line = self.rows.line_of(rows[0].start);
         let mut gaps = Vec::with_capacity(rows.len());
         for (index, span) in rows.iter().enumerate() {
             if index != from {
@@ -8575,20 +8698,17 @@ impl SidebarState {
     }
 
     fn lines(&self) -> usize {
-        row_span_lines(&self.rows, 0..self.rows.len())
+        self.rows.total_lines()
     }
 
     fn row_at(&self, line: usize) -> Option<usize> {
-        let mut start = 0;
-        for (at, row) in self.rows.iter().enumerate() {
-            if line < start + row.gap(at) {
+        for placed in self.rows.placed() {
+            if line < placed.first {
                 return None;
             }
-            let end = start + row.height(at);
-            if line < end {
-                return Some(at);
+            if line < placed.end {
+                return Some(placed.at);
             }
-            start = end;
         }
         None
     }
@@ -8616,7 +8736,7 @@ impl SidebarState {
         area: Rect,
         top: usize,
         geometry: NotesGeometry,
-        landing: Option<&(Spans, Range<usize>)>,
+        landed: Option<&[usize]>,
         notes: Notes,
         buttons: Spots<aloud::Button>,
     ) -> Layout {
@@ -8624,14 +8744,11 @@ impl SidebarState {
             self.rows.len() <= ROWS_MAX,
             "sidebar rows stay within their upper bound"
         );
-        let landed = landing.map(|(spans, _)| self.landed(&spans.rows()));
-        let count = landed.as_ref().map_or(self.rows.len(), Vec::len);
-        let mut rows = Vec::with_capacity(count);
-        for index in 0..count {
-            let at = landed.as_ref().map_or(index, |order| order[index]);
-            let row = &self.rows[at];
-            rows.push((row.spot(), row.height(index)));
-        }
+        let rows = self
+            .rows
+            .placed_in(landed)
+            .map(|placed| (placed.row.spot(), placed.height()))
+            .collect();
         let aloud_buttons = buttons.down(geometry.notes_from).placed(inside(area));
         Layout {
             area,
@@ -8679,11 +8796,26 @@ impl SidebarState {
             }
             Highlight::Resting(_) | Highlight::Off => {}
         }
-        top = top.min(self.lines().saturating_sub(1));
+        let mut landed = landing
+            .as_ref()
+            .map(|(spans, _)| self.landed(&spans.rows()));
+        top = top.min(
+            self.rows
+                .total_lines_in(landed.as_deref())
+                .saturating_sub(1),
+        );
         if top != top_before && lifted {
             landing = self.lifted_landing_at(top);
+            landed = landing
+                .as_ref()
+                .map(|(spans, _)| self.landed(&spans.rows()));
+            top = top.min(
+                self.rows
+                    .total_lines_in(landed.as_deref())
+                    .saturating_sub(1),
+            );
         }
-        let laid = self.layout_with(area, top, geometry, landing.as_ref(), notes, buttons);
+        let laid = self.layout_with(area, top, geometry, landed.as_deref(), notes, buttons);
         let mut moving = match &mut self.viewport {
             Viewport::Collapsed { .. } => Moving::Still,
             Viewport::Expanded { moving, .. } => std::mem::take(moving),
@@ -8794,21 +8926,21 @@ impl SidebarState {
         let mut cuts = Vec::new();
         let mut marks = Vec::with_capacity(count);
         let mut end = 0;
-        for index in 0..count {
-            let at = landed.as_ref().map_or(index, |order| order[index]);
-            let row = &self.rows[at];
-            let (laid_spot, laid_height) = &laid.rows[index];
+        for placed in self.rows.placed_in(landed.as_deref()) {
+            let at = placed.at;
+            let row = placed.row;
+            let (laid_spot, laid_height) = &laid.rows[placed.index];
             assert!(
                 row.is_spot(laid_spot),
                 "each rendered row matches its laid-out spot"
             );
             assert_eq!(
                 *laid_height,
-                row.height(index),
+                placed.height(),
                 "each rendered row matches its laid-out height"
             );
-            let first = end + row.gap(index);
-            end = first + row.own();
+            let first = placed.first;
+            end = placed.end;
             if end <= shown.start {
                 continue;
             }
@@ -9396,15 +9528,9 @@ impl SidebarState {
     }
 }
 
-fn row_span_lines(rows: &[Row], span: Range<usize>) -> usize {
-    assert!(span.start <= span.end, "row span is ordered");
-    assert!(span.end <= rows.len(), "row span stays within rows");
-    span.map(|index| rows[index].height(index)).sum()
-}
-
-fn reveal(rows: &[Row], top: &mut usize, at: usize, room: usize) {
-    let start = row_span_lines(rows, 0..at);
-    let end = start + rows[at].height(at);
+fn reveal(rows: &Rows, top: &mut usize, at: usize, room: usize) {
+    let start = rows.line_of(at);
+    let end = start + rows.height_at(at);
     if end - start > room {
         *top = end.saturating_sub(room);
     } else if start < *top {
@@ -22887,7 +23013,7 @@ mod tests {
         let expected_lit = sidebar.lit_spot().cloned();
         let rows = framed_rows(short);
         let lit_row = sidebar.lit_index().unwrap();
-        let lit_line = row_span_lines(&sidebar.rows, 0..lit_row);
+        let lit_line = sidebar.rows.line_of(lit_row);
         let lit_y = rows.y + u16::try_from(HEADER + lit_line - sidebar.viewport.top()).unwrap();
 
         let draw_shared =
@@ -23001,8 +23127,7 @@ mod tests {
             .iter()
             .position(|row| matches!(row, Row::Project { .. }))
             .unwrap();
-        let project_line = row_span_lines(&sidebar.rows, 0..project_row)
-            + sidebar.rows[project_row].gap(project_row);
+        let project_line = sidebar.rows.first_line_of(project_row);
         let y = rows_area.y + u16::try_from(HEADER + project_line).unwrap();
         let left = MouseButton::Left;
 
@@ -23086,7 +23211,7 @@ mod tests {
         sidebar.place(framed);
         let older_view = Spot::Local(view_of("older", 10, 1));
         let view_index = sidebar.row_of(&older_view).unwrap();
-        let view_line = row_span_lines(&sidebar.rows, 0..view_index);
+        let view_line = sidebar.rows.line_of(view_index);
         let view_y = rows_area.y + u16::try_from(HEADER + view_line).unwrap();
 
         assert_eq!(
@@ -23119,8 +23244,7 @@ mod tests {
         sidebar.place(framed);
         let newer_spot = Spot::Local(Place::Session(listed("newer", 20)));
         let newer_index = sidebar.row_of(&newer_spot).unwrap();
-        let newer_line = row_span_lines(&sidebar.rows, 0..newer_index)
-            + sidebar.rows[newer_index].gap(newer_index);
+        let newer_line = sidebar.rows.first_line_of(newer_index);
         let newer_y = rows_area.y + u16::try_from(HEADER + newer_line).unwrap();
 
         assert_eq!(
