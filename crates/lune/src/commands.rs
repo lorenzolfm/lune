@@ -364,7 +364,12 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             flow,
             interactive,
             harness,
-        } => match start::Mode::resolve(*ship, flow.clone(), *interactive, *harness) {
+        } => match start::Mode::resolve(start::ModeOptions {
+            ship: *ship,
+            flow: flow.clone(),
+            interactive: *interactive,
+            harness: *harness,
+        }) {
             Ok(mode) => start::run(what, &mode, folder),
             Err(why) => {
                 eprintln!("lune: {why}");

@@ -31,6 +31,16 @@ pub enum StartHarness {
 
 impl StartHarness {
     #[must_use]
+    const fn from_harness(harness: Harness) -> StartHarness {
+        match harness {
+            Harness::ClaudeCode => StartHarness::Claude,
+            Harness::Pi => StartHarness::Pi,
+            Harness::Antigravity => StartHarness::Agy,
+            Harness::Codex => StartHarness::Codex,
+        }
+    }
+
+    #[must_use]
     pub const fn into_harness(self) -> Harness {
         match self {
             StartHarness::Claude => Harness::ClaudeCode,
@@ -41,6 +51,28 @@ impl StartHarness {
     }
 }
 
+const _: () = {
+    assert!(Harness::ALL.len() == 4);
+    let mut index = 0;
+    while index < Harness::ALL.len() {
+        let harness = Harness::ALL[index];
+        assert!(
+            StartHarness::from_harness(harness)
+                .into_harness()
+                .is(harness)
+        );
+        index += 1;
+    }
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModeOptions {
+    pub ship: bool,
+    pub flow: Option<String>,
+    pub interactive: bool,
+    pub harness: Option<StartHarness>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mode {
     Open { harness: Option<Harness> },
@@ -48,24 +80,17 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn resolve(
-        ship: bool,
-        flow: Option<String>,
-        interactive: bool,
-        harness: Option<StartHarness>,
-    ) -> Result<Mode, String> {
-        let harness = harness.map(StartHarness::into_harness);
-        if ship {
+    pub fn resolve(options: ModeOptions) -> Result<Mode, String> {
+        let harness = options.harness.map(StartHarness::into_harness);
+        if options.ship {
             Ok(Mode::Ship(ShipOptions::resolve(
-                flow,
-                interactive,
+                options.flow,
+                options.interactive,
                 harness,
             )?))
         } else {
-            assert!(
-                flow.is_none() && !interactive,
-                "--flow and --interactive require --ship"
-            );
+            assert!(options.flow.is_none(), "--flow requires --ship");
+            assert!(!options.interactive, "--interactive requires --ship");
             Ok(Mode::Open { harness })
         }
     }
@@ -104,21 +129,31 @@ impl ShipOptions {
     }
 }
 
-fn check_target(target: &What, how: &Mode) -> Result<(), String> {
-    if let Mode::Open { harness: Some(_) } = how
-        && !matches!(target, What::Issue(_))
-        && !matches!(target, What::Link(link) if link.kind() == Kind::Issue)
-    {
-        return Err(HARNESS_UNAPPLIED.to_owned());
-    }
-    Ok(())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkMode<'a> {
+    OpenIssue { harness: Option<Harness> },
+    OpenPull,
+    Ship(&'a ShipOptions),
 }
 
-fn check_link(link: &Link, how: &Mode) -> Result<(), String> {
-    if matches!(how, Mode::Open { harness: Some(_) }) && link.kind() != Kind::Issue {
-        return Err(HARNESS_UNAPPLIED.to_owned());
+fn check_target(target: &What, how: &Mode) -> Result<(), String> {
+    match (how, target) {
+        (Mode::Ship(_) | Mode::Open { harness: None }, _)
+        | (Mode::Open { harness: Some(_) }, What::Issue(_)) => Ok(()),
+        (Mode::Open { harness: Some(_) }, What::Link(link)) => check_link(link, how).map(|_| ()),
+        (Mode::Open { harness: Some(_) }, What::Folder(_) | What::Branch(_)) => {
+            Err(HARNESS_UNAPPLIED.to_owned())
+        }
     }
-    Ok(())
+}
+
+fn check_link<'a>(link: &Link, how: &'a Mode) -> Result<LinkMode<'a>, String> {
+    match (how, link.kind()) {
+        (Mode::Ship(options), _) => Ok(LinkMode::Ship(options)),
+        (Mode::Open { harness }, Kind::Issue) => Ok(LinkMode::OpenIssue { harness: *harness }),
+        (Mode::Open { harness: None }, Kind::Pull) => Ok(LinkMode::OpenPull),
+        (Mode::Open { harness: Some(_) }, Kind::Pull) => Err(HARNESS_UNAPPLIED.to_owned()),
+    }
 }
 
 pub const UNFINISHED: u8 = 4;
@@ -301,7 +336,13 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
                             Mode::Ship(opts) => {
                                 start_ship_flow(path, worktree, opts, None, &folder.display())
                             }
-                            Mode::Open { .. } => Left::Done,
+                            Mode::Open { harness } => {
+                                assert!(
+                                    harness.is_none(),
+                                    "--harness cannot reach a folder without --ship"
+                                );
+                                Left::Done
+                            }
                         };
                         Started::Worktree {
                             worktree,
@@ -323,7 +364,13 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
             let worktree = landed.worktree();
             let left = match how {
                 Mode::Ship(opts) => start_ship_flow(path, worktree, opts, None, &branch.as_str()),
-                Mode::Open { .. } => Left::Done,
+                Mode::Open { harness } => {
+                    assert!(
+                        harness.is_none(),
+                        "--harness cannot reach a branch without --ship"
+                    );
+                    Left::Done
+                }
             };
             Ok(Started::Worktree {
                 worktree,
@@ -357,7 +404,7 @@ fn start_ship_flow(
 }
 
 fn linked(path: &Path, cwd: &Path, link: &Link, how: &Mode) -> Result<Started, String> {
-    check_link(link, how)?;
+    let link_mode = check_link(link, how)?;
     let dir = Directory::parse(utf8(cwd)?.to_owned())?;
     let dirs = worktrees::dirs(path)?
         .into_iter()
@@ -383,22 +430,22 @@ fn linked(path: &Path, cwd: &Path, link: &Link, how: &Mode) -> Result<Started, S
     let off = ready
         .moved_off
         .then(|| Work::Link(link.clone()).off_branch(ready.branch.as_deref()));
-    let agent = match (link.kind(), &off, how) {
-        (Kind::Issue, None, Mode::Open { harness }) => {
+    let agent = match (link_mode, &off) {
+        (LinkMode::OpenIssue { harness }, None) => {
+            assert_eq!(link.kind(), Kind::Issue);
             let harness =
                 harness.unwrap_or_else(|| Kept::shared(&state::Folder::of_user()).0.harness());
             let agent = Argv::on_words(harness, format!("{TACKLE} {}", link.url()), &[]);
             let unstarted = |why| format!("no agent starts on {}: {why}", link.tab());
             Opens::Command(agent.map_err(unstarted)?)
         }
-        (Kind::Issue, Some(_) | None, Mode::Ship(_))
-        | (Kind::Issue, Some(_), Mode::Open { .. })
-        | (Kind::Pull, ..) => Opens::Shell,
+        (LinkMode::Ship(_) | LinkMode::OpenPull, _)
+        | (LinkMode::OpenIssue { harness: _ }, Some(_)) => Opens::Shell,
     };
     let landed = worktrees::joined_as(path, &ready.folder, &link.tab(), &agent)?;
     let worktree = landed.worktree();
-    let left = match how {
-        Mode::Ship(opts) => {
+    let left = match link_mode {
+        LinkMode::Ship(opts) => {
             if let Some(off) = off {
                 Left::Noted(format!(
                     "{} is {off}, so no flow starts there",
@@ -412,26 +459,33 @@ fn linked(path: &Path, cwd: &Path, link: &Link, how: &Mode) -> Result<Started, S
                 start_ship_flow(path, worktree, opts, prompt, &link.tab())
             }
         }
-        Mode::Open { .. } => match (link.kind(), landed, off) {
-            (Kind::Pull, _, None)
-            | (Kind::Pull | Kind::Issue, Landed::Found(_), Some(_))
-            | (Kind::Issue, Landed::Made(_), None) => Left::Done,
-            (Kind::Pull, Landed::Made(_), Some(off)) => {
-                Left::Noted(format!("{} is {off}", folder.display()))
+        LinkMode::OpenPull => {
+            assert_eq!(link.kind(), Kind::Pull);
+            match (landed, off) {
+                (_, None) | (Landed::Found(_), Some(_)) => Left::Done,
+                (Landed::Made(_), Some(off)) => {
+                    Left::Noted(format!("{} is {off}", folder.display()))
+                }
             }
-            (Kind::Issue, Landed::Made(_), Some(off)) => Left::Noted(format!(
-                "{} is {off}, so no agent starts there",
-                folder.display()
-            )),
-            (Kind::Issue, Landed::Found(_), None) => {
-                match worktrees::opened(path, worktree, agent, Opening::IfEmpty) {
-                    Ok(()) => Left::Done,
-                    Err(why) => {
-                        Left::Unfinished(format!("no agent started on {}: {why}", link.tab()))
+        }
+        LinkMode::OpenIssue { harness: _ } => {
+            assert_eq!(link.kind(), Kind::Issue);
+            match (landed, off) {
+                (Landed::Found(_), Some(_)) | (Landed::Made(_), None) => Left::Done,
+                (Landed::Made(_), Some(off)) => Left::Noted(format!(
+                    "{} is {off}, so no agent starts there",
+                    folder.display()
+                )),
+                (Landed::Found(_), None) => {
+                    match worktrees::opened(path, worktree, agent, Opening::IfEmpty) {
+                        Ok(()) => Left::Done,
+                        Err(why) => {
+                            Left::Unfinished(format!("no agent started on {}: {why}", link.tab()))
+                        }
                     }
                 }
             }
-        },
+        }
     };
     Ok(Started::Worktree {
         worktree,
@@ -548,20 +602,37 @@ mod tests {
     #[test]
     fn mode_and_target_validate_harness_rules() {
         assert_eq!(
-            Mode::resolve(true, None, false, Some(StartHarness::Agy)),
+            Mode::resolve(ModeOptions {
+                ship: true,
+                flow: None,
+                interactive: false,
+                harness: Some(StartHarness::Agy),
+            }),
             Ok(Mode::Ship(ShipOptions {
                 flow: None,
                 interactive: false,
                 harness: FlowHarness::Antigravity,
             }))
         );
-        let codex_ship = Mode::resolve(true, None, false, Some(StartHarness::Codex)).unwrap_err();
+        let codex_ship = Mode::resolve(ModeOptions {
+            ship: true,
+            flow: None,
+            interactive: false,
+            harness: Some(StartHarness::Codex),
+        })
+        .unwrap_err();
         assert!(
             codex_ship.starts_with("no flow runs on codex: "),
             "{codex_ship}"
         );
 
-        let open_codex = Mode::resolve(false, None, false, Some(StartHarness::Codex)).unwrap();
+        let open_codex = Mode::resolve(ModeOptions {
+            ship: false,
+            flow: None,
+            interactive: false,
+            harness: Some(StartHarness::Codex),
+        })
+        .unwrap();
         assert_eq!(
             open_codex,
             Mode::Open {
@@ -573,7 +644,7 @@ mod tests {
         let branch = What::Branch(Branch::parse("feat").unwrap());
         let pull_link = Link::parse("https://github.com/lorenzolfm/lune/pull/441").unwrap();
         let issue_link = Link::parse("https://github.com/lorenzolfm/lune/issues/448").unwrap();
-        let issue_num = What::Issue(NonZeroU32::new(448).unwrap());
+        let issue_number = What::Issue(NonZeroU32::new(448).unwrap());
 
         for non_issue in [&folder, &branch, &What::Link(pull_link.clone())] {
             assert_eq!(
@@ -581,7 +652,7 @@ mod tests {
                 Err(HARNESS_UNAPPLIED.to_owned())
             );
         }
-        assert_eq!(check_target(&issue_num, &open_codex), Ok(()));
+        assert_eq!(check_target(&issue_number, &open_codex), Ok(()));
         assert_eq!(
             check_target(&What::Link(issue_link.clone()), &open_codex),
             Ok(())
@@ -591,17 +662,51 @@ mod tests {
             Err(HARNESS_UNAPPLIED.to_owned()),
             "#number resolving to a pull request still refuses --harness without --ship"
         );
-        assert_eq!(check_link(&issue_link, &open_codex), Ok(()));
+        assert_eq!(
+            check_link(&issue_link, &open_codex),
+            Ok(LinkMode::OpenIssue {
+                harness: Some(Harness::Codex),
+            })
+        );
 
-        let ship = Mode::resolve(true, None, false, Some(StartHarness::Pi)).unwrap();
+        let open_default = Mode::resolve(ModeOptions {
+            ship: false,
+            flow: None,
+            interactive: false,
+            harness: None,
+        })
+        .unwrap();
+        assert_eq!(
+            check_link(&pull_link, &open_default),
+            Ok(LinkMode::OpenPull)
+        );
+
+        let ship = Mode::resolve(ModeOptions {
+            ship: true,
+            flow: None,
+            interactive: false,
+            harness: Some(StartHarness::Pi),
+        })
+        .unwrap();
+        let Mode::Ship(ref ship_options) = ship else {
+            panic!("expected Mode::Ship");
+        };
         for target in [
             &folder,
             &branch,
-            &What::Link(pull_link),
-            &What::Link(issue_link),
-            &issue_num,
+            &What::Link(pull_link.clone()),
+            &What::Link(issue_link.clone()),
+            &issue_number,
         ] {
             assert_eq!(check_target(target, &ship), Ok(()));
         }
+        assert_eq!(
+            check_link(&pull_link, &ship),
+            Ok(LinkMode::Ship(ship_options))
+        );
+        assert_eq!(
+            check_link(&issue_link, &ship),
+            Ok(LinkMode::Ship(ship_options))
+        );
     }
 }

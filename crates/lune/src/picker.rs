@@ -2305,6 +2305,10 @@ impl Picker {
     }
 
     fn search_key(&mut self, key: &KeyEvent) -> Picked {
+        assert!(
+            self.error.is_none(),
+            "Picker::key clears self.error before search_key"
+        );
         let control = key.modifiers == KeyModifiers::CONTROL;
         let held_super = key.modifiers == KeyModifiers::SUPER;
         if (key.code, key.modifiers) == actions::PALETTE {
@@ -2322,7 +2326,6 @@ impl Picker {
                 Mode::Commands { .. } => {
                     if self.palette_uses_agent() {
                         self.palette.agent = self.palette.agent.next();
-                        self.error = None;
                         return Picked::KeepAgent(self.palette.agent.harness());
                     }
                     Picked::Nothing
