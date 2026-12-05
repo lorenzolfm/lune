@@ -580,3 +580,36 @@ fn start_ship_harness_overrides_kept_harness_without_changing_it() {
         "CLI --ship --harness does not overwrite the kept harness"
     );
 }
+
+#[test]
+fn start_refuses_corrupt_agent_file_without_harness_override() {
+    let owned = Owned::new();
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (bare, main, feat) = (clone.join(".bare"), clone.join("main"), clone.join("feat"));
+    let github = "git@github.com:o/n.git";
+    git(&bare, &["remote", "add", "upstream", github]);
+    git(
+        &bare,
+        &["config", &format!("url.{}.insteadOf", up.display()), github],
+    );
+    let state = host.home.path().join(".local/state/lune");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("agent"), "opencode\n").unwrap();
+    host.gh.issue(13, "https://github.com/o/n/issues/13");
+
+    for args in [&["start", "#13"][..], &["start", "feat", "--ship"][..]] {
+        let why = refused(&started_args(host, &main, args));
+        assert!(
+            why.contains("\"opencode\" is no harness lune knows"),
+            "{args:?}: {why}"
+        );
+    }
+    assert!(
+        !clone.join("issue-13").exists() && !feat.exists(),
+        "corrupt agent file refuses before creating any worktree"
+    );
+}

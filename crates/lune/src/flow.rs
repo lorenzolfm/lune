@@ -13,7 +13,7 @@ use luned::api::{
     SetFlowLimitsRequest,
 };
 
-use crate::agents::Kept;
+use crate::agents;
 use crate::daemon;
 use crate::machines::Machine;
 use crate::reach::{self, Luned};
@@ -239,7 +239,7 @@ pub fn start_on(
 }
 
 pub fn picked() -> Result<FlowHarness, String> {
-    FlowHarness::of(Kept::shared(&state::Folder::of_user()).0.harness())
+    FlowHarness::of(agents::read_kept(&state::Folder::of_user())?)
 }
 
 fn list(

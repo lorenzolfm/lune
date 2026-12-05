@@ -364,18 +364,27 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             flow,
             interactive,
             harness,
-        } => match start::Mode::resolve(start::ModeOptions {
-            ship: *ship,
-            flow: flow.clone(),
-            interactive: *interactive,
-            harness: *harness,
-        }) {
-            Ok(mode) => start::run(what, &mode, folder),
-            Err(why) => {
-                eprintln!("lune: {why}");
-                ExitCode::FAILURE
+        } => {
+            let mode = if *ship {
+                let flow_mode = if *interactive {
+                    lune_domain::flows::FlowMode::Interactive
+                } else {
+                    lune_domain::flows::FlowMode::Unattended
+                };
+                start::Mode::ship(flow.clone(), flow_mode, *harness)
+            } else if flow.is_some() || *interactive {
+                Err("--flow and --interactive require --ship".to_owned())
+            } else {
+                Ok(start::Mode::open(*harness))
+            };
+            match mode {
+                Ok(mode) => start::run(what, &mode, folder),
+                Err(why) => {
+                    eprintln!("lune: {why}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Command::Flow {
             action,
             limit,

@@ -813,6 +813,7 @@ pub struct Prompt {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Prompted {
     Typing(Prompt),
+    Switched(Prompt, Harness),
     Back,
     Close,
     Done(Done),
@@ -899,7 +900,12 @@ impl Prompt {
     }
 
     #[must_use]
-    pub fn key(mut self, key: &KeyEvent, on: &Machine, harness: Harness) -> Prompted {
+    pub fn key(mut self, key: &KeyEvent, on: &Machine, agent: &mut Picked) -> Prompted {
+        if key.code == KeyCode::Tab && bare(key) && self.launches_agent() {
+            *agent = agent.next();
+            self.wrong = None;
+            return Prompted::Switched(self, agent.harness());
+        }
         match type_key(key, &mut self.typed) {
             Typed::Close => Prompted::Close,
             Typed::Back => Prompted::Back,
@@ -907,22 +913,24 @@ impl Prompt {
                 self.wrong = None;
                 Prompted::Typing(self)
             }
-            Typed::Enter => match self.typing.clone().typed(self.typed.as_str(), on, harness) {
-                Entered::Done(done) => Prompted::Done(done),
-                Entered::Wrong(why) => {
-                    self.wrong = Some(why);
-                    Prompted::Typing(self)
+            Typed::Enter => {
+                match self
+                    .typing
+                    .clone()
+                    .typed(self.typed.as_str(), on, agent.harness())
+                {
+                    Entered::Done(done) => Prompted::Done(done),
+                    Entered::Wrong(why) => {
+                        self.wrong = Some(why);
+                        Prompted::Typing(self)
+                    }
                 }
-            },
+            }
         }
     }
 
     pub fn paste(&mut self, text: &str) {
         let _ = self.typed.push_str(text);
-        self.wrong = None;
-    }
-
-    pub fn clear_wrong(&mut self) {
         self.wrong = None;
     }
 
@@ -3215,21 +3223,8 @@ impl InteractiveMenu {
                     ),
                 },
             },
-            InteractiveStage::Typing {
-                mut keys,
-                mut prompt,
-            } if key.code == KeyCode::Tab && bare(key) && prompt.launches_agent() => {
-                keys.agent = keys.agent.next();
-                prompt.clear_wrong();
-                let harness = keys.agent.harness();
-                stays(
-                    InteractiveStage::Typing { keys, prompt },
-                    InteractiveWants::Keep(harness),
-                    skills_asked,
-                )
-            }
-            InteractiveStage::Typing { keys, prompt } => {
-                match prompt.key(key, context.machine(), keys.agent.harness()) {
+            InteractiveStage::Typing { mut keys, prompt } => {
+                match prompt.key(key, context.machine(), &mut keys.agent) {
                     Prompted::Close => InteractiveDid::Closed(Done::Nothing),
                     Prompted::Back => stays(
                         InteractiveStage::Choosing(keys),
@@ -3239,6 +3234,11 @@ impl InteractiveMenu {
                     Prompted::Typing(prompt) => stays(
                         InteractiveStage::Typing { keys, prompt },
                         InteractiveWants::Nothing,
+                        skills_asked,
+                    ),
+                    Prompted::Switched(prompt, harness) => stays(
+                        InteractiveStage::Typing { keys, prompt },
+                        InteractiveWants::Keep(harness),
                         skills_asked,
                     ),
                     Prompted::Done(done) => InteractiveDid::Closed(done),
@@ -7199,7 +7199,8 @@ mod tests {
         let oversized = format!("\n{}\t", "x".repeat(TYPED_BYTES_MAX + 64));
         prompt.paste(&oversized);
         assert_eq!(prompt.typed().len(), TYPED_BYTES_MAX);
-        let Prompted::Typing(prompt) = prompt.key(&char('z'), &Machine::Local, CLAUDE) else {
+        let mut agent = Picked::ByYou(CLAUDE);
+        let Prompted::Typing(prompt) = prompt.key(&char('z'), &Machine::Local, &mut agent) else {
             panic!("typing past TYPED_BYTES_MAX keeps the prompt open");
         };
         assert_eq!(prompt.typed().len(), TYPED_BYTES_MAX);
@@ -8625,24 +8626,26 @@ mod tests {
         assert_eq!(target.aimed(), ChainTarget::Project(project));
         let branch_step = Prompt::branch_in(target);
 
+        let mut agent = Picked::ByYou(CLAUDE);
         assert_eq!(
-            branch_step.clone().key(&bs, &Machine::Local, CLAUDE),
+            branch_step.clone().key(&bs, &Machine::Local, &mut agent),
             Prompted::Back,
             "Backspace on empty branch backs up"
         );
-        let Prompted::Typing(typed) = branch_step.key(&char('f'), &Machine::Local, CLAUDE) else {
+        let Prompted::Typing(typed) = branch_step.key(&char('f'), &Machine::Local, &mut agent)
+        else {
             panic!("typing enters branch name");
         };
-        let Prompted::Typing(typed) = typed.key(&char('x'), &Machine::Local, CLAUDE) else {
+        let Prompted::Typing(typed) = typed.key(&char('x'), &Machine::Local, &mut agent) else {
             panic!("typing second char");
         };
         assert_eq!(
-            typed.clone().key(&esc, &Machine::Local, CLAUDE),
+            typed.clone().key(&esc, &Machine::Local, &mut agent),
             Prompted::Back,
             "Esc on non-empty branch backs up"
         );
         assert_eq!(
-            typed.key(&enter, &Machine::Local, CLAUDE),
+            typed.key(&enter, &Machine::Local, &mut agent),
             Prompted::Done(Done::Worktree(
                 Machine::Local,
                 id,
@@ -8661,11 +8664,11 @@ mod tests {
             ChainTarget::Named("unkept-clone".to_owned())
         );
         let folder_step = Prompt::branch_in(target);
-        let Prompted::Typing(folder_step) = folder_step.key(&char('b'), &remote, CLAUDE) else {
+        let Prompted::Typing(folder_step) = folder_step.key(&char('b'), &remote, &mut agent) else {
             panic!("typing branch for folder");
         };
         assert_eq!(
-            folder_step.key(&enter, &remote, CLAUDE),
+            folder_step.key(&enter, &remote, &mut agent),
             Prompted::Done(Done::WorktreeAt(
                 remote,
                 folder,
