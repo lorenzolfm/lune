@@ -1557,12 +1557,13 @@ impl Picker {
                 Picked::Close
             }
             Stage::Prompt {
-                prompt,
+                mut prompt,
                 on,
                 aimed,
                 back,
             } if key.code == KeyCode::Tab && plain(key) && prompt.launches_agent() => {
                 self.palette.agent = self.palette.agent.next();
+                prompt.clear_wrong();
                 let harness = self.palette.agent.harness();
                 self.stage = Stage::Prompt {
                     prompt,
@@ -2323,6 +2324,7 @@ impl Picker {
                 Mode::Commands { .. } => {
                     if self.palette_uses_agent() {
                         self.palette.agent = self.palette.agent.next();
+                        self.error = None;
                         return Picked::KeepAgent(self.palette.agent.harness());
                     }
                     Picked::Nothing
@@ -7490,12 +7492,17 @@ mod tests {
         press(&mut picker, KeyCode::Enter);
         typed(&mut picker, "from link");
         assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        picker.paste("https://github.com/lorenzolfm/lune/pull/650");
         assert_eq!(
             press(&mut picker, KeyCode::Tab),
             Picked::KeepAgent(agents::Harness::Pi),
-            "Tab cycles harness inside From link prompt"
+            "Tab cycles harness inside From link prompt after pasting"
         );
-        typed(&mut picker, "https://github.com/lorenzolfm/lune/pull/650");
+        assert!(
+            said(&picker).contains("pi"),
+            "From link prompt shows the cycled harness: {}",
+            said(&picker)
+        );
         let work = Work::parse("https://github.com/lorenzolfm/lune/pull/650", None).unwrap();
         assert_eq!(
             press(&mut picker, KeyCode::Enter),
@@ -7954,6 +7961,15 @@ mod tests {
         assert!(
             said(&picker).contains("codex"),
             "unsupported ship harness error is shown inline: {}",
+            said(&picker)
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::ClaudeCode),
+        );
+        assert!(
+            !said(&picker).contains("no flow runs on codex"),
+            "Tab clears the stale Codex error inline: {}",
             said(&picker)
         );
     }
