@@ -23,6 +23,7 @@ use lune_domain::projects::{
 };
 use lune_domain::projects::{Side, Size, Terminal, TerminalViewId, Used, View, ViewId};
 use lune_protocol::LIST_RESUME_RECORDS_BYTES_MAX;
+use lune_protocol::env::MuxEnv;
 use lune_protocol::program_resume::{
     ResumeArgv, ResumeCwdSource, ResumeRecord, ShellKind, TerminalResumes, escape_for_display,
 };
@@ -195,7 +196,8 @@ pub enum Command {
     OpenNamedTerminal {
         worktree: WorktreeId,
         name: String,
-        opens: Opens,
+        argv: Argv,
+        env: MuxEnv,
         replaces: Option<ViewId>,
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
@@ -1467,10 +1469,11 @@ impl Layouts {
             Command::OpenNamedTerminal {
                 worktree,
                 name,
-                opens,
+                argv,
+                env,
                 replaces,
                 answer,
-            } => match self.open_named_terminal(worktree, &name, &opens, replaces) {
+            } => match self.open_named_terminal(worktree, &name, &argv, env, replaces) {
                 Ok(opening) => {
                     let opener = Opener::Flow { replaces, answer };
                     self.awaits_made(opening.call, OnMade::Open(opening.then, opener));
@@ -2324,8 +2327,19 @@ impl Layouts {
             Some(argv) => RunsOwned::Command {
                 program: argv.program().to_owned(),
                 args: argv.args().to_vec(),
+                env: MuxEnv::new(),
             },
         };
+        self.spawned_runs(terminal, cwd, runs, inner)
+    }
+
+    fn spawned_runs(
+        &mut self,
+        terminal: TerminalViewId,
+        cwd: &Directory,
+        runs: RunsOwned,
+        inner: Size,
+    ) -> Result<Pending<MakeCall, Opening>, String> {
         let Some(call) = self.make(terminal, cwd.clone(), runs, inner) else {
             self.unopened(terminal);
             return Err(calls::UNCALLED.to_owned());
@@ -2823,7 +2837,8 @@ impl Layouts {
         &mut self,
         worktree: WorktreeId,
         name: &str,
-        opens: &Opens,
+        argv: &Argv,
+        env: MuxEnv,
         replaces: Option<ViewId>,
     ) -> Result<Pending<MakeCall, Opening>, String> {
         let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
@@ -2851,7 +2866,7 @@ impl Layouts {
             .folder(worktree)
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
         let cwd = Directory::from(&folder);
-        let made = Terminal::new(terminal, folder, opens.runs());
+        let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs());
         self.changed(Change::Open {
             worktree,
             view: View::Terminal(made),
@@ -2868,7 +2883,12 @@ impl Layouts {
                 .say(format!("flow view {view} could not be renamed: {why}"));
         }
         self.focus_on(None, view);
-        self.spawned(terminal, &cwd, opens, inner)
+        let runs = RunsOwned::Command {
+            program: argv.program().to_owned(),
+            args: argv.args().to_vec(),
+            env,
+        };
+        self.spawned_runs(terminal, &cwd, runs, inner)
     }
 
     fn step_running(&self, view: ViewId) -> bool {
@@ -3600,7 +3620,11 @@ impl Layouts {
                         let args = vec![harness.resumes().to_owned(), session.as_str().to_owned()];
                         let program = harness.program().to_owned();
                         (
-                            RunsOwned::Command { program, args },
+                            RunsOwned::Command {
+                                program,
+                                args,
+                                env: MuxEnv::new(),
+                            },
                             Some(Restore::Resuming),
                         )
                     }
@@ -3696,6 +3720,7 @@ impl Layouts {
             SavedOpen::Root(argv) => RunsOwned::Command {
                 program: argv.program().to_owned(),
                 args: argv.args().to_vec(),
+                env: MuxEnv::new(),
             },
             SavedOpen::InShell { kind, argv } => RunsOwned::ResumeInShell {
                 shell: self.shell.clone(),

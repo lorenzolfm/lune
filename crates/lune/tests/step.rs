@@ -134,6 +134,7 @@ fn two_turn_agy_attaches_prompt_resumes_session_and_renders_stream() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_lune"))
         .env("PATH", path_with_front(dir.path()))
+        .env("HOME", dir.path())
         .args([
             "_step",
             "--harness",
@@ -199,6 +200,7 @@ fn missing_session_id_fails_before_turn_2_and_emits_osc_error() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_lune"))
         .env("PATH", path_with_front(dir.path()))
+        .env("HOME", dir.path())
         .args([
             "_step",
             "--harness",
@@ -276,15 +278,18 @@ fn pi_two_turn_uses_provided_session_file_and_writes_session_out() {
 
 fn step_command(dir: &Path, harness: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lune"));
-    command.env("PATH", path_with_front(dir)).args([
-        "_step",
-        "--harness",
-        harness,
-        "--stage",
-        "tigerstyle",
-        "--prompt",
-        "/tigerstyle main..HEAD",
-    ]);
+    command
+        .env("PATH", path_with_front(dir))
+        .env("HOME", dir)
+        .args([
+            "_step",
+            "--harness",
+            harness,
+            "--stage",
+            "tigerstyle",
+            "--prompt",
+            "/tigerstyle main..HEAD",
+        ]);
     command
 }
 
@@ -952,4 +957,201 @@ fn a_step_resumes_existing_sessions_for_agy_and_pi_and_refuses_bad_resume_flags(
         .output()
         .unwrap();
     assert!(!both.status.success());
+}
+
+#[test]
+fn agy_step_fails_as_auth_before_spawning_when_gemini_key_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let agy_dir = dir.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::write(
+        agy_dir.join("settings.json"),
+        r#"{"modelProvider":"gemini"}"#,
+    )
+    .unwrap();
+
+    let ran_marker = dir.path().join("agy-ran");
+    let failure_out = dir.path().join("failure.json");
+    write_script(
+        dir.path(),
+        "agy",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", ran_marker.display()),
+    );
+
+    let output = step_command(dir.path(), "agy")
+        .env_remove("ENV")
+        .env_remove("ZDOTDIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_GEMINI_BASE_URL")
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        !ran_marker.exists(),
+        "agy must not be spawned when GEMINI_API_KEY is missing"
+    );
+    let failure = luned::flows::store::read_step_failure(&failure_out)
+        .unwrap()
+        .expect("missing key leaves a failure record");
+    assert!(failure.is_auth(), "{failure:?}");
+    assert!(failure.to_string().contains("GEMINI_API_KEY"), "{failure}");
+}
+
+#[test]
+fn agy_step_loads_gemini_api_key_from_user_shell_profile_when_env_lacks_it() {
+    use lune_protocol::program_resume::ShellKind;
+
+    let Some(kind) = luned::shells::your_shell().resume_kind() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let agy_dir = dir.path().join(".gemini/antigravity-cli");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::write(
+        agy_dir.join("settings.json"),
+        r#"{"modelProvider":"gemini"}"#,
+    )
+    .unwrap();
+
+    let mut command = step_command(dir.path(), "agy");
+    command
+        .env_remove("ENV")
+        .env_remove("ZDOTDIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_GEMINI_BASE_URL");
+    match kind {
+        ShellKind::Bash => {
+            fs::write(
+                dir.path().join(".bashrc"),
+                "export GEMINI_API_KEY='from-shell-profile'\n\
+                 export GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:8888'\n",
+            )
+            .unwrap();
+        }
+        ShellKind::Zsh => {
+            fs::write(
+                dir.path().join(".zshrc"),
+                "export GEMINI_API_KEY='from-shell-profile'\n\
+                 export GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:8888'\n",
+            )
+            .unwrap();
+        }
+        ShellKind::Fish => {
+            let fish_dir = dir.path().join(".config/fish");
+            fs::create_dir_all(&fish_dir).unwrap();
+            fs::write(
+                fish_dir.join("config.fish"),
+                "set -gx GEMINI_API_KEY 'from-shell-profile'\n\
+                 set -gx GOOGLE_GEMINI_BASE_URL 'http://127.0.0.1:8888'\n",
+            )
+            .unwrap();
+        }
+        ShellKind::Posix => {
+            let env_file = dir.path().join("shrc");
+            fs::write(
+                &env_file,
+                "GEMINI_API_KEY='from-shell-profile'; export GEMINI_API_KEY\n\
+                 GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:8888'; export GOOGLE_GEMINI_BASE_URL\n",
+            )
+            .unwrap();
+            command.env("ENV", env_file);
+        }
+        ShellKind::Nushell => {
+            let nu_dir = dir.path().join(".config/nushell");
+            fs::create_dir_all(&nu_dir).unwrap();
+            fs::write(
+                nu_dir.join("env.nu"),
+                "$env.GEMINI_API_KEY = 'from-shell-profile'\n\
+                 $env.GOOGLE_GEMINI_BASE_URL = 'http://127.0.0.1:8888'\n",
+            )
+            .unwrap();
+        }
+    }
+
+    let seen_env = dir.path().join("seen-env.txt");
+    write_script(
+        dir.path(),
+        "agy",
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s|%s\\n' \"$GEMINI_API_KEY\" \"$GOOGLE_GEMINI_BASE_URL\" > '{}'\n\
+             printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-key\"}}'\n\
+             printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-key\",\"status\":\"SUCCESS\",\"response\":\"ok\"}}}}'\n",
+            seen_env.display()
+        ),
+    );
+
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(&seen_env).unwrap().trim(),
+        "from-shell-profile|http://127.0.0.1:8888"
+    );
+}
+
+#[test]
+fn agy_runtime_auth_error_writes_auth_failure_and_pauses_flow_with_auth_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let failure_out = dir.path().join("failure.json");
+    write_script(
+        dir.path(),
+        "agy",
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"\",\"status\":\"ERROR\",\"response\":\"\",\"error\":\"authentication failed or timed out\",\"finished_reason\":\"error\"}}'\n\
+         exit 1\n",
+    );
+
+    let output = step_command(dir.path(), "agy")
+        .arg("--failure-out")
+        .arg(&failure_out)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let failure = luned::flows::store::read_step_failure(&failure_out)
+        .unwrap()
+        .expect("auth timeout leaves a failure record");
+    assert!(failure.is_auth(), "{failure:?}");
+
+    let worktree = WorktreeId::of(1).unwrap();
+    let step_view = ViewId::of(9).unwrap();
+    let mut flows = FlowRegistry::default();
+    flows
+        .start(
+            worktree,
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+    flows.handle(worktree, FlowEvent::ViewOpened { view: step_view });
+    let effects = flows.handle(
+        worktree,
+        FlowEvent::TerminalExited {
+            view: step_view,
+            exit: TerminalExit::Code(1),
+            failure: Some(failure),
+        },
+    );
+    let [FlowEffect::Alert { title, detail, .. }] = effects.as_slice() else {
+        panic!("expected auth pause alert: {effects:?}");
+    };
+    assert_eq!(title, "Flow paused: auth failed");
+    assert!(
+        detail.contains("sign in to the agent or check its API key, then retry"),
+        "{detail}"
+    );
+    assert_eq!(
+        flows.summary(worktree).unwrap().status.pause_reason(),
+        Some(PauseReason::AuthFailed)
+    );
 }

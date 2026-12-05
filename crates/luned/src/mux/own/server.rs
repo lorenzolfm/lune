@@ -824,37 +824,43 @@ fn mine(stream: UnixStream) -> io::Result<(UnixStream, Option<Pid>)> {
 
 fn opens(cwd: &Directory, runs: Runs<'_>) -> api::Opens {
     let cwd = cwd.as_str().to_owned();
-    match runs {
-        Runs::Shell(shell) => api::Opens {
-            cwd,
+    let launch = match runs {
+        Runs::Shell(shell) => api::opens::Launch::Direct(api::opens::Direct {
             program: Some(api::Program {
                 argv: vec![shell.as_str().to_owned()],
             }),
             ends: api::Ends::Closes.into(),
-            resume_in_shell: None,
-        },
-        Runs::Command { program, args } => {
+            env: Vec::new(),
+        }),
+        Runs::Command { program, args, env } => {
             let argv = std::iter::once(program.to_owned())
                 .chain(args.iter().cloned())
                 .collect();
-            api::Opens {
-                cwd,
+            let env = env
+                .iter()
+                .map(|entry| api::EnvVar {
+                    name: entry.name().to_owned(),
+                    value: entry.value().to_owned(),
+                })
+                .collect();
+            api::opens::Launch::Direct(api::opens::Direct {
                 program: Some(api::Program { argv }),
                 ends: api::Ends::Holds.into(),
-                resume_in_shell: None,
-            }
+                env,
+            })
         }
-        Runs::ResumeInShell { shell, argv, .. } => api::Opens {
-            cwd,
-            program: None,
-            ends: api::Ends::Unspecified.into(),
-            resume_in_shell: Some(api::opens::ResumeInShell {
+        Runs::ResumeInShell { shell, argv, .. } => {
+            api::opens::Launch::ResumeInShell(api::opens::ResumeInShell {
                 shell: shell.as_str().to_owned(),
                 argv: Some(api::Program {
                     argv: argv.words().to_vec(),
                 }),
-            }),
-        },
+            })
+        }
+    };
+    api::Opens {
+        cwd,
+        launch: Some(launch),
     }
 }
 

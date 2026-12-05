@@ -2039,12 +2039,7 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let updated = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id).ok();
-            let result = flows::ask(&flows, |answer| flows::Command::Control {
-                worktree: worktree_id,
-                folder,
-                control: parsed_control,
-                answer,
-            })?;
+            let result = flows::control(&flows, worktree_id, folder.as_ref(), parsed_control)?;
             result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;

@@ -1,5 +1,6 @@
 mod agent;
 mod agy;
+pub mod agy_auth;
 mod answers;
 pub mod api;
 pub mod asks;

@@ -20,13 +20,15 @@ use lune_domain::flows::{
     AgentStage, FLOW_NAME_DEFAULT, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
     FlowMode, FlowPhase, FlowRegistry, FlowRun, FlowSummary, LateView, PR_INDEX_SECS_MAX,
     PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, SessionId, StepFailure, StepLimits,
-    StepLimitsUpdate, TakeOverConfirmed, TakeOverOpens, TerminalExit, step_and_skill,
+    StepLimitsUpdate, StepSaid, TakeOverConfirmed, TakeOverOpens, TerminalExit, step_and_skill,
 };
-use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
+use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
+use lune_protocol::env::MuxEnv;
 use lune_protocol::github::PullPage;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
+use crate::agy_auth::{AuthEnv, AuthResolution};
 use crate::api;
 use crate::core;
 use crate::layouts::{self, Rooted};
@@ -80,6 +82,65 @@ const _: () = assert!(ASK_PATIENCE.as_secs() > 0);
 const _: () = assert!(UNCLAIMED_EXITS_MAX > 0);
 const _: () = assert!(TAKEOVER_WAIT_POLLS_MAX > 0);
 
+const TAKE_OVER_AUTH_ATTEMPTS_MAX: usize = 2;
+
+const _: () = assert!(TAKE_OVER_AUTH_ATTEMPTS_MAX >= 2);
+
+pub enum ControlRequest {
+    Advance,
+    AutoRest,
+    Pause,
+    Resume,
+    RetryStep,
+    SkipStep,
+    TakeOver { agy_auth: Option<AuthResolution> },
+    DismissNotice,
+    Abort,
+}
+
+impl ControlRequest {
+    #[must_use]
+    pub const fn from_control(control: FlowControl) -> ControlRequest {
+        match control {
+            FlowControl::Advance => ControlRequest::Advance,
+            FlowControl::AutoRest => ControlRequest::AutoRest,
+            FlowControl::Pause => ControlRequest::Pause,
+            FlowControl::Resume => ControlRequest::Resume,
+            FlowControl::RetryStep => ControlRequest::RetryStep,
+            FlowControl::SkipStep => ControlRequest::SkipStep,
+            FlowControl::TakeOver => ControlRequest::TakeOver { agy_auth: None },
+            FlowControl::DismissNotice => ControlRequest::DismissNotice,
+            FlowControl::Abort => ControlRequest::Abort,
+        }
+    }
+
+    #[must_use]
+    fn split(self) -> (FlowControl, Option<AuthResolution>) {
+        match self {
+            ControlRequest::Advance => (FlowControl::Advance, None),
+            ControlRequest::AutoRest => (FlowControl::AutoRest, None),
+            ControlRequest::Pause => (FlowControl::Pause, None),
+            ControlRequest::Resume => (FlowControl::Resume, None),
+            ControlRequest::RetryStep => (FlowControl::RetryStep, None),
+            ControlRequest::SkipStep => (FlowControl::SkipStep, None),
+            ControlRequest::TakeOver { agy_auth } => (FlowControl::TakeOver, agy_auth),
+            ControlRequest::DismissNotice => (FlowControl::DismissNotice, None),
+            ControlRequest::Abort => (FlowControl::Abort, None),
+        }
+    }
+}
+
+pub enum ControlOutcome {
+    Done(Box<Result<Option<api::FlowSummary>, String>>),
+    NeedsAgyAuth,
+}
+
+impl ControlOutcome {
+    fn done(result: Result<Option<api::FlowSummary>, String>) -> ControlOutcome {
+        ControlOutcome::Done(Box::new(result))
+    }
+}
+
 pub enum Command {
     Start {
         worktree: WorktreeId,
@@ -93,8 +154,8 @@ pub enum Command {
     Control {
         worktree: WorktreeId,
         folder: Option<Rooted>,
-        control: FlowControl,
-        answer: oneshot::Sender<Result<Option<api::FlowSummary>, String>>,
+        request: ControlRequest,
+        answer: oneshot::Sender<ControlOutcome>,
     },
     SetLimits {
         worktree: WorktreeId,
@@ -137,7 +198,7 @@ enum WorkerReport {
         agent: StepAgent,
         event: FlowEvent,
     },
-    StepEnded(TakeOverTerminal),
+    StepEnded(PreparedTakeOver),
     TakeOverFailed {
         why: String,
     },
@@ -150,7 +211,14 @@ enum StepAgent {
 
 struct TakeOverTerminal {
     view_name: String,
+    harness: FlowHarness,
     argv: Argv,
+}
+
+struct PreparedTakeOver {
+    view_name: String,
+    argv: Argv,
+    auth: AuthResolution,
 }
 
 struct WorkerSlot {
@@ -208,6 +276,37 @@ pub fn ask<T>(
         Ok(Err(_)) => Err(Unreached::Stopped),
         Err(_) => Err(Unreached::TimedOut),
     }
+}
+
+pub fn control(
+    flows: &SyncSender<Command>,
+    worktree: WorktreeId,
+    folder: Option<&Rooted>,
+    control: FlowControl,
+) -> Result<Result<Option<api::FlowSummary>, String>, Unreached> {
+    let mut request = ControlRequest::from_control(control);
+    for attempt in 0..TAKE_OVER_AUTH_ATTEMPTS_MAX {
+        match ask(flows, |answer| Command::Control {
+            worktree,
+            folder: folder.cloned(),
+            request,
+            answer,
+        })? {
+            ControlOutcome::Done(result) => return Ok(*result),
+            ControlOutcome::NeedsAgyAuth => {
+                assert_eq!(control, FlowControl::TakeOver);
+                assert_eq!(
+                    attempt, 0,
+                    "NeedsAgyAuth is only returned before auth is resolved"
+                );
+                let resolved = crate::agy_auth::resolve_for_take_over();
+                request = ControlRequest::TakeOver {
+                    agy_auth: Some(resolved),
+                };
+            }
+        }
+    }
+    unreachable!("second takeover attempt always carries resolved agy auth")
 }
 
 pub fn start(
@@ -444,12 +543,12 @@ struct StepOpening {
 
 struct Opening {
     view_name: String,
+    harness: FlowHarness,
     replaces: Option<ViewId>,
 }
 
 struct UnattendedStep {
     opening: Opening,
-    harness: FlowHarness,
     work: StepWork,
     limits: StepLimits,
 }
@@ -822,24 +921,43 @@ impl Actor {
             .ok_or_else(|| "flow ended immediately on start".to_owned())
     }
 
+    #[cfg(test)]
     fn control_flow(
         &mut self,
         worktree: WorktreeId,
         control: FlowControl,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<Option<api::FlowSummary>, String> {
-        let summary = match self.applied_control(worktree, control, worker_tx) {
-            Ok(summary) => summary,
-            Err(why) => {
-                self.say(worktree, &format!("{} refused: {why}", control.label()));
-                return Err(why);
+        match self.control_request(worktree, ControlRequest::from_control(control), worker_tx) {
+            ControlOutcome::Done(result) => *result,
+            ControlOutcome::NeedsAgyAuth => {
+                panic!("paused Antigravity takeover requires pre-resolved auth")
             }
+        }
+    }
+
+    fn control_request(
+        &mut self,
+        worktree: WorktreeId,
+        request: ControlRequest,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> ControlOutcome {
+        let (control, agy_auth) = request.split();
+        let summary = match self.applied_control(worktree, control, agy_auth, worker_tx) {
+            ControlOutcome::NeedsAgyAuth => return ControlOutcome::NeedsAgyAuth,
+            ControlOutcome::Done(result) => match *result {
+                Ok(summary) => summary,
+                Err(why) => {
+                    self.say(worktree, &format!("{} refused: {why}", control.label()));
+                    return ControlOutcome::done(Err(why));
+                }
+            },
         };
         if let Some(why) = self.control_failure.take() {
             self.say(worktree, &format!("{}: {why}", control.label()));
-            return Err(why);
+            return ControlOutcome::done(Err(why));
         }
-        Ok(summary)
+        ControlOutcome::done(Ok(summary))
     }
 
     fn set_flow_limits(
@@ -879,11 +997,12 @@ impl Actor {
         &mut self,
         worktree: WorktreeId,
         control: FlowControl,
+        agy_auth: Option<AuthResolution>,
         worker_tx: &SyncSender<WorkerDone>,
-    ) -> Result<Option<api::FlowSummary>, String> {
+    ) -> ControlOutcome {
         self.read_session_file_for(worktree);
         let Some(run) = self.registry.get(worktree) else {
-            return Err("worktree has no active flow".to_owned());
+            return ControlOutcome::done(Err("worktree has no active flow".to_owned()));
         };
         let stops_the_step = matches!(control, FlowControl::Pause | FlowControl::Abort);
         let touches_execution = control != FlowControl::DismissNotice;
@@ -893,18 +1012,28 @@ impl Actor {
             _ => None,
         };
         if awaits_idle && self.opens_a_step(worktree) {
-            return Err(STEP_OPENING_REFUSAL.to_owned());
+            return ControlOutcome::done(Err(STEP_OPENING_REFUSAL.to_owned()));
         }
         if let Some(view) = held_view
             && self.step_running(view)
         {
-            return Err(format!(
+            return ControlOutcome::done(Err(format!(
                 "the step in view {view} is still running; wait for it to end, or abort the flow"
-            ));
+            )));
+        }
+        if control == FlowControl::TakeOver
+            && agy_auth.is_none()
+            && run.harness() == FlowHarness::Antigravity
+            && run.take_over_opens_agent_immediately()
+        {
+            return ControlOutcome::NeedsAgyAuth;
         }
         let before = run.phase().clone();
         let was_dirty = self.dirty;
-        let effects = self.registry.control(worktree, control, unix_now_secs())?;
+        let effects = match self.registry.control(worktree, control, unix_now_secs()) {
+            Ok(effects) => effects,
+            Err(why) => return ControlOutcome::done(Err(why)),
+        };
         if !touches_execution {
             assert!(
                 effects.is_empty(),
@@ -939,7 +1068,7 @@ impl Actor {
             if let Some(why) = persist_error {
                 self.registry.revert_dismiss_notice(worktree);
                 self.dirty = was_dirty;
-                return Err(why);
+                return ControlOutcome::done(Err(why));
             }
         }
         let moved = self
@@ -953,7 +1082,7 @@ impl Actor {
         if stops_the_step {
             self.stop_step_opening(worktree);
         }
-        self.dispatch(effects, worker_tx);
+        self.dispatch_with_take_over_auth(effects, agy_auth, worker_tx);
         if self.control_failure.is_none() {
             let now = match self.registry.summary(worktree) {
                 Some(summary) if control == FlowControl::TakeOver => {
@@ -986,10 +1115,10 @@ impl Actor {
         }
         self.settle_ended(worktree);
         self.flush_dirty();
-        Ok(self
+        ControlOutcome::done(Ok(self
             .registry
             .summary(worktree)
-            .map(|summary| summary_to_api(&summary)))
+            .map(|summary| summary_to_api(&summary))))
     }
 
     fn tell_core(&mut self, summaries: &BTreeMap<WorktreeId, FlowSummary>) {
@@ -1039,18 +1168,19 @@ impl Actor {
             Command::Control {
                 worktree,
                 folder,
-                control,
+                request,
                 answer,
             } => {
-                let result = match folder.map(|folder| self.saw(worktree, folder)) {
+                let outcome = match folder.map(|folder| self.saw(worktree, folder)) {
                     Some(Seen::Gone) => {
+                        let (control, _) = request.split();
                         let why = unknown_worktree(worktree);
                         self.say(worktree, &format!("{} refused: {why}", control.label()));
-                        Err(why)
+                        ControlOutcome::done(Err(why))
                     }
-                    Some(Seen::Known) | None => self.control_flow(worktree, control, worker_tx),
+                    Some(Seen::Known) | None => self.control_request(worktree, request, worker_tx),
                 };
-                let _ = answer.send(result);
+                let _ = answer.send(outcome);
             }
             Command::SetLimits {
                 worktree,
@@ -1419,13 +1549,22 @@ impl Actor {
     }
 
     fn dispatch(&mut self, initial: Vec<FlowEffect>, worker_tx: &SyncSender<WorkerDone>) {
+        self.dispatch_with_take_over_auth(initial, None, worker_tx);
+    }
+
+    fn dispatch_with_take_over_auth(
+        &mut self,
+        initial: Vec<FlowEffect>,
+        mut agy_auth: Option<AuthResolution>,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) {
         let mut queue = VecDeque::from(initial);
         for _ in 0..EFFECTS_DISPATCH_MAX {
             let Some(effect) = queue.pop_front() else {
                 break;
             };
             self.say_stage(effect.worktree());
-            let more = self.dispatch_one(effect, worker_tx);
+            let more = self.dispatch_one(effect, &mut agy_auth, worker_tx);
             queue.extend(more);
         }
         assert!(
@@ -1437,6 +1576,7 @@ impl Actor {
     fn dispatch_one(
         &mut self,
         effect: FlowEffect,
+        agy_auth: &mut Option<AuthResolution>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
         match effect {
@@ -1489,6 +1629,7 @@ impl Actor {
                 };
                 let opening = Opening {
                     view_name,
+                    harness,
                     replaces,
                 };
                 self.spawn_open_terminal(
@@ -1529,9 +1670,9 @@ impl Actor {
                 let step = UnattendedStep {
                     opening: Opening {
                         view_name,
+                        harness,
                         replaces,
                     },
-                    harness,
                     work,
                     limits,
                 };
@@ -1555,9 +1696,9 @@ impl Actor {
                     UnattendedStep {
                         opening: Opening {
                             view_name,
+                            harness,
                             replaces,
                         },
-                        harness,
                         work,
                         limits,
                     },
@@ -1596,8 +1737,18 @@ impl Actor {
                         after_stopping,
                     } => match ops::takeover_argv(harness, session_id.as_ref()) {
                         Ok(argv) => {
-                            let terminal = TakeOverTerminal { view_name, argv };
-                            self.open_take_over(worktree, terminal, after_stopping, worker_tx)
+                            let terminal = TakeOverTerminal {
+                                view_name,
+                                harness,
+                                argv,
+                            };
+                            self.open_take_over(
+                                worktree,
+                                terminal,
+                                after_stopping,
+                                agy_auth.take(),
+                                worker_tx,
+                            )
                         }
                         Err(why) => {
                             self.control_failure =
@@ -1827,10 +1978,10 @@ impl Actor {
     ) -> Vec<FlowEffect> {
         let UnattendedStep {
             opening,
-            harness,
             work,
             limits,
         } = plan;
+        let harness = opening.harness;
         self.cleanup_step_files(worktree);
         self.steps_opened_count = self.steps_opened_count.wrapping_add(1);
         let stamp = store::step_stamp(std::process::id(), worktree, self.steps_opened_count);
@@ -1972,10 +2123,24 @@ impl Actor {
         worktree: WorktreeId,
         terminal: TakeOverTerminal,
         after_stopping: Option<ViewId>,
+        agy_auth: Option<AuthResolution>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
         let Some(view) = after_stopping else {
-            return match self.take_over_terminal(worktree, terminal) {
+            let auth = match terminal.harness {
+                FlowHarness::Antigravity => {
+                    agy_auth.expect("paused Antigravity takeover pre-resolved auth")
+                }
+                FlowHarness::ClaudeCode | FlowHarness::Pi => {
+                    AuthResolution::Ready(AuthEnv::default())
+                }
+            };
+            let prepared = PreparedTakeOver {
+                view_name: terminal.view_name,
+                argv: terminal.argv,
+                auth,
+            };
+            return match self.take_over_terminal(worktree, prepared) {
                 Ok(()) => self.registry.handle(
                     worktree,
                     FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
@@ -2007,7 +2172,19 @@ impl Actor {
                 let waited = panics::contained(|| wait_for_step_end(&layouts, view))
                     .unwrap_or(Err("the wait for the step to end panicked".to_owned()));
                 let report = match waited {
-                    Ok(()) => WorkerReport::StepEnded(terminal),
+                    Ok(()) => {
+                        let auth = match terminal.harness {
+                            FlowHarness::Antigravity => crate::agy_auth::resolve_for_take_over(),
+                            FlowHarness::ClaudeCode | FlowHarness::Pi => {
+                                AuthResolution::Ready(AuthEnv::default())
+                            }
+                        };
+                        WorkerReport::StepEnded(PreparedTakeOver {
+                            view_name: terminal.view_name,
+                            argv: terminal.argv,
+                            auth,
+                        })
+                    }
                     Err(why) => WorkerReport::TakeOverFailed { why },
                 };
                 let done = WorkerDone {
@@ -2063,15 +2240,24 @@ impl Actor {
     fn take_over_terminal(
         &self,
         worktree: WorktreeId,
-        terminal: TakeOverTerminal,
+        prepared: PreparedTakeOver,
     ) -> Result<(), String> {
         self.still_accepts_take_over(worktree)?;
-        let TakeOverTerminal { view_name, argv } = terminal;
+        let PreparedTakeOver {
+            view_name,
+            argv,
+            auth,
+        } = prepared;
+        let (env, warning) = auth.into_take_over();
+        if let Some(why) = &warning {
+            self.say(worktree, &format!("takeover auth: {why}"));
+        }
         layouts::ask(&self.layouts, |answer| {
             layouts::Command::OpenNamedTerminal {
                 worktree,
                 name: view_name,
-                opens: Opens::Command(argv),
+                argv,
+                env,
                 replaces: None,
                 answer,
             }
@@ -2100,8 +2286,23 @@ impl Actor {
             move || {
                 let Opening {
                     view_name,
+                    harness,
                     replaces,
                 } = opening;
+                let env = match harness {
+                    FlowHarness::Antigravity => match crate::agy_auth::resolve_for_step() {
+                        Ok(env) => env,
+                        Err(why) => {
+                            if let Some(view) = replaces {
+                                close_flow_view(&layouts, view);
+                            }
+                            return FlowEvent::StepAuthFailed {
+                                why: StepSaid::folded(&why),
+                            };
+                        }
+                    },
+                    FlowHarness::ClaudeCode | FlowHarness::Pi => MuxEnv::new(),
+                };
                 let argv = match argv() {
                     Ok(argv) => argv,
                     Err(why) => {
@@ -2114,7 +2315,8 @@ impl Actor {
                 let opened = layouts::ask(&layouts, |answer| layouts::Command::OpenNamedTerminal {
                     worktree,
                     name: view_name,
-                    opens: Opens::Command(argv),
+                    argv,
+                    env,
                     replaces,
                     answer,
                 });
@@ -2320,7 +2522,7 @@ mod tests {
                     }
                     layouts::Command::OpenNamedTerminal {
                         name,
-                        opens,
+                        argv,
                         answer,
                         replaces,
                         ..
@@ -2330,9 +2532,7 @@ mod tests {
                             continue;
                         }
                         let _ = opened.send(name);
-                        if let Opens::Command(argv) = opens {
-                            let _ = opened_argv.send(argv);
-                        }
+                        let _ = opened_argv.send(argv);
                         next_view += 1;
                         let _ = answer.send(Ok(view(next_view)));
                         if let Some(replaced) = replaces {
@@ -2471,12 +2671,17 @@ mod tests {
                 Command::Control {
                     worktree: wt(1),
                     folder,
-                    control,
+                    request: ControlRequest::from_control(control),
                     answer,
                 },
                 &self.worker_tx,
             );
-            answered.try_recv().expect("a control is answered at once")
+            match answered.try_recv().expect("a control is answered at once") {
+                ControlOutcome::Done(result) => *result,
+                ControlOutcome::NeedsAgyAuth => {
+                    panic!("control_at does not pre-resolve Antigravity auth")
+                }
+            }
         }
 
         fn phase(&self) -> FlowPhase {
@@ -3644,5 +3849,98 @@ mod tests {
             "{words:?}"
         );
         assert!(!words.contains(&"--followup-file".to_owned()), "{words:?}");
+    }
+
+    #[test]
+    fn paused_agy_takeover_asks_for_auth_without_mutating_and_running_skips_pre_resolve() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(spec.name.as_str()),
+                FlowMode::Unattended,
+                FlowHarness::Antigravity,
+                FlowEntry::PullRequest,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let opened = h.open_the_step();
+        h.capture_a_session(opened);
+
+        let running_outcome = h.actor.control_request(
+            wt(1),
+            ControlRequest::TakeOver { agy_auth: None },
+            &h.worker_tx,
+        );
+        assert!(matches!(
+            running_outcome,
+            ControlOutcome::Done(ref result) if matches!(result.as_ref(), Ok(Some(_)))
+        ));
+        assert!(matches!(h.phase(), FlowPhase::StoppingForTakeOver { .. }));
+        let _waited = h.next_worker_done();
+
+        let mut paused_h = harnessed(spec.clone());
+        let folder2 = paused_h.folder_at(Revision::default());
+        paused_h
+            .actor
+            .start_flow(
+                wt(1),
+                folder2,
+                Some(spec.name.as_str()),
+                FlowMode::Unattended,
+                FlowHarness::Antigravity,
+                FlowEntry::PullRequest,
+                &paused_h.worker_tx,
+            )
+            .unwrap();
+        let step_view = paused_h.open_the_step();
+        paused_h.capture_a_session(step_view);
+        paused_h
+            .actor
+            .control_flow(wt(1), FlowControl::Pause, &paused_h.worker_tx)
+            .unwrap();
+        assert!(matches!(paused_h.phase(), FlowPhase::Paused(_)));
+
+        let first = paused_h.actor.control_request(
+            wt(1),
+            ControlRequest::TakeOver { agy_auth: None },
+            &paused_h.worker_tx,
+        );
+        assert!(matches!(first, ControlOutcome::NeedsAgyAuth));
+        assert_eq!(paused_h.takeovers_opened(), 0);
+        assert!(
+            !paused_h
+                .actor
+                .registry
+                .summary(wt(1))
+                .unwrap()
+                .status
+                .is_taken_over()
+        );
+
+        let second = paused_h.actor.control_request(
+            wt(1),
+            ControlRequest::TakeOver {
+                agy_auth: Some(AuthResolution::Ready(AuthEnv::default())),
+            },
+            &paused_h.worker_tx,
+        );
+        assert!(matches!(
+            second,
+            ControlOutcome::Done(ref result) if matches!(result.as_ref(), Ok(Some(_)))
+        ));
+        assert_eq!(paused_h.takeovers_opened(), 1);
+        assert!(
+            paused_h
+                .actor
+                .registry
+                .summary(wt(1))
+                .unwrap()
+                .status
+                .is_taken_over()
+        );
     }
 }

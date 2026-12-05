@@ -288,8 +288,17 @@ pub fn run_prefix(command: &mut Command, limit: Duration, most: u64) -> io::Resu
 }
 
 pub fn run_alone(command: &mut Command, limit: Duration) -> io::Result<Ran> {
+    run_alone_up_to(command, limit, SAID_MAX)
+}
+
+pub fn run_alone_up_to(command: &mut Command, limit: Duration, most: u64) -> io::Result<Ran> {
+    assert!(most > 0, "stdout byte cap must be positive");
     let kills = Kills::Group;
-    let (ran, _) = running_always(command, limit, kills, Stdio::null(), FIRST)?;
+    let keeps = Keeps::First {
+        most,
+        over: io::ErrorKind::FileTooLarge,
+    };
+    let (ran, _) = running_always(command, limit, kills, Stdio::null(), keeps)?;
     Ok(ran)
 }
 

@@ -841,3 +841,34 @@ fn osc_52_copies_reach_every_viewer_showing_the_terminal() {
         );
     });
 }
+
+#[test]
+fn direct_command_receives_opens_env_variables() {
+    run(async {
+        let server = Server::start().await;
+        let mut mux = server.client().await;
+        let mut opens = script(
+            "printf 'key=%s base=%s\\n' \"$GEMINI_API_KEY\" \"$GOOGLE_GEMINI_BASE_URL\"",
+            api::Ends::Holds,
+        );
+        let Some(api::opens::Launch::Direct(direct)) = opens.launch.as_mut() else {
+            panic!("script opens direct");
+        };
+        direct.env = vec![
+            api::EnvVar {
+                name: "GEMINI_API_KEY".to_owned(),
+                value: "mux-passed-key".to_owned(),
+            },
+            api::EnvVar {
+                name: "GOOGLE_GEMINI_BASE_URL".to_owned(),
+                value: "http://127.0.0.1:4321".to_owned(),
+            },
+        ];
+        let key = new_terminal(&mut mux, opens, b"e", size(80, 4)).await;
+        let mut viewer = Viewer::new(&mut mux).await;
+        viewer.show(&[key]).await;
+        viewer
+            .until_row(key.id, "key=mux-passed-key base=http://127.0.0.1:4321")
+            .await;
+    });
+}

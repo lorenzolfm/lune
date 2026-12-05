@@ -133,11 +133,16 @@ fn corpus() -> Vec<Vec<u8>> {
         api::NewTerminalRequest {
             opens: Some(api::Opens {
                 cwd: "/tmp".to_owned(),
-                program: Some(api::Program {
-                    argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()],
-                }),
-                ends: api::Ends::Holds.into(),
-                resume_in_shell: None,
+                launch: Some(api::opens::Launch::Direct(api::opens::Direct {
+                    program: Some(api::Program {
+                        argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()],
+                    }),
+                    ends: api::Ends::Holds.into(),
+                    env: vec![api::EnvVar {
+                        name: "LUNE_FUZZ_VAR".to_owned(),
+                        value: "ok".to_owned(),
+                    }],
+                })),
             }),
             tag: b"work".to_vec(),
             size: Some(valid_size()),
@@ -145,14 +150,14 @@ fn corpus() -> Vec<Vec<u8>> {
         api::NewTerminalRequest {
             opens: Some(api::Opens {
                 cwd: "/tmp".to_owned(),
-                program: None,
-                ends: api::Ends::Unspecified.into(),
-                resume_in_shell: Some(api::opens::ResumeInShell {
-                    shell: "/bin/bash".to_owned(),
-                    argv: Some(api::Program {
-                        argv: vec!["nvim".to_owned(), "src/lib.rs".to_owned()],
-                    }),
-                }),
+                launch: Some(api::opens::Launch::ResumeInShell(
+                    api::opens::ResumeInShell {
+                        shell: "/bin/bash".to_owned(),
+                        argv: Some(api::Program {
+                            argv: vec!["nvim".to_owned(), "src/lib.rs".to_owned()],
+                        }),
+                    },
+                )),
             }),
             tag: b"resume".to_vec(),
             size: Some(valid_size()),
@@ -320,13 +325,24 @@ fn assert_opens_bounds(opens: &Opens, wire_len: usize) {
     assert!(Path::new(opens.cwd.as_str()).is_absolute());
     assert!(opens.cwd.as_str().len() <= wire_len);
     match &opens.launch {
-        Launch::Direct { program, .. } => {
+        Launch::Direct { program, env, .. } => {
             assert_ne!(program.program(), "");
             assert!(!program.program().contains('\0'));
             let mut bytes = program.program().len();
             for arg in program.args() {
                 assert!(!arg.contains('\0'));
                 bytes += arg.len();
+            }
+            assert!(env.len() <= crate::asked::ENV_VARS_MAX);
+            for entry in env {
+                assert_ne!(entry.name(), "");
+                assert!(!entry.name().contains('\0'));
+                assert!(!entry.name().contains('='));
+                assert!(!lune_protocol::env::MUX_RESERVED_ENV_NAMES.contains(&entry.name()));
+                assert!(!entry.value().contains('\0'));
+                assert!(entry.name().len() <= crate::asked::ENV_NAME_BYTES_MAX);
+                assert!(entry.value().len() <= crate::asked::ENV_VALUE_BYTES_MAX);
+                bytes += entry.name().len() + entry.value().len();
             }
             assert!(bytes <= wire_len);
             assert!(bytes <= MESSAGE_BYTES_MAX);
