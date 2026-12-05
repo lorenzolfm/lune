@@ -1170,6 +1170,7 @@ enum Row {
         name: String,
         away: Option<Away>,
         heads: Heads,
+        gap: bool,
     },
     Project {
         machine: Machine,
@@ -1489,8 +1490,9 @@ impl Row {
 
     fn gap(&self) -> usize {
         match self {
+            Row::Machine { gap, .. } => usize::from(*gap),
             Row::Project { .. } | Row::Making { .. } => 1,
-            Row::Machine { .. } | Row::Worktree { .. } | Row::View { .. } => 0,
+            Row::Worktree { .. } | Row::View { .. } => 0,
         }
     }
 
@@ -5427,6 +5429,7 @@ impl SidebarState {
                         name,
                         away,
                         heads: Heads::Nothing,
+                        gap: !rows.is_empty(),
                     });
                 }
                 continue;
@@ -5746,6 +5749,7 @@ impl SidebarState {
                 name,
                 away,
                 heads,
+                gap: !rows.is_empty(),
             });
             rows.append(&mut machine_rows);
         }
@@ -5763,6 +5767,12 @@ impl SidebarState {
         assert!(
             rows.len() <= ROWS_MAX,
             "sidebar rows stay within their upper bound"
+        );
+        assert!(
+            rows.iter().enumerate().all(|(index, row)| {
+                !matches!(row, Row::Machine { gap, .. } if *gap != (index > 0))
+            }),
+            "every machine after the first has a blank line above it, and the first has none"
         );
         if let Some(kin) = self.kin_of_gone(&rows) {
             self.lit = Some(Lit::On(kin));
@@ -5874,6 +5884,7 @@ impl SidebarState {
                 name,
                 away,
                 heads,
+                ..
             } => (of == machine).then_some((name.as_str(), away.as_ref(), *heads)),
             Row::Project { .. } | Row::Worktree { .. } | Row::View { .. } | Row::Making { .. } => {
                 None
@@ -10279,6 +10290,7 @@ fn row_lines(row: &Row, width: usize, spinner_frame: SpinnerFrame, now: SystemTi
             name,
             away,
             heads: Heads::Nothing,
+            ..
         } => {
             let (word, since) = away.as_ref().map_or((NO_PROJECTS, None), Away::said);
             let age = since.map_or_default(|since| age(since, now));
@@ -12264,25 +12276,27 @@ mod tests {
             remote("pi", Reached::Reaching(())),
         ];
         sidebar.hear(host);
-        let lines = screen(&mut sidebar, false, 32, 13);
+        let lines = screen(&mut sidebar, false, 32, 15);
         assert_eq!(
-            lines[2..13],
+            lines[2..15],
             [
                 " ▾ \u{f108} MAC",
                 "",
                 " ● here",
                 "  ▾ Tab #1",
                 "     \u{e795} w/a",
+                "",
                 " ▾ \u{f108} NIXOS · unreachable    1m",
                 "",
                 " ● main",
                 "  ▾ fix",
                 "     \u{e795} w/b",
+                "",
                 " ▸ \u{f108} PI · reaching…",
             ]
         );
-        let buffer = drawn(&mut sidebar, false, 32, 13);
-        assert_eq!([buffer[(10, 7)].fg, buffer[(13, 7)].fg], [ERROR, ERROR]);
+        let buffer = drawn(&mut sidebar, false, 32, 15);
+        assert_eq!([buffer[(10, 8)].fg, buffer[(13, 8)].fg], [ERROR, ERROR]);
         sidebar.focus(Keys::Sidebar, test_wall());
         let why = "it ended before it reached luned (exit status: 255)";
         let said = format!("nixos: {why}; ssh said \"ssh: Could not resolve hostname vps\"");
@@ -12652,9 +12666,10 @@ mod tests {
             let lines = screen(&mut sidebar, false, 80, 9);
             let rows = [
                 " ▸ \u{f108} MAC · no projects",
+                "",
                 " ▸ \u{f108} NIXOS · no projects",
             ];
-            assert_eq!(lines[2..4], rows);
+            assert_eq!(lines[2..5], rows);
             assert_eq!(lines[7], format!(" luned's projects: {why}"));
             assert_eq!(lines[8], format!(" nixos's projects: {why}"));
         }
@@ -16384,7 +16399,9 @@ mod tests {
 
     #[test]
     fn a_scrolled_sidebar_draws_the_lines_a_tall_one_draws_below_its_top() {
-        for mut sidebar in [two_sessions(), pulls()] {
+        let mut with_machines = fresh();
+        with_machines.hear(machines());
+        for mut sidebar in [two_sessions(), pulls(), with_machines] {
             sidebar.focus(Keys::Terminal, test_wall());
             let tall = Rect::new(0, 0, 32, 64);
             let mut whole = Buffer::empty(tall);
@@ -20098,7 +20115,7 @@ mod tests {
             (6, 7, format!("{long} !246")),
             (7, 7, long.to_owned()),
             (
-                8,
+                9,
                 5,
                 "me@a-host-too-long-for-the-sidebar · unreachable 1m".to_owned(),
             ),
@@ -20242,7 +20259,7 @@ mod tests {
         let mut sidebar = fresh();
         sidebar.hear(machines());
         assert_eq!(
-            screen(&mut sidebar, false, 32, 14),
+            screen(&mut sidebar, false, 32, 17),
             [
                 " ☾ lune  2 projects         ●1",
                 "",
@@ -20251,18 +20268,87 @@ mod tests {
                 " ● main",
                 "  ▾ Tab #1",
                 "     \u{e795} w/a",
+                "",
                 " ▾ \u{f108} NIXOS                  ●1",
                 "",
                 " ● main                     ●1",
                 "  ▾ Tab #1                  ●1",
                 "   ● \u{ec82} fix                  1m",
+                "",
                 " ▸ \u{f108} ME@VPS · unreachable   1m",
+                "",
                 " ▸ \u{f108} PI · reaching…",
             ]
         );
-        let buffer = drawn(&mut sidebar, false, 32, 14);
+        let buffer = drawn(&mut sidebar, false, 32, 17);
         let dim = |y: u16| buffer[(3, y)].modifier.contains(Modifier::DIM);
-        assert_eq!((dim(7), dim(12)), (false, true));
+        assert_eq!((dim(8), dim(14)), (false, true));
+    }
+
+    #[test]
+    fn the_blank_line_above_a_machine_is_no_row_s() {
+        let mut sidebar = fresh();
+        sidebar.hear(machines());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let area = Rect::new(0, 0, 32, 28);
+        let nixos_machine = Machine::Remote(nixos());
+        let vps = Machine::Remote("me@vps".parse().unwrap());
+        let mac_view = Spot::Local(view_of("main", 10, 1));
+        let nixos_project = Spot::Remote(nixos(), Place::Session(listed("main", 20)));
+        let nixos_view = Spot::Remote(nixos(), view_of("main", 20, 1));
+
+        sidebar.light(mac_view.clone());
+        let lines = screen(&mut sidebar, true, area.width, area.height);
+        assert_eq!(
+            lines[6..9],
+            [
+                "     \u{e795} w/a",
+                "",
+                " ▾ \u{f108} NIXOS                  ●1"
+            ]
+        );
+        for column in [1, 10] {
+            assert_eq!(
+                click(&mut sidebar, column, 7, area),
+                Asked::Take,
+                "{column}"
+            );
+            assert!(!sidebar.folds.contains(Fold::Machine(&nixos_machine)));
+            assert_eq!(sidebar.lit_spot(), Some(&mac_view));
+        }
+        let down = mouse(MouseEventKind::Down(MouseButton::Left), 10, 7);
+        sidebar.mouse_rows(down, area, test_wall());
+        let drag = mouse(MouseEventKind::Drag(MouseButton::Left), 10, 4);
+        assert_eq!(sidebar.mouse_rows(drag, area, test_wall()), Asked::Nothing);
+        sidebar.let_go();
+
+        type_in(&mut sidebar, "j");
+        assert_eq!(sidebar.lit_spot(), Some(&nixos_project));
+        type_in(&mut sidebar, "k");
+        assert_eq!(sidebar.lit_spot(), Some(&mac_view));
+
+        sidebar.light(nixos_view.clone());
+        type_in(&mut sidebar, "j");
+        assert_eq!(sidebar.lit_spot(), Some(&Spot::Machine(vps.clone())));
+        let buffer = drawn(&mut sidebar, true, area.width, area.height);
+        assert_eq!(buffer[(1, 14)].bg, LIT);
+        assert_ne!(buffer[(1, 13)].bg, LIT);
+        assert_ne!(buffer[(1, 13)].bg, RESTING);
+        type_in(&mut sidebar, "k");
+        assert_eq!(sidebar.lit_spot(), Some(&nixos_view));
+
+        sidebar.edit(|state| {
+            let _ = state.folds.set(Fold::Machine(&nixos_machine), true);
+            state.rebuild(test_wall());
+        });
+        sidebar.light(mac_view.clone());
+        type_in(&mut sidebar, "j");
+        assert_eq!(sidebar.lit_spot(), Some(&Spot::Machine(nixos_machine)));
+        let buffer = drawn(&mut sidebar, true, area.width, area.height);
+        assert_eq!(buffer[(1, 8)].bg, LIT);
+        assert_ne!(buffer[(1, 7)].bg, LIT);
+        type_in(&mut sidebar, "k");
+        assert_eq!(sidebar.lit_spot(), Some(&mac_view));
     }
 
     #[test]
@@ -20286,11 +20372,14 @@ mod tests {
             " ● main",
             "  ▾ Tab #1",
             "     \u{e795} w/a",
+            "",
             " ▸ \u{f108} NIXOS                  ●1",
+            "",
             " ▸ \u{f108} ME@VPS · unreachable   1m",
+            "",
             " ▸ \u{f108} PI · reaching…",
         ];
-        assert_eq!(screen(&mut sidebar, false, 32, 14)[2..10], folded);
+        assert_eq!(screen(&mut sidebar, false, 32, 14)[2..13], folded);
         assert!(
             sidebar.row_of(&project).is_none(),
             "its projects go with it"
@@ -20305,13 +20394,14 @@ mod tests {
         assert_eq!(sidebar.key(&enter, moment(160_000)), Asked::Nothing);
         assert!(sidebar.folds.contains(Fold::Machine(&nixos_machine)));
         let area = Rect::new(0, 0, 32, 14);
-        assert_eq!(click(&mut sidebar, 20, 7, area), Asked::Take);
+        assert_eq!(click(&mut sidebar, 20, 8, area), Asked::Take);
         assert!(!sidebar.folds.contains(Fold::Machine(&nixos_machine)));
         assert_eq!(click(&mut sidebar, 20, 2, area), Asked::Take);
         assert!(sidebar.folds.contains(Fold::Machine(&Machine::Local)));
         let lines = screen(&mut sidebar, false, 32, 14);
         assert_eq!(lines[2], " ▸ \u{f108} MAC");
-        assert_eq!(lines[3], " ▾ \u{f108} NIXOS                  ●1");
+        assert_eq!(lines[3], "");
+        assert_eq!(lines[4], " ▾ \u{f108} NIXOS                  ●1");
 
         let vps = Machine::Remote("me@vps".parse().unwrap());
         sidebar.light(Spot::Machine(vps.clone()));
@@ -20349,7 +20439,8 @@ mod tests {
         sidebar.hear(machines());
         let lines = screen(&mut sidebar, false, 32, 14);
         assert_eq!(lines[2], " ▾ \u{f108} MAC");
-        assert_eq!(lines[7], " ▾ \u{f108} NIXOS                  ●1");
+        assert_eq!(lines[7], "");
+        assert_eq!(lines[8], " ▾ \u{f108} NIXOS                  ●1");
     }
 
     #[test]
@@ -20698,12 +20789,12 @@ mod tests {
         assert!(sidebar.open().is_none());
 
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[11], "  •✓ \u{ec82} fix                  1m");
-        assert_eq!(click(&mut sidebar, 10, 11, area), there);
+        assert_eq!(lines[12], "  •✓ \u{ec82} fix                  1m");
+        assert_eq!(click(&mut sidebar, 10, 12, area), there);
 
         type_in(&mut sidebar, "u");
         let lines = screen(&mut sidebar, true, area.width, area.height);
-        assert_eq!(lines[11], "   ✓ \u{ec82} fix                  1m");
+        assert_eq!(lines[12], "   ✓ \u{ec82} fix                  1m");
 
         assert_eq!(
             sidebar.paste("https://github.com/lorenzolfm/lune/pull/5", test_wall()),
@@ -21221,8 +21312,8 @@ mod tests {
         let mut host = machines();
         host.remotes[1] = remote("me@mac", Reached::Here(()));
         sidebar.hear(host);
-        let lines = screen(&mut sidebar, false, 32, 14);
-        assert_eq!(lines[12], " ▸ \u{f108} ME@MAC · this machine", "{lines:?}");
+        let lines = screen(&mut sidebar, false, 32, 16);
+        assert_eq!(lines[14], " ▸ \u{f108} ME@MAC · this machine", "{lines:?}");
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar.light(Spot::Machine(Machine::Remote("me@mac".parse().unwrap())));
         let said = format!("me@mac: {}", luned::THIS_MACHINE);
@@ -21768,12 +21859,12 @@ mod tests {
         sidebar.hear(machines_with(vec![notes], vec![old, lab]));
         type_in(&mut sidebar, "/quartz");
         let (rows, lit) = drawn_rows(&mut sidebar);
-        assert_eq!(rows.len(), 14, "{rows:?}");
+        assert_eq!(rows.len(), 15, "{rows:?}");
         assert!(
-            rows[12].ends_with(" quartz") && rows[13].ends_with(" quill"),
+            rows[13].ends_with(" quartz") && rows[14].ends_with(" quill"),
             "{rows:?}"
         );
-        assert_eq!(lit, [10, 12], "the view and its worktree: {rows:?}");
+        assert_eq!(lit, [11, 13], "the view and its worktree: {rows:?}");
         let quartz = Spot::on(&Machine::Remote(nixos()), view_of("quartz lab", 40, 2));
         assert_eq!(sidebar.lit_spot(), Some(&quartz));
     }
@@ -21789,10 +21880,12 @@ mod tests {
         });
         let lines = screen(&mut sidebar, false, 32, 8);
         assert_eq!(
-            lines[HEADER..HEADER + 3],
+            lines[HEADER..HEADER + 5],
             [
                 " ▸ \u{f108} Mac-176357… · no projects",
+                "",
                 " ▸ \u{f108} LORENZO@NIXOS · unrea… 1m",
+                "",
                 " ▸ \u{f108} ME@VPS-FRANKFURT · un… 1m",
             ]
         );
@@ -21814,12 +21907,12 @@ mod tests {
                 ..host(Vec::new(), Vec::new())
             }
         };
-        let row = |sidebar: &mut Sidebar| screen(sidebar, false, 32, 9)[7].clone();
+        let row = |sidebar: &mut Sidebar| screen(sidebar, false, 32, 10)[8].clone();
         let seen = "   ✓ \u{ec82} fix                  1m";
         let new = "  •✓ \u{ec82} fix                  1m";
         sidebar.hear(reached(true));
         assert_eq!(row(&mut sidebar), new);
-        let empty = screen(&mut sidebar, false, 32, 9)[2].clone();
+        let empty = screen(&mut sidebar, false, 32, 10)[2].clone();
         assert_eq!(
             empty, " ▸ \u{f108} MAC · no projects",
             "a machine with none is one row"
