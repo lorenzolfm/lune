@@ -67,7 +67,7 @@ pub struct ProjectInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PullRequestInfo {
     pub number: PullNumber,
-    pub link: Option<PageLink>,
+    pub link: Option<Link>,
     pub colour: Color,
     pub verdict: Option<Verdict>,
     pub conflicting: bool,
@@ -796,7 +796,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         let width =
             NonZeroUsize::new(end - start).expect("a pull request number has positive width");
         if let Some(link) = &pr.link {
-            link_spots.pull_request = Some(LinkSpot::new(start, width, link.clone()));
+            link_spots.pull_request = Some(LinkSpot::new(start, width, link.clone().into()));
         }
         if policy.tier().show_pr_marks() {
             if let Some(verdict) = pr.verdict {
@@ -1293,8 +1293,7 @@ mod tests {
                 changed: Some(Changed::new(12, 3).unwrap()),
                 pull_request: Some(PullRequestInfo {
                     number: PullNumber::of(334).unwrap(),
-                    link: Link::parse("https://github.com/lorenzolfm/lune/pull/334")
-                        .map(PageLink::GitHub),
+                    link: Link::parse("https://github.com/lorenzolfm/lune/pull/334"),
                     colour: moonlight::GREEN,
                     verdict: Some(Verdict::Passing),
                     conflicting: false,

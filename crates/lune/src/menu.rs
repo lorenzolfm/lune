@@ -581,13 +581,18 @@ impl LinkKind {
                 _ => Ok(PullTarget::Work(Work::Link(link))),
             };
         }
-        if let Some(linear) = Linear::parse(trimmed, from.clone()) {
+        if let Some(page) = lune_protocol::linear::LinearIssuePage::parse_link(trimmed) {
             return match self {
                 LinkKind::Review => {
                     Err("that is an issue link: paste a pull request link".to_owned())
                 }
                 LinkKind::Ship | LinkKind::Tackle | LinkKind::Worktree => {
-                    Ok(PullTarget::Work(Work::Linear(linear)))
+                    let dir = from.ok_or_else(|| {
+                        format!(
+                            "no repository in context for {page}: select a project or worktree first"
+                        )
+                    })?;
+                    Ok(PullTarget::Work(Work::Linear(Linear::new(page, dir))))
                 }
             };
         }
@@ -8724,17 +8729,23 @@ mod tests {
     fn a_linear_issue_link_works_in_from_link_prompts_and_starts_tackle_or_ship() {
         let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
         let url = "https://linear.app/acme/issue/ENG-123/fix-login";
-        let expected =
-            PullTarget::Work(Work::Linear(Linear::parse(url, Some(dir.clone())).unwrap()));
+        let expected = PullTarget::Work(Work::Linear(Linear::parse(url, dir.clone()).unwrap()));
         for kind in [LinkKind::Ship, LinkKind::Tackle, LinkKind::Worktree] {
             assert_eq!(kind.parse(url, Some(dir.clone())), Ok(expected.clone()));
+            assert_eq!(
+                kind.parse(url, None),
+                Err(
+                    "no repository in context for acme/ENG-123: select a project or worktree first"
+                        .to_owned()
+                )
+            );
         }
         assert_eq!(
             LinkKind::Review.parse(url, Some(dir.clone())),
             Err("that is an issue link: paste a pull request link".to_owned())
         );
 
-        let work = Work::Linear(Linear::parse(url, Some(dir)).unwrap());
+        let work = Work::Linear(Linear::parse(url, dir).unwrap());
         assert_eq!(whence(&work), "acme");
         assert_eq!(
             Pull::offered(&work),

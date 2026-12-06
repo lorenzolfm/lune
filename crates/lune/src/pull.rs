@@ -479,7 +479,7 @@ mod tests {
     #[test]
     fn a_linear_issue_goes_to_no_other_machine() {
         let linear = Work::Linear(
-            links::Linear::parse("https://linear.app/acme/issue/ENG-123", None).unwrap(),
+            links::Linear::parse("https://linear.app/acme/issue/ENG-123", directory("/m")).unwrap(),
         );
         let others = vec![remote(far(), vec![view(7, "/f")])];
         let (found, asked) = asking(&linear, others, |_| nowhere());

@@ -675,4 +675,35 @@ fn a_linear_issue_starts_in_a_worktree_named_after_its_key_with_an_agent_on_it()
         host.gh.issue_states_asked().is_empty(),
         "gh issue view is never called for a Linear issue"
     );
+
+    let collision = started(
+        host,
+        &clone.join("main"),
+        "https://linear.app/beta/issue/ENG-123/other-workspace",
+        &[],
+    );
+    assert!(
+        !collision.status.success(),
+        "a different workspace sharing key ENG-123 must not overwrite acme/ENG-123"
+    );
+    let stderr = String::from_utf8_lossy(&collision.stderr);
+    assert!(
+        stderr.contains("branch eng-123 already works on") && stderr.contains(canonical),
+        "{stderr}"
+    );
+    let mut still_kept = std::process::Command::new("git");
+    still_kept
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let still_kept = still_kept
+        .arg("-C")
+        .arg(&bare)
+        .args(["config", "--local", "--get", key])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(still_kept.stdout).unwrap().trim_end(),
+        canonical,
+        "existing stored issue is untouched after collision refusal"
+    );
 }

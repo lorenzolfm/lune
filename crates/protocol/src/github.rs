@@ -786,6 +786,14 @@ impl IssueState {
             IssueState::Closed => v1::IssueState::Closed,
         }
     }
+
+    fn of_api(said: i32) -> Option<IssueState> {
+        match v1::IssueState::try_from(said).ok()? {
+            v1::IssueState::Unspecified => None,
+            v1::IssueState::Open => Some(IssueState::Open),
+            v1::IssueState::Closed => Some(IssueState::Closed),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -865,40 +873,66 @@ impl Issue {
 
     #[must_use]
     pub fn to_api(&self, dir: &str) -> v1::Issue {
-        let (url, state) = match &self.kind {
-            IssueKind::GitHub { page, state } => (page.url().to_owned(), state.to_api()),
-            IssueKind::Linear(page) => (page.url().to_owned(), v1::IssueState::Linked),
+        let (url, state, kind) = match &self.kind {
+            IssueKind::GitHub { page, state } => {
+                let url = page.url().to_owned();
+                let state = state.to_api();
+                assert_ne!(url, "");
+                assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
+                assert_ne!(state, v1::IssueState::Unspecified);
+                let kind = v1::issue::Kind::Github(v1::issue::GitHub {
+                    url: url.clone(),
+                    state: state.into(),
+                });
+                (url, state, kind)
+            }
+            IssueKind::Linear(page) => {
+                let url = page.url().to_owned();
+                assert_ne!(url, "");
+                assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
+                let kind = v1::issue::Kind::Linear(v1::issue::Linear { url });
+                (String::new(), v1::IssueState::Unspecified, kind)
+            }
         };
-        assert_ne!(url, "");
-        assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
-        assert_ne!(state, v1::IssueState::Unspecified);
         v1::Issue {
             dir: dir.to_owned(),
             url,
             state: state.into(),
             others: self.others.get(),
+            kind: Some(kind),
         }
     }
 
     #[must_use]
     pub fn of_api(issue: &v1::Issue) -> Option<Self> {
-        let page = IssuePage::parse(&issue.url).ok()?;
-        let state = v1::IssueState::try_from(issue.state).ok()?;
-        let kind = match (page, state) {
-            (IssuePage::GitHub(page), v1::IssueState::Open) => IssueKind::GitHub {
-                page,
-                state: IssueState::Open,
-            },
-            (IssuePage::GitHub(page), v1::IssueState::Closed) => IssueKind::GitHub {
-                page,
-                state: IssueState::Closed,
-            },
-            (IssuePage::Linear(page), v1::IssueState::Linked) => IssueKind::Linear(page),
-            (IssuePage::GitHub(_), v1::IssueState::Unspecified | v1::IssueState::Linked)
-            | (
-                IssuePage::Linear(_),
-                v1::IssueState::Unspecified | v1::IssueState::Open | v1::IssueState::Closed,
-            ) => return None,
+        let legacy_state = v1::IssueState::try_from(issue.state).ok()?;
+        let kind = match &issue.kind {
+            Some(v1::issue::Kind::Github(github)) => {
+                let page = GitHubIssuePage::parse(&github.url).ok()?;
+                let state = IssueState::of_api(github.state)?;
+                if !issue.url.is_empty() && issue.url != github.url {
+                    return None;
+                }
+                if legacy_state != v1::IssueState::Unspecified && legacy_state != state.to_api() {
+                    return None;
+                }
+                IssueKind::GitHub { page, state }
+            }
+            Some(v1::issue::Kind::Linear(linear)) => {
+                if !issue.url.is_empty() && issue.url != linear.url {
+                    return None;
+                }
+                if legacy_state != v1::IssueState::Unspecified {
+                    return None;
+                }
+                let page = LinearIssuePage::parse(&linear.url).ok()?;
+                IssueKind::Linear(page)
+            }
+            None => {
+                let page = GitHubIssuePage::parse(&issue.url).ok()?;
+                let state = IssueState::of_api(issue.state)?;
+                IssueKind::GitHub { page, state }
+            }
         };
         Some(Issue {
             kind,
@@ -1388,29 +1422,65 @@ mod tests {
             let issue = Issue::github(page.clone(), state, Others::new(others).unwrap());
             let told = issue.to_api("/w/issue-299");
             assert_eq!(told.dir, "/w/issue-299");
-            assert_eq!(Issue::of_api(&told), Some(issue));
+            assert_eq!(
+                told.kind,
+                Some(v1::issue::Kind::Github(v1::issue::GitHub {
+                    url: page.url().to_owned(),
+                    state: state.to_api().into(),
+                }))
+            );
+            assert_eq!(Issue::of_api(&told), Some(issue.clone()));
+            let legacy_only = v1::Issue {
+                kind: None,
+                ..told.clone()
+            };
+            assert_eq!(
+                Issue::of_api(&legacy_only),
+                Some(issue.clone()),
+                "legacy GitHub wire format without kind still decodes"
+            );
+            let kind_only = v1::Issue {
+                url: String::new(),
+                state: v1::IssueState::Unspecified.into(),
+                ..told.clone()
+            };
+            assert_eq!(
+                Issue::of_api(&kind_only),
+                Some(issue),
+                "GitHub kind decodes without legacy fields"
+            );
         }
         let unsaid = v1::Issue {
             dir: "/w/issue-299".to_owned(),
             url: page.url().to_owned(),
             state: v1::IssueState::Unspecified.into(),
             others: 0,
+            kind: None,
         };
         assert_eq!(Issue::of_api(&unsaid), None, "an issue in no state");
-        let linked_github = v1::Issue {
-            state: v1::IssueState::Linked.into(),
-            ..unsaid.clone()
-        };
-        assert_eq!(
-            Issue::of_api(&linked_github),
-            None,
-            "a GitHub issue is never linked without state"
-        );
         let unknown = v1::Issue { state: 7, ..unsaid };
         assert_eq!(
             Issue::of_api(&unknown),
             None,
             "an issue in a state not known"
+        );
+        let mismatched_github = v1::Issue {
+            state: v1::IssueState::Closed.into(),
+            ..Issue::github(page.clone(), IssueState::Open, Others::NONE).to_api("/w/issue-299")
+        };
+        assert_eq!(
+            Issue::of_api(&mismatched_github),
+            None,
+            "disagreeing legacy state and kind state are rejected"
+        );
+        let mismatched_url = v1::Issue {
+            url: "https://github.com/owner/repo/issues/300".to_owned(),
+            ..Issue::github(page, IssueState::Open, Others::NONE).to_api("/w/issue-299")
+        };
+        assert_eq!(
+            Issue::of_api(&mismatched_url),
+            None,
+            "disagreeing legacy url and kind url are rejected"
         );
         let most = v1::Issue {
             state: v1::IssueState::Open.into(),
@@ -1431,14 +1501,16 @@ mod tests {
         let linked = Issue::linear(linear.clone(), Others::new(1).unwrap());
         let told = linked.to_api("/w/eng-123");
         assert_eq!(told.dir, "/w/eng-123");
-        assert_eq!(told.url, "https://linear.app/acme/issue/ENG-123");
-        assert_eq!(told.state, i32::from(v1::IssueState::Linked));
+        assert_eq!(told.url, "");
+        assert_eq!(told.state, i32::from(v1::IssueState::Unspecified));
+        assert_eq!(
+            told.kind,
+            Some(v1::issue::Kind::Linear(v1::issue::Linear {
+                url: linear.url().to_owned(),
+            }))
+        );
         assert_eq!(Issue::of_api(&told), Some(linked));
-        for illegal in [
-            v1::IssueState::Unspecified,
-            v1::IssueState::Open,
-            v1::IssueState::Closed,
-        ] {
+        for illegal in [v1::IssueState::Open, v1::IssueState::Closed] {
             let bad = v1::Issue {
                 state: illegal.into(),
                 ..told.clone()
@@ -1446,9 +1518,25 @@ mod tests {
             assert_eq!(
                 Issue::of_api(&bad),
                 None,
-                "a Linear issue rejects state {illegal:?}"
+                "a Linear issue rejects legacy state {illegal:?}"
             );
         }
+        let linear_wrong_url = v1::Issue {
+            url: "https://linear.app/acme/issue/ENG-999".to_owned(),
+            ..told.clone()
+        };
+        assert_eq!(Issue::of_api(&linear_wrong_url), None);
+        let legacy_linear = v1::Issue {
+            url: linear.url().to_owned(),
+            state: v1::IssueState::Open.into(),
+            kind: None,
+            ..told
+        };
+        assert_eq!(
+            Issue::of_api(&legacy_linear),
+            None,
+            "a Linear issue without kind is rejected"
+        );
     }
 
     #[test]

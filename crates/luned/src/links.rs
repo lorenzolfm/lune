@@ -180,16 +180,16 @@ impl Link {
         self.number.number()
     }
 
-    fn branch(&self) -> Option<String> {
+    fn branch(&self) -> Option<Branch> {
         match self.number {
             WorkNumber::Pull(_) => None,
-            WorkNumber::Issue(number) => Some(format!("issue-{}", number.get())),
+            WorkNumber::Issue(number) => Some(Branch(format!("issue-{}", number.get()))),
         }
     }
 
     fn wt(&self) -> Of {
         match self.branch() {
-            Some(branch) => Of::Branch(Branch(branch)),
+            Some(branch) => Of::Branch(branch),
             None => Of::Pull(self.clone()),
         }
     }
@@ -337,17 +337,17 @@ impl From<LinearIssuePage> for PageLink {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linear {
     page: LinearIssuePage,
-    from: Option<Directory>,
+    from: Directory,
 }
 
 impl Linear {
     #[must_use]
-    pub fn new(page: LinearIssuePage, from: Option<Directory>) -> Linear {
+    pub fn new(page: LinearIssuePage, from: Directory) -> Linear {
         Linear { page, from }
     }
 
     #[must_use]
-    pub fn parse(text: &str, from: Option<Directory>) -> Option<Linear> {
+    pub fn parse(text: &str, from: Directory) -> Option<Linear> {
         LinearIssuePage::parse_link(text).map(|page| Linear { page, from })
     }
 
@@ -371,15 +371,12 @@ impl Linear {
         self.page.key().to_string()
     }
 
-    fn branch(&self) -> String {
-        self.page.branch()
+    fn branch(&self) -> Branch {
+        Branch(self.page.branch())
     }
 
     fn repository(&self) -> Result<String, String> {
-        let from = self
-            .from
-            .as_ref()
-            .ok_or("the row highlighted works in no directory to go by")?;
+        let from = &self.from;
         match git::common_within(from.as_str(), ANSWER) {
             Common::Of(_) => Ok(from.to_string()),
             Common::NoRepository => {
@@ -553,7 +550,10 @@ impl Work {
     pub fn parse_in(text: &str, from: WorkFrom) -> Option<Work> {
         Link::parse(text)
             .map(Work::Link)
-            .or_else(|| Linear::parse(text, from.linear).map(Work::Linear))
+            .or_else(|| {
+                let linear_from = from.linear?;
+                Linear::parse(text, linear_from).map(Work::Linear)
+            })
             .or_else(|| File::parse(text, from.file).map(Work::File))
     }
 
@@ -568,8 +568,8 @@ impl Work {
 
     fn branch(&self) -> Option<String> {
         match self {
-            Work::Link(link) => link.branch(),
-            Work::Linear(linear) => Some(linear.branch()),
+            Work::Link(link) => link.branch().map(|branch| branch.0),
+            Work::Linear(linear) => Some(linear.branch().0),
             Work::File(file) => Some(file.branch()),
         }
     }
@@ -1035,8 +1035,7 @@ impl Pasted {
                 })?)
             }
             Some(paste_request::Work::Linear(AskedLinear { url, from })) => {
-                let from = from.map(Directory::parse).transpose();
-                let from = from.map_err(|why| format!("from: {why}"))?;
+                let from = Directory::parse(from).map_err(|why| format!("from: {why}"))?;
                 let linear = Linear::parse(&url, from);
                 Work::Linear(
                     linear
@@ -1095,13 +1094,10 @@ impl Pasted {
         let worked = self.worked.iter().map(view).collect();
         let work = match &self.work {
             Work::Link(link) => paste_request::Work::Link(link.url()),
-            Work::Linear(Linear { page, from }) => {
-                let from = from.clone().map(String::from);
-                paste_request::Work::Linear(AskedLinear {
-                    url: page.url().to_owned(),
-                    from,
-                })
-            }
+            Work::Linear(Linear { page, from }) => paste_request::Work::Linear(AskedLinear {
+                url: page.url().to_owned(),
+                from: from.clone().into(),
+            }),
             Work::File(File { path, from, .. }) => {
                 let from = from.clone().map(String::from);
                 paste_request::Work::File(AskedFile {
@@ -1402,7 +1398,7 @@ fn ready(
             let footing = footing(
                 &repository,
                 &root,
-                &branch,
+                branch.as_str(),
                 remote,
                 link,
                 reads_moved_off,
@@ -1449,14 +1445,13 @@ fn remember(ready: &Ready<usize>, link: &Link) {
     remember_page(ready, &branch, &issue);
 }
 
-fn remember_page(ready: &Ready<usize>, branch: &str, issue: &IssuePage) {
-    assert_ne!(branch, "");
+fn remember_page(ready: &Ready<usize>, branch: &Branch, issue: &IssuePage) {
     assert!(issue.url().starts_with("https://"));
-    if ready.branch.as_ref().map(Said::as_str) != Some(branch) {
+    if ready.branch.as_ref().map(Said::as_str) != Some(branch.as_str()) {
         return;
     }
     let dir = ready.folder.as_str();
-    if let Err(why) = github::remember_issue(dir, branch, issue) {
+    if let Err(why) = github::remember_issue(dir, branch.as_str(), issue) {
         log::say(&format!(
             "{dir} works on {} unremembered: {why}",
             issue.url()
@@ -1524,27 +1519,35 @@ fn ready_linear(
     let root = wt_made(&repository)?;
     lands(&root, holders)?;
     let branch = linear.branch();
-    assert_ne!(branch, "");
-    assert!(!branch.starts_with('-'));
-    assert!(Branch::parse(&branch).is_ok());
+    assert!(!branch.as_str().starts_with('-'));
+    assert!(Branch::parse(branch.as_str()).is_ok());
+    let issue = IssuePage::Linear(linear.page.clone());
+    if let Ok(Some(existing)) = github::stored_issue(&repository, branch.as_str())
+        && existing != issue
+    {
+        return Err(Unready::Failed(format!(
+            "branch {branch} already works on {}",
+            existing.url()
+        )));
+    }
     let work = Readied::Linear(linear.page.clone());
-    if reads_moved_off && let Some(moved) = moved_off(&repository, &root, &branch)? {
+    if reads_moved_off && let Some(moved) = moved_off(&repository, &root, branch.as_str())? {
         return Ok(moved.ready(worked, work));
     }
     let until = Instant::now() + BASING_MOST;
     asked(
         &repository,
         ORIGIN,
-        &branch,
+        branch.as_str(),
         until,
         &Refusal::default(),
         doings,
     )?
     .map_or(Ok(()), branched)?;
     let making = doings.doing(MAKING_WORKTREE);
-    let folder = making.ended(worktree(&repository, &Of::Branch(Branch(branch.clone()))))?;
+    let folder = making.ended(worktree(&repository, &Of::Branch(branch.clone())))?;
     let ready = opened_worktree(folder, worked, work)?;
-    remember_page(&ready, &branch, &IssuePage::Linear(linear.page.clone()));
+    remember_page(&ready, &branch, &issue);
     Ok(ready)
 }
 
@@ -4097,17 +4100,28 @@ mod tests {
         fs::create_dir_all(&notes).unwrap();
 
         let url = "https://linear.app/acme/issue/ENG-123/fix-login";
-        let linear = Linear::parse(url, Some(directory(&repo))).unwrap();
+        let linear = Linear::parse(url, directory(&repo)).unwrap();
         assert_eq!(linear.url(), "https://linear.app/acme/issue/ENG-123");
         assert_eq!(linear.workspace(), "acme");
         assert_eq!(linear.tab(), "ENG-123");
-        assert_eq!(linear.branch(), "eng-123");
+        assert_eq!(linear.branch().as_str(), "eng-123");
         assert_eq!(linear.to_string(), "acme/ENG-123");
         assert_eq!(linear.repository(), Ok(repo.clone()));
         assert_eq!(
             File::parse("linear.app/acme/issue/ENG-123/plan.md", None),
             None,
             "a Linear link ending in .md is no markdown file"
+        );
+        assert_eq!(
+            Work::parse_in(
+                url,
+                WorkFrom {
+                    file: None,
+                    linear: None,
+                }
+            ),
+            None,
+            "a Linear link without a context directory is not runnable work"
         );
         assert_eq!(
             Work::parse_in(
@@ -4128,12 +4142,7 @@ mod tests {
             Err("acme/ENG-123 is an issue: make the worktree of its branch, eng-123".to_owned())
         );
 
-        let unplaced = Linear::parse(url, None).unwrap();
-        assert_eq!(
-            unplaced.repository(),
-            Err("the row highlighted works in no directory to go by".to_owned())
-        );
-        let outside = Linear::parse(url, Some(directory(&notes))).unwrap();
+        let outside = Linear::parse(url, directory(&notes)).unwrap();
         assert_eq!(
             outside.repository(),
             Err(format!("{notes}, the row highlighted, is in no repository"))
@@ -4144,6 +4153,17 @@ mod tests {
         assert_eq!(
             Pasted::of(asked),
             Ok((None, Telling::Doing, pasted.clone()))
+        );
+        let missing_from = PasteRequest {
+            work: Some(paste_request::Work::Linear(AskedLinear {
+                url: linear.url().to_owned(),
+                from: String::new(),
+            })),
+            ..PasteRequest::default()
+        };
+        assert!(
+            Pasted::of(missing_from).is_err(),
+            "a Linear PasteRequest without from is rejected at the boundary"
         );
         assert_eq!(
             pasted.clone().wanting(Wanted::AtHead).unwrap_err(),

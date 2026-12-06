@@ -184,7 +184,7 @@ mod typed_link {
         pub(super) fn work(&self, from: Directory) -> Work {
             match self {
                 IssueLink::GitHub(link) => Work::Link(link.clone()),
-                IssueLink::Linear(page) => Work::Linear(Linear::new(page.clone(), Some(from))),
+                IssueLink::Linear(page) => Work::Linear(Linear::new(page.clone(), from)),
             }
         }
     }

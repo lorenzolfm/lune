@@ -1322,10 +1322,10 @@ impl Attached<github::PullNumber> {
         }
     }
 
-    fn link(&self) -> Option<PageLink> {
+    fn link(&self) -> Option<Link> {
         self.repository
             .as_ref()
-            .map(|repository| PageLink::GitHub(Link::pull(repository.clone(), self.number)))
+            .map(|repository| Link::pull(repository.clone(), self.number))
     }
 }
 
@@ -1378,7 +1378,7 @@ impl Numbered {
         self.number.number.to_string()
     }
 
-    fn link(&self) -> Option<PageLink> {
+    fn link(&self) -> Option<Link> {
         self.number.link()
     }
 
@@ -6825,6 +6825,12 @@ impl SidebarState {
                 linear: context.link_dir(),
             },
         ) else {
+            if let Some(page) = lune_protocol::linear::LinearIssuePage::parse_link(text) {
+                self.notify(
+                    Level::Warn,
+                    format!("{page}: select a project or worktree first"),
+                );
+            }
             return Asked::Nothing;
         };
         let menu_afloat = self.modes.is_afloat();
@@ -10571,7 +10577,7 @@ impl Beside {
             let start: usize = spans.iter().map(Span::width).sum();
             let shown = Span::styled(numbered.shown(), Style::new().fg(numbered.colour()));
             let columns = start..start + shown.width();
-            numbers.extend(numbered.link().map(|link| (columns, link)));
+            numbers.extend(numbered.link().map(|link| (columns, PageLink::from(link))));
             spans.push(shown);
             if let NumberedState::Open {
                 checks,
