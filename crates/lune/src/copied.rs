@@ -5,9 +5,8 @@ use std::ops::Deref;
 
 use base64::Engine as _;
 use lune_protocol::clipboard::ClipboardText;
-use lune_protocol::github::WorkNumber;
 use luned::issues::Filed;
-use luned::links::Link;
+use luned::links::{LinkLabel, PageLink};
 
 use crate::sidebar::cut;
 use crate::sweep::cells;
@@ -19,7 +18,7 @@ pub struct Excerpt(String);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Clip {
-    Link(Link),
+    Link(PageLink),
     Filed(Filed),
     Excerpt(Excerpt),
 }
@@ -31,7 +30,7 @@ pub struct Copies {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Copied {
-    Link(WorkNumber),
+    Link(LinkLabel),
     Text(Text),
 }
 
@@ -214,8 +213,11 @@ mod tests {
         Copied::text(&excerpt(text))
     }
 
-    fn link() -> Link {
-        Link::parse("https://github.com/o/r/pull/246").expect("a link on github.com")
+    fn link() -> PageLink {
+        PageLink::GitHub(
+            luned::links::Link::parse("https://github.com/o/r/pull/246")
+                .expect("a link on github.com"),
+        )
     }
 
     #[test]
@@ -282,10 +284,18 @@ mod tests {
     #[test]
     fn a_pull_request_link_and_an_issue_link_are_said_differently() {
         let number = std::num::NonZeroU32::new(246).unwrap();
-        let pull = Copied::Link(WorkNumber::pull(number));
-        let issue = Copied::Link(WorkNumber::issue(number));
+        let pull = Copied::Link(LinkLabel::Work(lune_protocol::github::WorkNumber::pull(
+            number,
+        )));
+        let issue = Copied::Link(LinkLabel::Work(lune_protocol::github::WorkNumber::issue(
+            number,
+        )));
+        let linear = Copied::Link(LinkLabel::Linear(
+            lune_protocol::linear::LinearKey::parse("ENG-42").unwrap(),
+        ));
         assert_eq!(pull.said(30), "copied !246");
         assert_eq!(issue.said(30), "copied #246");
+        assert_eq!(linear.said(30), "copied ENG-42");
     }
 
     #[test]

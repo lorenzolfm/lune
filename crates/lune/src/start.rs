@@ -8,8 +8,9 @@ use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowMode;
 use lune_domain::projects::{Argv, Dir, Opens, WorktreeId};
+use lune_protocol::linear::{LinearIssuePage, on_linear};
 use luned::Directory;
-use luned::links::{self, Branch, Kind, Link, Of, Pasted, Unready, Work, Worked};
+use luned::links::{self, Branch, Link, Of, Pasted, Unready, Worked};
 use luned::mux::own::terminal_here;
 use luned::program;
 
@@ -108,10 +109,15 @@ pub struct ShipOptions {
 }
 
 mod typed_link {
-    use luned::links::{Kind, Link};
+    use lune_protocol::linear::LinearIssuePage;
+    use luned::Directory;
+    use luned::links::{Kind, Linear, Link, Work};
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(super) struct IssueLink(Link);
+    pub(super) enum IssueLink {
+        GitHub(Link),
+        Linear(LinearIssuePage),
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(super) struct PullLink(Link);
@@ -125,21 +131,71 @@ mod typed_link {
     impl TypedLink {
         pub(super) fn of(link: Link) -> TypedLink {
             match link.kind() {
-                Kind::Issue => TypedLink::Issue(IssueLink(link)),
+                Kind::Issue => TypedLink::Issue(IssueLink::GitHub(link)),
                 Kind::Pull => TypedLink::Pull(PullLink(link)),
+            }
+        }
+
+        pub(super) fn linear(page: LinearIssuePage) -> TypedLink {
+            TypedLink::Issue(IssueLink::Linear(page))
+        }
+
+        pub(super) fn is_issue(&self) -> bool {
+            matches!(self, TypedLink::Issue(_))
+        }
+
+        pub(super) fn url(&self) -> String {
+            match self {
+                TypedLink::Issue(issue) => issue.url(),
+                TypedLink::Pull(pull) => pull.0.url(),
+            }
+        }
+
+        pub(super) fn tab(&self) -> String {
+            match self {
+                TypedLink::Issue(issue) => issue.tab(),
+                TypedLink::Pull(pull) => pull.tab(),
+            }
+        }
+
+        pub(super) fn work(&self, from: Directory) -> Work {
+            match self {
+                TypedLink::Issue(issue) => issue.work(from),
+                TypedLink::Pull(pull) => pull.work(),
             }
         }
     }
 
     impl IssueLink {
-        pub(super) fn link(&self) -> &Link {
-            &self.0
+        pub(super) fn url(&self) -> String {
+            match self {
+                IssueLink::GitHub(link) => link.url(),
+                IssueLink::Linear(page) => page.url().to_owned(),
+            }
+        }
+
+        pub(super) fn tab(&self) -> String {
+            match self {
+                IssueLink::GitHub(link) => link.tab(),
+                IssueLink::Linear(page) => page.key().to_string(),
+            }
+        }
+
+        pub(super) fn work(&self, from: Directory) -> Work {
+            match self {
+                IssueLink::GitHub(link) => Work::Link(link.clone()),
+                IssueLink::Linear(page) => Work::Linear(Linear::new(page.clone(), from)),
+            }
         }
     }
 
     impl PullLink {
-        pub(super) fn link(&self) -> &Link {
-            &self.0
+        pub(super) fn tab(&self) -> String {
+            self.0.tab()
+        }
+
+        pub(super) fn work(&self) -> Work {
+            Work::Link(self.0.clone())
         }
     }
 }
@@ -154,16 +210,16 @@ enum LinkedPlan<'a> {
     },
     OpenPull(PullLink),
     Ship {
-        link: Link,
+        link: TypedLink,
         options: &'a ShipOptions,
     },
 }
 
 impl<'a> LinkedPlan<'a> {
-    fn resolve(link: Link, how: &'a Mode) -> Result<LinkedPlan<'a>, String> {
+    fn resolve(link: TypedLink, how: &'a Mode) -> Result<LinkedPlan<'a>, String> {
         match how {
             Mode::Ship(options) => Ok(LinkedPlan::Ship { link, options }),
-            Mode::Open { harness } => match TypedLink::of(link) {
+            Mode::Open { harness } => match link {
                 TypedLink::Issue(link) => Ok(LinkedPlan::OpenIssue {
                     link,
                     harness: *harness,
@@ -184,7 +240,7 @@ enum ResolvedLink<'a> {
     },
     OpenPull(PullLink),
     Ship {
-        link: Link,
+        link: TypedLink,
         options: &'a ShipOptions,
     },
 }
@@ -204,11 +260,19 @@ impl<'a> ResolvedLink<'a> {
         }
     }
 
-    fn link(&self) -> &Link {
+    fn work(&self, from: Directory) -> luned::links::Work {
         match self {
-            ResolvedLink::OpenIssue { link, .. } => link.link(),
-            ResolvedLink::OpenPull(link) => link.link(),
-            ResolvedLink::Ship { link, .. } => link,
+            ResolvedLink::OpenIssue { link, .. } => link.work(from),
+            ResolvedLink::OpenPull(link) => link.work(),
+            ResolvedLink::Ship { link, .. } => link.work(from),
+        }
+    }
+
+    fn tab(&self) -> String {
+        match self {
+            ResolvedLink::OpenIssue { link, .. } => link.tab(),
+            ResolvedLink::OpenPull(link) => link.tab(),
+            ResolvedLink::Ship { link, .. } => link.tab(),
         }
     }
 }
@@ -251,7 +315,12 @@ impl<'a> StartPlan<'a> {
                 Err(HARNESS_UNAPPLIED.to_owned())
             }
             (What::Issue(number), how) => Ok(StartPlan::Numbered { number, how }),
-            (What::Link(link), how) => LinkedPlan::resolve(link, how).map(StartPlan::Linked),
+            (What::Link(link), how) => {
+                LinkedPlan::resolve(TypedLink::of(link), how).map(StartPlan::Linked)
+            }
+            (What::Linear(page), how) => {
+                LinkedPlan::resolve(TypedLink::linear(page), how).map(StartPlan::Linked)
+            }
         }
     }
 }
@@ -270,6 +339,7 @@ pub enum What {
     Branch(Branch),
     Issue(NonZeroU32),
     Link(Link),
+    Linear(LinearIssuePage),
 }
 
 impl What {
@@ -293,12 +363,15 @@ impl What {
         if let Some(link) = Link::parse(text) {
             return Ok(What::Link(link));
         }
+        if let Some(linear) = LinearIssuePage::parse_link(text) {
+            return Ok(What::Linear(linear));
+        }
         let github = ["github.com/", "www.github.com/"]
             .iter()
             .any(|at| text.starts_with(at));
-        if text.contains("://") || github {
+        if text.contains("://") || github || on_linear(text).is_some() {
             return Err(format!(
-                "{text} is no link of an issue or a pull request on github.com"
+                "{text} is no link of an issue or a pull request on github.com or linear.app"
             ));
         }
         if let Some(number) = text.strip_prefix('#') {
@@ -462,7 +535,7 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
             })
         }
         StartPlan::Numbered { number, how } => {
-            let plan = LinkedPlan::resolve(numbered(number, &cwd)?, how)?;
+            let plan = LinkedPlan::resolve(TypedLink::of(numbered(number, &cwd)?), how)?;
             linked(path, &cwd, plan)
         }
         StartPlan::Linked(plan) => linked(path, &cwd, plan),
@@ -491,8 +564,9 @@ fn start_ship_flow(
 
 fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, String> {
     let resolved = ResolvedLink::resolve(plan)?;
-    let link = resolved.link();
     let dir = Directory::parse(utf8(cwd)?.to_owned())?;
+    let work = resolved.work(dir.clone());
+    let tab = resolved.tab();
     let dirs = worktrees::dirs(path)?
         .into_iter()
         .filter(|other| *other != dir);
@@ -509,17 +583,16 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         here: true,
     };
     let worked = std::iter::once(here).chain(others).collect();
-    let pasted = Pasted::new(Work::Link(link.clone()), worked);
+    let pasted = Pasted::new(work.clone(), worked);
     let ready = Luned::at(path, &Machine::Local, reach::ANSWER)?
         .paste(&pasted, drop)
         .map_err(said)?;
     let folder = PathBuf::from(ready.folder.as_str());
     let off = ready
         .moved_off
-        .then(|| Work::Link(link.clone()).off_branch(ready.branch.as_deref()));
+        .then(|| work.off_branch(ready.branch.as_deref()));
     let agent = match (&resolved, &off) {
         (ResolvedLink::OpenIssue { link, harness }, None) => {
-            let link = link.link();
             let agent = Argv::on_words(*harness, format!("{TACKLE} {}", link.url()), &[]);
             let unstarted = |why| format!("no agent starts on {}: {why}", link.tab());
             Opens::Command(agent.map_err(unstarted)?)
@@ -527,7 +600,7 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         (ResolvedLink::Ship { .. } | ResolvedLink::OpenPull(_), _)
         | (ResolvedLink::OpenIssue { .. }, Some(_)) => Opens::Shell,
     };
-    let landed = worktrees::joined_as(path, &ready.folder, &link.tab(), &agent)?;
+    let landed = worktrees::joined_as(path, &ready.folder, &tab, &agent)?;
     let worktree = landed.worktree();
     let left = match &resolved {
         ResolvedLink::Ship { link, options } => {
@@ -537,11 +610,8 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
                     folder.display()
                 ))
             } else {
-                let prompt = match link.kind() {
-                    Kind::Issue => Some(format!("{TACKLE} {}", link.url())),
-                    Kind::Pull => None,
-                };
-                start_ship_flow(path, worktree, options, prompt, &link.tab())
+                let prompt = link.is_issue().then(|| format!("{TACKLE} {}", link.url()));
+                start_ship_flow(path, worktree, options, prompt, &tab)
             }
         }
         ResolvedLink::OpenPull(_) => match (landed, off) {
@@ -557,10 +627,9 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
             (Landed::Found(_), None) => {
                 match worktrees::opened(path, worktree, agent, Opening::IfEmpty) {
                     Ok(()) => Left::Done,
-                    Err(why) => Left::Unfinished(format!(
-                        "no agent started on {}: {why}",
-                        link.link().tab()
-                    )),
+                    Err(why) => {
+                        Left::Unfinished(format!("no agent started on {}: {why}", link.tab()))
+                    }
                 }
             }
         },
@@ -650,9 +719,27 @@ mod tests {
         assert_eq!(read(pull), Ok(What::Link(Link::parse(pull).unwrap())));
         let issue = "https://github.com/lorenzolfm/lune/issues/448";
         assert_eq!(read(issue), Ok(What::Link(Link::parse(issue).unwrap())));
+        let linear = "https://linear.app/acme/issue/ENG-123/fix-login";
+        assert_eq!(
+            read(linear),
+            Ok(What::Linear(LinearIssuePage::parse_link(linear).unwrap()))
+        );
+        let bare_linear = "linear.app/acme/issue/eng-123";
+        assert_eq!(
+            read(bare_linear),
+            Ok(What::Linear(
+                LinearIssuePage::parse_link(bare_linear).unwrap()
+            ))
+        );
         let wrong = "https://github.com/lorenzolfm/lune/commits";
-        let said = format!("{wrong} is no link of an issue or a pull request on github.com");
+        let said =
+            format!("{wrong} is no link of an issue or a pull request on github.com or linear.app");
         assert_eq!(read(wrong), Err(said));
+        let wrong_linear = "linear.app/acme/project/roadmap";
+        let said = format!(
+            "{wrong_linear} is no link of an issue or a pull request on github.com or linear.app"
+        );
+        assert_eq!(read(wrong_linear), Err(said));
         for named in ["lorenzolfm/lune#448", "lorenzolfm/lune!448", "!448"] {
             let said = format!("{named} names an issue or a pull request: paste its link");
             assert_eq!(
@@ -706,6 +793,7 @@ mod tests {
         let branch = What::Branch(Branch::parse("feat").unwrap());
         let pull_link = Link::parse("https://github.com/lorenzolfm/lune/pull/441").unwrap();
         let issue_link = Link::parse("https://github.com/lorenzolfm/lune/issues/448").unwrap();
+        let linear_page = LinearIssuePage::parse("https://linear.app/acme/issue/ENG-123").unwrap();
         let issue_number = What::Issue(NonZeroU32::new(448).unwrap());
 
         for non_issue in [
@@ -731,6 +819,9 @@ mod tests {
         let TypedLink::Pull(typed_pull) = TypedLink::of(pull_link.clone()) else {
             panic!("expected pull link");
         };
+        let TypedLink::Issue(typed_linear) = TypedLink::linear(linear_page.clone()) else {
+            panic!("expected linear issue");
+        };
         assert_eq!(
             StartPlan::resolve(What::Link(issue_link.clone()), &open_codex),
             Ok(StartPlan::Linked(LinkedPlan::OpenIssue {
@@ -739,12 +830,19 @@ mod tests {
             }))
         );
         assert_eq!(
-            LinkedPlan::resolve(pull_link.clone(), &open_codex),
+            StartPlan::resolve(What::Linear(linear_page.clone()), &open_codex),
+            Ok(StartPlan::Linked(LinkedPlan::OpenIssue {
+                link: typed_linear,
+                harness: Some(Harness::Codex),
+            }))
+        );
+        assert_eq!(
+            LinkedPlan::resolve(TypedLink::of(pull_link.clone()), &open_codex),
             Err(HARNESS_UNAPPLIED.to_owned()),
             "#number resolving to a pull request still refuses --harness without --ship"
         );
         assert_eq!(
-            LinkedPlan::resolve(issue_link.clone(), &open_codex),
+            LinkedPlan::resolve(TypedLink::of(issue_link.clone()), &open_codex),
             Ok(LinkedPlan::OpenIssue {
                 link: typed_issue,
                 harness: Some(Harness::Codex),
@@ -753,7 +851,7 @@ mod tests {
 
         let open_default = Mode::open(None);
         assert_eq!(
-            LinkedPlan::resolve(pull_link.clone(), &open_default),
+            LinkedPlan::resolve(TypedLink::of(pull_link.clone()), &open_default),
             Ok(LinkedPlan::OpenPull(typed_pull))
         );
 
@@ -785,14 +883,21 @@ mod tests {
         assert_eq!(
             StartPlan::resolve(What::Link(pull_link.clone()), &ship),
             Ok(StartPlan::Linked(LinkedPlan::Ship {
-                link: pull_link,
+                link: TypedLink::of(pull_link),
                 options: ship_options,
             }))
         );
         assert_eq!(
             StartPlan::resolve(What::Link(issue_link.clone()), &ship),
             Ok(StartPlan::Linked(LinkedPlan::Ship {
-                link: issue_link,
+                link: TypedLink::of(issue_link),
+                options: ship_options,
+            }))
+        );
+        assert_eq!(
+            StartPlan::resolve(What::Linear(linear_page.clone()), &ship),
+            Ok(StartPlan::Linked(LinkedPlan::Ship {
+                link: TypedLink::linear(linear_page),
                 options: ship_options,
             }))
         );

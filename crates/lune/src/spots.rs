@@ -10,7 +10,7 @@ use crate::aloud::Button;
 use crate::menu::{Choice, MenuId};
 use crate::moonlight;
 use crate::picker::Pick;
-use crate::pull::Link;
+use crate::pull::PageLink;
 
 pub const POINTED: Color = moonlight::SURFACE;
 
@@ -155,7 +155,7 @@ pub enum Drawn {
         spots: Spots<Pick>,
     },
     Sidebar {
-        numbers: Spots<Link>,
+        numbers: Spots<PageLink>,
         bottom: SidebarBottom,
     },
 }
@@ -181,7 +181,7 @@ pub enum Hit {
     Keys(Keyed, KeyEvent),
     Menu(MenuId, Choice),
     Picker(u64, Pick),
-    Number(Link),
+    Number(PageLink),
     Aloud(Button),
 }
 
@@ -389,7 +389,9 @@ mod tests {
         spots.add(
             0,
             1..3,
-            Link::parse("https://github.com/o/r/pull/1").expect("a link"),
+            PageLink::GitHub(
+                crate::pull::Link::parse("https://github.com/o/r/pull/1").expect("a link"),
+            ),
         );
         for (on, raised) in [
             (Color::Reset, POINTED),
@@ -540,7 +542,7 @@ mod tests {
         numbers.add(
             1,
             2..6,
-            Link::parse("https://github.com/o/r/pull/1").unwrap(),
+            PageLink::GitHub(crate::pull::Link::parse("https://github.com/o/r/pull/1").unwrap()),
         );
         let mut keys = Spots::default();
         keys.add(

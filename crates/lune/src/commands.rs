@@ -105,9 +105,9 @@ pub enum Command {
     Start {
         #[arg(
             value_name = "WHAT",
-            help = "A folder, a branch, an issue as `#<number>` or by its link, or the link of a \
-                    pull request, on GitHub, with or without its `https://`. A folder of the \
-                    name goes before a branch of it"
+            help = "A folder, a branch, an issue as `#<number>` or by its GitHub or Linear link, \
+                    or the link of a pull request on GitHub, with or without its `https://`. A \
+                    folder of the name goes before a branch of it"
         )]
         what: String,
         #[arg(

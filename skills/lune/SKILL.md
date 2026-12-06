@@ -141,7 +141,8 @@ commands. When they ask you for one, tell them which:
   "Abort" (`s x`) control it.
 - "Issue" (`i`) runs "File…" (`i f`) or "Tackle link…" (`i l`), and "Open"
   (`i o`) or "Yank link" (`i y`) the issue a worktree works on: the one it was
-  made for, else the one its PR closes, shown as `#299` beside the PR's `!328`.
+  made for (GitHub or Linear), else the one its PR closes, shown as `#299` or
+  `ENG-123` beside the PR's `!328`.
   **Worktree** => "New…" (`w n`) makes a worktree in the current project,
   "New in…" (`w i`) picks a project first and then its branch, and "From link…"
   (`w l`) opens a worktree from an issue or PR link.
@@ -171,9 +172,11 @@ lune start https://github.com/o/app/pull/7   # a pull request, checked out in a 
 - A branch needs a clone `wt clone` made, and you in it: in a plain clone it
   makes nothing and says why. Tell the user.
 - `'#42'` asks gh in the directory you run in, so run it in the issue's
-  repository. A link of an issue or a pull request goes to a clone `wt clone`
-  made of its repository: the one you run in, else one of lune's projects,
-  else one zoxide knows. Where none is, it makes nothing and says why.
+  repository. A GitHub link of an issue or a pull request goes to a clone
+  `wt clone` made of its repository: the one you run in, else one of lune's
+  projects, else one zoxide knows. A Linear issue link makes branch `<key>`
+  (lowercase, e.g. `eng-123`) in the `wt clone` repository you run in. Where
+  none is, it makes nothing and says why.
 - An issue's agent (or a `--ship` flow) defaults to the harness the user picked
   last in lune's menu (`Tab` there picks another). Pass `--harness
   <claude|pi|agy|codex>` to override it for that run only without changing the
