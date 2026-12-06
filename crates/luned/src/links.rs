@@ -520,6 +520,22 @@ fn slug(stem: &str) -> String {
     slug
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkFrom {
+    pub file: Option<Directory>,
+    pub linear: Option<Directory>,
+}
+
+impl WorkFrom {
+    #[must_use]
+    pub fn same(from: Option<Directory>) -> WorkFrom {
+        WorkFrom {
+            file: from.clone(),
+            linear: from,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Work {
     Link(Link),
@@ -530,19 +546,15 @@ pub enum Work {
 impl Work {
     #[must_use]
     pub fn parse(text: &str, from: Option<Directory>) -> Option<Work> {
-        Work::parse_in(text, from.clone(), from)
+        Work::parse_in(text, WorkFrom::same(from))
     }
 
     #[must_use]
-    pub fn parse_in(
-        text: &str,
-        file_from: Option<Directory>,
-        linear_from: Option<Directory>,
-    ) -> Option<Work> {
+    pub fn parse_in(text: &str, from: WorkFrom) -> Option<Work> {
         Link::parse(text)
             .map(Work::Link)
-            .or_else(|| Linear::parse(text, linear_from).map(Work::Linear))
-            .or_else(|| File::parse(text, file_from).map(Work::File))
+            .or_else(|| Linear::parse(text, from.linear).map(Work::Linear))
+            .or_else(|| File::parse(text, from.file).map(Work::File))
     }
 
     #[must_use]
@@ -1438,6 +1450,8 @@ fn remember(ready: &Ready<usize>, link: &Link) {
 }
 
 fn remember_page(ready: &Ready<usize>, branch: &str, issue: &IssuePage) {
+    assert_ne!(branch, "");
+    assert!(issue.url().starts_with("https://"));
     if ready.branch.as_ref().map(Said::as_str) != Some(branch) {
         return;
     }
@@ -1510,6 +1524,9 @@ fn ready_linear(
     let root = wt_made(&repository)?;
     lands(&root, holders)?;
     let branch = linear.branch();
+    assert_ne!(branch, "");
+    assert!(!branch.starts_with('-'));
+    assert!(Branch::parse(&branch).is_ok());
     let work = Readied::Linear(linear.page.clone());
     if reads_moved_off && let Some(moved) = moved_off(&repository, &root, &branch)? {
         return Ok(moved.ready(worked, work));
@@ -4093,7 +4110,13 @@ mod tests {
             "a Linear link ending in .md is no markdown file"
         );
         assert_eq!(
-            Work::parse_in(url, None, Some(directory(&repo))),
+            Work::parse_in(
+                url,
+                WorkFrom {
+                    file: None,
+                    linear: Some(directory(&repo)),
+                }
+            ),
             Some(Work::Linear(linear.clone()))
         );
         assert_eq!(

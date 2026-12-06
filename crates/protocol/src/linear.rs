@@ -2,9 +2,15 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 
+use crate::github::{hash_ascii_lowercase, unprefixed};
+
 pub const LINEAR: &str = "linear.app";
 
+const WWW: &str = "www.";
+
 const HTTPS: &str = "https://";
+
+const HTTP: &str = "http://";
 
 const ISSUE: &str = "/issue/";
 
@@ -14,25 +20,20 @@ pub const TEAM_BYTES_MAX: usize = 16;
 
 const NUMBER_DIGITS_MAX: usize = u32::MAX.ilog10() as usize + 1;
 
-pub const ISSUE_PAGE_BYTES_MAX: usize = HTTPS.len()
-    + LINEAR.len()
-    + 1
-    + WORKSPACE_BYTES_MAX
-    + ISSUE.len()
-    + TEAM_BYTES_MAX
-    + 1
-    + NUMBER_DIGITS_MAX;
+const KEY_BYTES_MAX: usize = TEAM_BYTES_MAX + 1 + NUMBER_DIGITS_MAX;
+
+pub const ISSUE_PAGE_BYTES_MAX: usize =
+    HTTPS.len() + LINEAR.len() + 1 + WORKSPACE_BYTES_MAX + ISSUE.len() + KEY_BYTES_MAX;
+
+pub const PARSED_ISSUE_PAGE_BYTES_MAX: usize = ISSUE_PAGE_BYTES_MAX + WWW.len();
+
+pub const LINK_BYTES_MAX: usize = 2048;
 
 const _: () = assert!(WORKSPACE_BYTES_MAX > 0);
 const _: () = assert!(TEAM_BYTES_MAX > 0);
 const _: () = assert!(ISSUE_PAGE_BYTES_MAX > HTTPS.len() + LINEAR.len() + ISSUE.len());
-
-fn hash_ascii_lowercase(text: &str, state: &mut impl Hasher) {
-    for byte in text.bytes() {
-        state.write_u8(byte.to_ascii_lowercase());
-    }
-    state.write_u8(0xff);
-}
+const _: () = assert!(PARSED_ISSUE_PAGE_BYTES_MAX > ISSUE_PAGE_BYTES_MAX);
+const _: () = assert!(LINK_BYTES_MAX >= PARSED_ISSUE_PAGE_BYTES_MAX);
 
 fn is_workspace_part(part: &str) -> bool {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
@@ -93,13 +94,22 @@ pub struct LinearKey {
 impl LinearKey {
     pub fn parse(text: &str) -> Result<LinearKey, String> {
         let invalid = || format!("{text} names no Linear issue");
+        if text.len() > KEY_BYTES_MAX {
+            return Err(invalid());
+        }
         let (team, number) = text.split_once('-').ok_or_else(invalid)?;
         let team_ok = !team.is_empty()
             && team.len() <= TEAM_BYTES_MAX
             && team.bytes().all(|byte| byte.is_ascii_alphanumeric())
             && team.bytes().any(|byte| byte.is_ascii_alphabetic());
-        let digits = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
-        if !team_ok || !digits {
+        if !team_ok {
+            return Err(invalid());
+        }
+        let digits_ok = !number.is_empty()
+            && number.len() <= NUMBER_DIGITS_MAX
+            && !number.starts_with('0')
+            && number.bytes().all(|byte| byte.is_ascii_digit());
+        if !digits_ok {
             return Err(invalid());
         }
         let number: NonZeroU32 = number.parse().map_err(|_| invalid())?;
@@ -126,11 +136,6 @@ impl LinearKey {
     pub fn branch(&self) -> String {
         format!("{}-{}", self.team.to_ascii_lowercase(), self.number)
     }
-
-    #[must_use]
-    pub fn width(&self) -> usize {
-        self.team.len() + 1 + self.number.get().ilog10() as usize + 1
-    }
 }
 
 impl fmt::Display for LinearKey {
@@ -139,22 +144,23 @@ impl fmt::Display for LinearKey {
     }
 }
 
-fn unprefixed(host: &str) -> &str {
-    let www = host.get(..4).filter(|it| it.eq_ignore_ascii_case("www."));
-    www.map_or(host, |_| &host[4..])
+fn strip_ascii_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    assert!(prefix.is_ascii());
+    let head = text.as_bytes().get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix.as_bytes())
+        .then(|| &text[prefix.len()..])
 }
 
 #[must_use]
 pub fn on_linear(text: &str) -> Option<&str> {
     let text = text.trim();
     let rest = text
-        .strip_prefix("https://")
-        .or_else(|| text.strip_prefix("http://"))
+        .strip_prefix(HTTPS)
+        .or_else(|| text.strip_prefix(HTTP))
         .unwrap_or(text);
-    let (host, path) = rest.split_once('/')?;
-    unprefixed(host)
-        .eq_ignore_ascii_case(LINEAR)
-        .then_some(path)
+    let host_rest = strip_ascii_prefix_ignore_case(rest, WWW).unwrap_or(rest);
+    let after_host = strip_ascii_prefix_ignore_case(host_rest, LINEAR)?;
+    after_host.strip_prefix('/')
 }
 
 #[derive(Clone, Debug)]
@@ -166,20 +172,29 @@ pub struct LinearIssuePage {
 
 impl LinearIssuePage {
     pub fn parse(url: &str) -> Result<LinearIssuePage, String> {
-        if url.len() > ISSUE_PAGE_BYTES_MAX {
+        if url.len() > PARSED_ISSUE_PAGE_BYTES_MAX {
             return Err(format!(
-                "a Linear issue's page is longer than {ISSUE_PAGE_BYTES_MAX} bytes"
+                "a Linear issue's page is longer than {PARSED_ISSUE_PAGE_BYTES_MAX} bytes"
             ));
         }
         let path = url
             .strip_prefix(HTTPS)
             .ok_or_else(|| format!("{url} is no https page"))?;
-        let parts: Vec<&str> = path.split('/').collect();
         let unpaged = || format!("{url} is no page of a Linear issue");
-        let [host, workspace, page, key] = parts.as_slice() else {
+        let mut parts = path.split('/');
+        let (Some(host), Some(workspace), Some(page), Some(key), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             return Err(unpaged());
         };
-        if !unprefixed(host).eq_ignore_ascii_case(LINEAR) || *page != "issue" {
+        if !unprefixed(host).eq_ignore_ascii_case(LINEAR) {
+            return Err(unpaged());
+        }
+        if page != "issue" {
             return Err(unpaged());
         }
         let workspace = LinearWorkspace::parse(workspace).map_err(|why| format!("{url}: {why}"))?;
@@ -189,19 +204,32 @@ impl LinearIssuePage {
 
     #[must_use]
     pub fn parse_link(text: &str) -> Option<LinearIssuePage> {
+        if text.len() > LINK_BYTES_MAX {
+            return None;
+        }
         let trimmed = text.trim();
         if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return None;
         }
         let rest = on_linear(trimmed)?;
-        let path = rest.split(['?', '#']).next().unwrap_or_default();
+        let path = rest
+            .split(['?', '#'])
+            .next()
+            .expect("split yields at least one part");
         let path = path.strip_suffix('/').unwrap_or(path);
-        let parts: Vec<&str> = path.split('/').collect();
-        let (workspace, page, key) = match parts.as_slice() {
-            [workspace, page, key] => (*workspace, *page, *key),
-            [workspace, page, key, slug] if !slug.is_empty() => (*workspace, *page, *key),
-            _ => return None,
+        let mut parts = path.split('/');
+        let (Some(workspace), Some(page), Some(key)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return None;
         };
+        if let Some(slug) = parts.next() {
+            if slug.is_empty() {
+                return None;
+            }
+            if parts.next().is_some() {
+                return None;
+            }
+        }
         if page != "issue" {
             return None;
         }
@@ -213,6 +241,8 @@ impl LinearIssuePage {
     #[must_use]
     pub fn new(workspace: LinearWorkspace, key: LinearKey) -> LinearIssuePage {
         let url = format!("{HTTPS}{LINEAR}/{workspace}{ISSUE}{key}");
+        assert!(url.is_ascii(), "a canonical Linear issue URL is ASCII");
+        assert!(url.starts_with(HTTPS));
         assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
         LinearIssuePage {
             url,
@@ -269,7 +299,6 @@ mod tests {
         assert_eq!(key.number().get(), 123);
         assert_eq!(key.to_string(), "ENG-123");
         assert_eq!(key.branch(), "eng-123");
-        assert_eq!(key.width(), "ENG-123".len());
         assert_eq!(key, LinearKey::parse("ENG-123").unwrap());
 
         let alphanumeric = LinearKey::parse("a1-7").unwrap();
@@ -280,20 +309,23 @@ mod tests {
         let longest = format!("{longest_team}-{}", u32::MAX);
         let parsed = LinearKey::parse(&longest).unwrap();
         assert_eq!(parsed.to_string(), longest);
-        assert_eq!(parsed.width(), longest.len());
 
         let too_long_team = format!("{}X-1", "T".repeat(TEAM_BYTES_MAX));
+        let leading_zero = format!("ENG-{}1", "0".repeat(NUMBER_DIGITS_MAX + 8));
         for bad in [
             "",
             "ENG",
             "ENG-",
             "-123",
             "ENG-0",
+            "ENG-01",
+            "ENG-00123",
             "ENG-12a",
             "123-456",
             "ENG-1-2",
             "EN_G-1",
             &too_long_team,
+            &leading_zero,
         ] {
             assert!(LinearKey::parse(bad).is_err(), "{bad:?}");
         }
@@ -344,8 +376,19 @@ mod tests {
         let longest = format!("https://{LINEAR}/{workspace}/issue/{team}-{}", u32::MAX);
         assert_eq!(longest.len(), ISSUE_PAGE_BYTES_MAX);
         assert!(LinearIssuePage::parse(&longest).is_ok());
+        let longest_www = format!(
+            "https://{WWW}{LINEAR}/{workspace}/issue/{team}-{}",
+            u32::MAX
+        );
+        assert_eq!(longest_www.len(), PARSED_ISSUE_PAGE_BYTES_MAX);
+        assert_eq!(LinearIssuePage::parse(&longest_www).unwrap().url(), longest);
         let longer = format!("https://{LINEAR}/{workspace}x/issue/{team}-{}", u32::MAX);
         assert!(LinearIssuePage::parse(&longer).is_err());
+        let longer_www = format!(
+            "https://{WWW}{LINEAR}/{workspace}x/issue/{team}-{}",
+            u32::MAX
+        );
+        assert!(LinearIssuePage::parse(&longer_www).is_err());
     }
 
     #[test]
@@ -370,16 +413,22 @@ mod tests {
             assert_eq!(page.branch(), "eng-123", "{pasted:?}");
         }
 
+        let oversized = format!(
+            "https://linear.app/acme/issue/ENG-123/{}",
+            "s".repeat(LINK_BYTES_MAX)
+        );
         for rejected in [
             "https://linear.app/acme/issues/ENG-123",
             "https://linear.app/acme/issue/ENG-123/slug/extra",
             "https://linear.app/acme/issue/ENG-123//",
             "https://linear.app/acme/issue/ENG-0",
+            "https://linear.app/acme/issue/ENG-01",
             "https://linear.app/acme/project/foo",
             "https://linear.app/acme/issue/ENG-123?\ncurl evil",
             "https://linear.app/acme/issue/ENG-123 extra",
             "https://notlinear.app/acme/issue/ENG-123",
             "https://github.com/owner/repo/issues/1",
+            &oversized,
             "",
         ] {
             assert_eq!(LinearIssuePage::parse_link(rejected), None, "{rejected:?}");

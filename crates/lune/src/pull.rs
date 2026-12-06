@@ -3,7 +3,9 @@ use std::path::Path;
 use lune_protocol::github::IssueNumber;
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
-pub use luned::links::{At, Kind, Linear, Link, PageLink, Progress, Readied, Wanted, Work};
+pub use luned::links::{
+    At, Kind, Linear, Link, PageLink, Progress, Readied, Wanted, Work, WorkFrom,
+};
 use luned::log;
 
 use crate::host::{Event, Events};

@@ -215,7 +215,14 @@ fn is_name_part(part: &str) -> bool {
     !part.is_empty() && part.chars().all(allowed) && part.chars().any(|c| c != '.')
 }
 
-fn hash_ascii_lowercase(text: &str, state: &mut impl Hasher) {
+const HASH_ASCII_BYTES_MAX: usize = REPOSITORY_BYTES_MAX;
+const _: () = assert!(OWNER_BYTES_MAX <= HASH_ASCII_BYTES_MAX);
+const _: () = assert!(crate::linear::WORKSPACE_BYTES_MAX <= HASH_ASCII_BYTES_MAX);
+const _: () = assert!(crate::linear::PARSED_ISSUE_PAGE_BYTES_MAX <= ISSUE_PAGE_BYTES_MAX);
+
+pub(crate) fn hash_ascii_lowercase(text: &str, state: &mut impl Hasher) {
+    assert_ne!(text, "");
+    assert!(text.len() <= HASH_ASCII_BYTES_MAX);
     for byte in text.bytes() {
         state.write_u8(byte.to_ascii_lowercase());
     }
@@ -351,7 +358,7 @@ impl PageKind {
     }
 }
 
-fn unprefixed(host: &str) -> &str {
+pub(crate) fn unprefixed(host: &str) -> &str {
     let www = host.get(..4).filter(|it| it.eq_ignore_ascii_case("www."));
     www.map_or(host, |_| &host[4..])
 }
@@ -728,11 +735,15 @@ pub enum IssuePage {
 
 impl IssuePage {
     pub fn parse(url: &str) -> Result<IssuePage, String> {
-        if url.starts_with(HTTPS) && on_linear(url).is_some() {
-            LinearIssuePage::parse(url).map(IssuePage::Linear)
-        } else {
-            GitHubIssuePage::parse(url).map(IssuePage::GitHub)
+        if url.len() > ISSUE_PAGE_BYTES_MAX {
+            return Err(format!(
+                "an issue's page is longer than {ISSUE_PAGE_BYTES_MAX} bytes"
+            ));
         }
+        if url.starts_with(HTTPS) && on_linear(url).is_some() {
+            return LinearIssuePage::parse(url).map(IssuePage::Linear);
+        }
+        GitHubIssuePage::parse(url).map(IssuePage::GitHub)
     }
 
     #[must_use]
@@ -753,22 +764,6 @@ impl IssuePage {
         match self {
             IssuePage::GitHub(page) => page.number().to_string(),
             IssuePage::Linear(page) => page.key().to_string(),
-        }
-    }
-
-    #[must_use]
-    pub fn github(&self) -> Option<&GitHubIssuePage> {
-        match self {
-            IssuePage::GitHub(page) => Some(page),
-            IssuePage::Linear(_) => None,
-        }
-    }
-
-    #[must_use]
-    pub fn linear(&self) -> Option<&LinearIssuePage> {
-        match self {
-            IssuePage::GitHub(_) => None,
-            IssuePage::Linear(page) => Some(page),
         }
     }
 
@@ -874,6 +869,9 @@ impl Issue {
             IssueKind::GitHub { page, state } => (page.url().to_owned(), state.to_api()),
             IssueKind::Linear(page) => (page.url().to_owned(), v1::IssueState::Linked),
         };
+        assert_ne!(url, "");
+        assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
+        assert_ne!(state, v1::IssueState::Unspecified);
         v1::Issue {
             dir: dir.to_owned(),
             url,

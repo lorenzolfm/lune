@@ -84,16 +84,10 @@ pub enum IssueSource {
     Linear(LinearIssuePage),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IssueInfo {
-    pub source: IssueSource,
-    pub others: Others,
-}
-
-impl IssueInfo {
+impl IssueSource {
     #[must_use]
     pub fn label(&self) -> String {
-        match &self.source {
+        match self {
             IssueSource::GitHub { number, .. } => number.to_string(),
             IssueSource::Linear(page) => page.key().to_string(),
         }
@@ -101,7 +95,7 @@ impl IssueInfo {
 
     #[must_use]
     pub fn link(&self) -> Option<PageLink> {
-        match &self.source {
+        match self {
             IssueSource::GitHub {
                 number, repository, ..
             } => repository
@@ -113,10 +107,33 @@ impl IssueInfo {
 
     #[must_use]
     pub const fn colour(&self) -> Color {
-        match &self.source {
+        match self {
             IssueSource::GitHub { state, .. } => sidebar::issue_colour(*state),
             IssueSource::Linear(_) => sidebar::LINEAR_ISSUE_COLOUR,
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueInfo {
+    pub source: IssueSource,
+    pub others: Others,
+}
+
+impl IssueInfo {
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.source.label()
+    }
+
+    #[must_use]
+    pub fn link(&self) -> Option<PageLink> {
+        self.source.link()
+    }
+
+    #[must_use]
+    pub const fn colour(&self) -> Color {
+        self.source.colour()
     }
 }
 

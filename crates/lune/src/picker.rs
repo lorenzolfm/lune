@@ -17,7 +17,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use luned::links::{Branch, Work};
+use luned::links::{Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::repositories::{self, GitHubRepository, Repository};
 use luned::screens::{self, ScreenDump};
@@ -2619,8 +2619,10 @@ impl Picker {
             Key::Pasted { work, pull } => {
                 let parsed = Work::parse_in(
                     self.term.as_str(),
-                    self.palette.context.cwd().cloned(),
-                    self.palette.context.link_dir(),
+                    WorkFrom {
+                        file: self.palette.context.cwd().cloned(),
+                        linear: self.palette.context.link_dir(),
+                    },
                 );
                 assert_eq!(
                     parsed.as_ref(),
@@ -2791,8 +2793,10 @@ impl Picker {
     fn pasted_rows(&self) -> Option<Vec<Row>> {
         let work = Work::parse_in(
             self.term.as_str(),
-            self.palette.context.cwd().cloned(),
-            self.palette.context.link_dir(),
+            WorkFrom {
+                file: self.palette.context.cwd().cloned(),
+                linear: self.palette.context.link_dir(),
+            },
         )?;
         let row = |(pull, pasted): (Pull, Pasted)| {
             let name = format!("{} {}", titled(pasted.action()), work.tab());
@@ -7708,8 +7712,10 @@ mod tests {
         );
         let expected_work = Work::parse_in(
             linear,
-            fix_context(Origin::Views).cwd().cloned(),
-            fix_context(Origin::Views).link_dir(),
+            WorkFrom {
+                file: fix_context(Origin::Views).cwd().cloned(),
+                linear: fix_context(Origin::Views).link_dir(),
+            },
         )
         .expect("a Linear issue link");
         let linear_tackle = Picked::Pull {

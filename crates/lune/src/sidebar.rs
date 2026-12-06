@@ -85,7 +85,9 @@ use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
 use crate::prune;
-use crate::pull::{Asking, Found, Link, Others, PageLink, Progress, Wanted, Work, Worked};
+use crate::pull::{
+    Asking, Found, Link, Others, PageLink, Progress, Wanted, Work, WorkFrom, Worked,
+};
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
@@ -1310,10 +1312,7 @@ struct Attached<T> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct IssueNumbered {
-    source: statusbar::IssueSource,
-    others: github::Others,
-}
+struct IssueNumbered(statusbar::IssueInfo);
 
 impl Attached<github::PullNumber> {
     fn of_pull(page: &github::PullPage) -> Self {
@@ -1350,41 +1349,20 @@ impl IssueNumbered {
             },
             IssueKind::Linear(page) => statusbar::IssueSource::Linear(page.clone()),
         };
-        IssueNumbered {
+        IssueNumbered(statusbar::IssueInfo {
             source,
             others: issue.others,
-        }
-    }
-
-    fn label(&self) -> String {
-        match &self.source {
-            statusbar::IssueSource::GitHub { number, .. } => number.to_string(),
-            statusbar::IssueSource::Linear(page) => page.key().to_string(),
-        }
+        })
     }
 
     fn link(&self) -> Option<PageLink> {
-        match &self.source {
-            statusbar::IssueSource::GitHub {
-                number, repository, ..
-            } => repository
-                .as_ref()
-                .map(|repository| PageLink::GitHub(Link::issue(repository.clone(), *number))),
-            statusbar::IssueSource::Linear(page) => Some(PageLink::Linear(page.clone())),
-        }
-    }
-
-    fn colour(&self) -> Color {
-        match &self.source {
-            statusbar::IssueSource::GitHub { state, .. } => issue_colour(*state),
-            statusbar::IssueSource::Linear(_) => LINEAR_ISSUE_COLOUR,
-        }
+        self.0.link()
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
-        let shown = Span::styled(self.label(), Style::new().fg(self.colour()));
-        let others = (self.others != github::Others::NONE).then(|| {
-            let others = format!("+{}", self.others.get());
+        let shown = Span::styled(self.0.label(), Style::new().fg(self.0.colour()));
+        let others = (self.0.others != github::Others::NONE).then(|| {
+            let others = format!("+{}", self.0.others.get());
             Span::styled(others, Style::new().fg(moonlight::MUTE))
         });
         (shown, others)
@@ -6840,7 +6818,13 @@ impl SidebarState {
             Some(menu) => menu.context().clone(),
             None => self.row_context(),
         };
-        let Some(work) = Work::parse_in(text, context.cwd().cloned(), context.link_dir()) else {
+        let Some(work) = Work::parse_in(
+            text,
+            WorkFrom {
+                file: context.cwd().cloned(),
+                linear: context.link_dir(),
+            },
+        ) else {
             return Asked::Nothing;
         };
         let menu_afloat = self.modes.is_afloat();
@@ -9524,10 +9508,7 @@ fn build_worktree_status(
     let issue = co
         .as_ref()
         .and_then(|checkout| checkout.issue.as_ref())
-        .map(|issue| statusbar::IssueInfo {
-            source: issue.source.clone(),
-            others: issue.others,
-        });
+        .map(|issue| issue.0.clone());
     statusbar::WorktreeInfo {
         name: worktree.name.as_str().to_owned(),
         branch,

@@ -14,6 +14,7 @@ use lune_protocol::github::{
     GitHubIssuePage, Issue, IssueKind, IssuePage, IssueState, Mergeability, NameWithOwner, Others,
     PullNumber, PullPage, PullRequest, State, Verdict,
 };
+use lune_protocol::linear::LinearIssuePage;
 use lune_protocol::said;
 use serde::Deserialize;
 
@@ -603,19 +604,47 @@ fn stored_issue(dir: &str, branch: &str) -> Result<Option<IssuePage>, String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum IssuedKind {
+    GitHub {
+        asked: GitHubIssuePage,
+        page: GitHubIssuePage,
+        state: IssueState,
+    },
+    Linear(LinearIssuePage),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Issued {
-    asked: IssuePage,
-    kind: IssueKind,
+    kind: IssuedKind,
     others: Others,
     at: Instant,
 }
 
 impl Issued {
     fn issue(&self) -> Issue {
+        let kind = match &self.kind {
+            IssuedKind::GitHub { page, state, .. } => IssueKind::GitHub {
+                page: page.clone(),
+                state: *state,
+            },
+            IssuedKind::Linear(page) => IssueKind::Linear(page.clone()),
+        };
         Issue {
-            kind: self.kind.clone(),
+            kind,
             others: self.others,
         }
+    }
+
+    fn is_github(&self, asked: &GitHubIssuePage) -> bool {
+        matches!(&self.kind, IssuedKind::GitHub { asked: was, .. } if was == asked)
+    }
+
+    fn is_linear(&self) -> bool {
+        matches!(&self.kind, IssuedKind::Linear(_))
+    }
+
+    fn is_linear_page(&self, page: &LinearIssuePage) -> bool {
+        matches!(&self.kind, IssuedKind::Linear(was) if was == page)
     }
 }
 
@@ -737,8 +766,7 @@ impl IssueAsking {
         match said {
             Ok((page, state)) => IssueHeard {
                 issued: Some(Issued {
-                    asked: IssuePage::GitHub(asked),
-                    kind: IssueKind::GitHub { page, state },
+                    kind: IssuedKind::GitHub { asked, page, state },
                     others,
                     at: now,
                 }),
@@ -781,8 +809,7 @@ fn issue_step(
         IssuePage::Linear(page) => {
             return IssueStep::Heard(IssueHeard {
                 issued: Some(Issued {
-                    asked: IssuePage::Linear(page.clone()),
-                    kind: IssueKind::Linear(page),
+                    kind: IssuedKind::Linear(page),
                     others,
                     at: now,
                 }),
@@ -791,10 +818,9 @@ fn issue_step(
         }
         IssuePage::GitHub(page) => page,
     };
-    let asked_page = IssuePage::GitHub(asked_github.clone());
     let kept = was
         .issued
-        .filter(|was| was.asked == asked_page)
+        .filter(|was| was.is_github(&asked_github))
         .map(|was| Issued { others, ..was });
     let fresh = |kept: &&Issued| now.duration_since(kept.at) < rests.settled();
     if let Some(kept) = kept.as_ref().filter(fresh) {
@@ -828,29 +854,22 @@ fn issued_local(
 ) -> IssueHeard {
     match stored {
         Ok(Some(IssuePage::Linear(page))) => {
-            let asked = IssuePage::Linear(page.clone());
             let others = was
                 .issued
                 .as_ref()
-                .filter(|kept| kept.asked == asked)
+                .filter(|kept| kept.is_linear_page(&page))
                 .map_or(Others::NONE, |kept| kept.others);
             IssueHeard {
                 issued: Some(Issued {
-                    asked,
-                    kind: IssueKind::Linear(page),
+                    kind: IssuedKind::Linear(page),
                     others,
                     at: now,
                 }),
                 failed: None,
             }
         }
-        Ok(Some(IssuePage::GitHub(_))) => was,
-        Ok(None) => {
-            if was
-                .issued
-                .as_ref()
-                .is_some_and(|kept| matches!(kept.kind, IssueKind::Linear(_)))
-            {
+        Ok(Some(IssuePage::GitHub(_)) | None) => {
+            if was.issued.as_ref().is_some_and(Issued::is_linear) {
                 IssueHeard::default()
             } else {
                 was
@@ -1625,7 +1644,7 @@ mod tests {
 
     use super::{
         Answer, Asked, CLOSES_MAX, Closes, Heads, IssueAsking, IssueHeard, IssueStep, Issued,
-        Lineage, Others, PullRequestAt, Pulled, RepositoryName, Rests, Said, answered,
+        IssuedKind, Lineage, Others, PullRequestAt, Pulled, RepositoryName, Rests, Said, answered,
         checks_changed, closes_of, closes_wanted, fork_of, head_said, issue_step, issue_viewed,
         issued_local, moved_past_tracking, next_of, parse, remember_issue, shown, standing,
         stored_issue, unpoisoned,
@@ -2503,8 +2522,11 @@ mod tests {
     fn issued_at(number: u32, state: IssueState, at: Instant) -> Issued {
         let page = github_issue(number);
         Issued {
-            asked: IssuePage::GitHub(page.clone()),
-            kind: IssueKind::GitHub { page, state },
+            kind: IssuedKind::GitHub {
+                asked: page.clone(),
+                page,
+                state,
+            },
             others: Others::NONE,
             at,
         }
@@ -2668,6 +2690,12 @@ mod tests {
             local.issue(),
             Some(Issue::linear(page.clone(), others(2))),
             "local-only check keeps a Linear issue when gh fails"
+        );
+        let switched_to_github = issued_local(Ok(Some(issue(299))), local.clone(), (now, rests));
+        assert_eq!(
+            switched_to_github,
+            IssueHeard::default(),
+            "local-only check clears a stale Linear issue when config switches to GitHub"
         );
         let cleared = issued_local(Ok(None), local, (now, rests));
         assert_eq!(cleared, IssueHeard::default());
