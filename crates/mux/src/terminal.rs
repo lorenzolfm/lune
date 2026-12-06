@@ -269,11 +269,6 @@ impl TerminalSender {
     }
 }
 
-/// Exclusive lifecycle and view-state controller owned by `model::Terminal`
-/// while the terminal is placed. Intentionally not `Clone` so external callers
-/// holding a [`TerminalSender`] can never close or overwrite `Wanted`, and
-/// `close(self)` consumes ownership so a placed slot can never hold a closed
-/// controller.
 pub struct TerminalControl {
     sender: TerminalSender,
     closed: Arc<AtomicBool>,

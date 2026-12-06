@@ -2135,7 +2135,6 @@ mod tests {
                     children: Vec::new(),
                 }),
             })),
-            // Legacy field carries an illegal active phase; scoped field takes precedence.
             statuses: Some(api::ProgramStatuses {
                 root: Some(working(None)),
                 children: Vec::new(),

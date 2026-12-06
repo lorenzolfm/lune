@@ -174,9 +174,6 @@ message Terminal {
     Running runs = 6;
     Exit ended = 7;
   }
-  // Legacy mirror of `runs.statuses` / `ended.statuses` kept during rollout so
-  // older clients continue reading statuses; new readers prefer the
-  // variant-scoped fields on `Running` and `Exit`.
   ProgramStatuses statuses = 8;
   reserved 9;
   reserved "tty";

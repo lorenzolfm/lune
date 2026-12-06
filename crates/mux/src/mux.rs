@@ -412,13 +412,6 @@ mod model {
         AlreadyEnded,
     }
 
-    /// Live mux state.
-    ///
-    /// Cross-map referential integrity (`Viewing::shows` keys reference currently
-    /// `Slot::Placed` terminals) cannot be expressed purely by Rust's borrow
-    /// checker across two `BTreeMap`s; it is enforced by routing all cross-map
-    /// mutations through `Holding` (`close`, `show`) and verified on every
-    /// mutation by `Holding::settle()` plus the seeded `mux::fuzz` oracle.
     #[derive(Default)]
     pub(super) struct Holding {
         terminals: Terminals,
@@ -449,9 +442,6 @@ mod model {
         Placed(Box<Terminal>),
     }
 
-    /// Non-empty map of active terminal slots. Removing the last slot consumes
-    /// `ActiveSlots` and returns `None`, so `Model::Holds` can never remain live
-    /// with an ended first wait and zero slots.
     struct ActiveSlots(BTreeMap<TerminalId, Slot>);
 
     impl ActiveSlots {
@@ -674,8 +664,6 @@ mod model {
         },
     }
 
-    /// Encapsulates a viewer's `runs_in` exclusion and bounded `shows` map so
-    /// `runs_in` can never be inserted into `shows` and `shows.len() <= SHOWN_MAX`.
     struct ViewerShows {
         runs_in: Option<TerminalKey>,
         shows: BTreeMap<TerminalKey, Arrival>,
@@ -1208,54 +1196,60 @@ mod model {
                 .map(|(id, terminal)| terminal.said(id))
                 .collect();
             assert!(terminals.len() <= TERMINALS_MAX);
-            // During Deployment 1 dual-write (`Running.statuses`/`Exit.statuses`
-            // plus legacy `Terminal.statuses`), cap each copy to half the budget
-            // so total encoded children bytes stay within LISTING_CHILDREN_BYTES_MAX.
-            bound_fair(
+            bound_listing_children(
                 &mut terminals,
-                |terminal| {
-                    terminal
-                        .statuses
-                        .as_mut()
-                        .map(|statuses| &mut statuses.children)
-                },
-                |child| child.encoded_len().saturating_add(16),
-                LISTING_CHILDREN_BYTES_MAX / 2,
+                LISTING_CHILDREN_BYTES_MAX / LISTING_CHILDREN_DUAL_WRITE_COPIES,
             );
-            for terminal in &mut terminals {
-                let kept_children = terminal
-                    .statuses
-                    .as_ref()
-                    .map_or(0, |statuses| statuses.children.len());
-                if terminal
-                    .statuses
-                    .as_ref()
-                    .is_some_and(|statuses| statuses.root.is_none() && statuses.children.is_empty())
-                {
-                    terminal.statuses = None;
-                }
-                match &mut terminal.program {
-                    Some(api::terminal::Program::Runs(runs)) => {
-                        if let Some(statuses) = &mut runs.statuses {
-                            statuses.children.truncate(kept_children);
-                            if statuses.root.is_none() && statuses.children.is_empty() {
-                                runs.statuses = None;
-                            }
-                        }
-                    }
-                    Some(api::terminal::Program::Ended(exit)) => {
-                        if let Some(statuses) = &mut exit.statuses {
-                            statuses.children.truncate(kept_children);
-                            if statuses.root.is_none() && statuses.children.is_empty() {
-                                exit.statuses = None;
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
             bound_listing_resumes(&mut terminals, LISTING_RESUMES_BYTES_MAX);
             api::Listing { terminals }
+        }
+    }
+
+    const LISTING_CHILDREN_DUAL_WRITE_COPIES: usize = 2;
+
+    pub(super) fn bound_listing_children(terminals: &mut [api::Terminal], budget: usize) {
+        bound_fair(
+            terminals,
+            |terminal| {
+                terminal
+                    .statuses
+                    .as_mut()
+                    .map(|statuses| &mut statuses.children)
+            },
+            |child| child.encoded_len().saturating_add(16),
+            budget,
+        );
+        for terminal in terminals {
+            let kept_children = terminal
+                .statuses
+                .as_ref()
+                .map_or(0, |statuses| statuses.children.len());
+            if terminal
+                .statuses
+                .as_ref()
+                .is_some_and(|statuses| statuses.root.is_none() && statuses.children.is_empty())
+            {
+                terminal.statuses = None;
+            }
+            match &mut terminal.program {
+                Some(api::terminal::Program::Runs(runs)) => {
+                    if let Some(statuses) = &mut runs.statuses {
+                        statuses.children.truncate(kept_children);
+                        if statuses.root.is_none() && statuses.children.is_empty() {
+                            runs.statuses = None;
+                        }
+                    }
+                }
+                Some(api::terminal::Program::Ended(exit)) => {
+                    if let Some(statuses) = &mut exit.statuses {
+                        statuses.children.truncate(kept_children);
+                        if statuses.root.is_none() && statuses.children.is_empty() {
+                            exit.statuses = None;
+                        }
+                    }
+                }
+                None => {}
+            }
         }
     }
 
@@ -1548,7 +1542,7 @@ pub(crate) mod tests {
     use tokio::runtime::{self, Runtime};
     use tonic::Code;
 
-    use super::model::bound_listing_resumes;
+    use super::model::{bound_listing_children, bound_listing_resumes};
     use super::{AfterExit, Ending, FinalMeta, Listed, MetaUpdate, Mux, Reserved, spawned};
     use crate::api::{self, Listing};
     use crate::asked::{AbsoluteCwd, Ends, Launch, Opens, ShownKeys, Size, Tag};
@@ -1858,6 +1852,158 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(kept, [true, false, false]);
+    }
+
+    #[test]
+    fn listing_children_are_fair_bounded_across_legacy_and_scoped_statuses() {
+        let make_running_child = |id: &str| api::ChildProgramStatus {
+            id: id.to_owned(),
+            status: Some(api::ProgramStatus {
+                phase: Some(api::program_status::Phase::Done(api::ProgramStatusDone {
+                    message: Some("x".repeat(200)),
+                })),
+                app: None,
+                title: None,
+                at: None,
+            }),
+        };
+        let make_ended_child = |id: &str| api::EndedChildProgramStatus {
+            id: id.to_owned(),
+            status: Some(api::EndedProgramStatus {
+                phase: Some(api::ended_program_status::Phase::Done(
+                    api::ProgramStatusDone {
+                        message: Some("x".repeat(200)),
+                    },
+                )),
+                app: None,
+                title: None,
+                at: None,
+            }),
+        };
+        let running_root = api::ProgramStatus {
+            phase: Some(api::program_status::Phase::Idle(api::ProgramStatusIdle {})),
+            app: None,
+            title: None,
+            at: None,
+        };
+        let ended_root = api::EndedProgramStatus {
+            phase: Some(api::ended_program_status::Phase::Done(
+                api::ProgramStatusDone { message: None },
+            )),
+            app: None,
+            title: None,
+            at: None,
+        };
+        let ended_legacy_root = api::ProgramStatus {
+            phase: Some(api::program_status::Phase::Done(api::ProgramStatusDone {
+                message: None,
+            })),
+            app: None,
+            title: None,
+            at: None,
+        };
+        let make_running = |id: u32, with_root: bool, child_ids: &[&str]| {
+            let statuses = api::ProgramStatuses {
+                root: with_root.then(|| running_root.clone()),
+                children: child_ids
+                    .iter()
+                    .map(|cid| make_running_child(cid))
+                    .collect(),
+            };
+            api::Terminal {
+                key: Some(api::TerminalKey { id, made_at: None }),
+                program: Some(api::terminal::Program::Runs(api::Running {
+                    pid: id,
+                    foreground: None,
+                    ran: None,
+                    resumes: None,
+                    statuses: Some(statuses.clone()),
+                })),
+                statuses: Some(statuses),
+                ..api::Terminal::default()
+            }
+        };
+        let make_ended = |id: u32, with_root: bool, child_ids: &[&str]| api::Terminal {
+            key: Some(api::TerminalKey { id, made_at: None }),
+            program: Some(api::terminal::Program::Ended(api::Exit {
+                how: Some(api::exit::How::Code(0)),
+                statuses: Some(api::EndedProgramStatuses {
+                    root: with_root.then(|| ended_root.clone()),
+                    children: child_ids.iter().map(|cid| make_ended_child(cid)).collect(),
+                }),
+            })),
+            statuses: Some(api::ProgramStatuses {
+                root: with_root.then(|| ended_legacy_root.clone()),
+                children: child_ids
+                    .iter()
+                    .map(|cid| make_running_child(cid))
+                    .collect(),
+            }),
+            ..api::Terminal::default()
+        };
+
+        let unit_cost = make_running_child("c1").encoded_len() + 16;
+        assert_eq!(
+            make_ended_child("c1").encoded_len(),
+            make_running_child("c1").encoded_len()
+        );
+        let mut terminals = vec![
+            make_running(1, true, &["c1", "c2", "c3"]),
+            make_ended(2, true, &["c1", "c2"]),
+            make_running(3, false, &["c1", "c2"]),
+            make_ended(4, false, &["c1", "c2"]),
+        ];
+
+        bound_listing_children(&mut terminals, unit_cost * 5);
+        let summary = |terminals: &[api::Terminal]| -> Vec<(Option<usize>, Option<usize>)> {
+            terminals
+                .iter()
+                .map(|t| {
+                    let legacy = t.statuses.as_ref().map(|s| s.children.len());
+                    let scoped = match t.program.as_ref() {
+                        Some(api::terminal::Program::Runs(r)) => {
+                            r.statuses.as_ref().map(|s| s.children.len())
+                        }
+                        Some(api::terminal::Program::Ended(e)) => {
+                            e.statuses.as_ref().map(|s| s.children.len())
+                        }
+                        None => None,
+                    };
+                    (legacy, scoped)
+                })
+                .collect()
+        };
+        assert_eq!(
+            summary(&terminals),
+            [
+                (Some(2), Some(2)),
+                (Some(1), Some(1)),
+                (Some(1), Some(1)),
+                (Some(1), Some(1)),
+            ]
+        );
+
+        bound_listing_children(&mut terminals, unit_cost * 2);
+        assert_eq!(
+            summary(&terminals),
+            [
+                (Some(1), Some(1)),
+                (Some(1), Some(1)),
+                (None, None),
+                (None, None),
+            ]
+        );
+
+        bound_listing_children(&mut terminals, 0);
+        assert_eq!(
+            summary(&terminals),
+            [
+                (Some(0), Some(0)),
+                (Some(0), Some(0)),
+                (None, None),
+                (None, None),
+            ]
+        );
     }
 
     #[test]
