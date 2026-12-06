@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use lune_protocol::github::{Issue, IssueState};
+use lune_protocol::github::{Issue, IssueKind, IssueState};
 use lune_protocol::watch::HostVersion;
 use lune_waits::{Began, Gap, Lasted, eventually};
 use luned::api::change_projects_request::{Change, ForgetProject};
@@ -1400,9 +1400,12 @@ fn a_branch_shows_the_issue_it_was_made_for_or_the_one_its_pull_request_closes()
         issues
             .map(|it| {
                 let read = Issue::of_api(&it).expect("luned tells an issue as it reads");
+                let IssueKind::GitHub { page, state } = read.kind else {
+                    panic!("expected GitHub issue");
+                };
                 (
                     it.dir,
-                    (read.number().get().get(), read.state, read.others.get()),
+                    (page.number().get().get(), state, read.others.get()),
                 )
             })
             .collect()

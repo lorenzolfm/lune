@@ -3,7 +3,7 @@ use std::path::Path;
 use lune_protocol::github::IssueNumber;
 use luned::Directory;
 use luned::links::{self, Pasted, Unready};
-pub use luned::links::{At, Kind, Link, Progress, Readied, Wanted, Work};
+pub use luned::links::{At, Kind, Linear, Link, PageLink, Progress, Readied, Wanted, Work};
 use luned::log;
 
 use crate::host::{Event, Events};
@@ -470,6 +470,17 @@ mod tests {
         let file = Work::File(links::File::parse("/w/plan.md", None).unwrap());
         let others = vec![remote(far(), vec![view(7, "/f")])];
         let (found, asked) = asking(&file, others, |_| nowhere());
+        assert_eq!(found, Err("no session works in cashubtc/cdk".to_owned()));
+        assert_eq!(asked, [Machine::Local]);
+    }
+
+    #[test]
+    fn a_linear_issue_goes_to_no_other_machine() {
+        let linear = Work::Linear(
+            links::Linear::parse("https://linear.app/acme/issue/ENG-123", None).unwrap(),
+        );
+        let others = vec![remote(far(), vec![view(7, "/f")])];
+        let (found, asked) = asking(&linear, others, |_| nowhere());
         assert_eq!(found, Err("no session works in cashubtc/cdk".to_owned()));
         assert_eq!(asked, [Machine::Local]);
     }

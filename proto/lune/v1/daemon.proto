@@ -255,6 +255,7 @@ message PasteRequest {
   oneof work {
     string link = 2;
     File file = 3;
+    Linear linear = 8;
   }
   repeated Worked worked = 4;
   bool at_head = 5;
@@ -263,6 +264,11 @@ message PasteRequest {
 
   message File {
     string path = 1;
+    optional string from = 2;
+  }
+
+  message Linear {
+    string url = 1;
     optional string from = 2;
   }
 
@@ -561,6 +567,7 @@ enum IssueState {
   ISSUE_STATE_UNSPECIFIED = 0;
   ISSUE_STATE_OPEN = 1;
   ISSUE_STATE_CLOSED = 2;
+  ISSUE_STATE_LINKED = 3;
 }
 
 message Checks {

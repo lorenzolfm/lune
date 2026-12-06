@@ -613,3 +613,66 @@ fn start_refuses_corrupt_agent_file_without_harness_override() {
         "corrupt agent file refuses before creating any worktree"
     );
 }
+
+#[test]
+fn a_linear_issue_starts_in_a_worktree_named_after_its_key_with_an_agent_on_it() {
+    let owned = Owned::new();
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let bare = clone.join(".bare");
+    let asked = host.home.path().join("claude-asked");
+    let claude = format!(
+        "printf '%s\\n' \"$@\" > {0}.part && mv {0}.part {0}\nexec sleep 600\n",
+        asked.display()
+    );
+    script(&host.bin().join("claude"), &claude);
+
+    let url = "https://linear.app/acme/issue/ENG-123/fix-login";
+    let canonical = "https://linear.app/acme/issue/ENG-123";
+    let issue = clone.join("eng-123");
+    assert_eq!(
+        said(&started(host, &clone.join("main"), url, &[])),
+        shown(&issue)
+    );
+    assert!(
+        issue.join(".git").is_file(),
+        "the Linear issue's worktree is made"
+    );
+    let agent = eventually("an agent starts on the Linear issue", || {
+        fs::read_to_string(&asked).ok()
+    });
+    assert_eq!(agent, format!("--\nTackle {canonical}\n"));
+
+    let key = "branch.eng-123.lune-issue";
+    let mut kept = std::process::Command::new("git");
+    kept.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let kept = kept
+        .arg("-C")
+        .arg(&bare)
+        .args(["config", "--get", key])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(kept.stdout).unwrap().trim_end(),
+        canonical
+    );
+
+    let reported = eventually("luned reports the remembered Linear issue", || {
+        host.host()
+            .issues
+            .into_iter()
+            .find(|it| it.dir == issue.display().to_string())
+    });
+    let parsed = lune_protocol::github::Issue::of_api(&reported)
+        .expect("reported Linear issue decodes off the wire");
+    assert_eq!(parsed.url(), canonical);
+    assert_eq!(parsed.label(), "ENG-123");
+    assert!(
+        host.gh.issue_states_asked().is_empty(),
+        "gh issue view is never called for a Linear issue"
+    );
+}

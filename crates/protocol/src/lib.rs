@@ -7,6 +7,7 @@ pub mod env;
 pub mod git;
 pub mod github;
 pub mod grapheme;
+pub mod linear;
 pub mod machine;
 pub mod made;
 pub mod moonlight;

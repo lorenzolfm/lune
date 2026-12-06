@@ -21,8 +21,8 @@ use lune_domain::rows::{self, FlowRow, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{
-    self, Issue, IssueState, Mergeability, ParsedIssues, ParsedPullRequests, PullRequest, State,
-    Verdict,
+    self, Issue, IssueKind, IssueState, Mergeability, ParsedIssues, ParsedPullRequests,
+    PullRequest, State, Verdict,
 };
 use lune_protocol::project_colour;
 use lune_protocol::said::Said;
@@ -85,7 +85,7 @@ use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
 use crate::prune;
-use crate::pull::{Asking, Found, Link, Others, Progress, Wanted, Work, Worked};
+use crate::pull::{Asking, Found, Link, Others, PageLink, Progress, Wanted, Work, Worked};
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
@@ -1184,7 +1184,7 @@ struct Checkout {
     status: String,
     changed: Option<Changed>,
     pull_request: Option<Numbered>,
-    issue: Option<IssueNumbered>,
+    issue: Option<Box<IssueNumbered>>,
 }
 
 pub use named::{Branched, Named};
@@ -1311,8 +1311,7 @@ struct Attached<T> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IssueNumbered {
-    number: Attached<github::IssueNumber>,
-    state: IssueState,
+    source: statusbar::IssueSource,
     others: github::Others,
 }
 
@@ -1324,27 +1323,14 @@ impl Attached<github::PullNumber> {
         }
     }
 
-    fn link(&self) -> Option<Link> {
+    fn link(&self) -> Option<PageLink> {
         self.repository
             .as_ref()
-            .map(|repository| Link::pull(repository.clone(), self.number))
+            .map(|repository| PageLink::GitHub(Link::pull(repository.clone(), self.number)))
     }
 }
 
-impl Attached<github::IssueNumber> {
-    fn of_issue(page: &github::IssuePage) -> Self {
-        Attached {
-            number: page.number(),
-            repository: page.is_on_github().then(|| page.repository().clone()),
-        }
-    }
-
-    fn link(&self) -> Option<Link> {
-        self.repository
-            .as_ref()
-            .map(|repository| Link::issue(repository.clone(), self.number))
-    }
-}
+pub const LINEAR_ISSUE_COLOUR: Color = moonlight::BLUE;
 
 #[must_use]
 pub const fn issue_colour(state: IssueState) -> Color {
@@ -1356,22 +1342,47 @@ pub const fn issue_colour(state: IssueState) -> Color {
 
 impl IssueNumbered {
     fn of(issue: &Issue) -> IssueNumbered {
+        let source = match &issue.kind {
+            IssueKind::GitHub { page, state } => statusbar::IssueSource::GitHub {
+                number: page.number(),
+                repository: page.is_on_github().then(|| page.repository().clone()),
+                state: *state,
+            },
+            IssueKind::Linear(page) => statusbar::IssueSource::Linear(page.clone()),
+        };
         IssueNumbered {
-            number: Attached::of_issue(&issue.page),
-            state: issue.state,
+            source,
             others: issue.others,
         }
     }
 
+    fn label(&self) -> String {
+        match &self.source {
+            statusbar::IssueSource::GitHub { number, .. } => number.to_string(),
+            statusbar::IssueSource::Linear(page) => page.key().to_string(),
+        }
+    }
+
+    fn link(&self) -> Option<PageLink> {
+        match &self.source {
+            statusbar::IssueSource::GitHub {
+                number, repository, ..
+            } => repository
+                .as_ref()
+                .map(|repository| PageLink::GitHub(Link::issue(repository.clone(), *number))),
+            statusbar::IssueSource::Linear(page) => Some(PageLink::Linear(page.clone())),
+        }
+    }
+
     fn colour(&self) -> Color {
-        issue_colour(self.state)
+        match &self.source {
+            statusbar::IssueSource::GitHub { state, .. } => issue_colour(*state),
+            statusbar::IssueSource::Linear(_) => LINEAR_ISSUE_COLOUR,
+        }
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
-        let shown = Span::styled(
-            self.number.number.to_string(),
-            Style::new().fg(self.colour()),
-        );
+        let shown = Span::styled(self.label(), Style::new().fg(self.colour()));
         let others = (self.others != github::Others::NONE).then(|| {
             let others = format!("+{}", self.others.get());
             Span::styled(others, Style::new().fg(moonlight::MUTE))
@@ -1389,7 +1400,7 @@ impl Numbered {
         self.number.number.to_string()
     }
 
-    fn link(&self) -> Option<Link> {
+    fn link(&self) -> Option<PageLink> {
         self.number.link()
     }
 
@@ -2128,10 +2139,10 @@ pub enum Asked {
         place: Place,
     },
     Take,
-    Copy(Link),
+    Copy(PageLink),
     CopyText(Excerpt),
     Log(LogCommand),
-    Browse(Link),
+    Browse(PageLink),
     Leave,
     Close {
         on: Machine,
@@ -3915,7 +3926,7 @@ impl Sidebar {
         self.state().due(now)
     }
 
-    pub fn number_clicked(&mut self, link: Link) -> Asked {
+    pub fn number_clicked(&mut self, link: PageLink) -> Asked {
         self.edit(|state| state.number_clicked(link))
     }
 
@@ -6290,7 +6301,7 @@ impl SidebarState {
         Asked::Nothing
     }
 
-    fn number_clicked(&mut self, link: Link) -> Asked {
+    fn number_clicked(&mut self, link: PageLink) -> Asked {
         self.unpend();
         Asked::Copy(link)
     }
@@ -6829,8 +6840,7 @@ impl SidebarState {
             Some(menu) => menu.context().clone(),
             None => self.row_context(),
         };
-        let from = context.cwd().cloned();
-        let Some(work) = Work::parse(text, from) else {
+        let Some(work) = Work::parse_in(text, context.cwd().cloned(), context.link_dir()) else {
             return Asked::Nothing;
         };
         let menu_afloat = self.modes.is_afloat();
@@ -6840,7 +6850,7 @@ impl SidebarState {
         }
         let checked_out = match &work {
             Work::Link(link) => self.checked_out_worktree(link, Some(context.machine())),
-            Work::File(_) => None,
+            Work::Linear(_) | Work::File(_) => None,
         };
         if let Some((on, place)) = checked_out {
             self.end_mode();
@@ -9515,9 +9525,7 @@ fn build_worktree_status(
         .as_ref()
         .and_then(|checkout| checkout.issue.as_ref())
         .map(|issue| statusbar::IssueInfo {
-            number: issue.number.number,
-            repository: issue.number.repository.clone(),
-            state: issue.state,
+            source: issue.source.clone(),
             others: issue.others,
         });
     statusbar::WorktreeInfo {
@@ -9889,7 +9897,7 @@ fn checkout(
         status,
         changed: head.changed(),
         pull_request: pull_request.and_then(numbered),
-        issue: issue.map(IssueNumbered::of),
+        issue: issue.map(|issue| Box::new(IssueNumbered::of(issue))),
     })
 }
 
@@ -10023,7 +10031,7 @@ pub fn next_spin(wall: SystemTime) -> Duration {
 struct NumberAt {
     line: usize,
     columns: Range<usize>,
-    link: Link,
+    link: PageLink,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10565,7 +10573,7 @@ impl Keeps {
 
 struct Beside {
     spans: Vec<Span<'static>>,
-    numbers: Vec<(Range<usize>, Link)>,
+    numbers: Vec<(Range<usize>, PageLink)>,
     status: String,
 }
 
@@ -10602,7 +10610,7 @@ impl Beside {
             let start: usize = spans.iter().map(Span::width).sum();
             let (shown, others) = issue.spans();
             let columns = start..start + shown.width();
-            numbers.extend(issue.number.link().map(|link| (columns, link)));
+            numbers.extend(issue.link().map(|link| (columns, link)));
             spans.push(shown);
             spans.extend(others);
         }
@@ -14531,12 +14539,12 @@ mod tests {
 
     fn issue_of(number: u32, state: IssueState, others: u32) -> Issue {
         let url = format!("https://github.com/owner/repo/issues/{number}");
-        let page = lune_protocol::github::IssuePage::parse(&url).expect("an issue's page");
-        Issue {
+        let page = lune_protocol::github::GitHubIssuePage::parse(&url).expect("an issue's page");
+        Issue::github(
             page,
             state,
-            others: github::Others::new(others).expect("a count a row shows"),
-        }
+            github::Others::new(others).expect("a count a row shows"),
+        )
     }
 
     fn issues_sidebar() -> Sidebar {
@@ -14630,7 +14638,7 @@ mod tests {
         assert_eq!(number_spot(&drawn, 9), columns(9, "#5"));
         let issue = |number| {
             let url = format!("https://github.com/owner/repo/issues/{number}");
-            Link::parse(&url).expect("a link")
+            PageLink::GitHub(Link::parse(&url).expect("a link"))
         };
         let on = drawn.at(Position::new(columns(6, "#299")[0], 6));
         assert_eq!(on, Some(Hit::Number(issue(299))));
@@ -14669,7 +14677,9 @@ mod tests {
         let mut sidebar = issues_sidebar();
         sidebar.focus(Keys::Sidebar, test_wall());
         let now = moment(160_000);
-        let issue = Link::parse("https://github.com/owner/repo/issues/299").expect("a link");
+        let issue = PageLink::GitHub(
+            Link::parse("https://github.com/owner/repo/issues/299").expect("a link"),
+        );
         sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
         type_in(&mut sidebar, "mi");
         let (lines, _) = seen_at(&mut sidebar, true, 32, 24, now);
@@ -14693,6 +14703,82 @@ mod tests {
                 .is_some_and(|said| said.contains("no issue on this")),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn a_linear_issue_shows_on_its_row_and_opens_or_yanks_with_m_i() {
+        let linear_url = "https://linear.app/acme/issue/ENG-123";
+        let linear_page =
+            lune_protocol::linear::LinearIssuePage::parse(linear_url).expect("a Linear page");
+        let linear_issue = Issue::linear(
+            linear_page.clone(),
+            github::Others::new(1).expect("others count"),
+        );
+        let views = vec![view(1, 1, "/w/a", "fish")];
+        let mut host = host(vec![session("s", 10, views)], Vec::new());
+        checked_out(
+            &mut host.git_statuses,
+            &mut host.pull_requests,
+            "/w/a",
+            "eng-123",
+            None,
+        );
+        host.issues.push(linear_issue.to_api("/w/a"));
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let now = moment(160_000);
+        let area = Rect::new(0, 0, 40, 12);
+        let mut buffer = Buffer::empty(area);
+        sidebar.place_rows(area);
+        let drawn = sidebar.draw_rows(&mut buffer, area, test_wall());
+        let lines: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let row = lines
+            .iter()
+            .position(|line| line.contains("ENG-123+1"))
+            .expect("sidebar shows Linear issue and +others");
+        let start = lines[row].find("ENG-123").unwrap();
+        let col = u16::try_from(lines[row][..start].width()).unwrap();
+        assert_eq!(
+            buffer[(col, u16::try_from(row).unwrap())].fg,
+            LINEAR_ISSUE_COLOUR
+        );
+        let expected_link = PageLink::Linear(linear_page);
+        assert_eq!(
+            drawn.at(Position::new(col, u16::try_from(row).unwrap())),
+            Some(Hit::Number(expected_link.clone()))
+        );
+
+        sidebar.light(Spot::Local(tab_view_of("s", 10, 1, 1)));
+        type_in(&mut sidebar, "mi");
+        assert_eq!(
+            sidebar.key(&char('y'), now),
+            Asked::Copy(expected_link.clone())
+        );
+        type_in(&mut sidebar, "mi");
+        assert_eq!(sidebar.key(&char('o'), now), Asked::Browse(expected_link));
+
+        let pasted = "https://linear.app/acme/issue/ENG-456/new-feature";
+        assert_eq!(sidebar.paste(pasted, test_wall()), Asked::Nothing);
+        let (menu_lines, _) = seen_at(&mut sidebar, true, 40, 24, now);
+        assert!(
+            menu_lines
+                .iter()
+                .any(|line| line.contains("ENG-456") && line.contains("acme")),
+            "{menu_lines:#?}"
+        );
+        for offered in [" t  Tackle", " s  Ship", " w  Worktree"] {
+            assert!(
+                menu_lines.iter().any(|line| line == offered),
+                "{menu_lines:#?}"
+            );
+        }
     }
 
     #[test]
@@ -15635,8 +15721,8 @@ mod tests {
 
     const LINK: &str = "https://github.com/owner/repo/pull/246";
 
-    fn link() -> Link {
-        Link::parse(LINK).expect("a link")
+    fn link() -> PageLink {
+        PageLink::GitHub(Link::parse(LINK).expect("a link"))
     }
 
     fn owner_s_page(number: u32) -> PullPage {
@@ -16087,7 +16173,7 @@ mod tests {
         assert_eq!(sidebar.copied, None, "what opens shows");
 
         let far = "https://github.com/owner/repo/pull/8";
-        let far_link = Link::parse(far).expect("a link");
+        let far_link = PageLink::GitHub(Link::parse(far).expect("a link"));
         let mut host = machines();
         let Reached::Host(there) = host.remotes[0].reached.as_mut().unwrap() else {
             panic!("nixos is reached");
@@ -17650,13 +17736,12 @@ mod tests {
             Some((github::PullNumber::of(334).unwrap(), Some(Verdict::Passing)))
         );
         let issue = wt.issue.as_ref().unwrap();
-        assert_eq!(issue.number, github::IssueNumber::of(1018).unwrap());
-        assert_eq!(issue.state, IssueState::Open);
+        assert_eq!(issue.label(), "#1018");
         assert_eq!(issue.colour(), moonlight::GREEN);
         assert_eq!(issue.others, github::Others::new(2).unwrap());
         assert_eq!(
             issue.link(),
-            Link::parse("https://github.com/owner/repo/issues/1018")
+            Link::parse("https://github.com/owner/repo/issues/1018").map(PageLink::GitHub)
         );
 
         let view = snapshot.view.as_ref().unwrap();
@@ -17681,7 +17766,9 @@ mod tests {
         let issue_col = u16::try_from(rendered[..rendered.find("#1018").unwrap()].width()).unwrap();
         assert_eq!(
             spots.at(Position::new(issue_col, 0)),
-            Link::parse("https://github.com/owner/repo/issues/1018").as_ref()
+            Link::parse("https://github.com/owner/repo/issues/1018")
+                .map(PageLink::GitHub)
+                .as_ref()
         );
     }
 

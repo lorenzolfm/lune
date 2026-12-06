@@ -1481,7 +1481,7 @@ enum Effect {
     RetireRemotes(HashSet<Destination>),
     Ssh(Destination),
     Forget(Destination),
-    BrowseLink(pull::Link),
+    BrowseLink(pull::PageLink),
     KeepWidth,
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
@@ -1624,7 +1624,7 @@ pub struct App {
     settling: Settling,
     drawn: Drawn,
     drawn_aloud: Spots<aloud::Button>,
-    drawn_bar_links: Spots<pull::Link>,
+    drawn_bar_links: Spots<pull::PageLink>,
     last_usage: Option<(agents::Harness, AgentUsage)>,
     hardware: hardware::Poll,
     pointer: Option<Position>,
@@ -4279,7 +4279,7 @@ impl App {
             Event::Goes(going) => self.goes(going, now.system),
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Filed(link)) => {
-                self.queue_effect(Effect::BrowseLink(link));
+                self.queue_effect(Effect::BrowseLink(link.into()));
                 false
             }
             #[cfg(not(target_os = "macos"))]

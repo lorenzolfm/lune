@@ -4,6 +4,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 
+use crate::linear::{LinearIssuePage, on_linear};
 use crate::v1;
 
 pub const PULL_REQUESTS_MAX: usize = 2048;
@@ -654,21 +655,21 @@ impl PullRequest {
 }
 
 #[derive(Clone, Debug)]
-pub struct IssuePage {
+pub struct GitHubIssuePage {
     url: String,
     host: String,
     repository: NameWithOwner,
     number: IssueNumber,
 }
 
-impl IssuePage {
-    pub fn parse(url: &str) -> Result<IssuePage, String> {
+impl GitHubIssuePage {
+    pub fn parse(url: &str) -> Result<GitHubIssuePage, String> {
         let Numbered {
             host,
             repository,
             number,
         } = numbered_page(url, PageKind::Issue)?;
-        Ok(IssuePage {
+        Ok(GitHubIssuePage {
             url: url.to_owned(),
             host,
             repository,
@@ -677,10 +678,10 @@ impl IssuePage {
     }
 
     #[must_use]
-    pub fn on_github(repository: NameWithOwner, number: IssueNumber) -> IssuePage {
+    pub fn on_github(repository: NameWithOwner, number: IssueNumber) -> GitHubIssuePage {
         let url = format!("{HTTPS}{GITHUB}/{repository}{ISSUES}{}", number.get());
         assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
-        IssuePage {
+        GitHubIssuePage {
             url,
             host: GITHUB.to_owned(),
             repository,
@@ -709,15 +710,73 @@ impl IssuePage {
     }
 }
 
-impl PartialEq for IssuePage {
-    fn eq(&self, other: &IssuePage) -> bool {
+impl PartialEq for GitHubIssuePage {
+    fn eq(&self, other: &GitHubIssuePage) -> bool {
         self.number == other.number
             && same_host(&self.host, &other.host)
             && self.repository == other.repository
     }
 }
 
-impl Eq for IssuePage {}
+impl Eq for GitHubIssuePage {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssuePage {
+    GitHub(GitHubIssuePage),
+    Linear(LinearIssuePage),
+}
+
+impl IssuePage {
+    pub fn parse(url: &str) -> Result<IssuePage, String> {
+        if url.starts_with(HTTPS) && on_linear(url).is_some() {
+            LinearIssuePage::parse(url).map(IssuePage::Linear)
+        } else {
+            GitHubIssuePage::parse(url).map(IssuePage::GitHub)
+        }
+    }
+
+    #[must_use]
+    pub fn on_github(repository: NameWithOwner, number: IssueNumber) -> IssuePage {
+        IssuePage::GitHub(GitHubIssuePage::on_github(repository, number))
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        match self {
+            IssuePage::GitHub(page) => page.url(),
+            IssuePage::Linear(page) => page.url(),
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            IssuePage::GitHub(page) => page.number().to_string(),
+            IssuePage::Linear(page) => page.key().to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn github(&self) -> Option<&GitHubIssuePage> {
+        match self {
+            IssuePage::GitHub(page) => Some(page),
+            IssuePage::Linear(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn linear(&self) -> Option<&LinearIssuePage> {
+        match self {
+            IssuePage::GitHub(_) => None,
+            IssuePage::Linear(page) => Some(page),
+        }
+    }
+
+    #[must_use]
+    pub fn is_on_github(&self) -> bool {
+        matches!(self, IssuePage::GitHub(page) if page.is_on_github())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IssueState {
@@ -730,14 +789,6 @@ impl IssueState {
         match self {
             IssueState::Open => v1::IssueState::Open,
             IssueState::Closed => v1::IssueState::Closed,
-        }
-    }
-
-    fn of_api(said: i32) -> Option<IssueState> {
-        match v1::IssueState::try_from(said).ok()? {
-            v1::IssueState::Unspecified => None,
-            v1::IssueState::Open => Some(IssueState::Open),
-            v1::IssueState::Closed => Some(IssueState::Closed),
         }
     }
 }
@@ -762,33 +813,97 @@ impl Others {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssueKind {
+    GitHub {
+        page: GitHubIssuePage,
+        state: IssueState,
+    },
+    Linear(LinearIssuePage),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issue {
-    pub page: IssuePage,
-    pub state: IssueState,
+    pub kind: IssueKind,
     pub others: Others,
 }
 
 impl Issue {
     #[must_use]
-    pub const fn number(&self) -> IssueNumber {
-        self.page.number()
+    pub fn github(page: GitHubIssuePage, state: IssueState, others: Others) -> Issue {
+        Issue {
+            kind: IssueKind::GitHub { page, state },
+            others,
+        }
+    }
+
+    #[must_use]
+    pub fn linear(page: LinearIssuePage, others: Others) -> Issue {
+        Issue {
+            kind: IssueKind::Linear(page),
+            others,
+        }
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        match &self.kind {
+            IssueKind::GitHub { page, .. } => page.url(),
+            IssueKind::Linear(page) => page.url(),
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> String {
+        match &self.kind {
+            IssueKind::GitHub { page, .. } => page.number().to_string(),
+            IssueKind::Linear(page) => page.key().to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn page(&self) -> IssuePage {
+        match &self.kind {
+            IssueKind::GitHub { page, .. } => IssuePage::GitHub(page.clone()),
+            IssueKind::Linear(page) => IssuePage::Linear(page.clone()),
+        }
     }
 
     #[must_use]
     pub fn to_api(&self, dir: &str) -> v1::Issue {
+        let (url, state) = match &self.kind {
+            IssueKind::GitHub { page, state } => (page.url().to_owned(), state.to_api()),
+            IssueKind::Linear(page) => (page.url().to_owned(), v1::IssueState::Linked),
+        };
         v1::Issue {
             dir: dir.to_owned(),
-            url: self.page.url().to_owned(),
-            state: self.state.to_api().into(),
+            url,
+            state: state.into(),
             others: self.others.get(),
         }
     }
 
     #[must_use]
     pub fn of_api(issue: &v1::Issue) -> Option<Self> {
+        let page = IssuePage::parse(&issue.url).ok()?;
+        let state = v1::IssueState::try_from(issue.state).ok()?;
+        let kind = match (page, state) {
+            (IssuePage::GitHub(page), v1::IssueState::Open) => IssueKind::GitHub {
+                page,
+                state: IssueState::Open,
+            },
+            (IssuePage::GitHub(page), v1::IssueState::Closed) => IssueKind::GitHub {
+                page,
+                state: IssueState::Closed,
+            },
+            (IssuePage::Linear(page), v1::IssueState::Linked) => IssueKind::Linear(page),
+            (IssuePage::GitHub(_), v1::IssueState::Unspecified | v1::IssueState::Linked)
+            | (
+                IssuePage::Linear(_),
+                v1::IssueState::Unspecified | v1::IssueState::Open | v1::IssueState::Closed,
+            ) => return None,
+        };
         Some(Issue {
-            page: IssuePage::parse(&issue.url).ok()?,
-            state: IssueState::of_api(issue.state)?,
+            kind,
             others: Others::new(issue.others)?,
         })
     }
@@ -900,10 +1015,12 @@ impl<'a, T: ByDir> Parsed<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Checks, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssueNumber, IssuePage, IssueState,
-        Mergeability, NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues,
-        ParsedPullRequests, PullNumber, PullPage, PullRequest, State, Verdict, WorkNumber, v1,
+        Checks, GitHubIssuePage, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssueNumber, IssuePage,
+        IssueState, Mergeability, NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX,
+        ParsedIssues, ParsedPullRequests, PullNumber, PullPage, PullRequest, State, Verdict,
+        WorkNumber, v1,
     };
+    use crate::linear::LinearIssuePage;
 
     #[test]
     fn a_pull_request_reads_back_as_the_daemon_wrote_it() {
@@ -1268,13 +1385,9 @@ mod tests {
 
     #[test]
     fn an_issue_reads_back_as_the_daemon_wrote_it() {
-        let page = IssuePage::parse("https://github.com/owner/repo/issues/299").unwrap();
+        let page = GitHubIssuePage::parse("https://github.com/owner/repo/issues/299").unwrap();
         for (state, others) in [(IssueState::Open, 0), (IssueState::Closed, 2)] {
-            let issue = Issue {
-                page: page.clone(),
-                state,
-                others: Others::new(others).unwrap(),
-            };
+            let issue = Issue::github(page.clone(), state, Others::new(others).unwrap());
             let told = issue.to_api("/w/issue-299");
             assert_eq!(told.dir, "/w/issue-299");
             assert_eq!(Issue::of_api(&told), Some(issue));
@@ -1286,6 +1399,15 @@ mod tests {
             others: 0,
         };
         assert_eq!(Issue::of_api(&unsaid), None, "an issue in no state");
+        let linked_github = v1::Issue {
+            state: v1::IssueState::Linked.into(),
+            ..unsaid.clone()
+        };
+        assert_eq!(
+            Issue::of_api(&linked_github),
+            None,
+            "a GitHub issue is never linked without state"
+        );
         let unknown = v1::Issue { state: 7, ..unsaid };
         assert_eq!(
             Issue::of_api(&unknown),
@@ -1306,13 +1428,43 @@ mod tests {
             ..most
         };
         assert_eq!(Issue::of_api(&past), None, "more others than a PR closes");
+
+        let linear = LinearIssuePage::parse("https://linear.app/acme/issue/ENG-123").unwrap();
+        let linked = Issue::linear(linear.clone(), Others::new(1).unwrap());
+        let told = linked.to_api("/w/eng-123");
+        assert_eq!(told.dir, "/w/eng-123");
+        assert_eq!(told.url, "https://linear.app/acme/issue/ENG-123");
+        assert_eq!(told.state, i32::from(v1::IssueState::Linked));
+        assert_eq!(Issue::of_api(&told), Some(linked));
+        for illegal in [
+            v1::IssueState::Unspecified,
+            v1::IssueState::Open,
+            v1::IssueState::Closed,
+        ] {
+            let bad = v1::Issue {
+                state: illegal.into(),
+                ..told.clone()
+            };
+            assert_eq!(
+                Issue::of_api(&bad),
+                None,
+                "a Linear issue rejects state {illegal:?}"
+            );
+        }
     }
 
     #[test]
     fn only_an_issue_s_page_is_an_issue_s() {
         let url = "https://github.com/owner/repo/issues/299";
         let page = IssuePage::parse(url).unwrap();
-        assert_eq!((page.url(), page.number().get().get()), (url, 299));
+        assert_eq!((page.url(), page.label().as_str()), (url, "#299"));
+        let linear_url = "https://linear.app/acme/issue/ENG-42";
+        let linear = IssuePage::parse(linear_url).unwrap();
+        assert_eq!(
+            (linear.url(), linear.label().as_str()),
+            (linear_url, "ENG-42")
+        );
+        assert!(!linear.is_on_github());
         for url in [
             "https://github.com/owner/repo/pull/299",
             "https://github.com/owner/repo/issues/299/x",
@@ -1322,6 +1474,9 @@ mod tests {
             "http://github.com/owner/repo/issues/5",
             "https://github.com/ow ner/repo/issues/5",
             "https://github.com/owner/../issues/5",
+            "https://linear.app/acme/issues/ENG-42",
+            "https://linear.app/acme/issue/ENG-42/slug",
+            "http://linear.app/acme/issue/ENG-42",
             "",
         ] {
             assert!(IssuePage::parse(url).is_err(), "{url}");
@@ -1421,10 +1576,12 @@ mod tests {
 
     #[test]
     fn parsed_issues_deduplicate_validate_and_bound() {
-        let issue = |n| Issue {
-            page: IssuePage::parse(&format!("https://github.com/o/r/issues/{n}")).unwrap(),
-            state: IssueState::Open,
-            others: Others::NONE,
+        let issue = |n| {
+            Issue::github(
+                GitHubIssuePage::parse(&format!("https://github.com/o/r/issues/{n}")).unwrap(),
+                IssueState::Open,
+                Others::NONE,
+            )
         };
         let items = [
             issue(1).to_api("/w/a"),
@@ -1461,7 +1618,7 @@ mod tests {
         assert_eq!(WorkNumber::Pull(pull_id).to_string(), "!123");
         assert_eq!(WorkNumber::Issue(issue_id).to_string(), "#123");
         let pull = PullPage::parse("https://github.com/o/r/pull/123").unwrap();
-        let issue = IssuePage::parse("https://github.com/o/r/issues/123").unwrap();
+        let issue = GitHubIssuePage::parse("https://github.com/o/r/issues/123").unwrap();
         assert_eq!(pull.number(), pull_id);
         assert_eq!(issue.number(), issue_id);
         assert_eq!(pull.number().to_string(), "!123");

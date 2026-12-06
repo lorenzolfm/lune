@@ -574,7 +574,7 @@ impl Action {
                 Domain::Worktree,
                 'l',
                 "From link…",
-                &["url", "issue", "pull", "pr"],
+                &["url", "issue", "pull", "pr", "linear"],
             ),
             Action::RenameWorktree => sub(
                 Domain::Worktree,
@@ -614,7 +614,7 @@ impl Action {
                 Domain::Ship,
                 'l',
                 "From link…",
-                &["url", "issue", "pr", "file", "flow"],
+                &["url", "issue", "pr", "file", "flow", "linear"],
             ),
             Action::FlowStartPrAuto => sub(
                 Domain::Ship,
@@ -710,10 +710,20 @@ impl Action {
                 Domain::Issue,
                 'l',
                 "Tackle link…",
-                &["url", "github", "file", "work"],
+                &["url", "github", "linear", "file", "work"],
             ),
-            Action::OpenIssue => sub(Domain::Issue, 'o', "Open", &["browser", "github", "page"]),
-            Action::YankIssue => sub(Domain::Issue, 'y', "Yank link", &["copy", "url", "github"]),
+            Action::OpenIssue => sub(
+                Domain::Issue,
+                'o',
+                "Open",
+                &["browser", "github", "linear", "page"],
+            ),
+            Action::YankIssue => sub(
+                Domain::Issue,
+                'y',
+                "Yank link",
+                &["copy", "url", "github", "linear"],
+            ),
             Action::NewAgent => sub(
                 Domain::Agent,
                 'n',

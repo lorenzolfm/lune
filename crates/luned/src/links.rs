@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
 use lune_protocol::github::{
-    ISSUE_PREFIX, IssueNumber, IssuePage, NameWithOwner, PULL_PREFIX, PullNumber, PullPage,
-    WorkNumber,
+    GitHubIssuePage, ISSUE_PREFIX, IssueNumber, IssuePage, NameWithOwner, PULL_PREFIX, PullNumber,
+    PullPage, WorkNumber,
 };
+use lune_protocol::linear::{LinearIssuePage, LinearKey, on_linear};
 use lune_protocol::said::Said;
 use lune_protocol::status::RefusalScope;
 use tokio::time::timeout_at;
@@ -25,7 +26,9 @@ use wt::cmd::add::{self, Fetch, Plan};
 use wt::cmd::follow::Upstream;
 use wt::repo::Repo;
 
-use crate::api::paste_request::{self, File as AskedFile, Worked as AskedWorked};
+use crate::api::paste_request::{
+    self, File as AskedFile, Linear as AskedLinear, Worked as AskedWorked,
+};
 use crate::api::paste_response;
 use crate::api::{On, PasteRequest, PasteResponse};
 use crate::git::{self, Common, Git, NamedBranch, Symbolic, directory_gone, one_line};
@@ -106,6 +109,14 @@ impl Link {
 
     #[must_use]
     pub fn of_issue(page: &IssuePage) -> Option<Link> {
+        match page {
+            IssuePage::GitHub(page) => Link::of_github_issue(page),
+            IssuePage::Linear(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn of_github_issue(page: &GitHubIssuePage) -> Option<Link> {
         let on_github = page.is_on_github();
         on_github.then(|| Link::issue(page.repository().clone(), page.number()))
     }
@@ -259,6 +270,139 @@ impl fmt::Display for Link {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkLabel {
+    Work(WorkNumber),
+    Linear(LinearKey),
+}
+
+impl fmt::Display for LinkLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkLabel::Work(number) => fmt::Display::fmt(number, f),
+            LinkLabel::Linear(key) => fmt::Display::fmt(key, f),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageLink {
+    GitHub(Link),
+    Linear(LinearIssuePage),
+}
+
+impl PageLink {
+    #[must_use]
+    pub fn of_pull(page: &PullPage) -> Option<PageLink> {
+        Link::of_pull(page).map(PageLink::GitHub)
+    }
+
+    #[must_use]
+    pub fn of_issue(page: &IssuePage) -> Option<PageLink> {
+        match page {
+            IssuePage::GitHub(page) => Link::of_github_issue(page).map(PageLink::GitHub),
+            IssuePage::Linear(page) => Some(PageLink::Linear(page.clone())),
+        }
+    }
+
+    #[must_use]
+    pub fn url(&self) -> String {
+        match self {
+            PageLink::GitHub(link) => link.url(),
+            PageLink::Linear(page) => page.url().to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> LinkLabel {
+        match self {
+            PageLink::GitHub(link) => LinkLabel::Work(link.label()),
+            PageLink::Linear(page) => LinkLabel::Linear(page.key().clone()),
+        }
+    }
+}
+
+impl From<Link> for PageLink {
+    fn from(link: Link) -> PageLink {
+        PageLink::GitHub(link)
+    }
+}
+
+impl From<LinearIssuePage> for PageLink {
+    fn from(page: LinearIssuePage) -> PageLink {
+        PageLink::Linear(page)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linear {
+    page: LinearIssuePage,
+    from: Option<Directory>,
+}
+
+impl Linear {
+    #[must_use]
+    pub fn new(page: LinearIssuePage, from: Option<Directory>) -> Linear {
+        Linear { page, from }
+    }
+
+    #[must_use]
+    pub fn parse(text: &str, from: Option<Directory>) -> Option<Linear> {
+        LinearIssuePage::parse_link(text).map(|page| Linear { page, from })
+    }
+
+    #[must_use]
+    pub fn page(&self) -> &LinearIssuePage {
+        &self.page
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        self.page.url()
+    }
+
+    #[must_use]
+    pub fn workspace(&self) -> &str {
+        self.page.workspace().as_str()
+    }
+
+    #[must_use]
+    pub fn tab(&self) -> String {
+        self.page.key().to_string()
+    }
+
+    fn branch(&self) -> String {
+        self.page.branch()
+    }
+
+    fn repository(&self) -> Result<String, String> {
+        let from = self
+            .from
+            .as_ref()
+            .ok_or("the row highlighted works in no directory to go by")?;
+        match git::common_within(from.as_str(), ANSWER) {
+            Common::Of(_) => Ok(from.to_string()),
+            Common::NoRepository => {
+                Err(format!("{from}, the row highlighted, is in no repository"))
+            }
+            Common::Unsaid(why) => Err(format!(
+                "git did not say what repository {from}, the row highlighted, is in: {why}"
+            )),
+            Common::BareUnread(bare) => Err(format!(
+                "{from}, the row highlighted, is in {}",
+                Common::bare_unread(&bare)
+            )),
+            Common::Gone => Err(format!("{from}, the row highlighted, is gone")),
+        }
+    }
+}
+
+impl fmt::Display for Linear {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.page.fmt(f)
+    }
+}
+
 const MARKDOWN: &str = ".md";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,7 +416,8 @@ impl File {
     #[must_use]
     pub fn parse(text: &str, from: Option<Directory>) -> Option<File> {
         let path = text.trim();
-        let address = path.contains("://") || on_github(path).is_some();
+        let address =
+            path.contains("://") || on_github(path).is_some() || on_linear(path).is_some();
         if address || path.chars().any(char::is_control) {
             return None;
         }
@@ -378,20 +523,33 @@ fn slug(stem: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Work {
     Link(Link),
+    Linear(Linear),
     File(File),
 }
 
 impl Work {
     #[must_use]
     pub fn parse(text: &str, from: Option<Directory>) -> Option<Work> {
-        let link = Link::parse(text).map(Work::Link);
-        link.or_else(|| File::parse(text, from).map(Work::File))
+        Work::parse_in(text, from.clone(), from)
+    }
+
+    #[must_use]
+    pub fn parse_in(
+        text: &str,
+        file_from: Option<Directory>,
+        linear_from: Option<Directory>,
+    ) -> Option<Work> {
+        Link::parse(text)
+            .map(Work::Link)
+            .or_else(|| Linear::parse(text, linear_from).map(Work::Linear))
+            .or_else(|| File::parse(text, file_from).map(Work::File))
     }
 
     #[must_use]
     pub fn tab(&self) -> String {
         match self {
             Work::Link(link) => link.tab(),
+            Work::Linear(linear) => linear.tab(),
             Work::File(file) => file.stem.clone(),
         }
     }
@@ -399,6 +557,7 @@ impl Work {
     fn branch(&self) -> Option<String> {
         match self {
             Work::Link(link) => link.branch(),
+            Work::Linear(linear) => Some(linear.branch()),
             Work::File(file) => Some(file.branch()),
         }
     }
@@ -417,6 +576,7 @@ impl fmt::Display for Work {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Work::Link(link) => link.fmt(f),
+            Work::Linear(linear) => linear.fmt(f),
             Work::File(file) => f.write_str(&file.path),
         }
     }
@@ -474,8 +634,14 @@ pub enum Of {
 
 impl Of {
     pub fn parse(text: &str) -> Result<Of, String> {
+        if let Some(linear) = LinearIssuePage::parse_link(text) {
+            return Err(format!(
+                "{linear} is an issue: make the worktree of its branch, {}",
+                linear.branch()
+            ));
+        }
         let Some(link) = Link::parse(text) else {
-            if text.contains("://") || on_github(text).is_some() {
+            if text.contains("://") || on_github(text).is_some() || on_linear(text).is_some() {
                 return Err(format!(
                     "{} is no pull request's link on {GITHUB}",
                     text.trim()
@@ -689,6 +855,7 @@ pub struct Ready<P> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Readied {
     Link(Link),
+    Linear(LinearIssuePage),
     File { real: String },
 }
 
@@ -730,7 +897,7 @@ impl Ready<usize> {
             At::Unopened => paste_response::At::Unopened(()),
         };
         let file = match work {
-            Readied::Link(_) => None,
+            Readied::Link(_) | Readied::Linear(_) => None,
             Readied::File { real } => Some(real),
         };
         let (folder, branch) = (folder.into(), branch.map(String::from));
@@ -855,6 +1022,15 @@ impl Pasted {
                     )
                 })?)
             }
+            Some(paste_request::Work::Linear(AskedLinear { url, from })) => {
+                let from = from.map(Directory::parse).transpose();
+                let from = from.map_err(|why| format!("from: {why}"))?;
+                let linear = Linear::parse(&url, from);
+                Work::Linear(
+                    linear
+                        .ok_or_else(|| format!("linear: {url:?} is no link of a Linear issue"))?,
+                )
+            }
             Some(paste_request::Work::File(AskedFile { path, from })) => {
                 let from = from.map(Directory::parse).transpose();
                 let from = from.map_err(|why| format!("from: {why}"))?;
@@ -907,6 +1083,13 @@ impl Pasted {
         let worked = self.worked.iter().map(view).collect();
         let work = match &self.work {
             Work::Link(link) => paste_request::Work::Link(link.url()),
+            Work::Linear(Linear { page, from }) => {
+                let from = from.clone().map(String::from);
+                paste_request::Work::Linear(AskedLinear {
+                    url: page.url().to_owned(),
+                    from,
+                })
+            }
             Work::File(File { path, from, .. }) => {
                 let from = from.clone().map(String::from);
                 paste_request::Work::File(AskedFile {
@@ -937,6 +1120,7 @@ impl Pasted {
                 let wanted = self.wanted;
                 ready(link, wanted, reads_moved_off, worked, holders, doings)
             }
+            Work::Linear(linear) => ready_linear(linear, reads_moved_off, worked, holders, doings),
             Work::File(file) => ready_file(file, reads_moved_off, worked, holders, doings),
         }
     }
@@ -1019,6 +1203,10 @@ impl Pasted {
         let work = match (&self.work, file) {
             (Work::Link(link), None) => Readied::Link(link.clone()),
             (Work::Link(_), Some(file)) => return Err(format!("file: {file:?} is of no link")),
+            (Work::Linear(linear), None) => Readied::Linear(linear.page.clone()),
+            (Work::Linear(_), Some(file)) => {
+                return Err(format!("file: {file:?} is of no Linear issue"));
+            }
             (Work::File(_), Some(real)) if real.starts_with('/') => Readied::File { real },
             (Work::File(_), Some(real)) => {
                 return Err(format!("file: {real:?} is no absolute path"));
@@ -1246,14 +1434,18 @@ fn remember(ready: &Ready<usize>, link: &Link) {
     let (Some(branch), Some(issue)) = (link.branch(), link.issue_page()) else {
         return;
     };
-    if ready.branch.as_ref().map(Said::as_str) != Some(branch.as_str()) {
+    remember_page(ready, &branch, &issue);
+}
+
+fn remember_page(ready: &Ready<usize>, branch: &str, issue: &IssuePage) {
+    if ready.branch.as_ref().map(Said::as_str) != Some(branch) {
         return;
     }
     let dir = ready.folder.as_str();
-    if let Err(why) = github::remember_issue(dir, &branch, &issue) {
+    if let Err(why) = github::remember_issue(dir, branch, issue) {
         log::say(&format!(
             "{dir} works on {} unremembered: {why}",
-            link.url()
+            issue.url()
         ));
     }
 }
@@ -1305,6 +1497,38 @@ fn kind_holds(link: &Link, doings: &Doings) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn ready_linear(
+    linear: &Linear,
+    reads_moved_off: bool,
+    worked: &[Worked],
+    holders: &Holders,
+    doings: &Doings,
+) -> Result<Ready<usize>, Unready> {
+    let repository = linear.repository()?;
+    let root = wt_made(&repository)?;
+    lands(&root, holders)?;
+    let branch = linear.branch();
+    let work = Readied::Linear(linear.page.clone());
+    if reads_moved_off && let Some(moved) = moved_off(&repository, &root, &branch)? {
+        return Ok(moved.ready(worked, work));
+    }
+    let until = Instant::now() + BASING_MOST;
+    asked(
+        &repository,
+        ORIGIN,
+        &branch,
+        until,
+        &Refusal::default(),
+        doings,
+    )?
+    .map_or(Ok(()), branched)?;
+    let making = doings.doing(MAKING_WORKTREE);
+    let folder = making.ended(worktree(&repository, &Of::Branch(Branch(branch.clone()))))?;
+    let ready = opened_worktree(folder, worked, work)?;
+    remember_page(&ready, &branch, &IssuePage::Linear(linear.page.clone()));
+    Ok(ready)
 }
 
 fn ready_file(
@@ -3844,5 +4068,80 @@ mod tests {
         );
         assert_eq!(ready(At::There(2)).placed(&views), Err(2));
         assert_eq!(ready(At::Unopened).placed(&views), Ok(ready(At::Unopened)));
+    }
+
+    #[test]
+    fn a_linear_issue_link_parses_round_trips_and_uses_its_context_repository() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fs::canonicalize(scratch.path()).unwrap();
+        let path = |name: &str| scratch.join(name).to_str().unwrap().to_owned();
+        let (repo, notes) = (path("repo"), path("notes"));
+        assert!(git(&scratch, &["init", "-q", "-b", "main", &repo]).is_some());
+        fs::create_dir_all(&notes).unwrap();
+
+        let url = "https://linear.app/acme/issue/ENG-123/fix-login";
+        let linear = Linear::parse(url, Some(directory(&repo))).unwrap();
+        assert_eq!(linear.url(), "https://linear.app/acme/issue/ENG-123");
+        assert_eq!(linear.workspace(), "acme");
+        assert_eq!(linear.tab(), "ENG-123");
+        assert_eq!(linear.branch(), "eng-123");
+        assert_eq!(linear.to_string(), "acme/ENG-123");
+        assert_eq!(linear.repository(), Ok(repo.clone()));
+        assert_eq!(
+            File::parse("linear.app/acme/issue/ENG-123/plan.md", None),
+            None,
+            "a Linear link ending in .md is no markdown file"
+        );
+        assert_eq!(
+            Work::parse_in(url, None, Some(directory(&repo))),
+            Some(Work::Linear(linear.clone()))
+        );
+        assert_eq!(
+            Work::Linear(linear.clone()).off_branch(Some("main")),
+            "on main, not eng-123"
+        );
+        assert_eq!(
+            Of::parse(url),
+            Err("acme/ENG-123 is an issue: make the worktree of its branch, eng-123".to_owned())
+        );
+
+        let unplaced = Linear::parse(url, None).unwrap();
+        assert_eq!(
+            unplaced.repository(),
+            Err("the row highlighted works in no directory to go by".to_owned())
+        );
+        let outside = Linear::parse(url, Some(directory(&notes))).unwrap();
+        assert_eq!(
+            outside.repository(),
+            Err(format!("{notes}, the row highlighted, is in no repository"))
+        );
+
+        let pasted = Pasted::new(Work::Linear(linear.clone()), Vec::new());
+        let asked = pasted.asked(None, Telling::Doing);
+        assert_eq!(
+            Pasted::of(asked),
+            Ok((None, Telling::Doing, pasted.clone()))
+        );
+        assert_eq!(
+            pasted.clone().wanting(Wanted::AtHead).unwrap_err(),
+            "at_head: only a pull request has a head"
+        );
+
+        let ready = Ready {
+            at: At::Unopened,
+            folder: directory("/w/repo/eng-123"),
+            branch: Said::new("eng-123".to_owned()),
+            moved_off: false,
+            work: Readied::Linear(linear.page().clone()),
+        };
+        assert_eq!(pasted.answered(ready.clone().answer()), Ok(ready.clone()));
+        let with_file = PasteResponse {
+            file: Some("/w/plan.md".to_owned()),
+            ..ready.answer()
+        };
+        assert_eq!(
+            pasted.answered(with_file),
+            Err("file: \"/w/plan.md\" is of no Linear issue".to_owned())
+        );
     }
 }
