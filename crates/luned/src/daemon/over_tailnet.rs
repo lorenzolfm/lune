@@ -41,7 +41,9 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
             | Change::RenameWorktree(_)
             | Change::RenameTerminal(_)
             | Change::ReorderProjects(_)
-            | Change::ReorderWorktrees(_),
+            | Change::ReorderWorktrees(_)
+            | Change::SleepView(_)
+            | Change::WakeView(_),
         ) => Ok(()),
         None => Err(unserved("ChangeProjects with no change")),
         Some(Change::AddProject(_)) => unserved_change("AddProject"),

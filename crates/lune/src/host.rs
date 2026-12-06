@@ -173,6 +173,8 @@ const WORK_PANICKED: &str = "lune could not ask luned for the work: asking panic
 const DIFF_PANICKED: &str = "lune could not ask luned for the changes: asking panicked";
 
 const FLOW_PANICKED: &str = "lune could not ask luned for the flow: asking panicked";
+const SLEEP_PANICKED: &str = "lune could not ask luned to sleep the view: asking panicked";
+const WAKE_PANICKED: &str = "lune could not ask luned to wake the view: asking panicked";
 
 const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 
@@ -1453,6 +1455,14 @@ enum Effect {
     Revive {
         on: Machine,
     },
+    SleepView {
+        on: Machine,
+        view: ViewId,
+    },
+    WakeView {
+        on: Machine,
+        view: ViewId,
+    },
     Close {
         on: Machine,
         act: Act,
@@ -2443,6 +2453,8 @@ impl Runner {
                 }
             }
             Effect::Revive { on } => self.perform_revive(app, on),
+            Effect::SleepView { on, view } => self.perform_sleep_view(app, on, view, now),
+            Effect::WakeView { on, view } => self.perform_wake_view(app, on, view, now),
             Effect::Close { on, act, ticket } => self.perform_close(app, on, act, ticket, now),
             Effect::Make(asked) => self.perform_make(app, asked),
             Effect::StartFlow {
@@ -2967,6 +2979,64 @@ impl Runner {
                     let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
                     events.deliver(Event::Notice(Level::Error, note));
                 }
+            }
+        }));
+    }
+
+    fn perform_sleep_view(&mut self, app: &mut App, on: Machine, view: ViewId, now: Moment) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, format!("sleep: {why}"), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, format!("sleep: {busy}"), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let result = doubted(SLEEP_PANICKED, || worktrees::sleep_view(&luned, &on, view));
+            if let Err(unchanged) = result {
+                let note = Said::new(format!(
+                    "sleep: {}",
+                    unchanged.said("could not sleep view", "the view may be sleeping")
+                ))
+                .expect("a sleep failure says why");
+                events.deliver(Event::Notice(Level::Error, note));
+            }
+        }));
+    }
+
+    fn perform_wake_view(&mut self, app: &mut App, on: Machine, view: ViewId, now: Moment) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, format!("wake: {why}"), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, format!("wake: {busy}"), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let result = doubted(WAKE_PANICKED, || worktrees::wake_view(&luned, &on, view));
+            if let Err(unchanged) = result {
+                let note = Said::new(format!(
+                    "wake: {}",
+                    unchanged.said("could not wake view", "the view may be waking")
+                ))
+                .expect("a wake failure says why");
+                events.deliver(Event::Notice(Level::Error, note));
             }
         }));
     }
@@ -3512,6 +3582,12 @@ impl App {
             Effect::Make(asked) => self.make_refused(asked.menu(), why),
             Effect::StartFlow { .. } | Effect::ControlFlow { .. } => {
                 self.notice_at(Level::Error, format!("flow: {why}"), now);
+            }
+            Effect::SleepView { .. } => {
+                self.notice_at(Level::Error, format!("sleep: {why}"), now);
+            }
+            Effect::WakeView { .. } => {
+                self.notice_at(Level::Error, format!("wake: {why}"), now);
             }
             Effect::Move { ticket, order, .. } => {
                 self.sidebar.unsent(ticket, &order, &why, now.system);
@@ -5212,10 +5288,15 @@ impl App {
             SplitSide::Sidebar => self.sidebar.row_context(),
             SplitSide::Session | SplitSide::Collapsed => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
-                Some(Right::Worktree(viewed)) if viewed.welcomes() || viewed.reviews() => {
-                    self.sidebar.worktree_context()
+                Some(Right::Worktree(viewed)) => {
+                    if viewed.welcomes() || viewed.reviews() {
+                        self.sidebar.worktree_context()
+                    } else if let Some(view) = viewed.focused_sleeping() {
+                        self.sidebar.sleeping_context(view)
+                    } else {
+                        self.sidebar.view_context()
+                    }
                 }
-                Some(Right::Worktree(_)) => self.sidebar.view_context(),
                 Some(Right::Making(shown)) => {
                     menu::Context::of_machine(shown.on.clone(), Origin::Views)
                 }
@@ -5232,6 +5313,16 @@ impl App {
 
     #[must_use]
     fn key_to_session(&mut self, key: &KeyEvent, now: SystemTime) -> bool {
+        if key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && key.kind != KeyEventKind::Release
+            && let Some(Right::Worktree(right)) = self.pane.right()
+            && let Some(view) = right.focused_sleeping()
+        {
+            let on = right.machine().clone();
+            self.queue_effect(Effect::WakeView { on, view });
+            return true;
+        }
         let (heeded, action, home_dirty) = match self.pane.right_mut() {
             Some(Right::Worktree(right)) => {
                 let (heeded, action) = right.key(key, self.inputs);
@@ -6131,6 +6222,12 @@ impl App {
             Asked::Nothing => {}
             Asked::OpenWorktree { on, project } => self.open_worktree(on, project.id(), wall),
             Asked::NewWorktreeIn { on } => self.open_new_worktree_in(on, wall),
+            Asked::SleepView { on, view } => {
+                self.queue_effect(Effect::SleepView { on, view });
+            }
+            Asked::WakeView { on, view } => {
+                self.queue_effect(Effect::WakeView { on, view });
+            }
             Asked::Take => self.give(SplitSide::Sidebar, None, wall),
             Asked::Log(command) => self.log_command(command, wall),
             Asked::Leave => self.leave(wall),
@@ -7586,6 +7683,16 @@ impl App {
                 let (worktree, view) = view_location(project, view_key)
                     .ok_or_else(|| format!("luned lists no view {view_key} in {session}"))?;
                 self.go_worktree(machine, worktree, Some(view), now);
+            }
+            Place::Sleeping(place) => {
+                let held = project
+                    .worktrees()
+                    .iter()
+                    .any(|it| it.id == place.worktree.worktree);
+                if !held {
+                    return Err(format!("{session} holds no such worktree"));
+                }
+                self.go_worktree(machine, place.worktree.worktree, Some(place.view), now);
             }
         }
         Ok(())

@@ -921,21 +921,38 @@ fn pi_session_id(path: &Path) -> Option<&str> {
     (!stamp.is_empty()).then_some(id)
 }
 
-fn project_dirs(projects: &Path) -> Vec<PathBuf> {
+pub const PROJECT_DIRS_MAX: usize = 4096;
+
+const _: () = assert!(PROJECT_DIRS_MAX > 0);
+
+#[must_use]
+pub fn claude_project_dirs(projects: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(projects)
         .into_iter()
         .flatten()
+        .take(PROJECT_DIRS_MAX)
         .filter_map(|entry| Some(entry.ok()?.path()))
         .collect();
+    assert!(dirs.len() <= PROJECT_DIRS_MAX);
     dirs.sort();
     dirs
 }
 
-fn found_in(dirs: &[PathBuf], id: &SessionId) -> Option<PathBuf> {
+#[must_use]
+pub fn find_in(dirs: &[PathBuf], id: &SessionId) -> Option<PathBuf> {
+    assert!(dirs.len() <= PROJECT_DIRS_MAX);
     let file = format!("{}.jsonl", id.as_str());
     dirs.iter()
         .map(|dir| dir.join(&file))
         .find(|path| path.is_file())
+}
+
+fn project_dirs(projects: &Path) -> Vec<PathBuf> {
+    claude_project_dirs(projects)
+}
+
+fn found_in(dirs: &[PathBuf], id: &SessionId) -> Option<PathBuf> {
+    find_in(dirs, id)
 }
 
 #[must_use]

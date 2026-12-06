@@ -362,6 +362,7 @@ pub enum Found {
     Key { key: Arc<TerminalKey> },
     Lost,
     Looking,
+    Sleeping { harness: String },
     Unread { why: String },
     Untold,
 }
@@ -380,7 +381,11 @@ impl View {
     pub(crate) fn key(&self) -> Option<&Arc<TerminalKey>> {
         match &self.found {
             Found::Key { key } => Some(key),
-            Found::Lost | Found::Looking | Found::Unread { .. } | Found::Untold => None,
+            Found::Lost
+            | Found::Looking
+            | Found::Sleeping { .. }
+            | Found::Unread { .. }
+            | Found::Untold => None,
         }
     }
 }
@@ -906,6 +911,23 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
         Some(terminal::State::Unlisted(key)) => (key_of(Some(key)), None, None, None),
         Some(terminal::State::StateLost(())) => (Found::Lost, None, None, None),
         Some(terminal::State::StateLooking(())) => (Found::Looking, None, None, None),
+        Some(terminal::State::Sleeping(sleeping)) => {
+            let harness = match api::Harness::try_from(sleeping.harness) {
+                Ok(api::Harness::ClaudeCode) => "claude",
+                Ok(api::Harness::Pi) => "pi",
+                Ok(api::Harness::Antigravity) => "agy",
+                Ok(api::Harness::Codex) => "codex",
+                Ok(api::Harness::Unspecified) | Err(_) => "agent",
+            };
+            (
+                Found::Sleeping {
+                    harness: harness.to_owned(),
+                },
+                sleeping.topic.clone(),
+                None,
+                None,
+            )
+        }
         None => {
             let found = match &view.found {
                 Some(terminal::Found::Key(key)) => key_of(Some(key)),
@@ -919,7 +941,11 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
     };
     let stamp = match &found {
         Found::Key { key } => noting.stamp(key, shell),
-        Found::Lost | Found::Looking | Found::Unread { .. } | Found::Untold => None,
+        Found::Lost
+        | Found::Looking
+        | Found::Sleeping { .. }
+        | Found::Unread { .. }
+        | Found::Untold => None,
     };
     View {
         id: view.id,
@@ -2430,5 +2456,32 @@ mod tests {
         assert_eq!(model.machines[1].name, "mac");
         assert_eq!(inbox(&model), [("agent-3", &Mark::Idle)]);
         assert_eq!(model.machines[1].tally, Tally::default());
+    }
+
+    #[test]
+    fn a_sleeping_terminal_reports_its_harness_and_topic() {
+        let sleeping = api::Terminal {
+            id: 7,
+            folder: "/w/lune".to_owned(),
+            state: Some(terminal::State::Sleeping(terminal::Sleeping {
+                harness: api::Harness::Codex.into(),
+                topic: Some("Idle refactor".to_owned()),
+                since: None,
+            })),
+            ..api::Terminal::default()
+        };
+        let model = told("nixos", &worktree_on(vec![sleeping]));
+        let view = match &first_project(&model).holds {
+            Holds::Folder { worktree } => &worktree.views[0],
+            Holds::Clone { worktrees, .. } => &worktrees[0].views[0],
+            Holds::Untold => panic!("expected worktree views"),
+        };
+        assert_eq!(
+            view.found,
+            Found::Sleeping {
+                harness: "codex".to_owned()
+            }
+        );
+        assert_eq!(view.topic.as_deref(), Some("Idle refactor"));
     }
 }

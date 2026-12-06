@@ -968,6 +968,7 @@ message Terminal {
     TerminalKey unlisted = 13;
     google.protobuf.Empty state_lost = 14;
     google.protobuf.Empty state_looking = 15;
+    Sleeping sleeping = 16;
   }
 
   message Running {
@@ -980,6 +981,12 @@ message Terminal {
   message Ended {
     TerminalKey key = 1;
     Titled titled = 2;
+  }
+
+  message Sleeping {
+    Harness harness = 1;
+    optional string topic = 2;
+    google.protobuf.Timestamp since = 3;
   }
 }
 
@@ -1034,6 +1041,8 @@ message ChangeProjectsRequest {
     Bring bring = 15;
     CloseView close_view = 16;
     ReviveView revive_view = 18;
+    SleepView sleep_view = 20;
+    WakeView wake_view = 21;
   }
   reserved 17, 19;
   reserved "open_browser", "close_browser";
@@ -1121,6 +1130,14 @@ message ChangeProjectsRequest {
   }
 
   message ReviveView {}
+
+  message SleepView {
+    fixed64 view = 1;
+  }
+
+  message WakeView {
+    fixed64 view = 1;
+  }
 }
 
 message ChangeProjectsResponse {
@@ -1377,10 +1394,15 @@ message ShowResponse {
       google.protobuf.Empty looking = 5;
       google.protobuf.Empty welcome = 6;
       google.protobuf.Empty review = 7;
+      Sleeping sleeping = 10;
     }
     optional ShowRequest.Size phone_size = 9;
     reserved 8;
     reserved "browser";
+
+    message Sleeping {
+      Harness harness = 1;
+    }
   }
 
   message Rect {

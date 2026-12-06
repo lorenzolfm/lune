@@ -1257,6 +1257,8 @@ pub enum Ask {
     },
     CloseView(TerminalKey),
     ReviveView,
+    SleepView(ViewId),
+    WakeView(ViewId),
 }
 
 impl Ask {
@@ -1399,6 +1401,12 @@ impl Ask {
                 }
             }
             Asked::ReviveView(asked::ReviveView {}) => return Ok(Ask::ReviveView),
+            Asked::SleepView(asked::SleepView { view }) => {
+                return id("view", view).map(ViewId).map(Ask::SleepView);
+            }
+            Asked::WakeView(asked::WakeView { view }) => {
+                return id("view", view).map(ViewId).map(Ask::WakeView);
+            }
         };
         Ok(Ask::Change(change))
     }

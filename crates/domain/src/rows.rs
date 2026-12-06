@@ -1,8 +1,11 @@
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use lune_protocol::said::Said;
 use lune_protocol::shell::Doing;
 use lune_protocol::v1::{self as api, terminal};
+
+use crate::agent::Harness;
 
 use crate::flows::{
     BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, REASON_BYTES_MAX, SessionId,
@@ -171,6 +174,11 @@ pub enum Found {
         titled: Option<Titled>,
     },
     Unlisted(TerminalKey),
+    Sleeping {
+        harness: Harness,
+        topic: Option<Said>,
+        since: Option<SystemTime>,
+    },
     Lost,
     Looking,
 }
@@ -229,7 +237,7 @@ impl Terminal {
             Found::Running { key, .. } | Found::Ended { key, .. } | Found::Unlisted(key) => {
                 Some(*key)
             }
-            Found::Lost | Found::Looking => None,
+            Found::Lost | Found::Looking | Found::Sleeping { .. } => None,
         }
     }
 }
@@ -396,6 +404,26 @@ fn found_of(terminal: &api::Terminal) -> Result<Found, String> {
             terminal::State::Unlisted(key) => Ok(Found::Unlisted(TerminalKey::of(key)?)),
             terminal::State::StateLost(()) => Ok(Found::Lost),
             terminal::State::StateLooking(()) => Ok(Found::Looking),
+            terminal::State::Sleeping(sleeping) => {
+                let harness = Harness::said(Some(sleeping.harness))?;
+                let topic = match &sleeping.topic {
+                    None => None,
+                    Some(topic) => {
+                        let topic = Said::new(topic.clone()).ok_or("sleeping: an empty topic")?;
+                        Some(topic)
+                    }
+                };
+                let since = sleeping
+                    .since
+                    .as_ref()
+                    .map(|ts| SystemTime::try_from(*ts).map_err(|_| "sleeping: bad timestamp"))
+                    .transpose()?;
+                Ok(Found::Sleeping {
+                    harness,
+                    topic,
+                    since,
+                })
+            }
         };
     }
     let reject_unfound_fields = |what: &str| {

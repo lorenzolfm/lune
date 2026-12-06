@@ -1166,6 +1166,50 @@ dir = "~/code"
         )
         .unwrap();
         assert_eq!(agy_kept, ["--add-dir", "/extra"]);
+
+        let codex_rule = config.rules.get("codex").unwrap();
+        let codex_launch: Vec<String> = [
+            "codex",
+            "--last",
+            "--model",
+            "o3",
+            "--full-auto",
+            "-i",
+            "shot.png",
+            "do not replay",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let codex_kept = extract_kept_args(
+            &codex_launch,
+            codex_rule.program(),
+            codex_rule.flags.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(codex_kept, ["--model", "o3", "--full-auto"]);
+        let codex_launch_refs: Vec<&str> = codex_launch.iter().map(String::as_str).collect();
+        let codex_reported = [
+            "codex",
+            "resume",
+            "015d3962-6f9e-45c3-92bc-c7cef5068215",
+            "--model",
+            "o3",
+            "--full-auto",
+        ];
+        let codex_rec = sample_record(
+            "codex",
+            Some("/usr/bin/codex"),
+            Some(&codex_launch_refs),
+            &codex_reported,
+            Some("/home/u/code"),
+        );
+        assert_eq!(
+            evaluate(&codex_rec, &state, false, None, false),
+            TrustVerdict::Trusted {
+                rule: "codex".to_owned()
+            }
+        );
     }
 
     #[test]

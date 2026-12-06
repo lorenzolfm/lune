@@ -134,8 +134,11 @@ impl Act {
             (Act::Worktree { worktree, .. }, Place::View(at)) => {
                 at.worktree().worktree == *worktree
             }
+            (Act::Worktree { worktree, .. }, Place::Sleeping(at)) => {
+                at.worktree.worktree == *worktree
+            }
             (Act::Project { project, .. }, _) => place.listed().project() == *project,
-            (Act::View(_), Place::Session(_) | Place::Worktree(_))
+            (Act::View(_), Place::Session(_) | Place::Worktree(_) | Place::Sleeping(_))
             | (Act::Worktree { .. }, Place::Session(_)) => false,
         }
     }

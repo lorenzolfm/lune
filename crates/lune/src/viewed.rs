@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
     Arranged, LAYOUT_VIEWS_MAX, Opens, ProjectId, Size, ViewId, WorktreeId,
@@ -106,6 +107,10 @@ pub enum FocusedView {
     Terminal {
         id: ViewId,
         key: Option<TerminalKey>,
+    },
+    Sleeping {
+        id: ViewId,
+        harness: Harness,
     },
     Welcome,
     Review {
@@ -482,9 +487,12 @@ impl Layout {
     fn phone_held_size(&self, view: &View) -> Option<Size> {
         match view.found {
             Found::Key { key, phone_size } if Some(key) != self.runs_in => phone_size,
-            Found::Key { .. } | Found::Lost | Found::Looking | Found::Welcome | Found::Review => {
-                None
-            }
+            Found::Key { .. }
+            | Found::Lost
+            | Found::Looking
+            | Found::Sleeping { .. }
+            | Found::Welcome
+            | Found::Review => None,
         }
     }
 
@@ -509,7 +517,11 @@ impl Layout {
                 phone_size: None,
             } if Some(*key) != self.runs_in => Typing::Into(*key),
             Found::Looking => Typing::Later,
-            Found::Key { .. } | Found::Lost | Found::Welcome | Found::Review => Typing::Never,
+            Found::Key { .. }
+            | Found::Lost
+            | Found::Sleeping { .. }
+            | Found::Welcome
+            | Found::Review => Typing::Never,
         }
     }
 
@@ -872,6 +884,13 @@ impl Layout {
                 .filter(|it| !it.is_empty())
                 .unwrap_or(UNTITLED)
                 .to_owned(),
+            Found::Sleeping { harness } => self
+                .titles
+                .get(&view.id)
+                .map(String::as_str)
+                .filter(|it| !it.is_empty())
+                .unwrap_or(harness.program())
+                .to_owned(),
         }
     }
 
@@ -1141,6 +1160,12 @@ impl Layout {
                 }
                 Found::Lost => LOST,
                 Found::Looking => LOOKING,
+                Found::Sleeping { harness } => {
+                    let message = format!("sleeping ({}) — press Enter to wake", harness.program());
+                    let style = Style::new().fg(moonlight::MUTE);
+                    buffer.set_stringn(seen.x, seen.y, &message, usize::from(seen.width), style);
+                    continue;
+                }
                 Found::Welcome => {
                     let style = Style::new().fg(if mine { colour } else { moonlight::MUTE });
                     for (line, y) in WELCOME.iter().zip(seen.top()..seen.bottom()) {
@@ -1697,6 +1722,12 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn focused_sleeping(&self) -> Option<ViewId> {
+        let view = self.layout.laid()?.focused()?;
+        matches!(view.found, Found::Sleeping { .. }).then_some(view.id)
+    }
+
+    #[must_use]
     pub fn focused_view(&self) -> Option<FocusedView> {
         let view = self.layout.laid()?.focused()?;
         Some(match &view.found {
@@ -1707,6 +1738,10 @@ impl Viewed {
             Found::Lost | Found::Looking => FocusedView::Terminal {
                 id: view.id,
                 key: None,
+            },
+            Found::Sleeping { harness } => FocusedView::Sleeping {
+                id: view.id,
+                harness: *harness,
             },
             Found::Welcome => FocusedView::Welcome,
             Found::Review => FocusedView::Review {
@@ -4304,6 +4339,45 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
             Moused::Nothing,
             "clicking on lune's own host terminal does not hit an undrawn take-back button"
+        );
+    }
+
+    #[test]
+    fn sleeping_view_renders_placeholder_and_reports_focused_sleeping() {
+        use show_response::view::Found as Said;
+        let mut layout = Layout::new(worktree(1), None);
+        let mut sleeping_view = view(11, (0, 0, 50, 5), None);
+        sleeping_view.found = Some(Said::Sleeping(show_response::view::Sleeping {
+            harness: luned::api::Harness::ClaudeCode.into(),
+        }));
+        let laid = Laid::heard(show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 50,
+                rows: 5,
+            }),
+            views: vec![sleeping_view],
+            shown: Some(show_response::laid::Shown::Tiled(11)),
+            version: None,
+        })
+        .unwrap();
+        assert_eq!(layout.laid_out(laid), LaidOut::Shown);
+        assert_eq!(layout.focused(), Some(terminal(11)));
+        assert_eq!(layout.focused_key(), None);
+        let area = Rect::new(0, 0, 50, 5);
+        let mut buf = Buffer::empty(area);
+        let _ = layout.draw(Clean::of_empty(&mut buf, area), None, None);
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("sleeping (claude) — press Enter to wake"),
+            "rendered:\n{rendered}"
         );
     }
 }

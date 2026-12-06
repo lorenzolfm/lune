@@ -1321,6 +1321,10 @@ fn highlighted(context: &Context) -> String {
             let name = worktree.place.project.listed().name();
             format!("view {name}:{}", view.key.id)
         }
+        Focus::Sleeping { worktree, view, .. } => {
+            let name = worktree.place.project.listed().name();
+            format!("sleeping view {name}:{}", view.get())
+        }
         Focus::Worktree { worktree, .. } => format!(
             "worktree {} of project {}",
             worktree.name,
@@ -1381,6 +1385,7 @@ mod tests {
                     pull_request: None,
                     issue: None,
                 }),
+                has_agent: false,
             }),
         };
         let worktree = menu::WorktreeRow {

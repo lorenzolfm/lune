@@ -306,6 +306,8 @@ actions! {
     FileIssue,
     IssueFromLink,
     NewAgent,
+    SleepAgent,
+    WakeAgent,
     Agents,
     SearchSkills,
     IllegalStates,
@@ -729,6 +731,18 @@ impl Action {
                 'n',
                 "New",
                 &["bare", "plain", "session", "claude", "pi", "agy", "codex"],
+            ),
+            Action::SleepAgent => sub(
+                Domain::Agent,
+                'z',
+                "Sleep",
+                &["hibernate", "idle", "pause", "stop"],
+            ),
+            Action::WakeAgent => sub(
+                Domain::Agent,
+                'w',
+                "Wake",
+                &["resume", "unhibernate", "start"],
             ),
             Action::Agents => sub_chord(
                 Domain::Agent,

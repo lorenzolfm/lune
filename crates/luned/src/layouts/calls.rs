@@ -35,6 +35,9 @@ pub struct ShutCall(CallId);
 pub struct ReapCall(CallId);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SleepCall(CallId);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TagsCall(CallId);
 
 enum Call {
@@ -47,6 +50,7 @@ enum Call {
     Close(Shut),
     Shut(Vec<Shut>),
     Reap(TerminalKey),
+    Sleep(TerminalKey),
     Tags,
 }
 
@@ -94,6 +98,7 @@ pub enum Answer {
     Closed(CloseCall, Result<bool, Unclosed>),
     Shut(ShutCall, Closed),
     Reaped(ReapCall, Result<(), String>),
+    Slept(SleepCall, Result<(), String>),
     Tags(TagsCall, Result<Vec<(Tag, TerminalKey)>, String>),
 }
 
@@ -175,6 +180,10 @@ impl Calls {
         self.call(Call::Reap(key)).map(ReapCall)
     }
 
+    pub fn sleep(&mut self, key: TerminalKey) -> Option<SleepCall> {
+        self.call(Call::Sleep(key)).map(SleepCall)
+    }
+
     pub fn tags(&mut self) -> Option<TagsCall> {
         self.call(Call::Tags).map(TagsCall)
     }
@@ -252,6 +261,10 @@ fn answer(id: CallId, call: Call) -> Answer {
         Call::Reap(key) => {
             let reaped = Terminals.closed(key).map_err(|failure| failure.to_string());
             Answer::Reaped(ReapCall(id), reaped)
+        }
+        Call::Sleep(key) => {
+            let slept = Terminals.closed(key).map_err(|failure| failure.to_string());
+            Answer::Slept(SleepCall(id), slept)
         }
         Call::Tags => {
             let tags = Terminals.tags().map_err(|failure| failure.to_string());

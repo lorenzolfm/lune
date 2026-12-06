@@ -255,7 +255,10 @@ fn synthesized_builtin(harness: Harness) -> Option<BuiltinRule> {
     }
 }
 
-fn parent_of(pid: u32, cache: &mut HashMap<u32, Option<u32>>) -> Option<u32> {
+fn parent_of<S: std::hash::BuildHasher>(
+    pid: u32,
+    cache: &mut HashMap<u32, Option<u32>, S>,
+) -> Option<u32> {
     if let Some(&cached) = cache.get(&pid) {
         return cached;
     }
@@ -264,7 +267,36 @@ fn parent_of(pid: u32, cache: &mut HashMap<u32, Option<u32>>) -> Option<u32> {
     parent
 }
 
-fn is_in_terminal(pid: u32, root_pid: u32, parent_cache: &mut HashMap<u32, Option<u32>>) -> bool {
+pub fn primary_agent_in_terminal<'a, S: std::hash::BuildHasher>(
+    key: TerminalKey,
+    root_pid: u32,
+    front_pid: Option<u32>,
+    agents: &'a [Agent],
+    parent_cache: &mut HashMap<u32, Option<u32>, S>,
+) -> Option<&'a Agent> {
+    assert!(agents.len() <= crate::statuses::AGENTS_MAX);
+    agents
+        .iter()
+        .filter(|agent| {
+            agent.terminal.is_none_or(|terminal| terminal == key)
+                && (agent.pid.get() == root_pid
+                    || is_in_terminal(agent.pid.get(), root_pid, parent_cache))
+        })
+        .min_by_key(|agent| {
+            let is_front = front_pid == Some(agent.pid.get());
+            let is_sdk = agent
+                .entrypoint
+                .as_ref()
+                .is_some_and(|e| e.as_str().to_ascii_lowercase().starts_with("sdk-"));
+            (!is_front, is_sdk, agent.pid.get())
+        })
+}
+
+fn is_in_terminal<S: std::hash::BuildHasher>(
+    pid: u32,
+    root_pid: u32,
+    parent_cache: &mut HashMap<u32, Option<u32>, S>,
+) -> bool {
     if pid == root_pid {
         return true;
     }

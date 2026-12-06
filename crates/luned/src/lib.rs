@@ -51,6 +51,7 @@ pub mod seats;
 pub mod shells;
 mod shows;
 pub mod skills;
+pub mod sleep;
 pub mod state;
 mod statuses;
 mod streams;

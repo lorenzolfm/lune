@@ -107,6 +107,7 @@ extension Found {
         case .key, .untold: nil
         case .lost: "lost: lune-mux no longer holds it"
         case .looking: "looking for it in lune-mux"
+        case .sleeping(let harness): "sleeping (\(harness))"
         case .unread(let why): why
         }
     }
