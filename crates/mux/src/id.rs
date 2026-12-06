@@ -16,11 +16,16 @@ impl TerminalId {
     }
 
     pub fn next(last: &mut Option<TerminalId>) -> TerminalId {
-        let next = last.map_or(NonZeroU32::MIN, |TerminalId(last)| {
+        let previous = *last;
+        let next = previous.map_or(NonZeroU32::MIN, |TerminalId(last)| {
             last.checked_add(1).expect("TerminalIds last")
         });
-        *last = Some(TerminalId(next));
-        TerminalId(next)
+        let id = TerminalId(next);
+        if let Some(previous) = previous {
+            assert!(id > previous, "terminal ids strictly increase");
+        }
+        *last = Some(id);
+        id
     }
 
     #[must_use]
@@ -40,11 +45,16 @@ pub struct ClientId(NonZeroU64);
 
 impl ClientId {
     pub fn next(last: &mut Option<ClientId>) -> ClientId {
-        let next = last.map_or(NonZeroU64::MIN, |ClientId(last)| {
+        let previous = *last;
+        let next = previous.map_or(NonZeroU64::MIN, |ClientId(last)| {
             last.checked_add(1).expect("ClientIds last")
         });
-        *last = Some(ClientId(next));
-        ClientId(next)
+        let id = ClientId(next);
+        if let Some(previous) = previous {
+            assert!(id > previous, "client ids strictly increase");
+        }
+        *last = Some(id);
+        id
     }
 }
 

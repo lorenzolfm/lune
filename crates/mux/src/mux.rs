@@ -24,10 +24,16 @@ use crate::terminal::{self, Exit, Handle, Placing, ViewerOut};
 
 use model::{MetaMut, Model, Terminal, Terminals, Viewers};
 
+#[cfg(test)]
+mod fuzz;
+
 pub const TERMINALS_MAX: usize = lune_protocol::MUX_TERMINALS_MAX;
 
 pub const CLIENTS_MAX: usize = 256;
 
+const _: () = assert!(TERMINALS_MAX > 0);
+const _: () = assert!(CLIENTS_MAX > 0);
+const _: () = assert!(SHOWN_MAX > 0);
 const _: () = assert!(SHOWN_MAX <= TERMINALS_MAX);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -658,6 +664,7 @@ mod model {
             let id = TerminalId::next(&mut holding.terminals.last);
             let was = holding.terminals.slots.insert(id, Slot::Starting);
             assert!(was.is_none(), "terminal {id} is new");
+            assert!(holding.terminals.slots.len() <= TERMINALS_MAX);
             Ok(TerminalKey { id, made })
         }
 
@@ -741,6 +748,7 @@ mod model {
                 return None;
             };
             let closed = holding.terminals.slots.len();
+            assert!(closed <= TERMINALS_MAX);
             for terminal in holding.terminals.placed() {
                 terminal.handle.close();
             }
@@ -850,6 +858,7 @@ mod model {
 
         fn listing(&self) -> api::Listing {
             let mut terminals: Vec<api::Terminal> = self.placed().map(Terminal::said).collect();
+            assert!(terminals.len() <= TERMINALS_MAX);
             bound_fair(
                 &mut terminals,
                 |terminal| {
@@ -934,6 +943,7 @@ mod model {
             };
             let was = self.viewing.insert(client, viewing);
             assert!(was.is_none(), "viewer {client} is new");
+            assert!(self.viewing.len() <= CLIENTS_MAX);
             Ok(client)
         }
 
@@ -961,12 +971,15 @@ mod model {
                     continue;
                 }
                 let came = viewing.shows.get(key).copied().unwrap_or_else(|| {
-                    self.came += 1;
-                    self.came
+                    let next = self.came.checked_add(1).expect("viewer arrivals last");
+                    assert!(next > self.came, "viewer arrival order strictly increases");
+                    self.came = next;
+                    next
                 });
                 now.insert(*key, came);
             }
             assert_eq!(now.len() + gone.len(), keys.len());
+            assert!(now.len() <= SHOWN_MAX);
             self.viewing
                 .get_mut(&client)
                 .expect("a viewer found above")
@@ -1003,7 +1016,8 @@ mod model {
             };
             closed.handle.close();
             let key = closed.key;
-            self.terminals.slots.remove(&terminal);
+            let removed = self.terminals.slots.remove(&terminal);
+            assert!(matches!(removed, Some(Slot::Placed(_))));
             for (client, viewing) in &mut self.viewers.viewing {
                 if viewing.shows.remove(&key).is_some() {
                     told_closed(*client, &viewing.out, key);
@@ -1015,13 +1029,43 @@ mod model {
         fn settle(&self) {
             assert!(self.viewers.viewing.len() <= CLIENTS_MAX);
             assert!(self.terminals.slots.len() <= TERMINALS_MAX);
-            let placed = self.terminals.placed().next().is_some();
             assert!(
-                !placed || self.terminals.empty == Empty::Ends,
-                "a placed terminal ends the first wait"
+                self.terminals.empty == Empty::Waits || !self.terminals.slots.is_empty(),
+                "an ended first wait never holds no slots"
             );
+            for (&id, slot) in &self.terminals.slots {
+                let last = self
+                    .terminals
+                    .last
+                    .expect("a held slot has a last terminal id");
+                assert!(id <= last, "terminal {id} never passes last {last}");
+                if let Slot::Placed(terminal) = slot {
+                    assert_eq!(terminal.key.id, id, "placed terminal key matches its slot");
+                    assert_eq!(
+                        self.terminals.empty,
+                        Empty::Ends,
+                        "a placed terminal ends the first wait"
+                    );
+                    match &terminal.program {
+                        Program::Runs { statuses, .. } => {
+                            assert!(statuses.children.len() <= crate::program_status::RECORDS_MAX);
+                        }
+                        Program::Ended { statuses, .. } => {
+                            assert!(statuses.children.len() <= crate::program_status::RECORDS_MAX);
+                        }
+                    }
+                }
+            }
             let mut by_terminal: BTreeMap<TerminalKey, Vec<Viewer>> = BTreeMap::new();
             for (client, viewing) in &self.viewers.viewing {
+                let last_client = self
+                    .viewers
+                    .last_client
+                    .expect("a viewer has a last client id");
+                assert!(
+                    *client <= last_client,
+                    "viewer {client} never passes last {last_client}"
+                );
                 assert!(viewing.shows.len() <= SHOWN_MAX);
                 if let Some(runs_in) = viewing.runs_in {
                     let shown = viewing.shows.contains_key(&runs_in);
@@ -1032,6 +1076,11 @@ mod model {
                     );
                 }
                 for (key, came) in &viewing.shows {
+                    assert!(*came > 0, "viewer arrival order starts at 1");
+                    assert!(
+                        *came <= self.viewers.came,
+                        "viewer arrival never passes counter"
+                    );
                     let frames = viewing.out.clone();
                     let colours = viewing.colours;
                     let viewer = Viewer {

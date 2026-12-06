@@ -2119,3 +2119,77 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlacedState {
+    Signalled,
+    Dropped,
+    Waiting,
+}
+
+#[cfg(test)]
+pub(crate) struct StandInWake(Wake);
+
+#[cfg(test)]
+impl StandInWake {
+    pub(crate) fn new() -> Self {
+        let (wake, woken) = UnixStream::pair().expect("stand-in wake pair opens");
+        wake.set_nonblocking(true)
+            .expect("stand-in wake is nonblocking");
+        drop(woken);
+        Self(Wake(Arc::new(wake)))
+    }
+
+    pub(crate) fn terminal(&self, size: Size) -> (Handle, Placing, StandIn) {
+        let (to, _inbox) = mpsc::channel(MESSAGES_MAX);
+        let (placing, placed) = std_mpsc::sync_channel(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let (wanted, wants) = watch::channel(Wanted {
+            size,
+            viewers: Arc::from(Vec::new()),
+        });
+        let handle = Handle {
+            to,
+            closed: Arc::clone(&closed),
+            wake: self.0.clone(),
+            wanted: Arc::new(wanted),
+        };
+        let stand_in = StandIn {
+            closed,
+            wants,
+            placed,
+        };
+        (handle, Placing(placing), stand_in)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct StandIn {
+    closed: Arc<AtomicBool>,
+    wants: watch::Receiver<Wanted>,
+    placed: std_mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl StandIn {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wanted(&self) -> Wanted {
+        self.wants.borrow().clone()
+    }
+
+    pub(crate) fn matches_handle(&self, handle: &Handle) -> bool {
+        Arc::ptr_eq(&self.closed, &handle.closed)
+    }
+
+    pub(crate) fn take_placed(&self) -> PlacedState {
+        match self.placed.try_recv() {
+            Ok(()) => PlacedState::Signalled,
+            Err(std_mpsc::TryRecvError::Disconnected) => PlacedState::Dropped,
+            Err(std_mpsc::TryRecvError::Empty) => PlacedState::Waiting,
+        }
+    }
+}
