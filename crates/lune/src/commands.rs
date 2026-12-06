@@ -25,6 +25,7 @@ use crate::agreed::{self, Agreed};
 use crate::bridge;
 use crate::daemon::{self, Unreached};
 use crate::flow;
+use crate::handoff;
 use crate::machines::{self, Added};
 use crate::prune;
 use crate::rebase;
@@ -134,6 +135,56 @@ pub enum Command {
                     not run on codex). Applies to this run only"
         )]
         harness: Option<start::StartHarness>,
+    },
+    #[command(
+        about = "Hand a task to an agent of another harness, in a view of its own, and say its \
+                 answer. Run in a terminal of lune's, it opens the agent in a new view of that \
+                 terminal's worktree, beside the view focused last, types the brief there, waits for the agent's turn to end, and \
+                 writes the last thing the agent said on stdout. The view stays open, for the \
+                 user to watch or take over, and for `--to` to ask it more. It exits 6 when the \
+                 agent waits on the user, or the brief may sit unsent in its input box, 7 when \
+                 its turn failed or was stopped, or its transcript is not found, and 8 when no answer came yet, at the time \
+                 limit or out of lune's sight, with the agent maybe still at work. Exits 5 \
+                 where no luned runs"
+    )]
+    Ask {
+        #[arg(
+            value_name = "WORDS",
+            num_args = 0..=2,
+            help = "Without `--to`: the harness to ask, `claude`, and then the brief. With \
+                    `--to`: the brief alone. Without a brief, it is read from stdin"
+        )]
+        words: Vec<String>,
+        #[arg(
+            long,
+            value_name = "TERMINAL",
+            help = "Ask the agent in this terminal again, instead of opening a view: the key an \
+                    earlier ask named it by, as `12@1765000000`, which refuses a terminal made \
+                    again since, or its number alone, as `lune agents` names it"
+        )]
+        to: Option<handoff::Named>,
+        #[arg(
+            long,
+            conflicts_with = "to",
+            help = "Start Claude Code with its browser tools (`claude --chrome`)"
+        )]
+        chrome: bool,
+        #[arg(
+            long,
+            requires = "to",
+            help = "Type nothing: wait for the turn of the agent in `--to`'s terminal to end, \
+                    and say its answer"
+        )]
+        wait: bool,
+        #[arg(
+            long,
+            value_name = "SECS",
+            default_value_t = handoff::TIMEOUT_SECS_DEFAULT,
+            value_parser = clap::value_parser!(u64)
+                .range(handoff::TIMEOUT_SECS_MIN..=handoff::TIMEOUT_SECS_MAX),
+            help = "How long to wait for the answer, in seconds. The agent works on past it"
+        )]
+        timeout_secs: u64,
     },
     #[command(
         about = "Start, inspect, or control worktree flows managed by luned. Without an action, \
@@ -385,6 +436,22 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 }
             }
         }
+        Command::Ask {
+            words,
+            to,
+            chrome,
+            wait,
+            timeout_secs,
+        } => handoff::run(
+            &handoff::Args {
+                words: words.clone(),
+                to: *to,
+                chrome: *chrome,
+                wait: *wait,
+                timeout_secs: *timeout_secs,
+            },
+            folder,
+        ),
         Command::Flow {
             action,
             limit,

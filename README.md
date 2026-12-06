@@ -54,6 +54,7 @@ worktrees.
 lune                 # the worktree of this folder, or the one you used last
 lune <project>       # that project; outside every project, one of that name made of this folder
 lune start '#42'     # a worktree issue-42, with an agent told to tackle the issue
+lune ask claude --chrome "<brief>"  # from an agent in lune: Claude Code does it beside you, and its answer comes back
 lune --help          # every command
 ```
 

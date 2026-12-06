@@ -31,7 +31,7 @@ use luned::links::{self, Branch, Unready};
 use luned::projects::Opened;
 use luned::repositories::{CLONE_PATIENCE, OWNED_FOLDER};
 use luned::work::{self, Listed};
-use luned::{Answer, Beside, FocusAsked, Heard, Shared, Unasked};
+use luned::{Answer, AskNumber, Beside, Echoed, FocusAsked, Heard, Laid, Shared, Unasked};
 use tonic::{Code, Status};
 
 use luned::Directory;
@@ -916,7 +916,10 @@ pub enum Opening {
 
 enum Asking {
     Unsent(FocusAsked),
-    Sent { before: BTreeSet<ViewId> },
+    Sent {
+        before: BTreeSet<ViewId>,
+        asked: AskNumber,
+    },
 }
 
 pub fn opened(
@@ -925,6 +928,20 @@ pub fn opened(
     opens: Opens,
     opening: Opening,
 ) -> Result<(), String> {
+    open_in(path, worktree, opens, opening).map(drop)
+}
+
+pub fn opened_beside(path: &Path, worktree: WorktreeId, opens: Opens) -> Result<ViewId, String> {
+    let made = open_in(path, worktree, opens, Opening::Beside)?;
+    made.ok_or_else(|| "luned opened no view of its own".to_owned())
+}
+
+fn open_in(
+    path: &Path,
+    worktree: WorktreeId,
+    opens: Opens,
+    opening: Opening,
+) -> Result<Option<ViewId>, String> {
     let folder = luned::folder::open(path).map_err(|refusal| refusal.to_string())?;
     let folder = folder.ok_or("luned has made no folder yet")?;
     let size = Size::of(80, 24).expect("80 by 24 cells is a size");
@@ -948,24 +965,46 @@ pub fn opened(
                 let other = laid.worktree();
                 return Err(format!("luned laid out worktree {other}, not {worktree}"));
             }
-            Heard::Laid { laid, .. } => {
-                let views: BTreeSet<ViewId> = laid.views().map(|view| view.id).collect();
+            Heard::Laid { laid, heard } => {
                 asking = match (asking, opening) {
-                    (Asking::Unsent(_), Opening::IfEmpty) if !laid.is_empty() => return Ok(()),
+                    (Asking::Unsent(_), Opening::IfEmpty) if !laid.is_empty() => return Ok(None),
                     (Asking::Unsent(open), Opening::IfEmpty | Opening::Beside) => {
-                        let _ = show.ask_focus(open);
-                        Asking::Sent { before: views }
+                        let before = laid.views().map(|view| view.id).collect();
+                        let asked = show.ask_focus(open);
+                        Asking::Sent { before, asked }
                     }
-                    (Asking::Sent { before }, _) if views.is_subset(&before) => {
-                        Asking::Sent { before }
+                    (Asking::Sent { before, asked }, _) if !heard_through(heard, asked) => {
+                        Asking::Sent { before, asked }
                     }
-                    (Asking::Sent { .. }, _) => return Ok(()),
+                    (Asking::Sent { before, .. }, _) => return made_in(&laid, &before, opening),
                 };
             }
             Heard::Edged { .. } | Heard::Sent(_) => {}
             Heard::Left(gone) => return Err(format!("worktree {gone} is gone")),
             Heard::Refused { why, .. } => return Err(format!("luned refused: {why}")),
             Heard::Forgotten(why) | Heard::Lost(why) => return Err(why),
+        }
+    }
+}
+
+fn heard_through(heard: Echoed, asked: AskNumber) -> bool {
+    match heard {
+        Echoed::Unnumbered => true,
+        Echoed::Through(through) => through >= asked,
+    }
+}
+
+fn made_in(
+    laid: &Laid,
+    before: &BTreeSet<ViewId>,
+    opening: Opening,
+) -> Result<Option<ViewId>, String> {
+    let focused = laid.focused().map(|view| view.id);
+    match (focused.filter(|view| !before.contains(view)), opening) {
+        (Some(view), _) => Ok(Some(view)),
+        (None, Opening::IfEmpty) => Ok(None),
+        (None, Opening::Beside) => {
+            Err("luned heard the ask to open a view, and focused no new one".to_owned())
         }
     }
 }
