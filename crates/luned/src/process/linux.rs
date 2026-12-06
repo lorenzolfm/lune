@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::SplitWhitespace;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -451,6 +451,18 @@ const TCP_LISTEN_STATE: &str = "0A";
 
 const PROC_NET_LINES_MAX: usize = 16_384;
 
+const SOCKETS_PER_PID_MAX: usize = 128;
+
+const CHILD_TOKENS_MAX: usize = PROCESS_CHILDREN_MAX * 4;
+
+const _: () = {
+    assert!(PROCESS_CHILDREN_MAX > 0);
+    assert!(TASKS_MAX > 0);
+    assert!(PROC_NET_LINES_MAX > 0);
+    assert!(SOCKETS_PER_PID_MAX > 0);
+    assert!(CHILD_TOKENS_MAX >= PROCESS_CHILDREN_MAX);
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListeningSocket {
     pub addr: IpAddr,
@@ -459,6 +471,9 @@ pub struct ListeningSocket {
 
 #[must_use]
 pub fn children(pid: u32) -> Vec<u32> {
+    if pid <= 1 {
+        return Vec::new();
+    }
     let Ok(tasks) = fs::read_dir(proc(pid, "task")) else {
         return Vec::new();
     };
@@ -469,10 +484,12 @@ pub fn children(pid: u32) -> Vec<u32> {
         };
         for child in listed
             .split_ascii_whitespace()
+            .take(CHILD_TOKENS_MAX)
             .filter_map(|child| child.parse::<u32>().ok())
             .filter(|child| *child > 1)
         {
             if found.len() == PROCESS_CHILDREN_MAX {
+                assert!(found.len() <= PROCESS_CHILDREN_MAX);
                 return found;
             }
             if !found.contains(&child) {
@@ -480,28 +497,31 @@ pub fn children(pid: u32) -> Vec<u32> {
             }
         }
     }
+    assert!(found.len() <= PROCESS_CHILDREN_MAX);
     found
 }
 
 #[must_use]
 pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> {
     let mut inodes = HashMap::new();
-    if let Ok(text) = fs::read_to_string("/proc/net/tcp") {
-        parse_proc_net_tcp(&text, false, &mut inodes);
-    }
-    if let Ok(text) = fs::read_to_string("/proc/net/tcp6") {
-        parse_proc_net_tcp(&text, true, &mut inodes);
-    }
+    read_proc_net_tcp(Path::new("/proc/net/tcp"), false, &mut inodes);
+    read_proc_net_tcp(Path::new("/proc/net/tcp6"), true, &mut inodes);
     if inodes.is_empty() {
         return HashMap::new();
     }
-    let mut out: HashMap<u32, Vec<ListeningSocket>> = HashMap::new();
+    let mut detected: HashMap<u32, Vec<ListeningSocket>> = HashMap::new();
     for &pid in pids {
+        if pid <= 1 {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(proc(pid, "fd")) else {
             continue;
         };
         let mut sockets = Vec::new();
         for entry in entries.flatten().take(OPEN_FILES_MAX) {
+            if sockets.len() >= SOCKETS_PER_PID_MAX {
+                break;
+            }
             let Ok(target) = fs::read_link(entry.path()) else {
                 continue;
             };
@@ -521,85 +541,104 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
                 sockets.push(socket);
             }
         }
+        assert!(sockets.len() <= SOCKETS_PER_PID_MAX);
         if !sockets.is_empty() {
-            out.insert(pid, sockets);
+            detected.insert(pid, sockets);
         }
     }
-    out
+    detected
 }
 
 #[must_use]
 pub fn process_comm(pid: u32) -> Option<String> {
+    if pid <= 1 {
+        return None;
+    }
     let comm = fs::read_to_string(proc(pid, "comm")).ok()?;
     let trimmed = comm.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn parse_proc_net_tcp(text: &str, ipv6: bool, out: &mut HashMap<u64, ListeningSocket>) {
-    for line in text.lines().skip(1).take(PROC_NET_LINES_MAX) {
-        let mut fields = line.split_ascii_whitespace();
-        let Some(_slot) = fields.next() else {
-            continue;
+fn read_proc_net_tcp(path: &Path, ipv6: bool, out: &mut HashMap<u64, ListeningSocket>) {
+    use std::io::{BufRead as _, BufReader};
+
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let reader = BufReader::new(file);
+    for line in reader.lines().skip(1).take(PROC_NET_LINES_MAX) {
+        let Ok(line) = line else {
+            break;
         };
-        let Some(local) = fields.next() else {
-            continue;
-        };
-        let Some(_remote) = fields.next() else {
-            continue;
-        };
-        let Some(state) = fields.next() else {
-            continue;
-        };
-        if state != TCP_LISTEN_STATE {
-            continue;
-        }
-        let Some(inode_str) = fields.nth(5) else {
-            continue;
-        };
-        let Ok(inode) = inode_str.parse::<u64>() else {
-            continue;
-        };
-        if inode == 0 {
-            continue;
-        }
-        let Some((addr_hex, port_hex)) = local.split_once(':') else {
-            continue;
-        };
-        let Ok(port) = u16::from_str_radix(port_hex, 16) else {
-            continue;
-        };
-        if port == 0 {
-            continue;
-        }
-        let addr = if ipv6 {
-            parse_proc_ipv6(addr_hex)
-        } else {
-            parse_proc_ipv4(addr_hex)
-        };
-        if let Some(addr) = addr {
-            out.insert(inode, ListeningSocket { addr, port });
-        }
+        parse_proc_net_tcp_line(&line, ipv6, out);
+    }
+}
+
+fn parse_proc_net_tcp_line(line: &str, ipv6: bool, out: &mut HashMap<u64, ListeningSocket>) {
+    let mut fields = line.split_ascii_whitespace();
+    let Some(_slot) = fields.next() else {
+        return;
+    };
+    let Some(local) = fields.next() else {
+        return;
+    };
+    let Some(_remote) = fields.next() else {
+        return;
+    };
+    let Some(state) = fields.next() else {
+        return;
+    };
+    if state != TCP_LISTEN_STATE {
+        return;
+    }
+    let Some(inode_str) = fields.nth(5) else {
+        return;
+    };
+    let Ok(inode) = inode_str.parse::<u64>() else {
+        return;
+    };
+    if inode == 0 {
+        return;
+    }
+    let Some((addr_hex, port_hex)) = local.split_once(':') else {
+        return;
+    };
+    let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+        return;
+    };
+    if port == 0 {
+        return;
+    }
+    let addr = if ipv6 {
+        parse_proc_ipv6(addr_hex)
+    } else {
+        parse_proc_ipv4(addr_hex)
+    };
+    if let Some(addr) = addr {
+        out.insert(inode, ListeningSocket { addr, port });
     }
 }
 
 fn parse_proc_ipv4(hex: &str) -> Option<IpAddr> {
-    if hex.len() != 8 {
+    if hex.len() != 8 || !hex.is_ascii() {
         return None;
     }
     let raw = u32::from_str_radix(hex, 16).ok()?;
-    Some(IpAddr::V4(Ipv4Addr::from(raw.to_le_bytes())))
+    Some(IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())))
 }
 
 fn parse_proc_ipv6(hex: &str) -> Option<IpAddr> {
-    if hex.len() != 32 {
+    if hex.len() != 32 || !hex.is_ascii() {
         return None;
     }
+    assert!(hex.is_ascii());
+    assert_eq!(hex.len(), 32);
     let mut bytes = [0_u8; 16];
     for word in 0..4 {
         let slice = &hex[word * 8..(word + 1) * 8];
         let raw = u32::from_str_radix(slice, 16).ok()?;
-        let le = raw.to_le_bytes();
-        bytes[word * 4..(word + 1) * 4].copy_from_slice(&le);
+        let native = raw.to_ne_bytes();
+        bytes[word * 4..(word + 1) * 4].copy_from_slice(&native);
     }
     Some(IpAddr::V6(Ipv6Addr::from(bytes)))
 }
@@ -672,5 +711,23 @@ mod tests {
             "past a name holding ') '"
         );
         assert_eq!(forked_in("7 (a) b) S 1 7 7 0 -1"), None, "no flags to read");
+    }
+
+    #[test]
+    fn proc_net_ip_parsers_reject_non_ascii_and_bad_lengths() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        assert_eq!(
+            super::parse_proc_ipv4("0100007F"),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(super::parse_proc_ipv4("0100"), None);
+        assert_eq!(
+            super::parse_proc_ipv6("00000000000000000000000001000000"),
+            Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
+        let non_ascii_32_bytes = "é".repeat(16);
+        assert_eq!(non_ascii_32_bytes.len(), 32);
+        assert_eq!(super::parse_proc_ipv6(&non_ascii_32_bytes), None);
     }
 }

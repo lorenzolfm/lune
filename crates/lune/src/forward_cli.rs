@@ -2,12 +2,12 @@ use std::path::Path;
 use std::process::{Command as Process, ExitCode, Stdio};
 
 use clap::Subcommand;
-use lune_protocol::forwards::{BindAddress, ForwardSpec, Port, RemoteHost, format_forward_url};
+use lune_protocol::forwards::{BindAddress, FORWARDS_MAX, Forward, ForwardSpec, Port, RemoteHost};
 use luned::api::close_forward_request::{All, ByPort, Target};
 use luned::api::remote::Reached;
 use luned::api::{
-    ActiveForward, CloseForwardRequest, ListForwardsRequest, ListListeningPortsRequest,
-    ListeningPort, On, OpenForwardRequest,
+    CloseForwardRequest, ListForwardsRequest, ListListeningPortsRequest, ListeningPort, On,
+    OpenForwardRequest,
 };
 use luned::log::causes;
 use luned::{Destination, LocalWatch, Shared};
@@ -144,8 +144,8 @@ async fn open(
     let (destination, raw_target) = match args {
         [only] => (sole_remote(&daemon).await?, only.as_str()),
         [machine, target] => {
-            let dest: Destination = machine.parse()?;
-            (dest, target.as_str())
+            let destination: Destination = machine.parse()?;
+            (destination, target.as_str())
         }
         _ => return Err("usage: lune forward open [machine] <port>".to_owned()),
     };
@@ -169,13 +169,12 @@ async fn open(
         .open_forward(luned::ANSWER, request)
         .await
         .map_err(|error| causes(&error))?;
-    let forward = response
+    let raw = response
         .forward
+        .as_ref()
         .ok_or_else(|| "luned returned no forward details".to_owned())?;
-    let bound =
-        BindAddress::parse(&forward.bind_address).unwrap_or_else(|_| BindAddress::localhost());
-    let bound_port = Port::of_api(forward.local_port)?;
-    let url = spec.format_url(bound, bound_port);
+    let forward = Forward::parse_api(raw)?;
+    let url = spec.format_url(forward.bind_address, forward.local_port);
     println!("{url}");
     if response.already_open {
         eprintln!(
@@ -198,16 +197,23 @@ async fn list(daemon: Shared, machine: Option<&Destination>) -> Result<(), Strin
         .list_forwards(
             luned::ANSWER,
             ListForwardsRequest {
-                destination: machine.map(|dest| dest.as_str().to_owned()),
+                destination: machine.map(|destination| destination.as_str().to_owned()),
             },
         )
         .await
         .map_err(|error| causes(&error))?;
-    if response.forwards.is_empty() {
+    let forwards: Vec<Forward> = response
+        .forwards
+        .iter()
+        .take(FORWARDS_MAX)
+        .map(Forward::parse_api)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(forwards.len() <= FORWARDS_MAX);
+    if forwards.is_empty() {
         println!("no active forwards");
         return Ok(());
     }
-    for forward in &response.forwards {
+    for forward in &forwards {
         println!("{}", format_active_row(forward));
     }
     Ok(())
@@ -215,18 +221,23 @@ async fn list(daemon: Shared, machine: Option<&Destination>) -> Result<(), Strin
 
 async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), String> {
     let destinations = match machine {
-        Some(dest) => vec![dest.clone()],
+        Some(destination) => vec![destination.clone()],
         None => reached_remotes(&daemon).await?,
     };
     if destinations.is_empty() {
         println!("no reached remote machines");
         return Ok(());
     }
-    let active = daemon
+    let active_response = daemon
         .list_forwards(luned::ANSWER, ListForwardsRequest { destination: None })
         .await
-        .map_err(|error| causes(&error))?
-        .forwards;
+        .map_err(|error| causes(&error))?;
+    let active: Vec<Forward> = active_response
+        .forwards
+        .iter()
+        .take(FORWARDS_MAX)
+        .map(Forward::parse_api)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut printed_any = false;
     for destination in destinations {
         let response = daemon
@@ -242,8 +253,9 @@ async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), Stri
             .map_err(|error| format!("{destination}: {}", causes(&error)))?;
         for port in &response.ports {
             printed_any = true;
-            let forwarded = active.iter().find(|fwd| {
-                fwd.destination == destination.as_str() && fwd.remote_port == port.port
+            let forwarded = active.iter().find(|forward| {
+                forward.destination == destination.as_str()
+                    && forward.remote_port.to_api() == port.port
             });
             println!("{}", format_port_row(&destination, port, forwarded));
         }
@@ -255,7 +267,7 @@ async fn ports(daemon: Shared, machine: Option<&Destination>) -> Result<(), Stri
 }
 
 async fn close(daemon: Shared, target: &str, machine: Option<&Destination>) -> Result<(), String> {
-    let destination = machine.map(|dest| dest.as_str().to_owned());
+    let destination = machine.map(|destination| destination.as_str().to_owned());
     let target = if target.eq_ignore_ascii_case("all") {
         Target::All(All { destination })
     } else {
@@ -280,8 +292,8 @@ async fn close(daemon: Shared, target: &str, machine: Option<&Destination>) -> R
             println!("closed 1 forward");
             Ok(())
         }
-        n => {
-            println!("closed {n} forwards");
+        closed => {
+            println!("closed {closed} forwards");
             Ok(())
         }
     }
@@ -308,12 +320,11 @@ async fn remote_destinations(daemon: &Shared) -> Result<Vec<Destination>, String
         .await
         .map_err(|error| causes(&error))?
         .into_host();
-    Ok(host
-        .remotes
+    host.remotes
         .into_iter()
         .filter(|remote| !matches!(remote.reached, Some(Reached::Here(()))))
-        .filter_map(|remote| remote.destination.parse::<Destination>().ok())
-        .collect())
+        .map(|remote| remote.destination.parse::<Destination>())
+        .collect()
 }
 
 async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>, String> {
@@ -322,27 +333,22 @@ async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>, String> {
         .await
         .map_err(|error| causes(&error))?
         .into_host();
-    Ok(host
-        .remotes
+    host.remotes
         .into_iter()
         .filter(|remote| matches!(remote.reached, Some(Reached::Host(_))))
-        .filter_map(|remote| remote.destination.parse::<Destination>().ok())
-        .collect())
+        .map(|remote| remote.destination.parse::<Destination>())
+        .collect()
 }
 
-fn format_active_row(forward: &ActiveForward) -> String {
-    let url = format_forward_url(
-        &forward.bind_address,
-        u16::try_from(forward.local_port).unwrap_or(0),
-    );
-    let target = if forward.remote_host == "127.0.0.1" {
-        format!(":{}", forward.remote_port)
-    } else {
-        format!("{}:{}", forward.remote_host, forward.remote_port)
-    };
+fn format_active_row(forward: &Forward) -> String {
+    let url = forward.url();
+    let target = forward.remote_label();
     match forward.process_name.as_deref() {
-        Some(proc_name) if !proc_name.is_empty() => {
-            format!("{}  {url} -> {target}  ({proc_name})", forward.destination)
+        Some(process_name) if !process_name.is_empty() => {
+            format!(
+                "{}  {url} -> {target}  ({process_name})",
+                forward.destination
+            )
         }
         _ => format!("{}  {url} -> {target}", forward.destination),
     }
@@ -351,73 +357,72 @@ fn format_active_row(forward: &ActiveForward) -> String {
 fn format_port_row(
     destination: &Destination,
     port: &ListeningPort,
-    forwarded: Option<&ActiveForward>,
+    forwarded: Option<&Forward>,
 ) -> String {
     let where_in = match (
         port.project_name.as_deref(),
         port.worktree_name.as_deref(),
         port.terminal_name.as_deref(),
     ) {
-        (Some(project), Some(worktree), Some(term)) => format!("{project}/{worktree} ({term})"),
+        (Some(project), Some(worktree), Some(terminal)) => {
+            format!("{project}/{worktree} ({terminal})")
+        }
         (Some(project), Some(worktree), None) => format!("{project}/{worktree}"),
         (Some(project), None, _) => project.to_owned(),
         _ => String::new(),
     };
-    let proc_name = if port.process_name.is_empty() {
+    let process_name = if port.process_name.is_empty() {
         "-"
     } else {
         port.process_name.as_str()
     };
     let status = match forwarded {
-        Some(fwd) => format!(
-            "  ⇄ {}",
-            format_forward_url(
-                &fwd.bind_address,
-                u16::try_from(fwd.local_port).unwrap_or(0)
-            )
-        ),
+        Some(forward) => format!("  ⇄ {}", forward.url()),
         None => String::new(),
     };
     if where_in.is_empty() {
-        format!("{destination}  :{:<5}  {proc_name}{status}", port.port)
+        format!("{destination}  :{:<5}  {process_name}{status}", port.port)
     } else {
         format!(
-            "{destination}  :{:<5}  {proc_name:<12}  {where_in}{status}",
+            "{destination}  :{:<5}  {process_name:<12}  {where_in}{status}",
             port.port
         )
     }
 }
 
 fn launch_browser(url: &str) -> Result<(), String> {
-    let status = Process::new(OPENER)
+    assert_ne!(url, "");
+    let child = Process::new(OPENER)
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("{OPENER}: {error}"))?;
-    drop(status);
+    drop(child);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use super::*;
 
     #[test]
     fn formats_active_and_listening_rows() {
-        let fwd = ActiveForward {
-            id: 1,
+        let forward = Forward {
+            id: NonZeroU64::new(1).unwrap(),
             destination: "vps".to_owned(),
-            bind_address: "127.0.0.1".to_owned(),
-            local_port: 3000,
-            remote_host: "127.0.0.1".to_owned(),
-            remote_port: 3000,
+            bind_address: BindAddress::localhost(),
+            local_port: Port::new(3000).unwrap(),
+            remote_host: RemoteHost::localhost(),
+            remote_port: Port::new(3000).unwrap(),
             process_name: Some("node".to_owned()),
             terminal: None,
         };
         assert_eq!(
-            format_active_row(&fwd),
+            format_active_row(&forward),
             "vps  http://localhost:3000 -> :3000  (node)"
         );
 
@@ -431,8 +436,8 @@ mod tests {
             worktree_name: Some("main".to_owned()),
             terminal_name: None,
         };
-        let dest: Destination = "vps".parse().unwrap();
-        let line = format_port_row(&dest, &port, Some(&fwd));
+        let destination: Destination = "vps".parse().unwrap();
+        let line = format_port_row(&destination, &port, Some(&forward));
         assert!(line.contains("vps"));
         assert!(line.contains(":3000"));
         assert!(line.contains("app/main"));

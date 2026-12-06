@@ -10,7 +10,15 @@ use crate::process::{self, ListeningSocket};
 
 const PROCESSES_PER_TERMINAL_MAX: usize = 512;
 
-const _: () = assert!(PROCESSES_PER_TERMINAL_MAX > 0);
+const TERMINALS_SCAN_MAX: usize = 256;
+
+const SCAN_PIDS_MAX: usize = 4096;
+
+const _: () = {
+    assert!(PROCESSES_PER_TERMINAL_MAX > 0);
+    assert!(TERMINALS_SCAN_MAX > 0);
+    assert!(SCAN_PIDS_MAX >= PROCESSES_PER_TERMINAL_MAX);
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedPort {
@@ -27,6 +35,7 @@ pub struct DetectedPort {
 impl DetectedPort {
     #[must_use]
     pub fn to_api(&self) -> api::ListeningPort {
+        assert!(self.port > 0);
         api::ListeningPort {
             port: u32::from(self.port),
             bind_address: self.bind_address.to_string(),
@@ -45,20 +54,31 @@ pub fn scan_terminals(terminals: &[RunningTerminal]) -> Vec<DetectedPort> {
     if terminals.is_empty() {
         return Vec::new();
     }
-    let mut terminal_pids: Vec<(&RunningTerminal, Vec<u32>)> = Vec::with_capacity(terminals.len());
+    let scan_count = terminals.len().min(TERMINALS_SCAN_MAX);
+    let mut terminal_pids: Vec<(&RunningTerminal, Vec<u32>)> = Vec::with_capacity(scan_count);
     let mut all_pids = Vec::new();
     let mut seen_all = HashSet::new();
-    for terminal in terminals {
+    for terminal in terminals.iter().take(TERMINALS_SCAN_MAX) {
         let pids = descendant_pids(terminal.root_pid);
+        assert!(pids.len() <= PROCESSES_PER_TERMINAL_MAX);
         for &pid in &pids {
+            if all_pids.len() >= SCAN_PIDS_MAX {
+                break;
+            }
             if seen_all.insert(pid) {
                 all_pids.push(pid);
             }
         }
         terminal_pids.push((terminal, pids));
+        if all_pids.len() >= SCAN_PIDS_MAX {
+            break;
+        }
     }
+    assert!(all_pids.len() <= SCAN_PIDS_MAX);
     let by_pid = process::listening_tcp_by_pid(&all_pids);
-    collect_ports(&terminal_pids, &by_pid, process::process_comm)
+    let detected = collect_ports(&terminal_pids, &by_pid, process::process_comm);
+    assert!(detected.len() <= LISTENING_PORTS_MAX);
+    detected
 }
 
 fn descendant_pids(root: u32) -> Vec<u32> {
@@ -66,10 +86,11 @@ fn descendant_pids(root: u32) -> Vec<u32> {
         return Vec::new();
     }
     let mut pids = vec![root];
-    let mut idx = 0;
-    while idx < pids.len() {
-        let pid = pids[idx];
-        idx += 1;
+    let mut index = 0;
+    while index < pids.len() {
+        assert!(pids.len() <= PROCESSES_PER_TERMINAL_MAX);
+        let pid = pids[index];
+        index += 1;
         for child in process::children(pid) {
             if pids.len() == PROCESSES_PER_TERMINAL_MAX {
                 return pids;
@@ -79,6 +100,7 @@ fn descendant_pids(root: u32) -> Vec<u32> {
             }
         }
     }
+    assert!(pids.len() <= PROCESSES_PER_TERMINAL_MAX);
     pids
 }
 
@@ -113,14 +135,18 @@ fn collect_ports(
                     Some(existing) if prefer_addr(existing.bind_address, entry.bind_address) => {}
                     _ => {
                         dedup.insert(key, entry);
+                        if dedup.len() > LISTENING_PORTS_MAX {
+                            dedup.pop_last();
+                        }
                     }
                 }
+                assert!(dedup.len() <= LISTENING_PORTS_MAX);
             }
         }
     }
-    let mut out: Vec<DetectedPort> = dedup.into_values().collect();
-    out.truncate(LISTENING_PORTS_MAX);
-    out
+    let detected: Vec<DetectedPort> = dedup.into_values().collect();
+    assert!(detected.len() <= LISTENING_PORTS_MAX);
+    detected
 }
 
 fn prefer_addr(existing: IpAddr, candidate: IpAddr) -> bool {

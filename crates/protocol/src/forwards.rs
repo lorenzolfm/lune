@@ -1,7 +1,9 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::str::FromStr;
+
+use crate::v1::{ActiveForward, TerminalKey};
 
 pub const FORWARDS_MAX: usize = 32;
 
@@ -13,9 +15,15 @@ pub const TUNNEL_CHUNK_BYTES: usize = 32 * 1024;
 
 pub const TUNNEL_PENDING_FRAMES_MAX: usize = 128;
 
+pub const TUNNEL_WINDOW_REFILL_FRAMES: usize = TUNNEL_PENDING_FRAMES_MAX / 4;
+
 pub const REMOTE_HOST_BYTES_MAX: usize = 255;
 
 pub const PROCESS_NAME_BYTES_MAX: usize = 64;
+
+pub const PROCESS_NAME_SCAN_CHARS_MAX: usize = PROCESS_NAME_BYTES_MAX * 4;
+
+pub const URL_PATH_BYTES_MAX: usize = 2048;
 
 pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -28,8 +36,13 @@ const _: () = {
     assert!(TUNNEL_CHUNK_BYTES > 0);
     assert!(TUNNEL_CHUNK_BYTES <= crate::RPC_MESSAGE_BYTES_MAX / 4);
     assert!(TUNNEL_PENDING_FRAMES_MAX > 0);
+    assert!(TUNNEL_PENDING_FRAMES_MAX.is_multiple_of(4));
+    assert!(TUNNEL_WINDOW_REFILL_FRAMES > 0);
+    assert!(TUNNEL_WINDOW_REFILL_FRAMES < TUNNEL_PENDING_FRAMES_MAX);
     assert!(REMOTE_HOST_BYTES_MAX > 0);
     assert!(PROCESS_NAME_BYTES_MAX > 0);
+    assert!(PROCESS_NAME_SCAN_CHARS_MAX >= PROCESS_NAME_BYTES_MAX);
+    assert!(URL_PATH_BYTES_MAX > 0);
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,6 +62,7 @@ impl Port {
             .ok()
             .and_then(Self::new)
             .ok_or_else(|| format!("port {raw} must be between 1 and 65535"))?;
+        assert_eq!(port.to_api(), raw);
         Ok(port)
     }
 
@@ -71,7 +85,9 @@ impl FromStr for Port {
             .trim()
             .parse()
             .map_err(|_| format!("{text:?} is not a port between 1 and 65535"))?;
-        Self::new(raw).ok_or_else(|| "port 0 is not valid".to_owned())
+        let port = Self::new(raw).ok_or_else(|| "port 0 is not valid".to_owned())?;
+        assert_eq!(port.get(), raw);
+        Ok(port)
     }
 }
 
@@ -108,11 +124,15 @@ impl RemoteHost {
         {
             return Err(format!("remote host {raw:?} has invalid characters"));
         }
+        assert_ne!(trimmed, "");
+        assert!(trimmed.len() <= REMOTE_HOST_BYTES_MAX);
         Ok(Self(trimmed.to_owned()))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
+        assert_ne!(self.0, "");
+        assert!(self.0.len() <= REMOTE_HOST_BYTES_MAX);
         &self.0
     }
 
@@ -144,7 +164,10 @@ impl BindAddress {
 
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed == "*" {
+        if trimmed.is_empty() {
+            return Err("bind address cannot be empty".to_owned());
+        }
+        if trimmed == "*" {
             return Ok(Self(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
         }
         if trimmed.eq_ignore_ascii_case("localhost") {
@@ -188,6 +211,64 @@ impl fmt::Display for BindAddress {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forward {
+    pub id: NonZeroU64,
+    pub destination: String,
+    pub bind_address: BindAddress,
+    pub local_port: Port,
+    pub remote_host: RemoteHost,
+    pub remote_port: Port,
+    pub process_name: Option<String>,
+    pub terminal: Option<TerminalKey>,
+}
+
+impl Forward {
+    pub fn parse_api(raw: &ActiveForward) -> Result<Self, String> {
+        let id = NonZeroU64::new(raw.id).ok_or_else(|| "forward id cannot be 0".to_owned())?;
+        let destination = raw.destination.trim();
+        if destination.is_empty() {
+            return Err("forward destination cannot be empty".to_owned());
+        }
+        let bind_address = BindAddress::parse(&raw.bind_address)?;
+        let local_port = Port::of_api(raw.local_port)?;
+        let remote_host = RemoteHost::parse(&raw.remote_host)?;
+        let remote_port = Port::of_api(raw.remote_port)?;
+        let process_name = raw
+            .process_name
+            .as_deref()
+            .map(clean_process_name)
+            .filter(|name| !name.is_empty());
+        assert!(id.get() > 0);
+        assert!(local_port.get() > 0);
+        assert!(remote_port.get() > 0);
+        Ok(Self {
+            id,
+            destination: destination.to_owned(),
+            bind_address,
+            local_port,
+            remote_host,
+            remote_port,
+            process_name,
+            terminal: raw.terminal,
+        })
+    }
+
+    #[must_use]
+    pub fn url(&self) -> String {
+        self.bind_address.url(self.local_port)
+    }
+
+    #[must_use]
+    pub fn remote_label(&self) -> String {
+        if self.remote_host.as_str() == DEFAULT_REMOTE_HOST {
+            format!(":{}", self.remote_port)
+        } else {
+            format!("{}:{}", self.remote_host, self.remote_port)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardSpec {
     pub local_port: Option<Port>,
     pub remote_host: RemoteHost,
@@ -208,7 +289,11 @@ impl ForwardSpec {
                 return Err(format!("unsupported URL scheme {scheme:?}"));
             }
             let (authority, path) = match rest.find(['/', '?', '#']) {
-                Some(idx) => (&rest[..idx], Some(rest[idx..].to_owned())),
+                Some(index) => {
+                    let tail = &rest[index..];
+                    validate_url_path(tail)?;
+                    (&rest[..index], Some(tail.to_owned()))
+                }
                 None => (rest, None),
             };
             let (host, port) = parse_host_port(authority)?;
@@ -270,8 +355,21 @@ impl ForwardSpec {
     pub fn format_url(&self, bind: BindAddress, local_port: Port) -> String {
         let scheme = self.scheme.as_deref().unwrap_or("http");
         let path = self.path.as_deref().unwrap_or("");
+        assert!(scheme == "http" || scheme == "https");
+        assert!(path.len() <= URL_PATH_BYTES_MAX);
         format!("{scheme}://{}:{local_port}{path}", bind.display_host())
     }
+}
+
+fn validate_url_path(path: &str) -> Result<(), String> {
+    if path.len() > URL_PATH_BYTES_MAX {
+        return Err(format!("URL path exceeds {URL_PATH_BYTES_MAX} bytes"));
+    }
+    if path.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("URL path contains whitespace or control characters".to_owned());
+    }
+    assert!(path.len() <= URL_PATH_BYTES_MAX);
+    Ok(())
 }
 
 fn parse_host_port(authority: &str) -> Result<(RemoteHost, Port), String> {
@@ -279,39 +377,31 @@ fn parse_host_port(authority: &str) -> Result<(RemoteHost, Port), String> {
         let (host, tail) = rest
             .split_once(']')
             .ok_or_else(|| format!("missing closing bracket in {authority:?}"))?;
-        let port_str = tail
+        let port_text = tail
             .strip_prefix(':')
             .ok_or_else(|| format!("URL {authority:?} must include a port"))?;
-        return Ok((RemoteHost::parse(host)?, port_str.parse()?));
+        return Ok((RemoteHost::parse(host)?, port_text.parse()?));
     }
-    let (host, port_str) = authority
+    let (host, port_text) = authority
         .rsplit_once(':')
         .ok_or_else(|| format!("URL {authority:?} must include a port"))?;
-    Ok((RemoteHost::parse(host)?, port_str.parse()?))
-}
-
-#[must_use]
-pub fn format_forward_url(bind: &str, local_port: u16) -> String {
-    let bind = BindAddress::parse(bind).unwrap_or_else(|_| BindAddress::localhost());
-    match Port::new(local_port) {
-        Some(port) => bind.url(port),
-        None => format!("http://{}:{local_port}", bind.display_host()),
-    }
+    Ok((RemoteHost::parse(host)?, port_text.parse()?))
 }
 
 #[must_use]
 pub fn clean_process_name(raw: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.trim().chars() {
+    let mut cleaned = String::new();
+    for ch in raw.trim().chars().take(PROCESS_NAME_SCAN_CHARS_MAX) {
         if ch.is_control() {
             continue;
         }
-        if out.len() + ch.len_utf8() > PROCESS_NAME_BYTES_MAX {
+        if cleaned.len() + ch.len_utf8() > PROCESS_NAME_BYTES_MAX {
             break;
         }
-        out.push(ch);
+        cleaned.push(ch);
     }
-    out
+    assert!(cleaned.len() <= PROCESS_NAME_BYTES_MAX);
+    cleaned
 }
 
 #[cfg(test)]
@@ -351,16 +441,54 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_ports_and_hosts() {
+    fn rejects_invalid_ports_hosts_bind_addresses_and_url_paths() {
         assert!(ForwardSpec::parse("").is_err());
         assert!(ForwardSpec::parse("0").is_err());
         assert!(ForwardSpec::parse("70000").is_err());
         assert!(ForwardSpec::parse("http://localhost/no-port").is_err());
         assert!(ForwardSpec::parse("ftp://localhost:21").is_err());
+        assert!(ForwardSpec::parse("http://localhost:3000/has space").is_err());
+        assert!(ForwardSpec::parse("http://localhost:3000/has\nnewline").is_err());
+        let huge_path = format!(
+            "http://localhost:3000/{}",
+            "a".repeat(URL_PATH_BYTES_MAX + 1)
+        );
+        assert!(ForwardSpec::parse(&huge_path).is_err());
+        assert!(BindAddress::parse("").is_err());
+        assert!(BindAddress::parse("   ").is_err());
         assert!(BindAddress::parse("not-an-ip").is_err());
         assert_eq!(
             BindAddress::parse("*").unwrap().ip(),
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         );
+    }
+
+    #[test]
+    fn validates_active_forward_at_boundary_and_bounds_process_name_scan() {
+        let valid = ActiveForward {
+            id: 4,
+            destination: "vps".to_owned(),
+            bind_address: "127.0.0.1".to_owned(),
+            local_port: 3000,
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 3000,
+            process_name: Some("node".to_owned()),
+            terminal: None,
+        };
+        let parsed = Forward::parse_api(&valid).unwrap();
+        assert_eq!(parsed.url(), "http://localhost:3000");
+        assert_eq!(parsed.remote_label(), ":3000");
+
+        let zero_port = ActiveForward {
+            local_port: 0,
+            ..valid.clone()
+        };
+        assert!(Forward::parse_api(&zero_port).is_err());
+
+        let zero_id = ActiveForward { id: 0, ..valid };
+        assert!(Forward::parse_api(&zero_id).is_err());
+
+        let control_flood = format!("{}node", "\x01".repeat(PROCESS_NAME_SCAN_CHARS_MAX + 10));
+        assert_eq!(clean_process_name(&control_flood), "");
     }
 }

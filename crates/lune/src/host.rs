@@ -1868,7 +1868,7 @@ pub struct App {
     tabs_synced: Option<SyncedTabs>,
     luned: Option<RuntimeFolder>,
     configured_remotes: HashSet<Destination>,
-    active_forwards: Vec<luned::api::ActiveForward>,
+    active_forwards: Vec<lune_protocol::forwards::Forward>,
     sidebar: Sidebar,
     frame: Rect,
     width: Width,
@@ -4611,7 +4611,7 @@ impl App {
                     self.effects.retire_remotes = Some(configured.clone());
                 }
                 self.configured_remotes = configured;
-                self.active_forwards.clone_from(&host.forwards);
+                self.active_forwards = forwards::parse_active_forwards(&host.forwards);
                 let remotes = self.watched_remote_destinations();
                 if let Some(Over::Forwards(modal)) = &mut self.over {
                     modal.update_active(self.active_forwards.clone());
@@ -5244,8 +5244,8 @@ impl App {
             snapshot.forwards = self
                 .active_forwards
                 .iter()
-                .filter(|fwd| fwd.destination == destination.as_str())
-                .filter_map(|fwd| u16::try_from(fwd.local_port).ok())
+                .filter(|forward| forward.destination == destination.as_str())
+                .map(|forward| forward.local_port.get())
                 .collect();
         }
         snapshot

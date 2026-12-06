@@ -1046,7 +1046,10 @@ fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
         return None;
     }
     let label = match snapshot.forwards.as_slice() {
-        [only] => format!("⇄ :{only}"),
+        [only] => {
+            assert!(*only > 0);
+            format!("⇄ :{only}")
+        }
         many => format!("⇄ {}", many.len()),
     };
     Some(vec![Span::styled(

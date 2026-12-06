@@ -3,7 +3,7 @@ use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::mux::TerminalKey;
-use lune_protocol::forwards::{ForwardSpec, Port, format_forward_url};
+use lune_protocol::forwards::{FORWARDS_MAX, Forward, ForwardSpec, Port};
 use luned::Destination;
 use luned::api::close_forward_request::Target;
 use luned::api::{
@@ -37,7 +37,9 @@ const INPUT_BYTES_MAX: usize = 128;
 
 const _: () = {
     assert!(WIDTH_MIN <= WIDTH_MAX);
+    assert!(WIDTH_MIN >= 4);
     assert!(HEIGHT_MIN <= HEIGHT_MAX);
+    assert!(HEIGHT_MIN >= 5);
     assert!(INPUT_BYTES_MAX > 0);
 };
 
@@ -78,18 +80,9 @@ enum PortsState {
 
 #[derive(Clone, Debug)]
 enum Row {
-    Manual {
-        spec: ForwardSpec,
-        label: String,
-    },
-    Active {
-        forward: ActiveForward,
-        detail: String,
-    },
-    Listening {
-        port: ListeningPort,
-        detail: String,
-    },
+    Manual { spec: ForwardSpec, label: String },
+    Active { forward: Forward, detail: String },
+    Listening { port: ListeningPort, detail: String },
 }
 
 #[derive(Debug)]
@@ -99,7 +92,7 @@ pub struct ForwardsModal {
     focused_terminal: Option<TerminalKey>,
     focused_worktree: Option<String>,
     ports: PortsState,
-    active: Vec<ActiveForward>,
+    active: Vec<Forward>,
     input: String,
     cursor: usize,
 }
@@ -109,6 +102,17 @@ pub fn fits(over: Rect) -> bool {
     over.width >= WIDTH_MIN && over.height >= HEIGHT_MIN + 2 * MARGIN
 }
 
+#[must_use]
+pub fn parse_active_forwards(raw: &[ActiveForward]) -> Vec<Forward> {
+    let parsed: Vec<Forward> = raw
+        .iter()
+        .take(FORWARDS_MAX)
+        .filter_map(|item| Forward::parse_api(item).ok())
+        .collect();
+    assert!(parsed.len() <= FORWARDS_MAX);
+    parsed
+}
+
 impl ForwardsModal {
     #[must_use]
     pub fn open(
@@ -116,14 +120,15 @@ impl ForwardsModal {
         initial: Option<&Destination>,
         focused_terminal: Option<TerminalKey>,
         focused_worktree: Option<String>,
-        active: Vec<ActiveForward>,
+        active: Vec<Forward>,
     ) -> Option<Self> {
         if remotes.is_empty() {
             return None;
         }
         let selected_remote = initial
-            .and_then(|dest| remotes.iter().position(|remote| remote == dest))
+            .and_then(|destination| remotes.iter().position(|remote| remote == destination))
             .unwrap_or(0);
+        assert!(selected_remote < remotes.len());
         Some(Self {
             remotes,
             selected_remote,
@@ -138,12 +143,15 @@ impl ForwardsModal {
 
     #[must_use]
     pub fn destination(&self) -> &Destination {
+        assert_ne!(self.remotes.len(), 0);
+        assert!(self.selected_remote < self.remotes.len());
         &self.remotes[self.selected_remote]
     }
 
-    pub fn update_active(&mut self, active: Vec<ActiveForward>) {
+    pub fn update_active(&mut self, active: Vec<Forward>) {
         self.active = active;
-        self.clamp_cursor();
+        let row_count = self.rows().len();
+        self.clamp_cursor_to(row_count);
     }
 
     pub fn update_remotes(&mut self, remotes: Vec<Destination>) -> bool {
@@ -155,8 +163,9 @@ impl ForwardsModal {
         self.selected_remote = self
             .remotes
             .iter()
-            .position(|dest| *dest == current)
+            .position(|destination| *destination == current)
             .unwrap_or(0);
+        assert!(self.selected_remote < self.remotes.len());
         true
     }
 
@@ -172,7 +181,8 @@ impl ForwardsModal {
             Ok(list) => PortsState::Loaded(list),
             Err(why) => PortsState::Failed(why),
         };
-        self.clamp_cursor();
+        let row_count = self.rows().len();
+        self.clamp_cursor_to(row_count);
     }
 
     pub fn key(&mut self, key: &KeyEvent) -> Keyed {
@@ -186,6 +196,7 @@ impl ForwardsModal {
             KeyCode::Char('q') if empty_input && !ctrl => return Keyed::Close,
             KeyCode::Tab if self.remotes.len() > 1 => {
                 self.selected_remote = (self.selected_remote + 1) % self.remotes.len();
+                assert!(self.selected_remote < self.remotes.len());
                 self.ports = PortsState::Loading;
                 self.cursor = 0;
                 return Keyed::FetchPorts(self.destination().clone());
@@ -196,32 +207,33 @@ impl ForwardsModal {
                 } else {
                     self.selected_remote - 1
                 };
+                assert!(self.selected_remote < self.remotes.len());
                 self.ports = PortsState::Loading;
                 self.cursor = 0;
                 return Keyed::FetchPorts(self.destination().clone());
             }
             KeyCode::Down => {
-                self.step(1);
+                self.step_down();
                 return Keyed::Nothing;
             }
             KeyCode::Up => {
-                self.step(-1);
+                self.step_up();
                 return Keyed::Nothing;
             }
             KeyCode::Char('n') if ctrl => {
-                self.step(1);
+                self.step_down();
                 return Keyed::Nothing;
             }
             KeyCode::Char('p') if ctrl => {
-                self.step(-1);
+                self.step_up();
                 return Keyed::Nothing;
             }
             KeyCode::Char('j') if empty_input && !ctrl => {
-                self.step(1);
+                self.step_down();
                 return Keyed::Nothing;
             }
             KeyCode::Char('k') if empty_input && !ctrl => {
-                self.step(-1);
+                self.step_up();
                 return Keyed::Nothing;
             }
             KeyCode::Enter => return self.activate(AfterOpen::OpenBrowser, true),
@@ -250,6 +262,7 @@ impl ForwardsModal {
                     self.input.push(ch);
                     self.cursor = 0;
                 }
+                assert!(self.input.len() <= INPUT_BYTES_MAX);
                 return Keyed::Nothing;
             }
             _ => {}
@@ -257,22 +270,34 @@ impl ForwardsModal {
         Keyed::Nothing
     }
 
-    fn step(&mut self, delta: isize) {
-        let len = self.rows().len();
-        if len == 0 {
+    fn step_down(&mut self) {
+        let row_count = self.rows().len();
+        if row_count == 0 {
             self.cursor = 0;
             return;
         }
-        let next = self.cursor.cast_signed() + delta;
-        self.cursor = next.clamp(0, len.cast_signed() - 1).cast_unsigned();
+        self.cursor = self.cursor.saturating_add(1).min(row_count - 1);
+        assert!(self.cursor < row_count);
     }
 
-    fn clamp_cursor(&mut self) {
-        let len = self.rows().len();
-        if len == 0 {
+    fn step_up(&mut self) {
+        let row_count = self.rows().len();
+        if row_count == 0 {
             self.cursor = 0;
-        } else if self.cursor >= len {
-            self.cursor = len - 1;
+            return;
+        }
+        self.cursor = self.cursor.saturating_sub(1).min(row_count - 1);
+        assert!(self.cursor < row_count);
+    }
+
+    fn clamp_cursor_to(&mut self, row_count: usize) {
+        if row_count == 0 {
+            self.cursor = 0;
+        } else if self.cursor >= row_count {
+            self.cursor = row_count - 1;
+        }
+        if row_count > 0 {
+            assert!(self.cursor < row_count);
         }
     }
 
@@ -281,12 +306,13 @@ impl ForwardsModal {
         let Some(row) = rows.get(self.cursor) else {
             return Keyed::Nothing;
         };
+        self.activate_row(row, then, close_modal)
+    }
+
+    fn activate_row(&self, row: &Row, then: AfterOpen, close_modal: bool) -> Keyed {
         match row {
             Row::Active { forward, .. } => {
-                let url = format_forward_url(
-                    &forward.bind_address,
-                    u16::try_from(forward.local_port).unwrap_or(0),
-                );
+                let url = forward.url();
                 match then {
                     AfterOpen::OpenBrowser => Keyed::OpenUrl { url, close_modal },
                     AfterOpen::YankUrl => Keyed::YankUrl(url),
@@ -331,10 +357,10 @@ impl ForwardsModal {
         match row {
             Row::Active { forward, .. } => Keyed::CloseForward {
                 destination: self.destination().clone(),
-                id: forward.id,
+                id: forward.id.get(),
             },
             Row::Listening { .. } | Row::Manual { .. } => {
-                self.activate(AfterOpen::NotifyOnly, false)
+                self.activate_row(row, AfterOpen::NotifyOnly, false)
             }
         }
     }
@@ -346,24 +372,24 @@ impl ForwardsModal {
         };
         Keyed::CloseForward {
             destination: self.destination().clone(),
-            id: forward.id,
+            id: forward.id.get(),
         }
     }
 
     fn rows(&self) -> Vec<Row> {
-        let dest = self.destination().as_str();
+        let destination = self.destination().as_str();
         let query = self.input.trim().to_ascii_lowercase();
-        let mut out = Vec::new();
+        let mut rows = Vec::new();
 
         let detected = match &self.ports {
             PortsState::Loaded(list) => list.as_slice(),
             PortsState::Loading | PortsState::Failed(_) => &[],
         };
 
-        let active_here: Vec<&ActiveForward> = self
+        let active_here: Vec<&Forward> = self
             .active
             .iter()
-            .filter(|fwd| fwd.destination == dest)
+            .filter(|forward| forward.destination == destination)
             .collect();
 
         if !query.is_empty()
@@ -371,7 +397,7 @@ impl ForwardsModal {
         {
             let already_listed = active_here
                 .iter()
-                .any(|fwd| fwd.remote_port == spec.remote_port.to_api())
+                .any(|forward| forward.remote_port == spec.remote_port)
                 || detected
                     .iter()
                     .any(|port| port.port == spec.remote_port.to_api());
@@ -383,27 +409,29 @@ impl ForwardsModal {
                     ),
                     None => format!("Forward {}:{}", spec.remote_host, spec.remote_port),
                 };
-                out.push(Row::Manual { spec, label });
+                rows.push(Row::Manual { spec, label });
             }
         }
 
-        for fwd in &active_here {
-            let matched_port = detected.iter().find(|port| port.port == fwd.remote_port);
+        for forward in &active_here {
+            let matched_port = detected
+                .iter()
+                .find(|port| port.port == forward.remote_port.to_api());
             let detail = match matched_port {
                 Some(port) => port_detail(port),
-                None => fwd.process_name.clone().unwrap_or_default(),
+                None => forward.process_name.clone().unwrap_or_default(),
             };
             if matches_query(
                 &query,
                 &[
-                    &fwd.local_port.to_string(),
-                    &fwd.remote_port.to_string(),
-                    &fwd.remote_host,
+                    &forward.local_port.to_string(),
+                    &forward.remote_port.to_string(),
+                    forward.remote_host.as_str(),
                     &detail,
                 ],
             ) {
-                out.push(Row::Active {
-                    forward: (*fwd).clone(),
+                rows.push(Row::Active {
+                    forward: (*forward).clone(),
                     detail,
                 });
             }
@@ -411,16 +439,21 @@ impl ForwardsModal {
 
         let mut listening: Vec<&ListeningPort> = detected
             .iter()
-            .filter(|port| !active_here.iter().any(|fwd| fwd.remote_port == port.port))
+            .filter(|port| {
+                !active_here
+                    .iter()
+                    .any(|forward| forward.remote_port.to_api() == port.port)
+            })
             .collect();
         listening.sort_by_key(|port| {
-            let same_terminal = self
-                .focused_terminal
-                .is_some_and(|focused| port.terminal.is_some_and(|t| t.id == focused.id.get()));
+            let same_terminal = self.focused_terminal.is_some_and(|focused| {
+                port.terminal
+                    .is_some_and(|terminal| terminal.id == focused.id.get())
+            });
             let same_worktree = self
                 .focused_worktree
                 .as_deref()
-                .is_some_and(|wt| port.worktree_name.as_deref() == Some(wt));
+                .is_some_and(|worktree| port.worktree_name.as_deref() == Some(worktree));
             (!same_terminal, !same_worktree, port.port)
         });
         for port in listening {
@@ -429,13 +462,13 @@ impl ForwardsModal {
                 &query,
                 &[&port.port.to_string(), &port.process_name, &detail],
             ) {
-                out.push(Row::Listening {
+                rows.push(Row::Listening {
                     port: (*port).clone(),
                     detail,
                 });
             }
         }
-        out
+        rows
     }
 
     pub fn draw(&mut self, buffer: &mut Buffer, over: Rect, wall: SystemTime) -> Cadence {
@@ -444,6 +477,8 @@ impl ForwardsModal {
         }
         let width = over.width.saturating_sub(2 * MARGIN).min(WIDTH_MAX);
         let height = over.height.saturating_sub(2 * MARGIN).min(HEIGHT_MAX);
+        assert!(width >= 4);
+        assert!(height >= HEIGHT_MIN);
         let x = over.x + (over.width.saturating_sub(width)) / 2;
         let y = over.y + (over.height.saturating_sub(height)) / 2;
         let box_rect = Rect::new(x, y, width, height);
@@ -460,7 +495,8 @@ impl ForwardsModal {
         draw_border(buffer, box_rect);
 
         let inner_x = box_rect.x + 2;
-        let inner_w = usize::from(box_rect.width.saturating_sub(4));
+        let inner_width = box_rect.width.saturating_sub(4);
+        let inner_width_usize = usize::from(inner_width);
         let mut cadence = Cadence::default();
 
         let title = if self.remotes.len() > 1 {
@@ -477,7 +513,7 @@ impl ForwardsModal {
             box_rect.x + 2,
             box_rect.y,
             &title,
-            inner_w,
+            inner_width_usize,
             Style::new()
                 .bg(moonlight::SURFACE)
                 .fg(ACCENT)
@@ -499,16 +535,11 @@ impl ForwardsModal {
                 Span::styled(self.input.as_str(), Style::new().fg(moonlight::TEXT)),
             ])
         };
-        buffer.set_line(
-            inner_x,
-            input_y,
-            &prompt,
-            u16::try_from(inner_w).unwrap_or(0),
-        );
+        buffer.set_line(inner_x, input_y, &prompt, inner_width);
 
-        let sep_y = box_rect.y + 2;
+        let separator_y = box_rect.y + 2;
         for col in box_rect.x + 1..box_rect.x + box_rect.width - 1 {
-            if let Some(cell) = buffer.cell_mut((col, sep_y)) {
+            if let Some(cell) = buffer.cell_mut((col, separator_y)) {
                 cell.set_symbol("─")
                     .set_style(Style::new().bg(moonlight::SURFACE).fg(moonlight::LIFTED));
             }
@@ -519,7 +550,7 @@ impl ForwardsModal {
         let list_rows = usize::from(footer_y.saturating_sub(list_top));
 
         let rows = self.rows();
-        self.clamp_cursor();
+        self.clamp_cursor_to(rows.len());
         if rows.is_empty() {
             let empty_line = match &self.ports {
                 PortsState::Loading => {
@@ -539,27 +570,26 @@ impl ForwardsModal {
                     Style::new().fg(moonlight::MUTE),
                 )),
             };
-            buffer.set_line(
-                inner_x,
-                list_top,
-                &empty_line,
-                u16::try_from(inner_w).unwrap_or(0),
-            );
+            buffer.set_line(inner_x, list_top, &empty_line, inner_width);
         } else if list_rows > 0 {
-            let offset = if self.cursor >= list_rows {
-                self.cursor + 1 - list_rows
-            } else {
+            let offset = if self.cursor < list_rows {
                 0
+            } else {
+                self.cursor + 1 - list_rows
             };
-            for (idx, row) in rows.iter().enumerate().skip(offset).take(list_rows) {
-                let row_y = list_top + u16::try_from(idx - offset).unwrap_or(0);
-                let selected = idx == self.cursor;
+            for (index, row) in rows.iter().enumerate().skip(offset).take(list_rows) {
+                assert!(index >= offset);
+                let visible_offset = index - offset;
+                assert!(visible_offset < list_rows);
+                let row_y =
+                    list_top + u16::try_from(visible_offset).expect("visible_offset < HEIGHT_MAX");
+                let selected = index == self.cursor;
                 if selected {
                     let highlight = Rect::new(box_rect.x + 1, row_y, box_rect.width - 2, 1);
                     buffer.set_style(highlight, Style::new().bg(LIT));
                 }
                 let line = render_row(row, selected);
-                buffer.set_line(inner_x, row_y, &line, u16::try_from(inner_w).unwrap_or(0));
+                buffer.set_line(inner_x, row_y, &line, inner_width);
             }
         }
 
@@ -574,19 +604,17 @@ impl ForwardsModal {
             hints.push((Hint::Tab, "machine"));
         }
         hints.push((Hint::Esc, "close"));
-        let footer = menu::keys_line(inner_w, &hints);
-        let footer_w = footer.width().min(inner_w);
-        buffer.set_line(
-            inner_x,
-            footer_y,
-            &footer,
-            u16::try_from(footer_w).unwrap_or(0),
-        );
+        let footer = menu::keys_line(inner_width_usize, &hints);
+        let footer_width = u16::try_from(footer.width().min(inner_width_usize))
+            .expect("footer width <= inner_width <= WIDTH_MAX");
+        buffer.set_line(inner_x, footer_y, &footer, footer_width);
         cadence
     }
 }
 
 fn draw_border(buffer: &mut Buffer, rect: Rect) {
+    assert!(rect.width >= 2);
+    assert!(rect.height >= 2);
     let style = Style::new().bg(moonlight::SURFACE).fg(moonlight::LIFTED);
     let right = rect.x + rect.width - 1;
     let bottom = rect.y + rect.height - 1;
@@ -633,11 +661,7 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
         ]),
         Row::Active { forward, detail } => {
             let local = format!("localhost:{}", forward.local_port);
-            let remote = if forward.remote_host == "127.0.0.1" {
-                format!(":{}", forward.remote_port)
-            } else {
-                format!("{}:{}", forward.remote_host, forward.remote_port)
-            };
+            let remote = forward.remote_label();
             let mut spans = vec![
                 Span::styled("⇄ ", accent),
                 Span::styled(local, base.add_modifier(Modifier::BOLD)),
@@ -671,8 +695,8 @@ fn port_detail(port: &ListeningPort) -> String {
         port.worktree_name.as_deref(),
         port.terminal_name.as_deref(),
     ) {
-        (Some(project), Some(worktree), Some(term)) => {
-            parts.push(format!("{project}/{worktree} ({term})"));
+        (Some(project), Some(worktree), Some(terminal)) => {
+            parts.push(format!("{project}/{worktree} ({terminal})"));
         }
         (Some(project), Some(worktree), None) => parts.push(format!("{project}/{worktree}")),
         (Some(project), None, _) => parts.push(project.to_owned()),
@@ -735,6 +759,7 @@ pub fn close_forward(
     id: u64,
     events: &Events,
 ) -> Result<(), jobs::Busy> {
+    assert!(id > 0);
     let slot = jobs::try_slot()?;
     let folder = folder.to_owned();
     let asked = destination.clone();
@@ -759,11 +784,9 @@ pub fn close_forward(
 
 #[must_use]
 pub fn opened_notice(response: &OpenForwardResponse) -> Option<(String, String)> {
-    let forward = response.forward.as_ref()?;
-    let url = format_forward_url(
-        &forward.bind_address,
-        u16::try_from(forward.local_port).unwrap_or(0),
-    );
+    let raw = response.forward.as_ref()?;
+    let forward = Forward::parse_api(raw).ok()?;
+    let url = forward.url();
     let note = if response.already_open {
         format!(
             "already forwarding {}:{} → {url}",
@@ -780,9 +803,13 @@ pub fn opened_notice(response: &OpenForwardResponse) -> Option<(String, String)>
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
+    use lune_protocol::forwards::{BindAddress, RemoteHost};
+
     use super::*;
 
-    fn dest(name: &str) -> Destination {
+    fn destination(name: &str) -> Destination {
         name.parse().unwrap()
     }
 
@@ -793,24 +820,24 @@ mod tests {
     #[test]
     fn modal_orders_active_then_focused_terminal_ports_and_handles_keys() {
         let mut modal = ForwardsModal::open(
-            vec![dest("vps"), dest("box")],
-            Some(&dest("vps")),
+            vec![destination("vps"), destination("box")],
+            Some(&destination("vps")),
             None,
             Some("feat".to_owned()),
-            vec![ActiveForward {
-                id: 7,
+            vec![Forward {
+                id: NonZeroU64::new(7).unwrap(),
                 destination: "vps".to_owned(),
-                bind_address: "127.0.0.1".to_owned(),
-                local_port: 3000,
-                remote_host: "127.0.0.1".to_owned(),
-                remote_port: 3000,
+                bind_address: BindAddress::localhost(),
+                local_port: Port::new(3000).unwrap(),
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(3000).unwrap(),
                 process_name: Some("node".to_owned()),
                 terminal: None,
             }],
         )
         .unwrap();
         modal.heard_ports(
-            &dest("vps"),
+            &destination("vps"),
             Ok(vec![
                 ListeningPort {
                     port: 5432,
@@ -845,7 +872,7 @@ mod tests {
         assert_eq!(
             modal.key(&key_char(' ')),
             Keyed::CloseForward {
-                destination: dest("vps"),
+                destination: destination("vps"),
                 id: 7,
             }
         );
@@ -867,8 +894,8 @@ mod tests {
     #[test]
     fn typing_manual_port_creates_manual_forward_row() {
         let mut modal =
-            ForwardsModal::open(vec![dest("vps")], None, None, None, Vec::new()).unwrap();
-        modal.heard_ports(&dest("vps"), Ok(Vec::new()));
+            ForwardsModal::open(vec![destination("vps")], None, None, None, Vec::new()).unwrap();
+        modal.heard_ports(&destination("vps"), Ok(Vec::new()));
         for ch in "8080:3000".chars() {
             assert_eq!(modal.key(&key_char(ch)), Keyed::Nothing);
         }

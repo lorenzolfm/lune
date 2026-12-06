@@ -813,6 +813,23 @@ pub fn ends(pid: Pid) -> io::Result<()> {
 
 pub const PROCESS_CHILDREN_MAX: usize = 256;
 
+const LSOF_PIDS_BATCH_MAX: usize = 256;
+
+const LSOF_LINES_MAX: usize = 16_384;
+
+const LSOF_STDOUT_BYTES_MAX: usize = 2 * 1024 * 1024;
+
+const SOCKETS_PER_PID_MAX: usize = 128;
+
+const _: () = {
+    assert!(PROCESS_CHILDREN_MAX > 0);
+    assert!(PROCESS_CHILDREN_MAX * size_of::<libc::pid_t>() <= libc::c_int::MAX as usize);
+    assert!(LSOF_PIDS_BATCH_MAX > 0);
+    assert!(LSOF_LINES_MAX > 0);
+    assert!(LSOF_STDOUT_BYTES_MAX > 0);
+    assert!(SOCKETS_PER_PID_MAX > 0);
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListeningSocket {
     pub addr: IpAddr,
@@ -821,6 +838,9 @@ pub struct ListeningSocket {
 
 #[must_use]
 pub fn children(pid: u32) -> Vec<u32> {
+    if pid <= 1 {
+        return Vec::new();
+    }
     let Ok(native) = libc::c_int::try_from(pid) else {
         return Vec::new();
     };
@@ -834,32 +854,42 @@ pub fn children(pid: u32) -> Vec<u32> {
     let Ok(count) = usize::try_from(count) else {
         return Vec::new();
     };
-    pids.truncate(count.min(PROCESS_CHILDREN_MAX));
-    pids.into_iter()
+    assert!(
+        count <= PROCESS_CHILDREN_MAX,
+        "proc_listchildpids returned {count} > {PROCESS_CHILDREN_MAX}"
+    );
+    pids.truncate(count);
+    let found: Vec<u32> = pids
+        .into_iter()
         .filter_map(|child| u32::try_from(child).ok())
         .filter(|child| *child > 1)
-        .collect()
+        .collect();
+    assert!(found.len() <= PROCESS_CHILDREN_MAX);
+    found
 }
 
 #[must_use]
 pub fn process_comm(pid: u32) -> Option<String> {
+    if pid <= 1 {
+        return None;
+    }
     let bsd = bsd_info(pid)?;
     let name_bytes: Vec<u8> = bsd
         .pbi_comm
         .iter()
         .map(|ch| ch.cast_unsigned())
-        .take_while(|b| *b != 0)
+        .take_while(|byte| *byte != 0)
         .collect();
     let name = String::from_utf8_lossy(&name_bytes).into_owned();
     (!name.is_empty()).then_some(name)
 }
 
-const LSOF_PIDS_BATCH: usize = 256;
-
 #[must_use]
 pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> {
-    let mut out = HashMap::new();
-    for chunk in pids.chunks(LSOF_PIDS_BATCH) {
+    use std::io::Read as _;
+
+    let mut detected = HashMap::new();
+    for chunk in pids.chunks(LSOF_PIDS_BATCH_MAX) {
         if chunk.is_empty() {
             continue;
         }
@@ -868,41 +898,55 @@ pub fn listening_tcp_by_pid(pids: &[u32]) -> HashMap<u32, Vec<ListeningSocket>> 
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let Ok(output) = std::process::Command::new("lsof")
+        let Ok(mut child) = std::process::Command::new("lsof")
             .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-F", "pn", "-p"])
             .arg(&joined)
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()
+            .spawn()
         else {
             continue;
         };
-        let text = String::from_utf8_lossy(&output.stdout);
-        parse_lsof_listening(&text, &mut out);
+        let mut buffer = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let mut limited = stdout.take(LSOF_STDOUT_BYTES_MAX as u64);
+            drop(limited.read_to_end(&mut buffer));
+        }
+        let Ok(status) = child.wait() else {
+            continue;
+        };
+        if !status.success() {
+            continue;
+        }
+        assert!(buffer.len() <= LSOF_STDOUT_BYTES_MAX);
+        let text = String::from_utf8_lossy(&buffer);
+        parse_lsof_listening(&text, &mut detected);
     }
-    out
+    detected
 }
 
-fn parse_lsof_listening(text: &str, out: &mut HashMap<u32, Vec<ListeningSocket>>) {
+fn parse_lsof_listening(text: &str, detected: &mut HashMap<u32, Vec<ListeningSocket>>) {
     let mut current_pid: Option<u32> = None;
-    for line in text.lines() {
+    for line in text.lines().take(LSOF_LINES_MAX) {
         if let Some(rest) = line.strip_prefix('p') {
             current_pid = rest.trim().parse::<u32>().ok();
         } else if let Some(rest) = line.strip_prefix('n')
             && let Some(pid) = current_pid
             && let Some(socket) = parse_lsof_addr(rest.trim())
         {
-            let entry = out.entry(pid).or_default();
-            if !entry.contains(&socket) {
+            let entry = detected.entry(pid).or_default();
+            if entry.len() < SOCKETS_PER_PID_MAX && !entry.contains(&socket) {
                 entry.push(socket);
             }
+            assert!(entry.len() <= SOCKETS_PER_PID_MAX);
         }
     }
 }
 
 fn parse_lsof_addr(raw: &str) -> Option<ListeningSocket> {
-    let (host, port_str) = raw.rsplit_once(':')?;
-    let port: u16 = port_str.parse().ok()?;
+    let (host, port_text) = raw.rsplit_once(':')?;
+    let port: u16 = port_text.parse().ok()?;
     if port == 0 {
         return None;
     }
@@ -915,6 +959,7 @@ fn parse_lsof_addr(raw: &str) -> Option<ListeningSocket> {
             .unwrap_or(host);
         stripped.parse::<IpAddr>().ok()?
     };
+    assert!(port > 0);
     Some(ListeningSocket { addr, port })
 }
 

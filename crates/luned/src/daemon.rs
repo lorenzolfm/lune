@@ -2228,10 +2228,16 @@ impl Daemon for Host {
         &self,
         request: Request<CloseForwardRequest>,
     ) -> Result<Response<CloseForwardResponse>, Status> {
+        use std::num::NonZeroU64;
+
         use crate::api::close_forward_request::Target;
         use lune_protocol::forwards::Port;
         let target = match request.into_inner().target {
-            Some(Target::Id(id)) => CloseTarget::Id(id),
+            Some(Target::Id(id)) => {
+                let id = NonZeroU64::new(id)
+                    .ok_or_else(|| Status::invalid_argument("forward id cannot be 0"))?;
+                CloseTarget::Id(id)
+            }
             Some(Target::ByPort(by_port)) => {
                 let destination = by_port
                     .destination
