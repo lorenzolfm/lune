@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_domain::projects::{BARE, Dir, NAME_CHARS_MAX, PROJECTS_MAX, ProjectName};
+use lune_domain::projects::{BARE, Below, Dir, NAME_CHARS_MAX, PROJECTS_MAX, ProjectName};
 use lune_protocol::github::{GitHubOwner, NameWithOwner, OWNER_BYTES_MAX};
 use serde::Deserialize;
 use wt::repo::Repo;
@@ -110,6 +110,10 @@ impl CloneFolder {
     #[must_use]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    fn to_below(&self) -> Below {
+        Below::parse(self.as_str()).expect("a CloneFolder is a valid single-segment path")
     }
 }
 
@@ -450,9 +454,9 @@ pub(crate) fn clone_github(
             "HOME is not set to an absolute path, so lune cannot clone into ~/{OWNED_FOLDER}"
         )));
     };
-    let owned_path = Path::new(owned_root.as_str());
+    let owned_path = owned_root.as_path();
     fs::create_dir_all(owned_path)
-        .map_err(|error| CloneError::Failed(format!("{}: {error}", owned_path.display())))?;
+        .map_err(|error| CloneError::Failed(format!("{owned_root}: {error}")))?;
     let cloning_root = owned_path.join(CLONING_FOLDER);
     fs::create_dir_all(&cloning_root)
         .map_err(|error| CloneError::Failed(format!("{}: {error}", cloning_root.display())))?;
@@ -464,11 +468,11 @@ pub(crate) fn clone_github(
 
     if let Some(existing) = existing_clone_of(
         repository,
-        owned_path,
+        &owned_root,
         primary.as_ref(),
         &with_owner,
         kept_dirs,
-    ) {
+    )? {
         return Err(CloneError::AlreadyCloned(format!(
             "{repository} is already cloned at {existing}"
         )));
@@ -484,7 +488,7 @@ pub(crate) fn clone_github(
 
     let published = publish_staged(
         &cloning_root,
-        owned_path,
+        &owned_root,
         &staged_repo,
         repository,
         primary.as_ref(),
@@ -654,34 +658,34 @@ fn sweep_stale_staging(cloning_root: &Path) {
 
 fn existing_clone_of(
     repository: &NameWithOwner,
-    owned_root: &Path,
+    owned_root: &Dir,
     primary: Option<&CloneFolder>,
     with_owner: &CloneFolder,
     kept_dirs: &[Dir],
-) -> Option<Dir> {
+) -> Result<Option<Dir>, CloneError> {
     let mut ssh_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut candidates = BTreeSet::new();
     if let Some(primary) = primary {
-        let first = owned_root.join(primary.as_str());
-        if first.is_dir()
-            && let Some(dir) = first.to_str().and_then(|text| Dir::parse(text).ok())
-        {
-            candidates.insert(dir);
+        let first = owned_root
+            .try_join(&primary.to_below())
+            .map_err(CloneError::Failed)?;
+        if first.as_path().is_dir() {
+            candidates.insert(first);
         }
     }
-    let second = owned_root.join(with_owner.as_str());
-    if second.is_dir()
-        && let Some(dir) = second.to_str().and_then(|text| Dir::parse(text).ok())
-    {
-        candidates.insert(dir);
+    let second = owned_root
+        .try_join(&with_owner.to_below())
+        .map_err(CloneError::Failed)?;
+    if second.as_path().is_dir() {
+        candidates.insert(second);
     }
     for dir in kept_dirs {
         candidates.insert(dir.clone());
     }
-    candidates
+    Ok(candidates
         .into_iter()
         .take(LOCAL_DIRS_MAX)
-        .find(|dir| directory_holds_repository(dir, repository, &mut ssh_cache))
+        .find(|dir| directory_holds_repository(dir, repository, &mut ssh_cache)))
 }
 
 fn directory_holds_repository(
@@ -712,13 +716,16 @@ fn resolve_ssh_host(host: &str, ssh_cache: &mut HashMap<String, Option<String>>)
 
 fn publish_staged(
     cloning_root: &Path,
-    owned_root: &Path,
+    owned_root: &Dir,
     staged_repo: &Path,
     repository: &NameWithOwner,
     primary: Option<&CloneFolder>,
     with_owner: &CloneFolder,
 ) -> Result<PublishedClone, CloneError> {
-    assert!(owned_root.is_dir(), "owned root exists before publishing");
+    assert!(
+        owned_root.as_path().is_dir(),
+        "owned root exists before publishing"
+    );
     assert!(
         staged_repo.is_dir(),
         "staged repository exists before publishing"
@@ -728,54 +735,54 @@ fn publish_staged(
     let mut ssh_cache: HashMap<String, Option<String>> = HashMap::new();
     let target = pick_publish_target(owned_root, repository, primary, with_owner, &mut ssh_cache)?;
     assert!(
-        target.starts_with(owned_root),
+        target.as_path().starts_with(owned_root.as_path()),
         "published container stays under owned root"
     );
-    fs::rename(staged_repo, &target).map_err(|error| {
-        CloneError::Failed(format!(
-            "moving staged clone into {}: {error}",
-            target.display()
-        ))
+    fs::rename(staged_repo, target.as_path()).map_err(|error| {
+        CloneError::Failed(format!("moving staged clone into {target}: {error}"))
     })?;
-    assert!(target.is_dir(), "published container exists as a directory");
-    Ok(PublishedClone::armed(target))
+    assert!(
+        target.as_path().is_dir(),
+        "published container exists as a directory"
+    );
+    Ok(PublishedClone::armed(PathBuf::from(String::from(target))))
 }
 
 fn pick_publish_target(
-    owned_root: &Path,
+    owned_root: &Dir,
     repository: &NameWithOwner,
     primary: Option<&CloneFolder>,
     with_owner: &CloneFolder,
     ssh_cache: &mut HashMap<String, Option<String>>,
-) -> Result<PathBuf, CloneError> {
+) -> Result<Dir, CloneError> {
     if let Some(primary) = primary {
-        let first = owned_root.join(primary.as_str());
-        match fs::symlink_metadata(&first) {
+        let first = owned_root
+            .try_join(&primary.to_below())
+            .map_err(CloneError::Failed)?;
+        match fs::symlink_metadata(first.as_path()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(first),
             Err(error) => {
-                return Err(CloneError::Failed(format!("{}: {error}", first.display())));
+                return Err(CloneError::Failed(format!("{first}: {error}")));
             }
             Ok(_) => {
-                if let Some(dir) = first.to_str().and_then(|text| Dir::parse(text).ok())
-                    && directory_holds_repository(&dir, repository, ssh_cache)
-                {
+                if directory_holds_repository(&first, repository, ssh_cache) {
                     return Err(CloneError::AlreadyCloned(format!(
-                        "{repository} is already cloned at {dir}"
+                        "{repository} is already cloned at {first}"
                     )));
                 }
             }
         }
     }
-    let second = owned_root.join(with_owner.as_str());
-    match fs::symlink_metadata(&second) {
+    let second = owned_root
+        .try_join(&with_owner.to_below())
+        .map_err(CloneError::Failed)?;
+    match fs::symlink_metadata(second.as_path()) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(second),
-        Err(error) => Err(CloneError::Failed(format!("{}: {error}", second.display()))),
+        Err(error) => Err(CloneError::Failed(format!("{second}: {error}"))),
         Ok(_) => {
-            if let Some(dir) = second.to_str().and_then(|text| Dir::parse(text).ok())
-                && directory_holds_repository(&dir, repository, ssh_cache)
-            {
+            if directory_holds_repository(&second, repository, ssh_cache) {
                 return Err(CloneError::AlreadyCloned(format!(
-                    "{repository} is already cloned at {dir}"
+                    "{repository} is already cloned at {second}"
                 )));
             }
             Err(CloneError::Failed(format!(
@@ -1212,7 +1219,7 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
         dirs.insert(repository.path().clone());
     }
     if let Some(owned) = owned_root_dir() {
-        let owned = Path::new(owned.as_str());
+        let owned = owned.as_path();
         match fs::read_dir(owned) {
             Ok(entries) => {
                 let mut unreadable_entries = 0_usize;
@@ -1232,13 +1239,14 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
                         }
                     }
                     match entry.file_type() {
-                        Ok(kind) if kind.is_dir() => {
-                            if let Some(dir) =
-                                entry.path().to_str().and_then(|path| Dir::parse(path).ok())
-                            {
+                        Ok(kind) if kind.is_dir() => match entry.path().to_str().map(Dir::parse) {
+                            Some(Ok(dir)) => {
                                 dirs.insert(dir);
                             }
-                        }
+                            Some(Err(_)) | None => {
+                                unreadable_entries += 1;
+                            }
+                        },
                         Ok(_) => {}
                         Err(_) => {
                             unreadable_entries += 1;
@@ -1610,35 +1618,36 @@ mod tests {
     #[test]
     fn publish_target_falls_back_on_other_repo_and_refuses_duplicate_or_occupied() {
         let owned = tempfile::tempdir().unwrap();
+        let owned_dir = Dir::parse(owned.path().to_str().unwrap()).unwrap();
         let repo = nwo("cashubtc", "cdk");
         let primary = primary_folder(&repo).unwrap();
         let with_owner = owner_folder(&repo).unwrap();
         let mut ssh_cache = HashMap::new();
 
         let first = pick_publish_target(
-            owned.path(),
+            &owned_dir,
             &repo,
             Some(&primary),
             &with_owner,
             &mut ssh_cache,
         )
         .unwrap();
-        assert_eq!(first, owned.path().join("cdk"));
-        fs::create_dir(&first).unwrap();
+        assert_eq!(first.as_path(), owned.path().join("cdk"));
+        fs::create_dir(first.as_path()).unwrap();
 
         let second = pick_publish_target(
-            owned.path(),
+            &owned_dir,
             &repo,
             Some(&primary),
             &with_owner,
             &mut ssh_cache,
         )
         .unwrap();
-        assert_eq!(second, owned.path().join("cdk-cashubtc"));
-        fs::create_dir(&second).unwrap();
+        assert_eq!(second.as_path(), owned.path().join("cdk-cashubtc"));
+        fs::create_dir(second.as_path()).unwrap();
 
         let refused = pick_publish_target(
-            owned.path(),
+            &owned_dir,
             &repo,
             Some(&primary),
             &with_owner,
@@ -1663,7 +1672,7 @@ mod tests {
         let existing_primary = primary_folder(&existing_repo).unwrap();
         let existing_with_owner = owner_folder(&existing_repo).unwrap();
         let duplicate = pick_publish_target(
-            owned.path(),
+            &owned_dir,
             &existing_repo,
             Some(&existing_primary),
             &existing_with_owner,
@@ -1673,6 +1682,24 @@ mod tests {
         assert!(
             matches!(duplicate, CloneError::AlreadyCloned(ref why) if why.contains("already cloned")),
             "{duplicate:?}"
+        );
+
+        let long_root = Dir::parse(&format!(
+            "/{}",
+            "a".repeat(lune_domain::projects::PATH_BYTES_MAX - 1)
+        ))
+        .unwrap();
+        let too_long = pick_publish_target(
+            &long_root,
+            &repo,
+            Some(&primary),
+            &with_owner,
+            &mut ssh_cache,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(too_long, CloneError::Failed(ref why) if why.contains("longer than")),
+            "{too_long:?}"
         );
     }
 

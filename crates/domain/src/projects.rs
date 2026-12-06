@@ -2942,7 +2942,19 @@ mod tests {
 
     #[test]
     fn a_dir_is_an_absolute_path_made_only_of_names() {
-        assert_eq!(dir("/home/me/lune").last(), "lune");
+        let lune = dir("/home/me/lune");
+        assert_eq!(lune.last(), "lune");
+        assert_eq!(lune.as_path(), Path::new("/home/me/lune"));
+        assert_eq!(AsRef::<Path>::as_ref(&lune), Path::new("/home/me/lune"));
+        assert_eq!(AsRef::<OsStr>::as_ref(&lune), OsStr::new("/home/me/lune"));
+        assert_eq!(lune.to_string(), "/home/me/lune");
+        assert_eq!(String::from(lune.clone()), "/home/me/lune");
+        let hashed = |value: &Dir| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(value, &mut hasher);
+            std::hash::Hasher::finish(&hasher)
+        };
+        assert_eq!(hashed(&lune), hashed(&dir("/home/me/lune")));
         for refused in ["/", "home", "/a/", "/a//b", "/a/./b", "/a/../b", "/a\tb"] {
             assert!(Dir::parse(refused).is_err(), "{refused:?}");
         }

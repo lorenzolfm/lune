@@ -603,6 +603,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use lune_domain::mux::TerminalKey;
+    use lune_domain::projects::Dir;
 
     use crate::transcripts::Folder;
     use serde_json::json;
@@ -613,8 +614,6 @@ mod tests {
     use crate::headless::Harness;
     use crate::mux::OwnMade;
     use crate::process::AgentPid;
-    use lune_domain::projects::Dir;
-
     use crate::statuses::tests::decided;
     use crate::statuses::{ActiveStatus, BlockedReason};
     use crate::{agy, claude, pi};

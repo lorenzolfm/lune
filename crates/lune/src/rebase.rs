@@ -52,7 +52,7 @@ pub fn run(dir: Option<&Path>, path: &Path) -> ExitCode {
 
 fn handed(path: &Path, dir: &Dir, agent: Argv) -> Result<(), String> {
     let agent = Opens::Command(agent);
-    let folder = worktrees::real(Path::new(dir.as_str()))?;
+    let folder = worktrees::real(dir.as_path())?;
     match worktrees::worked_in(path, &folder, &agent)? {
         Landed::Made(_) => Ok(()),
         Landed::Found(worktree) => worktrees::opened(path, worktree, agent, Opening::Beside),

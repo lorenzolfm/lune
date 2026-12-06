@@ -382,9 +382,8 @@ mod tests {
     use std::fs;
 
     use lune_domain::agent::OscReads;
-    use lune_protocol::said::Said;
-
     use lune_domain::projects::Dir;
+    use lune_protocol::said::Said;
 
     use super::*;
     use crate::process::AgentPid;

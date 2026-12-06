@@ -1202,7 +1202,7 @@ pub fn rebase_in_progress(dir: &Dir) -> Result<bool, String> {
         ));
     }
     for rel in paths {
-        let full = Path::new(dir).join(rel);
+        let full = dir.as_path().join(rel);
         if full
             .try_exists()
             .map_err(|error| format!("{}: {error}", full.display()))?
@@ -1273,6 +1273,8 @@ pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
     };
     let head = head_oid(dir)?;
     let remote = push_remote(dir, &branch)?;
+    assert!(!branch.is_empty(), "branch name to push is non-empty");
+    assert!(!remote.is_empty(), "push remote name is non-empty");
     let tracked = upstream_oid(dir, &branch)?.is_some();
     if tracked {
         let ahead_raw = says(dir, "rev-list", &["--count"], &[format!("@{{u}}..{head}")])?;
@@ -1312,6 +1314,12 @@ pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<(), St
         ));
     }
     let remote = push_remote(dir, &branch)?;
+    assert_eq!(
+        head, *expected_head,
+        "force push only runs when HEAD matches expected_head"
+    );
+    assert!(!branch.is_empty(), "branch name to push is non-empty");
+    assert!(!remote.is_empty(), "push remote name is non-empty");
     let refspec = pushed_refspec(expected_head, &branch);
     let mut git = Git::at(dir, "push");
     let upstream = upstream_oid(dir, &branch)?;
@@ -4345,7 +4353,7 @@ enum RefreshKey {
 
 impl RefreshKey {
     fn of(dir: &Dir) -> Self {
-        match AbsPath::canonical(Path::new(dir.as_str())) {
+        match AbsPath::canonical(dir.as_path()) {
             Ok(path) => RefreshKey::Canonical(path),
             Err(_) => RefreshKey::Raw(dir.clone()),
         }
@@ -4354,7 +4362,7 @@ impl RefreshKey {
     fn as_os_str(&self) -> &OsStr {
         match self {
             RefreshKey::Canonical(path) => path.as_ref(),
-            RefreshKey::Raw(dir) => OsStr::new(dir.as_str()),
+            RefreshKey::Raw(dir) => dir.as_ref(),
         }
     }
 

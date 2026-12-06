@@ -15,7 +15,7 @@ use std::{env, fs};
 
 use hyper_util::rt::TokioIo;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Line, Size, VIEWS_MAX};
+use lune_domain::projects::{Dir, Line, Size, VIEWS_MAX};
 use lune_protocol::program_resume::TerminalResumes;
 use lune_protocol::program_status::{EndedProgramStatuses, ProgramStatuses};
 use lune_protocol::shell::Doing;
@@ -36,8 +36,6 @@ use super::in_no_terminal;
 use crate::changes::Unchanged;
 use crate::client::Within;
 use crate::mux::{Failure, Runs};
-use lune_domain::projects::Dir;
-
 use crate::process::{self, AgentPid, Exit, ReadyLine, ReadyPrefix};
 use crate::watch::{FolderNames, FolderWatch};
 use crate::{folder, log, release, tasks};
@@ -1027,7 +1025,13 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
     let cwd = if terminal.cwd == "/" {
         None
     } else {
-        match Dir::parse(&terminal.cwd) {
+        let trimmed = terminal.cwd.trim_end_matches('/');
+        let candidate = if trimmed.is_empty() && terminal.cwd.starts_with('/') {
+            terminal.cwd.as_str()
+        } else {
+            trimmed
+        };
+        match Dir::parse(candidate) {
             Ok(cwd) => Some(cwd),
             Err(why) => {
                 warnings.push(format!("terminal {}'s cwd: {why}", key.id));
@@ -2011,9 +2015,11 @@ mod tests {
             terminal(3, "relative"),
             terminal(4, "/bad\0cwd"),
             terminal(5, "/w/lune"),
+            terminal(6, "/w/lune/"),
+            terminal(7, "//"),
         ]);
         assert_eq!(unread, Vec::<String>::new());
-        assert_eq!(unsaid.len(), 3, "{unsaid:?}");
+        assert_eq!(unsaid.len(), 4, "{unsaid:?}");
         let cwds: Vec<(u32, Option<&str>)> = terminals
             .iter()
             .map(|(key, terminal)| (key.id.get(), terminal.cwd.as_ref().map(Dir::as_str)))
@@ -2026,6 +2032,8 @@ mod tests {
                 (3, None),
                 (4, None),
                 (5, Some("/w/lune")),
+                (6, Some("/w/lune")),
+                (7, None),
             ]
         );
     }

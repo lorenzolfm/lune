@@ -292,10 +292,8 @@ mod tests {
     use std::path::Path;
 
     use lune_domain::mux::OwnMade;
-    use lune_domain::projects::{Id, Projects};
+    use lune_domain::projects::{Dir, Id, Projects};
     use lune_protocol::said::Said;
-
-    use lune_domain::projects::Dir;
 
     use super::super::config::parse_config_toml;
     use super::*;

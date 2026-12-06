@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{Declared, Harness, Rung};
 use lune_domain::mux::TerminalKey;
+use lune_domain::projects::Dir;
 use lune_protocol::program_status::Message;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::{
@@ -18,17 +19,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::{
-    Name, Scan, Sighting, Unread, absolute, moment, named_pid, nonempty, read_file_text,
+    Name, Scan, Sighting, Unread, dir, moment, named_pid, nonempty, read_file_text,
     terminal_or_trouble,
 };
+use crate::log;
 use crate::mux;
 use crate::process::{self, AgentId};
 use crate::statuses::{
     ActiveStatus, BlockedReason, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX,
 };
-use lune_domain::projects::Dir;
-
-use crate::log;
 use crate::transcripts::{Folder, TranscriptFile};
 use crate::watch::{self, Troubles};
 
@@ -60,7 +59,7 @@ pub fn folder() -> Option<Folder> {
 struct RawFile {
     #[serde(deserialize_with = "nonempty")]
     session_id: Said,
-    #[serde(deserialize_with = "absolute")]
+    #[serde(deserialize_with = "dir")]
     cwd: Dir,
     status: String,
     status_message: Option<String>,
@@ -551,6 +550,7 @@ fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> Reported
 mod tests {
     use std::time::{Duration, SystemTime};
 
+    use lune_domain::projects::Dir;
     use lune_protocol::program_status::Message;
     use lune_protocol::said::Said;
     use lune_protocol::telemetry::TelemetryText;
@@ -559,8 +559,6 @@ mod tests {
         DATED_LATE, EXTENSION, File, NAME_BYTES_MAX, PiStatus, RawFile, RawPhase, RawResting,
         dated_since,
     };
-    use lune_domain::projects::Dir;
-
     use crate::statuses::ActiveStatus;
 
     #[test]

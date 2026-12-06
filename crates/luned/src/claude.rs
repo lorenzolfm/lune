@@ -13,7 +13,7 @@ use lune_protocol::said::Said;
 use serde::Deserialize;
 
 use crate::agent::{
-    FILE_BYTES_MAX, Name, Scan, Sighting, Source, Unread, absolute, moment, named_pid, nonempty,
+    FILE_BYTES_MAX, Name, Scan, Sighting, Source, Unread, dir, moment, named_pid, nonempty,
     read_file_text, terminal_or_trouble,
 };
 use crate::log;
@@ -41,7 +41,7 @@ pub fn folder() -> Option<Folder> {
 struct RawFile {
     #[serde(deserialize_with = "nonempty")]
     session_id: Said,
-    #[serde(deserialize_with = "absolute")]
+    #[serde(deserialize_with = "dir")]
     cwd: Dir,
     proc_start: RawStart,
     pid_domain: Option<String>,

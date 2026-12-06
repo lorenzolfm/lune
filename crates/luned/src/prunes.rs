@@ -589,7 +589,7 @@ fn worktrees(common: &Dir) -> Result<Vec<Listed>, String> {
 }
 
 fn clean(folder: &Dir) -> Result<bool, String> {
-    let mut git = Git::at(folder.as_str(), "status");
+    let mut git = Git::at(folder, "status");
     git.args(["--porcelain", "--untracked-files=normal"]);
     says(git.run(GIT_SAYS), "status").map(|said| said.is_empty())
 }
@@ -1173,14 +1173,14 @@ fn is_inside_git_metadata(path: &Path, common: &Path, common_is_hidden: bool) ->
 }
 
 fn check_worktree_path_lexical(common: &Dir, folder: &Dir) -> Result<(), &'static str> {
-    let path = Path::new(folder.as_str());
-    let common_path = Path::new(common.as_str());
-    if path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err("worktree path to delete contains parent traversal");
-    }
+    let path = folder.as_path();
+    let common_path = common.as_path();
+    assert!(
+        !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir)),
+        "Dir invariant violated: parent traversal in {folder}"
+    );
     if path == common_path {
         return Err("refusing to delete the common git directory");
     }
@@ -1228,10 +1228,10 @@ fn assert_worktree_path_lexical(common: &Dir, folder: &Dir) {
 
 fn verify_worktree_path_safe(common: &Dir, folder: &Dir) -> Result<PathBuf, PathRefusal> {
     check_worktree_path_lexical(common, folder).map_err(PathRefusal::Unsafe)?;
-    let real_path = fs::canonicalize(folder.as_str()).map_err(|error| {
+    let real_path = fs::canonicalize(folder).map_err(|error| {
         PathRefusal::Io(format!("cannot canonicalize worktree {folder}: {error}"))
     })?;
-    let real_common = fs::canonicalize(common.as_str()).map_err(|error| {
+    let real_common = fs::canonicalize(common).map_err(|error| {
         PathRefusal::Io(format!(
             "cannot canonicalize common git directory {common}: {error}"
         ))
@@ -1245,7 +1245,7 @@ fn verify_worktree_path_safe(common: &Dir, folder: &Dir) -> Result<PathBuf, Path
             })
         })
         .transpose()?;
-    let common_is_hidden = is_hidden_dir(Path::new(common.as_str())) || is_hidden_dir(&real_common);
+    let common_is_hidden = is_hidden_dir(common.as_path()) || is_hidden_dir(&real_common);
     check_worktree_path_canonical(
         &real_path,
         &real_common,

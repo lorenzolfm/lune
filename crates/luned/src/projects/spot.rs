@@ -49,7 +49,7 @@ pub fn of(folder: &Dir, look: Duration) -> Result<Spot, String> {
 
 #[must_use]
 pub fn holds_bare(folder: &Dir) -> bool {
-    bare_in(Path::new(folder.as_str()))
+    bare_in(folder.as_path())
 }
 
 #[must_use]
@@ -127,7 +127,7 @@ fn left(until: Instant, look: Duration) -> Result<Duration, String> {
 }
 
 fn toplevel(folder: &Dir, until: Instant, look: Duration) -> Result<Option<Dir>, String> {
-    let mut git = Git::at(folder.as_str(), "rev-parse");
+    let mut git = Git::at(folder, "rev-parse");
     git.args(["--is-inside-work-tree", "--show-toplevel"]);
     let stdout = match git.run(left(until, look)?) {
         Ok(Ran::Ended { status, stdout, .. }) if status.success() => stdout,
@@ -153,7 +153,7 @@ fn clone_within(common: &Dir, until: Instant, look: Duration) -> Result<CloneRoo
     git.args(["--type=bool", "--get", "core.bare"]);
     let ran = git.run(left(until, look)?);
     let ran = ran.map_err(|error| format!("git config core.bare did not run: {error}"))?;
-    Ok(clone_root(Path::new(common.as_str()), bareness(ran)?))
+    Ok(clone_root(common.as_path(), bareness(ran)?))
 }
 
 fn bareness(ran: Ran) -> Result<Bareness, String> {

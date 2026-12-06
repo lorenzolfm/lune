@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
@@ -1998,21 +1999,34 @@ fn resolve_osc_process(
     } else {
         process_cwd_or_trouble(pid, troubles)
     };
-    let cwd = parsed_cwd.or_else(|| process_cwd.clone())?;
     cache.insert(
         (key, pid),
         CachedProcess {
             id: id.clone(),
             started_at,
-            cwd: process_cwd,
+            cwd: process_cwd.clone(),
         },
     );
+    let cwd = parsed_cwd.or(process_cwd)?;
     Some((id, started_at, cwd))
 }
 
 fn process_cwd_or_trouble(pid: AgentPid, troubles: &mut Troubles) -> Option<Dir> {
     match process::cwd(pid.get()) {
-        Ok(path) => Dir::parse(path.to_str()?).ok(),
+        Ok(path) if path == Path::new("/") => None,
+        Ok(path) => {
+            let Some(text) = path.to_str() else {
+                troubles.say(format!("agent {pid}'s cwd {} is not UTF-8", path.display()));
+                return None;
+            };
+            match Dir::parse(text.trim_end_matches('/')) {
+                Ok(dir) => Some(dir),
+                Err(why) => {
+                    troubles.say(format!("agent {pid}'s cwd is invalid: {why}"));
+                    None
+                }
+            }
+        }
         Err(process::Unread::Gone) => None,
         Err(process::Unread::Failed(why)) => {
             troubles.say(format!("agent {pid}'s cwd is unread: {why}"));

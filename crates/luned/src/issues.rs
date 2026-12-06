@@ -846,7 +846,7 @@ fn unread(dir: &Dir) -> Vec<String> {
 }
 
 fn ignored(dir: &Dir) -> Result<Vec<u8>, String> {
-    let mut git = git::Git::at(dir.as_str(), "ls-files");
+    let mut git = git::Git::at(dir, "ls-files");
     git.args([
         "-z",
         "--others",

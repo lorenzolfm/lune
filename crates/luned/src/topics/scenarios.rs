@@ -9,6 +9,7 @@ mod tests {
 
     use lune_domain::agent::{Declared, Harness, OscReads, TopicSource};
     use lune_domain::mux::TerminalKey;
+    use lune_domain::projects::Dir;
     use lune_protocol::program_status::{AppName, ProgramPhase, ProgramStatus, ProgramStatuses};
     use lune_protocol::said::Said;
     use serde::Deserialize;
@@ -22,8 +23,6 @@ mod tests {
     use crate::process::{self, AgentId, AgentPid};
     use crate::statuses::tests::decided;
     use crate::statuses::{ActiveStatus, Proof, ReportedAgent, RungUpdate};
-    use lune_domain::projects::Dir;
-
     use crate::topics::{Due, TopicKey, Topics, Wrote};
     use crate::transcripts::{Folder, Folders, RunsIn, SessionId, TranscriptHarness};
     use crate::{agy, claude, pi, titles};

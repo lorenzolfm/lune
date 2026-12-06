@@ -140,6 +140,12 @@ pub fn refuse_default_branch(dir: &Dir) -> Result<String, String> {
             "{dir} is on {branch}, the default branch; a flow runs on a branch of its own"
         ));
     }
+    assert!(!branch.is_empty(), "checked out branch name is non-empty");
+    assert_ne!(
+        default.branch(),
+        branch.as_str(),
+        "refuse_default_branch never returns the default branch"
+    );
     Ok(branch)
 }
 

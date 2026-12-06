@@ -457,15 +457,14 @@ impl File {
         let from = self.from.as_ref().ok_or(
             "its path is relative, and the row highlighted works in no directory to go from",
         )?;
-        Ok(Path::new(from.as_str()).join(&self.path))
+        Ok(from.as_path().join(&self.path))
     }
 
     fn repository(&self, real: &str) -> Result<Dir, String> {
-        if let Some(beside) = Path::new(real)
-            .parent()
-            .and_then(Path::to_str)
-            .and_then(|path| Dir::parse(path).ok())
+        if let Some(parent) = Path::new(real).parent().and_then(Path::to_str)
+            && parent != "/"
         {
+            let beside = Dir::parse(parent)?;
             match git::common_within(&beside, ANSWER) {
                 Common::Of(_) => return Ok(beside),
                 Common::Unsaid(why) => {
@@ -3697,6 +3696,17 @@ mod tests {
         let outside = path("notes/plan.md");
         let by_row = file(&outside, Some(&row)).repository(&outside);
         assert_eq!(by_row, Ok(directory(&row)));
+        assert_eq!(
+            file("/plan.md", Some(&row)).repository("/plan.md"),
+            Ok(directory(&row))
+        );
+        let bad_parent = file(&inside, Some(&row))
+            .repository("/w/a\tb/plan.md")
+            .unwrap_err();
+        assert!(
+            bad_parent.contains("control character"),
+            "invalid canonical parent must fail instead of falling back to row: {bad_parent}"
+        );
         assert_eq!(
             file(&outside, None).repository(&outside),
             Err(

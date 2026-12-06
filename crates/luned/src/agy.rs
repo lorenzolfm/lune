@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{Declared, Harness, Rung};
 use lune_domain::mux::TerminalKey;
+use lune_domain::projects::Dir;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, USAGE_WINDOWS_MAX, UsageWindow,
@@ -19,14 +20,12 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::agent::{FILE_BYTES_MAX, Name, Sighting, Source, named_pid, terminal_or_trouble};
+use crate::log;
 use crate::mux;
 use crate::process::{self, AgentId};
 use crate::statuses::{
     self, ActiveStatus, BlockedReason, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX,
 };
-use lune_domain::projects::Dir;
-
-use crate::log;
 use crate::transcripts::Folder;
 use crate::watch::{self, Troubles};
 
@@ -341,7 +340,7 @@ impl AgentFiles {
 
 impl Payload {
     fn cwd(&self) -> Option<Dir> {
-        let parse = |raw: &str| Dir::parse(raw.trim()).ok();
+        let parse = |raw: &str| Dir::parse(raw.trim().trim_end_matches('/')).ok();
         self.cwd.as_deref().and_then(parse).or_else(|| {
             self.workspace
                 .as_ref()?
@@ -631,7 +630,7 @@ fn read(path: &Path, start: &str, started: SystemTime) -> io::Result<Option<Snap
     let Some(cwd) = envelope.state.cwd() else {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            "cwd is missing or relative",
+            "cwd is missing or invalid",
         ));
     };
     let status = state_of(&envelope.state);
@@ -1410,6 +1409,14 @@ mod tests {
             make(Some("  "), Some("/w/two")).cwd().unwrap().as_str(),
             "/w/two"
         );
+        assert_eq!(
+            make(Some("  /w/one/  "), Some("/w/two"))
+                .cwd()
+                .unwrap()
+                .as_str(),
+            "/w/one"
+        );
+        assert!(make(Some("/"), None).cwd().is_none());
         assert!(
             make(Some("relative"), Some("also-relative"))
                 .cwd()
