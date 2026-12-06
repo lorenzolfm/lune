@@ -555,7 +555,7 @@ struct UnattendedStep {
 
 enum StepWork {
     FreshStage {
-        dir: String,
+        dir: Dir,
         stage: AgentStage,
         pr_url: Option<PullPage>,
     },
@@ -568,7 +568,7 @@ enum StepWork {
 
 enum StepPrompt {
     Stage {
-        dir: String,
+        dir: Dir,
         stage: AgentStage,
         pr_url: Option<PullPage>,
     },
@@ -1541,10 +1541,10 @@ impl Actor {
         }
     }
 
-    fn worktree_dir(&self, worktree: WorktreeId) -> Result<String, String> {
+    fn worktree_dir(&self, worktree: WorktreeId) -> Result<Dir, String> {
         self.worktrees
             .folder(worktree)
-            .map(|dir| dir.as_str().to_owned())
+            .cloned()
             .ok_or_else(|| unknown_worktree(worktree))
     }
 
@@ -1932,7 +1932,6 @@ impl Actor {
         self.pr_poll_in_flight.insert(worktree, generation);
         self.last_pr_poll.insert(worktree, Instant::now());
         let tx = worker_tx.clone();
-        let named = dir.clone();
         let spawned = thread::Builder::new()
             .name("flow-pr".to_owned())
             .spawn(move || {
@@ -1945,7 +1944,7 @@ impl Actor {
                     }),
                     Ok(None) => Some(FlowEvent::PrMissing),
                     Err(why) => {
-                        flow_said(&named, &format!("PR poll failed: {why}"));
+                        flow_said(dir.as_str(), &format!("PR poll failed: {why}"));
                         None
                     }
                 };
@@ -1958,7 +1957,7 @@ impl Actor {
                     })
                     .is_err()
                 {
-                    flow_said(&named, "flows actor stopped before PR poll finished");
+                    flow_said(dir.as_str(), "flows actor stopped before PR poll finished");
                 }
             });
         if let Err(error) = spawned {
@@ -3167,7 +3166,10 @@ mod tests {
         assert_eq!(h.actor.generation(wt(1)), generation);
         assert_eq!(h.actor.step_files.get(&wt(1)), Some(&files));
         assert!(written.iter().all(|file| file.exists()));
-        assert_eq!(h.actor.worktree_dir(wt(1)), Ok(h.dir()));
+        assert_eq!(
+            h.actor.worktree_dir(wt(1)),
+            Ok(Dir::parse(&h.dir()).unwrap())
+        );
 
         h.known(BTreeMap::from([other]), revision(4));
         assert!(h.actor.registry.get(wt(1)).is_none());
@@ -3212,7 +3214,7 @@ mod tests {
         h.known(BTreeMap::from([(wt(1), moved.clone())]), revision(4));
         h.start_at(&spec, FlowMode::Unattended, revision(3))
             .unwrap();
-        assert_eq!(h.actor.worktree_dir(wt(1)), Ok(moved));
+        assert_eq!(h.actor.worktree_dir(wt(1)), Ok(Dir::parse(&moved).unwrap()));
     }
 
     #[test]
@@ -3227,7 +3229,10 @@ mod tests {
         let unflowed = h.control_at(FlowControl::Abort, revision(5));
         assert_eq!(unflowed, Err("worktree has no active flow".to_owned()));
         h.known(BTreeMap::new(), revision(4));
-        assert_eq!(h.actor.worktree_dir(wt(1)), Ok(h.dir()));
+        assert_eq!(
+            h.actor.worktree_dir(wt(1)),
+            Ok(Dir::parse(&h.dir()).unwrap())
+        );
         h.known(BTreeMap::new(), revision(5));
         assert!(h.actor.worktree_dir(wt(1)).is_err());
     }

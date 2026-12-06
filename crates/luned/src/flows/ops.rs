@@ -9,12 +9,11 @@ use lune_domain::flows::{
     AgentStage, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, MergeMethod,
     MergeOutcome, PrSnapshot, PrState, RebaseOutcome, SessionId, StageGateFailure, StepLimits,
 };
-use lune_domain::projects::Argv;
+use lune_domain::projects::{Argv, Dir};
 use lune_protocol::github::{PullPage, State};
 use lune_protocol::said::Said;
 
 use crate::checks::{self, Failing, Log};
-use crate::directory::Directory;
 use crate::git::{self, Common};
 use crate::github::{self, Pulled};
 use crate::log;
@@ -98,10 +97,9 @@ pub fn spelled_skill(harness: FlowHarness, skill: &str) -> String {
 }
 
 pub fn check_stage_post_conditions(
-    dir: &str,
+    dir: &Dir,
     require_open_pr: bool,
 ) -> Result<(), StageGateFailure> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
     let clean = git::is_clean(dir).map_err(StageGateFailure::Failed)?;
     if !clean {
         return Err(StageGateFailure::DirtyTree);
@@ -116,7 +114,7 @@ pub fn check_stage_post_conditions(
     Ok(())
 }
 
-pub fn check_start(dir: &str, entry: &FlowEntry) -> Result<(), String> {
+pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
     let branch = refuse_default_branch(dir)?;
     if *entry == FlowEntry::PullRequest {
         let pr = poll_pr(dir)?;
@@ -131,8 +129,7 @@ pub fn check_start(dir: &str, entry: &FlowEntry) -> Result<(), String> {
     Ok(())
 }
 
-pub fn refuse_default_branch(dir: &str) -> Result<String, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub fn refuse_default_branch(dir: &Dir) -> Result<String, String> {
     let Some(branch) = git::branch(dir)? else {
         return Err(format!("{dir} is on no branch, and a flow lands a branch"));
     };
@@ -146,18 +143,17 @@ pub fn refuse_default_branch(dir: &str) -> Result<String, String> {
     Ok(branch)
 }
 
-pub fn push_if_ahead(dir: &str) -> Result<GitOid, String> {
+pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
     refuse_default_branch(dir)?;
     git::push_if_ahead(dir)
 }
 
-pub fn push_force_with_lease(dir: &str, expected_head: &GitOid) -> Result<(), String> {
+pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<(), String> {
     refuse_default_branch(dir)?;
     git::push_force_with_lease(dir, expected_head)
 }
 
-pub fn check_rebase_post_conditions(dir: &str, onto_ref: &str) -> Result<GitOid, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub fn check_rebase_post_conditions(dir: &Dir, onto_ref: &str) -> Result<GitOid, String> {
     assert!(!onto_ref.is_empty(), "rebase target ref is non-empty");
     if git::rebase_in_progress(dir)? {
         return Err("rebase state (.git/rebase-merge or rebase-apply) still remains".to_owned());
@@ -174,10 +170,9 @@ pub fn check_rebase_post_conditions(dir: &str, onto_ref: &str) -> Result<GitOid,
 }
 
 pub fn check_fix_checks_post_conditions(
-    dir: &str,
+    dir: &Dir,
     previous_head: &GitOid,
 ) -> Result<FixedChecks, FixChecksGateFailure> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
     let clean = git::is_clean(dir).map_err(FixChecksGateFailure::Failed)?;
     if !clean {
         return Err(FixChecksGateFailure::DirtyTree);
@@ -226,7 +221,7 @@ fn fix_seen(pulled: Option<(&State, &GitOid)>, head: &GitOid) -> FixSeen {
     }
 }
 
-fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
+fn fixed_on_github(dir: &Dir, head: &GitOid) -> bool {
     let until = Instant::now() + FIXED_ON_GITHUB_WAIT;
     let mut asker = github::Asker::default();
     let mut slowest = github::LIMIT;
@@ -271,12 +266,11 @@ fn fixed_on_github(dir: &str, head: &GitOid) -> bool {
     false
 }
 
-pub fn poll_pr(dir: &str) -> Result<Option<PrSnapshot>, String> {
+pub fn poll_pr(dir: &Dir) -> Result<Option<PrSnapshot>, String> {
     Ok(pulled(dir, &mut github::Asker::default())?.map(snapshot_of_pulled))
 }
 
-fn pulled(dir: &str, asker: &mut github::Asker) -> Result<Option<Pulled>, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+fn pulled(dir: &Dir, asker: &mut github::Asker) -> Result<Option<Pulled>, String> {
     let Some(branch) = git::branch(dir)? else {
         return Ok(None);
     };
@@ -321,12 +315,8 @@ pub fn snapshot_of_pulled(pulled: Pulled) -> PrSnapshot {
 }
 
 #[must_use]
-pub fn run_rebase(dir: &str) -> RebaseOutcome {
-    let parsed = match Directory::parse(dir.to_owned()) {
-        Ok(dir) => dir,
-        Err(why) => return RebaseOutcome::Failed(why),
-    };
-    match rebases::rebase_naming_onto(&parsed, None) {
+pub fn run_rebase(dir: &Dir) -> RebaseOutcome {
+    match rebases::rebase_naming_onto(dir, None) {
         Ok(rebases::RebasedOnto { rebased, onto_ref }) => match &rebased.came {
             Came::Already => RebaseOutcome::Already,
             Came::Clean { .. } => match git::head_oid(dir) {
@@ -451,12 +441,11 @@ fn format_checks_prompt(failing: &Failing, pr_url: &str) -> Said {
 
 #[must_use]
 pub fn merge_pr(
-    dir: &str,
+    dir: &Dir,
     page: &PullPage,
     merge_method: MergeMethod,
     expected_head: &GitOid,
 ) -> MergeOutcome {
-    assert!(!dir.is_empty(), "merge directory is non-empty");
     let mut gh = Command::new("gh");
     let args = [
         "pr",
@@ -494,8 +483,7 @@ pub fn is_merge_race(error: &str) -> bool {
 }
 
 #[must_use]
-pub fn pr_scope(dir: &str, pr_url: Option<&str>) -> String {
-    assert!(!dir.is_empty(), "scope directory is non-empty");
+pub fn pr_scope(dir: &Dir, pr_url: Option<&str>) -> String {
     let base = match git::default_branch(dir, DEFAULT_BRANCH_TIMEOUT) {
         Ok(branch) => branch.to_string(),
         Err(why) => {
@@ -513,7 +501,7 @@ pub fn pr_scope(dir: &str, pr_url: Option<&str>) -> String {
 
 #[must_use]
 pub fn stage_prompts(
-    dir: &str,
+    dir: &Dir,
     harness: FlowHarness,
     stage: &AgentStage,
     pr_url: Option<&PullPage>,
@@ -544,7 +532,7 @@ pub fn continue_stage_prompt(stage: &AgentStage) -> String {
 }
 
 pub fn interactive_stage_argv(
-    dir: &str,
+    dir: &Dir,
     harness: FlowHarness,
     stage: &AgentStage,
     pr_url: Option<&PullPage>,
@@ -909,19 +897,20 @@ mod tests {
         std::fs::create_dir(&bare).unwrap();
         git::scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
         let (bare_str, work_str) = (bare.to_str().unwrap(), work.to_str().unwrap());
+        let work_dir = Dir::parse(work_str).unwrap();
         git::scratch(&root, &["clone", "-q", bare_str, work_str]).unwrap();
         git::scratch(&work, &["commit", "-q", "--allow-empty", "-m", "initial"]).unwrap();
         git::scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
 
-        let refused = refuse_default_branch(work_str).unwrap_err();
+        let refused = refuse_default_branch(&work_dir).unwrap_err();
         assert!(refused.contains("default branch"), "{refused}");
-        assert!(push_if_ahead(work_str).is_err(), "Land never pushes main");
+        assert!(push_if_ahead(&work_dir).is_err(), "Land never pushes main");
 
         git::scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
-        assert_eq!(refuse_default_branch(work_str).unwrap(), "feat");
+        assert_eq!(refuse_default_branch(&work_dir).unwrap(), "feat");
         let implement = FlowEntry::Implement {
             prompt: "add a feature".to_owned(),
         };
-        check_start(work_str, &implement).unwrap();
+        check_start(&work_dir, &implement).unwrap();
     }
 }

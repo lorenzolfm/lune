@@ -4,8 +4,8 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
+use lune_domain::projects::Dir;
 use lune_waits::eventually;
-use luned::Directory;
 use luned::api::daemon_client::DaemonClient;
 use luned::api::projects::Held;
 use luned::api::{On, PrunesRequest};
@@ -764,7 +764,7 @@ fn a_plan_does_not_need_the_directory_it_runs_in() {
         .unwrap();
     runtime.block_on(async {
         let mut daemon: DaemonClient<_> = luned::connect(&folder, PATIENT).await.unwrap();
-        let main = Directory::parse(main).unwrap();
+        let main = Dir::parse(&main).unwrap();
         let asked = prunes::asked(None, &main);
         let answer = daemon
             .prunes(asked)
@@ -820,7 +820,7 @@ fn a_plan_keeps_each_worktree_a_lune_runs_from_and_not_luned_s() {
         .unwrap();
     runtime.block_on(async {
         let mut daemon: DaemonClient<_> = luned::connect(&folder, PATIENT).await.unwrap();
-        let main = Directory::parse(repository.at("main").display().to_string()).unwrap();
+        let main = Dir::parse(&repository.at("main").display().to_string()).unwrap();
         let answer = daemon.prunes(prunes::asked(None, &main)).await;
         let all = Plan::try_from(
             answer
@@ -902,9 +902,9 @@ fn the_daemon_deletes_only_what_it_would_plan_itself() {
         .unwrap();
     runtime.block_on(async {
         let mut daemon: DaemonClient<_> = luned::connect(&folder, PATIENT).await.unwrap();
-        let main = Directory::parse(repository.at("main").display().to_string()).unwrap();
+        let main = Dir::parse(&repository.at("main").display().to_string()).unwrap();
         let deleting = |name: &str, head: &str, remote: Option<&str>| Deleting {
-            folder: Directory::parse(repository.at(name).display().to_string()).unwrap(),
+            folder: Dir::parse(&repository.at(name).display().to_string()).unwrap(),
             branch: prunes::ShortBranch::parse(name).unwrap(),
             head: lune_domain::flows::GitOid::parse(head).unwrap(),
             number: lune_protocol::github::PullNumber::of(1).unwrap(),
@@ -1022,7 +1022,7 @@ fn what_was_agreed_goes_in_whatever_order_it_is_told() {
         .unwrap();
     runtime.block_on(async {
         let mut daemon: DaemonClient<_> = luned::connect(&folder, PATIENT).await.unwrap();
-        let main = Directory::parse(repository.at("main").display().to_string()).unwrap();
+        let main = Dir::parse(&repository.at("main").display().to_string()).unwrap();
         let asked = prunes::asked(None, &main);
         let answer = daemon
             .prunes(asked)
@@ -1155,7 +1155,7 @@ fn a_far_row_lists_and_deletes_on_its_own_machine() {
                 destination: "far".to_owned(),
             })
         };
-        let main = Directory::parse(repository.at("main").display().to_string()).unwrap();
+        let main = Dir::parse(&repository.at("main").display().to_string()).unwrap();
         let asked = prunes::asked(on(), &main);
         let answer = daemon
             .prunes(asked)

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use lune_domain::projects::{Dir, OwnedFolder, ProjectName};
 
 use crate::projects::spot;
-use crate::{Directory, zoxide};
+use crate::zoxide;
 
 mod github;
 
@@ -104,7 +104,7 @@ pub(crate) fn found() -> Found {
             Vec::new()
         }
     };
-    let folders = owned.iter().map(Directory::from).chain(visited);
+    let folders = owned.into_iter().chain(visited);
     let Roots {
         repositories,
         unnamed,
@@ -204,7 +204,7 @@ struct Roots {
     cut: bool,
 }
 
-fn roots(folders: impl IntoIterator<Item = Directory>, bare: fn(&Path) -> bool) -> Roots {
+fn roots(folders: impl IntoIterator<Item = Dir>, bare: fn(&Path) -> bool) -> Roots {
     let mut rooted: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     let mut seen = BTreeSet::new();
     let (mut repositories, mut unnamed) = (Vec::new(), 0);
@@ -274,8 +274,8 @@ fn root_of(
 mod tests {
     use super::*;
 
-    fn directory(path: &str) -> Directory {
-        Directory::parse(path.to_owned()).unwrap()
+    fn directory(path: &str) -> Dir {
+        Dir::parse(path).unwrap()
     }
 
     fn repository(path: &str) -> Repository {
@@ -302,7 +302,7 @@ mod tests {
             "/home/you/Work/api/main/src",
             "/home/you/notes",
             "/home/you/Work/api",
-            "/srv/cdk/",
+            "/srv/cdk",
             "/home/you/Work/api/fix",
             "/srv/-dash/main",
             "/srv/odd /main",

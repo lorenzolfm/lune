@@ -31,7 +31,6 @@ use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
 use crate::core::{self, FOLLOW_DIRS_MAX, FollowDirs, GitStatusStored};
-use crate::directory::Directory;
 use crate::log;
 use crate::program::{self, Ran};
 use crate::watch::{self, Troubles};
@@ -148,7 +147,7 @@ impl Git {
     }
 
     #[must_use]
-    pub fn of(common: &Directory, command: &'static str) -> Git {
+    pub fn of(common: &Dir, command: &'static str) -> Git {
         let mut git = hardened();
         let mut git_dir = OsString::from("--git-dir=");
         git_dir.push(common.as_str());
@@ -314,7 +313,6 @@ impl Stands {
 type Stood = Result<Stands, String>;
 
 fn status(dir: &Dir, kind: PlacedKind, common: Option<&AbsPath>) -> Stood {
-    let dir = dir.as_str();
     let mut git = Git::at(dir, "status");
     git.args(git::STATUS);
     let ran = git
@@ -378,8 +376,7 @@ const HEAD_NAMES: [&str; 2] = ["rebase-merge/head-name", "rebase-apply/head-name
 
 const HEAD_NAME_BYTES_MAX: u64 = 4096;
 
-pub(crate) fn rebasing(dir: &str) -> Result<Option<Said>, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub(crate) fn rebasing(dir: &Dir) -> Result<Option<Said>, String> {
     let asked = ["--git-path", HEAD_NAMES[0], "--git-path", HEAD_NAMES[1]];
     let said = says(dir, "rev-parse", &asked, &[] as &[&str])?;
     let paths: Vec<&str> = said.lines().collect();
@@ -391,7 +388,7 @@ pub(crate) fn rebasing(dir: &str) -> Result<Option<Said>, String> {
         ));
     }
     for path in paths {
-        let path = Path::new(dir).join(path);
+        let path = dir.as_path().join(path);
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -418,7 +415,7 @@ const REFS: &str = "refs/";
 
 const STASH_REF: &str = "refs/stash";
 
-fn counted(dir: &str, branch: &str, count: &mut Option<Changed>) -> (Option<String>, WantedRefs) {
+fn counted(dir: &Dir, branch: &str, count: &mut Option<Changed>) -> (Option<String>, WantedRefs) {
     match head_changed(dir, branch) {
         Ok(Counted { lines, refs }) => {
             *count = lines;
@@ -432,7 +429,7 @@ fn counted(dir: &str, branch: &str, count: &mut Option<Changed>) -> (Option<Stri
     }
 }
 
-fn holder_of(dir: &str) -> Result<Option<Said>, String> {
+fn holder_of(dir: &Dir) -> Result<Option<Said>, String> {
     match common(dir) {
         Common::Of(common) => holder_said(common.as_str()).map(Some),
         Common::NoRepository | Common::Gone => Ok(None),
@@ -455,9 +452,9 @@ pub const BARE_UNREAD: &str = "fatal: cannot use bare repository ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Common {
-    Of(Directory),
+    Of(Dir),
     NoRepository,
-    BareUnread(Directory),
+    BareUnread(Dir),
     Gone,
     Unsaid(String),
 }
@@ -466,7 +463,7 @@ impl Common {
     #[must_use]
     pub fn of(answer: Result<Vec<u8>, String>) -> Common {
         match answer.map(one_line) {
-            Ok(Some(common)) => Directory::parse(common).map_or_else(Common::Unsaid, Common::Of),
+            Ok(Some(common)) => Dir::parse(&common).map_or_else(Common::Unsaid, Common::Of),
             Ok(None) => Common::Unsaid("it named no directory".to_owned()),
             Err(why) if why.starts_with(IN_NO_REPOSITORY) => Common::NoRepository,
             Err(why) if directory_gone(why.as_bytes()) => Common::Gone,
@@ -475,24 +472,24 @@ impl Common {
     }
 
     #[must_use]
-    pub fn bare_unread(bare: &Directory) -> String {
+    pub fn bare_unread(bare: &Dir) -> String {
         format!("the bare repository {bare}, which git opens only when named")
     }
 }
 
-fn bare_unread(why: &str) -> Option<Directory> {
+fn bare_unread(why: &str) -> Option<Dir> {
     let named = why.strip_prefix(BARE_UNREAD)?.strip_prefix('\'')?;
     let (bare, _) = named.rsplit_once("' (")?;
-    Directory::parse(bare.to_owned()).ok()
+    Dir::parse(bare).ok()
 }
 
 #[must_use]
-pub fn common(dir: &str) -> Common {
+pub fn common(dir: &Dir) -> Common {
     common_within(dir, LIMIT)
 }
 
 #[must_use]
-pub fn common_within(dir: &str, limit: Duration) -> Common {
+pub fn common_within(dir: &Dir, limit: Duration) -> Common {
     let mut git = Git::at(dir, "rev-parse");
     git.args(["--path-format=absolute", "--git-common-dir"]);
     let ran = git.run(limit);
@@ -523,11 +520,11 @@ pub fn holder(common: &str) -> Option<String> {
     holder.to_str().map(str::to_owned)
 }
 
-pub fn branch(dir: &str) -> Result<Option<String>, String> {
+pub fn branch(dir: &Dir) -> Result<Option<String>, String> {
     branch_within(dir, LIMIT)
 }
 
-pub fn branch_within(dir: &str, limit: Duration) -> Result<Option<String>, String> {
+pub fn branch_within(dir: &Dir, limit: Duration) -> Result<Option<String>, String> {
     pointed(|command| Git::at(dir, command), Symbolic::Head, limit)
         .map_err(|why| format!("in {dir}: {why}"))
 }
@@ -558,12 +555,12 @@ impl Symbolic<'_> {
 pub struct NamedBranch(String);
 
 impl NamedBranch {
-    pub fn parse(dir: &str, name: &str, limit: Duration) -> Result<Option<NamedBranch>, String> {
+    pub fn parse(dir: &Dir, name: &str, limit: Duration) -> Result<Option<NamedBranch>, String> {
         Self::check(Git::at(dir, "check-ref-format"), name, limit)
     }
 
     pub fn parse_of(
-        common: &Directory,
+        common: &Dir,
         name: &str,
         limit: Duration,
     ) -> Result<Option<NamedBranch>, String> {
@@ -654,7 +651,7 @@ pub(crate) struct Counted {
     refs: WantedRefs,
 }
 
-pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Counted, String> {
+pub(crate) fn head_changed(dir: &Dir, branch: &str) -> Result<Counted, String> {
     let git = |command: &'static str, args: &[&'static str], names: &[&str]| {
         let mut git = Git::at(dir, command);
         git.args(args.iter().copied()).fetching_nothing_lazily();
@@ -723,7 +720,6 @@ pub(crate) fn head_changed(dir: &str, branch: &str) -> Result<Counted, String> {
 }
 
 pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
-    let dir = dir.as_str();
     let git = |command: &'static str, args: &[&'static str], names: &[&str]| {
         let mut git = Git::at(dir, command);
         git.args(args.iter().copied()).fetching_nothing_lazily();
@@ -769,7 +765,7 @@ pub fn patch(dir: &Dir) -> Result<ReadDiff, String> {
 }
 
 fn patch_base(
-    dir: &str,
+    dir: &Dir,
     head_branch: Option<&str>,
     git: &impl Fn(&'static str, &[&'static str], &[&str]) -> Result<Ran, String>,
 ) -> Result<(String, Said), String> {
@@ -849,14 +845,14 @@ fn open_untracked_at(root: &OwnedFd, rel_path: &RelativePath) -> Result<OwnedFd,
 }
 
 fn read_untracked(
-    dir: &str,
+    dir: &Dir,
     git: &impl Fn(&'static str, &[&'static str], &[&str]) -> Result<Ran, String>,
 ) -> Result<(Vec<UntrackedFile>, bool), String> {
     let listed = git("ls-files", &["--others", "--exclude-standard", "-z"], &[])?
         .answer()
         .map_err(|why| format!("git ls-files said {why}"))?;
     let root = rustix::fs::open(
-        Path::new(dir),
+        dir.as_path(),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
@@ -1073,7 +1069,7 @@ impl fmt::Display for DefaultBranch {
     }
 }
 
-pub fn default_branch(dir: &str, limit: Duration) -> Result<DefaultBranch, String> {
+pub fn default_branch(dir: &Dir, limit: Duration) -> Result<DefaultBranch, String> {
     let named = defaults();
     let listed = says_within(dir, "for-each-ref", &[LISTING], &named, limit)?;
     let listed = refs(&listed);
@@ -1091,7 +1087,7 @@ pub enum NamedHead {
     PullRef { remote_url: String },
 }
 
-pub fn named_head(dir: &str, branch: &str) -> Result<Option<NamedHead>, String> {
+pub fn named_head(dir: &Dir, branch: &str) -> Result<Option<NamedHead>, String> {
     let head = format!("refs/heads/{branch}");
     let push = says(
         dir,
@@ -1122,7 +1118,7 @@ pub fn named_head(dir: &str, branch: &str) -> Result<Option<NamedHead>, String> 
 }
 
 pub(crate) fn says<S: AsRef<OsStr>>(
-    dir: &str,
+    dir: &Dir,
     command: &'static str,
     args: &[&'static str],
     names: &[S],
@@ -1131,7 +1127,7 @@ pub(crate) fn says<S: AsRef<OsStr>>(
 }
 
 pub(crate) fn says_within<S: AsRef<OsStr>>(
-    dir: &str,
+    dir: &Dir,
     command: &'static str,
     args: &[&'static str],
     names: &[S],
@@ -1155,8 +1151,7 @@ pub(crate) fn says_within<S: AsRef<OsStr>>(
     Ok(String::from_utf8_lossy(&said).trim_end().to_owned())
 }
 
-pub fn is_clean(dir: &str) -> Result<bool, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub fn is_clean(dir: &Dir) -> Result<bool, String> {
     let asked = [
         "--porcelain",
         "--untracked-files=normal",
@@ -1166,14 +1161,12 @@ pub fn is_clean(dir: &str) -> Result<bool, String> {
     Ok(said.is_empty())
 }
 
-pub fn head_oid(dir: &str) -> Result<GitOid, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub fn head_oid(dir: &Dir) -> Result<GitOid, String> {
     let said = says(dir, "rev-parse", &["--verify"], &["HEAD"])?;
     GitOid::parse(&said).map_err(|why| format!("git rev-parse HEAD in {dir}: {why}"))
 }
 
-pub fn is_ancestor(dir: &str, ancestor: &str, descendant: &str) -> Result<bool, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub fn is_ancestor(dir: &Dir, ancestor: &str, descendant: &str) -> Result<bool, String> {
     assert!(!ancestor.is_empty(), "ancestor ref is non-empty");
     assert!(!descendant.is_empty(), "descendant ref is non-empty");
     let mut git = Git::at(dir, "merge-base");
@@ -1194,8 +1187,7 @@ pub fn is_ancestor(dir: &str, ancestor: &str, descendant: &str) -> Result<bool, 
     }
 }
 
-pub fn rebase_in_progress(dir: &str) -> Result<bool, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub fn rebase_in_progress(dir: &Dir) -> Result<bool, String> {
     let said = says(
         dir,
         "rev-parse",
@@ -1221,8 +1213,7 @@ pub fn rebase_in_progress(dir: &str) -> Result<bool, String> {
     Ok(false)
 }
 
-pub(crate) fn upstream_oid(dir: &str, branch: &str) -> Result<Option<GitOid>, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub(crate) fn upstream_oid(dir: &Dir, branch: &str) -> Result<Option<GitOid>, String> {
     assert!(!branch.is_empty(), "branch name is non-empty");
     let local = format!("refs/heads/{branch}");
     let upstream = says(dir, "for-each-ref", &["--format=%(upstream)"], &[local])?;
@@ -1252,8 +1243,7 @@ pub(crate) fn upstream_oid(dir: &str, branch: &str) -> Result<Option<GitOid>, St
     }
 }
 
-fn push_remote(dir: &str, branch: &str) -> Result<String, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+fn push_remote(dir: &Dir, branch: &str) -> Result<String, String> {
     assert!(!branch.is_empty(), "branch name is non-empty");
     for key in [
         format!("branch.{branch}.pushRemote"),
@@ -1272,8 +1262,7 @@ fn push_remote(dir: &str, branch: &str) -> Result<String, String> {
     Ok("origin".to_owned())
 }
 
-pub fn push_if_ahead(dir: &str) -> Result<GitOid, String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
     if !is_clean(dir)? {
         return Err(
             "working tree is not clean; commit or discard changes before pushing".to_owned(),
@@ -1307,8 +1296,7 @@ pub fn push_if_ahead(dir: &str) -> Result<GitOid, String> {
     Ok(head)
 }
 
-pub fn push_force_with_lease(dir: &str, expected_head: &GitOid) -> Result<(), String> {
-    assert!(!dir.is_empty(), "worktree directory is non-empty");
+pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<(), String> {
     if !is_clean(dir)? {
         return Err(
             "working tree is not clean; commit or discard changes before pushing".to_owned(),
@@ -1347,7 +1335,7 @@ fn pushed_refspec(head: &GitOid, branch: &str) -> String {
     format!("{head}:refs/heads/{branch}")
 }
 
-fn track(dir: &str, branch: &str, remote: &str) -> Result<(), String> {
+fn track(dir: &Dir, branch: &str, remote: &str) -> Result<(), String> {
     assert!(!branch.is_empty(), "branch name is non-empty");
     assert!(!remote.is_empty(), "remote name is non-empty");
     let merge = format!("refs/heads/{branch}");
@@ -4015,7 +4003,7 @@ pub enum Why {
 }
 
 impl Why {
-    pub fn said(self, dir: &str) -> String {
+    pub fn said(self, dir: &Dir) -> String {
         match self {
             Why::Heard => format!("the watch on {dir} heard it change"),
             Why::Swept => format!("the sweep found {dir} changed"),
@@ -4241,7 +4229,7 @@ enum RefreshReply {
 }
 
 struct Refresh {
-    dir: Directory,
+    dir: Dir,
     done: SyncSender<RefreshReply>,
 }
 
@@ -4274,11 +4262,11 @@ impl Refresher {
     }
 
     #[must_use]
-    pub(crate) fn refresh(&self, dir: &Directory) -> RefreshOutcome {
+    pub(crate) fn refresh(&self, dir: &Dir) -> RefreshOutcome {
         self.refresh_within(dir, REFRESH_WAIT_MAX)
     }
 
-    fn refresh_within(&self, dir: &Directory, wait: Duration) -> RefreshOutcome {
+    fn refresh_within(&self, dir: &Dir, wait: Duration) -> RefreshOutcome {
         assert!(!wait.is_zero() && wait <= REFRESH_WAIT_MAX);
         let (done, waited) = mpsc::sync_channel(1);
         match self.requests.try_send(Refresh {
@@ -4352,11 +4340,11 @@ enum QueryResult {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum RefreshKey {
     Canonical(AbsPath),
-    Raw(Directory),
+    Raw(Dir),
 }
 
 impl RefreshKey {
-    fn of(dir: &Directory) -> Self {
+    fn of(dir: &Dir) -> Self {
         match AbsPath::canonical(Path::new(dir.as_str())) {
             Ok(path) => RefreshKey::Canonical(path),
             Err(_) => RefreshKey::Raw(dir.clone()),
@@ -5141,9 +5129,9 @@ mod tests {
 
     use super::{
         AbsPath, AddOutcome, BARE_UNREAD, Changed, Common, DIR_EVENTS_MAX, DefaultBranch,
-        DirEvents, Directory, Dirs, EVENT_PATHS_MAX, FoldersOnly, Git, Ground, LIMIT,
-        NonEmptyPathBuf, ParsedEvent, Placed, PlacedKind, RECURSIVE_ADD_RETRIES, REPOSITORY_VARS,
-        Symbolic, TrackedDirs, Tree, TreeWatch, Troubles, WatchEngine, Watches, Watching, add_one,
+        DirEvents, Dirs, EVENT_PATHS_MAX, FoldersOnly, Git, Ground, LIMIT, NonEmptyPathBuf,
+        ParsedEvent, Placed, PlacedKind, RECURSIVE_ADD_RETRIES, REPOSITORY_VARS, Symbolic,
+        TrackedDirs, Tree, TreeWatch, Troubles, WatchEngine, Watches, Watching, add_one,
         assert_watches_consistent, branch, config_count, handle_event, head_changed, head_oid,
         is_ancestor, is_clean, locate, locked, place, pointed, push_force_with_lease,
         push_if_ahead, rebase_in_progress, rebasing, reconcile, reconcile_with, scratch, stamp,
@@ -5154,7 +5142,7 @@ mod tests {
         scratch(dir, args).is_ok()
     }
 
-    fn lines(dir: &str, branch: &str) -> Result<Option<Changed>, String> {
+    fn lines(dir: &Dir, branch: &str) -> Result<Option<Changed>, String> {
         head_changed(dir, branch).map(|counted| counted.lines)
     }
 
@@ -5284,7 +5272,7 @@ mod tests {
     fn a_branch_reads_as_its_whole_name_beside_a_tag_of_that_name_and_unborn() {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| git(dir.path(), args);
-        let at = dir.path().to_str().unwrap();
+        let at = &Dir::parse(dir.path().to_str().unwrap()).unwrap();
         let named = |name: &str| Ok(Some(name.to_owned()));
         assert!(git(&["init", "-q", "-b", "x"]));
         assert_eq!(branch(at), named("x"));
@@ -5301,8 +5289,8 @@ mod tests {
     fn a_git_that_fails_says_why_where_a_ref_pointed_nowhere_reads_as_none() {
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path().to_str().unwrap();
-        let gone = dir.path().join("gone");
-        let unmade = branch(gone.to_str().unwrap()).expect_err("no repository is there");
+        let gone = Dir::parse(dir.path().join("gone").to_str().unwrap()).unwrap();
+        let unmade = branch(&gone).expect_err("no repository is there");
         assert!(unmade.contains("git symbolic-ref HEAD"), "{unmade}");
         assert!(git(dir.path(), &["init", "-q", "-b", "x"]));
         let limit = Duration::from_secs(60);
@@ -5342,7 +5330,7 @@ mod tests {
         commit("base", "a\nB\n\n");
         fs::write(dir.path().join("new"), "d\n").unwrap();
         assert!(git(&["add", "-N", "new"]));
-        let at = dir.path().to_str().unwrap();
+        let at = &Dir::parse(dir.path().to_str().unwrap()).unwrap();
         let later = SystemTime::now() + Duration::from_secs(60);
         let same = File::options()
             .write(true)
@@ -5481,8 +5469,8 @@ mod tests {
             assert!(git(&["add", file]));
             assert!(git(&["commit", "-q", "-m", file]));
         };
-        let at = dir.path().to_str().unwrap();
-        let folder = Dir::parse(at).unwrap();
+        let folder = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        let at = &folder;
         let head = || match status(&folder, PlacedKind::Unsaid, None) {
             Ok(super::Stands {
                 status: GitStatus::Checkout { head, .. },
@@ -5567,22 +5555,25 @@ mod tests {
             assert!(git(at, &["add", file]));
             assert!(git(at, &["commit", "-q", "-m", file]));
         };
-        let (main_at, linked_at) = (main.to_str().unwrap(), linked.to_str().unwrap());
+        let (main_at, linked_at) = (
+            Dir::parse(main.to_str().unwrap()).unwrap(),
+            Dir::parse(linked.to_str().unwrap()).unwrap(),
+        );
         assert!(git(&main, &["init", "-q", "-b", "main"]));
         commit(&main, "base", "a\n");
         assert!(git(
             &main,
-            &["worktree", "add", "-q", "-b", "fix", linked_at]
+            &["worktree", "add", "-q", "-b", "fix", linked_at.as_str()]
         ));
         commit(&linked, "base", "fix\n");
         commit(&main, "base", "main\n");
 
         assert!(!git(&linked, &["rebase", "main"]));
         let fix = Said::new("fix".to_owned()).unwrap();
-        assert_eq!(rebasing(linked_at), Ok(Some(fix)));
-        assert_eq!(rebasing(main_at), Ok(None));
+        assert_eq!(rebasing(&linked_at), Ok(Some(fix)));
+        assert_eq!(rebasing(&main_at), Ok(None));
         assert!(git(&linked, &["rebase", "--abort"]));
-        assert_eq!(rebasing(linked_at), Ok(None));
+        assert_eq!(rebasing(&linked_at), Ok(None));
     }
 
     #[test]
@@ -5618,8 +5609,8 @@ mod tests {
             &["checkout", "-q", "-b", "fold", "origin/fold"]
         ));
 
-        let at = clone.to_str().unwrap();
-        let said = head_changed(at, "fold");
+        let at = Dir::parse(clone.to_str().unwrap()).unwrap();
+        let said = head_changed(&at, "fold");
         assert!(
             said.as_ref()
                 .is_err_and(|why| why.starts_with("git diff-index said")),
@@ -5651,7 +5642,7 @@ mod tests {
             said("fatal: cannot change to '/w': No such file or directory"),
             Common::Gone
         );
-        let dir = |path: &str| Directory::parse(path.to_owned()).unwrap();
+        let dir = |path: &str| Dir::parse(path).unwrap();
         assert_eq!(
             Common::of(Ok(b"/w/.bare\n".to_vec())),
             Common::Of(dir("/w/.bare"))
@@ -5668,7 +5659,7 @@ mod tests {
         let refused =
             |bare: &str| format!("{BARE_UNREAD}'{bare}' (safe.bareRepository is 'explicit')");
         let said = |why: &str| Common::of(Err(why.to_owned()));
-        let bare = |path: &str| Common::BareUnread(Directory::parse(path.to_owned()).unwrap());
+        let bare = |path: &str| Common::BareUnread(Dir::parse(path).unwrap());
         assert_eq!(said(&refused("/w/o/n.git")), bare("/w/o/n.git"));
         assert_eq!(said(&refused("/w/it' (s).git")), bare("/w/it' (s).git"));
         let relative = refused("n.git");
@@ -7000,42 +6991,42 @@ mod tests {
             ],
         )
         .unwrap();
-        let work_str = work.to_str().unwrap();
+        let work_dir = &Dir::parse(work.to_str().unwrap()).unwrap();
 
         fs::write(work.join("README"), "v1\n").unwrap();
-        assert!(!is_clean(work_str).unwrap());
+        assert!(!is_clean(work_dir).unwrap());
         scratch(&work, &["add", "README"]).unwrap();
         scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
         scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
-        assert!(is_clean(work_str).unwrap());
-        assert!(!rebase_in_progress(work_str).unwrap());
-        let base_oid = head_oid(work_str).unwrap();
+        assert!(is_clean(work_dir).unwrap());
+        assert!(!rebase_in_progress(work_dir).unwrap());
+        let base_oid = head_oid(work_dir).unwrap();
 
         scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
         fs::write(work.join("feat.txt"), "hello\n").unwrap();
         scratch(&work, &["add", "feat.txt"]).unwrap();
         scratch(&work, &["commit", "-q", "-m", "feat"]).unwrap();
-        let feat_oid = head_oid(work_str).unwrap();
-        assert!(is_ancestor(work_str, base_oid.as_str(), feat_oid.as_str()).unwrap());
-        assert!(!is_ancestor(work_str, feat_oid.as_str(), base_oid.as_str()).unwrap());
+        let feat_oid = head_oid(work_dir).unwrap();
+        assert!(is_ancestor(work_dir, base_oid.as_str(), feat_oid.as_str()).unwrap());
+        assert!(!is_ancestor(work_dir, feat_oid.as_str(), base_oid.as_str()).unwrap());
 
-        let pushed = push_if_ahead(work_str).unwrap();
+        let pushed = push_if_ahead(work_dir).unwrap();
         assert_eq!(pushed, feat_oid);
         assert_eq!(
-            upstream_oid(work_str, "feat").unwrap().as_ref(),
+            upstream_oid(work_dir, "feat").unwrap().as_ref(),
             Some(&feat_oid),
             "a first push tracks the branch it made"
         );
-        let pushed_again = push_if_ahead(work_str).unwrap();
+        let pushed_again = push_if_ahead(work_dir).unwrap();
         assert_eq!(pushed_again, feat_oid);
 
         fs::write(work.join("feat.txt"), "amended\n").unwrap();
         scratch(&work, &["add", "feat.txt"]).unwrap();
         scratch(&work, &["commit", "-q", "--amend", "-m", "feat amended"]).unwrap();
-        let amended_oid = head_oid(work_str).unwrap();
+        let amended_oid = head_oid(work_dir).unwrap();
         assert_ne!(amended_oid, feat_oid);
-        assert!(push_force_with_lease(work_str, &feat_oid).is_err());
-        push_force_with_lease(work_str, &amended_oid).unwrap();
+        assert!(push_force_with_lease(work_dir, &feat_oid).is_err());
+        push_force_with_lease(work_dir, &amended_oid).unwrap();
         let remote_feat = String::from_utf8(
             scratch(
                 &root,
@@ -7061,10 +7052,11 @@ mod tests {
         fs::create_dir(&bare).unwrap();
         scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
         let (bare_str, work_str) = (bare.to_str().unwrap(), work.to_str().unwrap());
+        let work_dir = &Dir::parse(work_str).unwrap();
         scratch(&root, &["clone", "-q", bare_str, work_str]).unwrap();
         scratch(&work, &["commit", "-q", "--allow-empty", "-m", "initial"]).unwrap();
         scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
-        let pushed_head = head_oid(work_str).unwrap();
+        let pushed_head = head_oid(work_dir).unwrap();
         let hook = work.join(".git").join("hooks").join("pre-push");
         let staged = std::process::Command::new("sh")
             .args(["-c", "printf '#!/bin/sh\\ngit -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m raced\\n' > \"$1\" && chmod +x \"$1\"", "sh"])
@@ -7073,10 +7065,10 @@ mod tests {
             .unwrap();
         assert!(staged.success());
 
-        let pushed = push_if_ahead(work_str).unwrap();
+        let pushed = push_if_ahead(work_dir).unwrap();
         assert_eq!(pushed, pushed_head);
         assert_ne!(
-            head_oid(work_str).unwrap(),
+            head_oid(work_dir).unwrap(),
             pushed_head,
             "the hook moved HEAD"
         );
@@ -7189,7 +7181,7 @@ mod tests {
         );
 
         fs::create_dir(later_sub.as_path()).unwrap();
-        let sub_dir = Directory::parse(sub.to_str().unwrap().to_owned()).unwrap();
+        let sub_dir = Dir::parse(sub.to_str().unwrap()).unwrap();
         let outcome = refresher.refresh(&sub_dir);
         let super::RefreshOutcome::Refreshed(version) = outcome else {
             panic!("refresh must return Refreshed with local version, got {outcome:?}");
@@ -7228,21 +7220,23 @@ mod tests {
             Some(crate::core::GitStatusStored::Published { .. })
         ));
         assert_eq!(branch_of(&core, &repo_dir), None);
-        let trailing_dir = Directory::parse(format!("{}/", sub.to_str().unwrap())).unwrap();
+        let symlink = root.join("sub-link");
+        std::os::unix::fs::symlink(sub.as_path(), symlink.as_path()).unwrap();
+        let symlink_dir = Dir::parse(symlink.to_str().unwrap()).unwrap();
         assert!(
             matches!(
-                refresher.refresh(&trailing_dir),
+                refresher.refresh(&symlink_dir),
                 super::RefreshOutcome::Refreshed(_)
             ),
-            "refresh accepts valid non-normalized directories"
+            "refresh accepts valid symlinked directories"
         );
         assert_eq!(
             branch_of(&core, &repo_dir).as_deref(),
             Some("fix"),
-            "refresh with a trailing slash restores the live branch in core before returning"
+            "refresh through a symlink restores the live branch in core before returning"
         );
 
-        let untracked_dir = Directory::parse(untracked.to_str().unwrap().to_owned()).unwrap();
+        let untracked_dir = Dir::parse(untracked.to_str().unwrap()).unwrap();
         assert_eq!(
             refresher.refresh(&untracked_dir),
             super::RefreshOutcome::Untracked,
@@ -7250,8 +7244,7 @@ mod tests {
         );
         assert_eq!(branch_of(&core, &repo_dir).as_deref(), Some("fix"));
 
-        let missing_dir =
-            Directory::parse(root.join("missing").to_str().unwrap().to_owned()).unwrap();
+        let missing_dir = Dir::parse(root.join("missing").to_str().unwrap()).unwrap();
         assert_eq!(
             refresher.refresh(&missing_dir),
             super::RefreshOutcome::Untracked,
@@ -7309,7 +7302,7 @@ mod tests {
         });
 
         fs::write(repo.join(".git/index").as_path(), b"corrupt").unwrap();
-        let dir_req = Directory::parse(repo.to_str().unwrap().to_owned()).unwrap();
+        let dir_req = Dir::parse(repo.to_str().unwrap()).unwrap();
         assert_eq!(
             refresher.refresh(&dir_req),
             super::RefreshOutcome::Failed,
@@ -7321,7 +7314,7 @@ mod tests {
     fn settle_exits_immediately_when_refresh_arrives() {
         let (wake, woken) = mpsc::sync_channel(1);
         let (refresher, requests) = super::Refresher::pair(wake.clone());
-        let dir = Directory::parse("/tmp/lune-settle-test".to_owned()).unwrap();
+        let dir = Dir::parse("/tmp/lune-settle-test").unwrap();
         let handle = std::thread::spawn(move || {
             let mut pending = Vec::with_capacity(super::REFRESHES_MAX);
             super::settle_without_refreshes(&woken, &requests, &mut pending, super::REFRESHES_MAX);
@@ -7338,7 +7331,7 @@ mod tests {
 
     #[test]
     fn refresher_reports_full_timed_out_and_disconnected_outcomes() {
-        let dir = Directory::parse("/tmp/lune-refresher-test".to_owned()).unwrap();
+        let dir = Dir::parse("/tmp/lune-refresher-test").unwrap();
 
         let (wake, _woken) = mpsc::sync_channel(1);
         let (refresher, requests) = super::Refresher::pair(wake);
@@ -7508,7 +7501,7 @@ mod tests {
         let dirs = crate::core::ask(&core, crate::core::Command::Dirs).unwrap();
         let (done, _waited) = mpsc::sync_channel(1);
         let pending = [super::Refresh {
-            dir: Directory::parse(repo.to_str().unwrap().to_owned()).unwrap(),
+            dir: Dir::parse(repo.to_str().unwrap()).unwrap(),
             done,
         }];
 
@@ -7592,7 +7585,7 @@ mod tests {
         let (done, _replies) = mpsc::sync_channel(1);
         follow.waiting.push(super::Waiting {
             request: super::Refresh {
-                dir: Directory::parse(dir.as_str().to_owned()).unwrap(),
+                dir: dir.clone(),
                 done,
             },
             plan: super::RefreshPlan::Matched(vec![dir]),

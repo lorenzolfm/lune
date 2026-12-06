@@ -67,7 +67,6 @@ use crate::api::{
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
-use crate::directory::Directory;
 use crate::folder::{self, Folder, LOCK, Refusal};
 use crate::hardware;
 use crate::images::{self, Keeping, Size};
@@ -879,7 +878,7 @@ impl Daemon for Host {
         request: Request<ListSkillsRequest>,
     ) -> Result<Response<ListSkillsResponse>, Status> {
         let ListSkillsRequest { on, dir, harness } = request.into_inner();
-        let dir = directory(dir)?;
+        let dir = directory(&dir)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let asked = ListSkillsRequest {
                 on: None,
@@ -1068,7 +1067,7 @@ impl Daemon for Host {
         request: Request<ListContentsRequest>,
     ) -> Result<Response<ListContentsResponse>, Status> {
         let ListContentsRequest { on, dir } = request.into_inner();
-        let dir = directory(dir)?;
+        let dir = directory(&dir)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .list_contents(ListContentsRequest {
@@ -1249,7 +1248,7 @@ impl Daemon for Host {
         request: Request<PrunesRequest>,
     ) -> Result<Response<Self::PrunesStream>, Status> {
         let PrunesRequest { on, dir } = request.into_inner();
-        let dir = directory(dir)?;
+        let dir = directory(&dir)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let answer = daemon.prunes(prunes::asked(None, &dir)).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
@@ -1270,7 +1269,7 @@ impl Daemon for Host {
         request: Request<PruneRequest>,
     ) -> Result<Response<Self::PruneStream>, Status> {
         let PruneRequest { on, dir, agreed } = request.into_inner();
-        let dir = directory(dir)?;
+        let dir = directory(&dir)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let told = PruneRequest {
                 on: None,
@@ -1307,7 +1306,7 @@ impl Daemon for Host {
         request: Request<RebaseRequest>,
     ) -> Result<Response<Self::RebaseStream>, Status> {
         let RebaseRequest { on, dir, branch } = request.into_inner();
-        let dir = directory(dir)?;
+        let dir = directory(&dir)?;
         let unnamed = || InvalidRequest::new("branch: it names no branch");
         let branch = branch
             .map(|branch| Said::new(branch).ok_or_else(unnamed))
@@ -1386,7 +1385,7 @@ impl Daemon for Host {
         request: Request<IssueRepositoriesRequest>,
     ) -> Result<Response<IssueRepositoriesResponse>, Status> {
         let IssueRepositoriesRequest { on, dir } = request.into_inner();
-        let dir = directory(dir)?;
+        let dir = directory(&dir)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let request = IssueRepositoriesRequest {
                 on: None,
@@ -1767,8 +1766,8 @@ impl Daemon for Host {
                     (root, MakeFinish::Join)
                 }
             };
-            let folder = links::worktree(root.as_str(), &Of::Branch(branch.clone()))
-                .map_err(Unready::for_branch)?;
+            let folder =
+                links::worktree(&root, &Of::Branch(branch.clone())).map_err(Unready::for_branch)?;
             let opens = Some(opens.to_api());
             let change = match finish {
                 MakeFinish::AddWorktree(project) => {
@@ -1993,8 +1992,7 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            flows::ops::check_start(folder.dir.as_str(), &parsed_entry)
-                .map_err(PreconditionFailed::new)?;
+            flows::ops::check_start(&folder.dir, &parsed_entry).map_err(PreconditionFailed::new)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
@@ -2497,8 +2495,8 @@ fn ask_layouts<T>(
     layouts::ask(layouts, question).ok_or(layouts::Stopped)
 }
 
-fn directory(dir: String) -> Result<Directory, InvalidRequest> {
-    Directory::parse(dir).map_err(|why| InvalidRequest::field(RequestField::Dir, why))
+fn directory(dir: &str) -> Result<Dir, InvalidRequest> {
+    Dir::parse(dir).map_err(|why| InvalidRequest::field(RequestField::Dir, why))
 }
 
 fn asked_branch(branch: &str) -> Result<Branch, InvalidRequest> {
@@ -2566,7 +2564,7 @@ enum StartedLanding {
 
 fn start_project(
     layouts: &SyncSender<layouts::Command>,
-    folder: &Directory,
+    folder: &Dir,
 ) -> Result<StartedLanding, StartError> {
     let change = projects::start_ask(folder).map_err(InvalidRequest::new)?;
     let changed = ask_layouts(layouts, |answer| layouts::Command::Change {

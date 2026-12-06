@@ -84,7 +84,7 @@ pub fn asked(change: api::change_projects_request::Change) -> Result<Ask, String
     Ask::of_api(change, spot)
 }
 
-pub fn start_ask(folder: &crate::Directory) -> Result<Ask, String> {
+pub fn start_ask(folder: &Dir) -> Result<Ask, String> {
     let dir = found(folder.as_str())?;
     let spot = spot::of(&dir, SPOT_LOOK)?;
     Ok(Ask::Change(Change::Start { spot, name: None }))

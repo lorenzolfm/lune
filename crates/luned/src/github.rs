@@ -20,7 +20,6 @@ use serde::Deserialize;
 
 use crate::checks;
 use crate::core;
-use crate::directory::Directory;
 use crate::fetches;
 use crate::git::{self, NamedHead};
 use crate::links::{self, Remotes};
@@ -379,7 +378,7 @@ enum Answer {
     Moved,
 }
 
-fn find(dir: &str, base: Option<&str>) -> Result<Option<Pulled>, String> {
+fn find(dir: &Dir, base: Option<&str>) -> Result<Option<Pulled>, String> {
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", "--json", VIEWED]).current_dir(dir));
     let asked = match base {
@@ -400,7 +399,7 @@ fn find(dir: &str, base: Option<&str>) -> Result<Option<Pulled>, String> {
     }
 }
 
-fn fork(dir: &str, repository: &Directory, forks: &Forks) -> Result<Option<Fork>, String> {
+fn fork(dir: &Dir, repository: &Dir, forks: &Forks) -> Result<Option<Fork>, String> {
     let remotes = match links::remotes_gh_reads(dir) {
         Remotes::Listed(listed) | Remotes::InBare(listed) => listed,
         Remotes::Unlisted => return Ok(None),
@@ -433,8 +432,8 @@ fn fork(dir: &str, repository: &Directory, forks: &Forks) -> Result<Option<Fork>
 }
 
 fn in_parent(
-    dir: &str,
-    repository: &Directory,
+    dir: &Dir,
+    repository: &Dir,
     branch: &str,
     forks: &Forks,
 ) -> Result<Option<Pulled>, String> {
@@ -450,7 +449,7 @@ fn in_parent(
     Ok(find(dir, Some(&fork.parent.to_string()))?.filter(|found| !stale(found)))
 }
 
-fn view(dir: &str, repository: &Directory, branch: &str, forks: &Forks) -> Result<Answer, String> {
+fn view(dir: &Dir, repository: &Dir, branch: &str, forks: &Forks) -> Result<Answer, String> {
     if git::branch(dir)?.as_deref() != Some(branch) {
         return Ok(Answer::Moved);
     }
@@ -479,7 +478,7 @@ fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRe
     }
 }
 
-type Branch = (Directory, said::Said);
+type Branch = (Dir, said::Said);
 
 #[derive(Default)]
 pub struct Asker {
@@ -489,8 +488,8 @@ pub struct Asker {
 impl Asker {
     pub fn pull_of(
         &mut self,
-        dir: &str,
-        repository: &Directory,
+        dir: &Dir,
+        repository: &Dir,
         branch: &str,
     ) -> Result<Option<Pulled>, String> {
         match view(dir, repository, branch, &self.forks)? {
@@ -502,8 +501,8 @@ impl Asker {
 
     pub fn open_on_parent(
         &mut self,
-        dir: &str,
-        repository: &Directory,
+        dir: &Dir,
+        repository: &Dir,
         branch: &str,
     ) -> Result<Option<PullNumber>, String> {
         let found = in_parent(dir, repository, branch, &self.forks)?;
@@ -512,7 +511,7 @@ impl Asker {
     }
 }
 
-pub fn default_branch(dir: &str) -> Result<String, String> {
+pub fn default_branch(dir: &Dir) -> Result<String, String> {
     let mut gh = Command::new("gh");
     git::local(
         gh.args(["repo", "view", "--json", REPOSITORY])
@@ -526,7 +525,7 @@ pub fn default_branch(dir: &str) -> Result<String, String> {
     parse_default_branch(dir, &said)
 }
 
-fn parse_default_branch(dir: &str, said: &[u8]) -> Result<String, String> {
+fn parse_default_branch(dir: &Dir, said: &[u8]) -> Result<String, String> {
     let repository: Repository = serde_json::from_slice(said)
         .map_err(|why| format!("gh repo view in {dir} said what does not read: {why}"))?;
     let name = repository.default_branch_ref.name;
@@ -549,7 +548,7 @@ pub enum Based {
     Neither,
 }
 
-pub fn based_on(dir: &str, repository: &RepositoryName, branch: &str) -> Result<Based, String> {
+pub fn based_on(dir: &Dir, repository: &RepositoryName, branch: &str) -> Result<Based, String> {
     let asked = format!("gh pr list of {repository} based on {branch}");
     let mut gh = Command::new("gh");
     gh.args([
@@ -581,7 +580,7 @@ fn stored_issue_key(branch: &str) -> String {
     format!("branch.{branch}.{STORED_ISSUE}")
 }
 
-pub fn remember_issue(dir: &str, branch: &str, issue: &IssuePage) -> Result<(), String> {
+pub fn remember_issue(dir: &Dir, branch: &str, issue: &IssuePage) -> Result<(), String> {
     let key = stored_issue_key(branch);
     git::says(
         dir,
@@ -592,7 +591,7 @@ pub fn remember_issue(dir: &str, branch: &str, issue: &IssuePage) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn stored_issue(dir: &str, branch: &str) -> Result<Option<IssuePage>, String> {
+pub(crate) fn stored_issue(dir: &Dir, branch: &str) -> Result<Option<IssuePage>, String> {
     let key = stored_issue_key(branch);
     let mut git = git::Git::at(dir, "config");
     git.args(["--local", "-z", "--get-all"]);
@@ -906,7 +905,7 @@ fn issued_local(stored: Result<Option<IssuePage>, String>, was: IssueHeard) -> I
 }
 
 fn issued(
-    dir: &str,
+    dir: &Dir,
     branch: &str,
     check: &IssueCheck,
     was: IssueHeard,
@@ -951,7 +950,7 @@ fn issue_viewed(said: &[u8]) -> Result<(GitHubIssuePage, IssueState), String> {
 }
 
 fn issue_state(
-    dir: &str,
+    dir: &Dir,
     issue: &GitHubIssuePage,
 ) -> Result<(GitHubIssuePage, IssueState), String> {
     let asked = format!("gh issue view {}", issue.url());
@@ -1006,14 +1005,14 @@ struct Lineage {
 }
 
 #[derive(Default)]
-struct Forks(Mutex<HashMap<Directory, Arc<Mutex<Option<Lineage>>>>>);
+struct Forks(Mutex<HashMap<Dir, Arc<Mutex<Option<Lineage>>>>>);
 
 impl Forks {
-    fn of(&self, repository: &Directory) -> Arc<Mutex<Option<Lineage>>> {
+    fn of(&self, repository: &Dir) -> Arc<Mutex<Option<Lineage>>> {
         Arc::clone(locked(&self.0).entry(repository.clone()).or_default())
     }
 
-    fn retain(&self, keep: impl Fn(&Directory) -> bool) {
+    fn retain(&self, keep: impl Fn(&Dir) -> bool) {
         locked(&self.0).retain(|repository, _| keep(repository));
     }
 }
@@ -1296,7 +1295,7 @@ fn moved_past_tracking(dir: &Dir, branch: &said::Said, heads: Heads<'_>) -> Resu
     if heads.was == Some(head) {
         return Ok(false);
     }
-    let tracked = git::upstream_oid(dir.as_str(), branch.as_str())?;
+    let tracked = git::upstream_oid(dir, branch.as_str())?;
     Ok(tracked.as_ref() != Some(head))
 }
 
@@ -1448,12 +1447,11 @@ pub fn follow(
                     let asks = thread::Builder::new()
                         .name("gh ask".to_owned())
                         .spawn(move || {
-                            let said = panics::contained(|| {
-                                view(dir.as_str(), &of.0, of.1.as_str(), &forks)
-                            })
-                            .unwrap_or_else(|Panicked| {
-                                Err(format!("gh's ask about {} panicked", of.1))
-                            });
+                            let said =
+                                panics::contained(|| view(&dir, &of.0, of.1.as_str(), &forks))
+                                    .unwrap_or_else(|Panicked| {
+                                        Err(format!("gh's ask about {} panicked", of.1))
+                                    });
                             let (name, head_now) = (of.1.clone(), head_said(&said).cloned());
                             let told = Answered::Pull {
                                 branch: of,
@@ -1597,7 +1595,7 @@ fn ask_issues(
             .wanted
             .take()
             .expect("an issue wanted says what its pull request closes");
-        let dir = on[&branch][0].as_str().to_owned();
+        let dir = on[&branch][0].clone();
         let (was, of) = (ask.heard.clone(), branch.clone());
         let (answer, wake) = (answer.clone(), wake.clone());
         let asks = thread::Builder::new()
@@ -1628,7 +1626,7 @@ fn ask_issues(
 fn located(branches: &BTreeMap<Dir, said::Said>) -> BTreeMap<Branch, Vec<Dir>> {
     let mut on: BTreeMap<Branch, Vec<Dir>> = BTreeMap::new();
     for (dir, branch) in branches {
-        if let git::Common::Of(repository) = git::common(dir.as_str()) {
+        if let git::Common::Of(repository) = git::common(dir) {
             on.entry((repository, branch.clone()))
                 .or_default()
                 .push(dir.clone());
@@ -2057,17 +2055,18 @@ mod tests {
                 r#"{{"defaultBranchRef":{{"name":{name:?}}},"parent":null,"url":"https://github.com/o/r"}}"#
             )
         };
+        let repo = Dir::parse("/repo").unwrap();
         assert_eq!(
-            super::parse_default_branch("/repo", json("main").as_bytes()),
+            super::parse_default_branch(&repo, json("main").as_bytes()),
             Ok("main".to_owned())
         );
         assert_eq!(
-            super::parse_default_branch("/repo", json("refs/main").as_bytes()),
+            super::parse_default_branch(&repo, json("refs/main").as_bytes()),
             Ok("refs/main".to_owned())
         );
         for bad in ["", "main\n", "main\0"] {
             assert!(
-                super::parse_default_branch("/repo", json(bad).as_bytes()).is_err(),
+                super::parse_default_branch(&repo, json(bad).as_bytes()).is_err(),
                 "{bad:?}"
             );
         }
@@ -2445,27 +2444,27 @@ mod tests {
     #[test]
     fn a_branch_keeps_the_issue_it_was_made_for_in_its_config() {
         let dir = tempfile::tempdir().unwrap();
-        let dir = dir.path().to_str().unwrap();
-        git::scratch(dir, &["init", "--quiet", "-b", "main"]).unwrap();
-        assert_eq!(stored_issue(dir, "issue-299"), Ok(None));
-        remember_issue(dir, "issue-299", &issue(299)).unwrap();
-        assert_eq!(stored_issue(dir, "issue-299"), Ok(Some(issue(299))));
-        assert_eq!(stored_issue(dir, "issue-300"), Ok(None));
+        let dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        git::scratch(&dir, &["init", "--quiet", "-b", "main"]).unwrap();
+        assert_eq!(stored_issue(&dir, "issue-299"), Ok(None));
+        remember_issue(&dir, "issue-299", &issue(299)).unwrap();
+        assert_eq!(stored_issue(&dir, "issue-299"), Ok(Some(issue(299))));
+        assert_eq!(stored_issue(&dir, "issue-300"), Ok(None));
         let key = "branch.issue-300.lune-issue";
-        git::scratch(dir, &["config", key, ""]).unwrap();
-        let empty = stored_issue(dir, "issue-300").unwrap_err();
+        git::scratch(&dir, &["config", key, ""]).unwrap();
+        let empty = stored_issue(&dir, "issue-300").unwrap_err();
         assert!(empty.contains("is empty"), "{empty}");
-        git::scratch(dir, &["config", key, "not a page"]).unwrap();
-        let read = stored_issue(dir, "issue-300").unwrap_err();
+        git::scratch(&dir, &["config", key, "not a page"]).unwrap();
+        let read = stored_issue(&dir, "issue-300").unwrap_err();
         assert!(
             read.starts_with(&format!("{key} in {dir} names no issue")),
             "{read}"
         );
-        git::scratch(dir, &["config", "--add", key, issue(7).url()]).unwrap();
-        let multi = stored_issue(dir, "issue-300").unwrap_err();
+        git::scratch(&dir, &["config", "--add", key, issue(7).url()]).unwrap();
+        let multi = stored_issue(&dir, "issue-300").unwrap_err();
         assert!(multi.contains("names 2 issues"), "{multi}");
-        remember_issue(dir, "issue-300", &issue(300)).unwrap();
-        let kept = git::scratch(dir, &["config", "--get-all", key]).unwrap();
+        remember_issue(&dir, "issue-300", &issue(300)).unwrap();
+        let kept = git::scratch(&dir, &["config", "--get-all", key]).unwrap();
         let kept = String::from_utf8(kept).unwrap();
         assert_eq!(
             kept.trim(),
@@ -2483,9 +2482,10 @@ mod tests {
         git::scratch(top, &["init", "-q", "--bare", "-b", "main", &origin]).unwrap();
         git::scratch(top, &["clone", "-q", &origin, &elsewhere]).unwrap();
         let commit = |dir: &str, message: &str| {
-            git::scratch(dir, &["commit", "-q", "--allow-empty", "-m", message]).unwrap();
-            git::scratch(dir, &["push", "-q", "origin", "HEAD:main"]).unwrap();
-            git::head_oid(dir).unwrap()
+            let dir = Dir::parse(dir).unwrap();
+            git::scratch(&dir, &["commit", "-q", "--allow-empty", "-m", message]).unwrap();
+            git::scratch(&dir, &["push", "-q", "origin", "HEAD:main"]).unwrap();
+            git::head_oid(&dir).unwrap()
         };
         let first = commit(&elsewhere, "first");
         git::scratch(top, &["clone", "-q", &origin, &tree]).unwrap();
@@ -2688,12 +2688,12 @@ mod tests {
     #[test]
     fn a_stored_linear_issue_shows_without_asking_gh_and_counts_closed_github_issues() {
         let dir = tempfile::tempdir().unwrap();
-        let dir = dir.path().to_str().unwrap();
-        git::scratch(dir, &["init", "--quiet", "-b", "main"]).unwrap();
+        let dir = Dir::parse(dir.path().to_str().unwrap()).unwrap();
+        git::scratch(&dir, &["init", "--quiet", "-b", "main"]).unwrap();
         let page = linear_issue("ENG-123");
         let issue_page = IssuePage::Linear(page.clone());
-        remember_issue(dir, "eng-123", &issue_page).unwrap();
-        assert_eq!(stored_issue(dir, "eng-123"), Ok(Some(issue_page.clone())));
+        remember_issue(&dir, "eng-123", &issue_page).unwrap();
+        assert_eq!(stored_issue(&dir, "eng-123"), Ok(Some(issue_page.clone())));
 
         let rests = issue_rests();
         let now = Instant::now();

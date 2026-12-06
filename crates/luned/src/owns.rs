@@ -152,11 +152,10 @@ mod tests {
     use std::sync::mpsc;
 
     use lune_domain::mux::OwnMade;
-    use lune_domain::projects::Size;
+    use lune_domain::projects::{Dir, Size};
     use lune_protocol::program_status::{AppName, ProgramPhase, ProgramStatus, ProgramStatuses};
 
     use super::*;
-    use crate::Directory;
     use crate::mux::own::server::{Foreground, Is};
     use crate::process::AgentPid;
 
@@ -172,7 +171,7 @@ mod tests {
         let terminal = server::Terminal {
             tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size,
-            cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
+            cwd: Some(Dir::parse("/w").unwrap()),
             title: title.to_owned(),
             is: Is::Running {
                 root: AgentPid::new(10).unwrap(),

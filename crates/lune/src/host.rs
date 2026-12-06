@@ -28,7 +28,7 @@ use crossterm::{execute, queue};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{self, FlowControl, FlowMode};
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{self, Argv, Arranged, Opens, ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
 use lune_protocol::git::GitStatus;
 use lune_protocol::github::{IssueNumber, NameWithOwner, PullPage};
@@ -1303,7 +1303,7 @@ enum MakeWorktree {
     Add {
         on: Machine,
         project: ProjectId,
-        folder: luned::Directory,
+        folder: Dir,
     },
     At {
         on: Machine,
@@ -1321,14 +1321,14 @@ enum MakeWorktree {
     Pulled {
         menu: MenuId,
         on: Machine,
-        cwd: luned::Directory,
+        cwd: Dir,
         name: String,
         agent: Option<Argv>,
     },
     AndShip {
         menu: MenuId,
         on: Machine,
-        cwd: luned::Directory,
+        cwd: Dir,
         name: String,
         harness: FlowHarness,
         prompt: Option<String>,
@@ -1373,30 +1373,30 @@ enum Effect {
     ResolveIssue {
         menu: MenuId,
         on: Machine,
-        dir: luned::Directory,
+        dir: Dir,
         number: IssueNumber,
     },
     Prunes {
         menu: MenuId,
         on: Machine,
-        dir: luned::Directory,
+        dir: Dir,
     },
     Prune {
         menu: MenuId,
         on: Machine,
-        dir: luned::Directory,
+        dir: Dir,
         agreed: BTreeSet<prunes::Deleting>,
     },
     Rebase {
         menu: MenuId,
         on: Machine,
-        dir: luned::Directory,
+        dir: Dir,
         branch: Said,
     },
     FindSkills {
         menu: MenuId,
         on: Machine,
-        dir: luned::Directory,
+        dir: Dir,
         agent: agents::Harness,
         ask: skills::AskId,
     },
@@ -1422,7 +1422,7 @@ enum Effect {
     IssueRemotes {
         number: IssueId,
         on: Machine,
-        dir: luned::Directory,
+        dir: Dir,
     },
     FileIssue(issue::Prepared),
     Picker {
@@ -8614,7 +8614,7 @@ mod tests {
         let said = unmade_caught(MAKE_PANICKED, worktree, panics).unwrap_err();
         let maybe = "lune could not ask luned for the worktree: asking panicked, so the worktree may be made";
         assert_eq!(said, maybe);
-        let folder = luned::Directory::parse("/w/cdk/issue-5".to_owned()).unwrap();
+        let folder = Dir::parse("/w/cdk/issue-5").unwrap();
         let pull = |unchanged| worktrees::said_unopened(unchanged, &folder, "#5");
         let said = unmade_caught(PULL_PANICKED, pull, panics).unwrap_err();
         let maybe = "lune could not ask luned for the pull: asking panicked, so /w/cdk/issue-5, #5's worktree, may be opened";
@@ -9499,7 +9499,7 @@ mod tests {
         let link = pull::Link::parse(url).unwrap();
         let ready = pull::Ready {
             at: pull::At::Unopened,
-            folder: luned::Directory::parse("/w/lune/feat".to_owned()).unwrap(),
+            folder: Dir::parse("/w/lune/feat").unwrap(),
             branch: None,
             moved_off: false,
             work: pull::Readied::Link(link),
@@ -9726,7 +9726,7 @@ mod tests {
         let menu = start_test_pull(&mut app, url, Pull::Worktree, Origin::Views, now);
         let ready = pull::Ready {
             at: pull::At::There(sidebar::TerminalPlace::new_in("lune", 1, 100, 2)),
-            folder: luned::Directory::parse("/w/lune".to_owned()).unwrap(),
+            folder: Dir::parse("/w/lune").unwrap(),
             branch: None,
             moved_off: false,
             work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
@@ -9766,7 +9766,7 @@ mod tests {
         app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
         let ready = pull::Ready {
             at: pull::At::There(sidebar::TerminalPlace::new_in("lune", 1, 100, 2)),
-            folder: luned::Directory::parse("/w/lune".to_owned()).unwrap(),
+            folder: Dir::parse("/w/lune").unwrap(),
             branch: None,
             moved_off: false,
             work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
@@ -9827,7 +9827,7 @@ mod tests {
 
         let ready = pull::Ready {
             at: pull::At::Unopened,
-            folder: luned::Directory::parse("/w/lune/issue-7".to_owned()).unwrap(),
+            folder: Dir::parse("/w/lune/issue-7").unwrap(),
             branch: lune_protocol::said::Said::new("dev-docs".to_owned()),
             moved_off: true,
             work: pull::Readied::Link(pull::Link::parse(url).unwrap()),
@@ -10297,7 +10297,7 @@ mod tests {
             number: IssueId::of(1),
             repository: issue::Repository {
                 on: Machine::Local,
-                dir: luned::Directory::parse("/w/lune/main".to_owned()).unwrap(),
+                dir: Dir::parse("/w/lune/main").unwrap(),
                 home: "/w/lune".to_owned(),
                 name: "lune".to_owned(),
             },
@@ -10341,7 +10341,7 @@ mod tests {
         let (events, heard) = events();
         let _looping = Looping::begun();
 
-        let dir = luned::Directory::parse("/tmp".to_owned()).expect("a directory");
+        let dir = Dir::parse("/tmp").expect("a directory");
         let luned = Path::new("/tmp");
         let menu = MenuId::of(1);
         jobs::with_full_pool(|| {
@@ -12595,7 +12595,7 @@ mod tests {
     fn test_issue_repository() -> issue::Repository {
         issue::Repository {
             on: Machine::Local,
-            dir: luned::Directory::parse("/w/lune".to_owned()).unwrap(),
+            dir: Dir::parse("/w/lune").unwrap(),
             home: "/w/lune".to_owned(),
             name: "lune".to_owned(),
         }
@@ -12685,7 +12685,7 @@ mod tests {
         assert_eq!(app.copies.excerpt(), Some("headless copy"));
 
         let menu = MenuId::of(7);
-        let dir = luned::Directory::parse("/w/lune".to_owned()).unwrap();
+        let dir = Dir::parse("/w/lune").unwrap();
         app.follow(
             Asked::Prunes {
                 menu,
@@ -13452,7 +13452,7 @@ mod tests {
         app.make_worktree(MakeWorktree::Add {
             on: Machine::Local,
             project: ProjectId::of(1).unwrap(),
-            folder: luned::Directory::parse("/w/lune-2".to_owned()).unwrap(),
+            folder: Dir::parse("/w/lune-2").unwrap(),
         });
         assert_eq!(
             app.naming,
@@ -13557,7 +13557,7 @@ mod tests {
             app.make_worktree(MakeWorktree::Add {
                 on: Machine::Local,
                 project: ProjectId::of(1).unwrap(),
-                folder: luned::Directory::parse("/w/lune-2".to_owned()).unwrap(),
+                folder: Dir::parse("/w/lune-2").unwrap(),
             });
             assert_eq!(app.naming, Naming::Busy);
             runtime.perform(&mut app, &mut out, now).unwrap();
@@ -13656,7 +13656,7 @@ mod tests {
         app.make_worktree(MakeWorktree::Add {
             on: Machine::Local,
             project: ProjectId::of(1).unwrap(),
-            folder: luned::Directory::parse("/w/lune-3".to_owned()).unwrap(),
+            folder: Dir::parse("/w/lune-3").unwrap(),
         });
         assert_eq!(app.naming, Naming::Busy);
         unconnected.perform(&mut app, &mut out, now).unwrap();

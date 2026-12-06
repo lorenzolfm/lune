@@ -7,9 +7,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use lune_domain::agent::Harness;
+use lune_domain::projects::Dir;
 use serde::Deserialize;
 
-use crate::{Directory, log, program};
+use crate::{log, program};
 
 const FIND: &str = r#"dir=$(cd "$1" 2>/dev/null && pwd -P) || exit 0
 config=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
@@ -156,7 +157,7 @@ fn env_dir(name: &str) -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
-pub(crate) fn found_in(cwd: &Directory, harness: Harness) -> Result<Vec<Skill>, String> {
+pub(crate) fn found_in(cwd: &Dir, harness: Harness) -> Result<Vec<Skill>, String> {
     match harness {
         Harness::ClaudeCode => claude_found_in(cwd),
         Harness::Pi => {
@@ -185,7 +186,7 @@ pub(crate) fn found_in(cwd: &Directory, harness: Harness) -> Result<Vec<Skill>, 
     }
 }
 
-fn claude_found_in(cwd: &Directory) -> Result<Vec<Skill>, String> {
+fn claude_found_in(cwd: &Dir) -> Result<Vec<Skill>, String> {
     let mut finder = Command::new("sh");
     finder.args(["-c", FIND, "sh", cwd.as_str()]);
     program::run(&mut finder, LIMIT)

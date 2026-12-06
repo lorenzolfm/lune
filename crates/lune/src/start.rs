@@ -9,7 +9,6 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowMode;
 use lune_domain::projects::{Argv, Dir, Opens, WorktreeId};
 use lune_protocol::linear::{LinearIssuePage, on_linear};
-use luned::Directory;
 use luned::links::{self, Branch, Link, Of, Pasted, Unready, Worked};
 use luned::mux::own::terminal_here;
 use luned::program;
@@ -109,8 +108,8 @@ pub struct ShipOptions {
 }
 
 mod typed_link {
+    use lune_domain::projects::Dir;
     use lune_protocol::linear::LinearIssuePage;
-    use luned::Directory;
     use luned::links::{Kind, Linear, Link, Work};
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,7 +157,7 @@ mod typed_link {
             }
         }
 
-        pub(super) fn work(&self, from: Directory) -> Work {
+        pub(super) fn work(&self, from: Dir) -> Work {
             match self {
                 TypedLink::Issue(issue) => issue.work(from),
                 TypedLink::Pull(pull) => pull.work(),
@@ -181,7 +180,7 @@ mod typed_link {
             }
         }
 
-        pub(super) fn work(&self, from: Directory) -> Work {
+        pub(super) fn work(&self, from: Dir) -> Work {
             match self {
                 IssueLink::GitHub(link) => Work::Link(link.clone()),
                 IssueLink::Linear(page) => Work::Linear(Linear::new(page.clone(), from)),
@@ -260,7 +259,7 @@ impl<'a> ResolvedLink<'a> {
         }
     }
 
-    fn work(&self, from: Directory) -> luned::links::Work {
+    fn work(&self, from: Dir) -> luned::links::Work {
         match self {
             ResolvedLink::OpenIssue { link, .. } => link.work(from),
             ResolvedLink::OpenPull(link) => link.work(),
@@ -518,11 +517,11 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
             )
         }
         StartPlan::Branch { branch, ship } => {
-            let repo = utf8(&cwd)?;
+            let repo = Dir::parse(utf8(&cwd)?)?;
             let holders = worktrees::holders(path)?;
-            let made = links::made_landing(repo, &Of::Branch(branch.clone()), &holders)?;
+            let made = links::made_landing(&repo, &Of::Branch(branch.clone()), &holders)?;
             let folder = worktrees::real(&made)?;
-            let at = Directory::parse(utf8(&folder)?.to_owned())?;
+            let at = Dir::parse(utf8(&folder)?)?;
             let landed = worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?;
             let worktree = landed.worktree();
             let left = ship.map_or(Left::Done, |opts| {
@@ -564,7 +563,7 @@ fn start_ship_flow(
 
 fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, String> {
     let resolved = ResolvedLink::resolve(plan)?;
-    let dir = Directory::parse(utf8(cwd)?.to_owned())?;
+    let dir = Dir::parse(utf8(cwd)?)?;
     let work = resolved.work(dir.clone());
     let tab = resolved.tab();
     let dirs = worktrees::dirs(path)?

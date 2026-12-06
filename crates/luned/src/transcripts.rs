@@ -3158,7 +3158,7 @@ mod tests {
             pid,
             harness,
             session_id: Said::new(id.as_str().to_owned()),
-            cwd: crate::Directory::parse("/w".to_owned()).unwrap(),
+            cwd: lune_domain::projects::Dir::parse("/w").unwrap(),
             status: crate::statuses::Statuses::default()
                 .decide(&crate::process::AgentId::new(pid, start)),
             started_at: None,

@@ -174,7 +174,7 @@ pub fn follow(core: SyncSender<core::Command>, sweep: Duration) -> io::Result<Wa
                     );
                     let (tell, of) = (tell.clone(), branch.clone());
                     let fetch = move || {
-                        let found = fetch(dir.as_str(), of.name.as_str());
+                        let found = fetch(&dir, of.name.as_str());
                         let found = found.map_err(|why| format!("{about}: {why}"));
                         let _ = tell.send(Heard::Fetched(of, found));
                     };
@@ -258,13 +258,18 @@ fn woken_branch<'a>(
     tracking.get(dir).filter(|branch| branch.name == *name)
 }
 
-fn fetch(dir: &str, branch: &str) -> Result<Upstream, String> {
+fn fetch(dir: &Dir, branch: &str) -> Result<Upstream, String> {
     let unrun = |why| format!("luned fetch-upstream could not be run: {why}");
     let mut luned = Command::new(program::luned().map_err(unrun)?);
-    git::local(git::configured(&mut luned, &QUIET).args(["fetch-upstream", "--", dir, branch]))
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .env("GIT_OPTIONAL_LOCKS", "0");
+    git::local(git::configured(&mut luned, &QUIET).args([
+        "fetch-upstream",
+        "--",
+        dir.as_str(),
+        branch,
+    ]))
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("SSH_ASKPASS_REQUIRE", "never")
+    .env("GIT_OPTIONAL_LOCKS", "0");
     let ran = program::run_alone(&mut luned, FETCHING)
         .map_err(|error| format!("luned fetch-upstream could not be run: {error}"))?;
     match ran {

@@ -44,7 +44,7 @@ use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
 use luned::seats::{self, Unread, seated};
 use luned::transcripts::SessionId;
-use luned::{Destination, Directory, Troubles, log};
+use luned::{Destination, Troubles, log};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -537,7 +537,7 @@ pub struct HereAgent {
     pub on: Machine,
     pub session: SessionName,
     pub view: TerminalKey,
-    pub dir: Directory,
+    pub dir: Dir,
     pub harness: agents::Harness,
 }
 
@@ -2098,18 +2098,18 @@ pub enum Asked {
     Prunes {
         menu: MenuId,
         on: Machine,
-        dir: Directory,
+        dir: Dir,
     },
     Prune {
         menu: MenuId,
         on: Machine,
-        dir: Directory,
+        dir: Dir,
         agreed: BTreeSet<prunes::Deleting>,
     },
     Rebase {
         menu: MenuId,
         on: Machine,
-        dir: Directory,
+        dir: Dir,
         branch: Said,
     },
     Go {
@@ -2183,14 +2183,14 @@ pub enum Asked {
     Make {
         menu: MenuId,
         on: Machine,
-        cwd: Directory,
+        cwd: Dir,
         name: String,
         agent: Option<Argv>,
     },
     MakeAndShip {
         menu: MenuId,
         on: Machine,
-        cwd: Directory,
+        cwd: Dir,
         name: String,
         harness: FlowHarness,
         prompt: Option<String>,
@@ -2219,13 +2219,13 @@ pub enum Asked {
     ResolveIssue {
         menu: MenuId,
         on: Machine,
-        dir: Directory,
+        dir: Dir,
         number: github::IssueNumber,
     },
     Find {
         menu: MenuId,
         on: Machine,
-        dir: Directory,
+        dir: Dir,
         agent: agents::Harness,
         ask: crate::skills::AskId,
     },
@@ -2271,7 +2271,7 @@ pub enum MakingFirst {
     Pull(Asking),
     ResolveIssue {
         on: Machine,
-        dir: Directory,
+        dir: Dir,
         number: github::IssueNumber,
     },
 }
@@ -4749,7 +4749,7 @@ impl SidebarState {
         let agent = seated.get(&key)?;
         let view = self.terminal_of(self.on(), place.listed(), key)?;
         let harness = agents::of(agent).filter(|_| agent.at_a_prompt())?;
-        let dir = Directory::from(&view.cwd);
+        let dir = view.cwd.clone();
         Some(HereAgent {
             on: self.on().clone(),
             session: place.listed().name().session().clone(),
@@ -6628,7 +6628,7 @@ impl SidebarState {
             .find(|it| it.project.id() == project)
             .map(|known| ProjectTarget {
                 project: known.project.clone(),
-                dir: Directory::from(&known.dir),
+                dir: known.dir.clone(),
             });
         match target {
             Some(target) => Context::of_project(on.clone(), target, Origin::Views),
@@ -6670,7 +6670,7 @@ impl SidebarState {
     fn view_row_of(&self, machine: &Machine, place: &ViewPlace) -> ViewRow {
         let (session, key) = (place.listed(), place.view.key());
         let seen = self.seen(machine);
-        let folder_of = |dir: Directory| {
+        let folder_of = |dir: Dir| {
             let (branch, repository) = git_in(seen.as_ref(), &dir);
             let pull_request = seen
                 .as_ref()
@@ -6691,7 +6691,7 @@ impl SidebarState {
             .terminal_of(machine, session, key)
             .map(|shown| ShelvedTerminal {
                 id: shown.id,
-                folder: folder_of(Directory::from(&shown.cwd)),
+                folder: folder_of(shown.cwd.clone()),
             });
         ViewRow { key, ran, shelved }
     }
@@ -6699,7 +6699,7 @@ impl SidebarState {
     fn project_target_of(&self, machine: &Machine, listed: &Listed) -> Option<ProjectTarget> {
         let mut known = shelf(&self.shelves, machine).iter();
         let known = known.find(|it| it.project.id() == listed.project())?;
-        let (project, dir) = (known.project.clone(), Directory::from(&known.dir));
+        let (project, dir) = (known.project.clone(), known.dir.clone());
         Some(ProjectTarget { project, dir })
     }
 
@@ -6725,10 +6725,7 @@ impl SidebarState {
             worktree.place.worktree, place.worktree,
             "matched worktree keeps the requested id"
         );
-        let (name, folder) = (
-            worktree.name.as_str().to_owned(),
-            Directory::from(&worktree.folder),
-        );
+        let (name, folder) = (worktree.name.as_str().to_owned(), worktree.folder.clone());
         let seen = self.seen(machine);
         let (branch, repository) = git_in(seen.as_ref(), &folder);
         let pull_request = seen
@@ -7219,7 +7216,7 @@ impl SidebarState {
             .then(|| format!("{} is on its way", work.tab()))
     }
 
-    fn resolving_on_its_way(&self, dir: &Directory, number: github::IssueNumber) -> Option<String> {
+    fn resolving_on_its_way(&self, dir: &Dir, number: github::IssueNumber) -> Option<String> {
         self.making
             .values()
             .filter_map(|active| active.menu.resolving())
@@ -7753,7 +7750,7 @@ impl SidebarState {
         let pulls = pull_requests(seen.pull_requests);
         let mut worked = Vec::new();
         for (worktree, view) in seen.terminals() {
-            let dir = Directory::from(&view.cwd);
+            let dir = view.cwd.clone();
             let pull = pull_request_link(&pulls, dir.as_str());
             let here = Self::seats_here(self.seated_on(on), worktree.project.listed());
             let place = TerminalPlace::of(worktree, view.key);
@@ -9834,7 +9831,7 @@ fn log_unasked(plan: &prunes::Plan) {
     }
 }
 
-fn git_in(seen: Option<&Seen<'_>>, dir: &Directory) -> (Option<Said>, Option<String>) {
+fn git_in(seen: Option<&Seen<'_>>, dir: &Dir) -> (Option<Said>, Option<String>) {
     let Some(status) = seen.and_then(|seen| git_statuses(seen.git_statuses).remove(dir.as_str()))
     else {
         return (None, None);
@@ -11026,8 +11023,8 @@ mod tests {
         })
     }
 
-    fn directory(path: &str) -> Directory {
-        Directory::parse(path.to_owned()).unwrap()
+    fn directory(path: &str) -> Dir {
+        Dir::parse(path).unwrap()
     }
 
     #[derive(Clone, Debug)]
@@ -20410,7 +20407,7 @@ mod tests {
         );
         sidebar.key(&KeyEvent::from(KeyCode::Esc), now);
         type_in(&mut sidebar, "mg");
-        let dir = Directory::parse("/w/b".to_owned()).unwrap();
+        let dir = Dir::parse("/w/b").unwrap();
         let on = Machine::Remote(nixos());
         let number = sidebar.open().expect("the menu").number();
         let branch = Said::new("fix".to_owned()).unwrap();
@@ -20477,7 +20474,7 @@ mod tests {
         let on = Machine::Remote(nixos());
         type_in(&mut sidebar, "mw");
         let number = sidebar.open().expect("the menu").number();
-        let dir = Directory::parse("/w/b".to_owned()).unwrap();
+        let dir = Dir::parse("/w/b").unwrap();
         let asks = Asked::Prunes {
             menu: number,
             on: on.clone(),
@@ -20485,7 +20482,7 @@ mod tests {
         };
         assert_eq!(sidebar.key(&char('m'), now), asks);
         let goes = prunes::Goes {
-            folder: Directory::parse("/w/one".to_owned()).unwrap(),
+            folder: Dir::parse("/w/one").unwrap(),
             branch: prunes::ShortBranch::parse("one").unwrap(),
             head: lune_domain::flows::GitOid::parse("abcabcabcabcabcabcabcabcabcabcabcabcabca")
                 .unwrap(),

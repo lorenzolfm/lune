@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use lune_domain::projects::Dir;
 use lune_protocol::github::{IssueNumber, NameWithOwner, WorkNumber};
 use lune_protocol::said::Said;
 use lune_protocol::status::RefusalScope;
@@ -14,7 +15,6 @@ use tempfile::NamedTempFile;
 use tonic::Code;
 
 use crate::api::{FileIssueRequest, FileIssueResponse, IssueRepository, On};
-use crate::directory::Directory;
 use crate::headless::{self, Harness, NonEmpty};
 use crate::links::{self, Link, Remotes};
 use crate::mux;
@@ -131,7 +131,7 @@ pub struct Remote {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filing {
-    dir: Directory,
+    dir: Dir,
     on: OnGitHub,
     words: String,
     harness: Harness,
@@ -231,8 +231,8 @@ impl Remote {
     }
 }
 
-pub(crate) fn remotes(dir: &Directory) -> Result<Vec<Remote>, String> {
-    match links::remotes_gh_reads(dir.as_str()) {
+pub(crate) fn remotes(dir: &Dir) -> Result<Vec<Remote>, String> {
+    match links::remotes_gh_reads(dir) {
         Remotes::Listed(listed) | Remotes::InBare(listed) => {
             Ok(on_github(&listed, links::ssh_host))
         }
@@ -280,7 +280,7 @@ fn on_github(listed: &str, mut ssh_host: impl FnMut(&str) -> Option<String>) -> 
 }
 
 impl Filing {
-    pub fn new(dir: Directory, on: OnGitHub, words: &str) -> Result<Filing, String> {
+    pub fn new(dir: Dir, on: OnGitHub, words: &str) -> Result<Filing, String> {
         let words = words.trim();
         if words.is_empty() {
             return Err("words: nothing said".to_owned());
@@ -322,7 +322,7 @@ impl Filing {
             harness,
         } = request;
         let harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
-        let dir = Directory::parse(dir).map_err(|why| format!("dir: {why}"))?;
+        let dir = Dir::parse(&dir).map_err(|why| format!("dir: {why}"))?;
         let repository =
             OnGitHub::parse(&repository).map_err(|why| format!("repository: {why}"))?;
         Ok((on, Filing::new(dir, repository, &words)?.run_in(harness)))
@@ -825,7 +825,7 @@ fn filed_none(why: &str, status: ExitStatus) -> bool {
         || why.ends_with(" repository has disabled issues")
 }
 
-fn unread(dir: &Directory) -> Vec<String> {
+fn unread(dir: &Dir) -> Vec<String> {
     let said = ignored(dir).unwrap_or_else(|why| {
         log::say(&format!(
             "issue: git did not say what it ignores in {dir}: {why}"
@@ -845,7 +845,7 @@ fn unread(dir: &Directory) -> Vec<String> {
         .collect()
 }
 
-fn ignored(dir: &Directory) -> Result<Vec<u8>, String> {
+fn ignored(dir: &Dir) -> Result<Vec<u8>, String> {
     let mut git = git::Git::at(dir.as_str(), "ls-files");
     git.args([
         "-z",
@@ -941,7 +941,7 @@ mod tests {
     use super::*;
 
     fn filing() -> Filing {
-        let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
+        let dir = Dir::parse("/w/lune/main").unwrap();
         Filing::new(dir, on("o/lune"), " a red button ").unwrap()
     }
 
@@ -1203,7 +1203,7 @@ mod tests {
 
     #[test]
     fn nothing_said_is_no_issue() {
-        let dir = || Directory::parse("/w".to_owned()).unwrap();
+        let dir = || Dir::parse("/w").unwrap();
         let blank = Filing::new(dir(), on("o/n"), " \n ");
         assert_eq!(blank, Err("words: nothing said".to_owned()));
         let asked = filing().asked(None);
@@ -1411,10 +1411,7 @@ mod tests {
         let real = bare.path().canonicalize().unwrap().display().to_string();
         git::scratch(&real, &["init", "--quiet", "--bare"]).unwrap();
         let all = denied(&format!("{real}/"));
-        assert!(
-            unread(&Directory::parse(real).unwrap()).contains(&all),
-            "{all}"
-        );
+        assert!(unread(&Dir::parse(&real).unwrap()).contains(&all), "{all}");
         let file = settings(&["Read(//w/n/.env)".to_owned()]).unwrap();
         let written: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
         assert_eq!(

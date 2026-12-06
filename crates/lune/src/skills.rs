@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use luned::Directory;
+use lune_domain::projects::Dir;
 pub use luned::skills::{Name, NameRef, Runs, Skill};
 
 use crate::agents::Harness;
@@ -44,18 +44,13 @@ impl std::fmt::Display for AskId {
     }
 }
 
-pub fn read(
-    luned: &Path,
-    on: &Machine,
-    dir: &Directory,
-    harness: Harness,
-) -> Result<Vec<Skill>, String> {
+pub fn read(luned: &Path, on: &Machine, dir: &Dir, harness: Harness) -> Result<Vec<Skill>, String> {
     Luned::at(luned, on, reach::ANSWER).and_then(|mut luned| luned.skills(dir, harness))
 }
 
 pub fn find(
     on: &Machine,
-    dir: &Directory,
+    dir: &Dir,
     harness: Harness,
     luned: &Path,
     events: &Events,
@@ -189,14 +184,14 @@ pub enum Listing<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Search {
-    dir: Directory,
+    dir: Dir,
     term: SingleLine<TERM_BYTES_MAX>,
     state: State,
 }
 
 impl Search {
     #[must_use]
-    pub fn new(dir: Directory, ask: AskId, agent: Harness) -> Self {
+    pub fn new(dir: Dir, ask: AskId, agent: Harness) -> Self {
         Search {
             dir,
             term: SingleLine::new(),
@@ -205,7 +200,7 @@ impl Search {
     }
 
     #[must_use]
-    pub fn dir(&self) -> &Directory {
+    pub fn dir(&self) -> &Dir {
         &self.dir
     }
 
@@ -405,11 +400,7 @@ mod tests {
     #[test]
     fn a_search_narrows_the_skills_to_the_best_match_first() {
         let first = AskId::first();
-        let mut search = Search::new(
-            Directory::parse("/w/lune".to_owned()).unwrap(),
-            first,
-            Harness::ClaudeCode,
-        );
+        let mut search = Search::new(Dir::parse("/w/lune").unwrap(), first, Harness::ClaudeCode);
         search.push('r');
         search.push('e');
         assert_eq!(search.count(), 0);
@@ -484,7 +475,7 @@ mod tests {
     #[test]
     fn search_bounds_typed_and_pasted_terms_to_term_bytes_max() {
         let mut search = Search::new(
-            Directory::parse("/w/lune".to_owned()).unwrap(),
+            Dir::parse("/w/lune").unwrap(),
             AskId::first(),
             Harness::ClaudeCode,
         );

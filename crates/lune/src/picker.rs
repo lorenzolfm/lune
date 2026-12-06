@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{self, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
+use lune_domain::projects::{self, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
 use lune_domain::rows::Unopened;
 use lune_protocol::said::Said;
 use ratatui::buffer::Buffer;
@@ -17,12 +17,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use luned::Destination;
 use luned::links::{Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::repositories::{self, GitHubRepository, Repository};
 use luned::screens::{self, ScreenDump};
 use luned::transcripts::SessionId;
-use luned::{Destination, Directory};
 
 use crate::actions::{self, Action, Domain, Pasted, Shortcut, Spec};
 use crate::agents;
@@ -352,7 +352,7 @@ pub enum Picked {
     Add {
         on: Machine,
         project: ProjectRow,
-        folder: Directory,
+        folder: Dir,
     },
     Make {
         on: Machine,
@@ -407,7 +407,7 @@ pub enum Heard {
     },
     Listed {
         on: Machine,
-        path: Directory,
+        path: Dir,
         listed: Result<String, String>,
     },
     Skills {
@@ -434,11 +434,11 @@ pub enum Ask {
     },
     List {
         on: Machine,
-        path: Directory,
+        path: Dir,
     },
     Skills {
         on: Machine,
-        dir: Directory,
+        dir: Dir,
         agent: agents::Harness,
         ask: skills::AskId,
     },
@@ -596,7 +596,7 @@ pub enum Key {
     Unopened {
         on: Machine,
         project: ProjectRow,
-        folder: Directory,
+        folder: Dir,
     },
     Machine {
         on: Machine,
@@ -1141,7 +1141,7 @@ impl Contents {
 
 type Looked = (Machine, ProjectId, Option<TerminalKey>);
 
-type Located = (Machine, Directory);
+type Located = (Machine, Dir);
 
 type Found = (Option<Used>, label::Named, Vec<String>, Key);
 
@@ -1909,7 +1909,7 @@ impl Picker {
     fn enqueue_skills(
         &mut self,
         on: Machine,
-        dir: Directory,
+        dir: Dir,
         agent: agents::Harness,
         ask: skills::AskId,
     ) {
@@ -3262,10 +3262,10 @@ impl Picker {
                 Mode::Browse(Browse::Projects) => {
                     match self.projects.selected().map(|row| &row.key) {
                         Some(ProjectKey::Housed { on, dir, .. }) => {
-                            Some(Preview::Dir((on.clone(), dir.into())))
+                            Some(Preview::Dir((on.clone(), dir.clone())))
                         }
                         Some(ProjectKey::Repository { on, repository, .. }) => {
-                            Some(Preview::Dir((on.clone(), repository.path().into())))
+                            Some(Preview::Dir((on.clone(), repository.path().clone())))
                         }
                         Some(ProjectKey::Folder { .. } | ProjectKey::GitHub { .. }) | None => None,
                     }
@@ -3853,16 +3853,10 @@ impl Picker {
                 };
                 match &row.key {
                     ProjectKey::Housed { on, dir, .. } => {
-                        self.draw_contents(buffer, area, row.shown(), on, &dir.into());
+                        self.draw_contents(buffer, area, row.shown(), on, dir);
                     }
                     ProjectKey::Repository { on, repository, .. } => {
-                        self.draw_contents(
-                            buffer,
-                            area,
-                            row.shown(),
-                            on,
-                            &repository.path().into(),
-                        );
+                        self.draw_contents(buffer, area, row.shown(), on, repository.path());
                     }
                     ProjectKey::Folder { on, folder } => {
                         let mut caption = vec![Span::raw(" ")];
@@ -4037,14 +4031,7 @@ impl Picker {
         cadence
     }
 
-    fn draw_contents(
-        &self,
-        buffer: &mut Buffer,
-        area: Rect,
-        name: &str,
-        on: &Machine,
-        path: &Directory,
-    ) {
+    fn draw_contents(&self, buffer: &mut Buffer, area: Rect, name: &str, on: &Machine, path: &Dir) {
         let inner = usize::from(area.width.saturating_sub(2));
         let grey = Style::new().fg(moonlight::MUTE);
         let mut caption = vec![Span::raw(" ")];
@@ -4441,7 +4428,7 @@ fn unopened_found(on: &Machine, housed: &Housed, unopened: &projects::Dir) -> Fo
     let project = housed.project.listed().name().as_str();
     let name = label::Named::placed(project, unopened.last());
     let folder = sidebar::short_cwd(unopened.as_str());
-    let (row, at) = (housed.project.clone(), unopened.into());
+    let (row, at) = (housed.project.clone(), unopened.clone());
     let key = Key::Unopened {
         on: on.clone(),
         project: row,
@@ -4922,8 +4909,8 @@ mod tests {
         Runs { agents }
     }
 
-    fn directory(path: &str) -> Directory {
-        Directory::parse(path.to_owned()).unwrap()
+    fn directory(path: &str) -> Dir {
+        Dir::parse(path).unwrap()
     }
 
     fn repository(path: &str) -> Repository {

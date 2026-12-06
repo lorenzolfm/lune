@@ -22,9 +22,11 @@ mod tests {
     use crate::process::{self, AgentId, AgentPid};
     use crate::statuses::tests::decided;
     use crate::statuses::{ActiveStatus, Proof, ReportedAgent, RungUpdate};
+    use lune_domain::projects::Dir;
+
     use crate::topics::{Due, TopicKey, Topics, Wrote};
     use crate::transcripts::{Folder, Folders, RunsIn, SessionId, TranscriptHarness};
-    use crate::{Directory, agy, claude, pi, titles};
+    use crate::{agy, claude, pi, titles};
 
     const SESSION_ID: &str = "9c696c75-660f-4097-934f-e1cc290e4bd1";
 
@@ -239,7 +241,7 @@ mod tests {
             pid: AgentPid::new(2).unwrap(),
             harness,
             session_id: Said::new(id.to_owned()),
-            cwd: Directory::parse("/w".to_owned()).unwrap(),
+            cwd: Dir::parse("/w").unwrap(),
             status: decided(
                 reads,
                 ActiveStatus::Working,
@@ -414,7 +416,7 @@ mod tests {
                 .and_then(|word| Said::new(word.to_owned()));
             let sighting = Sighting {
                 session_id: Said::new(SESSION_ID.to_owned()),
-                cwd: Directory::parse("/w".to_owned()).unwrap(),
+                cwd: Dir::parse("/w").unwrap(),
                 started_at: Some(at),
                 name: None,
                 entrypoint,
@@ -451,7 +453,7 @@ mod tests {
         let codex_terminal = MuxTerminal::of(&server::Terminal {
             tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
-            cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
+            cwd: Some(Dir::parse("/w").unwrap()),
             title: String::new(),
             is: server::Is::Running {
                 root: AgentPid::new(100).unwrap(),

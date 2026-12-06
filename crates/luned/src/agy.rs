@@ -24,9 +24,11 @@ use crate::process::{self, AgentId};
 use crate::statuses::{
     self, ActiveStatus, BlockedReason, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX,
 };
+use lune_domain::projects::Dir;
+
+use crate::log;
 use crate::transcripts::Folder;
 use crate::watch::{self, Troubles};
-use crate::{Directory, log};
 
 const SCRIPT_BODY: &str = r#"if [ -n "$LUNE_AGY_TITLE_DEPTH" ]; then
     exit 0
@@ -144,7 +146,7 @@ struct Workspace {
 }
 
 struct Snapshot {
-    cwd: Directory,
+    cwd: Dir,
     session_id: Option<Said>,
     name: Option<Name>,
     status: Option<ActiveStatus>,
@@ -338,8 +340,8 @@ impl AgentFiles {
 }
 
 impl Payload {
-    fn cwd(&self) -> Option<Directory> {
-        let parse = |raw: &str| Directory::parse(raw.trim().to_owned()).ok();
+    fn cwd(&self) -> Option<Dir> {
+        let parse = |raw: &str| Dir::parse(raw.trim()).ok();
         self.cwd.as_deref().and_then(parse).or_else(|| {
             self.workspace
                 .as_ref()?

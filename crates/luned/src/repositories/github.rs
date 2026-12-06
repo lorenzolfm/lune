@@ -18,7 +18,7 @@ use wt::repo::Repo;
 
 use crate::git::{self, Git, NamedBranch, Symbolic};
 use crate::repositories::OWNED_FOLDER;
-use crate::{Directory, links, log, program};
+use crate::{links, log, program};
 
 pub const GITHUB_REPOSITORIES_MAX: usize = 1024;
 
@@ -440,7 +440,7 @@ pub(crate) fn found_github(kept_dirs: Result<&[Dir], &str>) -> Result<FoundGitHu
 pub(crate) fn clone_github(
     repository: &NameWithOwner,
     kept_dirs: &[Dir],
-) -> Result<Directory, CloneError> {
+) -> Result<Dir, CloneError> {
     assert!(
         kept_dirs.len() <= PROJECTS_MAX,
         "kept project directories stop at PROJECTS_MAX"
@@ -658,25 +658,25 @@ fn existing_clone_of(
     primary: Option<&CloneFolder>,
     with_owner: &CloneFolder,
     kept_dirs: &[Dir],
-) -> Option<String> {
+) -> Option<Dir> {
     let mut ssh_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut candidates = BTreeSet::new();
     if let Some(primary) = primary {
         let first = owned_root.join(primary.as_str());
         if first.is_dir()
-            && let Some(text) = first.to_str()
+            && let Some(dir) = first.to_str().and_then(|text| Dir::parse(text).ok())
         {
-            candidates.insert(text.to_owned());
+            candidates.insert(dir);
         }
     }
     let second = owned_root.join(with_owner.as_str());
     if second.is_dir()
-        && let Some(text) = second.to_str()
+        && let Some(dir) = second.to_str().and_then(|text| Dir::parse(text).ok())
     {
-        candidates.insert(text.to_owned());
+        candidates.insert(dir);
     }
     for dir in kept_dirs {
-        candidates.insert(dir.as_str().to_owned());
+        candidates.insert(dir.clone());
     }
     candidates
         .into_iter()
@@ -685,7 +685,7 @@ fn existing_clone_of(
 }
 
 fn directory_holds_repository(
-    dir: &str,
+    dir: &Dir,
     repository: &NameWithOwner,
     ssh_cache: &mut HashMap<String, Option<String>>,
 ) -> bool {
@@ -756,11 +756,11 @@ fn pick_publish_target(
                 return Err(CloneError::Failed(format!("{}: {error}", first.display())));
             }
             Ok(_) => {
-                if let Some(text) = first.to_str()
-                    && directory_holds_repository(text, repository, ssh_cache)
+                if let Some(dir) = first.to_str().and_then(|text| Dir::parse(text).ok())
+                    && directory_holds_repository(&dir, repository, ssh_cache)
                 {
                     return Err(CloneError::AlreadyCloned(format!(
-                        "{repository} is already cloned at {text}"
+                        "{repository} is already cloned at {dir}"
                     )));
                 }
             }
@@ -771,11 +771,11 @@ fn pick_publish_target(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(second),
         Err(error) => Err(CloneError::Failed(format!("{}: {error}", second.display()))),
         Ok(_) => {
-            if let Some(text) = second.to_str()
-                && directory_holds_repository(text, repository, ssh_cache)
+            if let Some(dir) = second.to_str().and_then(|text| Dir::parse(text).ok())
+                && directory_holds_repository(&dir, repository, ssh_cache)
             {
                 return Err(CloneError::AlreadyCloned(format!(
-                    "{repository} is already cloned at {text}"
+                    "{repository} is already cloned at {dir}"
                 )));
             }
             Err(CloneError::Failed(format!(
@@ -814,7 +814,7 @@ fn stage_bare_clone(
         !bare_str.starts_with('-'),
         "bare path never starts with a dash"
     );
-    let bare_dir = Directory::parse(bare_str.clone())?;
+    let bare_dir = Dir::parse(&bare_str)?;
 
     let clone_step = remaining_within(deadline, CLONE_DURATION_MAX, "gh repo clone")?;
     let mut gh = Command::new("gh");
@@ -890,11 +890,7 @@ fn stage_bare_clone(
     Ok(StagedBare { branch, empty })
 }
 
-fn finish_worktree(
-    container: &Path,
-    bare: &StagedBare,
-    deadline: Instant,
-) -> Result<Directory, String> {
+fn finish_worktree(container: &Path, bare: &StagedBare, deadline: Instant) -> Result<Dir, String> {
     assert!(
         container.is_dir(),
         "published container exists as a directory"
@@ -910,7 +906,7 @@ fn finish_worktree(
         .to_str()
         .ok_or_else(|| format!("{} is no UTF-8 path", bare_path.display()))?
         .to_owned();
-    let bare_dir = Directory::parse(bare_str)?;
+    let bare_dir = Dir::parse(&bare_str)?;
 
     maybe_init_wt(&container)?;
 
@@ -955,7 +951,7 @@ fn finish_worktree(
         "git worktree add created the target worktree directory"
     );
 
-    Directory::parse(worktree_dir)
+    Dir::parse(&worktree_dir)
 }
 
 fn repository_var_set() -> Option<&'static str> {
@@ -1210,10 +1206,10 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
     let mut dirs = BTreeSet::new();
     let mut unread = Vec::new();
     for dir in kept_dirs {
-        dirs.insert(dir.as_str().to_owned());
+        dirs.insert(dir.clone());
     }
     for repository in super::found().repositories {
-        dirs.insert(repository.path().as_str().to_owned());
+        dirs.insert(repository.path().clone());
     }
     if let Some(owned) = owned_root_dir() {
         let owned = Path::new(owned.as_str());
@@ -1237,8 +1233,10 @@ fn cloned_on_machine(kept_dirs: &[Dir], deadline: Instant) -> LocalClones {
                     }
                     match entry.file_type() {
                         Ok(kind) if kind.is_dir() => {
-                            if let Some(path) = entry.path().to_str() {
-                                dirs.insert(path.to_owned());
+                            if let Some(dir) =
+                                entry.path().to_str().and_then(|path| Dir::parse(path).ok())
+                            {
+                                dirs.insert(dir);
                             }
                         }
                         Ok(_) => {}

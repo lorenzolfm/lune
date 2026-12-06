@@ -1,8 +1,8 @@
-use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lune_domain::projects::Dir;
 use serde::Deserialize;
 
 use super::{ANSWER, ASKING, GITHUB, Link, MAKING, failure, remote, remotes, said, ssh_host};
@@ -38,7 +38,7 @@ struct Viewed {
     head_ref_oid: String,
 }
 
-pub(super) fn to_head(dir: &str, link: &Link, remote: Option<&str>) -> Result<(), String> {
+pub(super) fn to_head(dir: &Dir, link: &Link, remote: Option<&str>) -> Result<(), String> {
     let remote = match remote {
         Some(remote) => Some(remote.to_owned()),
         None => remote_of(dir, link)?,
@@ -61,13 +61,13 @@ pub(super) fn to_head(dir: &str, link: &Link, remote: Option<&str>) -> Result<()
             "it followed its upstream branch to {here}, and the head of {link} is {head}"
         ));
     }
-    if !Path::new(dir).is_dir() {
+    if !dir.as_path().is_dir() {
         return Err("the worktree moved, and where it went has no such directory".to_owned());
     }
     Ok(())
 }
 
-fn remote_of(dir: &str, link: &Link) -> Result<Option<String>, String> {
+fn remote_of(dir: &Dir, link: &Link) -> Result<Option<String>, String> {
     Ok(remotes(dir)?.and_then(|listed| remote(&listed, link, ssh_host)))
 }
 
@@ -90,12 +90,12 @@ fn viewed(link: &Link) -> Result<Viewed, String> {
     serde_json::from_slice(&said).map_err(|error| format!("gh pr view does not read: {error}"))
 }
 
-pub(crate) fn fetch(dir: &str, remote: &str, base: &str, limit: Duration) -> Result<(), String> {
+pub(crate) fn fetch(dir: &Dir, remote: &str, base: &str, limit: Duration) -> Result<(), String> {
     let refspec = format!("+refs/heads/{base}:refs/remotes/{remote}/{base}");
     raced(limit, |left| fetch_once(dir, remote, &refspec, left))
 }
 
-fn fetch_once(dir: &str, remote: &str, refspec: &str, limit: Duration) -> Result<Ran, String> {
+fn fetch_once(dir: &Dir, remote: &str, refspec: &str, limit: Duration) -> Result<Ran, String> {
     let mut git = Git::at(dir, "fetch");
     git.configured(&NOTHING_OF_THE_TREE)
         .saying_in_english()
@@ -189,22 +189,24 @@ fn trusting_no_tree(command: &mut Command) -> &mut Command {
     git::configured(command, &NOTHING_OF_THE_TREE)
 }
 
-fn here(dir: &str) -> Result<String, String> {
+fn here(dir: &Dir) -> Result<String, String> {
     let mut git = Git::at(dir, "rev-parse");
     git.args(["--verify", "HEAD"]);
     said(git.run(ANSWER)).ok_or_else(|| "git did not say what HEAD is".to_owned())
 }
 
-fn top(dir: &str) -> Result<String, String> {
+fn top(dir: &Dir) -> Result<Dir, String> {
     let mut git = Git::at(dir, "rev-parse");
     git.arg("--show-toplevel");
-    said(git.run(ANSWER)).ok_or_else(|| "git did not say where the worktree's top is".to_owned())
+    let top = said(git.run(ANSWER))
+        .ok_or_else(|| "git did not say where the worktree's top is".to_owned())?;
+    Dir::parse(&top)
 }
 
-fn follow(dir: &str) -> Result<(), String> {
+fn follow(dir: &Dir) -> Result<(), String> {
     let unrun = |why| format!("luned follow could not be run: {why}");
     let mut luned = Command::new(program::luned().map_err(unrun)?);
-    git::local(trusting_no_tree(&mut luned).args(["follow", dir]));
+    git::local(trusting_no_tree(&mut luned).args(["follow", dir.as_str()]));
     let ran = program::run_alone(&mut luned, MAKING)
         .map_err(|error| format!("luned follow could not be run: {error}"))?;
     match ran {
@@ -220,7 +222,7 @@ fn follow(dir: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
@@ -261,14 +263,14 @@ mod tests {
     #[test]
     fn a_fetch_that_loses_its_ref_to_another_fetch_fetches_again() {
         let raced_in = raced_repositories();
-        let work = raced_in.work.to_str().unwrap();
+        let work = Dir::parse(raced_in.work.to_str().unwrap()).unwrap();
         let lock = raced_in.work.join(".git/refs/remotes/origin/main.lock");
         fs::write(&lock, "").unwrap();
         let refspec = "+refs/heads/main:refs/remotes/origin/main";
         let mut fetches = 0;
         raced(MAKING, |left| {
             fetches += 1;
-            let ran = fetch_once(work, "origin", refspec, left);
+            let ran = fetch_once(&work, "origin", refspec, left);
             if fetches == 1 {
                 assert!(
                     locked_ref(ran.as_ref().unwrap()).is_some(),
@@ -289,12 +291,12 @@ mod tests {
     #[test]
     fn a_fetch_that_fails_for_another_reason_is_not_fetched_again() {
         let raced_in = raced_repositories();
-        let work = raced_in.work.to_str().unwrap();
+        let work = Dir::parse(raced_in.work.to_str().unwrap()).unwrap();
         let refspec = "+refs/heads/gone:refs/remotes/origin/gone";
         let mut fetches = 0;
         let failed = raced(MAKING, |left| {
             fetches += 1;
-            fetch_once(work, "origin", refspec, left)
+            fetch_once(&work, "origin", refspec, left)
         })
         .unwrap_err();
         assert_eq!(fetches, 1, "{failed}");
@@ -304,14 +306,14 @@ mod tests {
     #[test]
     fn a_ref_that_stays_locked_stops_the_fetch_after_the_last_race() {
         let raced_in = raced_repositories();
-        let work = raced_in.work.to_str().unwrap();
+        let work = Dir::parse(raced_in.work.to_str().unwrap()).unwrap();
         let lock = raced_in.work.join(".git/refs/remotes/origin/main.lock");
         fs::write(&lock, "").unwrap();
         let refspec = "+refs/heads/main:refs/remotes/origin/main";
         let mut fetches = 0;
         let failed = raced(MAKING, |left| {
             fetches += 1;
-            fetch_once(work, "origin", refspec, left)
+            fetch_once(&work, "origin", refspec, left)
         })
         .unwrap_err();
         assert_eq!(fetches, FETCH_RACES_MAX, "{failed}");
@@ -324,14 +326,14 @@ mod tests {
     #[test]
     fn a_locked_ref_with_too_little_time_left_is_not_fetched_again() {
         let raced_in = raced_repositories();
-        let work = raced_in.work.to_str().unwrap();
+        let work = Dir::parse(raced_in.work.to_str().unwrap()).unwrap();
         let lock = raced_in.work.join(".git/refs/remotes/origin/main.lock");
         fs::write(&lock, "").unwrap();
         let refspec = "+refs/heads/main:refs/remotes/origin/main";
         let mut fetches = 0;
         let failed = raced(FETCH_LEAST, |left| {
             fetches += 1;
-            fetch_once(work, "origin", refspec, left)
+            fetch_once(&work, "origin", refspec, left)
         })
         .unwrap_err();
         assert_eq!(fetches, 1, "{failed}");

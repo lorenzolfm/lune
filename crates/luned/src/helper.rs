@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 use clap::Subcommand;
+use lune_domain::projects::Dir;
 
 use crate::links::{self, Of};
 
@@ -57,16 +58,22 @@ pub enum Helper {
 }
 
 impl Helper {
+    #[must_use]
     pub fn run(self) -> ExitCode {
         let said = match self {
             Helper::Worktree {
                 repo,
                 moved_off,
                 of,
-            } => links::worktree_made(&repo, &of, moved_off).map(Some),
-            Helper::Follow { dir } => links::followed(&dir).map(|()| None),
-            Helper::FetchUpstream { dir, branch } => links::fetched_upstream(&dir, &branch)
-                .map(|found| Some(links::upstream_word(found).to_owned())),
+            } => Dir::parse(&repo)
+                .and_then(|repo| links::worktree_made(&repo, &of, moved_off).map(Some)),
+            Helper::Follow { dir } => {
+                Dir::parse(&dir).and_then(|dir| links::followed(&dir).map(|()| None))
+            }
+            Helper::FetchUpstream { dir, branch } => Dir::parse(&dir).and_then(|dir| {
+                links::fetched_upstream(&dir, &branch)
+                    .map(|found| Some(links::upstream_word(found).to_owned()))
+            }),
         };
         match said {
             Ok(said) => {

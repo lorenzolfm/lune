@@ -3,8 +3,9 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Component, Path, PathBuf};
 
+use lune_domain::projects::Dir;
 use luned::asks::{BEFORE_VAR, TURN_VAR, Turn};
-use luned::{Directory, prunes, var};
+use luned::{prunes, var};
 
 use crate::machines::Machine;
 use crate::terminate;
@@ -50,15 +51,18 @@ pub fn turn_here() -> Result<Option<Turn>, String> {
     Turn::read(var(TURN_VAR)?.as_deref(), var(BEFORE_VAR)?.as_deref())
 }
 
-pub fn directory(cwd: Option<&Path>) -> Result<Directory, String> {
+pub fn directory(cwd: Option<&Path>) -> Result<Dir, String> {
     let here = env::current_dir().map_err(|error| format!("no directory to look in: {error}"))?;
     let dir = plain(&cwd.map_or_else(|| here.clone(), |cwd| here.join(cwd)));
     if !dir.is_dir() {
         return Err(format!("{} is no directory", dir.display()));
     }
     let shown = dir.display().to_string();
-    let dir = dir.into_os_string().into_string();
-    Directory::parse(dir.map_err(|_| format!("{shown} is not UTF-8, as lune needs"))?)
+    let dir = dir
+        .into_os_string()
+        .into_string()
+        .map_err(|_| format!("{shown} is not UTF-8, as lune needs"))?;
+    Dir::parse(&dir)
 }
 
 fn plain(path: &Path) -> PathBuf {
@@ -91,6 +95,7 @@ mod tests {
         assert_eq!(named(app.join(".")), app_said);
         assert_eq!(named(app.join("./src/..")), app_said);
         assert_eq!(named(app.join("src/../../app/")), app_said);
-        assert_eq!(named(PathBuf::from("/../..")), "/");
+        assert_eq!(plain(Path::new("/../..")), Path::new("/"));
+        assert!(directory(Some(Path::new("/../.."))).is_err());
     }
 }

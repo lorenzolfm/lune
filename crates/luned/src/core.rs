@@ -23,7 +23,6 @@ use lune_protocol::watch::{HostVersion, LocalVersion};
 use prost::Message as _;
 use tokio::sync::oneshot;
 
-use crate::Directory;
 use crate::agent::{Agent, Scan, SeenAgent};
 use crate::api;
 use crate::claude;
@@ -76,10 +75,7 @@ impl Shown {
 
     #[must_use]
     pub fn listed(key: TerminalKey, listed: &server::Terminal) -> Shown {
-        let cwd = listed
-            .cwd
-            .as_ref()
-            .and_then(|cwd| Dir::parse(cwd.as_str()).ok());
+        let cwd = listed.cwd.clone();
         let titled = titles::titled(&listed.title);
         let program = match &listed.is {
             Is::Running { front, doing, .. } => Program::Running {
@@ -101,7 +97,7 @@ impl Shown {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MuxTerminal {
-    cwd: Option<Directory>,
+    cwd: Option<Dir>,
     root: AgentPid,
     front: Option<server::Foreground>,
     shell_idle: bool,
@@ -721,7 +717,7 @@ mod waiters {
 struct CachedProcess {
     id: AgentId,
     started_at: Option<SystemTime>,
-    cwd: Option<Directory>,
+    cwd: Option<Dir>,
 }
 
 struct Known {
@@ -898,7 +894,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.update_local();
                 assert!(known.statuses.contains_key(&dir));
                 assert!(known.statuses.len() <= FOLLOW_DIRS_MAX);
-                let log = why.filter(|_| changed).map(|why| why.said(dir.as_str()));
+                let log = why.filter(|_| changed).map(|why| why.said(&dir));
                 let _ = answer.send(GitStatusStored::Published {
                     version: known.versions.local(),
                     log,
@@ -1988,7 +1984,7 @@ fn resolve_osc_process(
     key: TerminalKey,
     terminal: &MuxTerminal,
     pid: AgentPid,
-) -> Option<(AgentId, Option<SystemTime>, Directory)> {
+) -> Option<(AgentId, Option<SystemTime>, Dir)> {
     let parsed_cwd = terminal.cwd.clone();
     if let Some(cached) = cache.get(&(key, pid)) {
         let cwd = parsed_cwd.or_else(|| cached.cwd.clone())?;
@@ -2014,9 +2010,9 @@ fn resolve_osc_process(
     Some((id, started_at, cwd))
 }
 
-fn process_cwd_or_trouble(pid: AgentPid, troubles: &mut Troubles) -> Option<Directory> {
+fn process_cwd_or_trouble(pid: AgentPid, troubles: &mut Troubles) -> Option<Dir> {
     match process::cwd(pid.get()) {
-        Ok(path) => Directory::parse(path.to_str()?.to_owned()).ok(),
+        Ok(path) => Dir::parse(path.to_str()?).ok(),
         Err(process::Unread::Gone) => None,
         Err(process::Unread::Failed(why)) => {
             troubles.say(format!("agent {pid}'s cwd is unread: {why}"));
@@ -2059,8 +2055,8 @@ mod tests {
             .collect()
     }
 
-    fn dir(path: &str) -> Directory {
-        Directory::parse(path.to_owned()).unwrap()
+    fn dir(path: &str) -> Dir {
+        Dir::parse(path).unwrap()
     }
 
     fn heard(written: &str) -> server::Terminal {
@@ -2158,7 +2154,7 @@ mod tests {
 
         let sighting = Sighting {
             session_id: Said::new("s1".to_owned()),
-            cwd: Directory::parse("/w".to_owned()).unwrap(),
+            cwd: Dir::parse("/w").unwrap(),
             started_at: Some(at(1)),
             name: None,
             entrypoint: Said::new("cli".to_owned()),
@@ -2466,7 +2462,7 @@ mod tests {
             let terminal = server::Terminal {
                 tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                 size: None,
-                cwd: Some(Directory::parse("/w".to_owned()).unwrap()),
+                cwd: Some(Dir::parse("/w").unwrap()),
                 title: String::new(),
                 is: Is::Running {
                     root: root_pid,
@@ -2514,7 +2510,7 @@ mod tests {
         let claim = |reads: Declared, proof: Proof| {
             let sighting = Sighting {
                 session_id: Said::new("s-301".to_owned()),
-                cwd: Directory::parse("/w".to_owned()).unwrap(),
+                cwd: Dir::parse("/w").unwrap(),
                 started_at: None,
                 name: None,
                 entrypoint: Said::new("cli".to_owned()),
@@ -2621,7 +2617,7 @@ mod tests {
             };
             let sighting = Sighting {
                 session_id: Said::new(format!("s-{}", id.pid())),
-                cwd: Directory::parse("/w".to_owned()).unwrap(),
+                cwd: Dir::parse("/w").unwrap(),
                 started_at: Some(at(started)),
                 name: None,
                 entrypoint: Said::new(entrypoint.to_owned()),
@@ -2740,7 +2736,7 @@ mod tests {
             let term = key(index);
             let sighting = Sighting {
                 session_id: Said::new(format!("s-{index}")),
-                cwd: Directory::parse("/w".to_owned()).unwrap(),
+                cwd: Dir::parse("/w").unwrap(),
                 started_at: Some(at),
                 name: None,
                 entrypoint: Said::new("cli".to_owned()),
@@ -2832,7 +2828,7 @@ mod tests {
             projects: wake(),
         })
         .unwrap();
-        let make_terminal = |id: u32, cwd: Option<Directory>| {
+        let make_terminal = |id: u32, cwd: Option<Dir>| {
             let terminal = server::Terminal {
                 tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                 size: None,
@@ -2851,7 +2847,6 @@ mod tests {
         let terminals = BTreeMap::from([
             make_terminal(1, Some(dir("/w/repo"))),
             make_terminal(2, None),
-            make_terminal(3, Some(dir("/"))),
             (
                 ViewId::of(4).unwrap(),
                 Located::Shown(Shown::unlisted(key(4))),

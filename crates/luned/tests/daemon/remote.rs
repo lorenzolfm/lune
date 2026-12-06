@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::projects::Dir;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::UsedPermille;
 use lune_protocol::watch::{HostVersion, WatchedAfter, WatchedLocalAfter};
@@ -32,7 +33,7 @@ use luned::links::{
     self, At, Link, Pasted, Progress, Readied, Ready, Telling, Unready, Wanted, Work,
 };
 use luned::transcripts::SessionId;
-use luned::{ALONE, Daemon, Directory, KEPT, SWEEP, release};
+use luned::{ALONE, Daemon, KEPT, SWEEP, release};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status};
@@ -840,7 +841,7 @@ fn what_each_ssh_to_a_machine_says_again_is_said_once() {
 pub fn skills_on(on: Option<On>) -> ListSkillsRequest {
     ListSkillsRequest {
         on,
-        dir: "/".to_owned(),
+        dir: "/tmp".to_owned(),
         harness: Some(api::Harness::Pi.into()),
     }
 }
@@ -2947,8 +2948,8 @@ fn pasted_here(host: &Host, pasted: &Pasted) -> Result<Ready<usize>, Status> {
     })
 }
 
-fn absolute(path: &str) -> Directory {
-    Directory::parse(path.to_owned()).unwrap()
+fn absolute(path: &str) -> Dir {
+    Dir::parse(path).unwrap()
 }
 
 fn view_in(dir: &Path) -> links::Worked {
@@ -3543,7 +3544,7 @@ fn a_file_pasted_on_another_machine_s_row_is_read_and_made_there() {
     runtime.block_on(async {
         let mut daemon = luned::connect(&folder, PATIENT).await.unwrap();
         let file = |path: &str, from: Option<&str>| {
-            let from = from.map(|from| Directory::parse(from.to_owned()).unwrap());
+            let from = from.map(|from| Dir::parse(from).unwrap());
             Work::File(links::File::parse(path, from).unwrap())
         };
         let worked = |dir: &str| links::Worked {

@@ -384,8 +384,9 @@ mod tests {
     use lune_domain::agent::OscReads;
     use lune_protocol::said::Said;
 
+    use lune_domain::projects::Dir;
+
     use super::*;
-    use crate::Directory;
     use crate::process::AgentPid;
     use crate::statuses::ActiveStatus;
     use crate::statuses::tests::decided;
@@ -596,7 +597,7 @@ mod tests {
             pid: AgentPid::new(std::process::id()).unwrap(),
             harness,
             session_id: None,
-            cwd: Directory::parse("/w".to_owned()).unwrap(),
+            cwd: Dir::parse("/w").unwrap(),
             status: decided(
                 OscReads::of(Harness::Codex).declared(),
                 ActiveStatus::Working,

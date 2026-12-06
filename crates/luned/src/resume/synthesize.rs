@@ -295,9 +295,10 @@ mod tests {
     use lune_domain::projects::{Id, Projects};
     use lune_protocol::said::Said;
 
+    use lune_domain::projects::Dir;
+
     use super::super::config::parse_config_toml;
     use super::*;
-    use crate::Directory;
     use crate::process::AgentId;
     use crate::statuses::Statuses;
 
@@ -428,7 +429,7 @@ mod tests {
             pid: agent_pid,
             harness: Harness::ClaudeCode,
             session_id: Some(Said::new("015d3962-6f9e-45c3-92bc-c7cef5068215".to_owned()).unwrap()),
-            cwd: Directory::parse("/tmp".to_owned()).unwrap(),
+            cwd: Dir::parse("/tmp").unwrap(),
             status: Statuses::default().decide(&identity),
             started_at: None,
             name: None,

@@ -26,9 +26,11 @@ use crate::process::{self, AgentId};
 use crate::statuses::{
     ActiveStatus, BlockedReason, Proof, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX,
 };
+use lune_domain::projects::Dir;
+
+use crate::log;
 use crate::transcripts::{Folder, TranscriptFile};
 use crate::watch::{self, Troubles};
-use crate::{Directory, log};
 
 const EXTENSION: &str = include_str!("pi/lune.ts");
 
@@ -59,7 +61,7 @@ struct RawFile {
     #[serde(deserialize_with = "nonempty")]
     session_id: Said,
     #[serde(deserialize_with = "absolute")]
-    cwd: Directory,
+    cwd: Dir,
     status: String,
     status_message: Option<String>,
     status_since: u64,
@@ -205,7 +207,7 @@ fn project_phase(phase: &RawPhase, prompt_open: bool) -> io::Result<PiStatus> {
 
 struct File {
     session_id: Said,
-    cwd: Directory,
+    cwd: Dir,
     status: PiStatus,
     status_since: SystemTime,
     proc_start: Option<process::Start>,
@@ -557,7 +559,8 @@ mod tests {
         DATED_LATE, EXTENSION, File, NAME_BYTES_MAX, PiStatus, RawFile, RawPhase, RawResting,
         dated_since,
     };
-    use crate::Directory;
+    use lune_domain::projects::Dir;
+
     use crate::statuses::ActiveStatus;
 
     #[test]
@@ -631,7 +634,7 @@ mod tests {
     fn pi_file_validates_proc_start_status_and_phase_projection() {
         let base = |status: &str, proc_start: Option<&str>| RawFile {
             session_id: Said::new("s1".to_owned()).unwrap(),
-            cwd: Directory::parse("/w".to_owned()).unwrap(),
+            cwd: Dir::parse("/w").unwrap(),
             status: status.to_owned(),
             status_message: None,
             status_since: 1_000,

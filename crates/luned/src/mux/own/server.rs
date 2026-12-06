@@ -36,9 +36,11 @@ use super::in_no_terminal;
 use crate::changes::Unchanged;
 use crate::client::Within;
 use crate::mux::{Failure, Runs};
+use lune_domain::projects::Dir;
+
 use crate::process::{self, AgentPid, Exit, ReadyLine, ReadyPrefix};
 use crate::watch::{FolderNames, FolderWatch};
-use crate::{Directory, folder, log, release, tasks};
+use crate::{folder, log, release, tasks};
 
 pub const SOCKET: &str = "mux.sock";
 
@@ -822,7 +824,7 @@ fn mine(stream: UnixStream) -> io::Result<(UnixStream, Option<Pid>)> {
     Ok((stream, peer.pid().and_then(Pid::from_raw)))
 }
 
-fn opens(cwd: &Directory, runs: Runs<'_>) -> api::Opens {
+fn opens(cwd: &Dir, runs: Runs<'_>) -> api::Opens {
     let cwd = cwd.as_str().to_owned();
     let launch = match runs {
         Runs::Shell(shell) => api::opens::Launch::Direct(api::opens::Direct {
@@ -955,7 +957,7 @@ pub struct TerminalsListed {
 pub struct Terminal {
     pub tag: Tag,
     pub size: Option<Size>,
-    pub cwd: Option<Directory>,
+    pub cwd: Option<Dir>,
     pub title: String,
     pub is: Is,
 }
@@ -1022,11 +1024,15 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
         .transpose()
         .map_err(|why| format!("terminal {}'s size: {why}", key.id))?;
     let mut warnings = Vec::new();
-    let cwd = match Directory::parse(terminal.cwd) {
-        Ok(cwd) => Some(cwd),
-        Err(why) => {
-            warnings.push(format!("terminal {}'s cwd: {why}", key.id));
-            None
+    let cwd = if terminal.cwd == "/" {
+        None
+    } else {
+        match Dir::parse(&terminal.cwd) {
+            Ok(cwd) => Some(cwd),
+            Err(why) => {
+                warnings.push(format!("terminal {}'s cwd: {why}", key.id));
+                None
+            }
         }
     };
     let is = match terminal.program {
@@ -1112,7 +1118,7 @@ pub struct Terminals;
 impl Terminals {
     pub fn made(
         &self,
-        cwd: &Directory,
+        cwd: &Dir,
         runs: Runs<'_>,
         tag: Tag,
         size: Size,
@@ -2004,14 +2010,24 @@ mod tests {
             terminal(2, ""),
             terminal(3, "relative"),
             terminal(4, "/bad\0cwd"),
+            terminal(5, "/w/lune"),
         ]);
         assert_eq!(unread, Vec::<String>::new());
         assert_eq!(unsaid.len(), 3, "{unsaid:?}");
         let cwds: Vec<(u32, Option<&str>)> = terminals
             .iter()
-            .map(|(key, terminal)| (key.id.get(), terminal.cwd.as_ref().map(Directory::as_str)))
+            .map(|(key, terminal)| (key.id.get(), terminal.cwd.as_ref().map(Dir::as_str)))
             .collect();
-        assert_eq!(cwds, [(1, Some("/")), (2, None), (3, None), (4, None)]);
+        assert_eq!(
+            cwds,
+            [
+                (1, None),
+                (2, None),
+                (3, None),
+                (4, None),
+                (5, Some("/w/lune")),
+            ]
+        );
     }
 
     #[test]
