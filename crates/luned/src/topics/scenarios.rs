@@ -461,15 +461,12 @@ mod tests {
                 }),
                 doing: None,
                 resumes: None,
-                statuses: ProgramStatuses {
-                    root: Some(ProgramStatus {
-                        phase: ProgramPhase::Working { progress: None },
-                        app: Some(AppName::parse("codex").unwrap()),
-                        title: None,
-                        at: None,
-                    }),
-                    children: Vec::new(),
-                },
+                statuses: ProgramStatuses::with_root(ProgramStatus {
+                    phase: ProgramPhase::Working { progress: None },
+                    app: Some(AppName::parse("codex").unwrap()),
+                    title: None,
+                    at: None,
+                }),
             },
         })
         .unwrap();

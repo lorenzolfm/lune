@@ -182,7 +182,6 @@ impl Screen {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
 
     use libghostty_vt::key::{Action, Key};
 
@@ -190,9 +189,7 @@ mod tests {
     use crate::asked::Size;
 
     fn screen() -> Screen {
-        let columns = NonZeroU16::new(10).unwrap();
-        let rows = NonZeroU16::new(4).unwrap();
-        Screen::new(Size { columns, rows }, 0).unwrap()
+        Screen::new(Size::new(10, 4).unwrap(), 0).unwrap()
     }
 
     fn answered(screen: &mut Screen, bytes: &[u8]) -> Vec<u8> {

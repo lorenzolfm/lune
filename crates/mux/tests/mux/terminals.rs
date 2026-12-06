@@ -432,6 +432,7 @@ fn a_held_terminal_says_how_its_program_ended_and_a_closing_one_leaves() {
         let closes = new_terminal(&mut mux, closes, b"closes", size(20, 4)).await;
         let ended = Some(api::terminal::Program::Ended(api::Exit {
             how: Some(api::exit::How::Code(3)),
+            statuses: None,
         }));
         watched_until(&mut watch, "the held program ended with 3", |listing| {
             terminal(listing, &held).is_some_and(|terminal| terminal.program == ended)

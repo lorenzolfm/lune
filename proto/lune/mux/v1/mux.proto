@@ -174,6 +174,9 @@ message Terminal {
     Running runs = 6;
     Exit ended = 7;
   }
+  // Legacy mirror of `runs.statuses` / `ended.statuses` kept during rollout so
+  // older clients continue reading statuses; new readers prefer the
+  // variant-scoped fields on `Running` and `Exit`.
   ProgramStatuses statuses = 8;
   reserved 9;
   reserved "tty";
@@ -230,6 +233,26 @@ message ChildProgramStatus {
   ProgramStatus status = 2;
 }
 
+message EndedProgramStatuses {
+  EndedProgramStatus root = 1;
+  repeated EndedChildProgramStatus children = 2;
+}
+
+message EndedProgramStatus {
+  oneof phase {
+    ProgramStatusDone done = 1;
+    ProgramStatusError error = 2;
+  }
+  optional string app = 3;
+  optional string title = 4;
+  google.protobuf.Timestamp at = 5;
+}
+
+message EndedChildProgramStatus {
+  string id = 1;
+  EndedProgramStatus status = 2;
+}
+
 message ProgramStatusIdle {}
 
 message ProgramStatusWorking {
@@ -261,6 +284,7 @@ message Running {
   Foreground foreground = 2;
   Ran ran = 3;
   optional TerminalResumes resumes = 4;
+  ProgramStatuses statuses = 5;
 }
 
 message Foreground {
@@ -314,6 +338,7 @@ message Exit {
     int32 code = 1;
     int32 signal = 2;
   }
+  EndedProgramStatuses statuses = 3;
 }
 
 message Size {

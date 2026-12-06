@@ -215,10 +215,8 @@ impl ProgramStatuses {
         if changed {
             self.bump_version();
         }
-        EndedProgramStatuses {
-            root: ended_root,
-            children: ended_children,
-        }
+        EndedProgramStatuses::new(ended_root, ended_children)
+            .expect("tracked children are bounded and have unique ids")
     }
 
     #[must_use]
@@ -242,7 +240,7 @@ impl ProgramStatuses {
                 },
             });
         }
-        Snapshot { root, children }
+        Snapshot::new(root, children).expect("tracked children are bounded and have unique ids")
     }
 
     fn bump_version(&mut self) {

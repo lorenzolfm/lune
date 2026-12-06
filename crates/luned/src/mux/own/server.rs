@@ -1032,6 +1032,7 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
     let is = match terminal.program {
         None => return Err(format!("terminal {} runs nothing it says", key.id)),
         Some(api::terminal::Program::Ended(exit)) => {
+            let ended_statuses = exit.statuses;
             let exit = match exit.how {
                 Some(api::exit::How::Code(code)) => lune_domain::flows::TerminalExit::Code(code),
                 Some(api::exit::How::Signal(signal)) => {
@@ -1039,9 +1040,10 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
                 }
                 None => lune_domain::flows::TerminalExit::Unknown,
             };
-            let (statuses, status_warnings) =
-                EndedProgramStatuses::of_mux(terminal.statuses, key.id.get())?;
-            assert!(statuses.children.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
+            let (statuses, status_warnings) = match ended_statuses {
+                Some(scoped) => EndedProgramStatuses::of_ended_mux(Some(scoped), key.id.get())?,
+                None => EndedProgramStatuses::of_mux(terminal.statuses, key.id.get())?,
+            };
             warnings.extend(status_warnings);
             Is::Ended { exit, statuses }
         }
@@ -1080,8 +1082,7 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
             let (resumes, resume_warnings) = TerminalResumes::of_mux(runs.resumes, key.id.get());
             warnings.extend(resume_warnings);
             let (statuses, status_warnings) =
-                ProgramStatuses::of_mux(terminal.statuses, key.id.get())?;
-            assert!(statuses.children.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
+                ProgramStatuses::of_mux(runs.statuses.or(terminal.statuses), key.id.get())?;
             warnings.extend(status_warnings);
             Is::Running {
                 root,
@@ -1921,6 +1922,7 @@ mod tests {
                 foreground: None,
                 ran,
                 resumes: None,
+                statuses: None,
             })),
             ..api::Terminal::default()
         });
@@ -2025,6 +2027,7 @@ mod tests {
             foreground: None,
             ran: None,
             resumes: None,
+            statuses: None,
         }));
         let working = |progress| api::ProgramStatus {
             phase: Some(Phase::Working(api::ProgramStatusWorking { progress })),
@@ -2103,14 +2106,49 @@ mod tests {
             panic!("expected running terminal");
         };
         assert!(statuses.root.is_some());
-        assert_eq!(statuses.children.len(), 1);
-        assert_eq!(statuses.children[0].id.as_str(), "good");
+        assert_eq!(statuses.children().len(), 1);
+        assert_eq!(statuses.children()[0].id.as_str(), "good");
         let Is::Ended { statuses, .. } = &terminals[1].is else {
             panic!("expected ended terminal");
         };
         assert_eq!(statuses.root, None);
         assert_eq!(unread.len(), 1, "{unread:?}");
         assert_eq!(unsaid.len(), 7, "{unsaid:?}");
+
+        let scoped_ended = api::Terminal {
+            key: Some(api::TerminalKey { id: 4, made_at }),
+            tag: b"t".to_vec(),
+            cwd: "/w".to_owned(),
+            program: Some(api::terminal::Program::Ended(api::Exit {
+                how: Some(api::exit::How::Code(0)),
+                statuses: Some(api::EndedProgramStatuses {
+                    root: Some(api::EndedProgramStatus {
+                        phase: Some(api::ended_program_status::Phase::Done(
+                            api::ProgramStatusDone {
+                                message: Some("finished".to_owned()),
+                            },
+                        )),
+                        app: Some("claude".to_owned()),
+                        title: None,
+                        at: None,
+                    }),
+                    children: Vec::new(),
+                }),
+            })),
+            // Legacy field carries an illegal active phase; scoped field takes precedence.
+            statuses: Some(api::ProgramStatuses {
+                root: Some(working(None)),
+                children: Vec::new(),
+            }),
+            ..api::Terminal::default()
+        };
+        let (scoped, scoped_unread, scoped_unsaid) = super::terminals(vec![scoped_ended]);
+        assert!(scoped_unread.is_empty(), "{scoped_unread:?}");
+        assert!(scoped_unsaid.is_empty(), "{scoped_unsaid:?}");
+        let Is::Ended { statuses, .. } = &scoped.values().next().unwrap().is else {
+            panic!("expected ended terminal");
+        };
+        assert!(statuses.root.is_some());
     }
 
     #[test]
@@ -2131,6 +2169,7 @@ mod tests {
                     chosen: None,
                     others: Vec::new(),
                 }),
+                statuses: None,
             })),
             ..api::Terminal::default()
         };
@@ -2191,6 +2230,7 @@ mod tests {
                 foreground,
                 ran: None,
                 resumes: None,
+                statuses: None,
             })),
             ..api::Terminal::default()
         });

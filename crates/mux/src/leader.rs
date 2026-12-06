@@ -191,7 +191,6 @@ impl Drop for Unreaped {
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
-    use std::num::NonZeroU16;
 
     use lune_waits::{Began, eventually};
 
@@ -201,9 +200,7 @@ mod tests {
     use crate::pty::Pty;
 
     fn led(script: &str) -> (Led, String) {
-        let columns = NonZeroU16::new(80).unwrap();
-        let rows = NonZeroU16::new(24).unwrap();
-        let pty = Pty::opened(Size { columns, rows }).unwrap();
+        let pty = Pty::opened(Size::new(80, 24).unwrap()).unwrap();
         let spec = SpawnSpec {
             cwd: AbsoluteCwd::of_path("/".to_owned()).unwrap(),
             program: "/bin/sh".to_owned(),

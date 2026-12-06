@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,11 +18,14 @@ use tonic::{Code, Status};
 
 use super::model::Terminal;
 use super::{
-    Asker, CLIENTS_MAX, Ending, FinalMeta, Listed, MetaUpdate, Mux, Reserved, TERMINALS_MAX,
+    AfterExit, Asker, CLIENTS_MAX, Ending, FinalMeta, Listed, MetaUpdate, Mux, Reserved,
+    TERMINALS_MAX,
 };
 use crate::api;
-use crate::asked::{AbsoluteCwd, Colours, Ends, Greeting, SHOWN_MAX, Size, Tag, TerminalKey};
-use crate::id::{ClientId, TerminalId};
+use crate::asked::{
+    AbsoluteCwd, Colours, Ends, Greeting, SHOWN_MAX, ShownKeys, Size, Tag, TerminalKey,
+};
+use crate::id::{Arrival, ClientId, TerminalId};
 use crate::looker::Foreground;
 use crate::process::{self, ProcessId};
 use crate::program_status::{
@@ -248,7 +250,7 @@ enum OracleSlot {
 struct OracleViewer {
     colours: Colours,
     runs_in: Option<TerminalKey>,
-    shows: BTreeMap<TerminalKey, u64>,
+    shows: BTreeMap<TerminalKey, Arrival>,
     going: ViewerGoing,
     let_go: oneshot::Receiver<()>,
     expected_closed: Vec<TerminalKey>,
@@ -264,7 +266,7 @@ struct Harness {
     empty: OracleEmpty,
     last_terminal: Option<TerminalId>,
     last_client: Option<ClientId>,
-    came: u64,
+    last_arrival: Option<Arrival>,
     slots: BTreeMap<TerminalId, OracleSlot>,
     viewers: BTreeMap<ClientId, OracleViewer>,
     in_flight: BTreeMap<TerminalKey, Reserved>,
@@ -293,7 +295,7 @@ impl Harness {
             empty: OracleEmpty::Waits,
             last_terminal: None,
             last_client: None,
-            came: 0,
+            last_arrival: None,
             slots: BTreeMap::new(),
             viewers: BTreeMap::new(),
             in_flight: BTreeMap::new(),
@@ -362,7 +364,7 @@ impl Harness {
     }
 
     fn register_reserved(&mut self, reserved: &Reserved) -> TerminalKey {
-        let key = reserved.key;
+        let key = reserved.key();
         if let Some(last) = self.last_terminal {
             assert!(key.id > last, "reserved terminal ids strictly increase");
         }
@@ -375,7 +377,7 @@ impl Harness {
     }
 
     fn record_in_flight(&mut self, key: TerminalKey, reserved: Reserved) {
-        assert_eq!(reserved.key, key);
+        assert_eq!(reserved.key(), key);
         let previous_in_flight = self.in_flight.insert(key, reserved);
         assert!(
             previous_in_flight.is_none(),
@@ -395,14 +397,8 @@ impl Harness {
         pid
     }
 
-    fn next_came(&mut self) -> u64 {
-        let next = self
-            .came
-            .checked_add(1)
-            .expect("oracle viewer arrivals last");
-        assert!(next > self.came, "oracle viewer arrival strictly increases");
-        self.came = next;
-        next
+    fn next_arrival(&mut self) -> Arrival {
+        Arrival::next(&mut self.last_arrival)
     }
 
     fn placed_keys(&self) -> Vec<TerminalKey> {
@@ -531,23 +527,25 @@ impl Harness {
             );
             return;
         }
-        let reserved = result.expect("reserve succeeds within TERMINALS_MAX");
+        let (reserved, asker) = result.expect("reserve succeeds within TERMINALS_MAX");
         let key = self.register_reserved(&reserved);
         if rng.next_usize(3) != 0 {
-            let asker = reserved.asker();
             self.record_asker(key, asker);
+        } else {
+            assert_eq!(asker.answered(), key);
         }
         self.record_in_flight(key, reserved);
     }
 
     fn place_reserved(&mut self, reserved: Reserved, ends: Ends, rng: &mut Rng) -> bool {
-        let key = reserved.key;
+        let key = reserved.key();
         let tag = fuzz_tag(rng);
         let size = fuzz_size(rng);
         let cwd = fuzz_cwd(rng);
         let pid = self.next_process_id();
-        let (handle, placing, stand_in) = self.wake.terminal(size);
-        let terminal = Terminal::running(key, tag.clone(), size, cwd.clone(), pid, ends, handle);
+        let (control, placing, stand_in) = self.wake.terminal(size);
+        let terminal =
+            Terminal::running(key.made, tag.clone(), size, cwd.clone(), pid, ends, control);
         let result = reserved.place(Ok((terminal, placing)));
         if self.ended.is_some() {
             assert_eq!(
@@ -832,28 +830,28 @@ impl Harness {
             title: (rng.next_usize(2) == 0).then(|| fuzz_title(rng)),
             cwd: (rng.next_usize(2) == 0).then(|| fuzz_cwd(rng)),
         };
-        let closed = self
+        let after = self
             .mux
             .ended(id, exit, statuses.clone(), final_meta.clone());
         if self.ended.is_some() {
-            assert!(closed);
+            assert_eq!(after, AfterExit::Closed);
             return;
         }
         let Some(OracleSlot::Placed(placed)) = self.slots.get_mut(&id) else {
-            assert!(closed);
+            assert_eq!(after, AfterExit::Closed);
             return;
         };
         match placed.program {
             OracleProgram::Runs {
                 ends: Ends::Closes, ..
             } => {
-                assert!(closed);
+                assert_eq!(after, AfterExit::Closed);
                 assert!(self.oracle_close(id));
             }
             OracleProgram::Runs {
                 ends: Ends::Holds, ..
             } => {
-                assert!(!closed);
+                assert_eq!(after, AfterExit::Holds);
                 if let Some(title) = final_meta.title {
                     placed.title = title;
                 }
@@ -863,7 +861,7 @@ impl Harness {
                 placed.program = OracleProgram::Ended { exit, statuses };
             }
             OracleProgram::Ended { .. } => {
-                assert!(!closed);
+                assert_eq!(after, AfterExit::Holds);
             }
         }
     }
@@ -927,8 +925,8 @@ impl Harness {
         {
             keys.insert(runs_in);
         }
-        assert!(keys.len() <= SHOWN_MAX);
-        let result = self.mux.show(client, &keys);
+        let shown_keys = ShownKeys::try_from_set(keys).expect("fuzz shown keys fit in SHOWN_MAX");
+        let result = self.mux.show(client, &shown_keys);
         if self.ended.is_some() {
             assert_eq!(
                 result.expect_err("ended mux refuses show").code(),
@@ -944,7 +942,7 @@ impl Harness {
             return;
         };
         if let Some(runs_in) = viewer.runs_in
-            && keys.contains(&runs_in)
+            && shown_keys.contains(&runs_in)
         {
             assert_eq!(
                 result
@@ -961,17 +959,17 @@ impl Harness {
         }
         let mut now = BTreeMap::new();
         let mut expected_gone = 0usize;
-        for key in &keys {
+        for &key in shown_keys.iter() {
             let placed = matches!(
                 self.slots.get(&key.id),
-                Some(OracleSlot::Placed(placed)) if placed.key == *key
+                Some(OracleSlot::Placed(placed)) if placed.key == key
             );
             if placed {
                 let came = existing_shows
-                    .get(key)
+                    .get(&key)
                     .copied()
-                    .unwrap_or_else(|| self.next_came());
-                now.insert(*key, came);
+                    .unwrap_or_else(|| self.next_arrival());
+                now.insert(key, came);
             } else {
                 expected_gone += 1;
             }
@@ -1010,12 +1008,12 @@ impl Harness {
             );
             return;
         }
-        let handle = result.expect("shown terminal accepts typed input");
+        let sender = result.expect("shown terminal accepts typed input");
         let Some(OracleSlot::Placed(placed)) = self.slots.get(&key.id) else {
             unreachable!("shown terminal is placed in oracle");
         };
         assert_eq!(placed.key, key);
-        assert!(placed.stand_in.matches_handle(&handle));
+        assert!(placed.stand_in.matches_sender(&sender));
     }
 
     fn op_terminal_lookup(&mut self, rng: &mut Rng) {
@@ -1025,8 +1023,8 @@ impl Harness {
             && let Some(OracleSlot::Placed(placed)) = self.slots.get(&key.id)
             && placed.key == key
         {
-            let handle = result.expect("placed terminal lookup succeeds");
-            assert!(placed.stand_in.matches_handle(&handle));
+            let sender = result.expect("placed terminal lookup succeeds");
+            assert!(placed.stand_in.matches_sender(&sender));
         } else {
             assert_eq!(
                 result.err().expect("missing terminal lookup fails").code(),
@@ -1091,19 +1089,24 @@ impl Harness {
                     statuses,
                     resumes,
                     ..
-                } => (
-                    api::terminal::Program::Runs(api::Running {
-                        pid: pid.get(),
-                        foreground: foreground.as_ref().map(Foreground::said),
-                        ran: ran.as_ref().map(Doing::to_mux),
-                        resumes: resumes.as_deref().map(TerminalResumes::to_mux),
-                    }),
-                    statuses.to_mux(),
-                ),
-                OracleProgram::Ended { exit, statuses } => (
-                    api::terminal::Program::Ended(exit.said()),
-                    statuses.to_mux(),
-                ),
+                } => {
+                    let said_statuses = statuses.to_mux();
+                    (
+                        api::terminal::Program::Runs(api::Running {
+                            pid: pid.get(),
+                            foreground: foreground.as_ref().map(Foreground::said),
+                            ran: ran.as_ref().map(Doing::to_mux),
+                            resumes: resumes.as_deref().map(TerminalResumes::to_mux),
+                            statuses: said_statuses.clone(),
+                        }),
+                        said_statuses,
+                    )
+                }
+                OracleProgram::Ended { exit, statuses } => {
+                    let mut ended = exit.said();
+                    ended.statuses = statuses.to_ended_mux();
+                    (api::terminal::Program::Ended(ended), statuses.to_mux())
+                }
             };
             terminals.push(api::Terminal {
                 key: Some(placed.key.said()),
@@ -1142,7 +1145,7 @@ impl Harness {
         assert_eq!(actual_listed, expected_listed);
         self.last_listed = actual_listed;
 
-        let mut expected_by_terminal: BTreeMap<TerminalKey, Vec<(ClientId, Colours, u64)>> =
+        let mut expected_by_terminal: BTreeMap<TerminalKey, Vec<(ClientId, Colours, Arrival)>> =
             BTreeMap::new();
         let mut seen_came = BTreeSet::new();
         for (&client, viewer) in &mut self.viewers {
@@ -1178,8 +1181,10 @@ impl Harness {
             viewer.expected_closed.clear();
 
             for (&key, &came) in &viewer.shows {
-                assert!(came > 0);
-                assert!(came <= self.came);
+                let last_arrival = self
+                    .last_arrival
+                    .expect("shown terminal has a last arrival");
+                assert!(came <= last_arrival);
                 assert!(
                     seen_came.insert(came),
                     "viewer arrival numbers are globally unique"
@@ -1198,7 +1203,7 @@ impl Harness {
             assert!(!placed.stand_in.is_closed());
             let wanted = placed.stand_in.wanted();
             assert_eq!(wanted.size, placed.size);
-            let actual_viewers: Vec<(ClientId, Colours, u64)> = wanted
+            let actual_viewers: Vec<(ClientId, Colours, Arrival)> = wanted
                 .viewers
                 .iter()
                 .map(|viewer| (viewer.client, viewer.colours, viewer.came))
@@ -1301,13 +1306,9 @@ fn synthetic_client(rng: &mut Rng) -> ClientId {
 }
 
 fn fuzz_size(rng: &mut Rng) -> Size {
-    let columns =
-        NonZeroU16::new(u16::try_from(rng.next_usize(160) + 1).expect("fuzz columns fit in u16"))
-            .expect("non-zero columns");
-    let rows =
-        NonZeroU16::new(u16::try_from(rng.next_usize(60) + 1).expect("fuzz rows fit in u16"))
-            .expect("non-zero rows");
-    Size { columns, rows }
+    let columns = u16::try_from(rng.next_usize(160) + 1).expect("fuzz columns fit in u16");
+    let rows = u16::try_from(rng.next_usize(60) + 1).expect("fuzz rows fit in u16");
+    Size::new(columns, rows).expect("fuzz size is within 1..=SIDE_MAX")
 }
 
 fn fuzz_tag(rng: &mut Rng) -> Tag {
@@ -1398,7 +1399,7 @@ fn fuzz_program_statuses(rng: &mut Rng) -> ProgramStatuses {
             status: make_status(rng),
         });
     }
-    ProgramStatuses { root, children }
+    ProgramStatuses::new(root, children).expect("fuzz program statuses are valid")
 }
 
 fn fuzz_ended_program_statuses(rng: &mut Rng) -> EndedProgramStatuses {
@@ -1428,7 +1429,7 @@ fn fuzz_ended_program_statuses(rng: &mut Rng) -> EndedProgramStatuses {
             status: make_ended(rng),
         });
     }
-    EndedProgramStatuses { root, children }
+    EndedProgramStatuses::new(root, children).expect("fuzz ended program statuses are valid")
 }
 
 fn fuzz_terminal_resumes(rng: &mut Rng) -> Option<TerminalResumes> {
@@ -1534,11 +1535,12 @@ fn drive_capacity(seed: u64, unreached: &Unreached) {
     for step in 0..TERMINALS_MAX {
         guard.step = step;
         guard.op = "capacity_fill_terminals";
-        let reserved = harness
+        let (reserved, asker) = harness
             .mux
             .reserve_terminal()
             .expect("reserve within TERMINALS_MAX");
         let key = harness.register_reserved(&reserved);
+        assert_eq!(asker.answered(), key);
         let place_now = rng.next_usize(4) != 0;
         if place_now {
             let placed = harness.place_reserved(reserved, Ends::Holds, &mut rng);
@@ -1586,24 +1588,28 @@ fn drive_capacity(seed: u64, unreached: &Unreached) {
     if let Some(runs_in) = runs_in
         && placed.contains(&runs_in)
     {
+        let with_self =
+            ShownKeys::try_from_set(placed.clone()).expect("placed terminals fit in SHOWN_MAX");
         assert_eq!(
             harness
                 .mux
-                .show(first_client, &placed)
+                .show(first_client, &with_self)
                 .expect_err("showing own runs_in terminal fails")
                 .code(),
             Code::FailedPrecondition
         );
         placed.remove(&runs_in);
     }
+    let shown_keys =
+        ShownKeys::try_from_set(placed.clone()).expect("placed terminals fit in SHOWN_MAX");
     let gone = harness
         .mux
-        .show(first_client, &placed)
+        .show(first_client, &shown_keys)
         .expect("showing all placed terminals succeeds");
     assert!(gone.is_empty());
     let mut shows = BTreeMap::new();
     for key in &placed {
-        let came = harness.next_came();
+        let came = harness.next_arrival();
         shows.insert(*key, came);
     }
     harness

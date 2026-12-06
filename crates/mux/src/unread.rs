@@ -137,16 +137,13 @@ impl Unread {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
 
     use super::*;
     use crate::asked::Size;
     use crate::screen::Screen;
 
     fn answers_to(asked: &[u8]) -> Answers {
-        let columns = NonZeroU16::new(80).unwrap();
-        let rows = NonZeroU16::new(24).unwrap();
-        let mut screen = Screen::new(Size { columns, rows }, 0).unwrap();
+        let mut screen = Screen::new(Size::new(80, 24).unwrap(), 0).unwrap();
         screen.write(asked).unwrap().answers
     }
 

@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,7 +9,8 @@ use tonic::Status;
 
 use crate::api;
 use crate::asked::{
-    AbsoluteCwd, Ends, Greeting, Launch, Opens, SHOWN_MAX, Size, SpawnSpec, Tag, TerminalKey,
+    AbsoluteCwd, Ends, Greeting, Launch, Opens, SHOWN_MAX, ShownKeys, Size, SpawnSpec, Tag,
+    TerminalKey,
 };
 use crate::id::{ClientId, TerminalId};
 use crate::leader::Leaders;
@@ -20,9 +20,9 @@ use crate::program_resume::ResumeToken;
 use crate::program_status::{EndedProgramStatuses, Snapshot as ProgramStatuses};
 use crate::pty::{self, Pty};
 use crate::resume_exec;
-use crate::terminal::{self, Exit, Handle, Placing, ViewerOut};
+use crate::terminal::{self, Exit, Placing, TerminalSender, ViewerOut};
 
-use model::{MetaMut, Model, Terminal, Terminals, Viewers};
+use model::{EndedOutcome, MetaMut, Model, Terminal};
 
 #[cfg(test)]
 mod fuzz;
@@ -41,6 +41,12 @@ pub enum MetaUpdate {
     Title(String),
     Cwd(AbsoluteCwd),
     Both { title: String, cwd: AbsoluteCwd },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterExit {
+    Closed,
+    Holds,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,31 +91,34 @@ impl Ending {
 #[must_use]
 struct Reserved {
     mux: Arc<Mux>,
-    key: TerminalKey,
+    key: Option<TerminalKey>,
 }
 
 impl Reserved {
+    fn key(&self) -> TerminalKey {
+        self.key.expect("active Reserved holds its TerminalKey")
+    }
+
     fn start(self, opens: &Opens, tag: Tag, size: Size) -> Result<TerminalKey, Status> {
-        let started = spawned(&self.mux, self.key, tag, opens, size);
+        let key = self.key();
+        let started = spawned(&self.mux, key, tag, opens, size);
         self.place(started)
     }
 
-    fn place(self, started: Result<(Terminal, Placing), Status>) -> Result<TerminalKey, Status> {
-        self.mux.change(|model| model.place(self.key, started))
-    }
-
-    fn asker(&self) -> Asker {
-        Asker {
-            mux: Arc::clone(&self.mux),
-            key: self.key,
-            waits: true,
-        }
+    fn place(
+        mut self,
+        started: Result<(Terminal, Placing), Status>,
+    ) -> Result<TerminalKey, Status> {
+        let key = self.key.take().expect("Reserved is placed at most once");
+        self.mux.change(|model| model.place(key, started))
     }
 }
 
 impl Drop for Reserved {
     fn drop(&mut self) {
-        self.mux.change(|model| model.unreserve(self.key.id));
+        if let Some(key) = self.key.take() {
+            self.mux.change(|model| model.unreserve(key.id));
+        }
     }
 }
 
@@ -181,7 +190,7 @@ impl Mux {
     fn change_viewers<T>(
         &self,
         when_ended: impl FnOnce(&Ending) -> T,
-        change: impl FnOnce(&Terminals, &mut Viewers) -> T,
+        change: impl FnOnce(&mut model::Holding) -> T,
     ) -> T {
         let mut model = self.model.lock();
         model.change_viewers(when_ended, change)
@@ -216,8 +225,7 @@ impl Mux {
         tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Status> {
-        let reserved = self.reserve_terminal()?;
-        let asker = reserved.asker();
+        let (reserved, asker) = self.reserve_terminal()?;
         let started = tokio::task::spawn_blocking(move || reserved.start(&opens, tag, size));
         let answer = started
             .await
@@ -231,12 +239,18 @@ impl Mux {
         Ok(key)
     }
 
-    fn reserve_terminal(self: &Arc<Mux>) -> Result<Reserved, Status> {
+    fn reserve_terminal(self: &Arc<Mux>) -> Result<(Reserved, Asker), Status> {
         let key = self.change(Model::reserve)?;
-        Ok(Reserved {
+        let reserved = Reserved {
+            mux: Arc::clone(self),
+            key: Some(key),
+        };
+        let asker = Asker {
             mux: Arc::clone(self),
             key,
-        })
+            waits: true,
+        };
+        Ok((reserved, asker))
     }
 
     pub fn close_terminal(&self, key: TerminalKey) -> Result<(), Status> {
@@ -260,8 +274,8 @@ impl Mux {
         self.change_terminal_meta(|model| model.terminal_mut(key), |meta| meta.set_tag(tag))
     }
 
-    pub fn terminal(&self, key: TerminalKey) -> Result<Handle, Status> {
-        Ok(self.model.lock().terminal(key)?.handle().clone())
+    pub fn terminal(&self, key: TerminalKey) -> Result<TerminalSender, Status> {
+        Ok(self.model.lock().terminal(key)?.sender())
     }
 
     pub fn view(
@@ -272,27 +286,23 @@ impl Mux {
     ) -> Result<ClientId, Status> {
         self.change_viewers(
             |ending| Err(model::ending_status(ending)),
-            |_, viewers| viewers.view(greeting, out, gone),
+            |holding| holding.view(greeting, out, gone),
         )
     }
 
-    pub fn show(
-        &self,
-        client: ClientId,
-        keys: &BTreeSet<TerminalKey>,
-    ) -> Result<Vec<Status>, Status> {
+    pub fn show(&self, client: ClientId, keys: &ShownKeys) -> Result<Vec<Status>, Status> {
         self.change_viewers(
             |_| Err(model::no_client(client)),
-            |terminals, viewers| viewers.show(terminals, client, keys),
+            |holding| holding.show(client, keys),
         )
     }
 
-    pub fn typed(&self, client: ClientId, terminal: TerminalKey) -> Result<Handle, Status> {
+    pub fn typed(&self, client: ClientId, terminal: TerminalKey) -> Result<TerminalSender, Status> {
         self.model.lock().typed(client, terminal)
     }
 
     pub fn unview(&self, client: ClientId) {
-        self.change_viewers(|_| {}, |_, viewers| viewers.unview(client));
+        self.change_viewers(|_| {}, |holding| holding.unview(client));
     }
 
     pub fn listing(&self) -> api::Listing {
@@ -325,7 +335,6 @@ impl Mux {
     }
 
     pub fn program_statuses(&self, terminal: TerminalId, statuses: ProgramStatuses) {
-        assert!(statuses.children.len() <= crate::program_status::RECORDS_MAX);
         let _ = self.change_terminal_meta(
             |model| model.terminal_of_id_mut(terminal).ok_or(()),
             |meta| meta.set_program_statuses(statuses),
@@ -345,20 +354,25 @@ impl Mux {
         exit: Exit,
         statuses: EndedProgramStatuses,
         final_meta: FinalMeta,
-    ) -> bool {
-        assert!(statuses.children.len() <= crate::program_status::RECORDS_MAX);
+    ) -> AfterExit {
         let mut model = self.model.lock();
-        let (closed, changed) = model.ended(terminal, exit, statuses, final_meta);
+        let outcome = model.ended(terminal, exit, statuses, final_meta);
+        let (after, changed) = match outcome {
+            EndedOutcome::Missing => (AfterExit::Closed, false),
+            EndedOutcome::Closed => (AfterExit::Closed, true),
+            EndedOutcome::Held => (AfterExit::Holds, true),
+            EndedOutcome::AlreadyEnded => (AfterExit::Holds, false),
+        };
         if changed {
             model.settle();
             self.publish(&model);
         }
-        closed
+        after
     }
 }
 
 mod model {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::time::SystemTime;
 
     use lune_protocol::made::Made;
@@ -374,43 +388,59 @@ mod model {
 
     use super::{CLIENTS_MAX, Ending, FinalMeta, Listed, TERMINALS_MAX};
     use crate::api;
-    use crate::asked::{AbsoluteCwd, Colours, Ends, Greeting, SHOWN_MAX, Size, Tag, TerminalKey};
-    use crate::id::{ClientId, TerminalId};
+    use crate::asked::{
+        AbsoluteCwd, Colours, Ends, Greeting, SHOWN_MAX, ShownKeys, Size, Tag, TerminalKey,
+    };
+    use crate::id::{Arrival, ClientId, TerminalId};
     use crate::looker::Foreground;
     use crate::process::ProcessId;
     use crate::program_status::{EndedProgramStatuses, Snapshot as ProgramStatuses};
-    use crate::terminal::{Exit, Handle, Placing, Viewer, ViewerOut, Wanted};
+    use crate::terminal::{
+        Exit, Placing, TerminalControl, TerminalSender, Viewer, ViewerOut, Wanted,
+    };
 
     pub(super) enum Model {
         Holds(Holding),
         Ended(Ending),
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum EndedOutcome {
+        Missing,
+        Closed,
+        Held,
+        AlreadyEnded,
+    }
+
+    /// Live mux state.
+    ///
+    /// Cross-map referential integrity (`Viewing::shows` keys reference currently
+    /// `Slot::Placed` terminals) cannot be expressed purely by Rust's borrow
+    /// checker across two `BTreeMap`s; it is enforced by routing all cross-map
+    /// mutations through `Holding` (`close`, `show`) and verified on every
+    /// mutation by `Holding::settle()` plus the seeded `mux::fuzz` oracle.
     #[derive(Default)]
     pub(super) struct Holding {
-        pub(super) terminals: Terminals,
-        pub(super) viewers: Viewers,
+        terminals: Terminals,
+        viewers: Viewers,
     }
 
     #[derive(Default)]
-    pub(super) struct Terminals {
+    struct Terminals {
         last: Option<TerminalId>,
-        slots: BTreeMap<TerminalId, Slot>,
-        empty: Empty,
+        slots: Slots,
     }
 
     #[derive(Default)]
-    pub(super) struct Viewers {
+    struct Viewers {
         last_client: Option<ClientId>,
-        came: u64,
+        last_arrival: Option<Arrival>,
         viewing: BTreeMap<ClientId, Viewing>,
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    enum Empty {
-        #[default]
-        Waits,
-        Ends,
+    enum PendingSlot {
+        Starting,
+        Abandoned,
     }
 
     enum Slot {
@@ -419,14 +449,214 @@ mod model {
         Placed(Box<Terminal>),
     }
 
+    /// Non-empty map of active terminal slots. Removing the last slot consumes
+    /// `ActiveSlots` and returns `None`, so `Model::Holds` can never remain live
+    /// with an ended first wait and zero slots.
+    struct ActiveSlots(BTreeMap<TerminalId, Slot>);
+
+    impl ActiveSlots {
+        fn from_placed(
+            pending: BTreeMap<TerminalId, PendingSlot>,
+            placed_id: TerminalId,
+            terminal: Box<Terminal>,
+        ) -> ActiveSlots {
+            let mut active: BTreeMap<TerminalId, Slot> = pending
+                .into_iter()
+                .map(|(id, slot)| {
+                    let slot = match slot {
+                        PendingSlot::Starting => Slot::Starting,
+                        PendingSlot::Abandoned => Slot::Abandoned,
+                    };
+                    (id, slot)
+                })
+                .collect();
+            let previous = active.insert(placed_id, Slot::Placed(terminal));
+            assert!(
+                matches!(previous, Some(Slot::Starting)),
+                "placed terminal {placed_id} transitions from Starting"
+            );
+            ActiveSlots(active)
+        }
+
+        fn try_from_pending(pending: BTreeMap<TerminalId, PendingSlot>) -> Option<ActiveSlots> {
+            if pending.is_empty() {
+                return None;
+            }
+            let active = pending
+                .into_iter()
+                .map(|(id, slot)| {
+                    let slot = match slot {
+                        PendingSlot::Starting => Slot::Starting,
+                        PendingSlot::Abandoned => Slot::Abandoned,
+                    };
+                    (id, slot)
+                })
+                .collect();
+            Some(ActiveSlots(active))
+        }
+
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn get(&self, id: TerminalId) -> Option<&Slot> {
+            self.0.get(&id)
+        }
+
+        fn get_mut(&mut self, id: TerminalId) -> Option<&mut Slot> {
+            self.0.get_mut(&id)
+        }
+
+        fn insert_starting(&mut self, id: TerminalId) {
+            let previous = self.0.insert(id, Slot::Starting);
+            assert!(previous.is_none(), "terminal {id} is new");
+        }
+
+        fn iter(&self) -> impl Iterator<Item = (&TerminalId, &Slot)> {
+            self.0.iter()
+        }
+
+        fn take_slot(mut self, id: TerminalId) -> (Option<Slot>, Option<ActiveSlots>) {
+            let removed = self.0.remove(&id);
+            let remaining = (!self.0.is_empty()).then_some(self);
+            (removed, remaining)
+        }
+
+        fn into_placed(self) -> impl Iterator<Item = Box<Terminal>> {
+            self.0.into_values().filter_map(|slot| match slot {
+                Slot::Placed(terminal) => Some(terminal),
+                Slot::Starting | Slot::Abandoned => None,
+            })
+        }
+    }
+
+    enum Slots {
+        WaitingFirst(BTreeMap<TerminalId, PendingSlot>),
+        Active(ActiveSlots),
+    }
+
+    impl Default for Slots {
+        fn default() -> Self {
+            Slots::WaitingFirst(BTreeMap::new())
+        }
+    }
+
+    impl Slots {
+        fn len(&self) -> usize {
+            match self {
+                Slots::WaitingFirst(pending) => pending.len(),
+                Slots::Active(active) => active.len(),
+            }
+        }
+
+        fn insert_starting(&mut self, id: TerminalId) {
+            match self {
+                Slots::WaitingFirst(pending) => {
+                    let previous = pending.insert(id, PendingSlot::Starting);
+                    assert!(previous.is_none(), "terminal {id} is new");
+                }
+                Slots::Active(active) => active.insert_starting(id),
+            }
+        }
+
+        fn end_first_wait(self) -> Option<Slots> {
+            match self {
+                Slots::WaitingFirst(pending) => {
+                    ActiveSlots::try_from_pending(pending).map(Slots::Active)
+                }
+                Slots::Active(active) => Some(Slots::Active(active)),
+            }
+        }
+
+        fn unreserve(self, id: TerminalId) -> Option<Slots> {
+            match self {
+                Slots::WaitingFirst(mut pending) => {
+                    pending.remove(&id);
+                    Some(Slots::WaitingFirst(pending))
+                }
+                Slots::Active(active) => match active.get(id) {
+                    Some(Slot::Starting | Slot::Abandoned) => {
+                        let (removed, remaining) = active.take_slot(id);
+                        assert!(matches!(removed, Some(Slot::Starting | Slot::Abandoned)));
+                        remaining.map(Slots::Active)
+                    }
+                    Some(Slot::Placed(_)) | None => Some(Slots::Active(active)),
+                },
+            }
+        }
+
+        fn remove_placed(self, id: TerminalId) -> (Option<Box<Terminal>>, Option<Slots>) {
+            match self {
+                Slots::WaitingFirst(pending) => (None, Some(Slots::WaitingFirst(pending))),
+                Slots::Active(active) => {
+                    if !matches!(active.get(id), Some(Slot::Placed(_))) {
+                        return (None, Some(Slots::Active(active)));
+                    }
+                    let (removed, remaining) = active.take_slot(id);
+                    let Some(Slot::Placed(terminal)) = removed else {
+                        unreachable!("checked placed slot above");
+                    };
+                    (Some(terminal), remaining.map(Slots::Active))
+                }
+            }
+        }
+
+        fn place(
+            self,
+            id: TerminalId,
+            terminal: Box<Terminal>,
+        ) -> Result<Slots, (Option<Slots>, Status)> {
+            match self {
+                Slots::WaitingFirst(mut pending) => {
+                    match pending.get(&id).expect("a reserved terminal has its slot") {
+                        PendingSlot::Starting => Ok(Slots::Active(ActiveSlots::from_placed(
+                            pending, id, terminal,
+                        ))),
+                        PendingSlot::Abandoned => {
+                            pending.remove(&id);
+                            Err((
+                                Some(Slots::WaitingFirst(pending)),
+                                Status::cancelled(format!(
+                                    "terminal {id}'s asker went before it was placed"
+                                )),
+                            ))
+                        }
+                    }
+                }
+                Slots::Active(mut active) => {
+                    match active
+                        .get_mut(id)
+                        .expect("a reserved terminal has its slot")
+                    {
+                        slot @ Slot::Starting => {
+                            *slot = Slot::Placed(terminal);
+                            Ok(Slots::Active(active))
+                        }
+                        Slot::Abandoned => {
+                            let (removed, remaining) = active.take_slot(id);
+                            assert!(matches!(removed, Some(Slot::Abandoned)));
+                            Err((
+                                remaining.map(Slots::Active),
+                                Status::cancelled(format!(
+                                    "terminal {id}'s asker went before it was placed"
+                                )),
+                            ))
+                        }
+                        Slot::Placed(_) => unreachable!("terminal {id} is placed once"),
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) struct Terminal {
-        key: TerminalKey,
+        made: Made,
         tag: Tag,
         size: Size,
         title: String,
         cwd: AbsoluteCwd,
         program: Program,
-        handle: Handle,
+        control: TerminalControl,
     }
 
     enum Program {
@@ -444,11 +674,67 @@ mod model {
         },
     }
 
+    /// Encapsulates a viewer's `runs_in` exclusion and bounded `shows` map so
+    /// `runs_in` can never be inserted into `shows` and `shows.len() <= SHOWN_MAX`.
+    struct ViewerShows {
+        runs_in: Option<TerminalKey>,
+        shows: BTreeMap<TerminalKey, Arrival>,
+    }
+
+    impl ViewerShows {
+        fn new(runs_in: Option<TerminalKey>) -> ViewerShows {
+            ViewerShows {
+                runs_in,
+                shows: BTreeMap::new(),
+            }
+        }
+
+        fn replace(
+            &mut self,
+            keys: &ShownKeys,
+            mut map_key: impl FnMut(TerminalKey, Option<Arrival>) -> Result<Arrival, Status>,
+        ) -> Result<Vec<Status>, Status> {
+            if let Some(runs_in) = self.runs_in
+                && keys.contains(&runs_in)
+            {
+                return Err(Status::failed_precondition(format!(
+                    "the viewer runs in terminal {}, and never shows itself",
+                    runs_in.id
+                )));
+            }
+            let mut now = BTreeMap::new();
+            let mut gone = Vec::new();
+            for &key in keys.iter() {
+                match map_key(key, self.shows.get(&key).copied()) {
+                    Ok(came) => {
+                        now.insert(key, came);
+                    }
+                    Err(refusal) => gone.push(refusal),
+                }
+            }
+            assert_eq!(now.len() + gone.len(), keys.len());
+            assert!(now.len() <= SHOWN_MAX);
+            self.shows = now;
+            Ok(gone)
+        }
+
+        fn remove(&mut self, key: &TerminalKey) -> bool {
+            self.shows.remove(key).is_some()
+        }
+
+        fn contains(&self, key: &TerminalKey) -> bool {
+            self.shows.contains_key(key)
+        }
+
+        fn iter(&self) -> impl Iterator<Item = (&TerminalKey, &Arrival)> {
+            self.shows.iter()
+        }
+    }
+
     struct Viewing {
         out: ViewerOut,
         colours: Colours,
-        runs_in: Option<TerminalKey>,
-        shows: BTreeMap<TerminalKey, u64>,
+        shows: ViewerShows,
         _gone: oneshot::Sender<()>,
     }
 
@@ -534,16 +820,16 @@ mod model {
 
     impl Terminal {
         pub(super) fn running(
-            key: TerminalKey,
+            made: Made,
             tag: Tag,
             size: Size,
             cwd: AbsoluteCwd,
             pid: ProcessId,
             ends: Ends,
-            handle: Handle,
+            control: TerminalControl,
         ) -> Terminal {
             Terminal {
-                key,
+                made,
                 tag,
                 size,
                 title: String::new(),
@@ -556,12 +842,12 @@ mod model {
                     statuses: ProgramStatuses::default(),
                     resumes: None,
                 },
-                handle,
+                control,
             }
         }
 
-        pub(super) fn handle(&self) -> &Handle {
-            &self.handle
+        pub(super) fn sender(&self) -> TerminalSender {
+            self.control.sender()
         }
 
         pub(super) fn set_size(&mut self, size: Size) -> bool {
@@ -572,7 +858,14 @@ mod model {
             true
         }
 
-        fn said(&self) -> api::Terminal {
+        fn key(&self, id: TerminalId) -> TerminalKey {
+            TerminalKey {
+                id,
+                made: self.made,
+            }
+        }
+
+        fn said(&self, id: TerminalId) -> api::Terminal {
             let (program, statuses) = match &self.program {
                 Program::Runs {
                     pid,
@@ -585,21 +878,24 @@ mod model {
                     let foreground = foreground.as_ref().map(Foreground::said);
                     let ran = ran.as_ref().map(Doing::to_mux);
                     let resumes = resumes.as_deref().map(TerminalResumes::to_mux);
+                    let said_statuses = statuses.to_mux();
                     let program = api::terminal::Program::Runs(api::Running {
                         pid: pid.get(),
                         foreground,
                         ran,
                         resumes,
+                        statuses: said_statuses.clone(),
                     });
-                    (program, statuses.to_mux())
+                    (program, said_statuses)
                 }
-                Program::Ended { exit, statuses } => (
-                    api::terminal::Program::Ended(exit.said()),
-                    statuses.to_mux(),
-                ),
+                Program::Ended { exit, statuses } => {
+                    let mut ended = exit.said();
+                    ended.statuses = statuses.to_ended_mux();
+                    (api::terminal::Program::Ended(ended), statuses.to_mux())
+                }
             };
             api::Terminal {
-                key: Some(self.key.said()),
+                key: Some(self.key(id).said()),
                 tag: self.tag.said(),
                 size: Some(self.size.said()),
                 title: self.title.clone(),
@@ -624,11 +920,11 @@ mod model {
         pub(super) fn change_viewers<T>(
             &mut self,
             when_ended: impl FnOnce(&Ending) -> T,
-            change: impl FnOnce(&Terminals, &mut Viewers) -> T,
+            change: impl FnOnce(&mut Holding) -> T,
         ) -> T {
             match self {
                 Model::Holds(holding) => {
-                    let changed = change(&holding.terminals, &mut holding.viewers);
+                    let changed = change(holding);
                     holding.settle();
                     changed
                 }
@@ -662,8 +958,7 @@ mod model {
             refuse_if_full(holding.terminals.slots.len(), TERMINALS_MAX, "terminals")?;
             let made = made_now()?;
             let id = TerminalId::next(&mut holding.terminals.last);
-            let was = holding.terminals.slots.insert(id, Slot::Starting);
-            assert!(was.is_none(), "terminal {id} is new");
+            holding.terminals.slots.insert_starting(id);
             assert!(holding.terminals.slots.len() <= TERMINALS_MAX);
             Ok(TerminalKey { id, made })
         }
@@ -673,43 +968,64 @@ mod model {
             key: TerminalKey,
             spawned: Result<(Terminal, Placing), Status>,
         ) -> Result<TerminalKey, Status> {
-            let (terminal, placing) = spawned?;
-            let holding = self.holding()?;
-            assert_eq!(terminal.key, key);
-            let slot = holding
-                .terminals
-                .slots
-                .get_mut(&key.id)
-                .expect("a reserved terminal has its slot");
-            match slot {
-                Slot::Starting => *slot = Slot::Placed(Box::new(terminal)),
-                Slot::Abandoned => {
-                    let id = key.id;
-                    let went = format!("terminal {id}'s asker went before it was placed");
-                    return Err(Status::cancelled(went));
+            let (terminal, placing) = match spawned {
+                Ok(started) => started,
+                Err(refusal) => {
+                    self.unreserve(key.id);
+                    return Err(refusal);
                 }
-                Slot::Placed(_) => unreachable!("terminal {} is placed once", key.id),
+            };
+            let holding = self.holding()?;
+            assert_eq!(terminal.made, key.made);
+            let slots = std::mem::take(&mut holding.terminals.slots);
+            match slots.place(key.id, Box::new(terminal)) {
+                Ok(next) => {
+                    holding.terminals.slots = next;
+                    placing.placed();
+                    Ok(key)
+                }
+                Err((Some(next), refusal)) => {
+                    holding.terminals.slots = next;
+                    Err(refusal)
+                }
+                Err((None, refusal)) => {
+                    *self = Model::Ended(Ending::Emptied);
+                    Err(refusal)
+                }
             }
-            holding.terminals.empty = Empty::Ends;
-            placing.placed();
-            Ok(key)
         }
 
         pub(super) fn abandon(&mut self, key: TerminalKey) {
             let Model::Holds(holding) = self else {
                 return;
             };
-            let Some(slot) = holding.terminals.slots.get_mut(&key.id) else {
-                return;
-            };
-            match slot {
-                Slot::Starting => *slot = Slot::Abandoned,
-                Slot::Abandoned => unreachable!("terminal {} is abandoned once", key.id),
-                Slot::Placed(placed) => {
-                    assert_eq!(placed.key, key, "terminal {} keeps its key", key.id);
-                    let closed = holding.close(key.id);
-                    assert!(closed, "placed terminal {} closes", key.id);
-                    self.end_if_empty();
+            match &mut holding.terminals.slots {
+                Slots::WaitingFirst(pending) => {
+                    let Some(slot) = pending.get_mut(&key.id) else {
+                        return;
+                    };
+                    match slot {
+                        PendingSlot::Starting => *slot = PendingSlot::Abandoned,
+                        PendingSlot::Abandoned => {
+                            unreachable!("terminal {} is abandoned once", key.id)
+                        }
+                    }
+                }
+                Slots::Active(active) => {
+                    let Some(slot) = active.get_mut(key.id) else {
+                        return;
+                    };
+                    match slot {
+                        Slot::Starting => *slot = Slot::Abandoned,
+                        Slot::Abandoned => {
+                            unreachable!("terminal {} is abandoned once", key.id)
+                        }
+                        Slot::Placed(placed) => {
+                            assert_eq!(placed.made, key.made, "terminal {} keeps its key", key.id);
+                            let closed = self.close_placed(key.id);
+                            assert!(closed, "placed terminal {} closes", key.id);
+                        }
+                    }
                 }
             }
         }
@@ -718,60 +1034,69 @@ mod model {
             let Model::Holds(holding) = self else {
                 return;
             };
-            match holding.terminals.slots.get(&terminal) {
-                Some(Slot::Starting | Slot::Abandoned) => {
-                    holding.terminals.slots.remove(&terminal);
-                    self.end_if_empty();
-                }
-                Some(Slot::Placed(_)) | None => {}
+            let slots = std::mem::take(&mut holding.terminals.slots);
+            match slots.unreserve(terminal) {
+                Some(next) => holding.terminals.slots = next,
+                None => *self = Model::Ended(Ending::Emptied),
             }
         }
 
         pub(super) fn end_if_unused(&mut self) {
-            if let Model::Holds(holding) = self {
-                holding.terminals.empty = Empty::Ends;
-            }
-            self.end_if_empty();
-        }
-
-        fn end_if_empty(&mut self) {
-            if let Model::Holds(holding) = self
-                && holding.terminals.empty == Empty::Ends
-                && holding.terminals.slots.is_empty()
-            {
-                *self = Model::Ended(Ending::Emptied);
+            let Model::Holds(holding) = self else {
+                return;
+            };
+            let slots = std::mem::take(&mut holding.terminals.slots);
+            match slots.end_first_wait() {
+                Some(next) => holding.terminals.slots = next,
+                None => *self = Model::Ended(Ending::Emptied),
             }
         }
 
         pub(super) fn end_unreached(&mut self, unreached: Unreached) -> Option<usize> {
-            let Model::Holds(holding) = self else {
+            if matches!(self, Model::Ended(_)) {
                 return None;
+            }
+            let previous = std::mem::replace(self, Model::Ended(Ending::Unreached(unreached)));
+            let Model::Holds(holding) = previous else {
+                unreachable!("checked Holds above");
             };
             let closed = holding.terminals.slots.len();
             assert!(closed <= TERMINALS_MAX);
-            for terminal in holding.terminals.placed() {
-                assert!(
-                    !terminal.handle.is_closed(),
-                    "placed terminal {} is open before unreached shutdown",
-                    terminal.key.id
-                );
-                terminal.handle.close();
-                assert!(
-                    terminal.handle.is_closed(),
-                    "unreached shutdown marks terminal {}'s handle closed",
-                    terminal.key.id
-                );
+            if let Slots::Active(active) = holding.terminals.slots {
+                for terminal in active.into_placed() {
+                    terminal.control.close();
+                }
             }
-            *self = Model::Ended(Ending::Unreached(unreached));
             Some(closed)
         }
 
         pub(super) fn close(&mut self, terminal: TerminalId) {
-            if let Model::Holds(holding) = self
-                && holding.close(terminal)
-            {
-                self.end_if_empty();
+            let _ = self.close_placed(terminal);
+        }
+
+        fn close_placed(&mut self, terminal: TerminalId) -> bool {
+            let Model::Holds(holding) = self else {
+                return false;
+            };
+            let slots = std::mem::take(&mut holding.terminals.slots);
+            let (removed, remaining) = slots.remove_placed(terminal);
+            let Some(closed) = removed else {
+                holding.terminals.slots = remaining.expect("unremoved slots stay intact");
+                return false;
+            };
+            let key = closed.key(terminal);
+            closed.control.close();
+            assert!(holding.viewers.viewing.len() <= CLIENTS_MAX);
+            for (client, viewing) in &mut holding.viewers.viewing {
+                if viewing.shows.remove(&key) {
+                    told_closed(*client, &viewing.out, key);
+                }
             }
+            match remaining {
+                Some(next) => holding.terminals.slots = next,
+                None => *self = Model::Ended(Ending::Emptied),
+            }
+            true
         }
 
         pub(super) fn ended(
@@ -780,16 +1105,17 @@ mod model {
             exit: Exit,
             statuses: EndedProgramStatuses,
             final_meta: FinalMeta,
-        ) -> (bool, bool) {
+        ) -> EndedOutcome {
             let Some(found) = self.terminal_of_id_mut(terminal) else {
-                return (true, false);
+                return EndedOutcome::Missing;
             };
             match found.program {
                 Program::Runs {
                     ends: Ends::Closes, ..
                 } => {
-                    self.close(terminal);
-                    (true, true)
+                    let closed = self.close_placed(terminal);
+                    assert!(closed, "closing terminal {terminal} removes its slot");
+                    EndedOutcome::Closed
                 }
                 Program::Runs {
                     ends: Ends::Holds, ..
@@ -801,9 +1127,9 @@ mod model {
                         found.cwd = cwd;
                     }
                     found.program = Program::Ended { exit, statuses };
-                    (false, true)
+                    EndedOutcome::Held
                 }
-                Program::Ended { .. } => (false, false),
+                Program::Ended { .. } => EndedOutcome::AlreadyEnded,
             }
         }
 
@@ -828,7 +1154,7 @@ mod model {
             let found = holding
                 .terminals
                 .placed_mut(key.id)
-                .filter(|found| found.key == key);
+                .filter(|found| found.made == key.made);
             found.ok_or_else(|| unmade(key))
         }
 
@@ -836,39 +1162,55 @@ mod model {
             &self,
             client: ClientId,
             terminal: TerminalKey,
-        ) -> Result<Handle, Status> {
+        ) -> Result<TerminalSender, Status> {
             let Model::Holds(holding) = self else {
                 return Err(no_client(client));
             };
-            holding.viewers.typed(&holding.terminals, client, terminal)
+            holding.typed(client, terminal)
         }
     }
 
     impl Terminals {
-        fn placed(&self) -> impl Iterator<Item = &Terminal> {
-            self.slots.values().filter_map(|slot| match slot {
-                Slot::Placed(terminal) => Some(terminal.as_ref()),
-                Slot::Starting | Slot::Abandoned => None,
-            })
+        fn placed(&self) -> impl Iterator<Item = (TerminalId, &Terminal)> {
+            let iter = match &self.slots {
+                Slots::WaitingFirst(_) => None,
+                Slots::Active(active) => Some(active.iter().filter_map(|(&id, slot)| match slot {
+                    Slot::Placed(terminal) => Some((id, terminal.as_ref())),
+                    Slot::Starting | Slot::Abandoned => None,
+                })),
+            };
+            iter.into_iter().flatten()
         }
 
         fn placed_mut(&mut self, terminal: TerminalId) -> Option<&mut Terminal> {
-            match self.slots.get_mut(&terminal)? {
+            let Slots::Active(active) = &mut self.slots else {
+                return None;
+            };
+            match active.get_mut(terminal)? {
                 Slot::Placed(terminal) => Some(terminal.as_mut()),
                 Slot::Starting | Slot::Abandoned => None,
             }
         }
 
         fn terminal(&self, key: TerminalKey) -> Result<&Terminal, Status> {
-            match self.slots.get(&key.id) {
-                Some(Slot::Placed(terminal)) if terminal.key == key => Ok(terminal),
+            let Slots::Active(active) = &self.slots else {
+                return Err(unmade(key));
+            };
+            match active.get(key.id) {
+                Some(Slot::Placed(terminal)) if terminal.made == key.made => Ok(terminal),
                 Some(Slot::Placed(_) | Slot::Starting | Slot::Abandoned) | None => Err(unmade(key)),
             }
         }
 
         fn listing(&self) -> api::Listing {
-            let mut terminals: Vec<api::Terminal> = self.placed().map(Terminal::said).collect();
+            let mut terminals: Vec<api::Terminal> = self
+                .placed()
+                .map(|(id, terminal)| terminal.said(id))
+                .collect();
             assert!(terminals.len() <= TERMINALS_MAX);
+            // During Deployment 1 dual-write (`Running.statuses`/`Exit.statuses`
+            // plus legacy `Terminal.statuses`), cap each copy to half the budget
+            // so total encoded children bytes stay within LISTING_CHILDREN_BYTES_MAX.
             bound_fair(
                 &mut terminals,
                 |terminal| {
@@ -878,15 +1220,38 @@ mod model {
                         .map(|statuses| &mut statuses.children)
                 },
                 |child| child.encoded_len().saturating_add(16),
-                LISTING_CHILDREN_BYTES_MAX,
+                LISTING_CHILDREN_BYTES_MAX / 2,
             );
             for terminal in &mut terminals {
+                let kept_children = terminal
+                    .statuses
+                    .as_ref()
+                    .map_or(0, |statuses| statuses.children.len());
                 if terminal
                     .statuses
                     .as_ref()
                     .is_some_and(|statuses| statuses.root.is_none() && statuses.children.is_empty())
                 {
                     terminal.statuses = None;
+                }
+                match &mut terminal.program {
+                    Some(api::terminal::Program::Runs(runs)) => {
+                        if let Some(statuses) = &mut runs.statuses {
+                            statuses.children.truncate(kept_children);
+                            if statuses.root.is_none() && statuses.children.is_empty() {
+                                runs.statuses = None;
+                            }
+                        }
+                    }
+                    Some(api::terminal::Program::Ended(exit)) => {
+                        if let Some(statuses) = &mut exit.statuses {
+                            statuses.children.truncate(kept_children);
+                            if statuses.root.is_none() && statuses.children.is_empty() {
+                                exit.statuses = None;
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
             bound_listing_resumes(&mut terminals, LISTING_RESUMES_BYTES_MAX);
@@ -934,154 +1299,87 @@ mod model {
         }
     }
 
-    impl Viewers {
+    impl Holding {
         pub(super) fn view(
             &mut self,
             greeting: Greeting,
             out: ViewerOut,
             gone: oneshot::Sender<()>,
         ) -> Result<ClientId, Status> {
-            refuse_if_full(self.viewing.len(), CLIENTS_MAX, "clients")?;
-            let client = ClientId::next(&mut self.last_client);
+            refuse_if_full(self.viewers.viewing.len(), CLIENTS_MAX, "clients")?;
+            let client = ClientId::next(&mut self.viewers.last_client);
             let Greeting { colours, runs_in } = greeting;
             let viewing = Viewing {
                 out,
                 colours,
-                runs_in,
-                shows: BTreeMap::new(),
+                shows: ViewerShows::new(runs_in),
                 _gone: gone,
             };
-            let was = self.viewing.insert(client, viewing);
+            let was = self.viewers.viewing.insert(client, viewing);
             assert!(was.is_none(), "viewer {client} is new");
-            assert!(self.viewing.len() <= CLIENTS_MAX);
+            assert!(self.viewers.viewing.len() <= CLIENTS_MAX);
             Ok(client)
         }
 
         pub(super) fn show(
             &mut self,
-            terminals: &Terminals,
             client: ClientId,
-            keys: &BTreeSet<TerminalKey>,
+            keys: &ShownKeys,
         ) -> Result<Vec<Status>, Status> {
-            let viewing = self.viewing.get(&client).ok_or_else(|| no_client(client))?;
-            if let Some(runs_in) = viewing.runs_in
-                && keys.contains(&runs_in)
-            {
-                return Err(Status::failed_precondition(format!(
-                    "the viewer runs in terminal {}, and never shows itself",
-                    runs_in.id
-                )));
-            }
-            assert!(keys.len() <= SHOWN_MAX);
-            let mut now = BTreeMap::new();
-            let mut gone = Vec::new();
-            for key in keys {
-                if let Err(refusal) = terminals.terminal(*key) {
-                    gone.push(refusal);
-                    continue;
-                }
-                let came = viewing.shows.get(key).copied().unwrap_or_else(|| {
-                    let next = self.came.checked_add(1).expect("viewer arrivals last");
-                    assert!(next > self.came, "viewer arrival order strictly increases");
-                    self.came = next;
-                    next
-                });
-                now.insert(*key, came);
-            }
-            assert_eq!(now.len() + gone.len(), keys.len());
-            assert!(now.len() <= SHOWN_MAX);
-            self.viewing
+            let viewing = self
+                .viewers
+                .viewing
                 .get_mut(&client)
-                .expect("a viewer found above")
-                .shows = now;
-            Ok(gone)
+                .ok_or_else(|| no_client(client))?;
+            let terminals = &self.terminals;
+            let last_arrival = &mut self.viewers.last_arrival;
+            viewing.shows.replace(keys, |key, existing| {
+                terminals.terminal(key)?;
+                Ok(existing.unwrap_or_else(|| Arrival::next(last_arrival)))
+            })
         }
 
         pub(super) fn unview(&mut self, client: ClientId) {
-            self.viewing.remove(&client);
+            self.viewers.viewing.remove(&client);
         }
 
-        fn typed(
-            &self,
-            terminals: &Terminals,
-            client: ClientId,
-            terminal: TerminalKey,
-        ) -> Result<Handle, Status> {
-            let viewing = self.viewing.get(&client).ok_or_else(|| no_client(client))?;
-            if !viewing.shows.contains_key(&terminal) {
+        fn typed(&self, client: ClientId, terminal: TerminalKey) -> Result<TerminalSender, Status> {
+            let viewing = self
+                .viewers
+                .viewing
+                .get(&client)
+                .ok_or_else(|| no_client(client))?;
+            if !viewing.shows.contains(&terminal) {
                 let not_shown = format!("terminal {} is not shown", terminal.id);
                 return Err(Status::failed_precondition(not_shown));
             }
-            let terminal = terminals
+            let terminal = self
+                .terminals
                 .terminal(terminal)
                 .expect("a shown terminal is the model's");
-            Ok(terminal.handle.clone())
-        }
-    }
-
-    impl Holding {
-        fn close(&mut self, terminal: TerminalId) -> bool {
-            let Some(Slot::Placed(closed)) = self.terminals.slots.get(&terminal) else {
-                return false;
-            };
-            assert_eq!(
-                closed.key.id, terminal,
-                "closed terminal key matches its slot"
-            );
-            assert!(
-                !closed.handle.is_closed(),
-                "placed terminal {terminal} is open before closing"
-            );
-            closed.handle.close();
-            assert!(
-                closed.handle.is_closed(),
-                "closing marks terminal {terminal}'s handle closed"
-            );
-            let key = closed.key;
-            let removed = self.terminals.slots.remove(&terminal);
-            assert!(matches!(removed, Some(Slot::Placed(_))));
-            assert!(self.viewers.viewing.len() <= CLIENTS_MAX);
-            for (client, viewing) in &mut self.viewers.viewing {
-                if viewing.shows.remove(&key).is_some() {
-                    told_closed(*client, &viewing.out, key);
-                }
-            }
-            true
+            Ok(terminal.sender())
         }
 
         fn settle(&self) {
             assert!(self.viewers.viewing.len() <= CLIENTS_MAX);
             assert!(self.terminals.slots.len() <= TERMINALS_MAX);
-            if self.terminals.empty == Empty::Ends {
-                assert!(
-                    !self.terminals.slots.is_empty(),
-                    "an ended first wait never holds no slots"
-                );
-            }
-            for (&id, slot) in &self.terminals.slots {
-                let last = self
-                    .terminals
-                    .last
-                    .expect("a held slot has a last terminal id");
-                assert!(id <= last, "terminal {id} never passes last {last}");
-                if let Slot::Placed(terminal) = slot {
-                    assert_eq!(terminal.key.id, id, "placed terminal key matches its slot");
-                    assert!(
-                        !terminal.handle.is_closed(),
-                        "placed terminal {id} keeps its handle open"
-                    );
-                    assert_eq!(
-                        self.terminals.empty,
-                        Empty::Ends,
-                        "a placed terminal ends the first wait"
-                    );
-                    match &terminal.program {
-                        Program::Runs { statuses, .. } => {
-                            assert!(statuses.children.len() <= crate::program_status::RECORDS_MAX);
-                        }
-                        Program::Ended { statuses, .. } => {
-                            assert!(statuses.children.len() <= crate::program_status::RECORDS_MAX);
-                        }
+            match &self.terminals.slots {
+                Slots::WaitingFirst(pending) => {
+                    for &id in pending.keys() {
+                        let last = self
+                            .terminals
+                            .last
+                            .expect("a held slot has a last terminal id");
+                        assert!(id <= last, "terminal {id} never passes last {last}");
+                    }
+                }
+                Slots::Active(active) => {
+                    for (&id, _) in active.iter() {
+                        let last = self
+                            .terminals
+                            .last
+                            .expect("a held slot has a last terminal id");
+                        assert!(id <= last, "terminal {id} never passes last {last}");
                     }
                 }
             }
@@ -1095,35 +1393,26 @@ mod model {
                     *client <= last_client,
                     "viewer {client} never passes last {last_client}"
                 );
-                assert!(viewing.shows.len() <= SHOWN_MAX);
-                if let Some(runs_in) = viewing.runs_in {
-                    let shown = viewing.shows.contains_key(&runs_in);
-                    assert!(
-                        !shown,
-                        "viewer {client} shows terminal {}, which it runs in",
-                        runs_in.id
-                    );
-                }
-                for (key, came) in &viewing.shows {
-                    assert!(*came > 0, "viewer arrival order starts at 1");
-                    assert!(
-                        *came <= self.viewers.came,
-                        "viewer arrival never passes counter"
-                    );
+                for (key, &came) in viewing.shows.iter() {
+                    let last_arrival = self
+                        .viewers
+                        .last_arrival
+                        .expect("a shown terminal has a last arrival");
+                    assert!(came <= last_arrival, "viewer arrival never passes counter");
                     let frames = viewing.out.clone();
                     let colours = viewing.colours;
                     let viewer = Viewer {
                         client: *client,
                         frames,
                         colours,
-                        came: *came,
+                        came,
                     };
                     by_terminal.entry(*key).or_default().push(viewer);
                 }
             }
-            for terminal in self.terminals.placed() {
-                let viewers = by_terminal.remove(&terminal.key).unwrap_or_default();
-                terminal.handle.want(Wanted {
+            for (id, terminal) in self.terminals.placed() {
+                let viewers = by_terminal.remove(&terminal.key(id)).unwrap_or_default();
+                terminal.control.want(Wanted {
                     size: terminal.size,
                     viewers: viewers.into(),
                 });
@@ -1232,13 +1521,13 @@ fn spawned(
     let started = terminal::start(Arc::clone(mux), key, pty, child, size, token, resume_guard)
         .map_err(|error| failed("the terminal did not start", error))?;
     let terminal = Terminal::running(
-        key,
+        key.made,
         tag,
         size,
         opens.cwd.clone(),
         started.pid,
         ends,
-        started.handle,
+        started.control,
     );
     Ok((terminal, started.placing))
 }
@@ -1247,7 +1536,6 @@ fn spawned(
 pub(crate) mod tests {
     use std::fs;
     use std::future::poll_fn;
-    use std::num::NonZeroU16;
     use std::pin::pin;
     use std::sync::mpsc as std_mpsc;
     use std::task::Poll;
@@ -1261,9 +1549,9 @@ pub(crate) mod tests {
     use tonic::Code;
 
     use super::model::bound_listing_resumes;
-    use super::{Ending, FinalMeta, Listed, MetaUpdate, Mux, spawned};
+    use super::{AfterExit, Ending, FinalMeta, Listed, MetaUpdate, Mux, Reserved, spawned};
     use crate::api::{self, Listing};
-    use crate::asked::{AbsoluteCwd, Ends, Launch, Opens, Size, Tag};
+    use crate::asked::{AbsoluteCwd, Ends, Launch, Opens, ShownKeys, Size, Tag};
     use crate::program_status::EndedProgramStatuses;
     use crate::terminal::Exit;
 
@@ -1308,10 +1596,13 @@ pub(crate) mod tests {
     }
 
     fn size() -> Size {
-        Size {
-            columns: NonZeroU16::new(20).unwrap(),
-            rows: NonZeroU16::new(4).unwrap(),
-        }
+        Size::new(20, 4).unwrap()
+    }
+
+    fn reserve_untracked(mux: &std::sync::Arc<Mux>) -> Reserved {
+        let (reserved, asker) = mux.reserve_terminal().unwrap();
+        let _ = asker.answered();
+        reserved
     }
 
     fn tag() -> Tag {
@@ -1350,7 +1641,7 @@ pub(crate) mod tests {
     #[test]
     fn a_terminal_that_starts_keeps_the_mux_from_ending_as_empty() {
         let mux = Mux::new();
-        let reserved = mux.reserve_terminal().unwrap();
+        let reserved = reserve_untracked(&mux);
         mux.end_if_unused();
         let key = reserved.start(&opens(), tag(), size()).unwrap();
         assert_eq!(listed(&mux), [key.id.said()]);
@@ -1361,7 +1652,7 @@ pub(crate) mod tests {
     #[test]
     fn a_first_terminal_that_fails_to_start_leaves_the_mux_waiting_for_one() {
         let mux = Mux::new();
-        let reserved = mux.reserve_terminal().unwrap();
+        let reserved = reserve_untracked(&mux);
         let refusal = reserved.start(&unstartable(), tag(), size()).unwrap_err();
         assert_eq!(refusal.code(), Code::FailedPrecondition);
         assert!(
@@ -1369,9 +1660,7 @@ pub(crate) mod tests {
             "{refusal:?}"
         );
         assert_eq!(*mux.watched().borrow(), Listed::Holds(Listing::default()));
-        let key = mux
-            .reserve_terminal()
-            .unwrap()
+        let key = reserve_untracked(&mux)
             .start(&opens(), tag(), size())
             .unwrap();
         assert_eq!(listed(&mux), [key.id.said()]);
@@ -1380,7 +1669,7 @@ pub(crate) mod tests {
     #[test]
     fn a_reservation_dropped_unstarted_gives_its_place_back() {
         let mux = Mux::new();
-        drop(mux.reserve_terminal().unwrap());
+        drop(reserve_untracked(&mux));
         assert_eq!(*mux.watched().borrow(), Listed::Holds(Listing::default()));
         mux.end_if_unused();
         assert_eq!(*mux.watched().borrow(), Listed::Ended(Ending::Emptied));
@@ -1389,7 +1678,7 @@ pub(crate) mod tests {
     #[test]
     fn a_start_that_fails_once_the_first_wait_is_over_ends_the_mux() {
         let mux = Mux::new();
-        let reserved = mux.reserve_terminal().unwrap();
+        let reserved = reserve_untracked(&mux);
         mux.end_if_unused();
         reserved.start(&unstartable(), tag(), size()).unwrap_err();
         assert_eq!(*mux.watched().borrow(), Listed::Ended(Ending::Emptied));
@@ -1398,12 +1687,10 @@ pub(crate) mod tests {
     #[test]
     fn a_start_that_fails_once_the_last_terminal_closed_ends_the_mux() {
         let mux = Mux::new();
-        let placed = mux
-            .reserve_terminal()
-            .unwrap()
+        let placed = reserve_untracked(&mux)
             .start(&opens(), tag(), size())
             .unwrap();
-        let reserved = mux.reserve_terminal().unwrap();
+        let reserved = reserve_untracked(&mux);
         mux.close_terminal(placed).unwrap();
         assert_eq!(*mux.watched().borrow(), Listed::Holds(Listing::default()));
         reserved.start(&unstartable(), tag(), size()).unwrap_err();
@@ -1415,11 +1702,11 @@ pub(crate) mod tests {
         let folder = tempfile::tempdir().unwrap();
         let said = folder.path().join("pid");
         let mux = Mux::new();
-        let reserved = mux.reserve_terminal().unwrap();
+        let reserved = reserve_untracked(&mux);
         let holds = r#"trap '' HUP TERM; echo $$ > "$0.new" && mv "$0.new" "$0"
             while :; do sleep 1; done"#;
         let holds = script(holds, &[said.to_str().unwrap()]);
-        let started = spawned(&mux, reserved.key, tag(), &holds, size());
+        let started = spawned(&mux, reserved.key(), tag(), &holds, size());
         let pid = eventually("the program says its pid", || {
             fs::read_to_string(&said).ok()?.trim().parse::<i32>().ok()
         });
@@ -1468,8 +1755,7 @@ pub(crate) mod tests {
     fn a_terminal_whose_asker_goes_once_it_is_placed_is_closed() {
         let runtime = one_blocking_thread();
         let mux = Mux::new();
-        let reserved = mux.reserve_terminal().unwrap();
-        let asker = reserved.asker();
+        let (reserved, asker) = mux.reserve_terminal().unwrap();
         let key = reserved.start(&opens(), tag(), size()).unwrap();
         assert_eq!(listed(&mux), [key.id.said()]);
         drop(asker);
@@ -1480,7 +1766,7 @@ pub(crate) mod tests {
     #[test]
     fn a_terminal_that_fails_to_start_as_the_mux_ends_says_why_it_failed() {
         let mux = Mux::new();
-        let reserved = mux.reserve_terminal().unwrap();
+        let reserved = reserve_untracked(&mux);
         assert_eq!(mux.end_unreached(unreached()), Some(1));
         let refusal = reserved.start(&unstartable(), tag(), size()).unwrap_err();
         assert_eq!(refusal.code(), Code::FailedPrecondition);
@@ -1491,10 +1777,10 @@ pub(crate) mod tests {
         let folder = tempfile::tempdir().unwrap();
         let said = folder.path().join("said");
         let mux = Mux::new();
-        let reserved = mux.reserve_terminal().unwrap();
+        let reserved = reserve_untracked(&mux);
         let titles = r#"printf '\033]2;early\007'; : > "$0"; read x"#;
         let titles = script(titles, &[said.to_str().unwrap()]);
-        let started = spawned(&mux, reserved.key, tag(), &titles, size());
+        let started = spawned(&mux, reserved.key(), tag(), &titles, size());
         eventually("the program said its title", || said.exists().then_some(()));
         reserved.place(started).unwrap();
         eventually("the title is listed", || {
@@ -1532,6 +1818,7 @@ pub(crate) mod tests {
                         chosen: Some(chosen),
                         others,
                     }),
+                    statuses: None,
                 })),
                 ..api::Terminal::default()
             };
@@ -1582,9 +1869,7 @@ pub(crate) mod tests {
         use crate::asked::{Colours, Greeting};
 
         let mux = Mux::new();
-        let key = mux
-            .reserve_terminal()
-            .unwrap()
+        let key = reserve_untracked(&mux)
             .start(&opens(), tag(), size())
             .unwrap();
         let mut watched = mux.watched();
@@ -1616,7 +1901,8 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert!(!watched.has_changed().unwrap());
-        assert!(mux.show(client, &BTreeSet::from([key])).unwrap().is_empty());
+        let shown = ShownKeys::try_from_set(BTreeSet::from([key])).unwrap();
+        assert!(mux.show(client, &shown).unwrap().is_empty());
         assert!(!watched.has_changed().unwrap());
         mux.unview(client);
         assert!(!watched.has_changed().unwrap());
@@ -1625,15 +1911,18 @@ pub(crate) mod tests {
         assert!(watched.has_changed().unwrap());
         let _ = watched.borrow_and_update();
 
-        assert!(!mux.ended(
-            key.id,
-            Exit::Code(0),
-            EndedProgramStatuses::default(),
-            FinalMeta {
-                title: Some("done".to_owned()),
-                cwd: Some(cwd("/var"))
-            },
-        ));
+        assert_eq!(
+            mux.ended(
+                key.id,
+                Exit::Code(0),
+                EndedProgramStatuses::default(),
+                FinalMeta {
+                    title: Some("done".to_owned()),
+                    cwd: Some(cwd("/var"))
+                },
+            ),
+            AfterExit::Holds
+        );
         assert!(watched.has_changed().unwrap());
         let listed = watched.borrow_and_update().clone();
         let Listed::Holds(listing) = listed else {
@@ -1650,15 +1939,18 @@ pub(crate) mod tests {
             },
         );
         assert!(!watched.has_changed().unwrap());
-        assert!(!mux.ended(
-            key.id,
-            Exit::Code(1),
-            EndedProgramStatuses::default(),
-            FinalMeta {
-                title: Some("again".to_owned()),
-                cwd: None
-            },
-        ));
+        assert_eq!(
+            mux.ended(
+                key.id,
+                Exit::Code(1),
+                EndedProgramStatuses::default(),
+                FinalMeta {
+                    title: Some("again".to_owned()),
+                    cwd: None
+                },
+            ),
+            AfterExit::Holds
+        );
         assert!(!watched.has_changed().unwrap());
         let listing = mux.listing();
         assert_eq!(listing.terminals[0].title, "done");
@@ -1670,9 +1962,7 @@ pub(crate) mod tests {
     #[test]
     fn closing_terminal_ended_removes_it_without_applying_final_metadata() {
         let mux = Mux::new();
-        let keeper = mux
-            .reserve_terminal()
-            .unwrap()
+        let keeper = reserve_untracked(&mux)
             .start(&opens(), tag(), size())
             .unwrap();
         let closing_opens = Opens {
@@ -1687,23 +1977,24 @@ pub(crate) mod tests {
                 env: lune_protocol::env::MuxEnv::new(),
             },
         };
-        let closing = mux
-            .reserve_terminal()
-            .unwrap()
+        let closing = reserve_untracked(&mux)
             .start(&closing_opens, tag(), size())
             .unwrap();
         let mut watched = mux.watched();
         let _ = watched.borrow_and_update();
 
-        assert!(mux.ended(
-            closing.id,
-            Exit::Code(0),
-            EndedProgramStatuses::default(),
-            FinalMeta {
-                title: Some("bye".to_owned()),
-                cwd: Some(cwd("/tmp"))
-            },
-        ));
+        assert_eq!(
+            mux.ended(
+                closing.id,
+                Exit::Code(0),
+                EndedProgramStatuses::default(),
+                FinalMeta {
+                    title: Some("bye".to_owned()),
+                    cwd: Some(cwd("/tmp"))
+                },
+            ),
+            AfterExit::Closed
+        );
         assert!(watched.has_changed().unwrap());
         let Listed::Holds(listing) = watched.borrow_and_update().clone() else {
             panic!("keeper holds the mux open");

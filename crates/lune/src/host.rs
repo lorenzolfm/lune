@@ -8728,11 +8728,7 @@ mod tests {
     }
 
     fn emulated(columns: u16, rows: u16) -> Screen {
-        let cells = |count| NonZeroU16::new(count).unwrap();
-        let size = Size {
-            columns: cells(columns),
-            rows: cells(rows),
-        };
+        let size = Size::new(columns, rows).unwrap();
         Screen::new(size, SCROLLBACK_BYTES_NONE).unwrap()
     }
 

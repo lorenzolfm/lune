@@ -126,9 +126,9 @@ fn valid_line() -> api::Line {
 
 fn valid_terminal(id: u32, running: bool) -> api::Terminal {
     let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let statuses = if running {
-        ProgramStatuses {
-            root: Some(ProgramStatus {
+    let (statuses, running_statuses, ended_statuses) = if running {
+        let parsed = ProgramStatuses::new(
+            Some(ProgramStatus {
                 phase: ProgramPhase::Working {
                     progress: Progress::new(40),
                 },
@@ -136,7 +136,7 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
                 title: Some(Title::parse("title", "building").unwrap()),
                 at: Some(at),
             }),
-            children: vec![ChildProgramStatus {
+            vec![ChildProgramStatus {
                 id: ChildId::parse("build/test").unwrap(),
                 status: ProgramStatus {
                     phase: ProgramPhase::Blocked {
@@ -148,11 +148,13 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
                     at: Some(at),
                 },
             }],
-        }
-        .to_mux()
+        )
+        .unwrap();
+        let said = parsed.to_mux();
+        (said.clone(), said, None)
     } else {
-        EndedProgramStatuses {
-            root: Some(EndedProgramStatus {
+        let parsed = EndedProgramStatuses::new(
+            Some(EndedProgramStatus {
                 phase: TerminalPhase::Done {
                     message: Some(Message::parse("message", "finished").unwrap()),
                 },
@@ -160,7 +162,7 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
                 title: Some(Title::parse("title", "built").unwrap()),
                 at: Some(at),
             }),
-            children: vec![EndedChildProgramStatus {
+            vec![EndedChildProgramStatus {
                 id: ChildId::parse("build/test").unwrap(),
                 status: EndedProgramStatus {
                     phase: TerminalPhase::Error {
@@ -171,8 +173,9 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
                     at: Some(at),
                 },
             }],
-        }
-        .to_mux()
+        )
+        .unwrap();
+        (parsed.to_mux(), None, parsed.to_ended_mux())
     };
     let program = if running {
         let resume = ResumeRecord::new(
@@ -203,10 +206,12 @@ fn valid_terminal(id: u32, running: bool) -> api::Terminal {
             }),
             ran: Some(ran),
             resumes: Some(resumes),
+            statuses: running_statuses,
         })
     } else {
         api::terminal::Program::Ended(api::Exit {
             how: Some(api::exit::How::Code(0)),
+            statuses: ended_statuses,
         })
     };
     api::Terminal {
@@ -313,6 +318,7 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
                 foreground: None,
                 ran: Some(ended),
                 resumes: None,
+                statuses: None,
             })),
             ..api::Terminal::default()
         }],
@@ -333,6 +339,7 @@ fn corpus(since: Instant) -> Vec<Vec<u8>> {
                 foreground: None,
                 ran: Some(going),
                 resumes: None,
+                statuses: None,
             })),
             ..api::Terminal::default()
         }],
@@ -500,13 +507,13 @@ fn assert_terminals_bounds(listed: Vec<api::Terminal>, wire_len: usize) {
             Is::Running {
                 resumes, statuses, ..
             } => {
-                assert!(statuses.children.len() <= PROGRAM_STATUS_RECORDS_MAX);
+                assert!(statuses.children().len() <= PROGRAM_STATUS_RECORDS_MAX);
                 if let Some(resumes) = resumes {
                     assert!(resumes.count() <= RECORDS_PER_TERMINAL_MAX);
                 }
             }
             Is::Ended { statuses, .. } => {
-                assert!(statuses.children.len() <= PROGRAM_STATUS_RECORDS_MAX);
+                assert!(statuses.children().len() <= PROGRAM_STATUS_RECORDS_MAX);
             }
         }
     }

@@ -895,15 +895,11 @@ fn line(
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
 
     use super::*;
 
     fn size(columns: u16, rows: u16) -> Size {
-        Size {
-            columns: NonZeroU16::new(columns).unwrap(),
-            rows: NonZeroU16::new(rows).unwrap(),
-        }
+        Size::new(columns, rows).unwrap()
     }
 
     fn screen(columns: u16, rows: u16) -> Screen {
@@ -1334,10 +1330,10 @@ mod tests {
                 .map(crate::program_status::AppName::as_str),
             Some("claude-code")
         );
-        assert_eq!(snapshot.children.len(), 3);
-        assert_eq!(snapshot.children[0].id.as_str(), "agent-1");
+        assert_eq!(snapshot.children().len(), 3);
+        assert_eq!(snapshot.children()[0].id.as_str(), "agent-1");
         assert_eq!(
-            snapshot.children[0]
+            snapshot.children()[0]
                 .status
                 .app
                 .as_ref()
@@ -1345,7 +1341,7 @@ mod tests {
             Some("claude-code")
         );
         assert_eq!(
-            snapshot.children[0]
+            snapshot.children()[0]
                 .status
                 .title
                 .as_ref()
@@ -1353,23 +1349,23 @@ mod tests {
             Some("subtask")
         );
         assert_eq!(
-            snapshot.children[0].status.phase,
+            snapshot.children()[0].status.phase,
             ProgramPhase::Working {
                 progress: crate::program_status::Progress::new(42)
             }
         );
-        assert_eq!(snapshot.children[1].id.as_str(), "agent-1/step");
+        assert_eq!(snapshot.children()[1].id.as_str(), "agent-1/step");
         assert_eq!(
-            snapshot.children[1]
+            snapshot.children()[1]
                 .status
                 .app
                 .as_ref()
                 .map(crate::program_status::AppName::as_str),
             Some("claude-code")
         );
-        assert_eq!(snapshot.children[2].id.as_str(), "agent-10");
+        assert_eq!(snapshot.children()[2].id.as_str(), "agent-10");
         assert_eq!(
-            snapshot.children[2]
+            snapshot.children()[2]
                 .status
                 .app
                 .as_ref()
@@ -1383,7 +1379,11 @@ mod tests {
         );
         let snapshot = screen.program_statuses();
         assert!(snapshot.root.is_some());
-        let ids: Vec<&str> = snapshot.children.iter().map(|it| it.id.as_str()).collect();
+        let ids: Vec<&str> = snapshot
+            .children()
+            .iter()
+            .map(|it| it.id.as_str())
+            .collect();
         assert_eq!(ids, ["agent-10"]);
 
         assert_eq!(answered(&mut screen, b"\x1b]7501;state=done\x07"), b"");
@@ -1412,7 +1412,7 @@ mod tests {
         let snapshot = screen.program_statuses();
         assert_eq!(snapshot.root, None);
         let kept: Vec<(&str, &ProgramPhase)> = snapshot
-            .children
+            .children()
             .iter()
             .map(|it| (it.id.as_str(), &it.status.phase))
             .collect();
@@ -1428,9 +1428,9 @@ mod tests {
         assert_eq!(answered(&mut screen, b"\x1b]133;A\x07"), b"");
         let kept: Vec<String> = screen
             .program_statuses()
-            .children
-            .into_iter()
-            .map(|it| it.id.into())
+            .children()
+            .iter()
+            .map(|it| it.id.as_str().to_owned())
             .collect();
         assert_eq!(kept, ["failed", "finished"]);
 
@@ -1441,7 +1441,7 @@ mod tests {
         let ended = screen.program_exited();
         assert_eq!(ended.root, None);
         let ended_ids: Vec<(&str, &TerminalPhase)> = ended
-            .children
+            .children()
             .iter()
             .map(|it| (it.id.as_str(), &it.status.phase))
             .collect();
@@ -1478,7 +1478,7 @@ mod tests {
             "subagent eviction must never evict the root record"
         );
         let ids: Vec<String> = snapshot
-            .children
+            .children()
             .iter()
             .map(|it| it.id.as_str().to_owned())
             .collect();
@@ -1487,7 +1487,7 @@ mod tests {
         assert!(ids.contains(&"r001".to_owned()));
         assert!(ids.contains(&format!("r{:03}", crate::program_status::RECORDS_MAX)));
         assert_eq!(
-            snapshot.children[0]
+            snapshot.children()[0]
                 .status
                 .app
                 .as_ref()
@@ -1537,7 +1537,7 @@ mod tests {
         let snapshot = screen.program_statuses();
         assert_eq!(snapshot.root, None);
         let kept: Vec<(&str, Option<&str>)> = snapshot
-            .children
+            .children()
             .iter()
             .map(|it| {
                 (
@@ -1565,7 +1565,7 @@ mod tests {
         let ended = screen.program_exited();
         assert_eq!(ended.root, None);
         let ended_kept: Vec<(&str, Option<&str>)> = ended
-            .children
+            .children()
             .iter()
             .map(|it| {
                 (
@@ -1599,20 +1599,20 @@ mod tests {
         );
         assert_eq!(answered(&mut screen, before.as_bytes()), b"");
         assert!(screen.program_statuses().root.is_some());
-        assert_eq!(screen.program_statuses().children.len(), 1);
+        assert_eq!(screen.program_statuses().children().len(), 1);
 
         let next = "\x1b]133;C\x07\x1b]7501;state=working:app=pi:id=next\x07";
         assert_eq!(answered(&mut screen, next.as_bytes()), b"");
         let snapshot = screen.program_statuses();
         assert_eq!(snapshot.root, None);
-        assert_eq!(snapshot.children.len(), 1);
-        assert_eq!(snapshot.children[0].id.as_str(), "next");
+        assert_eq!(snapshot.children().len(), 1);
+        assert_eq!(snapshot.children()[0].id.as_str(), "next");
         assert_eq!(
-            snapshot.children[0].status.phase,
+            snapshot.children()[0].status.phase,
             ProgramPhase::Working { progress: None }
         );
         assert_eq!(
-            snapshot.children[0]
+            snapshot.children()[0]
                 .status
                 .app
                 .as_ref()

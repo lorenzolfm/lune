@@ -106,15 +106,16 @@ fn ctrl_c_ends_a_program_asked_by(asked_bytes: &str) {
         viewer.show(&[key]).await;
         viewer.until_row(key.id, "drawn").await;
         viewer.press_ctrl(key, 'c').await;
-        let interrupted = api::Exit {
+        let interrupted = api::terminal::Program::Ended(api::Exit {
             how: Some(api::exit::How::Signal(2)),
-        };
+            statuses: None,
+        });
         watched_until(&mut watch, "the program ended on SIGINT", |listing| {
             let program = listing
                 .terminals
                 .first()
                 .and_then(|terminal| terminal.program.as_ref());
-            program == Some(&api::terminal::Program::Ended(interrupted))
+            program == Some(&interrupted)
         })
         .await;
     });
