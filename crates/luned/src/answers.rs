@@ -56,6 +56,7 @@ pub enum Runs {
 pub enum Unanswered {
     Changed,
     Refused(String),
+    LeftUnsent(String),
     Unreached(Failure),
 }
 
@@ -69,7 +70,7 @@ impl fmt::Display for Unanswered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unanswered::Changed => f.write_str(CHANGED),
-            Unanswered::Refused(why) => f.write_str(why),
+            Unanswered::Refused(why) | Unanswered::LeftUnsent(why) => f.write_str(why),
             Unanswered::Unreached(failure) => write!(f, "{failure}"),
         }
     }
@@ -229,7 +230,7 @@ fn entered_after_paste(key: TerminalKey) -> Result<(), Unanswered> {
         match Seen::of(&tail(&text, SCREEN_LINES_MAX)) {
             Seen::Words => {}
             Seen::Menu(_) | Seen::TooMany(_) | Seen::Alone(_) => {
-                return Err(Unanswered::Refused(
+                return Err(Unanswered::LeftUnsent(
                     "the words were pasted and left unsent: the screen showed choices when \
                      Enter was to be pressed"
                         .to_owned(),
@@ -241,7 +242,7 @@ fn entered_after_paste(key: TerminalKey) -> Result<(), Unanswered> {
             Pressed::Changed => thread::sleep(MOVED_LOOK),
         }
     }
-    Err(Unanswered::Refused(
+    Err(Unanswered::LeftUnsent(
         "the words were pasted and left unsent: the screen changed each time Enter was to be \
          pressed"
             .to_owned(),

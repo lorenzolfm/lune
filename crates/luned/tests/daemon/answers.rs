@@ -365,7 +365,7 @@ fn pasted_words_are_not_entered_into_choices_the_paste_raised() {
     let refused = menu
         .answer(&terminal, waiting.shown, text("hello"))
         .unwrap_err();
-    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert_eq!(refused.code(), Code::Unavailable);
     assert_eq!(
         refused.message(),
         "the words were pasted and left unsent: the screen showed choices when Enter was to \

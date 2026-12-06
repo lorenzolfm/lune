@@ -142,8 +142,10 @@ pub enum Command {
                  in its worktree, types the brief there, waits for the agent's turn to end, and \
                  writes the last thing the agent said on stdout. The view stays open, for the \
                  user to watch or take over, and for `--to` to ask it more. It exits 6 when the \
-                 agent waits on the user, 7 when its turn failed, and 8 at the time limit, with \
-                 the agent still at work. Exits 5 where no luned runs"
+                 agent waits on the user, or the brief may sit unsent in its input box, 7 when \
+                 its turn failed or was stopped, and 8 when no answer came yet, at the time \
+                 limit or out of lune's sight, with the agent maybe still at work. Exits 5 \
+                 where no luned runs"
     )]
     Ask {
         #[arg(
@@ -156,10 +158,11 @@ pub enum Command {
         #[arg(
             long,
             value_name = "TERMINAL",
-            help = "Ask the agent in this terminal again, as `lune agents` and an earlier ask \
-                    name it, instead of opening a view"
+            help = "Ask the agent in this terminal again, instead of opening a view: the key an \
+                    earlier ask named it by, as `12@1765000000`, which refuses a terminal made \
+                    again since, or its number alone, as `lune agents` names it"
         )]
-        to: Option<NonZeroU32>,
+        to: Option<handoff::Named>,
         #[arg(
             long,
             conflicts_with = "to",

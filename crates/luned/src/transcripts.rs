@@ -1407,6 +1407,54 @@ pub fn claude_turn_ended_after(path: &Path, from: u64) -> io::Result<bool> {
     Ok(window.is_some_and(|window| window.lines().any(|line| line.contains(CLAUDE_TURN_END))))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LastTurn {
+    Ended(Option<String>),
+    Interrupted,
+    Open,
+    Unasked,
+}
+
+pub fn claude_last_turn(path: &Path, chars_max: usize) -> io::Result<LastTurn> {
+    let window = window_after(path, 0)?;
+    Ok(window.map_or(LastTurn::Unasked, |window| last_turn_in(&window, chars_max)))
+}
+
+fn last_turn_in(window: &str, chars_max: usize) -> LastTurn {
+    let lines: Vec<&str> = window.lines().collect();
+    let mut ended = false;
+    for (at, line) in lines.iter().enumerate().rev() {
+        if line.contains(CLAUDE_TURN_END) {
+            ended = true;
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let theirs = record["isMeta"].as_bool() == Some(true)
+            || record["isSidechain"].as_bool() == Some(true);
+        if record["type"] != "user" || theirs {
+            continue;
+        }
+        let content = &record["message"]["content"];
+        if said_text(content).is_some_and(|text| text.trim_start().starts_with(INTERRUPTED)) {
+            return LastTurn::Interrupted;
+        }
+        if typed_by_you(content).is_none() {
+            continue;
+        }
+        if !ended {
+            return LastTurn::Open;
+        }
+        return LastTurn::Ended(last_said_in(&lines[at + 1..].join("\n"), chars_max));
+    }
+    if ended {
+        LastTurn::Ended(last_said_in(window, chars_max))
+    } else {
+        LastTurn::Unasked
+    }
+}
+
 fn window_after(path: &Path, from: u64) -> io::Result<Option<String>> {
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
@@ -2280,15 +2328,19 @@ impl fmt::Display for Asked {
 
 const INTERRUPTED: &str = "[Request interrupted by user";
 
-fn typed_by_you(content: &Value) -> Option<String> {
-    let text = match content {
+fn said_text(content: &Value) -> Option<&str> {
+    match content {
         Value::String(text) => Some(text.as_str()),
         Value::Array(blocks) => blocks
             .iter()
             .find(|b| b["type"] == "text")
             .and_then(|b| b["text"].as_str()),
         _ => None,
-    }?;
+    }
+}
+
+fn typed_by_you(content: &Value) -> Option<String> {
+    let text = said_text(content)?;
     let text = without_paste_marks(text);
     let text = text.trim();
     let theirs = text.starts_with('<') || text.starts_with(INTERRUPTED);
@@ -2615,6 +2667,60 @@ mod tests {
         assert_eq!(
             said_after(&path, 0, 100).unwrap(),
             Some("the answer".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_last_turn_ends_answered_or_interrupted_or_is_still_open() {
+        let said = |text: &str| {
+            let content = serde_json::json!([{ "type": "text", "text": text }]);
+            serde_json::json!({ "type": "assistant", "message": { "content": content } })
+                .to_string()
+        };
+        let asked = |text: &str| {
+            serde_json::json!({ "type": "user", "message": { "content": text } }).to_string()
+        };
+        let stopped = serde_json::json!({ "type": "user", "message": { "content": [{ "type": "text", "text": "[Request interrupted by user]" }] } }).to_string();
+        let ended = r#"{"type":"system","subtype":"turn_duration","durationMs":744}"#;
+        let turn = |lines: &[&str]| last_turn_in(&lines.join("\n"), 100);
+        let first = asked("first");
+        let earlier = said("an earlier answer");
+        let again = asked("again");
+        let working = said("let me look");
+        let answer = said("the answer");
+        assert_eq!(turn(&[]), LastTurn::Unasked);
+        assert_eq!(
+            turn(&[&first, &earlier, ended]),
+            LastTurn::Ended(Some("an earlier answer".to_owned()))
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &again, &working]),
+            LastTurn::Open
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &again, &working, &stopped]),
+            LastTurn::Interrupted
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &again, &working, &answer, ended]),
+            LastTurn::Ended(Some("the answer".to_owned()))
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &again, ended]),
+            LastTurn::Ended(None)
+        );
+        assert_eq!(
+            turn(&[
+                &first,
+                &earlier,
+                ended,
+                &again,
+                &stopped,
+                &asked("third"),
+                &answer,
+                ended
+            ]),
+            LastTurn::Ended(Some("the answer".to_owned()))
         );
     }
 

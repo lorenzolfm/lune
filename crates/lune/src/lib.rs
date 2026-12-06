@@ -576,9 +576,9 @@ mod tests {
             agreed::PLANNED,
             start::UNFINISHED,
             daemon::NONE_RUNS,
-            handoff::WAITS_ON_YOU,
-            handoff::FAILED,
-            handoff::LIMIT,
+            handoff::Exit::WaitsOnYou.code(),
+            handoff::Exit::Failed.code(),
+            handoff::Exit::Unanswered.code(),
         ];
         assert_eq!(exits(SKILL), BTreeSet::from(codes));
         let stale = "It exits\n7, and with `--yes` it exits 3. Exit 1 means it failed.\n";

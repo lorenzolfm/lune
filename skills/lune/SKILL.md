@@ -42,7 +42,7 @@ gh pr view          # the pull request of the branch you run on
 
 ```sh
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
-lune ask --to <terminal> ["<follow-up>"] | --wait
+lune ask --to <key> ["<follow-up>"] | --wait
 lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] <folder|branch|'#issue'|issue or PR link>
 lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
@@ -234,9 +234,9 @@ take over.
 
 ```sh
 lune ask claude --chrome "Open https://example.com/pricing and bring back the price of each plan, as a list"
-lune ask claude < brief.md                  # a long brief, on stdin
-lune ask --to 12 "Now the yearly prices"    # the same session, one more turn
-lune ask --to 12 --wait                     # type nothing: wait for its turn to end, and print its answer
+lune ask claude < brief.md                          # a long brief, on stdin
+lune ask --to 12@1765000000123 "Now the yearly prices"   # the same session, one more turn
+lune ask --to 12@1765000000123 --wait               # type nothing: wait for its turn to end, and print its answer
 ```
 
 - Claude Code starts with none of your context. Write a brief that stands on
@@ -244,15 +244,19 @@ lune ask --to 12 --wait                     # type nothing: wait for its turn to
   and what to bring back, in what shape. Ask for the link of each artifact it
   publishes and the path of each file it writes: only its last message comes
   back, and lune tells it so.
-- stderr names the terminal the view runs in (`terminal 12`); `--to 12`
-  asks that session again, with all it learned before.
+- stderr names the terminal the view runs in, and the key to ask it by
+  (`--to 12@1765000000123`): pass that key whole, so lune refuses a terminal
+  made again since under the same number. `--to 12` names it by its number
+  alone, as `lune agents` does.
 - Exit 0: it answered, and stdout holds the answer. Exit 6: it waits on the
   user, to answer a question or allow a tool, or at a first-run dialog of its
-  view; stderr says what. Tell the user, and once they say it is past that, run
-  `lune ask --to <terminal> --wait`. Exit 7: its turn failed, or it was
-  stopped. Exit 8: no answer within `--timeout-secs` (3 hours by default) and
-  it still works: run `lune ask --to <terminal> --wait` to wait on. Exit 1:
-  nothing was asked, and stderr says why.
+  view, or the brief may sit typed and unsent in its input box; stderr says
+  what. Tell the user, and once they say it is past that, run
+  `lune ask --to <key> --wait`. Exit 7: its turn failed, or it was stopped;
+  with `--wait` on an agent at rest, its last turn was. Exit 8: no answer yet,
+  within `--timeout-secs` (3 hours by default) or before lune lost sight of
+  the turn, and it may still work: run `lune ask --to <key> --wait` to wait
+  on. Exit 1: nothing was asked, and stderr says why.
 - Where your shell tool cuts commands off sooner than the task takes, pass a
   shorter `--timeout-secs` and wait on with `--wait`, as often as it takes.
 - It runs with Claude Code's own settings, in the mode the user set up for
