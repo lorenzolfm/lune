@@ -750,7 +750,17 @@ mod model {
             let closed = holding.terminals.slots.len();
             assert!(closed <= TERMINALS_MAX);
             for terminal in holding.terminals.placed() {
+                assert!(
+                    !terminal.handle.is_closed(),
+                    "placed terminal {} is open before unreached shutdown",
+                    terminal.key.id
+                );
                 terminal.handle.close();
+                assert!(
+                    terminal.handle.is_closed(),
+                    "unreached shutdown marks terminal {}'s handle closed",
+                    terminal.key.id
+                );
             }
             *self = Model::Ended(Ending::Unreached(unreached));
             Some(closed)
@@ -1017,6 +1027,10 @@ mod model {
             assert_eq!(
                 closed.key.id, terminal,
                 "closed terminal key matches its slot"
+            );
+            assert!(
+                !closed.handle.is_closed(),
+                "placed terminal {terminal} is open before closing"
             );
             closed.handle.close();
             assert!(
