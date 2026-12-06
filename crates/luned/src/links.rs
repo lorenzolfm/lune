@@ -380,12 +380,10 @@ impl Linear {
         match git::common_within(from.as_str(), ANSWER) {
             Common::Of(_) => Ok(from.to_string()),
             Common::NoRepository => Err(format!("{from} is in no repository")),
-            Common::Unsaid(why) => {
-                Err(format!("git did not say what repository {from} is in: {why}"))
-            }
-            Common::BareUnread(bare) => {
-                Err(format!("{from} is in {}", Common::bare_unread(&bare)))
-            }
+            Common::Unsaid(why) => Err(format!(
+                "git did not say what repository {from} is in: {why}"
+            )),
+            Common::BareUnread(bare) => Err(format!("{from} is in {}", Common::bare_unread(&bare))),
             Common::Gone => Err(format!("{from} is gone")),
         }
     }
@@ -4155,9 +4153,15 @@ mod tests {
         let gh_issue = IssuePage::parse("https://github.com/owner/repo/issues/42").unwrap();
         let linear_issue = IssuePage::parse("https://linear.app/acme/issue/ISSUE-42").unwrap();
         let issue_branch = Branch("issue-42".to_owned());
-        assert_eq!(check_branch_issue(&repo, &issue_branch, &linear_issue), Ok(()));
+        assert_eq!(
+            check_branch_issue(&repo, &issue_branch, &linear_issue),
+            Ok(())
+        );
         github::remember_issue(&repo, issue_branch.as_str(), &linear_issue).unwrap();
-        assert_eq!(check_branch_issue(&repo, &issue_branch, &linear_issue), Ok(()));
+        assert_eq!(
+            check_branch_issue(&repo, &issue_branch, &linear_issue),
+            Ok(())
+        );
         assert_eq!(
             check_branch_issue(&repo, &issue_branch, &gh_issue),
             Err(Unready::Failed(format!(
