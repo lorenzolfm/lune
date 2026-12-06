@@ -379,17 +379,14 @@ impl Linear {
         let from = &self.from;
         match git::common_within(from.as_str(), ANSWER) {
             Common::Of(_) => Ok(from.to_string()),
-            Common::NoRepository => {
-                Err(format!("{from}, the row highlighted, is in no repository"))
+            Common::NoRepository => Err(format!("{from} is in no repository")),
+            Common::Unsaid(why) => {
+                Err(format!("git did not say what repository {from} is in: {why}"))
             }
-            Common::Unsaid(why) => Err(format!(
-                "git did not say what repository {from}, the row highlighted, is in: {why}"
-            )),
-            Common::BareUnread(bare) => Err(format!(
-                "{from}, the row highlighted, is in {}",
-                Common::bare_unread(&bare)
-            )),
-            Common::Gone => Err(format!("{from}, the row highlighted, is gone")),
+            Common::BareUnread(bare) => {
+                Err(format!("{from} is in {}", Common::bare_unread(&bare)))
+            }
+            Common::Gone => Err(format!("{from} is gone")),
         }
     }
 }
@@ -1391,6 +1388,9 @@ fn ready(
     let work = Readied::Link(link.clone());
     let remote = seen.get(&repository).and_then(Looked::remote);
     if let Some(branch) = link.branch() {
+        if let Some(issue) = link.issue_page() {
+            check_branch_issue(&repository, &branch, &issue)?;
+        }
         let refusal = Refusal::default();
         let moved = thread::scope(|scope| {
             let vetting =
@@ -1508,6 +1508,17 @@ fn kind_holds(link: &Link, doings: &Doings) -> Result<(), String> {
     Ok(())
 }
 
+fn check_branch_issue(repository: &str, branch: &Branch, issue: &IssuePage) -> Result<(), Unready> {
+    match github::stored_issue(repository, branch.as_str()) {
+        Ok(Some(existing)) if existing != *issue => Err(Unready::Failed(format!(
+            "branch {branch} already works on {}",
+            existing.url()
+        ))),
+        Ok(_) => Ok(()),
+        Err(why) => Err(Unready::Failed(why)),
+    }
+}
+
 fn ready_linear(
     linear: &Linear,
     reads_moved_off: bool,
@@ -1522,14 +1533,7 @@ fn ready_linear(
     assert!(!branch.as_str().starts_with('-'));
     assert!(Branch::parse(branch.as_str()).is_ok());
     let issue = IssuePage::Linear(linear.page.clone());
-    if let Ok(Some(existing)) = github::stored_issue(&repository, branch.as_str())
-        && existing != issue
-    {
-        return Err(Unready::Failed(format!(
-            "branch {branch} already works on {}",
-            existing.url()
-        )));
-    }
+    check_branch_issue(&repository, &branch, &issue)?;
     let work = Readied::Linear(linear.page.clone());
     if reads_moved_off && let Some(moved) = moved_off(&repository, &root, branch.as_str())? {
         return Ok(moved.ready(worked, work));
@@ -4145,7 +4149,44 @@ mod tests {
         let outside = Linear::parse(url, directory(&notes)).unwrap();
         assert_eq!(
             outside.repository(),
-            Err(format!("{notes}, the row highlighted, is in no repository"))
+            Err(format!("{notes} is in no repository"))
+        );
+
+        let gh_issue = IssuePage::parse("https://github.com/owner/repo/issues/42").unwrap();
+        let linear_issue = IssuePage::parse("https://linear.app/acme/issue/ISSUE-42").unwrap();
+        let issue_branch = Branch("issue-42".to_owned());
+        assert_eq!(check_branch_issue(&repo, &issue_branch, &linear_issue), Ok(()));
+        github::remember_issue(&repo, issue_branch.as_str(), &linear_issue).unwrap();
+        assert_eq!(check_branch_issue(&repo, &issue_branch, &linear_issue), Ok(()));
+        assert_eq!(
+            check_branch_issue(&repo, &issue_branch, &gh_issue),
+            Err(Unready::Failed(format!(
+                "branch issue-42 already works on {}",
+                linear_issue.url()
+            ))),
+            "a GitHub issue refuses to overwrite a Linear issue on branch issue-42"
+        );
+        assert!(
+            git(
+                &scratch,
+                &[
+                    "-C",
+                    &repo,
+                    "config",
+                    "--local",
+                    "--add",
+                    "branch.issue-42.lune-issue",
+                    gh_issue.url(),
+                ]
+            )
+            .is_some()
+        );
+        assert!(
+            matches!(
+                check_branch_issue(&repo, &issue_branch, &linear_issue),
+                Err(Unready::Failed(ref why)) if why.contains("names 2 issues")
+            ),
+            "corrupt or duplicate stored issue config is refused rather than silently overwritten"
         );
 
         let pasted = Pasted::new(Work::Linear(linear.clone()), Vec::new());
