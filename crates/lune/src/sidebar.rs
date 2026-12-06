@@ -1205,10 +1205,9 @@ enum Row {
     Sleeping {
         machine: Machine,
         place: SleepingPlace,
-        view_id: ViewId,
         icon: &'static str,
         label: String,
-        since: Option<SystemTime>,
+        since: SystemTime,
         hits: Vec<usize>,
     },
     Making {
@@ -1547,7 +1546,7 @@ impl Row {
         match self {
             Row::Machine { away, .. } => away.as_ref().and_then(|away| away.said().1),
             Row::View { marked, .. } => marked.as_ref().and_then(|marked| marked.since),
-            Row::Sleeping { since, .. } => *since,
+            Row::Sleeping { since, .. } => Some(*since),
             Row::Project { .. } | Row::Worktree { .. } | Row::Making { .. } => None,
         }
     }
@@ -1724,7 +1723,7 @@ impl KnownTerminal {
                 id: terminal.id,
                 cwd: terminal.cwd.clone(),
                 harness: *harness,
-                topic: topic.as_ref().map(|said| said.as_str().to_owned()),
+                topic: topic.clone(),
                 since: *since,
             }),
             rows::Found::Lost | rows::Found::Looking => KnownTerminal::Unfound(terminal.id),
@@ -1759,16 +1758,16 @@ struct SleepingTerminal {
     id: ViewId,
     cwd: Dir,
     harness: lune_domain::agent::Harness,
-    topic: Option<String>,
-    since: Option<SystemTime>,
+    topic: Option<Said>,
+    since: SystemTime,
 }
 
 impl SleepingTerminal {
     fn label(&self) -> String {
-        self.topic
-            .clone()
-            .filter(|topic| !topic.trim().is_empty())
-            .unwrap_or_else(|| self.harness.program().to_owned())
+        self.topic.as_ref().map_or_else(
+            || self.harness.program().to_owned(),
+            |topic| topic.as_str().to_owned(),
+        )
     }
 }
 
@@ -4934,7 +4933,6 @@ impl SidebarState {
                 Row::Sleeping {
                     machine,
                     place,
-                    view_id,
                     label,
                     since,
                     ..
@@ -4956,11 +4954,11 @@ impl SidebarState {
                         "a sleeping row follows its own worktree's row"
                     );
                     worktree.views.push(tray::View {
-                        id: *view_id,
+                        id: place.view,
                         mark: Some(Mark::Sleeping.glyph(SpinnerFrame::REST).0),
                         new: false,
                         label: label.clone(),
-                        age: since.map(|since| age(since, wall)),
+                        age: Some(age(*since, wall)),
                     });
                 }
             }
@@ -5918,7 +5916,6 @@ impl SidebarState {
                                 let row = Row::Sleeping {
                                     machine: machine.clone(),
                                     place,
-                                    view_id: sleeping.id,
                                     icon: icons::harness(sleeping.harness),
                                     label,
                                     since: sleeping.since,
@@ -10374,7 +10371,7 @@ fn build_view_status(
             let sleeping = worktree?.sleeping().find(|term| term.id == *id);
             let label =
                 sleeping.map_or_else(|| harness.program().to_owned(), SleepingTerminal::label);
-            let since = sleeping.and_then(|term| term.since);
+            let since = sleeping.map(|term| term.since);
             Some(statusbar::ViewInfo {
                 marked: Some(statusbar::ViewMarked {
                     mark: LiveMark::Sleeping,
@@ -11295,7 +11292,7 @@ fn row_lines(
             hits,
             ..
         } => {
-            let age = since.map_or_default(|since| age(since, now));
+            let age = age(*since, now);
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let look = Look::Seen;
             let label_style = look.label();

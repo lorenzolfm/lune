@@ -356,13 +356,32 @@ pub struct View {
     pub stamp: Option<Stamp>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum Harness {
+    ClaudeCode,
+    Pi,
+    Antigravity,
+    Codex,
+}
+
+impl From<lune_domain::agent::Harness> for Harness {
+    fn from(harness: lune_domain::agent::Harness) -> Self {
+        match harness {
+            lune_domain::agent::Harness::ClaudeCode => Harness::ClaudeCode,
+            lune_domain::agent::Harness::Pi => Harness::Pi,
+            lune_domain::agent::Harness::Antigravity => Harness::Antigravity,
+            lune_domain::agent::Harness::Codex => Harness::Codex,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 #[uniffi::export(Eq, Hash)]
 pub enum Found {
     Key { key: Arc<TerminalKey> },
     Lost,
     Looking,
-    Sleeping { harness: String },
+    Sleeping { harness: Harness },
     Unread { why: String },
     Untold,
 }
@@ -912,21 +931,27 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
         Some(terminal::State::StateLost(())) => (Found::Lost, None, None, None),
         Some(terminal::State::StateLooking(())) => (Found::Looking, None, None, None),
         Some(terminal::State::Sleeping(sleeping)) => {
-            let harness = match api::Harness::try_from(sleeping.harness) {
-                Ok(api::Harness::ClaudeCode) => "claude",
-                Ok(api::Harness::Pi) => "pi",
-                Ok(api::Harness::Antigravity) => "agy",
-                Ok(api::Harness::Codex) => "codex",
-                Ok(api::Harness::Unspecified) | Err(_) => "agent",
-            };
-            (
-                Found::Sleeping {
-                    harness: harness.to_owned(),
+            match lune_domain::agent::Harness::said(Some(sleeping.harness)) {
+                Ok(harness) => match &sleeping.topic {
+                    Some(topic) if topic.trim().is_empty() => (
+                        Found::Unread {
+                            why: "sleeping: an empty topic".to_owned(),
+                        },
+                        None,
+                        None,
+                        None,
+                    ),
+                    topic => (
+                        Found::Sleeping {
+                            harness: harness.into(),
+                        },
+                        topic.clone(),
+                        None,
+                        None,
+                    ),
                 },
-                sleeping.topic.clone(),
-                None,
-                None,
-            )
+                Err(why) => (Found::Unread { why }, None, None, None),
+            }
         }
         None => {
             let found = match &view.found {
@@ -2479,9 +2504,48 @@ mod tests {
         assert_eq!(
             view.found,
             Found::Sleeping {
-                harness: "codex".to_owned()
+                harness: Harness::Codex
             }
         );
         assert_eq!(view.topic.as_deref(), Some("Idle refactor"));
+    }
+
+    #[test]
+    fn a_sleeping_terminal_rejects_unspecified_harness_and_empty_topic() {
+        let bad_harness = api::Terminal {
+            id: 8,
+            folder: "/w/lune".to_owned(),
+            state: Some(terminal::State::Sleeping(terminal::Sleeping {
+                harness: api::Harness::Unspecified.into(),
+                topic: None,
+                since: None,
+            })),
+            ..api::Terminal::default()
+        };
+        let model = told("nixos", &worktree_on(vec![bad_harness]));
+        let view = match &first_project(&model).holds {
+            Holds::Folder { worktree } => &worktree.views[0],
+            Holds::Clone { worktrees, .. } => &worktrees[0].views[0],
+            Holds::Untold => panic!("expected worktree views"),
+        };
+        assert!(matches!(view.found, Found::Unread { .. }));
+
+        let empty_topic = api::Terminal {
+            id: 9,
+            folder: "/w/lune".to_owned(),
+            state: Some(terminal::State::Sleeping(terminal::Sleeping {
+                harness: api::Harness::ClaudeCode.into(),
+                topic: Some("   ".to_owned()),
+                since: None,
+            })),
+            ..api::Terminal::default()
+        };
+        let model = told("nixos", &worktree_on(vec![empty_topic]));
+        let view = match &first_project(&model).holds {
+            Holds::Folder { worktree } => &worktree.views[0],
+            Holds::Clone { worktrees, .. } => &worktrees[0].views[0],
+            Holds::Untold => panic!("expected worktree views"),
+        };
+        assert!(matches!(view.found, Found::Unread { .. }));
     }
 }

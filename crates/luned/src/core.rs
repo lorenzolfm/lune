@@ -1340,14 +1340,16 @@ impl Known {
             let topic = TranscriptHarness::of(agent.harness)
                 .and_then(|harness| {
                     let id = agent.session_id.as_ref()?.as_str();
-                    self.topics[harness.index()].get(id).cloned()
+                    self.topics[harness.index()]
+                        .get(id)
+                        .and_then(|said| crate::sleep::store::clean_topic(said.as_str()))
                 })
                 .or_else(|| {
                     agent
                         .name
                         .as_ref()
                         .and_then(|name| name.given().or_else(|| name.auto()))
-                        .and_then(|text| Said::new(text.to_owned()))
+                        .and_then(crate::sleep::store::clean_topic)
                 });
             if let Some(topic) = topic {
                 topics.insert(agent.pid, topic);
@@ -1654,7 +1656,7 @@ impl Known {
                 State::Sleeping(api::terminal::Sleeping {
                     harness: asleep.harness.to_api().into(),
                     topic: asleep.topic.as_ref().map(|topic| topic.as_str().to_owned()),
-                    since: Some(asleep.since.into()),
+                    since: Some(asleep.since.to_timestamp()),
                 }),
                 terminal.folder(),
                 None,

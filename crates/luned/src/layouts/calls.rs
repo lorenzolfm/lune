@@ -134,6 +134,22 @@ impl Calls {
         })
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub fn dry() -> (Calls, Box<dyn std::any::Any>) {
+        let (sent, calls) = mpsc::sync_channel(CALLS_MAX);
+        let (answered, answers) = mpsc::sync_channel(CALLS_MAX);
+        (
+            Calls {
+                sent,
+                answers,
+                called: 0,
+                answered: 0,
+            },
+            Box::new((calls, answered)),
+        )
+    }
+
     pub fn out(&self) -> usize {
         assert!(
             self.answered <= self.called,

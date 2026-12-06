@@ -2,7 +2,7 @@ pub mod config;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
@@ -11,7 +11,7 @@ use lune_domain::projects::{TerminalViewId, VIEWS_MAX};
 use crate::process::AgentPid;
 use crate::statuses::{ActiveStatus, Subagent, SubagentPhase};
 
-pub use config::SleepConfig;
+pub use config::{SleepAfter, SleepConfig};
 pub use store::{Asleep, SleepStore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,15 +140,13 @@ impl IdleTracker {
             .is_some_and(|entry| entry.key == key && entry.agent_pid == pid && entry.saved_session)
     }
 
-    pub fn check(
+    pub fn check<'a>(
         &mut self,
         config: &SleepConfig,
-        observations: &[Observation],
+        observations: &'a [Observation],
         now: Instant,
-    ) -> Vec<usize> {
+    ) -> Vec<&'a Observation> {
         assert!(observations.len() <= VIEWS_MAX);
-        assert!(config.after >= Duration::from_secs(config::AFTER_SECS_MIN));
-        assert!(config.after <= Duration::from_secs(config::AFTER_SECS_MAX));
         let seen: BTreeSet<TerminalViewId> = observations
             .iter()
             .map(|observation| observation.terminal)
@@ -156,8 +154,9 @@ impl IdleTracker {
         assert_eq!(seen.len(), observations.len());
         self.tracked.retain(|terminal, _| seen.contains(terminal));
 
+        let enabled_after = config.enabled_after();
         let mut due = Vec::new();
-        for (index, observation) in observations.iter().enumerate() {
+        for observation in observations {
             let entry = self
                 .tracked
                 .entry(observation.terminal)
@@ -189,7 +188,7 @@ impl IdleTracker {
                 entry.last_input_at = observation.last_input_at;
                 entry.eligible_since = None;
             }
-            let eligible = config.enabled
+            let eligible = enabled_after.is_some()
                 && !observation.in_view
                 && observation.blocker.is_none()
                 && is_resting_after_turn(
@@ -197,17 +196,16 @@ impl IdleTracker {
                     entry.saw_working,
                     entry.saved_session,
                 );
-            if eligible {
+            if let (true, Some(after)) = (eligible, enabled_after) {
                 let since = *entry.eligible_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= config.after {
-                    due.push(index);
+                if now.saturating_duration_since(since) >= after.duration() {
+                    due.push(observation);
                 }
             } else {
                 entry.eligible_since = None;
             }
         }
         assert!(self.tracked.len() <= VIEWS_MAX);
-        assert!(due.len() <= observations.len());
         due
     }
 }
@@ -251,47 +249,49 @@ mod tests {
         }
     }
 
+    fn due_terminals(due: Vec<&Observation>) -> Vec<TerminalViewId> {
+        due.into_iter().map(|obs| obs.terminal).collect()
+    }
+
     #[test]
     fn sleeps_every_harness_once_all_conditions_hold_for_after() {
-        let cfg = SleepConfig {
-            enabled: true,
-            after: Duration::from_mins(30),
-            warnings: Vec::new(),
+        let cfg = SleepConfig::Enabled {
+            after: SleepAfter::from_secs(30 * 60).unwrap(),
         };
         let t0 = Instant::now();
         for (idx, harness) in Harness::ALL.into_iter().enumerate() {
             let mut tracker = IdleTracker::default();
             let tid = terminal_id(idx as u64 + 1);
             let sample = obs(tid, harness);
-            assert_eq!(
-                tracker.check(&cfg, std::slice::from_ref(&sample), t0),
-                Vec::<usize>::new()
+            assert!(
+                tracker
+                    .check(&cfg, std::slice::from_ref(&sample), t0)
+                    .is_empty()
+            );
+            assert!(
+                tracker
+                    .check(
+                        &cfg,
+                        std::slice::from_ref(&sample),
+                        t0 + Duration::from_secs(1799)
+                    )
+                    .is_empty()
             );
             assert_eq!(
-                tracker.check(
-                    &cfg,
-                    std::slice::from_ref(&sample),
-                    t0 + Duration::from_secs(1799)
-                ),
-                Vec::<usize>::new()
-            );
-            assert_eq!(
-                tracker.check(
+                due_terminals(tracker.check(
                     &cfg,
                     std::slice::from_ref(&sample),
                     t0 + Duration::from_mins(30)
-                ),
-                vec![0]
+                )),
+                vec![tid]
             );
         }
     }
 
     #[test]
     fn viewing_typing_working_blocked_error_subagent_flow_or_unresumable_resets_timer() {
-        let cfg = SleepConfig {
-            enabled: true,
-            after: Duration::from_mins(1),
-            warnings: Vec::new(),
+        let cfg = SleepConfig::Enabled {
+            after: SleepAfter::from_secs(60).unwrap(),
         };
         let tid = terminal_id(1);
         let base = obs(tid, Harness::ClaudeCode);
@@ -345,44 +345,45 @@ mod tests {
 
         for interrupted in cases {
             let mut tracker = IdleTracker::default();
-            assert_eq!(
-                tracker.check(&cfg, std::slice::from_ref(&base), t0),
-                Vec::<usize>::new()
+            assert!(
+                tracker
+                    .check(&cfg, std::slice::from_ref(&base), t0)
+                    .is_empty()
             );
-            assert_eq!(
-                tracker.check(
-                    &cfg,
-                    std::slice::from_ref(&interrupted),
-                    t0 + Duration::from_secs(50)
-                ),
-                Vec::<usize>::new()
+            assert!(
+                tracker
+                    .check(
+                        &cfg,
+                        std::slice::from_ref(&interrupted),
+                        t0 + Duration::from_secs(50)
+                    )
+                    .is_empty()
             );
-            assert_eq!(
-                tracker.check(
-                    &cfg,
-                    std::slice::from_ref(&base),
-                    t0 + Duration::from_secs(70)
-                ),
-                Vec::<usize>::new(),
+            assert!(
+                tracker
+                    .check(
+                        &cfg,
+                        std::slice::from_ref(&base),
+                        t0 + Duration::from_secs(70)
+                    )
+                    .is_empty(),
                 "timer must restart from when all conditions hold again"
             );
             assert_eq!(
-                tracker.check(
+                due_terminals(tracker.check(
                     &cfg,
                     std::slice::from_ref(&base),
                     t0 + Duration::from_secs(130)
-                ),
-                vec![0]
+                )),
+                vec![tid]
             );
         }
     }
 
     #[test]
     fn brand_new_idle_agent_without_saved_session_or_turn_does_not_sleep() {
-        let cfg = SleepConfig {
-            enabled: true,
-            after: Duration::from_mins(1),
-            warnings: Vec::new(),
+        let cfg = SleepConfig::Enabled {
+            after: SleepAfter::from_secs(60).unwrap(),
         };
         let tid = terminal_id(1);
         let mut tracker = IdleTracker::default();
@@ -392,80 +393,80 @@ mod tests {
             ..obs(tid, Harness::ClaudeCode)
         };
         let t0 = Instant::now();
-        assert_eq!(
-            tracker.check(&cfg, std::slice::from_ref(&fresh), t0),
-            Vec::<usize>::new()
+        assert!(
+            tracker
+                .check(&cfg, std::slice::from_ref(&fresh), t0)
+                .is_empty()
         );
-        assert_eq!(
-            tracker.check(
-                &cfg,
-                std::slice::from_ref(&fresh),
-                t0 + Duration::from_mins(2)
-            ),
-            Vec::<usize>::new()
+        assert!(
+            tracker
+                .check(
+                    &cfg,
+                    std::slice::from_ref(&fresh),
+                    t0 + Duration::from_mins(2)
+                )
+                .is_empty()
         );
 
         let working = Observation {
             status: Some(ActiveStatus::Working),
             ..fresh.clone()
         };
-        assert_eq!(
-            tracker.check(
-                &cfg,
-                std::slice::from_ref(&working),
-                t0 + Duration::from_secs(130)
-            ),
-            Vec::<usize>::new()
+        assert!(
+            tracker
+                .check(
+                    &cfg,
+                    std::slice::from_ref(&working),
+                    t0 + Duration::from_secs(130)
+                )
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .check(
+                    &cfg,
+                    std::slice::from_ref(&fresh),
+                    t0 + Duration::from_secs(140)
+                )
+                .is_empty()
         );
         assert_eq!(
-            tracker.check(
-                &cfg,
-                std::slice::from_ref(&fresh),
-                t0 + Duration::from_secs(140)
-            ),
-            Vec::<usize>::new()
-        );
-        assert_eq!(
-            tracker.check(
+            due_terminals(tracker.check(
                 &cfg,
                 std::slice::from_ref(&fresh),
                 t0 + Duration::from_secs(200)
-            ),
-            vec![0]
+            )),
+            vec![tid]
         );
     }
 
     #[test]
     fn disabled_config_never_sleeps() {
-        let cfg = SleepConfig {
-            enabled: false,
-            after: Duration::from_secs(1),
-            warnings: Vec::new(),
-        };
+        let cfg = SleepConfig::Disabled;
         let tid = terminal_id(1);
         let mut tracker = IdleTracker::default();
         let sample = obs(tid, Harness::Codex);
         let t0 = Instant::now();
-        assert_eq!(
-            tracker.check(&cfg, std::slice::from_ref(&sample), t0),
-            Vec::<usize>::new()
+        assert!(
+            tracker
+                .check(&cfg, std::slice::from_ref(&sample), t0)
+                .is_empty()
         );
-        assert_eq!(
-            tracker.check(
-                &cfg,
-                std::slice::from_ref(&sample),
-                t0 + Duration::from_hours(1)
-            ),
-            Vec::<usize>::new()
+        assert!(
+            tracker
+                .check(
+                    &cfg,
+                    std::slice::from_ref(&sample),
+                    t0 + Duration::from_hours(1)
+                )
+                .is_empty()
         );
     }
 
     #[test]
     fn tracker_caches_saved_session_per_key_and_pid_until_replaced() {
-        let cfg = SleepConfig {
-            enabled: true,
-            after: Duration::from_mins(1),
-            warnings: Vec::new(),
+        let cfg = SleepConfig::Enabled {
+            after: SleepAfter::from_secs(60).unwrap(),
         };
         let tid = terminal_id(1);
         let mut tracker = IdleTracker::default();
@@ -475,9 +476,10 @@ mod tests {
             has_saved_session: true,
             ..obs(tid, Harness::ClaudeCode)
         };
-        assert_eq!(
-            tracker.check(&cfg, std::slice::from_ref(&first), t0),
-            Vec::<usize>::new()
+        assert!(
+            tracker
+                .check(&cfg, std::slice::from_ref(&first), t0)
+                .is_empty()
         );
         assert!(tracker.has_saved_session(tid, first.key, first.agent_pid));
 
@@ -487,13 +489,14 @@ mod tests {
             ..first.clone()
         };
         assert!(!tracker.has_saved_session(tid, next_pid.key, next_pid.agent_pid));
-        assert_eq!(
-            tracker.check(
-                &cfg,
-                std::slice::from_ref(&next_pid),
-                t0 + Duration::from_mins(2)
-            ),
-            Vec::<usize>::new()
+        assert!(
+            tracker
+                .check(
+                    &cfg,
+                    std::slice::from_ref(&next_pid),
+                    t0 + Duration::from_mins(2)
+                )
+                .is_empty()
         );
         assert!(!tracker.has_saved_session(tid, next_pid.key, next_pid.agent_pid));
     }

@@ -4,10 +4,10 @@ use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
 use lune_domain::projects::{Id, VIEWS_MAX, ViewId};
+use lune_protocol::program_resume::ReportedAt;
 use lune_protocol::said::Said;
 use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,15 @@ const _: () = assert!(STORE_BYTES_MAX > 0);
 pub struct Asleep {
     pub harness: Harness,
     pub topic: Option<Said>,
-    pub since: SystemTime,
+    pub since: ReportedAt,
+}
+
+/// Normalizes a sleeping-view topic so absent topics have a single representation (`None`).
+/// Whitespace-only strings are treated as absent.
+#[must_use]
+pub fn clean_topic(raw: &str) -> Option<Said> {
+    let trimmed = raw.trim();
+    Said::new(trimmed.to_owned())
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -80,6 +88,12 @@ struct DiskEntry {
     since_nanos: u32,
 }
 
+/// Durable sleep metadata (`sleep/views.json`).
+///
+/// Store-layer limit: `projects`, `resume/records.json`, and `sleep/views.json` are separate
+/// files without cross-file transactions. `projects.lock` enforces a single `luned` writer;
+/// if an external writer modifies `views.json` after startup, the store degrades to `ReadOnly`
+/// so previously loaded sleeping views remain visible and are not silently mass-woken as `Lost`.
 enum StoreState {
     #[cfg(test)]
     Memory(BTreeMap<ViewId, Asleep>),
@@ -88,7 +102,11 @@ enum StoreState {
         views: BTreeMap<ViewId, Asleep>,
         written: Option<Vec<u8>>,
     },
-    Unkept(String),
+    ReadOnly {
+        views: BTreeMap<ViewId, Asleep>,
+        why: String,
+    },
+    Unopened(String),
 }
 
 enum PersistError {
@@ -115,7 +133,7 @@ impl SleepStore {
             let why = "sleep store disabled: projects are unkept".to_owned();
             return (
                 Self {
-                    state: StoreState::Unkept(why.clone()),
+                    state: StoreState::Unopened(why.clone()),
                 },
                 Some(why),
             );
@@ -126,7 +144,7 @@ impl SleepStore {
                 let why = format!("sleep store disabled: {unset}");
                 (
                     Self {
-                        state: StoreState::Unkept(why.clone()),
+                        state: StoreState::Unopened(why.clone()),
                     },
                     Some(why),
                 )
@@ -150,7 +168,7 @@ impl SleepStore {
             ),
             Err(why) => (
                 Self {
-                    state: StoreState::Unkept(why.clone()),
+                    state: StoreState::Unopened(why.clone()),
                 },
                 Some(why),
             ),
@@ -168,7 +186,7 @@ impl SleepStore {
     #[must_use]
     pub fn unkept(&self) -> Option<&str> {
         match &self.state {
-            StoreState::Unkept(why) => Some(why),
+            StoreState::ReadOnly { why, .. } | StoreState::Unopened(why) => Some(why),
             StoreState::Kept { .. } => None,
             #[cfg(test)]
             StoreState::Memory(_) => None,
@@ -187,10 +205,10 @@ impl SleepStore {
 
     fn views(&self) -> Option<&BTreeMap<ViewId, Asleep>> {
         match &self.state {
-            StoreState::Kept { views, .. } => Some(views),
+            StoreState::Kept { views, .. } | StoreState::ReadOnly { views, .. } => Some(views),
             #[cfg(test)]
             StoreState::Memory(views) => Some(views),
-            StoreState::Unkept(_) => None,
+            StoreState::Unopened(_) => None,
         }
     }
 
@@ -209,7 +227,11 @@ impl SleepStore {
             Ok(()) => {}
             Err(PersistError::Changed(why)) => {
                 log::say(&why);
-                self.state = StoreState::Unkept(why.clone());
+                let kept_views = std::mem::take(views);
+                self.state = StoreState::ReadOnly {
+                    views: kept_views,
+                    why: why.clone(),
+                };
                 return Err(PersistError::Changed(why));
             }
             Err(PersistError::Io(why)) => return Err(PersistError::Io(why)),
@@ -226,13 +248,15 @@ impl SleepStore {
 
     pub fn insert(&mut self, view: ViewId, asleep: Asleep) -> Result<(), String> {
         let next = match &mut self.state {
-            StoreState::Unkept(why) => return Err(why.clone()),
+            StoreState::ReadOnly { why, .. } | StoreState::Unopened(why) => {
+                return Err(why.clone());
+            }
             #[cfg(test)]
             StoreState::Memory(views) => {
                 if views.get(&view) == Some(&asleep) {
                     return Ok(());
                 }
-                insert_bounded(views, view, asleep);
+                insert_checked(views, view, asleep)?;
                 return Ok(());
             }
             StoreState::Kept { views, .. } => {
@@ -240,7 +264,7 @@ impl SleepStore {
                     return Ok(());
                 }
                 let mut next = views.clone();
-                insert_bounded(&mut next, view, asleep);
+                insert_checked(&mut next, view, asleep)?;
                 next
             }
         };
@@ -249,7 +273,9 @@ impl SleepStore {
 
     pub fn remove(&mut self, view: ViewId) -> Result<(), String> {
         let next = match &mut self.state {
-            StoreState::Unkept(why) => return Err(why.clone()),
+            StoreState::ReadOnly { why, .. } | StoreState::Unopened(why) => {
+                return Err(why.clone());
+            }
             #[cfg(test)]
             StoreState::Memory(views) => {
                 views.remove(&view);
@@ -271,7 +297,9 @@ impl SleepStore {
     pub fn remove_many(&mut self, target: &[ViewId]) -> Result<(), String> {
         assert!(target.len() <= VIEWS_MAX);
         let next = match &mut self.state {
-            StoreState::Unkept(why) => return Err(why.clone()),
+            StoreState::ReadOnly { why, .. } | StoreState::Unopened(why) => {
+                return Err(why.clone());
+            }
             #[cfg(test)]
             StoreState::Memory(views) => {
                 assert!(views.len() <= VIEWS_MAX);
@@ -299,7 +327,9 @@ impl SleepStore {
     pub fn retain_views(&mut self, live: &BTreeSet<ViewId>) -> Result<usize, String> {
         assert!(live.len() <= VIEWS_MAX);
         let (next, removed) = match &mut self.state {
-            StoreState::Unkept(why) => return Err(why.clone()),
+            StoreState::ReadOnly { why, .. } | StoreState::Unopened(why) => {
+                return Err(why.clone());
+            }
             #[cfg(test)]
             StoreState::Memory(views) => {
                 assert!(views.len() <= VIEWS_MAX);
@@ -326,27 +356,18 @@ impl SleepStore {
     }
 }
 
-fn insert_bounded(views: &mut BTreeMap<ViewId, Asleep>, view: ViewId, asleep: Asleep) {
+fn insert_checked(
+    views: &mut BTreeMap<ViewId, Asleep>,
+    view: ViewId,
+    asleep: Asleep,
+) -> Result<(), String> {
     assert!(views.len() <= VIEWS_MAX);
-    let is_new = !views.contains_key(&view);
-    if is_new && views.len() >= VIEWS_MAX {
-        let oldest = views
-            .iter()
-            .min_by_key(|(id, entry)| (entry.since, *id))
-            .map(|(&id, _)| id);
-        if let Some(oldest) = oldest {
-            let evicted = views.remove(&oldest);
-            assert!(evicted.is_some());
-            log::say(&format!(
-                "sleep records: evicted oldest sleeping view {oldest} at cap {VIEWS_MAX}"
-            ));
-        }
-    }
-    if is_new {
-        assert!(views.len() < VIEWS_MAX);
+    if !views.contains_key(&view) && views.len() >= VIEWS_MAX {
+        return Err(format!("sleep store is full ({VIEWS_MAX} views)"));
     }
     views.insert(view, asleep);
     assert!(views.len() <= VIEWS_MAX);
+    Ok(())
 }
 
 pub fn forget_in(state_dir: &Path) -> Result<(), String> {
@@ -535,15 +556,10 @@ fn load_file(path: &Path, our_uid: u32) -> Result<LoadedFile, String> {
 }
 
 fn parse_disk_entry(entry: DiskEntry) -> Option<Asleep> {
-    if entry.since_nanos >= 1_000_000_000 {
-        return None;
-    }
-    assert!(entry.since_nanos < 1_000_000_000);
-    let since = UNIX_EPOCH.checked_add(Duration::new(entry.since_secs, entry.since_nanos))?;
-    assert!(since.duration_since(UNIX_EPOCH).is_ok());
+    let since = ReportedAt::from_parts(entry.since_secs, entry.since_nanos).ok()?;
     let topic = match entry.topic {
         None => None,
-        Some(raw) => Some(Said::new(raw)?),
+        Some(raw) => Some(clean_topic(&raw)?),
     };
     Some(Asleep {
         harness: entry.harness.into(),
@@ -579,21 +595,13 @@ fn write_file(path: &Path, views: &BTreeMap<ViewId, Asleep>) -> io::Result<Vec<u
 
     let mut disk_views = BTreeMap::new();
     for (&view, asleep) in views {
-        let elapsed = asleep.since.duration_since(UNIX_EPOCH).map_err(|_| {
-            io::Error::new(
-                ErrorKind::InvalidData,
-                format!("sleeping view {view} has a timestamp before UNIX_EPOCH"),
-            )
-        })?;
-        let since_nanos = elapsed.subsec_nanos();
-        assert!(since_nanos < 1_000_000_000);
         disk_views.insert(
             view.to_string(),
             DiskEntry {
                 harness: asleep.harness.into(),
                 topic: asleep.topic.as_ref().map(|topic| topic.as_str().to_owned()),
-                since_secs: elapsed.as_secs(),
-                since_nanos,
+                since_secs: asleep.since.secs(),
+                since_nanos: asleep.since.nanos(),
             },
         );
     }
@@ -654,8 +662,8 @@ mod tests {
     fn sample(harness: Harness, topic: Option<&str>, secs: u64) -> Asleep {
         Asleep {
             harness,
-            topic: topic.map(|t| Said::new(t.to_owned()).unwrap()),
-            since: UNIX_EPOCH + Duration::from_secs(secs),
+            topic: topic.map(|t| clean_topic(t).unwrap()),
+            since: ReportedAt::from_parts(secs, 0).unwrap(),
         }
     }
 
@@ -688,18 +696,60 @@ mod tests {
     }
 
     #[test]
-    fn rejects_pre_epoch_timestamp_instead_of_clamping() {
+    fn external_modification_degrades_to_read_only_without_forgetting_sleeping_views() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DIR_NAME).join(FILE_NAME);
-        let (mut store, warn) = SleepStore::open_at(path);
+        let (mut store, warn) = SleepStore::open_at(path.clone());
         assert!(warn.is_none());
-        let pre_epoch = Asleep {
-            harness: Harness::ClaudeCode,
-            topic: None,
-            since: UNIX_EPOCH - Duration::from_secs(1),
-        };
-        let err = store.insert(view_id(1), pre_epoch).unwrap_err();
-        assert!(err.contains("UNIX_EPOCH"), "unexpected error: {err}");
+        let first = view_id(1);
+        let second = view_id(2);
+        store
+            .insert(first, sample(Harness::ClaudeCode, Some("topic"), 100))
+            .unwrap();
+
+        fs::write(&path, br#"{"version":1,"views":{}}"#).unwrap();
+
+        let err = store
+            .insert(second, sample(Harness::Codex, None, 200))
+            .unwrap_err();
+        assert!(err.contains("changed since luned read it"), "{err}");
+        assert!(store.unkept().is_some());
+        assert!(
+            store.contains(first),
+            "previously sleeping view must remain visible in read-only mode so it is not mass-woken"
+        );
+        assert!(!store.contains(second));
+    }
+
+    #[test]
+    fn discards_whitespace_only_topics_and_out_of_range_seconds_on_load() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DIR_NAME).join(FILE_NAME);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        let json = serde_json::json!({
+            "version": 1,
+            "views": {
+                view_id(1).to_string(): {
+                    "harness": "claude_code",
+                    "topic": "   ",
+                    "since_secs": 100,
+                    "since_nanos": 0
+                },
+                view_id(2).to_string(): {
+                    "harness": "codex",
+                    "topic": null,
+                    "since_secs": u64::MAX,
+                    "since_nanos": 0
+                }
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (store, warn) = SleepStore::open_at(path);
+        assert!(warn.is_some());
         assert!(!store.contains(view_id(1)));
+        assert!(!store.contains(view_id(2)));
     }
 }

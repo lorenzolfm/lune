@@ -101,13 +101,24 @@ extension LuneView {
     }
 }
 
+extension Harness {
+    var program: String {
+        switch self {
+        case .claudeCode: "claude"
+        case .pi: "pi"
+        case .antigravity: "agy"
+        case .codex: "codex"
+        }
+    }
+}
+
 extension Found {
     var words: String? {
         switch self {
         case .key, .untold: nil
         case .lost: "lost: lune-mux no longer holds it"
         case .looking: "looking for it in lune-mux"
-        case .sleeping(let harness): "sleeping (\(harness))"
+        case .sleeping(let harness): "sleeping (\(harness.program))"
         case .unread(let why): why
         }
     }
