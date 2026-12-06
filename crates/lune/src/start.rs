@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowMode;
-use lune_domain::projects::{Argv, Dir, Opens, WorktreeId};
+use lune_domain::projects::{Argv, Cwd, Dir, Opens, WorktreeId};
 use lune_protocol::linear::{LinearIssuePage, on_linear};
 use luned::links::{self, Branch, Link, Of, Pasted, Unready, Worked};
 use luned::mux::own::terminal_here;
@@ -108,7 +108,7 @@ pub struct ShipOptions {
 }
 
 mod typed_link {
-    use lune_domain::projects::Dir;
+    use lune_domain::projects::Cwd;
     use lune_protocol::linear::LinearIssuePage;
     use luned::links::{Kind, Linear, Link, Work};
 
@@ -157,10 +157,10 @@ mod typed_link {
             }
         }
 
-        pub(super) fn work(&self, from: Dir) -> Work {
+        pub(super) fn work(&self, from: Cwd) -> Result<Work, String> {
             match self {
                 TypedLink::Issue(issue) => issue.work(from),
-                TypedLink::Pull(pull) => pull.work(),
+                TypedLink::Pull(pull) => Ok(pull.work()),
             }
         }
     }
@@ -180,10 +180,13 @@ mod typed_link {
             }
         }
 
-        pub(super) fn work(&self, from: Dir) -> Work {
+        pub(super) fn work(&self, from: Cwd) -> Result<Work, String> {
             match self {
-                IssueLink::GitHub(link) => Work::Link(link.clone()),
-                IssueLink::Linear(page) => Work::Linear(Linear::new(page.clone(), from)),
+                IssueLink::GitHub(link) => Ok(Work::Link(link.clone())),
+                IssueLink::Linear(page) => match from {
+                    Cwd::Folder(dir) => Ok(Work::Linear(Linear::new(page.clone(), dir))),
+                    Cwd::Root => Err("/ is in no repository".to_owned()),
+                },
             }
         }
     }
@@ -259,10 +262,10 @@ impl<'a> ResolvedLink<'a> {
         }
     }
 
-    fn work(&self, from: Dir) -> luned::links::Work {
+    fn work(&self, from: Cwd) -> Result<luned::links::Work, String> {
         match self {
             ResolvedLink::OpenIssue { link, .. } => link.work(from),
-            ResolvedLink::OpenPull(link) => link.work(),
+            ResolvedLink::OpenPull(link) => Ok(link.work()),
             ResolvedLink::Ship { link, .. } => link.work(from),
         }
     }
@@ -519,9 +522,8 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
         StartPlan::Branch { branch, ship } => {
             let repo = Dir::parse(utf8(&cwd)?)?;
             let holders = worktrees::holders(path)?;
-            let made = links::made_landing(&repo, &Of::Branch(branch.clone()), &holders)?;
-            let folder = worktrees::real(&made)?;
-            let at = Dir::parse(utf8(&folder)?)?;
+            let at = links::made_landing(&repo, &Of::Branch(branch.clone()), &holders)?;
+            let folder = PathBuf::from(at.as_str());
             let landed = worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?;
             let worktree = landed.worktree();
             let left = ship.map_or(Left::Done, |opts| {
@@ -563,12 +565,13 @@ fn start_ship_flow(
 
 fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, String> {
     let resolved = ResolvedLink::resolve(plan)?;
-    let dir = Dir::parse(utf8(cwd)?)?;
-    let work = resolved.work(dir.clone());
+    let cwd = Cwd::parse(utf8(cwd)?)?;
+    let work = resolved.work(cwd.clone())?;
     let tab = resolved.tab();
+    let here = cwd.into_folder();
     let dirs = worktrees::dirs(path)?
         .into_iter()
-        .filter(|other| *other != dir);
+        .filter(|other| here.as_ref() != Some(other));
     let others = dirs
         .map(|dir| Worked {
             dir,
@@ -576,12 +579,12 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
             here: false,
         })
         .collect::<Vec<_>>();
-    let here = Worked {
+    let here = here.into_iter().map(|dir| Worked {
         dir,
         pull: None,
         here: true,
-    };
-    let worked = std::iter::once(here).chain(others).collect();
+    });
+    let worked = here.chain(others).collect();
     let pasted = Pasted::new(work.clone(), worked);
     let ready = Luned::at(path, &Machine::Local, reach::ANSWER)?
         .paste(&pasted, drop)

@@ -213,7 +213,7 @@ fn roots(folders: impl IntoIterator<Item = Dir>, bare: fn(&Path) -> bool) -> Roo
             continue;
         };
         let root = fs::canonicalize(&root).unwrap_or(root);
-        let path = root.to_str().map(|it| Dir::parse(it.trim_end_matches('/')));
+        let path = root.to_str().map(Dir::parse_normalized);
         let Some(Ok(repository)) = path.map(|path| path.and_then(Repository::at)) else {
             unnamed += 1;
             continue;

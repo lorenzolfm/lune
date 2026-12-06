@@ -192,6 +192,11 @@ impl ProjectName {
     pub fn session(&self) -> &SessionName {
         &self.0
     }
+
+    #[must_use]
+    pub fn to_subfolder(&self) -> Subfolder {
+        Subfolder::parse(self.as_str()).expect("a project name is a valid subfolder")
+    }
 }
 
 impl fmt::Display for ProjectName {
@@ -276,6 +281,15 @@ impl Dir {
         }
         Below::parse(rest).map_err(|why| format!("{text:?}: {why}"))?;
         Ok(Dir(text.to_owned()))
+    }
+
+    pub fn parse_normalized(text: &str) -> Result<Dir, String> {
+        let candidate = if text.len() > 1 && text.ends_with('/') && !text.ends_with("//") {
+            &text[..text.len() - 1]
+        } else {
+            text
+        };
+        Dir::parse(candidate)
     }
 
     #[must_use]
@@ -389,6 +403,126 @@ impl AsRef<OsStr> for Dir {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Cwd {
+    Root,
+    Folder(Dir),
+}
+
+impl Cwd {
+    pub fn parse(text: &str) -> Result<Cwd, String> {
+        if text == "/" {
+            return Ok(Cwd::Root);
+        }
+        Dir::parse(text).map(Cwd::Folder)
+    }
+
+    pub fn parse_normalized(text: &str) -> Result<Cwd, String> {
+        if text == "/" {
+            return Ok(Cwd::Root);
+        }
+        Dir::parse_normalized(text).map(Cwd::Folder)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Cwd::Root => "/",
+            Cwd::Folder(dir) => dir.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        matches!(self, Cwd::Root)
+    }
+
+    #[must_use]
+    pub fn folder(&self) -> Option<&Dir> {
+        match self {
+            Cwd::Root => None,
+            Cwd::Folder(dir) => Some(dir),
+        }
+    }
+
+    #[must_use]
+    pub fn into_folder(self) -> Option<Dir> {
+        match self {
+            Cwd::Root => None,
+            Cwd::Folder(dir) => Some(dir),
+        }
+    }
+}
+
+impl fmt::Display for Cwd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<Dir> for Cwd {
+    fn from(dir: Dir) -> Self {
+        Cwd::Folder(dir)
+    }
+}
+
+impl From<Cwd> for String {
+    fn from(cwd: Cwd) -> Self {
+        match cwd {
+            Cwd::Root => "/".to_owned(),
+            Cwd::Folder(dir) => dir.0,
+        }
+    }
+}
+
+impl AsRef<Path> for Cwd {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl AsRef<OsStr> for Cwd {
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AskedFolder {
+    Home(Below),
+    At(Dir),
+}
+
+impl AskedFolder {
+    pub fn parse(text: &str) -> Result<AskedFolder, String> {
+        if let Some(below) = Dir::below_home(text) {
+            let trimmed = below.strip_prefix('/').unwrap_or(below);
+            let normalized = if trimmed.ends_with('/') && !trimmed.ends_with("//") {
+                &trimmed[..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
+            return Below::parse(normalized).map(AskedFolder::Home);
+        }
+        Dir::parse_normalized(text).map(AskedFolder::At)
+    }
+}
+
+impl fmt::Display for AskedFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AskedFolder::Home(below) if below.is_own() => f.write_str("~"),
+            AskedFolder::Home(below) => write!(f, "~/{}", below.as_str()),
+            AskedFolder::At(dir) => dir.fmt(f),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedFolder {
     named: Dir,
@@ -407,7 +541,7 @@ impl OwnedFolder {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Below(String);
 
 impl Below {
@@ -450,7 +584,7 @@ impl Below {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Subfolder(Below);
 
 impl Subfolder {
@@ -2958,6 +3092,47 @@ mod tests {
         for refused in ["/", "home", "/a/", "/a//b", "/a/./b", "/a/../b", "/a\tb"] {
             assert!(Dir::parse(refused).is_err(), "{refused:?}");
         }
+        assert_eq!(Dir::parse_normalized("/home/me/lune/"), Ok(lune.clone()));
+        assert_eq!(Dir::parse_normalized("/home/me/lune"), Ok(lune.clone()));
+        for refused in ["/", "//", "/a//", "", "home/", "/a/./b/", "/a\tb/"] {
+            assert!(Dir::parse_normalized(refused).is_err(), "{refused:?}");
+        }
+        assert_eq!(Cwd::parse("/"), Ok(Cwd::Root));
+        assert_eq!(Cwd::parse_normalized("/"), Ok(Cwd::Root));
+        assert!(Cwd::Root.is_root());
+        assert_eq!(Cwd::Root.as_str(), "/");
+        assert_eq!(Cwd::Root.as_path(), Path::new("/"));
+        assert_eq!(Cwd::Root.folder(), None);
+        assert_eq!(Cwd::Root.into_folder(), None);
+        let in_lune = Cwd::parse_normalized("/home/me/lune/").unwrap();
+        assert!(!in_lune.is_root());
+        assert_eq!(in_lune.folder(), Some(&lune));
+        assert_eq!(in_lune.as_str(), "/home/me/lune");
+        assert_eq!(String::from(in_lune.clone()), "/home/me/lune");
+        assert_eq!(in_lune.into_folder(), Some(lune.clone()));
+        for refused in ["//", "/a//", "", "home", "/a/./b", "/a/../b", "/a\tb"] {
+            assert!(Cwd::parse_normalized(refused).is_err(), "{refused:?}");
+        }
+        assert_eq!(AskedFolder::parse("~"), Ok(AskedFolder::Home(Below::OWN)));
+        assert_eq!(AskedFolder::parse("~/"), Ok(AskedFolder::Home(Below::OWN)));
+        assert_eq!(
+            AskedFolder::parse("~/lune/"),
+            Ok(AskedFolder::Home(Below::parse("lune").unwrap()))
+        );
+        assert_eq!(
+            AskedFolder::parse("/home/me/lune/"),
+            Ok(AskedFolder::At(lune.clone()))
+        );
+        for refused in [
+            "", "   ", "/", "//", "relative", "~me/lune", "~/../etc", "~/a//",
+        ] {
+            assert!(AskedFolder::parse(refused).is_err(), "{refused:?}");
+        }
+        let project_name = ProjectName::parse("lune").unwrap();
+        assert_eq!(
+            project_name.to_subfolder(),
+            Subfolder::parse("lune").unwrap()
+        );
         assert_eq!(Below::parse(""), Ok(Below::OWN));
         assert!(Below::parse("/a").is_err());
     }

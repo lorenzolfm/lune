@@ -21,7 +21,7 @@ use serde::Deserialize;
 use crate::checks;
 use crate::core;
 use crate::fetches;
-use crate::git::{self, NamedHead};
+use crate::git::{self, NamedHead, OsDir};
 use crate::links::{self, Remotes};
 use crate::log;
 use crate::panics::{self, Panicked};
@@ -399,7 +399,7 @@ fn find(dir: &Dir, base: Option<&str>) -> Result<Option<Pulled>, String> {
     }
 }
 
-fn fork(dir: &Dir, repository: &Dir, forks: &Forks) -> Result<Option<Fork>, String> {
+fn fork(dir: &Dir, repository: &OsDir, forks: &Forks) -> Result<Option<Fork>, String> {
     let remotes = match links::remotes_gh_reads(dir) {
         Remotes::Listed(listed) | Remotes::InBare(listed) => listed,
         Remotes::Unlisted => return Ok(None),
@@ -433,7 +433,7 @@ fn fork(dir: &Dir, repository: &Dir, forks: &Forks) -> Result<Option<Fork>, Stri
 
 fn in_parent(
     dir: &Dir,
-    repository: &Dir,
+    repository: &OsDir,
     branch: &str,
     forks: &Forks,
 ) -> Result<Option<Pulled>, String> {
@@ -449,7 +449,7 @@ fn in_parent(
     Ok(find(dir, Some(&fork.parent.to_string()))?.filter(|found| !stale(found)))
 }
 
-fn view(dir: &Dir, repository: &Dir, branch: &str, forks: &Forks) -> Result<Answer, String> {
+fn view(dir: &Dir, repository: &OsDir, branch: &str, forks: &Forks) -> Result<Answer, String> {
     if git::branch(dir)?.as_deref() != Some(branch) {
         return Ok(Answer::Moved);
     }
@@ -478,7 +478,7 @@ fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRe
     }
 }
 
-type Branch = (Dir, said::Said);
+type Branch = (OsDir, said::Said);
 
 #[derive(Default)]
 pub struct Asker {
@@ -489,7 +489,7 @@ impl Asker {
     pub fn pull_of(
         &mut self,
         dir: &Dir,
-        repository: &Dir,
+        repository: &OsDir,
         branch: &str,
     ) -> Result<Option<Pulled>, String> {
         match view(dir, repository, branch, &self.forks)? {
@@ -502,7 +502,7 @@ impl Asker {
     pub fn open_on_parent(
         &mut self,
         dir: &Dir,
-        repository: &Dir,
+        repository: &OsDir,
         branch: &str,
     ) -> Result<Option<PullNumber>, String> {
         let found = in_parent(dir, repository, branch, &self.forks)?;
@@ -1005,14 +1005,14 @@ struct Lineage {
 }
 
 #[derive(Default)]
-struct Forks(Mutex<HashMap<Dir, Arc<Mutex<Option<Lineage>>>>>);
+struct Forks(Mutex<HashMap<OsDir, Arc<Mutex<Option<Lineage>>>>>);
 
 impl Forks {
-    fn of(&self, repository: &Dir) -> Arc<Mutex<Option<Lineage>>> {
+    fn of(&self, repository: &OsDir) -> Arc<Mutex<Option<Lineage>>> {
         Arc::clone(locked(&self.0).entry(repository.clone()).or_default())
     }
 
-    fn retain(&self, keep: impl Fn(&Dir) -> bool) {
+    fn retain(&self, keep: impl Fn(&OsDir) -> bool) {
         locked(&self.0).retain(|repository, _| keep(repository));
     }
 }

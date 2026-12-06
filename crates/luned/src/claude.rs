@@ -8,12 +8,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{Declared, Harness, Rung};
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::Dir;
+use lune_domain::projects::Cwd;
 use lune_protocol::said::Said;
 use serde::Deserialize;
 
 use crate::agent::{
-    FILE_BYTES_MAX, Name, Scan, Sighting, Source, Unread, dir, moment, named_pid, nonempty,
+    FILE_BYTES_MAX, Name, Scan, Sighting, Source, Unread, cwd, moment, named_pid, nonempty,
     read_file_text, terminal_or_trouble,
 };
 use crate::log;
@@ -41,8 +41,8 @@ pub fn folder() -> Option<Folder> {
 struct RawFile {
     #[serde(deserialize_with = "nonempty")]
     session_id: Said,
-    #[serde(deserialize_with = "dir")]
-    cwd: Dir,
+    #[serde(deserialize_with = "cwd")]
+    cwd: Cwd,
     proc_start: RawStart,
     pid_domain: Option<String>,
     status: Option<String>,
@@ -123,7 +123,7 @@ impl Feed {
 #[derive(Clone)]
 struct Session {
     id: Said,
-    cwd: Dir,
+    cwd: Cwd,
     proc_start: process::Start,
     pid_domain: Option<String>,
     started_at: Option<SystemTime>,
@@ -432,7 +432,7 @@ mod tests {
         let session = |entrypoint: Option<&str>| {
             let raw = RawFile {
                 session_id: Said::new("s1".to_owned()).unwrap(),
-                cwd: Dir::parse("/w").unwrap(),
+                cwd: Cwd::parse("/w").unwrap(),
                 proc_start: RawStart::Spelled("100".to_owned()),
                 pid_domain: None,
                 status: Some("busy".to_owned()),

@@ -58,11 +58,7 @@ impl Folder {
             let held = below.is_own() || below.as_str() == OWNED_FOLDER;
             return (!held).then_some(Folder::Home(below));
         }
-        let at = folder
-            .strip_suffix('/')
-            .filter(|it| !it.is_empty())
-            .unwrap_or(folder);
-        projects::Dir::parse(at).ok().map(Folder::At)
+        projects::Dir::parse_normalized(folder).ok().map(Folder::At)
     }
 
     #[must_use]
@@ -521,10 +517,10 @@ fn holds(dir: &Dir, folder: &Path) -> bool {
     folder.starts_with(dir.as_path())
 }
 
-fn at_folder(path: &Path, project: &Project, folder: &str) -> Result<Landing, Tried> {
+fn at_folder(path: &Path, project: &Project, folder: &Dir) -> Result<Landing, Tried> {
     let dir = &project.dir;
-    assert!(holds(dir, Path::new(folder)), "{folder} is in {dir}");
-    let started = in_kept(path, project.id, started_at(path, folder))?;
+    assert!(dir.below(folder).is_some(), "{folder} is in {dir}");
+    let started = in_kept(path, project.id, started_at(path, folder.as_str()))?;
     Ok(started.map_or(Landing::Unopened(project.id), Landing::Worktree))
 }
 
@@ -545,7 +541,10 @@ fn chosen(
     let holding = projects.iter().find(|project| holds(&project.dir, cwd))?;
     let landed = match name {
         Some(name) => branched_in(path, holding, name),
-        None => at_folder(path, holding, folder),
+        None => match Dir::parse_normalized(folder) {
+            Ok(folder) => at_folder(path, holding, &folder),
+            Err(why) => Err(Tried::Failed(why)),
+        },
     };
     Some(landed.map(Arrival::of))
 }
@@ -843,19 +842,20 @@ pub fn worked_in(path: &Path, folder: &Path, opens: &Opens) -> Result<Landed, St
     let folder = folder
         .to_str()
         .ok_or_else(|| format!("{} is not UTF-8", folder.display()))?;
-    joined(path, folder, opens).map_err(|unchanged| match unchanged {
+    let folder = Dir::parse(folder)?;
+    joined(path, &folder, opens).map_err(|unchanged| match unchanged {
         Unchanged::Refused(why) => why,
         Unchanged::InDoubt(why) => format!("{why}, so luned may keep {folder} as a worktree"),
     })
 }
 
 pub fn joined_as(path: &Path, folder: &Dir, tab: &str, opens: &Opens) -> Result<Landed, String> {
-    joined(path, folder.as_str(), opens).map_err(|unchanged| said_unopened(unchanged, folder, tab))
+    joined(path, folder, opens).map_err(|unchanged| said_unopened(unchanged, folder, tab))
 }
 
-fn joined(path: &Path, folder: &str, opens: &Opens) -> Result<Landed, Unchanged> {
+fn joined(path: &Path, folder: &Dir, opens: &Opens) -> Result<Landed, Unchanged> {
     let change = Change::Join(Join {
-        folder: folder.to_owned(),
+        folder: folder.as_str().to_owned(),
         opens: Some(opens.to_api()),
     });
     changed_on(path, None, change).and_then(landed)

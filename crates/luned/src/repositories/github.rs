@@ -11,12 +11,12 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_domain::projects::{BARE, Below, Dir, NAME_CHARS_MAX, PROJECTS_MAX, ProjectName};
+use lune_domain::projects::{BARE, Dir, NAME_CHARS_MAX, PROJECTS_MAX, ProjectName, Subfolder};
 use lune_protocol::github::{GitHubOwner, NameWithOwner, OWNER_BYTES_MAX};
 use serde::Deserialize;
 use wt::repo::Repo;
 
-use crate::git::{self, Git, NamedBranch, Symbolic};
+use crate::git::{self, Git, NamedBranch, OsDir, Symbolic};
 use crate::repositories::OWNED_FOLDER;
 use crate::{links, log, program};
 
@@ -112,8 +112,8 @@ impl CloneFolder {
         self.0.as_str()
     }
 
-    fn to_below(&self) -> Below {
-        Below::parse(self.as_str()).expect("a CloneFolder is a valid single-segment path")
+    fn to_subfolder(&self) -> Subfolder {
+        self.0.to_subfolder()
     }
 }
 
@@ -496,7 +496,7 @@ pub(crate) fn clone_github(
     )?;
     drop(staged);
 
-    match finish_worktree(published.path(), &bare, deadline) {
+    match finish_worktree(published.dir(), &bare, deadline) {
         Ok(worktree) => {
             published.disarm();
             Ok(worktree)
@@ -580,17 +580,17 @@ impl Drop for StagedClone {
 }
 
 struct PublishedClone {
-    path: PathBuf,
+    dir: Dir,
     armed: bool,
 }
 
 impl PublishedClone {
-    fn armed(path: PathBuf) -> PublishedClone {
-        PublishedClone { path, armed: true }
+    fn armed(dir: Dir) -> PublishedClone {
+        PublishedClone { dir, armed: true }
     }
 
-    fn path(&self) -> &Path {
-        &self.path
+    fn dir(&self) -> &Dir {
+        &self.dir
     }
 
     fn disarm(mut self) {
@@ -599,12 +599,9 @@ impl PublishedClone {
 
     fn cleanup_with(mut self, why: String) -> String {
         self.armed = false;
-        match fs::remove_dir_all(&self.path) {
+        match fs::remove_dir_all(self.dir.as_path()) {
             Ok(()) => why,
-            Err(cleanup) => format!(
-                "{why}; cleanup of {} failed: {cleanup}",
-                self.path.display()
-            ),
+            Err(cleanup) => format!("{why}; cleanup of {} failed: {cleanup}", self.dir),
         }
     }
 }
@@ -612,7 +609,7 @@ impl PublishedClone {
 impl Drop for PublishedClone {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_dir_all(&self.path);
+            let _ = fs::remove_dir_all(self.dir.as_path());
         }
     }
 }
@@ -667,14 +664,14 @@ fn existing_clone_of(
     let mut candidates = BTreeSet::new();
     if let Some(primary) = primary {
         let first = owned_root
-            .try_join(&primary.to_below())
+            .try_at(&primary.to_subfolder())
             .map_err(CloneError::Failed)?;
         if first.as_path().is_dir() {
             candidates.insert(first);
         }
     }
     let second = owned_root
-        .try_join(&with_owner.to_below())
+        .try_at(&with_owner.to_subfolder())
         .map_err(CloneError::Failed)?;
     if second.as_path().is_dir() {
         candidates.insert(second);
@@ -745,7 +742,7 @@ fn publish_staged(
         target.as_path().is_dir(),
         "published container exists as a directory"
     );
-    Ok(PublishedClone::armed(PathBuf::from(String::from(target))))
+    Ok(PublishedClone::armed(target))
 }
 
 fn pick_publish_target(
@@ -757,7 +754,7 @@ fn pick_publish_target(
 ) -> Result<Dir, CloneError> {
     if let Some(primary) = primary {
         let first = owned_root
-            .try_join(&primary.to_below())
+            .try_at(&primary.to_subfolder())
             .map_err(CloneError::Failed)?;
         match fs::symlink_metadata(first.as_path()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(first),
@@ -774,7 +771,7 @@ fn pick_publish_target(
         }
     }
     let second = owned_root
-        .try_join(&with_owner.to_below())
+        .try_at(&with_owner.to_subfolder())
         .map_err(CloneError::Failed)?;
     match fs::symlink_metadata(second.as_path()) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(second),
@@ -821,7 +818,7 @@ fn stage_bare_clone(
         !bare_str.starts_with('-'),
         "bare path never starts with a dash"
     );
-    let bare_dir = Dir::parse(&bare_str)?;
+    let bare_dir = OsDir::from(Dir::parse(&bare_str)?);
 
     let clone_step = remaining_within(deadline, CLONE_DURATION_MAX, "gh repo clone")?;
     let mut gh = Command::new("gh");
@@ -897,45 +894,41 @@ fn stage_bare_clone(
     Ok(StagedBare { branch, empty })
 }
 
-fn finish_worktree(container: &Path, bare: &StagedBare, deadline: Instant) -> Result<Dir, String> {
+fn finish_worktree(container: &Dir, bare: &StagedBare, deadline: Instant) -> Result<Dir, String> {
     assert!(
-        container.is_dir(),
+        container.as_path().is_dir(),
         "published container exists as a directory"
     );
-    let container =
-        fs::canonicalize(container).map_err(|error| format!("{}: {error}", container.display()))?;
-    assert!(
-        container.is_absolute(),
-        "canonicalized clone container is absolute"
-    );
-    let bare_path = container.join(BARE);
-    let bare_str = bare_path
+    let canonical =
+        fs::canonicalize(container.as_path()).map_err(|error| format!("{container}: {error}"))?;
+    let container = canonical
         .to_str()
-        .ok_or_else(|| format!("{} is no UTF-8 path", bare_path.display()))?
-        .to_owned();
-    let bare_dir = Dir::parse(&bare_str)?;
+        .ok_or_else(|| format!("{} is no UTF-8 path", canonical.display()))?;
+    let container = Dir::parse(container)?;
+    let bare_subfolder = Subfolder::parse(BARE).expect("BARE is a valid subfolder");
+    let bare_dir = OsDir::from(container.try_at(&bare_subfolder)?);
 
-    maybe_init_wt(&container)?;
-
-    let subfolder = bare.branch.as_str().replace('/', "-");
-    assert!(!subfolder.is_empty(), "worktree subfolder is non-empty");
+    let subfolder_name = bare.branch.as_str().replace('/', "-");
     assert!(
-        !subfolder.starts_with('-'),
+        !subfolder_name.is_empty(),
+        "worktree subfolder is non-empty"
+    );
+    assert!(
+        !subfolder_name.starts_with('-'),
         "worktree subfolder never starts with a dash"
     );
     assert_ne!(
-        subfolder, BARE,
+        subfolder_name, BARE,
         "worktree subfolder never collides with .bare"
     );
     assert_ne!(
-        subfolder, GIT_FOLDER,
+        subfolder_name, GIT_FOLDER,
         "worktree subfolder never collides with .git"
     );
-    let worktree_path = container.join(&subfolder);
-    let worktree_dir = worktree_path
-        .to_str()
-        .ok_or_else(|| format!("{} is no UTF-8 path", worktree_path.display()))?
-        .to_owned();
+    let subfolder = Subfolder::parse(&subfolder_name)?;
+    let worktree_dir = container.try_at(&subfolder)?;
+
+    maybe_init_wt(container.as_path())?;
 
     let worktree_step = remaining_within(deadline, GIT_STEP_MAX, "git worktree add")?;
     let mut worktree = Git::of(&bare_dir, "worktree");
@@ -954,11 +947,11 @@ fn finish_worktree(container: &Path, bare: &StagedBare, deadline: Instant) -> Re
         .answer()
         .map_err(|why| format!("git worktree add: {why}"))?;
     assert!(
-        worktree_path.is_dir(),
+        worktree_dir.as_path().is_dir(),
         "git worktree add created the target worktree directory"
     );
 
-    Dir::parse(&worktree_dir)
+    Ok(worktree_dir)
 }
 
 fn repository_var_set() -> Option<&'static str> {
@@ -1434,8 +1427,8 @@ fn owned_root_dir_from(home: Option<&OsStr>) -> Option<Dir> {
     }
     let base = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     let joined = base.join(OWNED_FOLDER);
-    let text = joined.to_str()?.trim_end_matches('/');
-    Dir::parse(text).ok()
+    let text = joined.to_str()?;
+    Dir::parse_normalized(text).ok()
 }
 
 #[cfg(test)]

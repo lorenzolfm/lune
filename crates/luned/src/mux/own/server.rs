@@ -15,7 +15,7 @@ use std::{env, fs};
 
 use hyper_util::rt::TokioIo;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Dir, Line, Size, VIEWS_MAX};
+use lune_domain::projects::{Cwd, Dir, Line, Size, VIEWS_MAX};
 use lune_protocol::program_resume::TerminalResumes;
 use lune_protocol::program_status::{EndedProgramStatuses, ProgramStatuses};
 use lune_protocol::shell::Doing;
@@ -955,7 +955,7 @@ pub struct TerminalsListed {
 pub struct Terminal {
     pub tag: Tag,
     pub size: Option<Size>,
-    pub cwd: Option<Dir>,
+    pub cwd: Option<Cwd>,
     pub title: String,
     pub is: Is,
 }
@@ -1022,21 +1022,11 @@ fn terminal_of(terminal: api::Terminal) -> Result<(TerminalKey, Terminal, Vec<St
         .transpose()
         .map_err(|why| format!("terminal {}'s size: {why}", key.id))?;
     let mut warnings = Vec::new();
-    let cwd = if terminal.cwd == "/" {
-        None
-    } else {
-        let trimmed = terminal.cwd.trim_end_matches('/');
-        let candidate = if trimmed.is_empty() && terminal.cwd.starts_with('/') {
-            terminal.cwd.as_str()
-        } else {
-            trimmed
-        };
-        match Dir::parse(candidate) {
-            Ok(cwd) => Some(cwd),
-            Err(why) => {
-                warnings.push(format!("terminal {}'s cwd: {why}", key.id));
-                None
-            }
+    let cwd = match Cwd::parse_normalized(&terminal.cwd) {
+        Ok(cwd) => Some(cwd),
+        Err(why) => {
+            warnings.push(format!("terminal {}'s cwd: {why}", key.id));
+            None
         }
     };
     let is = match terminal.program {
@@ -2022,12 +2012,12 @@ mod tests {
         assert_eq!(unsaid.len(), 4, "{unsaid:?}");
         let cwds: Vec<(u32, Option<&str>)> = terminals
             .iter()
-            .map(|(key, terminal)| (key.id.get(), terminal.cwd.as_ref().map(Dir::as_str)))
+            .map(|(key, terminal)| (key.id.get(), terminal.cwd.as_ref().map(Cwd::as_str)))
             .collect();
         assert_eq!(
             cwds,
             [
-                (1, None),
+                (1, Some("/")),
                 (2, None),
                 (3, None),
                 (4, None),

@@ -603,7 +603,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use lune_domain::mux::TerminalKey;
-    use lune_domain::projects::Dir;
+    use lune_domain::projects::Cwd;
 
     use crate::transcripts::Folder;
     use serde_json::json;
@@ -637,7 +637,7 @@ mod tests {
             pid: AgentPid::new(2).unwrap(),
             harness: Harness::ClaudeCode,
             session_id: Some(Said::new(id.to_owned()).unwrap()),
-            cwd: Dir::parse("/w").unwrap(),
+            cwd: Cwd::parse("/w").unwrap(),
             status: decided(
                 claude::READS,
                 status,
@@ -659,7 +659,7 @@ mod tests {
             pid: AgentPid::new(3).unwrap(),
             harness: Harness::Antigravity,
             session_id: Some(Said::new(id.to_owned()).unwrap()),
-            cwd: Dir::parse("/w").unwrap(),
+            cwd: Cwd::parse("/w").unwrap(),
             status: decided(
                 agy::READS,
                 status,
@@ -686,7 +686,7 @@ mod tests {
             pid: AgentPid::new(pid).unwrap(),
             harness: Harness::Pi,
             session_id: Some(Said::new(ID.to_owned()).unwrap()),
-            cwd: Dir::parse("/w").unwrap(),
+            cwd: Cwd::parse("/w").unwrap(),
             status: decided(
                 pi::READS,
                 ActiveStatus::Working,

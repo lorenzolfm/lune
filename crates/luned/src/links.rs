@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::flows::GitOid;
-use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, held_by_folder};
+use lune_domain::projects::{CloneRoot, Dir, Holders, ProjectName, Subfolder, held_by_folder};
 use lune_protocol::github::{
     GitHubIssuePage, ISSUE_PREFIX, IssueNumber, IssuePage, NameWithOwner, PULL_PREFIX, PullNumber,
     PullPage, WorkNumber,
@@ -1605,7 +1605,8 @@ impl MovedOff {
 }
 
 fn moved_off(dir: &Dir, root: &Dir, own: &str) -> Result<Option<MovedOff>, String> {
-    sits_there(dir, &wt_makes(root, own), own)
+    let there = wt_makes(root, own)?;
+    sits_there(dir, there.as_str(), own)
 }
 
 fn sits_there(dir: &Dir, there: &str, own: &str) -> Result<Option<MovedOff>, String> {
@@ -1625,11 +1626,13 @@ fn sits_there(dir: &Dir, there: &str, own: &str) -> Result<Option<MovedOff>, Str
         .lines()
         .find_map(|line| line.strip_prefix("branch refs/heads/"));
     let on = on.and_then(|on| Said::new(on.to_owned()));
-    Ok(directory(there).map(|folder| MovedOff { folder, on }))
+    let folder = directory_checked(Path::new(there))?;
+    Ok(Some(MovedOff { folder, on }))
 }
 
-fn wt_makes(root: &Dir, branch: &str) -> String {
-    format!("{}/{branch}", root.as_str())
+fn wt_makes(root: &Dir, branch: &str) -> Result<Dir, String> {
+    let subfolder = Subfolder::parse(branch)?;
+    root.try_at(&subfolder)
 }
 
 fn sits_off<'a>(listed: &'a str, there: &str, own: &str) -> Option<&'a str> {
@@ -2285,11 +2288,11 @@ fn ran_worktree(dir: &Dir, of: &Of, flags: &[&str]) -> Result<Ran, Unready> {
     Ok(ran)
 }
 
-impl Taken<PathBuf> {
+impl Taken<Dir> {
     fn said(&self) -> String {
         match self {
-            Taken::OnBranch(folder) => folder.display().to_string(),
-            Taken::MovedOff(folder) => format!("{MOVED_OFF}{}", folder.display()),
+            Taken::OnBranch(folder) => folder.as_str().to_owned(),
+            Taken::MovedOff(folder) => format!("{MOVED_OFF}{folder}"),
         }
     }
 }
@@ -2314,11 +2317,13 @@ fn worktree_said(ran: Ran) -> Result<Taken<Dir>, Unready> {
                 ));
             };
             let taken = match said.strip_prefix(MOVED_OFF) {
-                Some(path) => directory(path).map(Taken::MovedOff),
-                None => directory(said).map(Taken::OnBranch),
+                Some(path) => directory_checked(Path::new(path)).map(Taken::MovedOff),
+                None => directory_checked(Path::new(said)).map(Taken::OnBranch),
             };
-            taken.ok_or_else(|| {
-                Unready::InDoubt(format!("luned worktree said {said}, which is no directory"))
+            taken.map_err(|why| {
+                Unready::InDoubt(format!(
+                    "luned worktree said {said}, which is no directory: {why}"
+                ))
             })
         }
         Ran::Ended { status, stderr, .. } => match failure(&String::from_utf8_lossy(&stderr)) {
@@ -2332,17 +2337,17 @@ fn worktree_said(ran: Ran) -> Result<Taken<Dir>, Unready> {
     }
 }
 
-pub fn made(repo: &Dir, of: &Of) -> Result<PathBuf, String> {
+pub fn made(repo: &Dir, of: &Of) -> Result<Dir, String> {
     let (found, plan) = planned(repo, of, |_| Ok(()))?;
     made_of(&found, &plan)
 }
 
-pub fn made_landing(repo: &Dir, of: &Of, holders: &Holders) -> Result<PathBuf, String> {
+pub fn made_landing(repo: &Dir, of: &Of, holders: &Holders) -> Result<Dir, String> {
     let (found, plan) = planned(repo, of, |root| lands(root, holders))?;
     made_of(&found, &plan)
 }
 
-pub fn made_or_moved_off(repo: &Dir, of: &Of) -> Result<Taken<PathBuf>, String> {
+pub fn made_or_moved_off(repo: &Dir, of: &Of) -> Result<Taken<Dir>, String> {
     let (found, plan) = planned(repo, of, |_| Ok(()))?;
     let there = plan.dest().to_str().ok_or_else(|| {
         format!(
@@ -2351,7 +2356,7 @@ pub fn made_or_moved_off(repo: &Dir, of: &Of) -> Result<Taken<PathBuf>, String> 
         )
     })?;
     match sits_there(repo, there, plan.branch())? {
-        Some(MovedOff { folder, .. }) => Ok(Taken::MovedOff(PathBuf::from(folder.as_str()))),
+        Some(MovedOff { folder, .. }) => Ok(Taken::MovedOff(folder)),
         None => made_of(&found, &plan).map(Taken::OnBranch),
     }
 }
@@ -2368,9 +2373,9 @@ fn planned(
     Ok((found, plan))
 }
 
-fn made_of(found: &Repo, plan: &Plan) -> Result<PathBuf, String> {
+fn made_of(found: &Repo, plan: &Plan) -> Result<Dir, String> {
     let made = add::make(found, plan).map_err(wt_add)?;
-    Ok(made.path().to_owned())
+    directory_checked(made.path())
 }
 
 fn wt_add(error: impl fmt::Display) -> String {
@@ -2498,9 +2503,15 @@ fn wt_made(dir: &Dir) -> Result<Dir, String> {
     }
 }
 
-fn directory(path: &str) -> Option<Dir> {
-    let real = fs::canonicalize(path).ok().filter(|real| real.is_dir())?;
-    Dir::parse(real.to_str()?).ok()
+fn directory_checked(path: &Path) -> Result<Dir, String> {
+    let real = fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !real.is_dir() {
+        return Err(format!("{} is no directory", real.display()));
+    }
+    let text = real
+        .to_str()
+        .ok_or_else(|| format!("{} is not UTF-8", real.display()))?;
+    Dir::parse(text)
 }
 
 pub(crate) fn failure(stderr: &str) -> Option<String> {
@@ -3773,14 +3784,14 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let folder = fs::canonicalize(scratch.path()).unwrap();
         let dir = directory(folder.to_str().unwrap());
-        let read = |taken: Taken<PathBuf>| {
+        let read = |taken: Taken<Dir>| {
             worktree_said(ended(0, format!("{}\n", taken.said()).as_bytes(), b""))
         };
         assert_eq!(
-            read(Taken::OnBranch(folder.clone())),
+            read(Taken::OnBranch(dir.clone())),
             Ok(Taken::OnBranch(dir.clone()))
         );
-        assert_eq!(read(Taken::MovedOff(folder)), Ok(Taken::MovedOff(dir)));
+        assert_eq!(read(Taken::MovedOff(dir.clone())), Ok(Taken::MovedOff(dir)));
     }
 
     #[test]
@@ -4036,7 +4047,10 @@ mod tests {
         assert_eq!(layout(&main), Layout::Wt(root.clone()));
         assert_eq!(wt_made(&main), Ok(root.clone()));
         assert_eq!(lands(&root, &Holders::default()), Ok(()));
-        assert_eq!(Some(wt_makes(&root, "issue-7").as_str()), wt.to_str());
+        assert_eq!(
+            Some(wt_makes(&root, "issue-7").unwrap().as_str()),
+            wt.to_str()
+        );
         let bare = directory(bare.to_str().unwrap());
         assert_eq!(layout(&bare), Layout::InBare);
         let alone = format!("{bare} is in a bare repository, not in a worktree of it");
@@ -4057,10 +4071,17 @@ mod tests {
             );
         }
         let unkept = scratch.join("lun\teta");
-        let main = worked(&unkept.join(".bare"), &unkept.join("main"));
-        assert!(
-            Dir::parse(&main).is_err(),
-            "a clone path holding a control character is refused at Dir::parse"
+        let out = directory(&worked(&unkept.join(".bare"), &scratch.join("out")));
+        let why = format!(
+            "{:?}: a path holds a control character",
+            unkept.to_str().unwrap()
+        );
+        assert_eq!(layout(&out), Layout::WtRefused(why.clone()));
+        assert_eq!(
+            wt_made(&out),
+            Err(format!(
+                "{out} is in a clone wt made in a folder lune cannot keep: {why}"
+            ))
         );
         let plain = scratch.join("plain");
         assert!(git(&scratch, &["init", "-q", plain.to_str().unwrap()]).is_some());

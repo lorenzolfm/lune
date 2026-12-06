@@ -13,8 +13,8 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
 use lune_domain::projects::{Argv, Arranged, BARE, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
-    Ask, Change, CloneTarget, Closing, Dir, Id, Line, NAME_CHARS_MAX, Name, Placed, ReviveWorktree,
-    Subfolder,
+    Ask, Change, CloneTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name, Placed,
+    ReviveWorktree, Subfolder,
 };
 use lune_domain::projects::{Holds, ProjectName, WorktreeRef};
 use lune_domain::projects::{LAYOUT_VIEWS_MAX, LINE_BYTES_MAX, VIEWS_MAX, WorktreeId};
@@ -3202,7 +3202,7 @@ impl Layouts {
             .and_then(|focus| projects.holding_terminal(focus))
             .and_then(|(_, focused)| self.known.get(&focused.id()))
             .and_then(|known| self.listed.get(&known.key))
-            .and_then(|listed| listed.cwd.clone())
+            .and_then(|listed| listed.cwd.as_ref().and_then(Cwd::folder).cloned())
             .filter(|cwd| home.below(cwd).is_some());
         let folder = listed_cwd.unwrap_or(home);
         let cwd = folder.clone();
@@ -4956,8 +4956,8 @@ impl Layouts {
                 }
                 let listed = mux_key.and_then(|key| self.listed.get(&key));
                 let folder = listed
-                    .and_then(|l| l.cwd.as_ref())
-                    .and_then(|cwd| Dir::parse(cwd.as_str()).ok())
+                    .and_then(|l| l.cwd.as_ref().and_then(Cwd::folder))
+                    .cloned()
                     .unwrap_or_else(|| terminal.folder().clone());
                 let stored = self.resume_store.get(terminal.id().view());
                 let osc_resumes = listed.and_then(|listed| match &listed.is {
@@ -5039,7 +5039,7 @@ impl Layouts {
             if osc_resumes.is_none() && terminal_id.is_none() {
                 continue;
             }
-            let fallback_cwd = listed.cwd.as_ref().map(Dir::as_str);
+            let fallback_cwd = listed.cwd.as_ref().map(Cwd::as_str);
             let mut records = Vec::new();
             if let Some(resumes) = osc_resumes {
                 records.push(evaluate_resume_record(
@@ -5952,8 +5952,8 @@ fn terminal_runs_snapshot(
     shell: &Shell,
 ) -> TerminalSnapshot {
     let folder = listed
-        .and_then(|it| it.cwd.as_ref())
-        .and_then(|cwd| Dir::parse(cwd.as_str()).ok())
+        .and_then(|it| it.cwd.as_ref().and_then(Cwd::folder))
+        .cloned()
         .unwrap_or_else(|| terminal.folder().clone());
     let Some(listed) = listed else {
         return TerminalSnapshot {
@@ -6353,7 +6353,7 @@ mod tests {
         server::Terminal {
             tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
-            cwd: Some(Dir::parse("/w").unwrap()),
+            cwd: Some(Cwd::parse("/w").unwrap()),
             title: String::new(),
             is,
         }
@@ -6862,7 +6862,7 @@ mod tests {
                 server::Terminal {
                     tag: tag(terminal.view()),
                     size,
-                    cwd: Dir::parse(cwd).ok(),
+                    cwd: Cwd::parse(cwd).ok(),
                     title: title.to_owned(),
                     is,
                 },
@@ -7342,7 +7342,7 @@ mod tests {
         };
         layouts.made(terminal, key, Instant::now(), None, None);
         let mut moved = running(None, Some(Doing::Ready));
-        moved.cwd = Some(Dir::parse("/w/moved").unwrap());
+        moved.cwd = Some(Cwd::parse("/w/moved").unwrap());
         layouts.listed.insert(key, moved);
 
         let recalled = layouts.recalled(view, Recall::Kept).unwrap();

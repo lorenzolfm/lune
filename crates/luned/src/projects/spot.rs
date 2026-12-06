@@ -1,10 +1,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use lune_domain::projects::{BARE, Below};
+use lune_domain::projects::{BARE, Subfolder};
 use lune_domain::projects::{Bareness, CloneRoot, Dir, Listed, Spot, clone_root, porcelain};
 
-use crate::git::{self, Common, Git};
+use crate::git::{self, Common, Git, OsDir};
 use crate::program::Ran;
 
 pub const LOOK: Duration = Duration::from_secs(2);
@@ -85,8 +85,8 @@ fn listed(root: &Dir, until: Instant, look: Duration) -> Result<Listed, String> 
 }
 
 fn listed_checked(root: &Dir, until: Instant, look: Duration) -> Result<Listed, Unlisted> {
-    let bare = Below::parse(BARE).expect("BARE is a valid subfolder");
-    let bare = root.try_join(&bare).map_err(Unlisted::Invalid)?;
+    let bare = Subfolder::parse(BARE).expect("BARE is a valid subfolder");
+    let bare = OsDir::from(root.try_at(&bare).map_err(Unlisted::Invalid)?);
     let mut git = Git::of(&bare, "worktree");
     git.args(["list", "--porcelain", "-z"]);
     let limit = left(until, look).map_err(Unlisted::Transient)?;
@@ -144,11 +144,11 @@ fn toplevel(folder: &Dir, until: Instant, look: Duration) -> Result<Option<Dir>,
     Dir::parse(top).map(Some)
 }
 
-pub fn clone_of(common: &Dir, look: Duration) -> Result<CloneRoot, String> {
+pub fn clone_of(common: &OsDir, look: Duration) -> Result<CloneRoot, String> {
     clone_within(common, Instant::now() + look, look)
 }
 
-fn clone_within(common: &Dir, until: Instant, look: Duration) -> Result<CloneRoot, String> {
+fn clone_within(common: &OsDir, until: Instant, look: Duration) -> Result<CloneRoot, String> {
     let mut git = Git::of(common, "config");
     git.args(["--type=bool", "--get", "core.bare"]);
     let ran = git.run(left(until, look)?);
@@ -301,7 +301,7 @@ mod tests {
         );
         let refused = of(&real(&out), LOOK).unwrap_err();
         assert!(
-            refused.contains("a path holds a control character"),
+            refused.contains("in a clone wt made in a folder lune cannot keep"),
             "{refused}"
         );
     }

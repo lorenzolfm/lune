@@ -292,7 +292,7 @@ mod tests {
     use std::path::Path;
 
     use lune_domain::mux::OwnMade;
-    use lune_domain::projects::{Dir, Id, Projects};
+    use lune_domain::projects::{Cwd, Id, Projects};
     use lune_protocol::said::Said;
 
     use super::super::config::parse_config_toml;
@@ -427,7 +427,7 @@ mod tests {
             pid: agent_pid,
             harness: Harness::ClaudeCode,
             session_id: Some(Said::new("015d3962-6f9e-45c3-92bc-c7cef5068215".to_owned()).unwrap()),
-            cwd: Dir::parse("/tmp").unwrap(),
+            cwd: Cwd::parse("/tmp").unwrap(),
             status: Statuses::default().decide(&identity),
             started_at: None,
             name: None,

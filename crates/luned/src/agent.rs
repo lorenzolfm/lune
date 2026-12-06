@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::Dir;
+use lune_domain::projects::Cwd;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentTelemetry;
 use serde::Deserialize as _;
@@ -23,7 +23,7 @@ pub struct SeenAgent {
     pub id: AgentId,
     pub harness: Harness,
     pub session_id: Option<Said>,
-    pub cwd: Dir,
+    pub cwd: Cwd,
     pub started_at: Option<SystemTime>,
     pub name: Option<Name>,
     pub entrypoint: Option<Said>,
@@ -47,7 +47,7 @@ impl SeenAgent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sighting {
     pub session_id: Option<Said>,
-    pub cwd: Dir,
+    pub cwd: Cwd,
     pub started_at: Option<SystemTime>,
     pub name: Option<Name>,
     pub entrypoint: Option<Said>,
@@ -85,7 +85,7 @@ pub struct Agent {
     pub pid: AgentPid,
     pub harness: Harness,
     pub session_id: Option<Said>,
-    pub cwd: Dir,
+    pub cwd: Cwd,
     pub status: Decided,
     pub started_at: Option<SystemTime>,
     pub name: Option<Name>,
@@ -227,15 +227,9 @@ pub fn nonempty<'de, D: serde::Deserializer<'de>>(text: D) -> Result<Said, D::Er
         .ok_or_else(|| serde::de::Error::custom("it is empty"))
 }
 
-pub fn dir<'de, D: serde::Deserializer<'de>>(text: D) -> Result<Dir, D::Error> {
+pub fn cwd<'de, D: serde::Deserializer<'de>>(text: D) -> Result<Cwd, D::Error> {
     let raw = String::deserialize(text)?;
-    let trimmed = raw.trim_end_matches('/');
-    let candidate = if trimmed.is_empty() && raw.starts_with('/') {
-        raw.as_str()
-    } else {
-        trimmed
-    };
-    Dir::parse(candidate).map_err(serde::de::Error::custom)
+    Cwd::parse_normalized(&raw).map_err(serde::de::Error::custom)
 }
 
 pub fn terminal_or_trouble(
@@ -356,11 +350,11 @@ mod tests {
     }
 
     #[test]
-    fn dir_deserializes_normalized_paths_and_rejects_root_or_invalid() {
+    fn cwd_deserializes_root_and_normalized_paths_and_rejects_invalid() {
         #[derive(serde::Deserialize)]
         struct Input {
-            #[serde(deserialize_with = "dir")]
-            cwd: Dir,
+            #[serde(deserialize_with = "cwd")]
+            cwd: Cwd,
         }
 
         let parse = |cwd: &str| {
@@ -368,9 +362,10 @@ mod tests {
             serde_json::from_str::<Input>(&json).map(|input| input.cwd)
         };
 
+        assert_eq!(parse("/").unwrap(), Cwd::Root);
         assert_eq!(parse("/w/lune").unwrap().as_str(), "/w/lune");
         assert_eq!(parse("/w/lune/").unwrap().as_str(), "/w/lune");
-        for bad in ["/", "//", "", "relative", "/w/\0bad", "/w/a\tb"] {
+        for bad in ["//", "/w/lune//", "", "relative", "/w/\0bad", "/w/a\tb"] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
     }

@@ -130,6 +130,64 @@ fn read_by_luned(git: &mut Command) -> &mut Command {
     git.env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OsDir(String);
+
+impl OsDir {
+    pub fn parse(text: &str) -> Result<OsDir, String> {
+        if text.len() > PATH_BYTES_MAX {
+            return Err(format!("a path is longer than {PATH_BYTES_MAX} bytes"));
+        }
+        if text.contains('\0') {
+            return Err(format!("{text:?} has a NUL"));
+        }
+        if !text.starts_with('/') {
+            return Err(format!("{text:?} is no absolute path"));
+        }
+        Ok(OsDir(text.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl fmt::Display for OsDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&Dir> for OsDir {
+    fn from(dir: &Dir) -> Self {
+        OsDir(dir.as_str().to_owned())
+    }
+}
+
+impl From<Dir> for OsDir {
+    fn from(dir: Dir) -> Self {
+        OsDir(String::from(dir))
+    }
+}
+
+impl AsRef<Path> for OsDir {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl AsRef<OsStr> for OsDir {
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(&self.0)
+    }
+}
+
 pub struct Git {
     command: Command,
     words: Vec<OsString>,
@@ -147,7 +205,7 @@ impl Git {
     }
 
     #[must_use]
-    pub fn of(common: &Dir, command: &'static str) -> Git {
+    pub fn of(common: &OsDir, command: &'static str) -> Git {
         let mut git = hardened();
         let mut git_dir = OsString::from("--git-dir=");
         git_dir.push(common.as_str());
@@ -452,9 +510,9 @@ pub const BARE_UNREAD: &str = "fatal: cannot use bare repository ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Common {
-    Of(Dir),
+    Of(OsDir),
     NoRepository,
-    BareUnread(Dir),
+    BareUnread(OsDir),
     Gone,
     Unsaid(String),
 }
@@ -463,7 +521,7 @@ impl Common {
     #[must_use]
     pub fn of(answer: Result<Vec<u8>, String>) -> Common {
         match answer.map(one_line) {
-            Ok(Some(common)) => Dir::parse(&common).map_or_else(Common::Unsaid, Common::Of),
+            Ok(Some(common)) => OsDir::parse(&common).map_or_else(Common::Unsaid, Common::Of),
             Ok(None) => Common::Unsaid("it named no directory".to_owned()),
             Err(why) if why.starts_with(IN_NO_REPOSITORY) => Common::NoRepository,
             Err(why) if directory_gone(why.as_bytes()) => Common::Gone,
@@ -472,15 +530,15 @@ impl Common {
     }
 
     #[must_use]
-    pub fn bare_unread(bare: &Dir) -> String {
+    pub fn bare_unread(bare: &OsDir) -> String {
         format!("the bare repository {bare}, which git opens only when named")
     }
 }
 
-fn bare_unread(why: &str) -> Option<Dir> {
+fn bare_unread(why: &str) -> Option<OsDir> {
     let named = why.strip_prefix(BARE_UNREAD)?.strip_prefix('\'')?;
     let (bare, _) = named.rsplit_once("' (")?;
-    Dir::parse(bare).ok()
+    OsDir::parse(bare).ok()
 }
 
 #[must_use]
@@ -560,7 +618,7 @@ impl NamedBranch {
     }
 
     pub fn parse_of(
-        common: &Dir,
+        common: &OsDir,
         name: &str,
         limit: Duration,
     ) -> Result<Option<NamedBranch>, String> {
@@ -5650,10 +5708,14 @@ mod tests {
             said("fatal: cannot change to '/w': No such file or directory"),
             Common::Gone
         );
-        let dir = |path: &str| Dir::parse(path).unwrap();
+        let dir = |path: &str| super::OsDir::parse(path).unwrap();
         assert_eq!(
             Common::of(Ok(b"/w/.bare\n".to_vec())),
             Common::Of(dir("/w/.bare"))
+        );
+        assert_eq!(
+            Common::of(Ok(b"/w/a\tb/.bare\n".to_vec())),
+            Common::Of(dir("/w/a\tb/.bare"))
         );
         assert!(matches!(
             Common::of(Ok(b".bare\n".to_vec())),
@@ -5667,9 +5729,10 @@ mod tests {
         let refused =
             |bare: &str| format!("{BARE_UNREAD}'{bare}' (safe.bareRepository is 'explicit')");
         let said = |why: &str| Common::of(Err(why.to_owned()));
-        let bare = |path: &str| Common::BareUnread(Dir::parse(path).unwrap());
+        let bare = |path: &str| Common::BareUnread(super::OsDir::parse(path).unwrap());
         assert_eq!(said(&refused("/w/o/n.git")), bare("/w/o/n.git"));
         assert_eq!(said(&refused("/w/it' (s).git")), bare("/w/it' (s).git"));
+        assert_eq!(said(&refused("/w/a\tb.git")), bare("/w/a\tb.git"));
         let relative = refused("n.git");
         assert_eq!(
             said(&relative),
@@ -7124,7 +7187,7 @@ mod tests {
                     id: NonZeroU32::new(id).unwrap(),
                     made: OwnMade::from_nanos(u64::from(id) * 10),
                 },
-                cwd: Some(cwd),
+                cwd: Some(lune_domain::projects::Cwd::Folder(cwd)),
                 titled: None,
                 program: crate::core::Program::Ended,
             })
@@ -7289,7 +7352,7 @@ mod tests {
                 id: NonZeroU32::new(1).unwrap(),
                 made: OwnMade::from_nanos(10),
             },
-            cwd: Some(repo_dir.clone()),
+            cwd: Some(lune_domain::projects::Cwd::Folder(repo_dir.clone())),
             titled: None,
             program: crate::core::Program::Ended,
         });
@@ -7492,7 +7555,7 @@ mod tests {
                     id: NonZeroU32::new(id).unwrap(),
                     made: OwnMade::from_nanos(u64::from(id) * 10),
                 },
-                cwd: Some(cwd),
+                cwd: Some(lune_domain::projects::Cwd::Folder(cwd)),
                 titled: None,
                 program: crate::core::Program::Ended,
             })
@@ -7540,7 +7603,7 @@ mod tests {
                     id: NonZeroU32::new(id).unwrap(),
                     made: OwnMade::from_nanos(u64::from(id) * 10),
                 },
-                cwd: Some(Dir::parse(dir.to_str().unwrap()).unwrap()),
+                cwd: Some(lune_domain::projects::Cwd::parse(dir.to_str().unwrap()).unwrap()),
                 titled: None,
                 program: crate::core::Program::Ended,
             });

@@ -17,7 +17,8 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{FlowEntry, StepLimitsUpdate};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    CloneTarget, Dir, Holders, Opens, OwnedFolder, ProjectName, folder_has_one_worktree,
+    AskedFolder, CloneTarget, Dir, Holders, Opens, OwnedFolder, ProjectName,
+    folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
 use lune_protocol::github::NameWithOwner;
@@ -1709,9 +1710,8 @@ impl Daemon for Host {
         } = request.into_inner();
         let target = match (project, folder) {
             (0, Some(folder)) => {
-                if folder.trim().is_empty() {
-                    return Err(InvalidRequest::new("folder: path is empty").into());
-                }
+                let folder = AskedFolder::parse(&folder)
+                    .map_err(|why| InvalidRequest::new(format!("folder: {why}")))?;
                 MakeTarget::Folder(folder)
             }
             (_, Some(_)) => {
@@ -1754,11 +1754,12 @@ impl Daemon for Host {
                         return Err(PreconditionFailed::new(one).into());
                     }
                 },
-                MakeTarget::Folder(raw) => {
+                MakeTarget::Folder(asked) => {
+                    let raw = asked.to_string();
                     let spot = projects::spot(&raw).map_err(PreconditionFailed::new)?;
                     if !spot.is_clone() {
                         let name = ProjectName::of_folder(spot.dir())
-                            .map_or_else(|_| raw.clone(), |name| name.to_string());
+                            .map_or_else(|_| raw, |name| name.to_string());
                         return Err(PreconditionFailed::new(folder_has_one_worktree(&name)).into());
                     }
                     let root = spot.dir().clone();
@@ -2510,14 +2511,14 @@ fn asked_branch(branch: &str) -> Result<Branch, InvalidRequest> {
 
 enum MakeTarget {
     Project(ProjectId),
-    Folder(String),
+    Folder(AskedFolder),
 }
 
 impl MakeTarget {
     fn to_api(&self) -> (u64, Option<String>) {
         match self {
             MakeTarget::Project(project) => (project.get(), None),
-            MakeTarget::Folder(folder) => (0, Some(folder.clone())),
+            MakeTarget::Folder(folder) => (0, Some(folder.to_string())),
         }
     }
 }

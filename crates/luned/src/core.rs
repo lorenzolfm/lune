@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
@@ -9,8 +8,9 @@ use std::time::{Duration, SystemTime};
 use lune_domain::agent::{Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    Arranged, Dir, Holds, LAYOUT_VIEWS_MAX, Laid, Listed, Name, Project, Projects, Seen, Stage,
-    Subfolder, Terminal, VIEWS_MAX, ViewId, WORKTREES_MAX, Worktree, WorktreeId, WorktreeRef,
+    Arranged, Cwd, Dir, Holds, LAYOUT_VIEWS_MAX, Laid, Listed, Name, Project, Projects, Seen,
+    Stage, Subfolder, Terminal, VIEWS_MAX, ViewId, WORKTREES_MAX, Worktree, WorktreeId,
+    WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
 use lune_protocol::git::{GitStatus, Head};
@@ -53,7 +53,7 @@ pub enum Shown {
     Unlisted(TerminalKey),
     Listed {
         key: TerminalKey,
-        cwd: Option<Dir>,
+        cwd: Option<Cwd>,
         titled: Option<Titled>,
         program: Program,
     },
@@ -98,7 +98,7 @@ impl Shown {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MuxTerminal {
-    cwd: Option<Dir>,
+    cwd: Option<Cwd>,
     root: AgentPid,
     front: Option<server::Foreground>,
     shell_idle: bool,
@@ -288,7 +288,7 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldView {
     pub terminal: Option<TerminalKey>,
-    pub folder: Dir,
+    pub folder: Cwd,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -718,7 +718,7 @@ mod waiters {
 struct CachedProcess {
     id: AgentId,
     started_at: Option<SystemTime>,
-    cwd: Option<Dir>,
+    cwd: Option<Cwd>,
 }
 
 struct Known {
@@ -1070,8 +1070,17 @@ impl Known {
 
     fn dirs(&self) -> FollowDirs {
         let listed = self.terminals.values().filter_map(|found| match found {
-            Located::Shown(Shown::Listed { cwd: Some(cwd), .. }) => Some(cwd.clone()),
-            Located::Shown(Shown::Listed { cwd: None, .. } | Shown::Unlisted(_))
+            Located::Shown(Shown::Listed {
+                cwd: Some(Cwd::Folder(cwd)),
+                ..
+            }) => Some(cwd.clone()),
+            Located::Shown(
+                Shown::Listed {
+                    cwd: Some(Cwd::Root) | None,
+                    ..
+                }
+                | Shown::Unlisted(_),
+            )
             | Located::Lost
             | Located::Looking => None,
         });
@@ -1414,13 +1423,14 @@ impl Known {
                     let (terminal, folder) = match self.terminals.get(&terminal.id().view()) {
                         Some(Located::Shown(Shown::Listed { key, cwd, .. })) => (
                             Some(*key),
-                            cwd.clone().unwrap_or_else(|| terminal.folder().clone()),
+                            cwd.clone()
+                                .unwrap_or_else(|| Cwd::Folder(terminal.folder().clone())),
                         ),
                         Some(Located::Shown(Shown::Unlisted(key))) => {
-                            (Some(*key), terminal.folder().clone())
+                            (Some(*key), Cwd::Folder(terminal.folder().clone()))
                         }
                         Some(Located::Lost | Located::Looking) | None => {
-                            (None, terminal.folder().clone())
+                            (None, Cwd::Folder(terminal.folder().clone()))
                         }
                     };
                     held.push(HeldView { terminal, folder });
@@ -1543,7 +1553,10 @@ impl Known {
                 program,
             }) => {
                 let api_key: api::TerminalKey = (*key).into();
-                let folder = cwd.as_ref().unwrap_or_else(|| terminal.folder());
+                let folder = cwd
+                    .as_ref()
+                    .and_then(Cwd::folder)
+                    .unwrap_or_else(|| terminal.folder());
                 let titled = titled.as_ref().map(Titled::to_api);
                 match program {
                     Program::Running { command, doing } => {
@@ -1985,7 +1998,7 @@ fn resolve_osc_process(
     key: TerminalKey,
     terminal: &MuxTerminal,
     pid: AgentPid,
-) -> Option<(AgentId, Option<SystemTime>, Dir)> {
+) -> Option<(AgentId, Option<SystemTime>, Cwd)> {
     let parsed_cwd = terminal.cwd.clone();
     if let Some(cached) = cache.get(&(key, pid)) {
         let cwd = parsed_cwd.or_else(|| cached.cwd.clone())?;
@@ -2011,16 +2024,15 @@ fn resolve_osc_process(
     Some((id, started_at, cwd))
 }
 
-fn process_cwd_or_trouble(pid: AgentPid, troubles: &mut Troubles) -> Option<Dir> {
+fn process_cwd_or_trouble(pid: AgentPid, troubles: &mut Troubles) -> Option<Cwd> {
     match process::cwd(pid.get()) {
-        Ok(path) if path == Path::new("/") => None,
         Ok(path) => {
             let Some(text) = path.to_str() else {
                 troubles.say(format!("agent {pid}'s cwd {} is not UTF-8", path.display()));
                 return None;
             };
-            match Dir::parse(text.trim_end_matches('/')) {
-                Ok(dir) => Some(dir),
+            match Cwd::parse_normalized(text) {
+                Ok(cwd) => Some(cwd),
                 Err(why) => {
                     troubles.say(format!("agent {pid}'s cwd is invalid: {why}"));
                     None
@@ -2069,8 +2081,8 @@ mod tests {
             .collect()
     }
 
-    fn dir(path: &str) -> Dir {
-        Dir::parse(path).unwrap()
+    fn cwd(path: &str) -> Cwd {
+        Cwd::parse(path).unwrap()
     }
 
     fn heard(written: &str) -> server::Terminal {
@@ -2080,7 +2092,7 @@ mod tests {
         server::Terminal {
             tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
-            cwd: Some(dir("/w")),
+            cwd: Some(cwd("/w")),
             title: String::new(),
             is: Is::Running {
                 root: AgentPid::new(100).unwrap(),
@@ -2168,7 +2180,7 @@ mod tests {
 
         let sighting = Sighting {
             session_id: Said::new("s1".to_owned()),
-            cwd: Dir::parse("/w").unwrap(),
+            cwd: Cwd::parse("/w").unwrap(),
             started_at: Some(at(1)),
             name: None,
             entrypoint: Said::new("cli".to_owned()),
@@ -2219,7 +2231,7 @@ mod tests {
                 server::Terminal {
                     tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                     size: None,
-                    cwd: Some(dir("/w")),
+                    cwd: Some(cwd("/w")),
                     title: String::new(),
                     is: Is::Running {
                         root: AgentPid::new(100).unwrap(),
@@ -2401,7 +2413,7 @@ mod tests {
                 server::Terminal {
                     tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                     size: None,
-                    cwd: Some(dir("/w")),
+                    cwd: Some(cwd("/w")),
                     title: String::new(),
                     is: Is::Running {
                         root: root_pid,
@@ -2476,7 +2488,7 @@ mod tests {
             let terminal = server::Terminal {
                 tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                 size: None,
-                cwd: Some(Dir::parse("/w").unwrap()),
+                cwd: Some(Cwd::parse("/w").unwrap()),
                 title: String::new(),
                 is: Is::Running {
                     root: root_pid,
@@ -2524,7 +2536,7 @@ mod tests {
         let claim = |reads: Declared, proof: Proof| {
             let sighting = Sighting {
                 session_id: Said::new("s-301".to_owned()),
-                cwd: Dir::parse("/w").unwrap(),
+                cwd: Cwd::parse("/w").unwrap(),
                 started_at: None,
                 name: None,
                 entrypoint: Said::new("cli".to_owned()),
@@ -2631,7 +2643,7 @@ mod tests {
             };
             let sighting = Sighting {
                 session_id: Said::new(format!("s-{}", id.pid())),
-                cwd: Dir::parse("/w").unwrap(),
+                cwd: Cwd::parse("/w").unwrap(),
                 started_at: Some(at(started)),
                 name: None,
                 entrypoint: Said::new(entrypoint.to_owned()),
@@ -2667,7 +2679,7 @@ mod tests {
                 server::Terminal {
                     tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                     size: None,
-                    cwd: Some(dir("/w")),
+                    cwd: Some(cwd("/w")),
                     title: String::new(),
                     is: Is::Running {
                         root: AgentPid::new(100).unwrap(),
@@ -2750,7 +2762,7 @@ mod tests {
             let term = key(index);
             let sighting = Sighting {
                 session_id: Said::new(format!("s-{index}")),
-                cwd: Dir::parse("/w").unwrap(),
+                cwd: Cwd::parse("/w").unwrap(),
                 started_at: Some(at),
                 name: None,
                 entrypoint: Said::new("cli".to_owned()),
@@ -2790,7 +2802,7 @@ mod tests {
                 server::Terminal {
                     tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                     size: None,
-                    cwd: Some(dir("/w")),
+                    cwd: Some(cwd("/w")),
                     title: String::new(),
                     is: Is::Running {
                         root: AgentPid::new(100).unwrap(),
@@ -2842,7 +2854,7 @@ mod tests {
             projects: wake(),
         })
         .unwrap();
-        let make_terminal = |id: u32, cwd: Option<Dir>| {
+        let make_terminal = |id: u32, cwd: Option<Cwd>| {
             let terminal = server::Terminal {
                 tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
                 size: None,
@@ -2859,8 +2871,9 @@ mod tests {
             )
         };
         let terminals = BTreeMap::from([
-            make_terminal(1, Some(dir("/w/repo"))),
+            make_terminal(1, Some(cwd("/w/repo"))),
             make_terminal(2, None),
+            make_terminal(3, Some(Cwd::Root)),
             (
                 ViewId::of(4).unwrap(),
                 Located::Shown(Shown::unlisted(key(4))),
@@ -3001,10 +3014,10 @@ mod tests {
         .unwrap();
 
         let term_key = key(5);
-        let frame = |title: &str, cwd: &str, is: Is| server::Terminal {
+        let frame = |title: &str, cwd_str: &str, is: Is| server::Terminal {
             tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
-            cwd: Some(dir(cwd)),
+            cwd: Some(cwd(cwd_str)),
             title: title.to_owned(),
             is,
         };
@@ -3535,5 +3548,53 @@ mod tests {
                 .iter()
                 .all(|view| view.folder.as_str() == "/w/lune/main")
         );
+
+        let at_root = server::Terminal {
+            tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
+            size: None,
+            cwd: Some(Cwd::Root),
+            title: String::new(),
+            is: Is::Ended {
+                exit: lune_domain::flows::TerminalExit::Code(0),
+                statuses: lune_protocol::program_status::EndedProgramStatuses::default(),
+            },
+        };
+        core.send(Command::Terminals(BTreeMap::from([(
+            terminal_id,
+            Located::Shown(Shown::listed(key(1), &at_root)),
+        )])))
+        .unwrap();
+        let local = ask(&core, Command::HostLocal).unwrap().into_local();
+        let held_views = local.held_views.as_ref().unwrap();
+        assert_eq!(held_views.len(), 1);
+        assert_eq!(
+            held_views[0].folder,
+            Cwd::Root,
+            "a live terminal at / does not fall back to holding its saved worktree folder"
+        );
+    }
+
+    #[test]
+    fn resolve_osc_process_keeps_agents_running_at_root() {
+        let pid = AgentPid::new(std::process::id()).unwrap();
+        let terminal = MuxTerminal {
+            cwd: Some(Cwd::Root),
+            root: pid,
+            front: None,
+            shell_idle: false,
+            reads: OscReads::of(Harness::Codex),
+            status: ActiveStatus::Working,
+            at: None,
+            subagents: Vec::new(),
+        };
+        let mut cache = HashMap::new();
+        let mut troubles = Troubles::default();
+        let (_, _, resolved) =
+            resolve_osc_process(&mut cache, &mut troubles, key(1), &terminal, pid)
+                .expect("an OSC agent running at / must stay visible");
+        assert_eq!(resolved, Cwd::Root);
+        let (_, _, cached) = resolve_osc_process(&mut cache, &mut troubles, key(1), &terminal, pid)
+            .expect("cached OSC agent running at / must stay visible");
+        assert_eq!(cached, Cwd::Root);
     }
 }

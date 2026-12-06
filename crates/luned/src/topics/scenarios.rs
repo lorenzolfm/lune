@@ -9,7 +9,7 @@ mod tests {
 
     use lune_domain::agent::{Declared, Harness, OscReads, TopicSource};
     use lune_domain::mux::TerminalKey;
-    use lune_domain::projects::Dir;
+    use lune_domain::projects::Cwd;
     use lune_protocol::program_status::{AppName, ProgramPhase, ProgramStatus, ProgramStatuses};
     use lune_protocol::said::Said;
     use serde::Deserialize;
@@ -240,7 +240,7 @@ mod tests {
             pid: AgentPid::new(2).unwrap(),
             harness,
             session_id: Said::new(id.to_owned()),
-            cwd: Dir::parse("/w").unwrap(),
+            cwd: Cwd::parse("/w").unwrap(),
             status: decided(
                 reads,
                 ActiveStatus::Working,
@@ -415,7 +415,7 @@ mod tests {
                 .and_then(|word| Said::new(word.to_owned()));
             let sighting = Sighting {
                 session_id: Said::new(SESSION_ID.to_owned()),
-                cwd: Dir::parse("/w").unwrap(),
+                cwd: Cwd::parse("/w").unwrap(),
                 started_at: Some(at),
                 name: None,
                 entrypoint,
@@ -452,7 +452,7 @@ mod tests {
         let codex_terminal = MuxTerminal::of(&server::Terminal {
             tag: lune_protocol::tag::Tag::parse(b"t".to_vec()).unwrap(),
             size: None,
-            cwd: Some(Dir::parse("/w").unwrap()),
+            cwd: Some(Cwd::parse("/w").unwrap()),
             title: String::new(),
             is: server::Is::Running {
                 root: AgentPid::new(100).unwrap(),

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::{Declared, Harness, Rung};
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::Dir;
+use lune_domain::projects::Cwd;
 use lune_protocol::program_status::Message;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::{
@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::{
-    Name, Scan, Sighting, Unread, dir, moment, named_pid, nonempty, read_file_text,
+    Name, Scan, Sighting, Unread, cwd, moment, named_pid, nonempty, read_file_text,
     terminal_or_trouble,
 };
 use crate::log;
@@ -59,8 +59,8 @@ pub fn folder() -> Option<Folder> {
 struct RawFile {
     #[serde(deserialize_with = "nonempty")]
     session_id: Said,
-    #[serde(deserialize_with = "dir")]
-    cwd: Dir,
+    #[serde(deserialize_with = "cwd")]
+    cwd: Cwd,
     status: String,
     status_message: Option<String>,
     status_since: u64,
@@ -206,7 +206,7 @@ fn project_phase(phase: &RawPhase, prompt_open: bool) -> io::Result<PiStatus> {
 
 struct File {
     session_id: Said,
-    cwd: Dir,
+    cwd: Cwd,
     status: PiStatus,
     status_since: SystemTime,
     proc_start: Option<process::Start>,
@@ -550,7 +550,7 @@ fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> Reported
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use lune_domain::projects::Dir;
+    use lune_domain::projects::Cwd;
     use lune_protocol::program_status::Message;
     use lune_protocol::said::Said;
     use lune_protocol::telemetry::TelemetryText;
@@ -632,7 +632,7 @@ mod tests {
     fn pi_file_validates_proc_start_status_and_phase_projection() {
         let base = |status: &str, proc_start: Option<&str>| RawFile {
             session_id: Said::new("s1".to_owned()).unwrap(),
-            cwd: Dir::parse("/w").unwrap(),
+            cwd: Cwd::parse("/w").unwrap(),
             status: status.to_owned(),
             status_message: None,
             status_since: 1_000,

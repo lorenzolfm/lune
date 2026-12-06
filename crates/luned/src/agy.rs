@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{Declared, Harness, Rung};
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::Dir;
+use lune_domain::projects::Cwd;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, USAGE_WINDOWS_MAX, UsageWindow,
@@ -145,7 +145,7 @@ struct Workspace {
 }
 
 struct Snapshot {
-    cwd: Dir,
+    cwd: Cwd,
     session_id: Option<Said>,
     name: Option<Name>,
     status: Option<ActiveStatus>,
@@ -339,15 +339,37 @@ impl AgentFiles {
 }
 
 impl Payload {
-    fn cwd(&self) -> Option<Dir> {
-        let parse = |raw: &str| Dir::parse(raw.trim().trim_end_matches('/')).ok();
-        self.cwd.as_deref().and_then(parse).or_else(|| {
+    fn cwd(&self) -> Result<Cwd, String> {
+        let parse = |raw: &str| Cwd::parse_normalized(raw.trim());
+        let workspace = || {
             self.workspace
-                .as_ref()?
-                .current_dir
-                .as_deref()
-                .and_then(parse)
-        })
+                .as_ref()
+                .and_then(|workspace| workspace.current_dir.as_deref())
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+        };
+        if let Some(raw) = self
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+        {
+            match parse(raw) {
+                Ok(cwd) => return Ok(cwd),
+                Err(why) => {
+                    if let Some(fallback) = workspace()
+                        && let Ok(cwd) = parse(fallback)
+                    {
+                        return Ok(cwd);
+                    }
+                    return Err(format!("cwd is invalid: {why}"));
+                }
+            }
+        }
+        match workspace() {
+            Some(fallback) => parse(fallback).map_err(|why| format!("cwd is invalid: {why}")),
+            None => Err("cwd is missing".to_owned()),
+        }
     }
 
     fn session_id(&self) -> Option<Said> {
@@ -627,12 +649,10 @@ fn read(path: &Path, start: &str, started: SystemTime) -> io::Result<Option<Snap
     let Some(proof) = proof else {
         return Ok(None);
     };
-    let Some(cwd) = envelope.state.cwd() else {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "cwd is missing or invalid",
-        ));
-    };
+    let cwd = envelope
+        .state
+        .cwd()
+        .map_err(|why| io::Error::new(ErrorKind::InvalidData, why))?;
     let status = state_of(&envelope.state);
     let telemetry = envelope.state.telemetry(modified);
     Ok(Some(Snapshot {
@@ -1416,12 +1436,10 @@ mod tests {
                 .as_str(),
             "/w/one"
         );
-        assert!(make(Some("/"), None).cwd().is_none());
-        assert!(
-            make(Some("relative"), Some("also-relative"))
-                .cwd()
-                .is_none()
-        );
+        assert_eq!(make(Some("/"), Some("/w/two")).cwd(), Ok(Cwd::Root));
+        assert_eq!(make(Some("/"), None).cwd(), Ok(Cwd::Root));
+        assert!(make(Some("relative"), Some("also-relative")).cwd().is_err());
+        assert!(make(Some("//"), None).cwd().is_err());
     }
 
     #[test]
