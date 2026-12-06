@@ -21,6 +21,7 @@ mod desktop;
 mod dictation;
 mod diff_panel;
 mod due;
+mod flash;
 mod flow;
 mod folds;
 mod fuzzy;

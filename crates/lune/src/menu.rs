@@ -28,6 +28,7 @@ use crate::agents::{self, Harness, Picked};
 use crate::cadence::Cadence;
 use crate::checks::{self, Failing, PullPage};
 use crate::close::{Act, Plan, Scope};
+use crate::flash;
 use crate::fuzzy::SingleLine;
 use crate::icons;
 use crate::issue::Repository;
@@ -103,11 +104,12 @@ impl std::fmt::Display for Label {
     }
 }
 
-pub(crate) const MOVES: [(Label, &str); 11] = [
+pub(crate) const MOVES: [(Label, &str); 12] = [
     (Label::Two('j', 'k'), "Next row, row before"),
     (Label::Two('g', 'g'), "First row"),
     (Label::Two('d', 'd'), "Close the view or worktree"),
     (Label::char('G'), "Last row"),
+    (Label::char(flash::KEY), "Flash jump"),
     (Label::Two('h', 'l'), "Fold, unfold"),
     (Label::char(' '), "Fold or unfold"),
     (Label::Two('J', 'K'), "Move what v holds"),
@@ -159,6 +161,7 @@ pub enum Top {
     Last,
     First,
     Close,
+    Flash,
     Shift(isize),
     Fold(Option<bool>),
     Menu,
@@ -174,6 +177,7 @@ impl Top {
             'g' => Some(Top::First),
             'd' => Some(Top::Close),
             'G' => Some(Top::Last),
+            flash::KEY => Some(Top::Flash),
             'J' => Some(Top::Shift(1)),
             'K' => Some(Top::Shift(-1)),
             'h' => Some(Top::Fold(Some(true))),

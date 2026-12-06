@@ -756,6 +756,49 @@ impl Layout {
         self.laid().map_or_default(Laid::drawn)
     }
 
+    fn drawn_tiles(&self, area: Rect) -> (Rect, Vec<DrawnTile>) {
+        if area.is_empty() {
+            return (Rect::default(), Vec::new());
+        }
+        let bar_height = area.height.min(TAB_BAR_ROWS);
+        let views = Rect {
+            y: area.y + bar_height,
+            height: area.height - bar_height,
+            ..area
+        };
+        let Some(laid) = self.laid() else {
+            return (views, Vec::new());
+        };
+        let focused = self.focused();
+        let tiles: Vec<DrawnTile> = match laid.shows() {
+            Some(Shows::Tiled) => laid
+                .in_order()
+                .map(|view| DrawnTile {
+                    view: view.id,
+                    title: self.view_title(view),
+                    outer: view_rect(views, view.rect),
+                    focused: Some(view.id) == focused,
+                })
+                .collect(),
+            Some(Shows::Full) => laid
+                .focused_at()
+                .map(|(view, placed)| DrawnTile {
+                    view: view.id,
+                    title: self.view_title(view),
+                    outer: view_rect(views, placed),
+                    focused: true,
+                })
+                .into_iter()
+                .collect(),
+            Some(Shows::Tabs) | None => Vec::new(),
+        };
+        assert!(
+            tiles.len() <= LAYOUT_VIEWS_MAX,
+            "drawn tiles stay within layout view bound"
+        );
+        (views, tiles)
+    }
+
     fn focused_screen(&self) -> Option<(Rect, TerminalKey, &Screen)> {
         let (_, placed) = self.laid()?.focused_at()?;
         let inner = screen_rect(view_rect(Rect::default(), placed));
@@ -1141,6 +1184,14 @@ impl Layout {
             .and_then(Screen::cursor)
             .map_or(CursorStyle::User, CursorStyle::of)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawnTile {
+    pub view: ViewId,
+    pub title: String,
+    pub outer: Rect,
+    pub focused: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2196,6 +2247,11 @@ impl Viewed {
         kitty_cell_px: Option<(NonZeroU16, NonZeroU16)>,
     ) -> (Option<Position>, Vec<RibbonOverlay>) {
         self.layout.draw(clean, hover, kitty_cell_px)
+    }
+
+    #[must_use]
+    pub fn drawn_tiles(&self, area: Rect) -> (Rect, Vec<DrawnTile>) {
+        self.layout.drawn_tiles(area)
     }
 
     #[must_use]

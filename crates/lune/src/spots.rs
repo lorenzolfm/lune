@@ -174,6 +174,7 @@ pub enum DrawnHover {
 pub enum Keyed {
     Legend,
     Search,
+    Flash,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
