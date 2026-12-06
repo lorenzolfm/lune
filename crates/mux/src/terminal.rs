@@ -284,6 +284,11 @@ impl Handle {
         self.closed.store(true, Ordering::Release);
         self.wake.wake();
     }
+
+    #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone)]
@@ -2160,6 +2165,8 @@ impl StandInWake {
             wants,
             placed,
         };
+        assert!(!stand_in.is_closed());
+        assert!(stand_in.matches_handle(&handle));
         (handle, Placing(placing), stand_in)
     }
 }

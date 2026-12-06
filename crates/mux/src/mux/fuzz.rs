@@ -12,6 +12,7 @@ use lune_protocol::program_resume::{
 use lune_protocol::shell::{Doing, Ending as ShellEnding, Front};
 use lune_protocol::socket::{self, Found, Unreached};
 use lune_protocol::wire_fuzz::{Rng, env_nonzero_usize, env_u64};
+use tokio::sync::mpsc::error::TryRecvError as MpscTryRecvError;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tonic::{Code, Status};
@@ -73,12 +74,25 @@ const CLOSED_STAND_INS_MAX: usize = 64;
 const CLOSED_VIEWERS_MAX: usize = 32;
 const SHOW_SUBSET_MAX: usize = 12;
 const POST_END_STEPS_MAX: usize = 12;
+const CAPACITY_DRAIN_COUNT: usize = 16;
+const FUZZ_PID_MIN: u32 = 1000;
+const FUZZ_PID_MAX: u32 = 1_000_000;
+const SYNTHETIC_CLIENT_STEPS_MAX: usize = 8;
+const FUZZ_STATUS_CHILDREN_MAX: usize = 2;
+const FUZZ_ENDED_STATUS_CHILDREN_MAX: usize = 1;
 
 const _: () = assert!(STEPS_SHORT > 0);
 const _: () = assert!(STEPS_SHORT <= STEPS_MAX);
 const _: () = assert!(STEPS_LONG_DEFAULT <= STEPS_MAX);
 const _: () = assert!(RUNS_LONG_DEFAULT <= RUNS_MAX);
 const _: () = assert!(SHOW_SUBSET_MAX <= SHOWN_MAX);
+const _: () = assert!(CAPACITY_DRAIN_COUNT > 0);
+const _: () = assert!(CAPACITY_DRAIN_COUNT <= TERMINALS_MAX);
+const _: () = assert!(FUZZ_PID_MIN > 0);
+const _: () = assert!(FUZZ_PID_MIN < FUZZ_PID_MAX);
+const _: () = assert!(SYNTHETIC_CLIENT_STEPS_MAX > 0);
+const _: () = assert!(FUZZ_STATUS_CHILDREN_MAX <= crate::program_status::RECORDS_MAX);
+const _: () = assert!(FUZZ_ENDED_STATUS_CHILDREN_MAX <= crate::program_status::RECORDS_MAX);
 
 const TAGS: [&[u8]; 6] = [b"t", b"shell", b"agent", b"build", b"review", b"mux-fuzz"];
 const TITLES: [&str; 6] = ["", "zsh", "cargo test", "vim", "claude", "build: ok"];
@@ -164,7 +178,7 @@ impl Drop for SeedGuard {
             eprintln!(
                 "lune-mux model fuzz failed: seed=0x{:016x} step={}/{} op={}\n\
                  reproduce with: {SEED_ENV}=0x{:016x} {RUNS_ENV}=1 {STEPS_ENV}={} \
-                 dev test -p lune-mux --run-ignored ignored-only -E 'test(mux::fuzz::model_fuzz_long)'",
+                 dev test --run-ignored ignored-only -E 'package(lune-mux) & test(mux::fuzz::model_fuzz_long)'",
                 self.seed, self.step, self.steps, self.op, self.seed, self.steps
             );
         }
@@ -267,7 +281,7 @@ impl Harness {
             closed_stand_ins: Vec::new(),
             disconnected_let_go: Vec::new(),
             last_listed,
-            next_pid: 1000,
+            next_pid: FUZZ_PID_MIN,
         }
     }
 
@@ -309,12 +323,24 @@ impl Harness {
     }
 
     fn next_process_id(&mut self) -> ProcessId {
+        assert!(self.next_pid >= FUZZ_PID_MIN);
+        assert!(self.next_pid <= FUZZ_PID_MAX);
         let pid = ProcessId::new(self.next_pid).expect("fuzz pid is valid");
         self.next_pid = self.next_pid.saturating_add(1);
-        if self.next_pid > 1_000_000 {
-            self.next_pid = 1000;
+        if self.next_pid > FUZZ_PID_MAX {
+            self.next_pid = FUZZ_PID_MIN;
         }
         pid
+    }
+
+    fn next_came(&mut self) -> u64 {
+        let next = self
+            .came
+            .checked_add(1)
+            .expect("oracle viewer arrivals last");
+        assert!(next > self.came, "oracle viewer arrival strictly increases");
+        self.came = next;
+        next
     }
 
     fn placed_keys(&self) -> Vec<TerminalKey> {
@@ -371,6 +397,7 @@ impl Harness {
     fn disconnect_all_viewers(&mut self) {
         let drained: Vec<(ClientId, OracleViewer)> =
             std::mem::take(&mut self.viewers).into_iter().collect();
+        assert!(drained.len() <= CLIENTS_MAX);
         for (_, viewer) in drained {
             self.record_disconnected_viewer(viewer.let_go);
         }
@@ -406,7 +433,11 @@ impl Harness {
             self.slots.get(&id),
             Some(OracleSlot::Starting | OracleSlot::Abandoned)
         ) {
-            self.slots.remove(&id);
+            let removed = self.slots.remove(&id);
+            assert!(matches!(
+                removed,
+                Some(OracleSlot::Starting | OracleSlot::Abandoned)
+            ));
             self.oracle_end_if_empty();
         }
     }
@@ -445,24 +476,11 @@ impl Harness {
         self.record_key(key);
     }
 
-    fn op_place_success(&mut self, rng: &mut Rng) {
-        let keys: Vec<TerminalKey> = self.in_flight.keys().copied().collect();
-        if keys.is_empty() {
-            return;
-        }
-        let key = keys[rng.next_usize(keys.len())];
-        let reserved = self
-            .in_flight
-            .remove(&key)
-            .expect("selected in-flight key exists");
+    fn place_reserved(&mut self, reserved: Reserved, ends: Ends, rng: &mut Rng) -> bool {
+        let key = reserved.key;
         let tag = fuzz_tag(rng);
         let size = fuzz_size(rng);
         let cwd = fuzz_cwd(rng);
-        let ends = if rng.next_usize(2) == 0 {
-            Ends::Holds
-        } else {
-            Ends::Closes
-        };
         let pid = self.next_process_id();
         let (handle, placing, stand_in) = self.wake.terminal(size);
         let terminal = Terminal::running(key, tag.clone(), size, cwd.clone(), pid, ends, handle);
@@ -470,7 +488,7 @@ impl Harness {
         if self.ended.is_some() {
             assert_eq!(result.unwrap_err().code(), Code::Unavailable);
             assert_eq!(stand_in.take_placed(), PlacedState::Dropped);
-            return;
+            return false;
         }
         match self.slots.get(&key.id) {
             Some(OracleSlot::Starting) => {
@@ -496,20 +514,40 @@ impl Harness {
                     })),
                 );
                 self.empty = OracleEmpty::Ends;
-                if rng.next_usize(2) == 0
-                    && let Some(asker) = self.askers.remove(&key)
-                {
-                    assert_eq!(asker.answered(), key);
-                }
+                true
             }
             Some(OracleSlot::Abandoned) => {
                 assert_eq!(result.unwrap_err().code(), Code::Cancelled);
                 assert_eq!(stand_in.take_placed(), PlacedState::Dropped);
                 self.oracle_unreserve(key.id);
+                false
             }
             Some(OracleSlot::Placed(_)) | None => {
                 unreachable!("in-flight reservation must be Starting or Abandoned");
             }
+        }
+    }
+
+    fn op_place_success(&mut self, rng: &mut Rng) {
+        let keys: Vec<TerminalKey> = self.in_flight.keys().copied().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let key = keys[rng.next_usize(keys.len())];
+        let reserved = self
+            .in_flight
+            .remove(&key)
+            .expect("selected in-flight key exists");
+        let ends = if rng.next_usize(2) == 0 {
+            Ends::Holds
+        } else {
+            Ends::Closes
+        };
+        if self.place_reserved(reserved, ends, rng)
+            && rng.next_usize(2) == 0
+            && let Some(asker) = self.askers.remove(&key)
+        {
+            assert_eq!(asker.answered(), key);
         }
     }
 
@@ -666,12 +704,12 @@ impl Harness {
         if self.ended.is_none()
             && let Some(OracleSlot::Placed(placed)) = self.slots.get_mut(&id)
             && let OracleProgram::Runs {
-                foreground: fg_slot,
+                foreground: foreground_slot,
                 ran: ran_slot,
                 ..
             } = &mut placed.program
         {
-            *fg_slot = foreground;
+            *foreground_slot = foreground;
             *ran_slot = ran;
         }
     }
@@ -703,9 +741,9 @@ impl Harness {
     fn op_ended(&mut self, rng: &mut Rng) {
         let id = self.pick_terminal_id(rng);
         let exit = if rng.next_usize(2) == 0 {
-            Exit::Code(rng.next_usize(4) as i32)
+            Exit::Code(i32::try_from(rng.next_usize(4)).expect("exit code fits in i32"))
         } else {
-            Exit::Signal((rng.next_usize(15) + 1) as i32)
+            Exit::Signal(i32::try_from(rng.next_usize(15) + 1).expect("exit signal fits in i32"))
         };
         let statuses = fuzz_ended_program_statuses(rng);
         let final_meta = FinalMeta {
@@ -835,10 +873,10 @@ impl Harness {
                 expected_gone += 1;
                 continue;
             }
-            let came = existing_shows.get(key).copied().unwrap_or_else(|| {
-                self.came += 1;
-                self.came
-            });
+            let came = existing_shows
+                .get(key)
+                .copied()
+                .unwrap_or_else(|| self.next_came());
             now.insert(*key, came);
         }
         assert_eq!(gone.len(), expected_gone);
@@ -974,10 +1012,13 @@ impl Harness {
                 statuses,
             });
         }
+        assert!(terminals.len() <= TERMINALS_MAX);
         api::Listing { terminals }
     }
 
     fn verify(&mut self) {
+        assert!(self.slots.len() <= TERMINALS_MAX);
+        assert!(self.viewers.len() <= CLIENTS_MAX);
         let expected_listing = self.expected_listing();
         let actual_listing = self.mux.listing();
         assert_eq!(actual_listing, expected_listing);
@@ -1024,6 +1065,10 @@ impl Harness {
                 let key = TerminalKey::parse("terminal", terminal).expect("closed key is valid");
                 got_closed.push(key);
             }
+            assert!(
+                matches!(viewer.going.try_recv(), Err(MpscTryRecvError::Empty)),
+                "live viewer {client}'s channel is drained and stays open"
+            );
             assert_eq!(got_closed, viewer.expected_closed);
             viewer.expected_closed.clear();
 
@@ -1130,7 +1175,7 @@ fn wrong_made(made: Made) -> Made {
 }
 
 fn synthetic_key(rng: &mut Rng) -> TerminalKey {
-    let raw_id = (rng.next_usize(16) + 1) as u32;
+    let raw_id = u32::try_from(rng.next_usize(16) + 1).expect("synthetic terminal id fits in u32");
     let id = TerminalId::parse("terminal", raw_id).expect("non-zero id");
     let made = Made::from_nanos(1_700_000_000_000_000_000 + u64::from(raw_id));
     TerminalKey { id, made }
@@ -1138,7 +1183,7 @@ fn synthetic_key(rng: &mut Rng) -> TerminalKey {
 
 fn synthetic_client(rng: &mut Rng) -> ClientId {
     let mut last = None;
-    let steps = rng.next_usize(8) + 1;
+    let steps = rng.next_usize(SYNTHETIC_CLIENT_STEPS_MAX) + 1;
     let mut id = ClientId::next(&mut last);
     for _ in 1..steps {
         id = ClientId::next(&mut last);
@@ -1147,8 +1192,12 @@ fn synthetic_client(rng: &mut Rng) -> ClientId {
 }
 
 fn fuzz_size(rng: &mut Rng) -> Size {
-    let columns = NonZeroU16::new((rng.next_usize(160) + 1) as u16).expect("non-zero columns");
-    let rows = NonZeroU16::new((rng.next_usize(60) + 1) as u16).expect("non-zero rows");
+    let columns =
+        NonZeroU16::new(u16::try_from(rng.next_usize(160) + 1).expect("fuzz columns fit in u16"))
+            .expect("non-zero columns");
+    let rows =
+        NonZeroU16::new(u16::try_from(rng.next_usize(60) + 1).expect("fuzz rows fit in u16"))
+            .expect("non-zero rows");
     Size { columns, rows }
 }
 
@@ -1211,7 +1260,9 @@ fn fuzz_program_statuses(rng: &mut Rng) -> ProgramStatuses {
         let phase = match rng.next_usize(4) {
             0 => ProgramPhase::Idle,
             1 => ProgramPhase::Working {
-                progress: Progress::new(rng.next_usize(101) as u8),
+                progress: Progress::new(
+                    u8::try_from(rng.next_usize(101)).expect("progress fits in u8"),
+                ),
             },
             2 => ProgramPhase::Done {
                 message: Message::from_raw_bytes(b"done"),
@@ -1223,13 +1274,13 @@ fn fuzz_program_statuses(rng: &mut Rng) -> ProgramStatuses {
         };
         ProgramStatus {
             phase,
-            app: AppName::parse("agent").ok(),
+            app: Some(AppName::parse("agent").expect("fuzz app name is valid")),
             title: Title::from_raw_bytes(b"step"),
             at: Some(fuzz_time(rng)),
         }
     };
     let root = (rng.next_usize(2) == 0).then(|| make_status(rng));
-    let count = rng.next_usize(3);
+    let count = rng.next_usize(FUZZ_STATUS_CHILDREN_MAX + 1);
     let mut children = Vec::with_capacity(count);
     for index in 0..count {
         let id = ChildId::parse(&format!("sub{index}")).expect("child id is valid");
@@ -1253,13 +1304,13 @@ fn fuzz_ended_program_statuses(rng: &mut Rng) -> EndedProgramStatuses {
         };
         EndedProgramStatus {
             phase,
-            app: AppName::parse("agent").ok(),
+            app: Some(AppName::parse("agent").expect("fuzz app name is valid")),
             title: Title::from_raw_bytes(b"end"),
             at: Some(fuzz_time(rng)),
         }
     };
     let root = (rng.next_usize(2) == 0).then(|| make_ended(rng));
-    let count = rng.next_usize(2);
+    let count = rng.next_usize(FUZZ_ENDED_STATUS_CHILDREN_MAX + 1);
     let mut children = Vec::with_capacity(count);
     for index in 0..count {
         let id = ChildId::parse(&format!("end{index}")).expect("child id is valid");
@@ -1317,11 +1368,11 @@ fn sample_foreground() -> Option<Foreground> {
     Some(Foreground { pid, argv })
 }
 
-fn drive_walk(seed: u64, steps: usize, unreached: &Unreached, fg: Option<&Foreground>) {
+fn drive_walk(seed: u64, steps: usize, unreached: &Unreached, foreground: Option<&Foreground>) {
     assert!(steps > 0);
     assert!(steps <= STEPS_MAX);
     let mut rng = Rng::new(seed);
-    let mut harness = Harness::new(unreached.clone(), fg.cloned());
+    let mut harness = Harness::new(unreached.clone(), foreground.cloned());
     let mut post_end_steps = 0usize;
     let mut guard = SeedGuard {
         seed,
@@ -1336,7 +1387,7 @@ fn drive_walk(seed: u64, steps: usize, unreached: &Unreached, fg: Option<&Foregr
             if post_end_steps >= POST_END_STEPS_MAX {
                 harness.in_flight.clear();
                 harness.askers.clear();
-                harness = Harness::new(unreached.clone(), fg.cloned());
+                harness = Harness::new(unreached.clone(), foreground.cloned());
                 harness.verify();
                 post_end_steps = 0;
             } else {
@@ -1380,46 +1431,13 @@ fn drive_capacity(seed: u64, unreached: &Unreached) {
             assert!(key.id > last);
         }
         harness.last_terminal = Some(key.id);
+        let prev = harness.slots.insert(key.id, OracleSlot::Starting);
+        assert!(prev.is_none());
         let place_now = rng.next_usize(4) != 0;
         if place_now {
-            let tag = fuzz_tag(&mut rng);
-            let size = fuzz_size(&mut rng);
-            let cwd = fuzz_cwd(&mut rng);
-            let pid = harness.next_process_id();
-            let (handle, placing, stand_in) = harness.wake.terminal(size);
-            let terminal = Terminal::running(
-                key,
-                tag.clone(),
-                size,
-                cwd.clone(),
-                pid,
-                Ends::Holds,
-                handle,
-            );
-            assert_eq!(reserved.place(Ok((terminal, placing))).unwrap(), key);
-            assert_eq!(stand_in.take_placed(), PlacedState::Signalled);
-            harness.slots.insert(
-                key.id,
-                OracleSlot::Placed(Box::new(OraclePlaced {
-                    key,
-                    tag,
-                    size,
-                    title: String::new(),
-                    cwd,
-                    program: OracleProgram::Runs {
-                        pid,
-                        ends: Ends::Holds,
-                        foreground: None,
-                        ran: None,
-                        statuses: ProgramStatuses::default(),
-                        resumes: None,
-                    },
-                    stand_in,
-                })),
-            );
-            harness.empty = OracleEmpty::Ends;
+            let placed = harness.place_reserved(reserved, Ends::Holds, &mut rng);
+            assert!(placed, "fresh capacity slot places cleanly");
         } else {
-            harness.slots.insert(key.id, OracleSlot::Starting);
             harness.in_flight.insert(key, reserved);
         }
         harness.record_key(key);
@@ -1427,7 +1445,12 @@ fn drive_capacity(seed: u64, unreached: &Unreached) {
 
     guard.op = "capacity_overflow_terminal";
     assert_eq!(
-        harness.mux.reserve_terminal().err().unwrap().code(),
+        harness
+            .mux
+            .reserve_terminal()
+            .err()
+            .expect("reserve at TERMINALS_MAX fails")
+            .code(),
         Code::ResourceExhausted
     );
 
@@ -1444,44 +1467,66 @@ fn drive_capacity(seed: u64, unreached: &Unreached) {
     let mut placed: BTreeSet<TerminalKey> = harness.placed_keys().into_iter().collect();
     assert!(placed.len() <= SHOWN_MAX);
     if let Some(&first_client) = harness.viewers.keys().next() {
-        let runs_in = harness.viewers.get(&first_client).unwrap().runs_in;
+        let runs_in = harness
+            .viewers
+            .get(&first_client)
+            .expect("first client exists")
+            .runs_in;
         if let Some(runs_in) = runs_in
             && placed.contains(&runs_in)
         {
             assert_eq!(
-                harness.mux.show(first_client, &placed).unwrap_err().code(),
+                harness
+                    .mux
+                    .show(first_client, &placed)
+                    .expect_err("showing own runs_in terminal fails")
+                    .code(),
                 Code::FailedPrecondition
             );
             placed.remove(&runs_in);
         }
-        let gone = harness.mux.show(first_client, &placed).unwrap();
+        let gone = harness
+            .mux
+            .show(first_client, &placed)
+            .expect("showing all placed terminals succeeds");
         assert!(gone.is_empty());
         let mut shows = BTreeMap::new();
         for key in &placed {
-            harness.came += 1;
-            shows.insert(*key, harness.came);
+            let came = harness.next_came();
+            shows.insert(*key, came);
         }
-        harness.viewers.get_mut(&first_client).unwrap().shows = shows;
+        harness
+            .viewers
+            .get_mut(&first_client)
+            .expect("first client exists")
+            .shows = shows;
     }
 
     guard.op = "capacity_verify_full";
     harness.verify();
 
     guard.op = "capacity_drain_and_refill";
-    let drop_count = 16;
-    for _ in 0..drop_count {
+    for _ in 0..CAPACITY_DRAIN_COUNT {
         if !harness.in_flight.is_empty() && rng.next_usize(2) == 0 {
             harness.op_drop_reserved(&mut rng);
         } else if let Some(&key) = harness.placed_keys().first() {
-            harness.mux.close_terminal(key).unwrap();
+            harness
+                .mux
+                .close_terminal(key)
+                .expect("placed capacity terminal closes");
             assert!(harness.oracle_close(key.id));
         }
     }
-    for _ in 0..drop_count {
+    for _ in 0..CAPACITY_DRAIN_COUNT {
         harness.op_reserve(&mut rng);
     }
     assert_eq!(
-        harness.mux.reserve_terminal().err().unwrap().code(),
+        harness
+            .mux
+            .reserve_terminal()
+            .err()
+            .expect("reserve after refill fails at TERMINALS_MAX")
+            .code(),
         Code::ResourceExhausted
     );
     harness.verify();
@@ -1492,9 +1537,9 @@ fn drive_capacity(seed: u64, unreached: &Unreached) {
 #[test]
 fn model_state_machine_invariants_hold_under_seeded_walks() {
     let unreached = make_unreached();
-    let fg = sample_foreground();
+    let foreground = sample_foreground();
     for seed in SHORT_SEEDS {
-        drive_walk(seed, STEPS_SHORT, &unreached, fg.as_ref());
+        drive_walk(seed, STEPS_SHORT, &unreached, foreground.as_ref());
     }
 }
 
@@ -1528,9 +1573,9 @@ fn model_fuzz_long() {
         "{STEPS_ENV}={steps} exceeds {STEPS_MAX}"
     );
     let unreached = make_unreached();
-    let fg = sample_foreground();
+    let foreground = sample_foreground();
     for offset in 0..runs {
-        let seed = base_seed.wrapping_add(offset as u64);
-        drive_walk(seed, steps, &unreached, fg.as_ref());
+        let seed = base_seed.wrapping_add(u64::try_from(offset).expect("run offset fits in u64"));
+        drive_walk(seed, steps, &unreached, foreground.as_ref());
     }
 }

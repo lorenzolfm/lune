@@ -1014,10 +1014,19 @@ mod model {
             let Some(Slot::Placed(closed)) = self.terminals.slots.get(&terminal) else {
                 return false;
             };
+            assert_eq!(
+                closed.key.id, terminal,
+                "closed terminal key matches its slot"
+            );
             closed.handle.close();
+            assert!(
+                closed.handle.is_closed(),
+                "closing marks terminal {terminal}'s handle closed"
+            );
             let key = closed.key;
             let removed = self.terminals.slots.remove(&terminal);
             assert!(matches!(removed, Some(Slot::Placed(_))));
+            assert!(self.viewers.viewing.len() <= CLIENTS_MAX);
             for (client, viewing) in &mut self.viewers.viewing {
                 if viewing.shows.remove(&key).is_some() {
                     told_closed(*client, &viewing.out, key);
@@ -1029,10 +1038,12 @@ mod model {
         fn settle(&self) {
             assert!(self.viewers.viewing.len() <= CLIENTS_MAX);
             assert!(self.terminals.slots.len() <= TERMINALS_MAX);
-            assert!(
-                self.terminals.empty == Empty::Waits || !self.terminals.slots.is_empty(),
-                "an ended first wait never holds no slots"
-            );
+            if self.terminals.empty == Empty::Ends {
+                assert!(
+                    !self.terminals.slots.is_empty(),
+                    "an ended first wait never holds no slots"
+                );
+            }
             for (&id, slot) in &self.terminals.slots {
                 let last = self
                     .terminals
@@ -1041,6 +1052,10 @@ mod model {
                 assert!(id <= last, "terminal {id} never passes last {last}");
                 if let Slot::Placed(terminal) = slot {
                     assert_eq!(terminal.key.id, id, "placed terminal key matches its slot");
+                    assert!(
+                        !terminal.handle.is_closed(),
+                        "placed terminal {id} keeps its handle open"
+                    );
                     assert_eq!(
                         self.terminals.empty,
                         Empty::Ends,
