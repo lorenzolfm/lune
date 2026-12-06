@@ -925,6 +925,20 @@ pub fn opened(
     opens: Opens,
     opening: Opening,
 ) -> Result<(), String> {
+    open_in(path, worktree, opens, opening).map(drop)
+}
+
+pub fn opened_beside(path: &Path, worktree: WorktreeId, opens: Opens) -> Result<ViewId, String> {
+    let made = open_in(path, worktree, opens, Opening::Beside)?;
+    made.ok_or_else(|| "luned opened no view of its own".to_owned())
+}
+
+fn open_in(
+    path: &Path,
+    worktree: WorktreeId,
+    opens: Opens,
+    opening: Opening,
+) -> Result<Option<ViewId>, String> {
     let folder = luned::folder::open(path).map_err(|refusal| refusal.to_string())?;
     let folder = folder.ok_or("luned has made no folder yet")?;
     let size = Size::of(80, 24).expect("80 by 24 cells is a size");
@@ -951,7 +965,7 @@ pub fn opened(
             Heard::Laid { laid, .. } => {
                 let views: BTreeSet<ViewId> = laid.views().map(|view| view.id).collect();
                 asking = match (asking, opening) {
-                    (Asking::Unsent(_), Opening::IfEmpty) if !laid.is_empty() => return Ok(()),
+                    (Asking::Unsent(_), Opening::IfEmpty) if !laid.is_empty() => return Ok(None),
                     (Asking::Unsent(open), Opening::IfEmpty | Opening::Beside) => {
                         let _ = show.ask_focus(open);
                         Asking::Sent { before: views }
@@ -959,7 +973,17 @@ pub fn opened(
                     (Asking::Sent { before }, _) if views.is_subset(&before) => {
                         Asking::Sent { before }
                     }
-                    (Asking::Sent { .. }, _) => return Ok(()),
+                    (Asking::Sent { before }, _) => {
+                        let mut made = views.difference(&before);
+                        return match (made.next(), made.next()) {
+                            (Some(view), None) => Ok(Some(*view)),
+                            (Some(_), Some(_)) => Err(
+                                "two views opened at once, so lune cannot tell which is its own"
+                                    .to_owned(),
+                            ),
+                            (None, _) => unreachable!("views past the ones before were laid"),
+                        };
+                    }
                 };
             }
             Heard::Edged { .. } | Heard::Sent(_) => {}

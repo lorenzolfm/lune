@@ -21,6 +21,14 @@ const MOVED_LOOKS_MAX: u32 = 20;
 
 const MOVED_LOOK: Duration = Duration::from_millis(50);
 
+const PASTE_SETTLE: Duration = Duration::from_millis(300);
+
+const _: () = assert!(
+    PASTE_SETTLE.as_millis() + MOVED_LOOKS_MAX as u128 * MOVED_LOOK.as_millis()
+        < crate::client::ANSWER.waits().as_millis(),
+    "an answer pasted and entered is done within the time lune waits for it"
+);
+
 const CHANGED: &str = "the screen changed since it was read: read it again";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -160,7 +168,8 @@ pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unans
         }
         (Asked::Text(text), Seen::Words) => {
             let pasted = pressed::Event::Paste(mux::Paste { text });
-            press(key, shown, vec![pasted, named_key(Named::Enter)])
+            press(key, shown, vec![pasted])?;
+            entered_after_paste(key)
         }
         (Asked::Choice { .. }, Seen::Words) => Err(Unanswered::Refused(
             "the screen shows no choices".to_owned(),
@@ -209,6 +218,21 @@ fn entered_at(key: TerminalKey, asked: &Choices, index: usize) -> Result<(), Una
     let why =
         format!("the cursor did not reach choice {number}, {label:?}, so Enter was not pressed");
     Err(Unanswered::Refused(why))
+}
+
+fn entered_after_paste(key: TerminalKey) -> Result<(), Unanswered> {
+    thread::sleep(PASTE_SETTLE);
+    for _ in 0..MOVED_LOOKS_MAX {
+        let Looked { shown, .. } = Terminals.looked(key)?;
+        match Terminals.pressed(key, shown, vec![named_key(Named::Enter)])? {
+            Pressed::Done => return Ok(()),
+            Pressed::Changed => thread::sleep(MOVED_LOOK),
+        }
+    }
+    Err(Unanswered::Refused(
+        "the words were pasted, and the screen changed each time Enter was to be pressed"
+            .to_owned(),
+    ))
 }
 
 fn too_many(count: usize) -> String {

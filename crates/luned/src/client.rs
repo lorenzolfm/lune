@@ -730,6 +730,26 @@ impl Shared {
         .await
     }
 
+    pub async fn waiting(
+        &self,
+        answer: Answer,
+        request: api::WaitingRequest,
+    ) -> Result<api::WaitingResponse, Unasked> {
+        self.ask_unary(
+            answer,
+            |mut daemon| async move { daemon.waiting(request).await },
+        )
+        .await
+    }
+
+    pub async fn answer(&self, answer: Answer, request: api::AnswerRequest) -> Result<(), Unasked> {
+        self.ask_unary(
+            answer,
+            |mut daemon| async move { daemon.answer(request).await },
+        )
+        .await
+    }
+
     pub async fn change_projects(
         &self,
         answer: Answer,

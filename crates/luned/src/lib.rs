@@ -66,6 +66,7 @@ pub mod work;
 pub mod zoxide;
 
 pub use agy::folder as agy_folder;
+pub use answers::ANSWER_BYTES_MAX;
 pub use claude::{TORN, folder as claude_folder};
 pub use client::{
     ANSWER, ASKED_MAX, Answer, BRIDGED, Daemon, HELD_MAX, Held, LocalWatch, PeerPid, REACH,
