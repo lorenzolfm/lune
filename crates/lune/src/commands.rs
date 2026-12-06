@@ -138,12 +138,12 @@ pub enum Command {
     },
     #[command(
         about = "Hand a task to an agent of another harness, in a view of its own, and say its \
-                 answer. Run in a terminal of lune's, it opens the agent beside that terminal, \
-                 in its worktree, types the brief there, waits for the agent's turn to end, and \
+                 answer. Run in a terminal of lune's, it opens the agent in a new view of that \
+                 terminal's worktree, beside the view focused last, types the brief there, waits for the agent's turn to end, and \
                  writes the last thing the agent said on stdout. The view stays open, for the \
                  user to watch or take over, and for `--to` to ask it more. It exits 6 when the \
                  agent waits on the user, or the brief may sit unsent in its input box, 7 when \
-                 its turn failed or was stopped, and 8 when no answer came yet, at the time \
+                 its turn failed or was stopped, or its transcript is not found, and 8 when no answer came yet, at the time \
                  limit or out of lune's sight, with the agent maybe still at work. Exits 5 \
                  where no luned runs"
     )]

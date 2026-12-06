@@ -1431,8 +1431,9 @@ fn last_turn_in(window: &str, chars_max: usize) -> LastTurn {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let theirs = record["isMeta"].as_bool() == Some(true)
-            || record["isSidechain"].as_bool() == Some(true);
+        let theirs = ["isMeta", "isSidechain", "isCompactSummary"]
+            .iter()
+            .any(|flag| record[*flag].as_bool() == Some(true));
         if record["type"] != "user" || theirs {
             continue;
         }
@@ -1440,7 +1441,7 @@ fn last_turn_in(window: &str, chars_max: usize) -> LastTurn {
         if said_text(content).is_some_and(|text| text.trim_start().starts_with(INTERRUPTED)) {
             return LastTurn::Interrupted;
         }
-        if typed_by_you(content).is_none() {
+        if !prompted(content) {
             continue;
         }
         if !ended {
@@ -2347,6 +2348,23 @@ fn typed_by_you(content: &Value) -> Option<String> {
     (!text.is_empty() && !theirs).then(|| text.to_owned())
 }
 
+const CLAUDE_WRAPS: [&str; 5] = [
+    "<task-notification>",
+    "<command-",
+    "<local-command-",
+    "<bash-",
+    "<system-reminder>",
+];
+
+fn prompted(content: &Value) -> bool {
+    let Some(text) = said_text(content) else {
+        return false;
+    };
+    let text = text.trim();
+    let wrapped = CLAUDE_WRAPS.iter().any(|wrap| text.starts_with(wrap));
+    !text.is_empty() && !wrapped && !text.starts_with(INTERRUPTED)
+}
+
 fn without_paste_marks(text: &str) -> String {
     let mut bare = String::with_capacity(text.len());
     let mut left = text;
@@ -2720,6 +2738,26 @@ mod tests {
                 &answer,
                 ended
             ]),
+            LastTurn::Ended(Some("the answer".to_owned()))
+        );
+        let tagged = asked("<task>look again</task>");
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &tagged, &working]),
+            LastTurn::Open
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &tagged, &answer, ended]),
+            LastTurn::Ended(Some("the answer".to_owned()))
+        );
+        let compact = asked("<command-name>/compact</command-name>");
+        let summary = serde_json::json!({ "type": "user", "isCompactSummary": true, "message": { "content": "This session is being continued from a previous conversation" } }).to_string();
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &compact, &summary]),
+            LastTurn::Ended(Some("an earlier answer".to_owned()))
+        );
+        let notified = asked("<task-notification>a shell ended</task-notification>");
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &notified, &answer, ended]),
             LastTurn::Ended(Some("the answer".to_owned()))
         );
     }

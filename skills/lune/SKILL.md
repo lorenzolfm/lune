@@ -227,8 +227,8 @@ PR's worktree.
 When a task needs what only Claude Code has, its browser (`--chrome`, through
 the user's Chrome) or its artifacts, and you are another agent, hand it over
 with `lune ask` instead of asking the user to carry it there and back. Run in a
-terminal of lune's, it opens `claude` in a view beside yours, in your worktree,
-types your brief there, waits for its turn to end, and prints the last thing it
+terminal of lune's, it opens `claude` in a new view of your worktree, beside the
+view focused last, types your brief there, waits for its turn to end, and prints the last thing it
 said on stdout. The user sees the view in the sidebar, and can watch it work or
 take over.
 
@@ -253,7 +253,8 @@ lune ask --to 12@1765000000123 --wait               # type nothing: wait for its
   view, or the brief may sit typed and unsent in its input box; stderr says
   what. Tell the user, and once they say it is past that, run
   `lune ask --to <key> --wait`. Exit 7: its turn failed, or it was stopped;
-  with `--wait` on an agent at rest, its last turn was. Exit 8: no answer yet,
+  with `--wait` on an agent at rest, its last turn was; or lune finds no
+  transcript of its session to read the answer from. Exit 8: no answer yet,
   within `--timeout-secs` (3 hours by default) or before lune lost sight of
   the turn, and it may still work: run `lune ask --to <key> --wait` to wait
   on. Exit 1: nothing was asked, and stderr says why.

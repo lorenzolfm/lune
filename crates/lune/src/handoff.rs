@@ -75,6 +75,8 @@ const SETTLE_READ_PAUSE: Duration = Duration::from_millis(100);
 
 const SAID_CHARS_MAX: usize = 1 << 20;
 
+const NO_TRANSCRIPT: &str = "lune finds no transcript of its session, so its answer is unread";
+
 const _: () = assert!(Exit::WaitsOnYou.code() > daemon::NONE_RUNS);
 const _: () = assert!(TIMEOUT_SECS_MIN > 0);
 const _: () = assert!(TIMEOUT_SECS_MIN <= TIMEOUT_SECS_DEFAULT);
@@ -623,6 +625,13 @@ async fn ready_in(
         let Ok(watched) = timeout_at(until.into(), watching.next()).await else {
             let secs = within.as_secs();
             return Err(match seated {
+                Some(key) if within < READY => Untyped::WaitsOnYou(format!(
+                    "{program} in terminal {} was not at its prompt within the {secs}s \
+                     --timeout-secs left it: once it is at its prompt, `lune ask --to {}` gives \
+                     it the brief",
+                    key.id,
+                    KeySaid(key)
+                )),
                 Some(key) => Untyped::WaitsOnYou(format!(
                     "{program} in terminal {} was not at its prompt within {secs}s, and may \
                      wait on the user there, as on a first-run dialog: once it is at its \
@@ -965,12 +974,17 @@ fn said_settled(transcript: &Transcript) -> Option<String> {
     said_past(transcript)
 }
 
+fn unread() -> (Option<String>, Ended) {
+    (
+        None,
+        Ended::Verdict(Verdict::Failed(NO_TRANSCRIPT.to_owned())),
+    )
+}
+
 fn said_last(transcript: Option<&Transcript>) -> (Option<String>, Ended) {
     let failed = |why: String| (None, Ended::Verdict(Verdict::Failed(why)));
     let Some(transcript) = transcript else {
-        return failed(
-            "lune finds no transcript of its session, so its last turn is unread".into(),
-        );
+        return unread();
     };
     match transcript.last_turn() {
         Ok(LastTurn::Ended(said)) => (said, Ended::Verdict(Verdict::Answered(Read::Last))),
@@ -986,10 +1000,13 @@ fn said_last(transcript: Option<&Transcript>) -> (Option<String>, Ended) {
 
 fn said_in(transcript: Option<&Transcript>, ended: Ended) -> (Option<String>, Ended) {
     match ended {
-        Ended::Verdict(Verdict::Answered(Read::Settled)) => (
-            transcript.and_then(said_settled),
-            Ended::Verdict(Verdict::Answered(Read::Settled)),
-        ),
+        Ended::Verdict(Verdict::Answered(Read::Settled)) => match transcript {
+            Some(transcript) => (
+                said_settled(transcript),
+                Ended::Verdict(Verdict::Answered(Read::Settled)),
+            ),
+            None => unread(),
+        },
         Ended::Verdict(Verdict::Answered(Read::Last)) => said_last(transcript),
         Ended::Verdict(verdict @ (Verdict::WaitsOnYou(_) | Verdict::Failed(_))) => {
             (transcript.and_then(said_past), Ended::Verdict(verdict))
@@ -1230,6 +1247,18 @@ mod tests {
             Turn::Waited.saw(Seen::NoAgent),
             Step::Ended(Verdict::Failed(_))
         ));
+    }
+
+    #[test]
+    fn an_answer_with_no_transcript_to_read_it_from_fails() {
+        for read in [Read::Settled, Read::Last] {
+            let (said, ended) = said_in(None, Ended::Verdict(Verdict::Answered(read)));
+            assert_eq!(said, None);
+            assert!(matches!(
+                ended,
+                Ended::Verdict(Verdict::Failed(why)) if why == NO_TRANSCRIPT
+            ));
+        }
     }
 
     #[test]
