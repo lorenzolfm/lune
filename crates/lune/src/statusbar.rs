@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use lune_domain::flows::{FlowBadgeKind, FlowLabel, StepAt};
 use lune_protocol::git::Changed;
 use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber, Verdict};
+use lune_protocol::linear::LinearIssuePage;
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
 };
@@ -20,7 +21,7 @@ use crate::agents;
 use crate::cadence::Cadence;
 use crate::icons;
 use crate::moonlight;
-use crate::pull::Link;
+use crate::pull::{Link, PageLink};
 use crate::sidebar::{self, ACCENT, ERROR, LiveMark, SpinnerFrame};
 use crate::spots::Spots;
 
@@ -74,24 +75,65 @@ pub struct PullRequestInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssueSource {
+    GitHub {
+        number: IssueNumber,
+        repository: Option<NameWithOwner>,
+        state: IssueState,
+    },
+    Linear(LinearIssuePage),
+}
+
+impl IssueSource {
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            IssueSource::GitHub { number, .. } => number.to_string(),
+            IssueSource::Linear(page) => page.key().to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn link(&self) -> Option<PageLink> {
+        match self {
+            IssueSource::GitHub {
+                number, repository, ..
+            } => repository
+                .as_ref()
+                .map(|repository| PageLink::GitHub(Link::issue(repository.clone(), *number))),
+            IssueSource::Linear(page) => Some(PageLink::Linear(page.clone())),
+        }
+    }
+
+    #[must_use]
+    pub const fn colour(&self) -> Color {
+        match self {
+            IssueSource::GitHub { state, .. } => sidebar::issue_colour(*state),
+            IssueSource::Linear(_) => sidebar::LINEAR_ISSUE_COLOUR,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssueInfo {
-    pub number: IssueNumber,
-    pub repository: Option<NameWithOwner>,
-    pub state: IssueState,
+    pub source: IssueSource,
     pub others: Others,
 }
 
 impl IssueInfo {
     #[must_use]
-    pub fn link(&self) -> Option<Link> {
-        self.repository
-            .as_ref()
-            .map(|repository| Link::issue(repository.clone(), self.number))
+    pub fn label(&self) -> String {
+        self.source.label()
+    }
+
+    #[must_use]
+    pub fn link(&self) -> Option<PageLink> {
+        self.source.link()
     }
 
     #[must_use]
     pub const fn colour(&self) -> Color {
-        sidebar::issue_colour(self.state)
+        self.source.colour()
     }
 }
 
@@ -320,11 +362,11 @@ const _: () = {
 struct LinkSpot {
     start: usize,
     width: NonZeroUsize,
-    link: Link,
+    link: PageLink,
 }
 
 impl LinkSpot {
-    fn new(start: usize, width: NonZeroUsize, link: Link) -> Self {
+    fn new(start: usize, width: NonZeroUsize, link: PageLink) -> Self {
         Self { start, width, link }
     }
 
@@ -403,7 +445,7 @@ pub fn draw(
     snapshot: &Snapshot,
     spinner_frame: SpinnerFrame,
     wall: SystemTime,
-) -> (Spots<Link>, Cadence) {
+) -> (Spots<PageLink>, Cadence) {
     assert_eq!(
         buffer.area.intersection(area),
         area,
@@ -754,7 +796,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
         let width =
             NonZeroUsize::new(end - start).expect("a pull request number has positive width");
         if let Some(link) = &pr.link {
-            link_spots.pull_request = Some(LinkSpot::new(start, width, link.clone()));
+            link_spots.pull_request = Some(LinkSpot::new(start, width, link.clone().into()));
         }
         if policy.tier().show_pr_marks() {
             if let Some(verdict) = pr.verdict {
@@ -770,12 +812,9 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
     {
         spans.push(Span::raw(" "));
         let start = spans_width(&spans);
-        spans.push(Span::styled(
-            issue.number.to_string(),
-            Style::new().fg(issue.colour()),
-        ));
+        spans.push(Span::styled(issue.label(), Style::new().fg(issue.colour())));
         let end = spans_width(&spans);
-        let width = NonZeroUsize::new(end - start).expect("an issue number has positive width");
+        let width = NonZeroUsize::new(end - start).expect("an issue label has positive width");
         if let Some(link) = issue.link() {
             link_spots.issue = Some(LinkSpot::new(start, width, link));
         }
@@ -1261,9 +1300,11 @@ mod tests {
                     stale: false,
                 }),
                 issue: Some(IssueInfo {
-                    number: IssueNumber::of(1018).unwrap(),
-                    repository: Some(NameWithOwner::parse("lorenzolfm", "lune").unwrap()),
-                    state: IssueState::Open,
+                    source: IssueSource::GitHub {
+                        number: IssueNumber::of(1018).unwrap(),
+                        repository: Some(NameWithOwner::parse("lorenzolfm", "lune").unwrap()),
+                        state: IssueState::Open,
+                    },
                     others: Others::NONE,
                 }),
                 missing: false,
@@ -1310,13 +1351,17 @@ mod tests {
         let pr_col = u16::try_from(rendered[..pr_start].width()).unwrap();
         assert_eq!(
             spots.at(ratatui::layout::Position::new(pr_col, 0)),
-            Link::parse("https://github.com/lorenzolfm/lune/pull/334").as_ref()
+            Link::parse("https://github.com/lorenzolfm/lune/pull/334")
+                .map(PageLink::GitHub)
+                .as_ref()
         );
         let issue_start = rendered.find("#1018").expect("issue label is rendered");
         let issue_col = u16::try_from(rendered[..issue_start].width()).unwrap();
         assert_eq!(
             spots.at(ratatui::layout::Position::new(issue_col, 0)),
-            Link::parse("https://github.com/lorenzolfm/lune/issues/1018").as_ref()
+            Link::parse("https://github.com/lorenzolfm/lune/issues/1018")
+                .map(PageLink::GitHub)
+                .as_ref()
         );
         assert!(
             !cadence.spinning(),
@@ -1703,11 +1748,14 @@ mod tests {
     fn worktree_issue_renders_with_colour_others_spot_and_drops_whole() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let mut snapshot = full_snapshot(wall);
-        let issue_link = Link::parse("https://github.com/lorenzolfm/lune/issues/42").unwrap();
+        let issue_link =
+            PageLink::GitHub(Link::parse("https://github.com/lorenzolfm/lune/issues/42").unwrap());
         snapshot.worktree.as_mut().unwrap().issue = Some(IssueInfo {
-            number: IssueNumber::of(42).unwrap(),
-            repository: Some(NameWithOwner::parse("lorenzolfm", "lune").unwrap()),
-            state: IssueState::Closed,
+            source: IssueSource::GitHub {
+                number: IssueNumber::of(42).unwrap(),
+                repository: Some(NameWithOwner::parse("lorenzolfm", "lune").unwrap()),
+                state: IssueState::Closed,
+            },
             others: Others::new(2).unwrap(),
         });
         let area = Rect::new(0, 0, 160, 1);
@@ -1763,6 +1811,28 @@ mod tests {
         }
         assert!(shown_widths > 0);
         assert!(dropped_widths > 0);
+
+        let linear_page = LinearIssuePage::parse("https://linear.app/acme/issue/ENG-123").unwrap();
+        let linear_link = PageLink::Linear(linear_page.clone());
+        snapshot.worktree.as_mut().unwrap().issue = Some(IssueInfo {
+            source: IssueSource::Linear(linear_page),
+            others: Others::new(1).unwrap(),
+        });
+        let area = Rect::new(0, 0, 160, 1);
+        let mut buffer = Buffer::empty(area);
+        let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let rendered = row_text(&buffer, area);
+        assert!(rendered.contains("!334✓ ENG-123+1"), "{rendered}");
+        let linear_at = rendered.find("ENG-123").unwrap();
+        let linear_col = u16::try_from(rendered[..linear_at].width()).unwrap();
+        assert_eq!(
+            buffer[(linear_col, 0)].style().fg,
+            Some(sidebar::LINEAR_ISSUE_COLOUR)
+        );
+        assert_eq!(
+            spots.at(ratatui::layout::Position::new(linear_col, 0)),
+            Some(&linear_link)
+        );
     }
 
     #[test]

@@ -1481,7 +1481,7 @@ enum Effect {
     RetireRemotes(HashSet<Destination>),
     Ssh(Destination),
     Forget(Destination),
-    BrowseLink(pull::Link),
+    BrowseLink(pull::PageLink),
     KeepWidth,
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
@@ -1624,7 +1624,7 @@ pub struct App {
     settling: Settling,
     drawn: Drawn,
     drawn_aloud: Spots<aloud::Button>,
-    drawn_bar_links: Spots<pull::Link>,
+    drawn_bar_links: Spots<pull::PageLink>,
     last_usage: Option<(agents::Harness, AgentUsage)>,
     hardware: hardware::Poll,
     pointer: Option<Position>,
@@ -4279,7 +4279,7 @@ impl App {
             Event::Goes(going) => self.goes(going, now.system),
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Filed(link)) => {
-                self.queue_effect(Effect::BrowseLink(link));
+                self.queue_effect(Effect::BrowseLink(link.into()));
                 false
             }
             #[cfg(not(target_os = "macos"))]
@@ -5285,7 +5285,8 @@ impl App {
             matches!(self.holder(), Holder::Terminal),
             "a making's view holds the keys it hands on"
         );
-        if pull::Work::parse(text, None).is_none() {
+        let is_linear = lune_protocol::linear::LinearIssuePage::parse_link(text).is_some();
+        if pull::Work::parse(text, None).is_none() && !is_linear {
             return false;
         }
         self.give(SplitSide::Sidebar, None, now.system);
@@ -9661,6 +9662,49 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("lune names a session already"), "{shown}");
+    }
+
+    #[test]
+    fn a_linear_link_pasted_on_a_making_view_moves_to_sidebar_and_warns() {
+        use crate::menu::Pull;
+
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let mut tick = 0u64;
+        let mut next = || {
+            tick += 1;
+            let offset = Duration::from_secs(tick);
+            Moment {
+                steady: start + offset,
+                system: system + offset,
+            }
+        };
+
+        let now = next();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Session, None, now.system);
+
+        let url = "https://github.com/lorenzolfm/lune/issues/921";
+        let menu = start_test_pull(&mut app, url, Pull::Agent, Origin::Views, next());
+        assert!(matches!(app.holder(), Holder::Terminal));
+
+        let paste = |text: &str| Event::Input(Input::Paste(text.to_owned()));
+        let linear = "https://linear.app/acme/issue/ENG-124/follow-up";
+        app.handle_at(paste(linear), next());
+        assert!(
+            matches!(app.holder(), Holder::Sidebar(_)),
+            "focus moves to the sidebar so the user can pick a project or worktree"
+        );
+        assert_eq!(making_shown(&app), Some(menu), "the making stays shown");
+        let toasts: Vec<&str> = app.sidebar.notices().toasts().map(Notice::text).collect();
+        assert!(
+            toasts
+                .iter()
+                .any(|toast| toast.contains("acme/ENG-124: select a project or worktree first")),
+            "{toasts:?}"
+        );
     }
 
     #[test]

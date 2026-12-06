@@ -12,7 +12,7 @@ use crate::desktop;
 use crate::host::{Event, Events};
 use crate::jobs;
 use crate::notices::Level;
-use crate::pull::Link;
+use crate::pull::PageLink;
 
 const OPENER: &str = if cfg!(target_os = "macos") {
     "open"
@@ -28,7 +28,7 @@ pub struct Browser {
 }
 
 impl Browser {
-    pub fn open(&mut self, link: &Link, events: &Events, now: Instant) -> Result<(), String> {
+    pub fn open(&mut self, link: &PageLink, events: &Events, now: Instant) -> Result<(), String> {
         if desktop::elsewhere() {
             let why = "lune runs over ssh, far from your browser: `y p` copies the link";
             return Err(why.to_owned());
@@ -104,6 +104,7 @@ fn spawn_detached(opener: &mut Command) -> io::Result<luned::program::Alone> {
 mod tests {
 
     use super::*;
+    use crate::pull::Link;
 
     const URL: &str = "https://github.com/owner/repo/pull/249";
 

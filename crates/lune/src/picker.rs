@@ -17,7 +17,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use luned::links::{Branch, Work};
+use luned::links::{Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::repositories::{self, GitHubRepository, Repository};
 use luned::screens::{self, ScreenDump};
@@ -2617,7 +2617,13 @@ impl Picker {
             }
             Key::Action(action) => self.act(*action),
             Key::Pasted { work, pull } => {
-                let parsed = Work::parse(self.term.as_str(), self.palette.context.cwd().cloned());
+                let parsed = Work::parse_in(
+                    self.term.as_str(),
+                    WorkFrom {
+                        file: self.palette.context.cwd().cloned(),
+                        linear: self.palette.context.link_dir(),
+                    },
+                );
                 assert_eq!(
                     parsed.as_ref(),
                     Some(work),
@@ -2785,7 +2791,13 @@ impl Picker {
     }
 
     fn pasted_rows(&self) -> Option<Vec<Row>> {
-        let work = Work::parse(self.term.as_str(), self.palette.context.cwd().cloned())?;
+        let work = Work::parse_in(
+            self.term.as_str(),
+            WorkFrom {
+                file: self.palette.context.cwd().cloned(),
+                linear: self.palette.context.link_dir(),
+            },
+        )?;
         let row = |(pull, pasted): (Pull, Pasted)| {
             let name = format!("{} {}", titled(pasted.action()), work.tab());
             Row::plain(
@@ -7689,6 +7701,36 @@ mod tests {
             pulls: Pulls::Agent(agents::Harness::Pi),
         };
         assert_eq!(press(&mut picker, KeyCode::Enter), tackle);
+
+        let linear = "https://linear.app/acme/issue/ENG-123/fix-login";
+        let mut picker = palette(Origin::Views);
+        picker.paste(&format!("{linear}\n"));
+        assert_eq!(keyed_action(&picker).1, "acme");
+        assert_eq!(
+            press(&mut picker, KeyCode::Tab),
+            Picked::KeepAgent(agents::Harness::Pi)
+        );
+        let expected_work = Work::parse_in(
+            linear,
+            WorkFrom {
+                file: fix_context(Origin::Views).cwd().cloned(),
+                linear: fix_context(Origin::Views).link_dir(),
+            },
+        )
+        .expect("a Linear issue link");
+        let linear_tackle = Picked::Pull {
+            context: fix_context(Origin::Views),
+            work: expected_work,
+            pulls: Pulls::Agent(agents::Harness::Pi),
+        };
+        assert_eq!(press(&mut picker, KeyCode::Enter), linear_tackle);
+
+        let mut listed = palette(Origin::Views);
+        listed.paste(&format!("{linear}\n"));
+        assert_eq!(
+            every_action(&mut listed),
+            ["Tackle ENG-123", "Ship ENG-123", "Worktree ENG-123"]
+        );
     }
 
     #[test]

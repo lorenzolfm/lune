@@ -118,7 +118,9 @@ impl DaemonError {
             | DaemonError::Projects(
                 Failed::Unclosed(_) | Failed::Unopened(_) | Failed::KeptUntold,
             )
-            | DaemonError::Unanswered(Unanswered::Unreached(Failure::Own(_)))
+            | DaemonError::Unanswered(
+                Unanswered::Unreached(Failure::Own(_)) | Unanswered::LeftUnsent(_),
+            )
             | DaemonError::Flows(flows::Unreached::Stopped | flows::Unreached::TimedOut)
             | DaemonError::Hardware(
                 hardware::Unread::CpuNotANumber(_) | hardware::Unread::NoMemory,
@@ -1232,11 +1234,12 @@ mod tests {
             }
         );
 
-        let in_doubt: [Status; 4] = [
+        let in_doubt: [Status; 5] = [
             ChangeError::Stopped(layouts::Stopped).into(),
             Failed::Unclosed("half".to_owned()).into(),
             Failed::Unopened("no term".to_owned()).into(),
             Failed::KeptUntold.into(),
+            Unanswered::LeftUnsent("pasted".to_owned()).into(),
         ];
         for status in in_doubt {
             assert_eq!(

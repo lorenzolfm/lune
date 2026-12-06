@@ -255,6 +255,7 @@ message PasteRequest {
   oneof work {
     string link = 2;
     File file = 3;
+    Linear linear = 8;
   }
   repeated Worked worked = 4;
   bool at_head = 5;
@@ -264,6 +265,11 @@ message PasteRequest {
   message File {
     string path = 1;
     optional string from = 2;
+  }
+
+  message Linear {
+    string url = 1;
+    string from = 2;
   }
 
   message Worked {
@@ -555,6 +561,19 @@ message Issue {
   string url = 2;
   IssueState state = 3;
   uint32 others = 4;
+  oneof kind {
+    GitHub github = 5;
+    Linear linear = 6;
+  }
+
+  message GitHub {
+    string url = 1;
+    IssueState state = 2;
+  }
+
+  message Linear {
+    string url = 1;
+  }
 }
 
 enum IssueState {

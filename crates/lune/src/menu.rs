@@ -36,7 +36,7 @@ use crate::machines::Machine;
 use crate::moonlight;
 use crate::printed::{self, Printed};
 use crate::prune;
-use crate::pull::{At, Found, Kind, Link, Readied, Ready, Wanted, Work};
+use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
@@ -258,7 +258,7 @@ impl Asks {
     fn of(work: &Work) -> Asks {
         match work {
             Work::Link(link) => Asks::of_link(link),
-            Work::File(_) => Asks::Tackle,
+            Work::Linear(_) | Work::File(_) => Asks::Tackle,
         }
     }
 
@@ -581,6 +581,21 @@ impl LinkKind {
                 _ => Ok(PullTarget::Work(Work::Link(link))),
             };
         }
+        if let Some(page) = lune_protocol::linear::LinearIssuePage::parse_link(trimmed) {
+            return match self {
+                LinkKind::Review => {
+                    Err("that is an issue link: paste a pull request link".to_owned())
+                }
+                LinkKind::Ship | LinkKind::Tackle | LinkKind::Worktree => {
+                    let dir = from.ok_or_else(|| {
+                        format!(
+                            "no repository in context for {page}: select a project or worktree first"
+                        )
+                    })?;
+                    Ok(PullTarget::Work(Work::Linear(Linear::new(page, dir))))
+                }
+            };
+        }
         if let Some(rest) = trimmed.strip_prefix(github::ISSUE_PREFIX) {
             if self == LinkKind::Review {
                 return Err("paste a full GitHub pull request link".to_owned());
@@ -606,10 +621,16 @@ impl LinkKind {
             return Ok(PullTarget::Work(work));
         }
         Err(match self {
-            LinkKind::Ship => "not a GitHub issue or PR link, #issue, or .md file path".to_owned(),
+            LinkKind::Ship => {
+                "not a GitHub or Linear issue link, PR link, #issue, or .md file path".to_owned()
+            }
             LinkKind::Review => "not a GitHub pull request link".to_owned(),
-            LinkKind::Tackle => "not a GitHub issue link, #issue, or .md file path".to_owned(),
-            LinkKind::Worktree => "not a GitHub issue or PR link, or #issue".to_owned(),
+            LinkKind::Tackle => {
+                "not a GitHub or Linear issue link, #issue, or .md file path".to_owned()
+            }
+            LinkKind::Worktree => {
+                "not a GitHub or Linear issue link, PR link, or #issue".to_owned()
+            }
         })
     }
 }
@@ -2029,7 +2050,8 @@ impl Context {
         }
     }
 
-    fn link_dir(&self) -> Option<Directory> {
+    #[must_use]
+    pub fn link_dir(&self) -> Option<Directory> {
         self.cwd().cloned().or_else(|| self.project_dir().cloned())
     }
 
@@ -2142,6 +2164,7 @@ pub fn spelled_leaf(domain: Domain, action: Action, origin: Origin) -> String {
 pub fn whence(work: &Work) -> String {
     match work {
         Work::Link(link) => link.repository(),
+        Work::Linear(linear) => linear.workspace().to_owned(),
         Work::File(file) => sidebar::short_cwd(file.path()),
     }
 }
@@ -2259,13 +2282,13 @@ fn open_pull_page(pull_request: Option<&PullRequest>, subject: &str) -> Result<P
     }
 }
 
-fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<Link, String> {
+fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<PageLink, String> {
     let Some(pull_request) =
         pull_request.filter(|pull_request| !matches!(pull_request.state, State::Closed))
     else {
         return Err("no pull request on this branch".to_owned());
     };
-    Link::of_pull(&pull_request.page).ok_or_else(|| {
+    PageLink::of_pull(&pull_request.page).ok_or_else(|| {
         format!(
             "{}: luned says no link of it on github.com",
             pull_request.page.number()
@@ -2273,16 +2296,13 @@ fn github_pull_link(pull_request: Option<&PullRequest>) -> Result<Link, String> 
     })
 }
 
-fn github_issue_link(issue: Option<&Issue>) -> Result<Link, String> {
+fn issue_link(issue: Option<&Issue>) -> Result<PageLink, String> {
     let Some(issue) = issue else {
         return Err("no issue on this branch".to_owned());
     };
-    Link::of_issue(&issue.page).ok_or_else(|| {
-        format!(
-            "{}: luned says no link of it on github.com",
-            issue.page.number()
-        )
-    })
+    let page = issue.page();
+    PageLink::of_issue(&page)
+        .ok_or_else(|| format!("{}: luned says no link of it on github.com", issue.label()))
 }
 
 impl ViewRow {
@@ -2445,8 +2465,8 @@ pub enum Done {
     WorktreeAt(Machine, crate::worktrees::Folder, Branch),
     NewWorktreeIn(Machine),
     OpenWorktree(Machine, ProjectRow),
-    Browse(Link),
-    Copy(Link),
+    Browse(PageLink),
+    Copy(PageLink),
     Shortcut(Shortcut),
     Pull {
         on: Machine,
@@ -3085,11 +3105,11 @@ impl InteractiveMenu {
                 Ok(link) => InteractiveDid::Closed(Done::Copy(link)),
                 Err(reason) => wrong(reason),
             },
-            Offer::OpenIssue(issue) => match github_issue_link(issue) {
+            Offer::OpenIssue(issue) => match issue_link(issue) {
                 Ok(link) => InteractiveDid::Closed(Done::Browse(link)),
                 Err(reason) => wrong(reason),
             },
-            Offer::YankIssue(issue) => match github_issue_link(issue) {
+            Offer::YankIssue(issue) => match issue_link(issue) {
                 Ok(link) => InteractiveDid::Closed(Done::Copy(link)),
                 Err(reason) => wrong(reason),
             },
@@ -4227,6 +4247,7 @@ impl PullingMenu {
                     Kind::Issue => Some(format!("{TACKLE} {}", link.url())),
                     Kind::Pull => None,
                 },
+                Readied::Linear(page) => Some(format!("{TACKLE} {}", page.url())),
                 Readied::File { real } => Some(format!("{TACKLE} {real}")),
             };
             return match at {
@@ -4269,6 +4290,11 @@ impl PullingMenu {
                 Asks::Review => agents::on_skill(agent, REVIEW, Some(&link.url())),
                 Asks::Tackle => Argv::on_words(agent, format!("{TACKLE} {}", link.url()), &[]),
             }),
+            (Pulls::Agent(agent), Readied::Linear(page)) => Some(Argv::on_words(
+                agent,
+                format!("{TACKLE} {}", page.url()),
+                &[],
+            )),
             (Pulls::Agent(agent), Readied::File { real }) => {
                 let words = format!("{TACKLE} {real}");
                 Some(Argv::on_words(agent, words, &[real.as_str()]))
@@ -8697,5 +8723,89 @@ mod tests {
             QueryKey::Changed
         );
         assert_eq!(query.as_str().len(), PROJECT_QUERY_BYTES_MAX - 1);
+    }
+
+    #[test]
+    fn a_linear_issue_link_works_in_from_link_prompts_and_starts_tackle_or_ship() {
+        let dir = Directory::parse("/w/lune/main".to_owned()).unwrap();
+        let url = "https://linear.app/acme/issue/ENG-123/fix-login";
+        let expected = PullTarget::Work(Work::Linear(Linear::parse(url, dir.clone()).unwrap()));
+        for kind in [LinkKind::Ship, LinkKind::Tackle, LinkKind::Worktree] {
+            assert_eq!(kind.parse(url, Some(dir.clone())), Ok(expected.clone()));
+            assert_eq!(
+                kind.parse(url, None),
+                Err(
+                    "no repository in context for acme/ENG-123: select a project or worktree first"
+                        .to_owned()
+                )
+            );
+        }
+        assert_eq!(
+            LinkKind::Review.parse(url, Some(dir.clone())),
+            Err("that is an issue link: paste a pull request link".to_owned())
+        );
+
+        let work = Work::Linear(Linear::parse(url, dir).unwrap());
+        assert_eq!(whence(&work), "acme");
+        assert_eq!(
+            Pull::offered(&work),
+            [
+                (Pull::Agent, Pasted::Tackle),
+                (Pull::Ship, Pasted::Ship),
+                (Pull::Worktree, Pasted::Worktree),
+            ]
+        );
+        let page = lune_protocol::linear::LinearIssuePage::parse_link(url).unwrap();
+        let found = || {
+            Ok(Found {
+                on: Machine::Local,
+                ready: Ready {
+                    at: At::Unopened,
+                    folder: Directory::parse("/w/lune/eng-123".to_owned()).unwrap(),
+                    branch: Said::new("eng-123".to_owned()),
+                    moved_off: false,
+                    work: Readied::Linear(page.clone()),
+                },
+            })
+        };
+        let tackle_menu = PullingMenu {
+            number: MenuId::of(1),
+            context: Context::of_machine(Machine::Local, Origin::Sidebar),
+            work: work.clone(),
+            pulls: Pulls::Agent(Harness::ClaudeCode),
+        };
+        let PulledDid::Opening(_, MakingWants::Make { name, agent, .. }) =
+            tackle_menu.pulled(found(), Watched::Shown)
+        else {
+            panic!("expected MakingWants::Make for Linear tackle");
+        };
+        assert_eq!(name, "ENG-123");
+        let argv = agent.expect("tackle opens an agent");
+        assert_eq!(
+            argv,
+            Argv::on_words(
+                Harness::ClaudeCode,
+                "Tackle https://linear.app/acme/issue/ENG-123".to_owned(),
+                &[]
+            )
+            .unwrap()
+        );
+
+        let ship_menu = PullingMenu {
+            number: MenuId::of(2),
+            context: Context::of_machine(Machine::Local, Origin::Sidebar),
+            work,
+            pulls: Pulls::Ship(FlowHarness::ClaudeCode),
+        };
+        let PulledDid::Opening(_, MakingWants::MakeAndShip { name, prompt, .. }) =
+            ship_menu.pulled(found(), Watched::Shown)
+        else {
+            panic!("expected MakingWants::MakeAndShip for Linear ship");
+        };
+        assert_eq!(name, "ENG-123");
+        assert_eq!(
+            prompt.as_deref(),
+            Some("Tackle https://linear.app/acme/issue/ENG-123")
+        );
     }
 }

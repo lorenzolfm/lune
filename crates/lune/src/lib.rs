@@ -24,6 +24,7 @@ mod due;
 mod flow;
 mod folds;
 mod fuzzy;
+mod handoff;
 mod hardware;
 mod home;
 mod host;
@@ -569,7 +570,16 @@ mod tests {
             .filter(|said| !skill.contains(said))
             .collect();
         assert_eq!(unsaid, Vec::<&str>::new());
-        let codes = [0, 1, agreed::PLANNED, start::UNFINISHED, daemon::NONE_RUNS];
+        let codes = [
+            0,
+            1,
+            agreed::PLANNED,
+            start::UNFINISHED,
+            daemon::NONE_RUNS,
+            handoff::Exit::WaitsOnYou.code(),
+            handoff::Exit::Failed.code(),
+            handoff::Exit::Unanswered.code(),
+        ];
         assert_eq!(exits(SKILL), BTreeSet::from(codes));
         let stale = "It exits\n7, and with `--yes` it exits 3. Exit 1 means it failed.\n";
         assert_eq!(

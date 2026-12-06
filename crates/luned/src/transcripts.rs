@@ -44,6 +44,8 @@ const KINDS: [&str; 4] = [
     r#""type":"assistant""#,
 ];
 
+const CLAUDE_TURN_END: &str = r#""subtype":"turn_duration""#;
+
 const AGY_KINDS: [&str; 2] = [r#""type":"USER_INPUT""#, r#""type":"PLANNER_RESPONSE""#];
 
 const PI_KINDS: [&str; 3] = [
@@ -1395,6 +1397,83 @@ pub fn last_said(path: &Path, chars_max: usize) -> io::Result<Option<String>> {
     ))
 }
 
+pub fn said_after(path: &Path, from: u64, chars_max: usize) -> io::Result<Option<String>> {
+    let window = window_after(path, from)?;
+    Ok(window.and_then(|window| last_said_in(&window, chars_max)))
+}
+
+pub fn claude_turn_ended_after(path: &Path, from: u64) -> io::Result<bool> {
+    let window = window_after(path, from)?;
+    Ok(window.is_some_and(|window| window.lines().any(|line| line.contains(CLAUDE_TURN_END))))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LastTurn {
+    Ended(Option<String>),
+    Interrupted,
+    Open,
+    Unasked,
+}
+
+pub fn claude_last_turn(path: &Path, chars_max: usize) -> io::Result<LastTurn> {
+    let window = window_after(path, 0)?;
+    Ok(window.map_or(LastTurn::Unasked, |window| last_turn_in(&window, chars_max)))
+}
+
+fn last_turn_in(window: &str, chars_max: usize) -> LastTurn {
+    let lines: Vec<&str> = window.lines().collect();
+    let mut ended = false;
+    for (at, line) in lines.iter().enumerate().rev() {
+        if line.contains(CLAUDE_TURN_END) {
+            ended = true;
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let theirs = ["isMeta", "isSidechain", "isCompactSummary"]
+            .iter()
+            .any(|flag| record[*flag].as_bool() == Some(true));
+        if record["type"] != "user" || theirs {
+            continue;
+        }
+        let content = &record["message"]["content"];
+        if said_text(content).is_some_and(|text| text.trim_start().starts_with(INTERRUPTED)) {
+            return LastTurn::Interrupted;
+        }
+        if !prompted(content) {
+            continue;
+        }
+        if !ended {
+            return LastTurn::Open;
+        }
+        return LastTurn::Ended(last_said_in(&lines[at + 1..].join("\n"), chars_max));
+    }
+    if ended {
+        LastTurn::Ended(last_said_in(window, chars_max))
+    } else {
+        LastTurn::Unasked
+    }
+}
+
+fn window_after(path: &Path, from: u64) -> io::Result<Option<String>> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    if length <= from {
+        return Ok(None);
+    }
+    let start = from.max(length.saturating_sub(WINDOW_BYTES));
+    assert!(start < length, "a read past the offset reads something");
+    assert!(
+        length - start <= WINDOW_BYTES,
+        "a read past the offset keeps to the window"
+    );
+    file.seek(SeekFrom::Start(start))?;
+    let mut window = Vec::new();
+    file.take(WINDOW_BYTES).read_to_end(&mut window)?;
+    Ok(Some(String::from_utf8_lossy(&window).into_owned()))
+}
+
 fn last_said_in(end: &str, chars_max: usize) -> Option<String> {
     assert!(chars_max > 0, "something of what was said is kept");
     for line in end.lines().rev() {
@@ -2250,19 +2329,40 @@ impl fmt::Display for Asked {
 
 const INTERRUPTED: &str = "[Request interrupted by user";
 
-fn typed_by_you(content: &Value) -> Option<String> {
-    let text = match content {
+fn said_text(content: &Value) -> Option<&str> {
+    match content {
         Value::String(text) => Some(text.as_str()),
         Value::Array(blocks) => blocks
             .iter()
             .find(|b| b["type"] == "text")
             .and_then(|b| b["text"].as_str()),
         _ => None,
-    }?;
+    }
+}
+
+fn typed_by_you(content: &Value) -> Option<String> {
+    let text = said_text(content)?;
     let text = without_paste_marks(text);
     let text = text.trim();
     let theirs = text.starts_with('<') || text.starts_with(INTERRUPTED);
     (!text.is_empty() && !theirs).then(|| text.to_owned())
+}
+
+const CLAUDE_WRAPS: [&str; 5] = [
+    "<task-notification>",
+    "<command-",
+    "<local-command-",
+    "<bash-",
+    "<system-reminder>",
+];
+
+fn prompted(content: &Value) -> bool {
+    let Some(text) = said_text(content) else {
+        return false;
+    };
+    let text = text.trim();
+    let wrapped = CLAUDE_WRAPS.iter().any(|wrap| text.starts_with(wrap));
+    !text.is_empty() && !wrapped && !text.starts_with(INTERRUPTED)
 }
 
 fn without_paste_marks(text: &str) -> String {
@@ -2549,6 +2649,117 @@ mod tests {
         assert_eq!(last_said_in(&end, 100), Some("last".to_owned()));
         assert_eq!(last_said_in(&end, 2), Some("la…".to_owned()));
         assert_eq!(last_said_in("", 100), None);
+    }
+
+    #[test]
+    fn what_was_said_after_an_offset_leaves_out_an_earlier_turn() {
+        let said = |text: &str| {
+            let content = serde_json::json!([{ "type": "text", "text": text }]);
+            serde_json::json!({ "type": "assistant", "message": { "content": content } })
+                .to_string()
+        };
+        let asked = |text: &str| {
+            serde_json::json!({ "type": "user", "message": { "content": text } }).to_string()
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("session.jsonl");
+        let earlier = format!("{}\n{}\n", asked("first"), said("an earlier answer"));
+        fs::write(&path, &earlier).unwrap();
+        let from = earlier.len() as u64;
+        assert_eq!(said_after(&path, from, 100).unwrap(), None);
+        let tool = serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "Bash", "input": {} }] } });
+        let later = format!("{earlier}{}\n{tool}\n", asked("again"));
+        fs::write(&path, &later).unwrap();
+        assert_eq!(said_after(&path, from, 100).unwrap(), None);
+        assert!(!claude_turn_ended_after(&path, from).unwrap());
+        let answered = format!("{later}{}\n", said("the answer"));
+        fs::write(&path, &answered).unwrap();
+        assert!(!claude_turn_ended_after(&path, from).unwrap());
+        let ended = r#"{"type":"system","subtype":"turn_duration","durationMs":744}"#;
+        fs::write(&path, format!("{answered}{ended}\n")).unwrap();
+        assert!(claude_turn_ended_after(&path, from).unwrap());
+        assert_eq!(
+            said_after(&path, from, 100).unwrap(),
+            Some("the answer".to_owned())
+        );
+        assert_eq!(
+            said_after(&path, 0, 100).unwrap(),
+            Some("the answer".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_last_turn_ends_answered_or_interrupted_or_is_still_open() {
+        let said = |text: &str| {
+            let content = serde_json::json!([{ "type": "text", "text": text }]);
+            serde_json::json!({ "type": "assistant", "message": { "content": content } })
+                .to_string()
+        };
+        let asked = |text: &str| {
+            serde_json::json!({ "type": "user", "message": { "content": text } }).to_string()
+        };
+        let stopped = serde_json::json!({ "type": "user", "message": { "content": [{ "type": "text", "text": "[Request interrupted by user]" }] } }).to_string();
+        let ended = r#"{"type":"system","subtype":"turn_duration","durationMs":744}"#;
+        let turn = |lines: &[&str]| last_turn_in(&lines.join("\n"), 100);
+        let first = asked("first");
+        let earlier = said("an earlier answer");
+        let again = asked("again");
+        let working = said("let me look");
+        let answer = said("the answer");
+        assert_eq!(turn(&[]), LastTurn::Unasked);
+        assert_eq!(
+            turn(&[&first, &earlier, ended]),
+            LastTurn::Ended(Some("an earlier answer".to_owned()))
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &again, &working]),
+            LastTurn::Open
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &again, &working, &stopped]),
+            LastTurn::Interrupted
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &again, &working, &answer, ended]),
+            LastTurn::Ended(Some("the answer".to_owned()))
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &again, ended]),
+            LastTurn::Ended(None)
+        );
+        assert_eq!(
+            turn(&[
+                &first,
+                &earlier,
+                ended,
+                &again,
+                &stopped,
+                &asked("third"),
+                &answer,
+                ended
+            ]),
+            LastTurn::Ended(Some("the answer".to_owned()))
+        );
+        let tagged = asked("<task>look again</task>");
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &tagged, &working]),
+            LastTurn::Open
+        );
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &tagged, &answer, ended]),
+            LastTurn::Ended(Some("the answer".to_owned()))
+        );
+        let compact = asked("<command-name>/compact</command-name>");
+        let summary = serde_json::json!({ "type": "user", "isCompactSummary": true, "message": { "content": "This session is being continued from a previous conversation" } }).to_string();
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &compact, &summary]),
+            LastTurn::Ended(Some("an earlier answer".to_owned()))
+        );
+        let notified = asked("<task-notification>a shell ended</task-notification>");
+        assert_eq!(
+            turn(&[&first, &earlier, ended, &notified, &answer, ended]),
+            LastTurn::Ended(Some("the answer".to_owned()))
+        );
     }
 
     #[test]

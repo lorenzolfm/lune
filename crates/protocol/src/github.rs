@@ -4,6 +4,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 
+use crate::linear::{LinearIssuePage, on_linear};
 use crate::v1;
 
 pub const PULL_REQUESTS_MAX: usize = 2048;
@@ -214,7 +215,14 @@ fn is_name_part(part: &str) -> bool {
     !part.is_empty() && part.chars().all(allowed) && part.chars().any(|c| c != '.')
 }
 
-fn hash_ascii_lowercase(text: &str, state: &mut impl Hasher) {
+const HASH_ASCII_BYTES_MAX: usize = REPOSITORY_BYTES_MAX;
+const _: () = assert!(OWNER_BYTES_MAX <= HASH_ASCII_BYTES_MAX);
+const _: () = assert!(crate::linear::WORKSPACE_BYTES_MAX <= HASH_ASCII_BYTES_MAX);
+const _: () = assert!(crate::linear::PARSED_ISSUE_PAGE_BYTES_MAX <= ISSUE_PAGE_BYTES_MAX);
+
+pub(crate) fn hash_ascii_lowercase(text: &str, state: &mut impl Hasher) {
+    assert_ne!(text, "");
+    assert!(text.len() <= HASH_ASCII_BYTES_MAX);
     for byte in text.bytes() {
         state.write_u8(byte.to_ascii_lowercase());
     }
@@ -350,7 +358,7 @@ impl PageKind {
     }
 }
 
-fn unprefixed(host: &str) -> &str {
+pub(crate) fn unprefixed(host: &str) -> &str {
     let www = host.get(..4).filter(|it| it.eq_ignore_ascii_case("www."));
     www.map_or(host, |_| &host[4..])
 }
@@ -654,21 +662,21 @@ impl PullRequest {
 }
 
 #[derive(Clone, Debug)]
-pub struct IssuePage {
+pub struct GitHubIssuePage {
     url: String,
     host: String,
     repository: NameWithOwner,
     number: IssueNumber,
 }
 
-impl IssuePage {
-    pub fn parse(url: &str) -> Result<IssuePage, String> {
+impl GitHubIssuePage {
+    pub fn parse(url: &str) -> Result<GitHubIssuePage, String> {
         let Numbered {
             host,
             repository,
             number,
         } = numbered_page(url, PageKind::Issue)?;
-        Ok(IssuePage {
+        Ok(GitHubIssuePage {
             url: url.to_owned(),
             host,
             repository,
@@ -677,10 +685,10 @@ impl IssuePage {
     }
 
     #[must_use]
-    pub fn on_github(repository: NameWithOwner, number: IssueNumber) -> IssuePage {
+    pub fn on_github(repository: NameWithOwner, number: IssueNumber) -> GitHubIssuePage {
         let url = format!("{HTTPS}{GITHUB}/{repository}{ISSUES}{}", number.get());
         assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
-        IssuePage {
+        GitHubIssuePage {
             url,
             host: GITHUB.to_owned(),
             repository,
@@ -709,15 +717,61 @@ impl IssuePage {
     }
 }
 
-impl PartialEq for IssuePage {
-    fn eq(&self, other: &IssuePage) -> bool {
+impl PartialEq for GitHubIssuePage {
+    fn eq(&self, other: &GitHubIssuePage) -> bool {
         self.number == other.number
             && same_host(&self.host, &other.host)
             && self.repository == other.repository
     }
 }
 
-impl Eq for IssuePage {}
+impl Eq for GitHubIssuePage {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssuePage {
+    GitHub(GitHubIssuePage),
+    Linear(LinearIssuePage),
+}
+
+impl IssuePage {
+    pub fn parse(url: &str) -> Result<IssuePage, String> {
+        if url.len() > ISSUE_PAGE_BYTES_MAX {
+            return Err(format!(
+                "an issue's page is longer than {ISSUE_PAGE_BYTES_MAX} bytes"
+            ));
+        }
+        if url.starts_with(HTTPS) && on_linear(url).is_some() {
+            return LinearIssuePage::parse(url).map(IssuePage::Linear);
+        }
+        GitHubIssuePage::parse(url).map(IssuePage::GitHub)
+    }
+
+    #[must_use]
+    pub fn on_github(repository: NameWithOwner, number: IssueNumber) -> IssuePage {
+        IssuePage::GitHub(GitHubIssuePage::on_github(repository, number))
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        match self {
+            IssuePage::GitHub(page) => page.url(),
+            IssuePage::Linear(page) => page.url(),
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            IssuePage::GitHub(page) => page.number().to_string(),
+            IssuePage::Linear(page) => page.key().to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_on_github(&self) -> bool {
+        matches!(self, IssuePage::GitHub(page) if page.is_on_github())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IssueState {
@@ -762,33 +816,126 @@ impl Others {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssueKind {
+    GitHub {
+        page: GitHubIssuePage,
+        state: IssueState,
+    },
+    Linear(LinearIssuePage),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issue {
-    pub page: IssuePage,
-    pub state: IssueState,
+    pub kind: IssueKind,
     pub others: Others,
 }
 
 impl Issue {
     #[must_use]
-    pub const fn number(&self) -> IssueNumber {
-        self.page.number()
+    pub fn github(page: GitHubIssuePage, state: IssueState, others: Others) -> Issue {
+        Issue {
+            kind: IssueKind::GitHub { page, state },
+            others,
+        }
+    }
+
+    #[must_use]
+    pub fn linear(page: LinearIssuePage, others: Others) -> Issue {
+        Issue {
+            kind: IssueKind::Linear(page),
+            others,
+        }
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        match &self.kind {
+            IssueKind::GitHub { page, .. } => page.url(),
+            IssueKind::Linear(page) => page.url(),
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> String {
+        match &self.kind {
+            IssueKind::GitHub { page, .. } => page.number().to_string(),
+            IssueKind::Linear(page) => page.key().to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn page(&self) -> IssuePage {
+        match &self.kind {
+            IssueKind::GitHub { page, .. } => IssuePage::GitHub(page.clone()),
+            IssueKind::Linear(page) => IssuePage::Linear(page.clone()),
+        }
     }
 
     #[must_use]
     pub fn to_api(&self, dir: &str) -> v1::Issue {
+        let (url, state, kind) = match &self.kind {
+            IssueKind::GitHub { page, state } => {
+                let url = page.url().to_owned();
+                let state = state.to_api();
+                assert_ne!(url, "");
+                assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
+                assert_ne!(state, v1::IssueState::Unspecified);
+                let kind = v1::issue::Kind::Github(v1::issue::GitHub {
+                    url: url.clone(),
+                    state: state.into(),
+                });
+                (url, state, kind)
+            }
+            IssueKind::Linear(page) => {
+                let url = page.url().to_owned();
+                assert_ne!(url, "");
+                assert!(url.len() <= ISSUE_PAGE_BYTES_MAX);
+                let kind = v1::issue::Kind::Linear(v1::issue::Linear { url });
+                (String::new(), v1::IssueState::Unspecified, kind)
+            }
+        };
         v1::Issue {
             dir: dir.to_owned(),
-            url: self.page.url().to_owned(),
-            state: self.state.to_api().into(),
+            url,
+            state: state.into(),
             others: self.others.get(),
+            kind: Some(kind),
         }
     }
 
     #[must_use]
     pub fn of_api(issue: &v1::Issue) -> Option<Self> {
+        let legacy_state = v1::IssueState::try_from(issue.state).ok()?;
+        let kind = match &issue.kind {
+            Some(v1::issue::Kind::Github(github)) => {
+                let page = GitHubIssuePage::parse(&github.url).ok()?;
+                let state = IssueState::of_api(github.state)?;
+                if !issue.url.is_empty() && issue.url != github.url {
+                    return None;
+                }
+                if legacy_state != v1::IssueState::Unspecified && legacy_state != state.to_api() {
+                    return None;
+                }
+                IssueKind::GitHub { page, state }
+            }
+            Some(v1::issue::Kind::Linear(linear)) => {
+                if !issue.url.is_empty() && issue.url != linear.url {
+                    return None;
+                }
+                if legacy_state != v1::IssueState::Unspecified {
+                    return None;
+                }
+                let page = LinearIssuePage::parse(&linear.url).ok()?;
+                IssueKind::Linear(page)
+            }
+            None => {
+                let page = GitHubIssuePage::parse(&issue.url).ok()?;
+                let state = IssueState::of_api(issue.state)?;
+                IssueKind::GitHub { page, state }
+            }
+        };
         Some(Issue {
-            page: IssuePage::parse(&issue.url).ok()?,
-            state: IssueState::of_api(issue.state)?,
+            kind,
             others: Others::new(issue.others)?,
         })
     }
@@ -900,10 +1047,12 @@ impl<'a, T: ByDir> Parsed<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Checks, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssueNumber, IssuePage, IssueState,
-        Mergeability, NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX, ParsedIssues,
-        ParsedPullRequests, PullNumber, PullPage, PullRequest, State, Verdict, WorkNumber, v1,
+        Checks, GitHubIssuePage, ISSUE_PAGE_BYTES_MAX, ISSUES_MAX, Issue, IssueNumber, IssuePage,
+        IssueState, Mergeability, NameWithOwner, Others, PULL_PAGE_BYTES_MAX, PULL_REQUESTS_MAX,
+        ParsedIssues, ParsedPullRequests, PullNumber, PullPage, PullRequest, State, Verdict,
+        WorkNumber, v1,
     };
+    use crate::linear::LinearIssuePage;
 
     #[test]
     fn a_pull_request_reads_back_as_the_daemon_wrote_it() {
@@ -1268,22 +1417,45 @@ mod tests {
 
     #[test]
     fn an_issue_reads_back_as_the_daemon_wrote_it() {
-        let page = IssuePage::parse("https://github.com/owner/repo/issues/299").unwrap();
+        let page = GitHubIssuePage::parse("https://github.com/owner/repo/issues/299").unwrap();
         for (state, others) in [(IssueState::Open, 0), (IssueState::Closed, 2)] {
-            let issue = Issue {
-                page: page.clone(),
-                state,
-                others: Others::new(others).unwrap(),
-            };
+            let issue = Issue::github(page.clone(), state, Others::new(others).unwrap());
             let told = issue.to_api("/w/issue-299");
             assert_eq!(told.dir, "/w/issue-299");
-            assert_eq!(Issue::of_api(&told), Some(issue));
+            assert_eq!(
+                told.kind,
+                Some(v1::issue::Kind::Github(v1::issue::GitHub {
+                    url: page.url().to_owned(),
+                    state: state.to_api().into(),
+                }))
+            );
+            assert_eq!(Issue::of_api(&told), Some(issue.clone()));
+            let legacy_only = v1::Issue {
+                kind: None,
+                ..told.clone()
+            };
+            assert_eq!(
+                Issue::of_api(&legacy_only),
+                Some(issue.clone()),
+                "legacy GitHub wire format without kind still decodes"
+            );
+            let kind_only = v1::Issue {
+                url: String::new(),
+                state: v1::IssueState::Unspecified.into(),
+                ..told.clone()
+            };
+            assert_eq!(
+                Issue::of_api(&kind_only),
+                Some(issue),
+                "GitHub kind decodes without legacy fields"
+            );
         }
         let unsaid = v1::Issue {
             dir: "/w/issue-299".to_owned(),
             url: page.url().to_owned(),
             state: v1::IssueState::Unspecified.into(),
             others: 0,
+            kind: None,
         };
         assert_eq!(Issue::of_api(&unsaid), None, "an issue in no state");
         let unknown = v1::Issue { state: 7, ..unsaid };
@@ -1291,6 +1463,24 @@ mod tests {
             Issue::of_api(&unknown),
             None,
             "an issue in a state not known"
+        );
+        let mismatched_github = v1::Issue {
+            state: v1::IssueState::Closed.into(),
+            ..Issue::github(page.clone(), IssueState::Open, Others::NONE).to_api("/w/issue-299")
+        };
+        assert_eq!(
+            Issue::of_api(&mismatched_github),
+            None,
+            "disagreeing legacy state and kind state are rejected"
+        );
+        let mismatched_url = v1::Issue {
+            url: "https://github.com/owner/repo/issues/300".to_owned(),
+            ..Issue::github(page, IssueState::Open, Others::NONE).to_api("/w/issue-299")
+        };
+        assert_eq!(
+            Issue::of_api(&mismatched_url),
+            None,
+            "disagreeing legacy url and kind url are rejected"
         );
         let most = v1::Issue {
             state: v1::IssueState::Open.into(),
@@ -1306,13 +1496,61 @@ mod tests {
             ..most
         };
         assert_eq!(Issue::of_api(&past), None, "more others than a PR closes");
+
+        let linear = LinearIssuePage::parse("https://linear.app/acme/issue/ENG-123").unwrap();
+        let linked = Issue::linear(linear.clone(), Others::new(1).unwrap());
+        let told = linked.to_api("/w/eng-123");
+        assert_eq!(told.dir, "/w/eng-123");
+        assert_eq!(told.url, "");
+        assert_eq!(told.state, i32::from(v1::IssueState::Unspecified));
+        assert_eq!(
+            told.kind,
+            Some(v1::issue::Kind::Linear(v1::issue::Linear {
+                url: linear.url().to_owned(),
+            }))
+        );
+        assert_eq!(Issue::of_api(&told), Some(linked));
+        for illegal in [v1::IssueState::Open, v1::IssueState::Closed] {
+            let bad = v1::Issue {
+                state: illegal.into(),
+                ..told.clone()
+            };
+            assert_eq!(
+                Issue::of_api(&bad),
+                None,
+                "a Linear issue rejects legacy state {illegal:?}"
+            );
+        }
+        let linear_wrong_url = v1::Issue {
+            url: "https://linear.app/acme/issue/ENG-999".to_owned(),
+            ..told.clone()
+        };
+        assert_eq!(Issue::of_api(&linear_wrong_url), None);
+        let legacy_linear = v1::Issue {
+            url: linear.url().to_owned(),
+            state: v1::IssueState::Open.into(),
+            kind: None,
+            ..told
+        };
+        assert_eq!(
+            Issue::of_api(&legacy_linear),
+            None,
+            "a Linear issue without kind is rejected"
+        );
     }
 
     #[test]
     fn only_an_issue_s_page_is_an_issue_s() {
         let url = "https://github.com/owner/repo/issues/299";
         let page = IssuePage::parse(url).unwrap();
-        assert_eq!((page.url(), page.number().get().get()), (url, 299));
+        assert_eq!((page.url(), page.label().as_str()), (url, "#299"));
+        let linear_url = "https://linear.app/acme/issue/ENG-42";
+        let linear = IssuePage::parse(linear_url).unwrap();
+        assert_eq!(
+            (linear.url(), linear.label().as_str()),
+            (linear_url, "ENG-42")
+        );
+        assert!(!linear.is_on_github());
         for url in [
             "https://github.com/owner/repo/pull/299",
             "https://github.com/owner/repo/issues/299/x",
@@ -1322,6 +1560,9 @@ mod tests {
             "http://github.com/owner/repo/issues/5",
             "https://github.com/ow ner/repo/issues/5",
             "https://github.com/owner/../issues/5",
+            "https://linear.app/acme/issues/ENG-42",
+            "https://linear.app/acme/issue/ENG-42/slug",
+            "http://linear.app/acme/issue/ENG-42",
             "",
         ] {
             assert!(IssuePage::parse(url).is_err(), "{url}");
@@ -1421,10 +1662,12 @@ mod tests {
 
     #[test]
     fn parsed_issues_deduplicate_validate_and_bound() {
-        let issue = |n| Issue {
-            page: IssuePage::parse(&format!("https://github.com/o/r/issues/{n}")).unwrap(),
-            state: IssueState::Open,
-            others: Others::NONE,
+        let issue = |n| {
+            Issue::github(
+                GitHubIssuePage::parse(&format!("https://github.com/o/r/issues/{n}")).unwrap(),
+                IssueState::Open,
+                Others::NONE,
+            )
         };
         let items = [
             issue(1).to_api("/w/a"),
@@ -1461,7 +1704,7 @@ mod tests {
         assert_eq!(WorkNumber::Pull(pull_id).to_string(), "!123");
         assert_eq!(WorkNumber::Issue(issue_id).to_string(), "#123");
         let pull = PullPage::parse("https://github.com/o/r/pull/123").unwrap();
-        let issue = IssuePage::parse("https://github.com/o/r/issues/123").unwrap();
+        let issue = GitHubIssuePage::parse("https://github.com/o/r/issues/123").unwrap();
         assert_eq!(pull.number(), pull_id);
         assert_eq!(issue.number(), issue_id);
         assert_eq!(pull.number().to_string(), "!123");

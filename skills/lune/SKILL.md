@@ -1,6 +1,6 @@
 ---
 name: lune
-description: Drive lune for the user with the `lune` CLI - start work in a worktree of one of lune's projects from a folder, a branch, an issue or a PR, with an agent on each issue (one per issue, in parallel), take the user to a worktree, list the agents that run, delete the worktrees of merged pull requests, rebase a worktree's branch onto upstream, have lune watch another machine, and reset lune on every machine. Use when the user asks in words to start work on something, tackle one or several issues, check out a PR, go to a folder or a worktree, see what the agents are doing, clean up merged worktrees, rebase a branch onto main, add a machine, or reset lune and start from scratch, and `lune` is on the PATH.
+description: Drive lune for the user with the `lune` CLI - hand a task to Claude Code in a view beside you and get its answer back (the browser through `--chrome`, artifacts), start work in a worktree of one of lune's projects from a folder, a branch, an issue or a PR, with an agent on each issue (one per issue, in parallel), take the user to a worktree, list the agents that run, delete the worktrees of merged pull requests, rebase a worktree's branch onto upstream, have lune watch another machine, and reset lune on every machine. Use when a task needs a browser or an artifact you have no tools for, or when the user asks in words to start work on something, tackle one or several issues, check out a PR, go to a folder or a worktree, see what the agents are doing, clean up merged worktrees, rebase a branch onto main, add a machine, or reset lune and start from scratch, and `lune` is on the PATH.
 ---
 
 # Drive lune
@@ -41,6 +41,8 @@ gh pr view          # the pull request of the branch you run on
 ## Commands
 
 ```sh
+lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
+lune ask --to <key> ["<follow-up>"] | --wait
 lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] <folder|branch|'#issue'|issue or PR link>
 lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
@@ -54,6 +56,8 @@ lune terminate [--yes <plan>]
 lune info
 ```
 
+- `ask` hands a task to Claude Code in a view beside you, and prints its
+  answer: see [Hand a task to Claude Code](#hand-a-task-to-claude-code).
 - `start` starts a worktree, with an agent on an issue (or a worktree flow with
   `--ship`), and takes the user there: see [Start a worktree](#start-a-worktree).
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
@@ -137,7 +141,8 @@ commands. When they ask you for one, tell them which:
   "Abort" (`s x`) control it.
 - "Issue" (`i`) runs "File…" (`i f`) or "Tackle link…" (`i l`), and "Open"
   (`i o`) or "Yank link" (`i y`) the issue a worktree works on: the one it was
-  made for, else the one its PR closes, shown as `#299` beside the PR's `!328`.
+  made for (GitHub or Linear), else the one its PR closes, shown as `#299` or
+  `ENG-123` beside the PR's `!328`.
   **Worktree** => "New…" (`w n`) makes a worktree in the current project,
   "New in…" (`w i`) picks a project first and then its branch, and "From link…"
   (`w l`) opens a worktree from an issue or PR link.
@@ -167,9 +172,11 @@ lune start https://github.com/o/app/pull/7   # a pull request, checked out in a 
 - A branch needs a clone `wt clone` made, and you in it: in a plain clone it
   makes nothing and says why. Tell the user.
 - `'#42'` asks gh in the directory you run in, so run it in the issue's
-  repository. A link of an issue or a pull request goes to a clone `wt clone`
-  made of its repository: the one you run in, else one of lune's projects,
-  else one zoxide knows. Where none is, it makes nothing and says why.
+  repository. A GitHub link of an issue or a pull request goes to a clone
+  `wt clone` made of its repository: the one you run in, else one of lune's
+  projects, else one zoxide knows. A Linear issue link makes branch `<key>`
+  (lowercase, e.g. `eng-123`) in the `wt clone` repository you run in. Where
+  none is, it makes nothing and says why.
 - An issue's agent (or a `--ship` flow) defaults to the harness the user picked
   last in lune's menu (`Tab` there picks another). Pass `--harness
   <claude|pi|agy|codex>` to override it for that run only without changing the
@@ -217,6 +224,47 @@ terminal of that worktree. For /thermo-nuclear-review, **Review => From link…*
 /thermo-nuclear-review, does both on the pull request's head. So does pasting
 the link in the sidebar and pressing `r`, unless the sidebar has one row of the
 PR's worktree.
+
+## Hand a task to Claude Code
+
+When a task needs what only Claude Code has, its browser (`--chrome`, through
+the user's Chrome) or its artifacts, and you are another agent, hand it over
+with `lune ask` instead of asking the user to carry it there and back. Run in a
+terminal of lune's, it opens `claude` in a new view of your worktree, beside the
+view focused last, types your brief there, waits for its turn to end, and prints the last thing it
+said on stdout. The user sees the view in the sidebar, and can watch it work or
+take over.
+
+```sh
+lune ask claude --chrome "Open https://example.com/pricing and bring back the price of each plan, as a list"
+lune ask claude < brief.md                          # a long brief, on stdin
+lune ask --to 12@1765000000123 "Now the yearly prices"   # the same session, one more turn
+lune ask --to 12@1765000000123 --wait               # type nothing: wait for its turn to end, and print its answer
+```
+
+- Claude Code starts with none of your context. Write a brief that stands on
+  its own: what to do, where (links, files, the branch), what is done already,
+  and what to bring back, in what shape. Ask for the link of each artifact it
+  publishes and the path of each file it writes: only its last message comes
+  back, and lune tells it so.
+- stderr names the terminal the view runs in, and the key to ask it by
+  (`--to 12@1765000000123`): pass that key whole, so lune refuses a terminal
+  made again since under the same number. `--to 12` names it by its number
+  alone, as `lune agents` does.
+- Exit 0: it answered, and stdout holds the answer. Exit 6: it waits on the
+  user, to answer a question or allow a tool, or at a first-run dialog of its
+  view, or the brief may sit typed and unsent in its input box; stderr says
+  what. Tell the user, and once they say it is past that, run
+  `lune ask --to <key> --wait`. Exit 7: its turn failed, or it was stopped;
+  with `--wait` on an agent at rest, its last turn was; or lune finds no
+  transcript of its session to read the answer from. Exit 8: no answer yet,
+  within `--timeout-secs` (3 hours by default) or before lune lost sight of
+  the turn, and it may still work: run `lune ask --to <key> --wait` to wait
+  on. Exit 1: nothing was asked, and stderr says why.
+- Where your shell tool cuts commands off sooner than the task takes, pass a
+  shorter `--timeout-secs` and wait on with `--wait`, as often as it takes.
+- It runs with Claude Code's own settings, in the mode the user set up for
+  it, so it may stop to ask them before it browses a site.
 
 ## Merged worktrees
 
